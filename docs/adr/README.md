@@ -22,10 +22,16 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-014](goldleaf-ADR-014-zero-friction-migration-cli-honest-auto-tuner-and-technical-parity-surface.md) | Zero-Friction Migration CLI (`.lca <-> .mca`), Honest Auto-Tuner Config Surface, and Technical-Vanilla Parity Compatibility | Accepted |
 | [goldleaf-ADR-015](goldleaf-ADR-015-region-safe-fake-player-and-bot-spi.md) | Region-Safe Fake Player / Bot SPI (`LeafFuzz` & Technical SMP Carpet-Class Workflows) | In Progress |
 | [goldleaf-ADR-016](goldleaf-ADR-016-boot-shutdown-telemetry-leyden-aot-and-plugin-warmup.md) | Boot/Shutdown Telemetry, Leyden AOT Direct-Classpath Launch, and Bounded Plugin I/O Warmup | Accepted |
-| [goldleaf-ADR-017](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md) | Native Typed-AST-to-IR OpenCL Worldgen Pipeline, Kernel Caching, and Chunk-Gen vs. Load Throughput Envelope | Accepted (Phase A Implemented) |
+| [goldleaf-ADR-017](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md) | Native Typed-AST-to-IR OpenCL Worldgen Pipeline, Kernel Caching, and Chunk-Gen vs. Load Throughput Envelope | Accepted (Phases A–D Implemented) |
 | [goldleaf-ADR-018](goldleaf-ADR-018-opt-in-chat-signing-disable-secure-seed-and-offline-plugin-audit-cli.md) | Zero-Boot Plugin Audit CLI, Opt-In Chat Signing Disable, and Deferred 1024-Bit Secure Seed Seams | Accepted (v0.1 Scope Implemented) |
 | [goldleaf-ADR-019](goldleaf-ADR-019-reproducible-multi-fork-benchmark-harness-and-vanilla-parity-gate.md) | Reproducible Multi-Fork Benchmark Harness and Automated Vanilla-Parity Verification Gate | In Progress |
 | [goldleaf-ADR-020](goldleaf-ADR-020-velocity-and-direction-aware-player-chunk-prioritization.md) | Velocity and Facing-Direction Player Chunk Prioritization | Accepted |
+| [goldleaf-ADR-021](goldleaf-ADR-021-closed-channel-packet-fallback-guard.md) | Closed-Channel Guard in PacketSendListener Fallback Delivery | Accepted |
+| [goldleaf-ADR-022](goldleaf-ADR-022-outbound-chunk-entity-and-slot-packet-too-large-fallbacks.md) | Outbound Chunk, Block-Entity, Entity, and Container-Slot PacketTooLarge Fallbacks (Chunk-Ban Protection) | Accepted |
+| [goldleaf-ADR-023](goldleaf-ADR-023-region-file-storage-fd-cache-cap-and-idle-eviction.md) | Configurable RegionFileStorage FD Cache Cap and Idle Eviction | Accepted |
+| [goldleaf-ADR-024](goldleaf-ADR-024-datapack-worldgen-ast-coverage-and-parity-contract.md) | Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract | Accepted (Implemented) |
+| [goldleaf-ADR-025](goldleaf-ADR-025-minecraft-26-4-forward-port-architecture.md) | Minecraft 26.4 Forward-Port Architecture (Per-Block Biomes, Worldgen GPU Pipeline, and Lifecycle Patches) | Accepted (Storage SDK Implemented; Server Rebase Pending Upstream) |
+| [goldleaf-ADR-026](goldleaf-ADR-026-worldgen-gpu-pipelining-priming-and-inline-continuation.md) | Worldgen GPU Pipelining, `STRUCTURE_REFERENCES` Biome Priming, and Inline Terrain Continuation | Accepted (Implemented) |
 
 ## Template
 

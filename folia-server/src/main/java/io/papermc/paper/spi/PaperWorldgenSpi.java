@@ -1,8 +1,10 @@
 package io.papermc.paper.spi;
 
 import it.unimi.dsi.fastutil.objects.Reference2LongMap;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import net.minecraft.core.BlockPos;
@@ -14,14 +16,14 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.status.WorldGenContext;
-import net.minecraft.world.level.levelgen.WorldgenRandom;
-import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
-import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
+import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
 import net.minecraft.world.level.levelgen.feature.Feature;
 import net.minecraft.world.level.levelgen.placement.FeaturePlacer;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
@@ -75,7 +77,51 @@ public final class PaperWorldgenSpi {
         int blkNibblesOffset
     ) {
         public boolean hasBottomLeak() {
-            return activeSections > 0 && (secFlags[secFlagsOffset] & LIGHT_FLAG_BOTTOM_LEAK) != 0;
+            return this.activeSections > 0 && (this.secFlags[this.secFlagsOffset] & LIGHT_FLAG_BOTTOM_LEAK) != 0;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof PrecomputedChunkLight other)) {
+                return false;
+            }
+            return this.activeSections == other.activeSections
+                && this.hasBlockEmission == other.hasBlockEmission
+                && this.secFlagsOffset == other.secFlagsOffset
+                && this.skyNibblesOffset == other.skyNibblesOffset
+                && this.blkNibblesOffset == other.blkNibblesOffset
+                && Arrays.equals(this.secFlags, other.secFlags)
+                && Arrays.equals(this.skyNibbles, other.skyNibbles)
+                && Arrays.equals(this.blkNibbles, other.blkNibbles);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.activeSections,
+                this.hasBlockEmission,
+                this.secFlagsOffset,
+                this.skyNibblesOffset,
+                this.blkNibblesOffset
+            );
+            result = 31 * result + Arrays.hashCode(this.secFlags);
+            result = 31 * result + Arrays.hashCode(this.skyNibbles);
+            return 31 * result + Arrays.hashCode(this.blkNibbles);
+        }
+
+        @Override
+        public String toString() {
+            return "PrecomputedChunkLight[activeSections=" + this.activeSections
+                + ", hasBlockEmission=" + this.hasBlockEmission
+                + ", secFlags=" + Arrays.toString(this.secFlags)
+                + ", secFlagsOffset=" + this.secFlagsOffset
+                + ", skyNibbles=" + Arrays.toString(this.skyNibbles)
+                + ", skyNibblesOffset=" + this.skyNibblesOffset
+                + ", blkNibbles=" + Arrays.toString(this.blkNibbles)
+                + ", blkNibblesOffset=" + this.blkNibblesOffset + "]";
         }
     }
 
@@ -187,6 +233,9 @@ public final class PaperWorldgenSpi {
             final boolean hasSkyLight
         ) {
             return null;
+        }
+
+        default void primeFreshChunkBiomes(final ServerLevel level, final ChunkAccess chunk) {
         }
 
         default void recordFreshChunkGenerated(final ServerLevel level, final ChunkAccess chunk) {
@@ -359,6 +408,13 @@ public final class PaperWorldgenSpi {
     ) {
         final Provider p = provider;
         return p != null ? p.tryComputeChunkLightAsync(chunk, emptySections, hasSkyLight) : null;
+    }
+
+    public static void primeFreshChunkBiomes(final ServerLevel level, final ChunkAccess chunk) {
+        final Provider p = provider;
+        if (p != null) {
+            p.primeFreshChunkBiomes(level, chunk);
+        }
     }
 
     public static void recordFreshChunkGenerated(final ServerLevel level, final ChunkAccess chunk) {

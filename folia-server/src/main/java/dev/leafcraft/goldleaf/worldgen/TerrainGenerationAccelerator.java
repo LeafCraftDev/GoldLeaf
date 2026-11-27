@@ -162,6 +162,34 @@ public interface TerrainGenerationAccelerator {
             Arrays.fill(flags, true);
             return new WaveResult(flags, gpuDispatchNanos, readbackNanos, hostCpuNanos);
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof WaveResult other)) {
+                return false;
+            }
+            return this.gpuDispatchNanos == other.gpuDispatchNanos
+                && this.readbackNanos == other.readbackNanos
+                && this.hostCpuNanos == other.hostCpuNanos
+                && Arrays.equals(this.handled, other.handled);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.gpuDispatchNanos, this.readbackNanos, this.hostCpuNanos);
+            return 31 * result + Arrays.hashCode(this.handled);
+        }
+
+        @Override
+        public String toString() {
+            return "WaveResult[handled=" + Arrays.toString(this.handled)
+                + ", gpuDispatchNanos=" + this.gpuDispatchNanos
+                + ", readbackNanos=" + this.readbackNanos
+                + ", hostCpuNanos=" + this.hostCpuNanos + "]";
+        }
     }
 
     TerrainGenerationAccelerator NO_OP = new TerrainGenerationAccelerator() {
@@ -207,6 +235,18 @@ public interface TerrainGenerationAccelerator {
         final TerrainTask task
     ) {
         return null;
+    }
+
+    /**
+     * Proactively primes GPU {@code BIOMES} evaluation for a freshly created (disk-miss) empty
+     * chunk so GPU biome computation overlaps with {@code STRUCTURE_STARTS} and
+     * {@code STRUCTURE_REFERENCES} ({@code goldleaf-ADR-004}, {@code goldleaf-ADR-017}).
+     *
+     * <p>Implementations must be strictly non-blocking ({@code S-005}), must not retain strong
+     * {@link ChunkAccess} references ({@code S-002}), and must fail soft with {@code WARNING}
+     * logging ({@code S-004}).</p>
+     */
+    default void primeFreshChunkBiomes(final ServerLevel level, final ChunkAccess chunk) {
     }
 
     default boolean isNoOp() {
