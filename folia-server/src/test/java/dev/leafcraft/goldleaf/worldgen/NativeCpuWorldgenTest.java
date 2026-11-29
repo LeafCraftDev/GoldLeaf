@@ -1,0 +1,930 @@
+package dev.leafcraft.goldleaf.worldgen;
+
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapSlabPool;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.BinaryOperator;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.ConceptExpr;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.ConceptFunction;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.ConceptKernel3D;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.ConceptModule;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.ConceptParam;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.ConceptStmt;
+import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr.ConceptType;
+import io.github.dailystruggle.bytecode.transpile.ConceptBackendEmitter.EmitOptions;
+import io.github.dailystruggle.bytecode.transpile.ConceptBackendEmitter.TranspiledArtifact;
+import io.github.dailystruggle.bytecode.transpile.CpuSimdCBackendEmitter;
+import io.github.dailystruggle.bytecode.transpile.OpenClBackendEmitter;
+import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.spongepowered.configurate.ConfigurateException;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Verification suite for Milestone 3 ({@code goldleaf-ADR-029}): config bounds, non-critical FFM
+ * Vanilla native CPU worldgen 3-way parity, hybrid CPU/GPU dispatch, and hardened datapack AOT
+ * compilation with SHA-256 verification and LRU {@code Arena} eviction.
+ *
+ * @governedBy goldleaf-ADR-029, goldleaf-ADR-027, goldleaf-ADR-028
+ * @trace S-002, S-004, S-005
+ */
+@org.bukkit.support.environment.VanillaFeature
+@DisplayName("Native CPU Worldgen Backend & Hybrid Dispatcher (goldleaf-ADR-029)")
+public final class NativeCpuWorldgenTest {
+
+    @Test
+    @DisplayName("GoldLeafConfig validates ADR-029 worldgen.* defaults and bounds fail-closed (S-004)")
+    void configValidatesAdr029Bounds() throws Exception {
+        final GoldLeafConfig defaults = GoldLeafConfig.defaults();
+        defaults.validate();
+        assertTrue(defaults.worldgen.nativeCpuEnabled);
+        assertEquals(4, defaults.worldgen.gpuMinWaveSize);
+        assertEquals(2, defaults.worldgen.igpuMinWaveSize);
+        assertFalse(defaults.worldgen.hybridCpuSpillover);
+        assertFalse(defaults.worldgen.nativeCpuAotCompile);
+        assertEquals(30, defaults.worldgen.nativeCpuAotTimeoutSec);
+        assertEquals(512, defaults.worldgen.nativeCpuAotMaxMemMb);
+        assertEquals(8, defaults.worldgen.nativeCpuAotMaxLoadedLibs);
+
+        final GoldLeafConfig badGpuWave = GoldLeafConfig.defaults();
+        badGpuWave.worldgen.gpuMinWaveSize = 0;
+        assertThrows(ConfigurateException.class, badGpuWave::validate);
+
+        final GoldLeafConfig badIgpuWave = GoldLeafConfig.defaults();
+        badIgpuWave.worldgen.igpuMinWaveSize = 0;
+        assertThrows(ConfigurateException.class, badIgpuWave::validate);
+
+        final GoldLeafConfig badTimeoutLow = GoldLeafConfig.defaults();
+        badTimeoutLow.worldgen.nativeCpuAotTimeoutSec = 4;
+        assertThrows(ConfigurateException.class, badTimeoutLow::validate);
+
+        final GoldLeafConfig badTimeoutHigh = GoldLeafConfig.defaults();
+        badTimeoutHigh.worldgen.nativeCpuAotTimeoutSec = 121;
+        assertThrows(ConfigurateException.class, badTimeoutHigh::validate);
+
+        final GoldLeafConfig badMem = GoldLeafConfig.defaults();
+        badMem.worldgen.nativeCpuAotMaxMemMb = 64;
+        assertThrows(ConfigurateException.class, badMem::validate);
+
+        final GoldLeafConfig badLibs = GoldLeafConfig.defaults();
+        badLibs.worldgen.nativeCpuAotMaxLoadedLibs = 33;
+        assertThrows(ConfigurateException.class, badLibs::validate);
+    }
+
+    @Test
+    @DisplayName("NativeCpuWorldgenBridge passes ABI handshake, kill-switch, slab close, and 3-way Vanilla parity")
+    void bundledVanillaBridgeThreeWayParityAndKillSwitch() {
+        assertTrue(NativeCpuWorldgenBridge.isAvailable(), "Bundled libgoldleaf_worldgen_vanilla.so must load");
+        assertEquals(NativeCpuWorldgenBridge.EXPECTED_ABI_VERSION, NativeCpuWorldgenBridge.abiVersion());
+
+        try (NativeOffHeapSlabPool pool = new NativeOffHeapSlabPool(2L * NativeCpuWorldgenBridge.DEFAULT_SLAB_BYTES, NativeCpuWorldgenBridge.DEFAULT_SLAB_BYTES)) {
+            final int[] dims = {
+                NativeCpuWorldgenBridge.DIM_OVERWORLD,
+                NativeCpuWorldgenBridge.DIM_NETHER,
+                NativeCpuWorldgenBridge.DIM_END
+            };
+            for (final int dim : dims) {
+                final float[] javaCorners = new float[125];
+                final float[] scalarCorners = new float[125];
+                final float[] autoCorners = new float[125];
+
+                NativeCpuWorldgenBridge.evalDensityGridJava(dim, 0x123456789ABCDEF0L, -64, 48, 128, 4, 4, 5, 5, 5, javaCorners);
+
+                NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_SCALAR);
+                assertTrue(NativeCpuWorldgenBridge.evalDensityGrid(dim, 0x123456789ABCDEF0L, -64, 48, 128, 4, 4, 5, 5, 5, scalarCorners, pool));
+                final NativeCpuWorldgenBridge.SectionFillResult scalarRes =
+                    NativeCpuWorldgenBridge.fillAndPackSection(scalarCorners, 48, 63, 4, pool);
+
+                NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+                assertTrue(NativeCpuWorldgenBridge.evalDensityGrid(dim, 0x123456789ABCDEF0L, -64, 48, 128, 4, 4, 5, 5, 5, autoCorners, pool));
+                final NativeCpuWorldgenBridge.SectionFillResult autoRes =
+                    NativeCpuWorldgenBridge.fillAndPackSection(autoCorners, 48, 63, 4, pool);
+
+                final NativeCpuWorldgenBridge.SectionFillResult javaRes =
+                    NativeCpuWorldgenBridge.fillAndPackSectionJava(javaCorners, 48, 63, 4);
+
+                assertTrue(scalarRes.executedNative());
+                assertTrue(autoRes.executedNative());
+                assertFalse(javaRes.executedNative());
+
+                for (int i = 0; i < 125; i++) {
+                    assertEquals(javaCorners[i], scalarCorners[i], 1e-6f, "Java vs scalar density parity dim=" + dim);
+                    assertEquals(scalarCorners[i], autoCorners[i], 0.0f, "Scalar vs AVX2 density parity dim=" + dim);
+                }
+                assertEquals(javaRes.nonAirCount(), scalarRes.nonAirCount());
+                assertEquals(scalarRes.nonAirCount(), autoRes.nonAirCount());
+                assertArrayEquals(javaRes.ordinals(), scalarRes.ordinals());
+                assertArrayEquals(scalarRes.ordinals(), autoRes.ordinals());
+                assertArrayEquals(javaRes.packedModeABytes(), scalarRes.packedModeABytes());
+                assertArrayEquals(scalarRes.packedModeABytes(), autoRes.packedModeABytes());
+            }
+
+            // Kill-switch verification
+            System.setProperty("goldleaf.native.disable", "true");
+            try {
+                assertFalse(NativeCpuWorldgenBridge.isAvailable());
+                final float[] out = new float[125];
+                assertFalse(NativeCpuWorldgenBridge.evalDensityGrid(
+                    NativeCpuWorldgenBridge.DIM_OVERWORLD, 1L, 0, 0, 0, 4, 4, 5, 5, 5, out, pool
+                ));
+            } finally {
+                System.clearProperty("goldleaf.native.disable");
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("HybridWorldgenDispatcher routes CPU-only, sparse GPU/iGPU, burst GPU, and spillover waves")
+    void hybridWorldgenDispatcherRoutingMatrix() {
+        final HybridWorldgenDispatcher.Policy policy = new HybridWorldgenDispatcher.Policy(true, 4, 2, false);
+
+        // CPU-only host
+        final var cpuOnly = HybridWorldgenDispatcher.decide(policy, 16, false, false, false, true);
+        assertEquals(HybridWorldgenDispatcher.ExecutionTier.TIER_1_NATIVE_CPU, cpuOnly.tier());
+        assertTrue(cpuOnly.bypassCoalescerWait());
+
+        final var cpuOnlyNoNative = HybridWorldgenDispatcher.decide(policy, 16, false, false, false, false);
+        assertEquals(HybridWorldgenDispatcher.ExecutionTier.TIER_0_JAVA, cpuOnlyNoNative.tier());
+        assertTrue(cpuOnlyNoNative.bypassCoalescerWait());
+
+        // Discrete GPU: sparse (< 4) executes inline on native CPU; burst (>= 4) uses GPU
+        final var dgpuSparse = HybridWorldgenDispatcher.decide(policy, 3, true, false, false, true);
+        assertEquals(HybridWorldgenDispatcher.ExecutionTier.TIER_1_NATIVE_CPU, dgpuSparse.tier());
+        assertTrue(dgpuSparse.bypassCoalescerWait());
+
+        final var dgpuBurst = HybridWorldgenDispatcher.decide(policy, 4, true, false, false, true);
+        assertEquals(HybridWorldgenDispatcher.ExecutionTier.TIER_2_GPU, dgpuBurst.tier());
+        assertFalse(dgpuBurst.bypassCoalescerWait());
+
+        // Unified-memory iGPU: lower threshold (2)
+        final var igpuSparse = HybridWorldgenDispatcher.decide(policy, 1, true, true, false, true);
+        assertEquals(HybridWorldgenDispatcher.ExecutionTier.TIER_1_NATIVE_CPU, igpuSparse.tier());
+        final var igpuBurst = HybridWorldgenDispatcher.decide(policy, 2, true, true, false, true);
+        assertEquals(HybridWorldgenDispatcher.ExecutionTier.TIER_2_GPU, igpuBurst.tier());
+
+        // Hybrid CPU spillover when GPU saturated
+        final HybridWorldgenDispatcher.Policy spilloverPolicy = new HybridWorldgenDispatcher.Policy(true, 4, 2, true);
+        final var spillover = HybridWorldgenDispatcher.decide(spilloverPolicy, 16, true, false, true, true);
+        assertEquals(HybridWorldgenDispatcher.ExecutionTier.TIER_1_NATIVE_CPU, spillover.tier());
+        assertTrue(spillover.bypassCoalescerWait());
+    }
+
+    @Test
+    @DisplayName("NativeCpuAotCompiler compiles IR off-tick, rejects corrupt SHA-256, and enforces LRU Arena cap")
+    void aotCompilerCompileParityFaultInjectionAndLruEviction(@TempDir final Path tempDir) throws Exception {
+        // 1. Disabled config fails soft immediately
+        try (NativeCpuAotCompiler disabled = new NativeCpuAotCompiler(
+            tempDir.resolve("disabled"),
+            new NativeCpuAotCompiler.AotConfig(false, 10, 512, 4, null)
+        )) {
+            final Optional<NativeCpuAotCompiler.LoadedAotLibrary> res =
+                disabled.compileOrLoadAsync(buildSyntheticSeededModule("eval_a", 1.0), EmitOptions.gpuFp64())
+                    .get(5, TimeUnit.SECONDS);
+            assertTrue(res.isEmpty());
+        }
+
+        // 2. Missing compiler fails soft cleanly (S-004)
+        try (NativeCpuAotCompiler noCc = new NativeCpuAotCompiler(
+            tempDir.resolve("no_cc"),
+            new NativeCpuAotCompiler.AotConfig(true, 10, 512, 4, "/nonexistent/goldleaf-cc")
+        )) {
+            final Optional<NativeCpuAotCompiler.LoadedAotLibrary> res =
+                noCc.compileOrLoadAsync(buildSyntheticSeededModule("eval_b", 2.0), EmitOptions.gpuFp64())
+                    .get(5, TimeUnit.SECONDS);
+            assertTrue(res.isEmpty());
+        }
+
+        // 3. End-to-end compile, non-critical FFM execution, LRU eviction cap=1, and corrupt SHA-256 rejection
+        final Path cacheDir = tempDir.resolve("live_cache");
+        final ConceptModule mod1 = buildSyntheticSeededModule("eval_mod1", 1.5);
+        final ConceptModule mod2 = buildSyntheticSeededModule("eval_mod2", 2.5);
+
+        String mod1Key;
+        try (NativeCpuAotCompiler compiler = new NativeCpuAotCompiler(
+                cacheDir,
+                new NativeCpuAotCompiler.AotConfig(true, 30, 512, 1, null)
+            );
+             NativeOffHeapSlabPool pool = new NativeOffHeapSlabPool(2L * 65536L, 65536L)) {
+
+            final Optional<NativeCpuAotCompiler.LoadedAotLibrary> opt1 =
+                compiler.compileOrLoadAsync(mod1, EmitOptions.gpuFp64()).get(30, TimeUnit.SECONDS);
+            assertTrue(opt1.isPresent(), "Live AOT compile should succeed when gcc/clang is installed");
+            final NativeCpuAotCompiler.LoadedAotLibrary lib1 = opt1.get();
+            mod1Key = lib1.cacheKey();
+
+            final double[] out = new double[8];
+            assertTrue(lib1.tryInvokeGrid3DFp64Seeded(out, 2, 2, 2, 10.0, 20.0, 30.0, 1.0, 7L, pool));
+            int idx = 0;
+            for (int gy = 0; gy < 2; gy++) {
+                for (int gz = 0; gz < 2; gz++) {
+                    for (int gx = 0; gx < 2; gx++) {
+                        final double expected = (10.0 + gx) + (20.0 + gy) + (30.0 + gz) + 7.0 + 1.5;
+                        assertEquals(expected, out[idx++], 1e-12);
+                    }
+                }
+            }
+
+            // Loading a second module with maxLoadedLibs=1 must evict & close lib1 cleanly ([DSN-1], S-002)
+            final Optional<NativeCpuAotCompiler.LoadedAotLibrary> opt2 =
+                compiler.compileOrLoadAsync(mod2, EmitOptions.gpuFp64()).get(30, TimeUnit.SECONDS);
+            assertTrue(opt2.isPresent());
+            assertEquals(1, compiler.loadedLibraryCount());
+            assertEquals(1, compiler.evictedCount());
+            assertTrue(lib1.isClosed(), "Evicted library Arena must be closed");
+            assertFalse(lib1.tryInvokeGrid3DFp64Seeded(out, 2, 2, 2, 0, 0, 0, 1.0, 0L, pool),
+                "Retired library must reject subsequent invocations cleanly");
+        }
+
+        // 4. Tamper with cached .so digest -> fresh compiler instance must reject on SHA-256 mismatch (S-004)
+        final Path shaFile = cacheDir.resolve(mod1Key + ".sha256");
+        assertTrue(Files.isRegularFile(shaFile));
+        Files.writeString(shaFile, "0".repeat(64), StandardCharsets.UTF_8);
+
+        try (NativeCpuAotCompiler verifier = new NativeCpuAotCompiler(
+            cacheDir,
+            new NativeCpuAotCompiler.AotConfig(true, 30, 512, 4, null)
+        )) {
+            final Optional<NativeCpuAotCompiler.LoadedAotLibrary> tampered =
+                verifier.compileOrLoadAsync(mod1, EmitOptions.gpuFp64()).get(10, TimeUnit.SECONDS);
+            assertTrue(tampered.isEmpty(), "Tampered cached .so must be rejected by SHA-256 verification");
+        }
+    }
+
+    @Test
+    @DisplayName("NativeCpuAotCompiler executes biome climate6 and section palette fill into CompactSectionWritebackBuffer via FFM")
+    void biomeClimate6AndSectionPaletteFillFfmParity(@TempDir final Path tempDir) throws Exception {
+        final CpuSimdCBackendEmitter emitter = new CpuSimdCBackendEmitter();
+
+        final ConceptFunction biomeEntry = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestBiome",
+            "evalBiomeClimate6",
+            "(IIIFFFFFF)V",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2),
+                new ConceptParam("out_ch0", ConceptType.F32, 3),
+                new ConceptParam("out_ch1", ConceptType.F32, 4),
+                new ConceptParam("out_ch2", ConceptType.F32, 5),
+                new ConceptParam("out_ch3", ConceptType.F32, 6),
+                new ConceptParam("out_ch4", ConceptType.F32, 7),
+                new ConceptParam("out_ch5", ConceptType.F32, 8)
+            ),
+            ConceptType.VOID,
+            Map.of(),
+            List.of(
+                new ConceptStmt.Assign("out_ch0", ConceptType.F32, new ConceptExpr.Cast(ConceptType.F32, new ConceptExpr.Var("bx", ConceptType.I32))),
+                new ConceptStmt.Assign("out_ch1", ConceptType.F32, new ConceptExpr.Cast(ConceptType.F32, new ConceptExpr.Var("by", ConceptType.I32))),
+                new ConceptStmt.Assign("out_ch2", ConceptType.F32, new ConceptExpr.Cast(ConceptType.F32, new ConceptExpr.Var("bz", ConceptType.I32))),
+                new ConceptStmt.Assign("out_ch3", ConceptType.F32, new ConceptExpr.FloatConst(0.125f)),
+                new ConceptStmt.Assign("out_ch4", ConceptType.F32, new ConceptExpr.FloatConst(-0.25f)),
+                new ConceptStmt.Assign("out_ch5", ConceptType.F32, new ConceptExpr.FloatConst(0.5f))
+            ),
+            true
+        );
+        final TranspiledArtifact biomeArtifact = emitter.emitFusedBiomeClimate6Module(
+            new ConceptModule("test_biome", List.of(), List.of(), biomeEntry, null),
+            EmitOptions.gpuFp64()
+        );
+
+        final ConceptFunction coarseFn = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestTerrain",
+            "gl_coarse_0",
+            "(III)F",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2)
+            ),
+            ConceptType.F32,
+            Map.of(),
+            List.of(new ConceptStmt.Return(
+                new ConceptExpr.BinaryOp(
+                    BinaryOperator.SUB,
+                    new ConceptExpr.FloatConst(5.5f),
+                    new ConceptExpr.Cast(ConceptType.F32, new ConceptExpr.Var("by", ConceptType.I32)),
+                    ConceptType.F32
+                )
+            )),
+            false
+        );
+        final ConceptFunction terrainEntry = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestTerrain",
+            "evalDensity",
+            "(IIIF)F",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2),
+                new ConceptParam("c0", ConceptType.F32, 3)
+            ),
+            ConceptType.F32,
+            Map.of(),
+            List.of(new ConceptStmt.Return(new ConceptExpr.Var("c0", ConceptType.F32))),
+            true
+        );
+        final TranspiledArtifact terrainArtifact = emitter.emitSectionPaletteFillModule(
+            new ConceptModule("test_terrain", List.of(), List.of(coarseFn), terrainEntry, null),
+            new OpenClBackendEmitter.CoarseInterpSpec(4, 8, List.of("gl_coarse_0")),
+            EmitOptions.gpuFp64()
+        );
+
+        try (NativeCpuAotCompiler compiler = new NativeCpuAotCompiler(
+            tempDir.resolve("live_worldgen_cache"),
+            new NativeCpuAotCompiler.AotConfig(true, 30, 1024, 4, null)
+        )) {
+            final NativeCpuAotCompiler.LoadedAotLibrary biomeLib =
+                compiler.compileArtifactAsync(biomeArtifact).get(30, TimeUnit.SECONDS).orElseThrow();
+            final ByteBuffer bb = ByteBuffer.allocateDirect(4 * 4 * 4 * 6 * Float.BYTES).order(ByteOrder.nativeOrder());
+            assertTrue(biomeLib.tryInvokeBiomeClimate6Chunk(16, -64, 32, 4, MemorySegment.ofBuffer(bb)));
+            final FloatBuffer fb = bb.asFloatBuffer();
+            final int off = ((2 + 3 * 4) * 4 + 1) * 6;
+            assertEquals(24.0f, fb.get(off), 1e-6f);
+            assertEquals(-60.0f, fb.get(off + 1), 1e-6f);
+            assertEquals(44.0f, fb.get(off + 2), 1e-6f);
+            assertEquals(0.125f, fb.get(off + 3), 1e-6f);
+
+            final NativeCpuAotCompiler.LoadedAotLibrary terrainLib =
+                compiler.compileArtifactAsync(terrainArtifact).get(30, TimeUnit.SECONDS).orElseThrow();
+            final CompactSectionWritebackBuffer writeback = new CompactSectionWritebackBuffer(1);
+            assertTrue(terrainLib.tryInvokeSectionPaletteFillChunk(
+                0, 0, 0, 1, 10, -54,
+                MemorySegment.ofBuffer(writeback.wordsDirectBuffer()),
+                MemorySegment.ofBuffer(writeback.metaDirectBuffer())
+            ));
+            // y=0..5 solid (6*256=1536), y=6..9 water (4*256=1024), y=10..15 air (6*256=1536)
+            assertEquals(2560, writeback.nonEmptyCount(0));
+            assertEquals(1024, writeback.fluidCount(0));
+            assertEquals(7, writeback.codeMask(0));
+            assertEquals(CompactSectionWritebackBuffer.CODE_DEFAULT_BLOCK, writeback.voxelCode(0, 7, 5, 3));
+            assertEquals(CompactSectionWritebackBuffer.CODE_DEFAULT_FLUID, writeback.voxelCode(0, 7, 6, 3));
+            assertEquals(CompactSectionWritebackBuffer.CODE_AIR, writeback.voxelCode(0, 7, 10, 3));
+        }
+    }
+
+    @Test
+    @DisplayName("NativeCpuAotCompiler AVX2 divergent RangeChoice-style If matches Java reference bit-for-bit via FFM")
+    void avx2DivergentRangeChoiceFfmParity(@TempDir final Path tempDir) throws Exception {
+        final CpuSimdCBackendEmitter emitter = new CpuSimdCBackendEmitter();
+        final ConceptFunction coarseFn = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestRangeChoice",
+            "gl_coarse_0",
+            "(III)F",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2)
+            ),
+            ConceptType.F32,
+            Map.of(),
+            List.of(new ConceptStmt.Return(
+                new ConceptExpr.BinaryOp(
+                    BinaryOperator.SUB,
+                    new ConceptExpr.FloatConst(12.5f),
+                    new ConceptExpr.Cast(ConceptType.F32, new ConceptExpr.Var("by", ConceptType.I32)),
+                    ConceptType.F32
+                )
+            )),
+            false
+        );
+        final ConceptExpr c0 = new ConceptExpr.Var("c0", ConceptType.F32);
+        final ConceptExpr cond = new ConceptExpr.BinaryOp(
+            BinaryOperator.LOGICAL_AND,
+            new ConceptExpr.BinaryOp(BinaryOperator.GE, c0, new ConceptExpr.FloatConst(-4.0f), ConceptType.BOOL),
+            new ConceptExpr.BinaryOp(BinaryOperator.LT, c0, new ConceptExpr.FloatConst(4.0f), ConceptType.BOOL),
+            ConceptType.BOOL
+        );
+        final ConceptExpr laneTest = new ConceptExpr.BinaryOp(
+            BinaryOperator.LT,
+            new ConceptExpr.BinaryOp(
+                BinaryOperator.BIT_AND,
+                new ConceptExpr.Var("bx", ConceptType.I32),
+                new ConceptExpr.IntConst(7),
+                ConceptType.I32
+            ),
+            new ConceptExpr.IntConst(4),
+            ConceptType.BOOL
+        );
+        final ConceptStmt ifStmt = new ConceptStmt.If(
+            cond,
+            List.of(new ConceptStmt.Assign("rc_res", ConceptType.F32,
+                new ConceptExpr.Ternary(laneTest, new ConceptExpr.FloatConst(1.0f), new ConceptExpr.FloatConst(-1.0f), ConceptType.F32))),
+            List.of(new ConceptStmt.Assign("rc_res", ConceptType.F32, c0))
+        );
+        final ConceptFunction terrainEntry = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestRangeChoice",
+            "evalDensity",
+            "(IIIF)F",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2),
+                new ConceptParam("c0", ConceptType.F32, 3)
+            ),
+            ConceptType.F32,
+            Map.of("rc_res", ConceptType.F32),
+            List.of(ifStmt, new ConceptStmt.Return(new ConceptExpr.Var("rc_res", ConceptType.F32))),
+            true
+        );
+        final TranspiledArtifact artifact = emitter.emitSectionPaletteFillModule(
+            new ConceptModule("test_avx2_rc", List.of(), List.of(coarseFn), terrainEntry, null),
+            new OpenClBackendEmitter.CoarseInterpSpec(4, 8, List.of("gl_coarse_0")),
+            EmitOptions.gpuFp64()
+        );
+        assertTrue(artifact.sourceCode().contains("_mm256_movemask_ps"));
+
+        try (NativeCpuAotCompiler compiler = new NativeCpuAotCompiler(
+            tempDir.resolve("avx2_rc_cache"),
+            new NativeCpuAotCompiler.AotConfig(true, 30, 1024, 4, null)
+        )) {
+            final NativeCpuAotCompiler.LoadedAotLibrary lib =
+                compiler.compileArtifactAsync(artifact).get(30, TimeUnit.SECONDS).orElseThrow();
+            final CompactSectionWritebackBuffer wb = new CompactSectionWritebackBuffer(2);
+            assertTrue(lib.tryInvokeSectionPaletteFillChunk(
+                0, 0, 0, 2, 16, 4,
+                MemorySegment.ofBuffer(wb.wordsDirectBuffer()),
+                MemorySegment.ofBuffer(wb.metaDirectBuffer())
+            ));
+            for (int s = 0; s < 2; s++) {
+                for (int ly = 0; ly < 16; ly++) {
+                    final int by = s * 16 + ly;
+                    final float cVal = 12.5f - by;
+                    for (int lz = 0; lz < 16; lz++) {
+                        for (int lx = 0; lx < 16; lx++) {
+                            final float d = (cVal >= -4.0f && cVal < 4.0f) ? ((lx & 7) < 4 ? 1.0f : -1.0f) : cVal;
+                            final int expected = d > 0.0f
+                                ? CompactSectionWritebackBuffer.CODE_DEFAULT_BLOCK
+                                : (by < 4 ? CompactSectionWritebackBuffer.CODE_DEEP_FLUID
+                                    : (by < 16 ? CompactSectionWritebackBuffer.CODE_DEFAULT_FLUID
+                                        : CompactSectionWritebackBuffer.CODE_AIR));
+                            assertEquals(expected, wb.voxelCode(s, lx, ly, lz),
+                                "Mismatch at s=" + s + " lx=" + lx + " ly=" + ly + " lz=" + lz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("OpenClToCpuC11Adapter compiles depth-grouped R-Tree biomes and OpenCL-style surface helpers under -O3 via FFM")
+    void openClToCpuC11AdapterBiomeRTreeAndSurfaceFfmParity(@TempDir final Path tempDir) throws Exception {
+        final CpuSimdCBackendEmitter emitter = new CpuSimdCBackendEmitter();
+
+        // 1. Depth-grouped 6D R-Tree biome test: 2 leaves (depth 0 -> biome 0, depth 10000 -> biome 1)
+        final ConceptFunction biomeEntry = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestRTreeBiome",
+            "evalClimate6",
+            "(IIIFFFFFF)V",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2),
+                new ConceptParam("o0", ConceptType.F32, 3),
+                new ConceptParam("o1", ConceptType.F32, 4),
+                new ConceptParam("o2", ConceptType.F32, 5),
+                new ConceptParam("o3", ConceptType.F32, 6),
+                new ConceptParam("o4", ConceptType.F32, 7),
+                new ConceptParam("o5", ConceptType.F32, 8)
+            ),
+            ConceptType.VOID,
+            Map.of(),
+            List.of(
+                new ConceptStmt.Assign("o0", ConceptType.F32, new ConceptExpr.FloatConst(0.0f)),
+                new ConceptStmt.Assign("o1", ConceptType.F32, new ConceptExpr.FloatConst(0.0f)),
+                new ConceptStmt.Assign("o2", ConceptType.F32, new ConceptExpr.FloatConst(0.0f)),
+                new ConceptStmt.Assign("o3", ConceptType.F32, new ConceptExpr.FloatConst(0.0f)),
+                new ConceptStmt.Assign("o4", ConceptType.F32,
+                    new ConceptExpr.Ternary(
+                        new ConceptExpr.BinaryOp(BinaryOperator.LT, new ConceptExpr.Var("by", ConceptType.I32), new ConceptExpr.IntConst(8), ConceptType.BOOL),
+                        new ConceptExpr.FloatConst(1.0f),
+                        new ConceptExpr.FloatConst(0.0f),
+                        ConceptType.F32)),
+                new ConceptStmt.Assign("o5", ConceptType.F32, new ConceptExpr.FloatConst(0.0f))
+            ),
+            true
+        );
+        final TranspiledArtifact climate6Art = emitter.emitFusedBiomeClimate6Module(
+            new ConceptModule("test_rtree_climate6", List.of(), List.of(), biomeEntry, null),
+            EmitOptions.gpuFp64()
+        );
+        // 3 nodes: root (firstChild=1, childCount=2), leaf0 (depth [0..0], biome 0), leaf1 (depth [10000..10000], biome 1)
+        final int[] flatNodes = new int[3 * GpuBiomeRTree.WORDS_PER_NODE];
+        // root
+        flatNodes[4] = 0; flatNodes[11] = 10000; flatNodes[14] = 1; flatNodes[15] = 2; flatNodes[16] = -1;
+        // leaf 0 -> biome 0 (depth 0)
+        final int b1 = GpuBiomeRTree.WORDS_PER_NODE;
+        flatNodes[b1 + 4] = 0; flatNodes[b1 + 11] = 0; flatNodes[b1 + 14] = 0; flatNodes[b1 + 15] = 0; flatNodes[b1 + 16] = 0;
+        // leaf 1 -> biome 1 (depth 10000)
+        final int b2 = 2 * GpuBiomeRTree.WORDS_PER_NODE;
+        flatNodes[b2 + 4] = 10000; flatNodes[b2 + 11] = 10000; flatNodes[b2 + 14] = 0; flatNodes[b2 + 15] = 0; flatNodes[b2 + 16] = 1;
+        @SuppressWarnings("unchecked")
+        final net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>[] dummyPalette =
+            new net.minecraft.core.Holder[2];
+        final GpuBiomeRTree.FlattenedRTree flattened =
+            new GpuBiomeRTree.FlattenedRTree(flatNodes, 3, dummyPalette, 2, "test_digest");
+        final String biomeRTreeSrc = OpenClToCpuC11Adapter.wrapBiomeRTree(climate6Art, flattened);
+
+        // 2. Direct Java -> IR -> C multi-entry helper + surface host entry smoke test under -O3 -Wall -Wextra -Werror
+        final ConceptFunction auxFn = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestAux",
+            "gl_aux_0",
+            "(III)F",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2)
+            ),
+            ConceptType.F32,
+            Map.of(),
+            List.of(new ConceptStmt.Return(new ConceptExpr.FloatConst(4.0f))),
+            false
+        );
+        final CpuSimdCBackendEmitter.MultiEntryHelpersC multiC = emitter.emitMultiEntryHelpers(
+            new ConceptModule("test_aux_c", List.of(), List.of(auxFn), auxFn, null),
+            List.of("gl_aux_0"),
+            EmitOptions.gpuFp64()
+        );
+        final String surfSrc = multiC.helpersSource() + """
+            GL_EXPORT int32_t gl_cpu_apply_vanilla_surface_chunk(
+                uint8_t* __restrict__ out_voxels,
+                uint16_t* __restrict__ out_meta,
+                uint8_t* __restrict__ out_chunk_flag,
+                int32_t origin_bx,
+                int32_t origin_by,
+                int32_t origin_bz,
+                const uint8_t* __restrict__ chunk_biomes,
+                const float* __restrict__ prelim_corners4,
+                int32_t section_count,
+                int32_t min_block_y,
+                int64_t biome_zoom_seed,
+                uint16_t* __restrict__ out_heightmaps
+            ) {
+                (void)chunk_biomes; (void)prelim_corners4; (void)min_block_y; (void)biome_zoom_seed; (void)out_heightmaps;
+                const int bx = origin_bx, by = origin_by, bz = origin_bz;
+                const uint8_t val = (uint8_t)(int)""" + multiC.entryCallExprs().get(0) + """
+            ;
+                for (int s = 0; s < section_count; ++s) {
+                    uint8_t* sv = out_voxels + ((size_t)s << 12);
+                    sv[0] = val;
+                    out_meta[s * 4 + 0] = 1u;
+                    out_meta[s * 4 + 1] = 0u;
+                    out_meta[s * 4 + 2] = sv[0];
+                    out_meta[s * 4 + 3] = 0u;
+                }
+                *out_chunk_flag = 0u;
+                return 0;
+            }
+            """;
+
+        try (NativeCpuAotCompiler compiler = new NativeCpuAotCompiler(
+            tempDir.resolve("adapter_cache"),
+            new NativeCpuAotCompiler.AotConfig(true, 30, 1024, 4, null)
+        )) {
+            final NativeCpuAotCompiler.LoadedAotLibrary biomeLib =
+                compiler.compileSourceAsync(biomeRTreeSrc, OpenClToCpuC11Adapter.BIOME_RTREE_KERNEL_NAME)
+                    .get(30, TimeUnit.SECONDS).orElseThrow();
+            final java.nio.ByteBuffer biomeOut = java.nio.ByteBuffer.allocateDirect(4 * 4 * 4);
+            assertTrue(biomeLib.tryInvokeBiomeRTreeChunk(0, 0, 0, 4, MemorySegment.ofBuffer(biomeOut)));
+            for (int col = 0; col < 16; col++) {
+                // ly=0 (by=0 < 8 -> depth 1.0 -> biome 1), ly=1 (by=4 < 8 -> biome 1), ly=2,3 (by=8,12 -> biome 0)
+                assertEquals(1, biomeOut.get(col * 4) & 0xFF);
+                assertEquals(1, biomeOut.get(col * 4 + 1) & 0xFF);
+                assertEquals(0, biomeOut.get(col * 4 + 2) & 0xFF);
+                assertEquals(0, biomeOut.get(col * 4 + 3) & 0xFF);
+            }
+
+            final NativeCpuAotCompiler.LoadedAotLibrary surfLib =
+                compiler.compileSourceAsync(surfSrc, OpenClToCpuC11Adapter.SURFACE_CPU_KERNEL_NAME)
+                    .get(30, TimeUnit.SECONDS).orElseThrow();
+            final CompactVanillaSurfaceWritebackBuffer wb = new CompactVanillaSurfaceWritebackBuffer(1);
+            final java.nio.ByteBuffer flagBuf = java.nio.ByteBuffer.allocateDirect(4);
+            final java.nio.ByteBuffer haloBuf = java.nio.ByteBuffer.allocateDirect(36 * 4);
+            final java.nio.ByteBuffer prelimBuf = java.nio.ByteBuffer.allocateDirect(16);
+            assertTrue(surfLib.tryInvokeApplyVanillaSurfaceChunk(
+                MemorySegment.ofBuffer(wb.voxelsDirectBuffer()),
+                MemorySegment.ofBuffer(wb.metaDirectBuffer()),
+                MemorySegment.ofBuffer(flagBuf),
+                0, 0, 0,
+                MemorySegment.ofBuffer(haloBuf),
+                MemorySegment.ofBuffer(prelimBuf),
+                1, 0, 12345L,
+                MemorySegment.ofBuffer(wb.heightmapsDirectBuffer())
+            ));
+            assertEquals(4, wb.voxelsDirectBuffer().get(0) & 0xFF);
+            assertEquals(1, wb.readNonEmptyCount(0));
+            assertEquals(0, flagBuf.get(0));
+        }
+
+        // 3. Verify isSurfaceAlreadyApplied single-consume marker lifecycle
+        try (NativeCpuTerrainAccelerator accel = new NativeCpuTerrainAccelerator(tempDir.resolve("accel_cache"))) {
+            assertFalse(accel.isSurfaceAlreadyApplied(null));
+        }
+    }
+
+    @Test
+    @DisplayName("Precompiled Vanilla 26.3 bundle matches scalar/AVX2 bit-for-bit across distinct seeds with zero compiler")
+    void precompiledVanillaBundleMultiSeedParityAndHashCheck() {
+        assertTrue(NativeCpuWorldgenBridge.isAvailable(), "Precompiled libgoldleaf_worldgen_vanilla must load");
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_OVERWORLD, NativeCpuWorldgenBridge.STAGE_BIOME) != 0L);
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_OVERWORLD, NativeCpuWorldgenBridge.STAGE_TERRAIN) != 0L);
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_OVERWORLD, NativeCpuWorldgenBridge.STAGE_SURFACE) != 0L);
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_NETHER, NativeCpuWorldgenBridge.STAGE_BIOME) != 0L);
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_NETHER, NativeCpuWorldgenBridge.STAGE_TERRAIN) != 0L);
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_NETHER, NativeCpuWorldgenBridge.STAGE_SURFACE) != 0L);
+        assertEquals(0L, NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_END, NativeCpuWorldgenBridge.STAGE_BIOME));
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_END, NativeCpuWorldgenBridge.STAGE_TERRAIN) != 0L);
+        assertTrue(NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_END, NativeCpuWorldgenBridge.STAGE_SURFACE) != 0L);
+
+        final var registries = org.bukkit.support.RegistryHelper.registryAccess();
+        final var noiseGetter = registries.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE);
+        final var biomeLookup = registries.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+        final var owSettings = registries.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE_SETTINGS)
+            .getOrThrow(net.minecraft.world.level.levelgen.NoiseGeneratorSettings.OVERWORLD).value();
+        final var owBiomes = net.minecraft.world.level.biome.MultiNoiseBiomeSource.createFromList(
+            new net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterList(
+                net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterList.Preset.OVERWORLD, biomeLookup
+            ).parameters()
+        );
+        final var dummyBiome = biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS);
+        final var wgCtx = new net.minecraft.world.level.levelgen.WorldGenerationContext(
+            new net.minecraft.world.level.levelgen.FlatLevelSource(
+                new net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings(Optional.empty(), dummyBiome, List.of())
+            ),
+            net.minecraft.world.level.LevelHeightAccessor.create(-64, 384)
+        ) {
+            @Override public int getMinGenY() { return -64; }
+            @Override public int getGenDepth() { return 384; }
+            @Override public int seaLevel() { return owSettings.seaLevel(); }
+        };
+
+        final long[] testSeeds = { 1001L, 9876543210123L };
+        final byte[][] biomeBySeed = new byte[2][];
+        final byte[][] terrainBySeed = new byte[2][];
+        final CpuSimdCBackendEmitter cEmitter = new CpuSimdCBackendEmitter();
+        final CpuSimdCBackendEmitter.DynamicSeedConfig dynCfg = new CpuSimdCBackendEmitter.DynamicSeedConfig(true, "gl_v_ow_");
+        final var optCfg = new io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass.OptimizationConfig(false, true, true, false, true);
+
+        try {
+            for (int si = 0; si < testSeeds.length; si++) {
+                final var rs = net.minecraft.world.level.levelgen.RandomState.create(noiseGetter, testSeeds[si], owSettings);
+                final var compileCtx = rs.paper$compileContext();
+                final var router = owSettings.noiseRouter();
+
+                // 1. Biome R-Tree structural hash + scalar vs AVX2 parity
+                final var flattened = GpuBiomeRTree.flatten(owBiomes);
+                final var biomeLowered = DensityFunctionIrLowerer.lowerSharedBiomeClimate6(
+                    List.of(router.temperature(), router.vegetation(), router.continents(), router.erosion(), router.depth(), router.ridges()),
+                    compileCtx, "gl_cpu_biome_minecraft_overworld", true, true
+                );
+                assertTrue(biomeLowered.isSupported());
+                final var biomeSeeds = DensityFunctionIrLowerer.SeedTables.extract(biomeLowered.module());
+                final var biomeOpt = io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass.optimize(
+                    DensityFunctionIrLowerer.withoutDynamicSeedLuts(biomeLowered.module()), optCfg
+                );
+                final String biomeSrc = OpenClToCpuC11Adapter.wrapBiomeRTree(
+                    cEmitter.emitFusedBiomeClimate6Module(biomeOpt, EmitOptions.gpuFp64(), dynCfg), flattened, dynCfg
+                );
+                assertEquals(
+                    NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_OVERWORLD, NativeCpuWorldgenBridge.STAGE_BIOME),
+                    NativeCpuWorldgenBridge.structuralHash64(biomeSrc),
+                    "Overworld biome structural hash must match precompiled bundle"
+                );
+
+                // 2. Terrain u8 structural hash + scalar vs AVX2 parity
+                final var terrainLowered = DensityFunctionIrLowerer.lowerSplitForSectionFill(
+                    router.finalDensity(), compileCtx, "gl_cpu_terrain_minecraft_overworld", false, true
+                );
+                assertTrue(terrainLowered.isSupported());
+                final var terrainSeeds = DensityFunctionIrLowerer.SeedTables.extract(terrainLowered.module());
+                final var terrainOpt = io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass.optimize(
+                    DensityFunctionIrLowerer.withoutDynamicSeedLuts(terrainLowered.module()), optCfg
+                );
+                final var terrainArt = cEmitter.emitTerrainU8Module(terrainOpt, terrainLowered.coarseSpec(), EmitOptions.gpuFp64(), dynCfg);
+                assertEquals(
+                    NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_OVERWORLD, NativeCpuWorldgenBridge.STAGE_TERRAIN),
+                    NativeCpuWorldgenBridge.structuralHash64(terrainArt.sourceCode()),
+                    "Overworld terrain structural hash must match precompiled bundle"
+                );
+
+                // 3. Surface structural hash
+                final var surfProg = GpuVanillaSurfaceCompiler.compileForCpu(
+                    owSettings, rs, wgCtx, false, owBiomes.possibleBiomes(),
+                    cEmitter, EmitOptions.gpuFp64(), "gl_cpu_surf_minecraft_overworld", dynCfg
+                );
+                assertTrue(surfProg != null && surfProg.seedTables() != null);
+                assertEquals(
+                    NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_OVERWORLD, NativeCpuWorldgenBridge.STAGE_SURFACE),
+                    NativeCpuWorldgenBridge.structuralHash64(surfProg.c11Source()),
+                    "Overworld surface structural hash must match precompiled bundle"
+                );
+
+                try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+                    final MemorySegment bPadj = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, biomeSeeds.perlinPAdj());
+                    final MemorySegment bOrig = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, biomeSeeds.perlinOrigins());
+                    final MemorySegment bOutScalar = arena.allocate(4L * 96L * 4L);
+                    final MemorySegment bOutAuto = arena.allocate(4L * 96L * 4L);
+
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_SCALAR);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaBiomeRTreeChunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 96, bOutScalar, bPadj, bOrig
+                    ));
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaBiomeRTreeChunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 96, bOutAuto, bPadj, bOrig
+                    ));
+                    final byte[] bs = bOutScalar.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+                    final byte[] ba = bOutAuto.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+                    assertArrayEquals(bs, ba, "Scalar vs AVX2 Overworld biome R-Tree must be bit-exact");
+                    biomeBySeed[si] = bs;
+
+                    final MemorySegment tPadj = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, terrainSeeds.perlinPAdj());
+                    final MemorySegment tOrig = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, terrainSeeds.perlinOrigins());
+                    final MemorySegment tOutScalar = arena.allocate(24L * 4096L);
+                    final MemorySegment tOutAuto = arena.allocate(24L * 4096L);
+
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_SCALAR);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 24, 63, -54, 0, tOutScalar, tPadj, tOrig
+                    ));
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 24, 63, -54, 0, tOutAuto, tPadj, tOrig
+                    ));
+                    final byte[] ts = tOutScalar.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+                    final byte[] ta = tOutAuto.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+                    assertArrayEquals(ts, ta, "Scalar vs AVX2 Overworld terrain u8 must be bit-exact");
+                    terrainBySeed[si] = ts;
+
+                    // 4. Surface scalar vs AVX2 parity on the generated terrain buffer
+                    final MemorySegment sPadj = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, surfProg.seedTables().perlinPAdj());
+                    final MemorySegment sOrig = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, surfProg.seedTables().perlinOrigins());
+                    final MemorySegment sClay = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_BYTE, surfProg.clayBands64());
+                    final MemorySegment sRng = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_LONG, surfProg.rngSeeds());
+                    final MemorySegment metaScalar = arena.allocate(24L * 4L * 2L);
+                    final MemorySegment metaAuto = arena.allocate(24L * 4L * 2L);
+                    final MemorySegment flagScalar = arena.allocate(8L);
+                    final MemorySegment flagAuto = arena.allocate(8L);
+                    final MemorySegment halo = arena.allocate(36L * 96L);
+                    final MemorySegment prelim = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_FLOAT, 64.0f, 64.0f, 64.0f, 64.0f);
+                    final MemorySegment hmScalar = arena.allocate(512L * 2L);
+                    final MemorySegment hmAuto = arena.allocate(512L * 2L);
+
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_SCALAR);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaApplySurfaceChunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, tOutScalar, metaScalar, flagScalar,
+                        160, -64, -128, halo, prelim, 24, -64, testSeeds[si], hmScalar,
+                        sPadj, sOrig, sClay, sRng, false
+                    ));
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaApplySurfaceChunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, tOutAuto, metaAuto, flagAuto,
+                        160, -64, -128, halo, prelim, 24, -64, testSeeds[si], hmAuto,
+                        sPadj, sOrig, sClay, sRng, false
+                    ));
+                    assertArrayEquals(
+                        tOutScalar.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE),
+                        tOutAuto.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE),
+                        "Scalar vs AVX2 Overworld surface voxels must be bit-exact"
+                    );
+                    assertArrayEquals(
+                        hmScalar.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE),
+                        hmAuto.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE),
+                        "Scalar vs AVX2 Overworld heightmaps must be bit-exact"
+                    );
+                }
+            }
+        } finally {
+            NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+        }
+
+        assertFalse(java.util.Arrays.equals(terrainBySeed[0], terrainBySeed[1]),
+            "Distinct world seeds must produce distinct terrain from the single precompiled Vanilla bundle");
+        assertFalse(java.util.Arrays.equals(biomeBySeed[0], biomeBySeed[1]),
+            "Distinct world seeds must produce distinct biomes from the single precompiled Vanilla bundle");
+    }
+
+    @Test
+    @DisplayName("Windows/Linux/arm64/riscv64 resource-path resolution and gcc/clang source-compile fallback")
+    void crossPlatformResourceResolutionAndSourceFallbackCompiler(@TempDir final Path tempDir) throws Exception {
+        assertEquals(
+            "/META-INF/native/linux-x86_64/libgoldleaf_native.so",
+            dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.resolveBundledResourcePath("Linux", "amd64")
+        );
+        assertEquals(
+            "/META-INF/native/windows-x86_64/goldleaf_native.dll",
+            dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.resolveBundledResourcePath("Windows 11", "amd64")
+        );
+        assertEquals(
+            "/META-INF/native/linux-aarch64/libgoldleaf_native.so",
+            dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.resolveBundledResourcePath("Linux", "arm64")
+        );
+        assertEquals(
+            "/META-INF/native/linux-riscv64/libgoldleaf_native.so",
+            dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.resolveBundledResourcePath("Linux", "riscv64")
+        );
+        assertEquals(
+            "/META-INF/native/windows-x86_64/goldleaf_worldgen_vanilla.dll",
+            NativeCpuWorldgenBridge.resolveBundledResourcePath("Windows Server 2022", "x86_64")
+        );
+        assertEquals(
+            "/META-INF/native/linux-riscv64/libgoldleaf_worldgen_vanilla.so",
+            NativeCpuWorldgenBridge.resolveBundledResourcePath("Linux", "riscv")
+        );
+
+        // Exercise actual gcc/clang source-compile fallback from bundled META-INF/native/src/goldleaf_native/
+        final String hostOs = System.getProperty("os.name", "");
+        final String hostArch = System.getProperty("os.arch", "");
+        if (dev.leafcraft.goldleaf.nativeaccel.NativeLibraryFallbackCompiler.resolveHostCompiler(hostOs) != null) {
+            final Path cacheRoot = tempDir.resolve("fallback-cache");
+            final Path compiled1 = dev.leafcraft.goldleaf.nativeaccel.NativeLibraryFallbackCompiler.compileFromBundledSources(
+                "goldleaf_native",
+                dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.class,
+                hostOs,
+                hostArch,
+                cacheRoot
+            );
+            assertTrue(compiled1 != null && Files.isRegularFile(compiled1) && Files.size(compiled1) > 0L,
+                "Source-compile fallback must build a loadable shared library from META-INF/native/src");
+
+            // Second call must hit the SHA-256 deterministic cache immediately
+            final Path compiled2 = dev.leafcraft.goldleaf.nativeaccel.NativeLibraryFallbackCompiler.compileFromBundledSources(
+                "goldleaf_native",
+                dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.class,
+                hostOs,
+                hostArch,
+                cacheRoot
+            );
+            assertEquals(compiled1, compiled2, "Fallback compiler must reuse SHA-256 cached binary");
+
+            // Verify FFM can load the fallback-compiled library and call goldleaf_native_abi_version()
+            try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+                final java.lang.foreign.SymbolLookup lookup = java.lang.foreign.SymbolLookup.libraryLookup(compiled1, arena);
+                final var abiHandle = java.lang.foreign.Linker.nativeLinker().downcallHandle(
+                    lookup.findOrThrow("goldleaf_native_abi_version"),
+                    java.lang.foreign.FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_INT)
+                );
+                assertEquals(
+                    dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.EXPECTED_ABI_VERSION,
+                    (int) abiHandle.invokeExact()
+                );
+            } catch (final Throwable t) {
+                throw new AssertionError("Failed FFM ABI call on fallback-compiled library", t);
+            }
+        }
+    }
+
+    private static ConceptModule buildSyntheticSeededModule(final String fnName, final double bias) {
+        final ConceptExpr x = new ConceptExpr.Var("x", ConceptType.F64);
+        final ConceptExpr y = new ConceptExpr.Var("y", ConceptType.F64);
+        final ConceptExpr z = new ConceptExpr.Var("z", ConceptType.F64);
+        final ConceptExpr seed = new ConceptExpr.Cast(ConceptType.F64, new ConceptExpr.Var("seed", ConceptType.I64));
+        final ConceptExpr sumXy = new ConceptExpr.BinaryOp(BinaryOperator.ADD, x, y, ConceptType.F64);
+        final ConceptExpr sumXyz = new ConceptExpr.BinaryOp(BinaryOperator.ADD, sumXy, z, ConceptType.F64);
+        final ConceptExpr sumSeed = new ConceptExpr.BinaryOp(BinaryOperator.ADD, sumXyz, seed, ConceptType.F64);
+        final ConceptExpr result = new ConceptExpr.BinaryOp(BinaryOperator.ADD, sumSeed, new ConceptExpr.DoubleConst(bias), ConceptType.F64);
+
+        final ConceptFunction fn = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/Synthetic",
+            fnName,
+            "(DDDJ)D",
+            List.of(
+                new ConceptParam("x", ConceptType.F64, 0),
+                new ConceptParam("y", ConceptType.F64, 2),
+                new ConceptParam("z", ConceptType.F64, 4),
+                new ConceptParam("seed", ConceptType.I64, 6)
+            ),
+            ConceptType.F64,
+            Map.of(),
+            List.of(new ConceptStmt.Return(result)),
+            false
+        );
+        final ConceptKernel3D kernel3D = new ConceptKernel3D(
+            fnName + "_grid3d",
+            fn,
+            "out_buf",
+            "origin_x",
+            "origin_y",
+            "origin_z",
+            "step_scale",
+            List.of(new ConceptParam("seed", ConceptType.I64, 6))
+        );
+        return new ConceptModule("synthetic:" + fnName, List.of(), List.of(), fn, kernel3D);
+    }
+}

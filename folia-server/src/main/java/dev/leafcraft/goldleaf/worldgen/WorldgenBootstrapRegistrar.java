@@ -198,7 +198,19 @@ public final class WorldgenBootstrapRegistrar {
                 final Boolean[] emptySections,
                 final boolean hasSkyLight
             ) {
-                return TerrainGenerationAccelerator.get().tryComputeChunkLight(chunk, emptySections, hasSkyLight);
+                final TerrainGenerationAccelerator accel = TerrainGenerationAccelerator.get();
+                final PaperWorldgenSpi.PrecomputedChunkLight accelRes =
+                    accel.tryComputeChunkLight(chunk, emptySections, hasSkyLight);
+                if (accelRes != null) {
+                    return accelRes;
+                }
+                if (!(accel instanceof NativeCpuTerrainAccelerator)) {
+                    final GoldLeafConfig cfg = GoldLeafConfig.get();
+                    if (cfg == null || cfg.worldgen == null || !cfg.worldgen.gpuLightEnabled) {
+                        return NativeCpuLightEngine.computeChunkLight(chunk, emptySections, hasSkyLight);
+                    }
+                }
+                return null;
             }
 
             @Override
@@ -221,6 +233,19 @@ public final class WorldgenBootstrapRegistrar {
                     return;
                 }
                 TerrainGenerationAccelerator.get().primeFreshChunkBiomes(level, chunk);
+            }
+
+            @Override
+            public void primeFreshChunkBiomes(
+                final ServerLevel level,
+                final ChunkGenerator generator,
+                final @Nullable StructureManager structureManager,
+                final ChunkAccess chunk
+            ) {
+                if (level == null || generator == null || chunk == null || !TerrainGenerationAccelerator.isActive()) {
+                    return;
+                }
+                TerrainGenerationAccelerator.get().primeFreshChunkBiomes(level, generator, structureManager, chunk);
             }
 
             @Override
@@ -332,7 +357,20 @@ public final class WorldgenBootstrapRegistrar {
                         placer
                     );
                 }
-                return false;
+                return GpuOrePlacementEngine.accelerateUndergroundOresNativeCpuStatic(
+                    level,
+                    generator,
+                    centerChunk,
+                    random,
+                    decorationSeed,
+                    configuredFeatureSeeds,
+                    hasConfiguredFeatureSeeds,
+                    origin,
+                    stepIndex,
+                    stepFeatures,
+                    activeFeatureMask,
+                    placer
+                );
             }
         });
 

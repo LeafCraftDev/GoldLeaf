@@ -781,6 +781,14 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
             // Fast path 1: already-compressed Mode A cold backing -> direct byte copy + sparse dirty overlay
             // (zero voxel decompression, zero Hilbert/Delta-Roaring re-encode).
             final var coldBacking = states.paper$getColdBacking();
+            if (coldBacking instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeapBacking) {
+                final byte[] modeAWire = offHeapBacking.toWireSectionFrameBytes();
+                if (modeAWire.length > 0 && modeAWire.length <= 0x7FFF) {
+                    final int[] dirtyOverlay = offHeapBacking.exportDirtyOverlayEntries();
+                    slices.add(LcaRemoteStreamCodec.SectionWireSlice.nonUniform(i, modeAWire, dirtyOverlay));
+                    continue;
+                }
+            }
             if (coldBacking instanceof GoldLeafModeABlockSectionBacking modeABacking) {
                 final byte[] modeAWire = modeABacking.baseSection().toWireSectionFrameBytes();
                 if (modeAWire.length > 0 && modeAWire.length <= 0x7FFF) {

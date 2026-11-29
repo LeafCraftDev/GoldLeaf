@@ -132,12 +132,14 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         byte[] outChunkFlags = new byte[0];
         int[] outCarverCounts = new int[0];
         int[] outVramLightMeta2 = new int[0];
+        byte[] outCoreBiomes = new byte[0];
     }
 
     private static final ThreadLocal<VanillaWaveScratch> VANILLA_WAVE_SCRATCH =
         ThreadLocal.withInitial(VanillaWaveScratch::new);
 
     static final int MAX_PRIMED_BIOME_ENTRIES = 8192;
+    static final int MAX_PRIMED_TERRAIN_ENTRIES = 2048;
 
     record PrimedBiomeKey(String levelId, long chunkKey) {}
 
@@ -224,16 +226,25 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
      */
     static final class PrimedBiomeCache<T> {
         private final int maxEntries;
+        private final java.util.function.@Nullable Consumer<CompletableFuture<@Nullable T>> onEvict;
         private final ConcurrentHashMap<PrimedBiomeKey, CompletableFuture<@Nullable T>> entries = new ConcurrentHashMap<>();
         private final ConcurrentLinkedQueue<PrimedBiomeKey> fifoOrder = new ConcurrentLinkedQueue<>();
         private final AtomicInteger approxSize = new AtomicInteger(0);
         private final LongAdder evicted = new LongAdder();
 
         PrimedBiomeCache(final int maxEntries) {
+            this(maxEntries, null);
+        }
+
+        PrimedBiomeCache(
+            final int maxEntries,
+            final java.util.function.@Nullable Consumer<CompletableFuture<@Nullable T>> onEvict
+        ) {
             if (maxEntries <= 0) {
                 throw new IllegalArgumentException("maxEntries must be positive: " + maxEntries);
             }
             this.maxEntries = maxEntries;
+            this.onEvict = onEvict;
         }
 
         boolean containsKey(final PrimedBiomeKey key) {
@@ -252,9 +263,13 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 if (oldest == null) {
                     break;
                 }
-                if (this.entries.remove(oldest) != null) {
+                final CompletableFuture<@Nullable T> removed = this.entries.remove(oldest);
+                if (removed != null) {
                     this.evicted.increment();
                     size = this.approxSize.decrementAndGet();
+                    if (this.onEvict != null) {
+                        this.onEvict.accept(removed);
+                    }
                 }
             }
             return true;
@@ -277,18 +292,134 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         }
 
         void clear() {
+            if (this.onEvict != null) {
+                for (final PrimedBiomeKey key : this.entries.keySet()) {
+                    final CompletableFuture<@Nullable T> removed = this.entries.remove(key);
+                    if (removed != null) {
+                        this.onEvict.accept(removed);
+                    }
+                }
+            }
             this.entries.clear();
             this.fifoOrder.clear();
             this.approxSize.set(0);
         }
     }
 
+    private record FusedPrimeRequest(
+        ServerLevel level,
+        NoiseBasedChunkGenerator generator,
+        NoiseGeneratorSettings settings,
+        RandomState randomState,
+        ChunkPos pos,
+        int minY,
+        int height,
+        Beardifier beardifier,
+        float prelim00,
+        float prelim10,
+        float prelim01,
+        float prelim11,
+        CompiledVanillaSurfaceKernel compiled,
+        CompletableFuture<@Nullable PrimedBiomePayload> biomeFuture,
+        CompletableFuture<@Nullable PrimedFusedTerrainEntry> terrainFuture
+    ) {}
+
+    private final class PrimedFusedWaveHandle {
+        final CompactVanillaSurfaceWritebackBuffer waveBuffer;
+        final net.minecraft.world.level.block.state.BlockState[] palette;
+        final int minY;
+        final int sizeY;
+        final int sectionCount;
+        final boolean useGpuCarver;
+        final boolean useGpuFeatures;
+        final boolean useVramLight;
+        final byte[] outChunkFlags;
+        final int @Nullable [] outCarverEvents;
+        final int @Nullable [] outCarverCounts;
+        final int @Nullable [] outVramLightMeta2;
+        final AtomicInteger remaining;
+
+        PrimedFusedWaveHandle(
+            final CompactVanillaSurfaceWritebackBuffer waveBuffer,
+            final net.minecraft.world.level.block.state.BlockState[] palette,
+            final int minY,
+            final int sizeY,
+            final int sectionCount,
+            final boolean useGpuCarver,
+            final boolean useGpuFeatures,
+            final boolean useVramLight,
+            final byte[] outChunkFlags,
+            final int @Nullable [] outCarverEvents,
+            final int @Nullable [] outCarverCounts,
+            final int @Nullable [] outVramLightMeta2,
+            final int waveSize
+        ) {
+            this.waveBuffer = waveBuffer;
+            this.palette = palette;
+            this.minY = minY;
+            this.sizeY = sizeY;
+            this.sectionCount = sectionCount;
+            this.useGpuCarver = useGpuCarver;
+            this.useGpuFeatures = useGpuFeatures;
+            this.useVramLight = useVramLight;
+            this.outChunkFlags = outChunkFlags;
+            this.outCarverEvents = outCarverEvents;
+            this.outCarverCounts = outCarverCounts;
+            this.outVramLightMeta2 = outVramLightMeta2;
+            this.remaining = new AtomicInteger(waveSize);
+        }
+
+        void releaseOne() {
+            if (this.remaining.decrementAndGet() == 0) {
+                this.waveBuffer.clearActiveSlab();
+                if (IrOpenClTerrainAccelerator.this.vanillaSurfaceBufferPool.size() < 32) {
+                    IrOpenClTerrainAccelerator.this.vanillaSurfaceBufferPool.offerFirst(this.waveBuffer);
+                }
+            }
+        }
+    }
+
+    private static final class PrimedFusedTerrainEntry {
+        final PrimedFusedWaveHandle handle;
+        final int batchIdx;
+        final boolean carverEligible;
+        final AtomicBoolean released = new AtomicBoolean(false);
+
+        PrimedFusedTerrainEntry(
+            final PrimedFusedWaveHandle handle,
+            final int batchIdx,
+            final boolean carverEligible
+        ) {
+            this.handle = handle;
+            this.batchIdx = batchIdx;
+            this.carverEligible = carverEligible;
+        }
+
+        void release() {
+            if (this.released.compareAndSet(false, true)) {
+                this.handle.releaseOne();
+            }
+        }
+    }
+
     private final WorldgenWaveCoalescer<PreparedTerrainTask, CompletableFuture<Boolean>> terrainWaveCoalescer;
     private final WorldgenWaveCoalescer<BiomeCoordRequest, @Nullable PrimedBiomePayload> biomeWaveCoalescer;
+    private final WorldgenWaveCoalescer<FusedPrimeRequest, Boolean> fusedPrimeWaveCoalescer;
     private final PrimedBiomeCache<PrimedBiomePayload> primedBiomeCache = new PrimedBiomeCache<>(MAX_PRIMED_BIOME_ENTRIES);
+    private final PrimedBiomeCache<PrimedFusedTerrainEntry> primedTerrainCache = new PrimedBiomeCache<>(
+        MAX_PRIMED_TERRAIN_ENTRIES,
+        fut -> fut.whenComplete((entry, err) -> {
+            if (entry != null) {
+                entry.release();
+            }
+        })
+    );
     private final LongAdder biomePrimedSubmitted = new LongAdder();
     private final LongAdder biomePrimedHitsReady = new LongAdder();
     private final LongAdder biomePrimedHitsInFlight = new LongAdder();
+    private final LongAdder fusedPrimeSubmitted = new LongAdder();
+    private final LongAdder fusedPrimeTerrainHitsReady = new LongAdder();
+    private final LongAdder fusedPrimeTerrainHitsInFlight = new LongAdder();
     private final int deviceIndex;
     private final ConcurrentHashMap<String, CompletableFuture<CompiledDensityKernel>> inFlightCompiles = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CompletableFuture<@Nullable CompiledDensityKernel>> routerSectionFillKernels = new ConcurrentHashMap<>();
@@ -313,9 +444,15 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     private final LongAdder totalReadbackNanos = new LongAdder();
     private final LongAdder totalHostApplyNanos = new LongAdder();
     private final OpenClFailureCircuitBreaker gpuCircuitBreaker = new OpenClFailureCircuitBreaker("worldgen");
+    private final @Nullable NativeCpuTerrainAccelerator hybridCpuDelegate;
+    private final LongAdder hybridCpuTerrainChunks = new LongAdder();
 
     public OpenClFailureCircuitBreaker gpuCircuitBreaker() {
         return this.gpuCircuitBreaker;
+    }
+
+    public long hybridCpuTerrainChunks() {
+        return this.hybridCpuTerrainChunks.sum();
     }
 
     public IrOpenClTerrainAccelerator(final Path cacheDir) {
@@ -336,7 +473,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             return t;
         });
         final AtomicInteger waveThreadIds = new AtomicInteger(1);
-        this.waveDispatchExecutor = Executors.newFixedThreadPool(2, runnable -> {
+        this.waveDispatchExecutor = Executors.newFixedThreadPool(4, runnable -> {
             final Thread t = new Thread(runnable, "goldleaf-opencl-wave-dispatch-" + waveThreadIds.getAndIncrement());
             t.setDaemon(true);
             t.setPriority(gpuDispatchPriority);
@@ -372,6 +509,13 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         this.orePlacementEngine = new GpuOrePlacementEngine(this.kernelCache, this.deviceIndex, this.compilerExecutor);
         this.lightEngine = new GpuLightEngine(this.deviceIndex, this.kernelCache);
         this.lightEngine.warmCompileAsync();
+        final boolean enableHybridCpu = cfg != null && cfg.worldgen != null
+            && cfg.worldgen.nativeCpuEnabled
+            && cfg.worldgen.nativeCpuAotCompile
+            && !dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.isDisabledByProperty();
+        this.hybridCpuDelegate = enableHybridCpu
+            ? new NativeCpuTerrainAccelerator(Path.of("cache", "goldleaf-native-cpu"))
+            : null;
         final int waveMax = cfg != null && cfg.worldgen != null
             ? Math.max(1, Math.min(64, cfg.worldgen.waveMaxSize))
             : WorldgenWaveCoalescer.DEFAULT_MAX_WAVE_SIZE;
@@ -389,6 +533,12 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             deadlineNs,
             (key, batch) -> this.dispatchBiomeWaveBatchAsync(batch),
             this.biomeDispatchExecutor
+        );
+        this.fusedPrimeWaveCoalescer = new WorldgenWaveCoalescer<>(
+            waveMax,
+            deadlineNs,
+            (key, batch) -> this.dispatchFusedPrimeWaveBatchAsync(batch),
+            this.waveDispatchExecutor
         );
     }
 
@@ -459,7 +609,11 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     @Override
     public boolean isSurfaceAlreadyApplied(final ChunkAccess chunk) {
-        return chunk != null && this.surfaceAppliedChunks.remove(chunk);
+        if (chunk == null) {
+            return false;
+        }
+        return this.surfaceAppliedChunks.remove(chunk)
+            || (this.hybridCpuDelegate != null && this.hybridCpuDelegate.isSurfaceAlreadyApplied(chunk));
     }
 
     void markCarverApplied(final ChunkAccess chunk) {
@@ -939,6 +1093,203 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             totalLcaBytes += built.frameByteLength();
         }
         return new LcaWaveDispatchResult(dispatchStats, results, totalLcaBytes);
+    }
+
+    @Override
+    public void primeFreshChunkBiomes(
+        final ServerLevel level,
+        final ChunkGenerator generator,
+        final net.minecraft.world.level.@Nullable StructureManager structureManager,
+        final ChunkAccess chunk
+    ) {
+        if (this.closed.get() || !isGpuReady() || level == null || generator == null || chunk == null) {
+            return;
+        }
+        try {
+            if (generator instanceof NoiseBasedChunkGenerator nbGenerator
+                && nbGenerator.getBiomeSource() instanceof MultiNoiseBiomeSource
+                && !chunk.isUpgrading()) {
+                final ChunkPos pos = chunk.getPos();
+                final int minY = chunk.getMinY();
+                final int height = chunk.getHeight();
+                if (!SharedConstants.debugVoidTerrain(pos) && height > 0 && (height & 15) == 0) {
+                    final ParityMode mode = parityMode();
+                    if (!isGpuSurfaceActive(mode, GoldLeafConfig.get())) {
+                        final NoiseGeneratorSettings settings = nbGenerator.generatorSettings().value();
+                        final net.minecraft.world.level.levelgen.NoiseSettings clampedNs =
+                            settings.noiseSettings().clampToHeightAccessor(chunk);
+                        if (clampedNs.minY() == minY && clampedNs.height() == height) {
+                            final RandomState randomState = level.getChunkSource().randomState();
+                            final String dimId = level.dimension().identifier().toString();
+                            final String vanillaKey = dimId + ":" + randomState.seed()
+                                + ":" + System.identityHashCode(settings)
+                                + ":" + settings.hashCode()
+                                + ":" + mode.name() + ":vanilla_surface_u8_2pass";
+                            final CompletableFuture<@Nullable CompiledVanillaSurfaceKernel> kernelFut =
+                                this.routerVanillaSurfaceKernels.get(vanillaKey);
+                            final CompiledVanillaSurfaceKernel compiled =
+                                (kernelFut != null && kernelFut.isDone() && !kernelFut.isCompletedExceptionally())
+                                    ? kernelFut.getNow(null)
+                                    : null;
+                            if (compiled != null
+                                && compiled.hasLiveVramStageProgram()
+                                && compiled.vramStageProgram().hasBiomesHalo()
+                                && compiled.hasLiveBiomeHaloStage()
+                                && (!compiled.hasLiveCarverKernel() || compiled.hasLiveCarverMaskKernel())) {
+                                final PrimedBiomeKey primeKey = new PrimedBiomeKey(dimId, chunk.coordinateKey);
+                                if (this.primedBiomeCache.containsKey(primeKey) || this.primedTerrainCache.containsKey(primeKey)) {
+                                    return;
+                                }
+                                // Build exact Beardifier directly from chunk.getAllReferences() + STRUCTURE_STARTS
+                                // (avoiding WorldGenRegion's STRUCTURE_REFERENCES self-lookup guard before status promotion).
+                                final Beardifier beardifier = buildBeardifierFromChunkReferences(structureManager, chunk);
+                                if (beardifier == null) {
+                                    primeFreshChunkBiomes(level, chunk);
+                                    return;
+                                }
+                                final int minX = pos.getMinBlockX();
+                                final int minZ = pos.getMinBlockZ();
+                                final long seedSalt = randomState.seed() * 0x9E3779B97F4A7C15L;
+                                final var prelimSampler = randomState.getSampler(settings.noiseRouter().chunkSurfaceLevel());
+                                final float p00 = getOrSamplePrelimCorner(prelimSampler, seedSalt, minX, minZ);
+                                final float p10 = getOrSamplePrelimCorner(prelimSampler, seedSalt, minX + 16, minZ);
+                                final float p01 = getOrSamplePrelimCorner(prelimSampler, seedSalt, minX, minZ + 16);
+                                final float p11 = getOrSamplePrelimCorner(prelimSampler, seedSalt, minX + 16, minZ + 16);
+                                final CompletableFuture<@Nullable PrimedBiomePayload> biomeFuture = new CompletableFuture<>();
+                                final CompletableFuture<@Nullable PrimedFusedTerrainEntry> terrainFuture = new CompletableFuture<>();
+                                if (!this.primedBiomeCache.putIfAbsent(primeKey, biomeFuture)) {
+                                    return;
+                                }
+                                if (!this.primedTerrainCache.putIfAbsent(primeKey, terrainFuture)) {
+                                    this.primedBiomeCache.remove(primeKey);
+                                    biomeFuture.complete(null);
+                                    return;
+                                }
+                                final FusedPrimeRequest req = new FusedPrimeRequest(
+                                    level,
+                                    nbGenerator,
+                                    settings,
+                                    randomState,
+                                    pos,
+                                    minY,
+                                    height,
+                                    beardifier,
+                                    p00,
+                                    p10,
+                                    p01,
+                                    p11,
+                                    compiled,
+                                    biomeFuture,
+                                    terrainFuture
+                                );
+                                final WorldgenWaveCoalescer.WaveKey waveKey = new WorldgenWaveCoalescer.WaveKey(
+                                    dimId + "#fused",
+                                    System.identityHashCode(settings)
+                                );
+                                final CompletableFuture<Boolean> submitFut = this.fusedPrimeWaveCoalescer.submit(waveKey, req);
+                                submitFut.whenComplete((ok, err) -> {
+                                    if (err != null || !Boolean.TRUE.equals(ok)) {
+                                        biomeFuture.complete(null);
+                                        terrainFuture.complete(null);
+                                    }
+                                });
+                                this.biomePrimedSubmitted.increment();
+                                this.fusedPrimeSubmitted.increment();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (final Throwable ex) {
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("[GoldLeaf-OpenCL S-004] Failed fused BIOMES+TERRAIN GPU prime for fresh chunk {}; falling back to biome-only prime", chunk.getPos(), ex);
+        }
+        primeFreshChunkBiomes(level, chunk);
+    }
+
+    private static @Nullable Beardifier buildBeardifierFromChunkReferences(
+        final net.minecraft.world.level.@Nullable StructureManager structureManager,
+        final ChunkAccess chunk
+    ) {
+        final var allRefs = chunk.getAllReferences();
+        if (allRefs.isEmpty()) {
+            return Beardifier.EMPTY;
+        }
+        List<net.minecraft.world.level.levelgen.structure.StructureStart> structureStarts = null;
+        for (final var refEntry : allRefs.entrySet()) {
+            final var refs = refEntry.getValue();
+            if (refs.isEmpty()) {
+                continue;
+            }
+            final var structure = refEntry.getKey();
+            if (structure.terrainAdaptation() == net.minecraft.world.level.levelgen.structure.TerrainAdjustment.NONE) {
+                continue;
+            }
+            if (structureManager == null) {
+                return null;
+            }
+            if (structureStarts == null) {
+                structureStarts = new ArrayList<>();
+            }
+            structureManager.fillStartsForStructure(structure, refs, structureStarts::add);
+        }
+        if (structureStarts == null || structureStarts.isEmpty()) {
+            return Beardifier.EMPTY;
+        }
+        final ChunkPos chunkPos = chunk.getPos();
+        final int chunkStartBlockX = chunkPos.getMinBlockX();
+        final int chunkStartBlockZ = chunkPos.getMinBlockZ();
+        final List<Beardifier.Rigid> rigids = new ArrayList<>();
+        final List<net.minecraft.world.level.levelgen.structure.pools.JigsawJunction> junctions = new ArrayList<>();
+        net.minecraft.world.level.levelgen.structure.BoundingBox anyPieceBoundingBox = null;
+        for (final var start : structureStarts) {
+            final var terrainAdjustment = start.getStructure().terrainAdaptation();
+            for (final var piece : start.getPieces()) {
+                if (piece.isCloseToChunk(chunkPos, Beardifier.BEARD_KERNEL_RADIUS)) {
+                    if (piece instanceof net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece poolPiece) {
+                        if (poolPiece.getElement().getProjection()
+                            == net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool.Projection.RIGID) {
+                            rigids.add(new Beardifier.Rigid(
+                                poolPiece.getBoundingBox(),
+                                terrainAdjustment,
+                                poolPiece.getGroundLevelDelta()
+                            ));
+                            anyPieceBoundingBox = anyPieceBoundingBox == null
+                                ? piece.getBoundingBox()
+                                : net.minecraft.world.level.levelgen.structure.BoundingBox.encapsulating(anyPieceBoundingBox, piece.getBoundingBox());
+                        }
+                        for (final var junction : poolPiece.getJunctions()) {
+                            final int jx = junction.getSourceX();
+                            final int jz = junction.getSourceZ();
+                            if (jx > chunkStartBlockX - Beardifier.BEARD_KERNEL_RADIUS
+                                && jz > chunkStartBlockZ - Beardifier.BEARD_KERNEL_RADIUS
+                                && jx < chunkStartBlockX + 15 + Beardifier.BEARD_KERNEL_RADIUS
+                                && jz < chunkStartBlockZ + 15 + Beardifier.BEARD_KERNEL_RADIUS) {
+                                junctions.add(junction);
+                                final var jBox = new net.minecraft.world.level.levelgen.structure.BoundingBox(
+                                    new net.minecraft.core.BlockPos(jx, junction.getSourceGroundY(), jz)
+                                );
+                                anyPieceBoundingBox = anyPieceBoundingBox == null
+                                    ? jBox
+                                    : net.minecraft.world.level.levelgen.structure.BoundingBox.encapsulating(anyPieceBoundingBox, jBox);
+                            }
+                        }
+                    } else {
+                        rigids.add(new Beardifier.Rigid(piece.getBoundingBox(), terrainAdjustment, 0));
+                        anyPieceBoundingBox = anyPieceBoundingBox == null
+                            ? piece.getBoundingBox()
+                            : net.minecraft.world.level.levelgen.structure.BoundingBox.encapsulating(anyPieceBoundingBox, piece.getBoundingBox());
+                    }
+                }
+            }
+        }
+        if (anyPieceBoundingBox == null) {
+            return Beardifier.EMPTY;
+        }
+        return new Beardifier(List.copyOf(rigids), List.copyOf(junctions), anyPieceBoundingBox.inflatedBy(24));
     }
 
     @Override
@@ -1534,6 +1885,155 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             this.cpuFallbackChunks.increment();
             return CompletableFuture.completedFuture(Boolean.FALSE);
         }
+        final String dimIdForPrime = task.level().dimension().identifier().toString();
+        final PrimedBiomeKey terrainPrimeKey = new PrimedBiomeKey(dimIdForPrime, task.chunk().coordinateKey);
+        final CompletableFuture<@Nullable PrimedFusedTerrainEntry> primedTerrain = this.primedTerrainCache.remove(terrainPrimeKey);
+        if (primedTerrain != null) {
+            if (!task.chunk().isUpgrading() && task.blender().isEmpty()) {
+                if (primedTerrain.isDone()) {
+                    this.fusedPrimeTerrainHitsReady.increment();
+                    final PrimedFusedTerrainEntry entry;
+                    try {
+                        entry = primedTerrain.getNow(null);
+                    } catch (final Throwable ex) {
+                        if (ex instanceof Error err) {
+                            throw err;
+                        }
+                        LOGGER.warn("[GoldLeaf-OpenCL S-004] Primed fused terrain future failed for chunk {}; falling back to standard terrain path", task.chunk().getPos(), ex);
+                        return submitTerrainAsyncUncached(task);
+                    }
+                    if (entry != null
+                        && entry.handle.minY == task.volume().minBlockY()
+                        && entry.handle.sizeY == task.volume().sizeY()) {
+                        return CompletableFuture.completedFuture(applyPrimedFusedTerrainNow(task, entry));
+                    }
+                    if (entry != null) {
+                        entry.release();
+                    }
+                } else {
+                    this.fusedPrimeTerrainHitsInFlight.increment();
+                    try {
+                        return primedTerrain.handleAsync((entry, err) -> {
+                            if (err != null || entry == null) {
+                                if (err != null) {
+                                    LOGGER.warn("[GoldLeaf-OpenCL S-004] In-flight primed fused terrain failed for chunk {}; falling back to CPU", task.chunk().getPos(), err);
+                                }
+                                this.cpuFallbackChunks.increment();
+                                return Boolean.FALSE;
+                            }
+                            if (entry.handle.minY != task.volume().minBlockY()
+                                || entry.handle.sizeY != task.volume().sizeY()) {
+                                entry.release();
+                                this.cpuFallbackChunks.increment();
+                                return Boolean.FALSE;
+                            }
+                            return applyPrimedFusedTerrainNow(task, entry);
+                        }, this.hostApplyExecutor);
+                    } catch (final RejectedExecutionException ex) {
+                        primedTerrain.whenComplete((e, err) -> {
+                            if (e != null) {
+                                e.release();
+                            }
+                        });
+                        LOGGER.warn("[GoldLeaf-OpenCL S-004] hostApplyExecutor rejected primed fused terrain chunk {}; falling back to CPU", task.chunk().getPos(), ex);
+                        this.cpuFallbackChunks.increment();
+                        return CompletableFuture.completedFuture(Boolean.FALSE);
+                    }
+                }
+            } else {
+                primedTerrain.whenComplete((e, err) -> {
+                    if (e != null) {
+                        e.release();
+                    }
+                });
+            }
+        }
+        return submitTerrainAsyncUncached(task);
+    }
+
+    private CompletableFuture<Boolean> applyPrimedFusedTerrainAsync(
+        final TerrainTask task,
+        final PrimedFusedTerrainEntry entry
+    ) {
+        try {
+            return CompletableFuture.supplyAsync(() -> applyPrimedFusedTerrainNow(task, entry), this.hostApplyExecutor);
+        } catch (final RejectedExecutionException ex) {
+            entry.release();
+            LOGGER.warn("[GoldLeaf-OpenCL S-004] hostApplyExecutor rejected ready primed fused terrain chunk {}; falling back to CPU", task.chunk().getPos(), ex);
+            this.cpuFallbackChunks.increment();
+            return CompletableFuture.completedFuture(Boolean.FALSE);
+        }
+    }
+
+    private boolean applyPrimedFusedTerrainNow(
+        final TerrainTask task,
+        final PrimedFusedTerrainEntry entry
+    ) {
+        final long applyStart = System.nanoTime();
+        final PrimedFusedWaveHandle h = entry.handle;
+        final int batchIdx = entry.batchIdx;
+        try {
+            final ChunkAccess chunk = task.chunk();
+            final boolean surfaceComplete = (h.outChunkFlags[batchIdx] & 3) == 0;
+            final boolean carverOverflow = (h.outChunkFlags[batchIdx] & GpuCarverAquiferCompiler.FLAG_CARVER_EVENT_OVERFLOW) != 0;
+            final boolean carverComplete = h.useGpuCarver && surfaceComplete && entry.carverEligible && !carverOverflow;
+            final int carverEventCount = (h.outCarverCounts != null) ? h.outCarverCounts[batchIdx] : 0;
+            if (!surfaceComplete) {
+                this.surfaceSpecialFallbackChunks.increment();
+            }
+            if (h.useGpuCarver && carverOverflow) {
+                this.carverOverflowFallbackChunks.increment();
+            }
+            final int bottomSectionIndex = chunk.getSectionIndex(h.minY);
+            CompactVanillaSurfaceWritebackApplier.applyToChunk(
+                chunk, h.waveBuffer, batchIdx, bottomSectionIndex, h.sectionCount, h.palette, surfaceComplete && carverComplete
+            );
+            if (surfaceComplete) {
+                markSurfaceApplied(chunk);
+            }
+            if (h.useVramLight && h.outVramLightMeta2 != null
+                && surfaceComplete && (!h.useGpuCarver || carverComplete)) {
+                final int activeSecs = h.outVramLightMeta2[batchIdx * 2];
+                final boolean hasBlk = h.outVramLightMeta2[batchIdx * 2 + 1] != 0;
+                final io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight vramLight =
+                    h.waveBuffer.extractVramPrecomputedLight(batchIdx, h.sectionCount, activeSecs, hasBlk);
+                if (vramLight != null) {
+                    chunk.goldleaf$setVramPrecomputedLight(vramLight);
+                    this.vramLightAttachedChunks.increment();
+                }
+            }
+            if (carverEventCount > 0 && h.outCarverEvents != null) {
+                applyCarverPostEvents(
+                    task,
+                    chunk,
+                    h.minY,
+                    h.outCarverEvents,
+                    batchIdx * GpuCarverAquiferCompiler.MAX_CARVER_EVENTS,
+                    carverEventCount
+                );
+            }
+            if (carverComplete) {
+                markCarverApplied(chunk);
+                this.gpuCarvedChunks.increment();
+                if (h.useGpuFeatures) {
+                    chunk.goldleaf$markGpuFeaturesApplied();
+                }
+            }
+            this.totalHostApplyNanos.add(System.nanoTime() - applyStart);
+            return true;
+        } catch (final Throwable ex) {
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("[GoldLeaf-OpenCL S-004] Parallel primed fused hostApply failed for chunk {}; falling back to CPU", task.chunk().getPos(), ex);
+            this.cpuFallbackChunks.increment();
+            return false;
+        } finally {
+            entry.release();
+        }
+    }
+
+    private CompletableFuture<Boolean> submitTerrainAsyncUncached(final TerrainTask task) {
         final boolean hasBeardifier = task.beardifier() != null && task.beardifier() != Beardifier.EMPTY;
         final boolean useVanillaSurface = task.region() != null && !isGpuSurfaceActive(parityMode(), GoldLeafConfig.get());
         final CompiledVanillaSurfaceKernel vanillaSurface = useVanillaSurface
@@ -1563,7 +2063,8 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             getOrSamplePrelimCorner(prelimSampler, seedSalt, minX + 16, minZ);
             getOrSamplePrelimCorner(prelimSampler, seedSalt, minX, minZ + 16);
             getOrSamplePrelimCorner(prelimSampler, seedSalt, minX + 16, minZ + 16);
-            if (vanillaSurfaceReady) {
+            if (vanillaSurfaceReady
+                && !(vanillaSurface.hasLiveVramStageProgram() && vanillaSurface.vramStageProgram().hasBiomesHalo())) {
                 final int minY = task.volume().minBlockY();
                 final int secCnt = task.volume().sizeY() >>> 4;
                 packedHalo = packChunkBiomesHalo(
@@ -1636,6 +2137,40 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             this.cpuFallbackChunks.add(n);
             return results;
         }
+        // Hybrid Native-CPU + GPU dispatch (goldleaf-ADR-029 §2): route sparse exploration waves
+        // (< gpu-min-wave-size) or saturated spillover inline to Tier 1 Native CPU with clean GPU fallback.
+        if (this.hybridCpuDelegate != null) {
+            final HybridWorldgenDispatcher.DispatchDecision decision = HybridWorldgenDispatcher.decide(
+                HybridWorldgenDispatcher.Policy.fromConfig(),
+                n,
+                true,
+                false,
+                this.terrainWaveCoalescer.inFlightWaves() > 1,
+                true
+            );
+            if (decision.tier() == HybridWorldgenDispatcher.ExecutionTier.TIER_1_NATIVE_CPU) {
+                final List<TerrainTask> hybridTasks = new ArrayList<>(n);
+                for (int i = 0; i < n; i++) {
+                    hybridTasks.add(preparedBatch.get(i).task());
+                }
+                final WaveResult cpuRes = this.hybridCpuDelegate.accelerateTerrain(null, hybridTasks);
+                boolean allHandled = true;
+                for (int i = 0; i < n; i++) {
+                    if (!cpuRes.handled()[i]) {
+                        allHandled = false;
+                        break;
+                    }
+                }
+                if (allHandled) {
+                    this.hybridCpuTerrainChunks.add(n);
+                    final List<CompletableFuture<Boolean>> done = new ArrayList<>(n);
+                    for (int i = 0; i < n; i++) {
+                        done.add(CompletableFuture.completedFuture(Boolean.TRUE));
+                    }
+                    return done;
+                }
+            }
+        }
         final TerrainTask first = preparedBatch.get(0).task();
         final ParityMode mode = parityMode();
         if (!isGpuSurfaceActive(mode, GoldLeafConfig.get()) && first.region() != null) {
@@ -1682,11 +2217,37 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 return dispatchVanillaSurfaceWaveBatchAsync(wrapped, vanillaSurface);
             }
         }
-        final CompiledDensityKernel compiled = getOrScheduleRouterKernel(first, mode);
+        final CompletableFuture<@Nullable CompiledDensityKernel> kernelFuture =
+            getOrScheduleRouterKernelFuture(first, mode);
+        if (!kernelFuture.isDone()) {
+            final GoldLeafConfig cfg = GoldLeafConfig.get();
+            final boolean requireAccel = cfg != null && cfg.worldgen != null && cfg.worldgen.requireAccelerator;
+            if (!requireAccel) {
+                this.cpuFallbackChunks.add(n);
+                return results;
+            }
+            return deferWaveUntilKernelReady(batch, kernelFuture, compiled ->
+                dispatchTerrainWaveBatchWithKernelAsync(batch, compiled)
+            );
+        }
+        final CompiledDensityKernel compiled = kernelFuture.getNow(null);
         if (compiled == null || !compiled.hasLiveGpuKernel()) {
             this.cpuFallbackChunks.add(n);
             return results;
         }
+        return dispatchTerrainWaveBatchWithKernelAsync(batch, compiled);
+    }
+
+    private List<CompletableFuture<Boolean>> dispatchTerrainWaveBatchWithKernelAsync(
+        final List<TerrainTask> batch,
+        final CompiledDensityKernel compiled
+    ) {
+        final int n = batch.size();
+        final List<CompletableFuture<Boolean>> results = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            results.add(CompletableFuture.completedFuture(Boolean.FALSE));
+        }
+        final TerrainTask first = batch.get(0);
 
         final NoiseGeneratorSettings settings = first.settings();
         final DensityVolume firstVol = first.volume();
@@ -1823,11 +2384,37 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             results.add(CompletableFuture.completedFuture(Boolean.FALSE));
         }
         final TerrainTask first = batch.get(0);
-        final CompiledDensityKernel compiled = getOrScheduleRouterSurfaceKernel(first, mode);
+        final CompletableFuture<@Nullable CompiledDensityKernel> kernelFuture =
+            getOrScheduleRouterSurfaceKernelFuture(first, mode);
+        if (!kernelFuture.isDone()) {
+            final GoldLeafConfig cfg = GoldLeafConfig.get();
+            final boolean requireAccel = cfg != null && cfg.worldgen != null && cfg.worldgen.requireAccelerator;
+            if (!requireAccel) {
+                this.cpuFallbackChunks.add(n);
+                return results;
+            }
+            return deferWaveUntilKernelReady(batch, kernelFuture, compiled ->
+                dispatchTerrainSurfaceWaveBatchWithKernelAsync(batch, compiled)
+            );
+        }
+        final CompiledDensityKernel compiled = kernelFuture.getNow(null);
         if (compiled == null || !compiled.hasLiveGpuKernel()) {
             this.cpuFallbackChunks.add(n);
             return results;
         }
+        return dispatchTerrainSurfaceWaveBatchWithKernelAsync(batch, compiled);
+    }
+
+    private List<CompletableFuture<Boolean>> dispatchTerrainSurfaceWaveBatchWithKernelAsync(
+        final List<TerrainTask> batch,
+        final CompiledDensityKernel compiled
+    ) {
+        final int n = batch.size();
+        final List<CompletableFuture<Boolean>> results = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            results.add(CompletableFuture.completedFuture(Boolean.FALSE));
+        }
+        final TerrainTask first = batch.get(0);
 
         final NoiseGeneratorSettings settings = first.settings();
         final DensityVolume firstVol = first.volume();
@@ -1967,14 +2554,81 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         }
     }
 
-    private @Nullable CompiledDensityKernel getOrScheduleRouterSurfaceKernel(
+    private List<CompletableFuture<Boolean>> deferWaveUntilKernelReady(
+        final List<TerrainTask> batch,
+        final CompletableFuture<@Nullable CompiledDensityKernel> kernelFuture,
+        final java.util.function.Function<CompiledDensityKernel, List<CompletableFuture<Boolean>>> dispatcher
+    ) {
+        final int n = batch.size();
+        final List<CompletableFuture<Boolean>> deferred = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            deferred.add(new CompletableFuture<>());
+        }
+        kernelFuture.whenCompleteAsync((compiled, err) -> {
+            if (err != null || compiled == null || !compiled.hasLiveGpuKernel()) {
+                this.cpuFallbackChunks.add(n);
+                for (final CompletableFuture<Boolean> f : deferred) {
+                    f.complete(Boolean.FALSE);
+                }
+                return;
+            }
+            final List<CompletableFuture<Boolean>> dispatched;
+            try {
+                dispatched = dispatcher.apply(compiled);
+            } catch (final RuntimeException ex) {
+                LOGGER.warn(
+                    "[GoldLeaf-OpenCL S-004] Deferred GPU terrain wave dispatch failed for {} chunks; falling back to CPU",
+                    n,
+                    ex
+                );
+                this.cpuFallbackChunks.add(n);
+                for (final CompletableFuture<Boolean> f : deferred) {
+                    f.complete(Boolean.FALSE);
+                }
+                return;
+            }
+            for (int i = 0; i < n; i++) {
+                final CompletableFuture<Boolean> target = deferred.get(i);
+                final CompletableFuture<Boolean> source = i < dispatched.size() ? dispatched.get(i) : null;
+                if (source == null) {
+                    target.complete(Boolean.FALSE);
+                } else {
+                    source.whenComplete((val, dispatchErr) -> {
+                        if (dispatchErr != null) {
+                            LOGGER.warn(
+                                "[GoldLeaf-OpenCL S-004] Deferred GPU chunk future failed; falling back to CPU",
+                                dispatchErr
+                            );
+                            target.complete(Boolean.FALSE);
+                        } else {
+                            target.complete(Boolean.TRUE.equals(val));
+                        }
+                    });
+                }
+            }
+        }, this.waveDispatchExecutor).exceptionally(ex -> {
+            LOGGER.warn(
+                "[GoldLeaf-OpenCL S-004] Deferred GPU terrain wave scheduling failed for {} chunks; falling back to CPU",
+                n,
+                ex
+            );
+            this.cpuFallbackChunks.add(n);
+            for (final CompletableFuture<Boolean> f : deferred) {
+                f.complete(Boolean.FALSE);
+            }
+            return null;
+        });
+        return deferred;
+    }
+
+    private CompletableFuture<@Nullable CompiledDensityKernel> getOrScheduleRouterSurfaceKernelFuture(
         final TerrainTask sampleTask,
         final ParityMode mode
     ) {
         final String dimId = sampleTask.level().dimension().identifier().toString();
         final String routerKey = dimId + ":" + sampleTask.level().getSeed()
             + ":" + System.identityHashCode(sampleTask.noiseRouter()) + ":" + mode.name() + ":surface4bit";
-        final CompletableFuture<@Nullable CompiledDensityKernel> future = this.routerSurfaceFillKernels.computeIfAbsent(
+        return this.routerSurfaceFillKernels.computeIfAbsent(
             routerKey,
             ignored -> CompletableFuture.supplyAsync(() -> {
                 final String moduleName = "goldleaf_" + dimId.replace(':', '_').replace('/', '_') + "_surface";
@@ -1993,22 +2647,16 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 return null;
             })
         );
-        final GoldLeafConfig cfg = GoldLeafConfig.get();
-        final boolean requireAccel = cfg != null && cfg.worldgen != null && cfg.worldgen.requireAccelerator;
-        if (!future.isDone() && !requireAccel) {
-            return null;
-        }
-        return future.join();
     }
 
-    private @Nullable CompiledDensityKernel getOrScheduleRouterKernel(
+    private CompletableFuture<@Nullable CompiledDensityKernel> getOrScheduleRouterKernelFuture(
         final TerrainTask sampleTask,
         final ParityMode mode
     ) {
         final String dimId = sampleTask.level().dimension().identifier().toString();
         final String routerKey = dimId + ":" + sampleTask.level().getSeed()
             + ":" + System.identityHashCode(sampleTask.noiseRouter()) + ":" + mode.name();
-        final CompletableFuture<@Nullable CompiledDensityKernel> future = this.routerSectionFillKernels.computeIfAbsent(
+        return this.routerSectionFillKernels.computeIfAbsent(
             routerKey,
             ignored -> CompletableFuture.supplyAsync(() -> {
                 final long startNs = System.nanoTime();
@@ -2074,12 +2722,6 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 return null;
             })
         );
-        final GoldLeafConfig cfg = GoldLeafConfig.get();
-        final boolean requireAccel = cfg != null && cfg.worldgen != null && cfg.worldgen.requireAccelerator;
-        if (!future.isDone() && !requireAccel) {
-            return null;
-        }
-        return future.join();
     }
 
     private String formatVramStageTimingsSummary() {
@@ -2110,8 +2752,13 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final long accel = this.gpuAcceleratedChunks.sum();
         final long fallback = this.cpuFallbackChunks.sum();
         final double avgWave = waves == 0L ? 0.0 : (double) accel / (double) waves;
+        final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena activeArena =
+            dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
+        final long dmaBytes = activeArena.totalDmaBytesTransferred();
+        final long rawBytes = activeArena.totalUncompactedSlotBytes();
+        final double dmaRatio = dmaBytes > 0L ? ((double) rawBytes / (double) dmaBytes) : 0.0;
         LOGGER.info(
-            "[GoldLeaf-OpenCL] Telemetry ({}): waves={}, gpuChunks={}, cpuFallback={}, surfSpecialFallback={}, gpuCarved={}, carverOverflow={}, avgChunksPerWave={}, gpuKernel={}ms, readback={}ms, hostApply={}ms, biomePrime=[sub={}, hitReady={}, hitInFlight={}, evict={}], oreBatches={}, oreVeins={}, oreVoxels={}, oreKern={}ms, oreRead={}ms, oreOverflow={}, oreProf=[{}], light=[{}, vramLightAttached={}], vramStages=[{}]",
+            "[GoldLeaf-OpenCL] Telemetry ({}): waves={}, gpuChunks={}, cpuFallback={}, surfSpecialFallback={}, gpuCarved={}, carverOverflow={}, avgChunksPerWave={}, gpuKernel={}ms, readback={}ms, hostApply={}ms, zeroCopyDma=[dmaMiB={}, rawMiB={}, ratio={}x, activatedSec={}, slabsAlloc={}, slabsRecycled={}, livePinnedMiB={}], biomePrime=[sub={}, hitReady={}, hitInFlight={}, evict={}], fusedPrime=[sub={}, hitReady={}, hitInFlight={}, evict={}], oreBatches={}, oreVeins={}, oreVoxels={}, oreKern={}ms, oreRead={}ms, oreOverflow={}, oreProf=[{}], light=[{}, vramLightAttached={}], vramStages=[{}]",
             phase,
             waves,
             accel,
@@ -2123,10 +2770,21 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             String.format(Locale.ROOT, "%.2f", this.totalGpuKernelNanos.sum() / 1_000_000.0),
             String.format(Locale.ROOT, "%.2f", this.totalReadbackNanos.sum() / 1_000_000.0),
             String.format(Locale.ROOT, "%.2f", this.totalHostApplyNanos.sum() / 1_000_000.0),
+            String.format(Locale.ROOT, "%.2f", dmaBytes / (1024.0 * 1024.0)),
+            String.format(Locale.ROOT, "%.2f", rawBytes / (1024.0 * 1024.0)),
+            String.format(Locale.ROOT, "%.2f", dmaRatio),
+            activeArena.totalZeroCopySectionsActivated(),
+            activeArena.totalSlabsAllocated(),
+            activeArena.totalSlabsRecycled(),
+            String.format(Locale.ROOT, "%.2f", activeArena.livePinnedBytes() / (1024.0 * 1024.0)),
             this.biomePrimedSubmitted.sum(),
             this.biomePrimedHitsReady.sum(),
             this.biomePrimedHitsInFlight.sum(),
             this.primedBiomeCache.evictedCount(),
+            this.fusedPrimeSubmitted.sum(),
+            this.fusedPrimeTerrainHitsReady.sum(),
+            this.fusedPrimeTerrainHitsInFlight.sum(),
+            this.primedTerrainCache.evictedCount(),
             this.orePlacementEngine.gpuBatches(),
             this.orePlacementEngine.gpuVeins(),
             this.orePlacementEngine.gpuVoxels(),
@@ -2145,6 +2803,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         if (this.closed.compareAndSet(false, true)) {
             this.terrainWaveCoalescer.close();
             this.biomeWaveCoalescer.close();
+            this.fusedPrimeWaveCoalescer.close();
             if (this.gpuAcceleratedChunks.sum() > 0L || this.cpuFallbackChunks.sum() > 0L) {
                 logTelemetrySummary("shutdown");
             }
@@ -2163,6 +2822,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             this.routerBiomeKernels.clear();
             this.routerBiomeRTreeKernels.clear();
             this.primedBiomeCache.clear();
+            this.primedTerrainCache.clear();
             this.prelimCornerCache.clear();
             this.surfaceAppliedChunks.clear();
             this.carverAppliedChunks.clear();
@@ -2177,6 +2837,9 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 this.compilerExecutor.awaitTermination(250, TimeUnit.MILLISECONDS);
             } catch (final InterruptedException ie) {
                 Thread.currentThread().interrupt();
+            }
+            if (this.hybridCpuDelegate != null) {
+                this.hybridCpuDelegate.close();
             }
             this.lightEngine.close();
             this.orePlacementEngine.close();
@@ -2418,17 +3081,20 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                     return null;
                 }
                 final net.minecraft.world.level.block.state.BlockState[] wgPalette = lowered.blockPalette();
-                final String[] canonicalWgPalette = new String[wgPalette.length];
+                final dev.leafcraft.goldleaf.storage.GoldLeafPrioritizedLcaDictionary prioDict =
+                    dev.leafcraft.goldleaf.storage.GoldLeafPrioritizedLcaDictionary.get();
                 final int[] dmaDictIds = new int[256];
                 java.util.Arrays.fill(dmaDictIds, -1);
                 for (int i = 0; i < wgPalette.length; i++) {
-                    canonicalWgPalette[i] = dev.leafcraft.goldleaf.storage.LcaDirectSectionSerializer.canonicalBlockStateString(wgPalette[i]);
+                    final net.minecraft.world.level.block.state.BlockState state = wgPalette[i];
+                    final int dictId = prioDict.getOrRegisterBlockDictId(
+                        net.minecraft.world.level.block.Block.getId(state),
+                        state
+                    );
                     if (i < dmaDictIds.length) {
-                        dmaDictIds[i] = i;
+                        dmaDictIds[i] = dictId;
                     }
                 }
-                dev.leafcraft.goldleaf.storage.LcaResidencyManager.global()
-                    .registerWorldgenBlockDictionary(dimId, canonicalWgPalette);
                 final int dictUploadErr = compiledPack.gpuKernel().uploadBlockDictLut(dmaDictIds);
                 if (dictUploadErr != 0) {
                     LOGGER.warn(
@@ -2474,6 +3140,56 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                     );
                     return null;
                 }
+                GpuBiomeRTree.FlattenedRTree flattenedBiomes = null;
+                OpenClBackendEmitter.DensityVolumeProgram sharedClimate6Prog = null;
+                CompiledDensityKernel compiledBiomeHalo = null;
+                net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>[] rtreeBiomePalette = null;
+                if (sampleTask.generator().getBiomeSource() instanceof MultiNoiseBiomeSource multiNoise) {
+                    final GpuBiomeRTree.FlattenedRTree candFlat = GpuBiomeRTree.flatten(multiNoise);
+                    if (candFlat != null && candFlat.nodeCount() <= MAX_GPU_RTREE_NODES) {
+                        flattenedBiomes = candFlat;
+                        final NoiseRouter router = sampleTask.settings().noiseRouter();
+                        final List<DensityFunction> climate6 = List.of(
+                            router.temperature(),
+                            router.vegetation(),
+                            router.continents(),
+                            router.erosion(),
+                            router.depth(),
+                            router.ridges()
+                        );
+                        sharedClimate6Prog = lowerFusedBiomeClimateProgram(
+                            climate6,
+                            sampleTask.randomState().paper$compileContext(),
+                            baseName + "cm_biome_",
+                            mode
+                        );
+                        if (sharedClimate6Prog != null) {
+                            final net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>[] pal = flattenedBiomes.biomePalette();
+                            final byte[] rtreeToSurfMap = new byte[pal.length];
+                            for (int bi = 0; bi < pal.length; bi++) {
+                                rtreeToSurfMap[bi] = lowered.mapBiomeByte(pal[bi]);
+                            }
+                            final GpuBiomeRTree.FusedBiomeRTreeProgram haloProg = GpuBiomeRTree.buildFusedHaloProgram(
+                                sharedClimate6Prog,
+                                flattenedBiomes,
+                                rtreeToSurfMap
+                            );
+                            if (haloProg != null) {
+                                final CompiledDensityKernel candidateHalo = compileProgramBlocking(haloProg.program(), mode);
+                                if (candidateHalo.hasLiveGpuKernel()) {
+                                    compiledBiomeHalo = candidateHalo;
+                                    rtreeBiomePalette = pal;
+                                } else {
+                                    LOGGER.warn(
+                                        "[GoldLeaf-OpenCL S-004] Vanilla-exact GPU Stage 0 BIOMES_HALO clBuildProgram failed for '{}' (falling back to CPU halo pack): {}",
+                                        dimId,
+                                        GoldLeafOpenClBridge.lastBuildLog()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 CompiledDensityKernel compiledCarverMask = null;
                 boolean perBiomeCarverMask = false;
                 if (compiledCarver != null && gpuCarverMaskOpt) {
@@ -2485,47 +3201,26 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                             wgCtx,
                             baseName
                         );
-                    } else if (uniformCarvers == null
-                            && sampleTask.generator().getBiomeSource() instanceof MultiNoiseBiomeSource multiNoise) {
-                        final GpuBiomeRTree.FlattenedRTree flattened = GpuBiomeRTree.flatten(multiNoise);
-                        if (flattened != null && flattened.nodeCount() <= MAX_GPU_RTREE_NODES) {
-                            final NoiseRouter router = sampleTask.settings().noiseRouter();
-                            final List<DensityFunction> climate6 = List.of(
-                                router.temperature(),
-                                router.vegetation(),
-                                router.continents(),
-                                router.erosion(),
-                                router.depth(),
-                                router.ridges()
+                    } else if (uniformCarvers == null && flattenedBiomes != null && sharedClimate6Prog != null) {
+                        final GpuBiomeRTree.FusedBiomeRTreeProgram fused = GpuBiomeRTree.buildFusedProgram(
+                            sharedClimate6Prog,
+                            flattenedBiomes
+                        );
+                        if (fused != null) {
+                            // MC 26.3: ChunkGenerator#getBiomeGenerationSettings is the sole public accessor for generationSettingsGetter (cf. BiomeFilter).
+                            @SuppressWarnings("deprecation")
+                            final java.util.function.Function<
+                                net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>,
+                                Iterable<net.minecraft.core.Holder<net.minecraft.world.level.levelgen.carver.WorldCarver>>
+                            > carverLookup = biome -> sampleTask.generator().getBiomeGenerationSettings(biome).getCarvers();
+                            maskProg = GpuCarverMaskCompiler.compilePerBiome(
+                                fused,
+                                carverLookup,
+                                sampleTask.level().getSeed(),
+                                wgCtx,
+                                baseName
                             );
-                            final OpenClBackendEmitter.DensityVolumeProgram climate6Prog = lowerFusedBiomeClimateProgram(
-                                climate6,
-                                sampleTask.randomState().paper$compileContext(),
-                                baseName + "cm_biome_",
-                                mode
-                            );
-                            if (climate6Prog != null) {
-                                final GpuBiomeRTree.FusedBiomeRTreeProgram fused = GpuBiomeRTree.buildFusedProgram(
-                                    climate6Prog,
-                                    flattened
-                                );
-                                if (fused != null) {
-                                    // MC 26.3: ChunkGenerator#getBiomeGenerationSettings is the sole public accessor for generationSettingsGetter (cf. BiomeFilter).
-                                    @SuppressWarnings("deprecation")
-                                    final java.util.function.Function<
-                                        net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>,
-                                        Iterable<net.minecraft.core.Holder<net.minecraft.world.level.levelgen.carver.WorldCarver>>
-                                    > carverLookup = biome -> sampleTask.generator().getBiomeGenerationSettings(biome).getCarvers();
-                                    maskProg = GpuCarverMaskCompiler.compilePerBiome(
-                                        fused,
-                                        carverLookup,
-                                        sampleTask.level().getSeed(),
-                                        wgCtx,
-                                        baseName
-                                    );
-                                    perBiomeCarverMask = maskProg != null;
-                                }
-                            }
+                            perBiomeCarverMask = maskProg != null;
                         }
                     }
                     if (maskProg != null) {
@@ -2583,6 +3278,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 }
                 final GoldLeafOpenClBridge.VramStageProgram vramStageProgram = buildVramStageProgram(
                     this.deviceIndex,
+                    compiledBiomeHalo,
                     compiledTerrain,
                     compiledSurface,
                     compiledPack,
@@ -2597,7 +3293,8 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 }
                 final double elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0;
                 LOGGER.info(
-                    "[GoldLeaf-OpenCL] Vanilla-exact GPU TERRAIN+SURFACE{}{}{}{}{} kernel ready for '{}' in {} ms (blocks={}, biomes={}, mode={}, macroNoise={}, vramStages={})",
+                    "[GoldLeaf-OpenCL] Vanilla-exact GPU {}TERRAIN+SURFACE{}{}{}{}{} kernel ready for '{}' in {} ms (blocks={}, biomes={}, mode={}, macroNoise={}, vramStages={})",
+                    compiledBiomeHalo != null ? "BIOMES_HALO+" : "",
                     compiledCarver != null ? "+CARVER" : "",
                     compiledCarverMask != null ? (perBiomeCarverMask ? "+MASK(per-biome)" : "+MASK") : "",
                     compiledFeaturePass != null ? "+FEATURES" : "",
@@ -2612,6 +3309,8 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                     vramStageProgram != null ? vramStageProgram.stageCount() : 0
                 );
                 return new CompiledVanillaSurfaceKernel(
+                    compiledBiomeHalo,
+                    rtreeBiomePalette,
                     compiledTerrain,
                     compiledSurface,
                     compiledPack,
@@ -2630,7 +3329,302 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         if (!future.isDone()) {
             return null;
         }
-        return future.join();
+        return future.getNow(null);
+    }
+
+    private List<Boolean> dispatchFusedPrimeWaveBatchAsync(final List<FusedPrimeRequest> batch) {
+        final int n = batch.size();
+        final List<Boolean> results = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            results.add(Boolean.FALSE);
+        }
+        if (n == 0 || !isGpuReady()) {
+            for (final FusedPrimeRequest req : batch) {
+                req.biomeFuture().complete(null);
+                req.terrainFuture().complete(null);
+            }
+            return results;
+        }
+        final FusedPrimeRequest first = batch.get(0);
+        final CompiledVanillaSurfaceKernel compiled = first.compiled();
+        if (!compiled.hasLiveVramStageProgram()
+            || !compiled.vramStageProgram().hasBiomesHalo()
+            || !compiled.hasLiveBiomeHaloStage()
+            || compiled.rtreeBiomePalette() == null) {
+            for (final FusedPrimeRequest req : batch) {
+                req.biomeFuture().complete(null);
+                req.terrainFuture().complete(null);
+            }
+            return results;
+        }
+        final int firstMinY = first.minY();
+        final int firstSizeY = first.height();
+        final int sectionCount = firstSizeY >>> 4;
+        final int qSizeY = sectionCount * 4;
+        final List<Integer> eligibleIndices = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            final FusedPrimeRequest req = batch.get(i);
+            if (req.minY() == firstMinY && req.height() == firstSizeY && req.compiled() == compiled) {
+                eligibleIndices.add(i);
+            } else {
+                req.biomeFuture().complete(null);
+                req.terrainFuture().complete(null);
+            }
+        }
+        if (eligibleIndices.isEmpty()) {
+            return results;
+        }
+
+        final int waveSize = eligibleIndices.size();
+        final VanillaWaveScratch scratch = VANILLA_WAVE_SCRATCH.get();
+        if (scratch.originsXyz4.length < waveSize * 4) {
+            scratch.originsXyz4 = new int[waveSize * 4];
+            scratch.prelimCorners4 = new float[waveSize * 4];
+            scratch.beardMeta2 = new int[waveSize * 2];
+            scratch.carverMeta = new int[waveSize];
+            scratch.chunkCarverMasks = new int[waveSize][];
+            scratch.carverEligible = new boolean[waveSize];
+            scratch.outChunkFlags = new byte[waveSize];
+            scratch.outCarverCounts = new int[waveSize];
+            scratch.outVramLightMeta2 = new int[waveSize * 2];
+        }
+        final int coreBytesPerChunk = 16 * qSizeY;
+        final int reqCoreBytes = waveSize * coreBytesPerChunk;
+        if (scratch.outCoreBiomes.length < reqCoreBytes) {
+            scratch.outCoreBiomes = new byte[reqCoreBytes];
+        }
+        final int[] originsXyz4 = scratch.originsXyz4;
+        final float[] prelimCorners4 = scratch.prelimCorners4;
+        final int[] beardMeta2 = scratch.beardMeta2;
+        final byte[] outCoreBiomes = scratch.outCoreBiomes;
+
+        int totalBeardItems = 0;
+        for (int b = 0; b < waveSize; b++) {
+            final Beardifier bf = batch.get(eligibleIndices.get(b)).beardifier();
+            if (bf != null && bf != Beardifier.EMPTY) {
+                totalBeardItems += bf.goldleaf$piecesArray().length + bf.goldleaf$junctionsArray().length;
+            }
+        }
+        final int reqBeardInts = Math.max(1, totalBeardItems) * 8;
+        if (scratch.beardItems8.length < reqBeardInts) {
+            scratch.beardItems8 = new int[reqBeardInts];
+        }
+        final int[] beardItems8 = scratch.beardItems8;
+        int beardCursor = 0;
+
+        final boolean useGpuCarver = compiled.hasLiveCarverKernel();
+        final boolean useGpuCarverMask = useGpuCarver && compiled.hasLiveCarverMaskKernel();
+        final boolean useGpuFeatures = useGpuCarver && compiled.hasLiveFeatureKernel();
+        final boolean useVramLight = compiled.vramStageProgram().hasVramLight();
+        final int wordsPerCol = (firstSizeY + 31) >>> 5;
+        final int[] carverMeta = useGpuCarver ? scratch.carverMeta : null;
+        final boolean[] carverEligible = new boolean[waveSize];
+
+        for (int b = 0; b < waveSize; b++) {
+            final FusedPrimeRequest req = batch.get(eligibleIndices.get(b));
+            final ChunkPos pos = req.pos();
+            originsXyz4[b * 4] = pos.getMinBlockX();
+            originsXyz4[b * 4 + 1] = firstMinY;
+            originsXyz4[b * 4 + 2] = pos.getMinBlockZ();
+            originsXyz4[b * 4 + 3] = 0;
+            prelimCorners4[b * 4] = req.prelim00();
+            prelimCorners4[b * 4 + 1] = req.prelim10();
+            prelimCorners4[b * 4 + 2] = req.prelim01();
+            prelimCorners4[b * 4 + 3] = req.prelim11();
+
+            if (useGpuCarverMask) {
+                if (!net.minecraft.SharedConstants.DEBUG_DISABLE_CARVERS
+                    && !net.minecraft.SharedConstants.debugVoidTerrain(pos)) {
+                    carverMeta[b] = -1;
+                    carverEligible[b] = true;
+                } else {
+                    carverMeta[b] = -2;
+                    carverEligible[b] = false;
+                }
+            } else if (useGpuCarver) {
+                carverMeta[b] = -2;
+                carverEligible[b] = false;
+            }
+
+            final Beardifier bf = req.beardifier();
+            final int startOff = beardCursor;
+            if (bf != null && bf != Beardifier.EMPTY) {
+                for (final Beardifier.Rigid r : bf.goldleaf$piecesArray()) {
+                    final int mode = switch (r.terrainAdjustment()) {
+                        case NONE -> 0;
+                        case BURY -> 1;
+                        case BEARD_THIN -> 2;
+                        case BEARD_BOX -> 3;
+                        case ENCAPSULATE -> 4;
+                    };
+                    if (mode == 0) {
+                        continue;
+                    }
+                    final var box = r.box();
+                    final int base = beardCursor * 8;
+                    beardItems8[base] = box.minX();
+                    beardItems8[base + 1] = box.minY();
+                    beardItems8[base + 2] = box.minZ();
+                    beardItems8[base + 3] = box.maxX();
+                    beardItems8[base + 4] = box.maxY();
+                    beardItems8[base + 5] = box.maxZ();
+                    beardItems8[base + 6] = box.minY() + r.groundLevelDelta();
+                    beardItems8[base + 7] = mode;
+                    beardCursor++;
+                }
+                for (final var j : bf.goldleaf$junctionsArray()) {
+                    final int base = beardCursor * 8;
+                    beardItems8[base] = j.getSourceX();
+                    beardItems8[base + 1] = j.getSourceGroundY();
+                    beardItems8[base + 2] = j.getSourceZ();
+                    beardItems8[base + 3] = 0;
+                    beardItems8[base + 4] = 0;
+                    beardItems8[base + 5] = 0;
+                    beardItems8[base + 6] = 0;
+                    beardItems8[base + 7] = 5;
+                    beardCursor++;
+                }
+            }
+            beardMeta2[b * 2] = startOff;
+            beardMeta2[b * 2 + 1] = beardCursor - startOff;
+        }
+
+        CompactVanillaSurfaceWritebackBuffer pooled = this.vanillaSurfaceBufferPool.pollFirst();
+        if (pooled == null) {
+            pooled = new CompactVanillaSurfaceWritebackBuffer(waveSize * sectionCount);
+        }
+        final CompactVanillaSurfaceWritebackBuffer waveBuffer = pooled;
+        // Per-wave output metadata arrays because PrimedFusedWaveHandle outlives this dispatch call until NOISE applies each chunk
+        final byte[] outChunkFlags = new byte[waveSize];
+        final int[] outCarverEvents = useGpuCarverMask ? new int[waveSize * GpuCarverAquiferCompiler.MAX_CARVER_EVENTS] : null;
+        final int[] outCarverCounts = useGpuCarverMask ? new int[waveSize] : null;
+        final int[] outVramLightMeta2 = useVramLight ? new int[waveSize * 2] : null;
+        final int seaLevel = first.settings().seaLevel();
+        final int deepFluidY = Math.min(seaLevel, -54);
+        final long biomeZoomSeed = net.minecraft.world.level.biome.BiomeManager.obfuscateSeed(first.level().getSeed());
+
+        if (!this.gpuCircuitBreaker.tryAcquireGpu()) {
+            this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
+            for (final int origIdx : eligibleIndices) {
+                final FusedPrimeRequest req = batch.get(origIdx);
+                req.biomeFuture().complete(null);
+                req.terrainFuture().complete(null);
+            }
+            return results;
+        }
+        final DispatchStats stats;
+        try {
+            waveBuffer.ensureCapacity(waveSize, sectionCount);
+            if (useVramLight) {
+                waveBuffer.ensureVramLightCapacity(waveSize, sectionCount);
+            }
+            final int worstCaseBytes = waveSize * sectionCount * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
+            final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena activeArena =
+                dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
+            final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
+                activeArena.checkoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
+            final long[] timings = new long[2];
+            try {
+                final int waveSlabOffset = activeSlab.bumpCursor();
+                final int waveSlabBudget = activeSlab.remaining();
+                final int[] outStreamBytes1 = new int[1];
+                final int err = compiled.vramStageProgram().executeCompactToActiveSlab(
+                    originsXyz4,
+                    null,
+                    prelimCorners4,
+                    beardMeta2,
+                    beardItems8,
+                    beardCursor,
+                    carverMeta,
+                    null,
+                    0,
+                    wordsPerCol,
+                    firstMinY + 1,
+                    firstMinY + firstSizeY - 1 - 7,
+                    waveSize,
+                    sectionCount,
+                    seaLevel,
+                    deepFluidY,
+                    firstMinY,
+                    biomeZoomSeed,
+                    activeSlab.buffer(),
+                    waveSlabOffset,
+                    waveSlabBudget,
+                    waveBuffer.streamIndexDirectBuffer(),
+                    outStreamBytes1,
+                    waveBuffer.metaDirectBuffer(),
+                    waveBuffer.heightmapsDirectBuffer(),
+                    outChunkFlags,
+                    outCarverEvents,
+                    outCarverCounts,
+                    useVramLight ? waveBuffer.vramSkyDirectBuffer() : null,
+                    useVramLight ? waveBuffer.vramBlkDirectBuffer() : null,
+                    useVramLight ? waveBuffer.vramLightFlagsDirectBuffer() : null,
+                    outVramLightMeta2,
+                    outCoreBiomes,
+                    timings
+                );
+                if (err != 0) {
+                    throw new IllegalStateException("OpenCL executeVramPipeline(fusedPrime) failed (err=" + err + ")");
+                }
+                final int actualStreamBytes = outStreamBytes1[0];
+                activeSlab.commitBytes(actualStreamBytes);
+                activeArena.recordWaveDmaTelemetry(actualStreamBytes, worstCaseBytes);
+                waveBuffer.bindActiveSlab(activeSlab, waveSlabOffset, actualStreamBytes);
+            } finally {
+                activeArena.returnWriterSlab(activeSlab);
+            }
+            waveBuffer.setGpuHeightmapsValid(true);
+            waveBuffer.setVramLightValid(useVramLight);
+            stats = new DispatchStats(timings[0], timings[1]);
+            this.gpuCircuitBreaker.recordSuccess();
+        } catch (final RuntimeException ex) {
+            waveBuffer.clearActiveSlab();
+            if (this.vanillaSurfaceBufferPool.size() < 32) {
+                this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
+            }
+            if (!this.gpuCircuitBreaker.recordFailure("fused-prime-wave", ex)) {
+                LOGGER.warn("[GoldLeaf-OpenCL S-004] Fused BIOMES+TERRAIN GPU prime wave failed for {} chunks; falling back cleanly", waveSize, ex);
+            }
+            for (final int origIdx : eligibleIndices) {
+                final FusedPrimeRequest req = batch.get(origIdx);
+                req.biomeFuture().complete(null);
+                req.terrainFuture().complete(null);
+            }
+            return results;
+        }
+
+        this.coalescedWaves.increment();
+        this.gpuAcceleratedChunks.add(waveSize);
+        this.totalGpuKernelNanos.add(stats.gpuKernelNanos());
+        this.totalReadbackNanos.add(stats.readbackNanos());
+
+        final net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>[] rtreePalette = compiled.rtreeBiomePalette();
+        final PrimedFusedWaveHandle waveHandle = new PrimedFusedWaveHandle(
+            waveBuffer,
+            compiled.surfaceProgram().blockPalette(),
+            firstMinY,
+            firstSizeY,
+            sectionCount,
+            useGpuCarver,
+            useGpuFeatures,
+            useVramLight,
+            outChunkFlags,
+            outCarverEvents,
+            outCarverCounts,
+            outVramLightMeta2,
+            waveSize
+        );
+        for (int b = 0; b < waveSize; b++) {
+            final int origIdx = eligibleIndices.get(b);
+            final FusedPrimeRequest req = batch.get(origIdx);
+            final int coreBase = b * coreBytesPerChunk;
+            final byte[] chunkCoreBiomes = Arrays.copyOfRange(outCoreBiomes, coreBase, coreBase + coreBytesPerChunk);
+            req.biomeFuture().complete(new RTreeBiomePayload(chunkCoreBiomes, qSizeY, rtreePalette));
+            req.terrainFuture().complete(new PrimedFusedTerrainEntry(waveHandle, b, carverEligible[b]));
+            results.set(origIdx, Boolean.TRUE);
+        }
+        return results;
     }
 
     private List<CompletableFuture<Boolean>> dispatchVanillaSurfaceWaveBatchAsync(
@@ -2701,6 +3695,8 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final long seedSalt = first.level().getSeed() * 0x9E3779B97F4A7C15L;
         final int minQy = firstMinY >> 2;
 
+        final boolean useVramStageProgramEarly = compiled.hasLiveVramStageProgram();
+        final boolean useStage0BiomeHalo = useVramStageProgramEarly && compiled.vramStageProgram().hasBiomesHalo();
         final boolean useGpuCarver = compiled.hasLiveCarverKernel();
         final boolean useGpuCarverMask = useGpuCarver && compiled.hasLiveCarverMaskKernel();
         final boolean useGpuFeatures = useGpuCarver && compiled.hasLiveFeatureKernel();
@@ -2795,15 +3791,17 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             beardMeta2[b * 2] = startOff;
             beardMeta2[b * 2 + 1] = beardCursor - startOff;
 
-            final int chunkHaloBase = b * haloPerChunk;
-            final byte[] prepacked = prep.packedBiomesHalo();
-            if (prepacked != null && prepacked.length == haloPerChunk) {
-                System.arraycopy(prepacked, 0, biomesHalo, chunkHaloBase, haloPerChunk);
-            } else {
-                final byte[] packed = packChunkBiomesHalo(
-                    task.chunk(), task.region(), surfProg, minBlockX, firstMinY, minBlockZ, sectionCount
-                );
-                System.arraycopy(packed, 0, biomesHalo, chunkHaloBase, haloPerChunk);
+            if (!useStage0BiomeHalo) {
+                final int chunkHaloBase = b * haloPerChunk;
+                final byte[] prepacked = prep.packedBiomesHalo();
+                if (prepacked != null && prepacked.length == haloPerChunk) {
+                    System.arraycopy(prepacked, 0, biomesHalo, chunkHaloBase, haloPerChunk);
+                } else {
+                    final byte[] packed = packChunkBiomesHalo(
+                        task.chunk(), task.region(), surfProg, minBlockX, firstMinY, minBlockZ, sectionCount
+                    );
+                    System.arraycopy(packed, 0, biomesHalo, chunkHaloBase, haloPerChunk);
+                }
             }
         }
 
@@ -2862,45 +3860,66 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 if (useVramLight) {
                     waveBuffer.ensureVramLightCapacity(waveSize, sectionCount);
                 }
+                final int worstCaseBytes = waveSize * sectionCount * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
+                final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena activeArena =
+                    dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
+                final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
+                    activeArena.checkoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
                 final long[] timings = new long[2];
-                final int err = compiled.vramStageProgram().execute(
-                    originsXyz4,
-                    biomesHalo,
-                    prelimCorners4,
-                    beardMeta2,
-                    beardItems8,
-                    beardCursor,
-                    carverMeta,
-                    carverMasksFlat,
-                    carvedChunkCount,
-                    wordsPerCol,
-                    firstMinY + 1,
-                    firstMinY + firstSizeY - 1 - 7,
-                    waveSize,
-                    sectionCount,
-                    seaLevel,
-                    deepFluidY,
-                    firstMinY,
-                    biomeZoomSeed,
-                    waveBuffer.voxelsDirectBuffer(),
-                    waveBuffer.metaDirectBuffer(),
-                    waveBuffer.heightmapsDirectBuffer(),
-                    outChunkFlags,
-                    outCarverEvents,
-                    outCarverCounts,
-                    useVramLight ? waveBuffer.vramSkyDirectBuffer() : null,
-                    useVramLight ? waveBuffer.vramBlkDirectBuffer() : null,
-                    useVramLight ? waveBuffer.vramLightFlagsDirectBuffer() : null,
-                    outVramLightMeta2,
-                    timings
-                );
-                if (err != 0) {
-                    throw new IllegalStateException("OpenCL executeVramPipeline failed (err=" + err + ")");
+                final int[] outStreamBytes1 = new int[1];
+                try {
+                    final int waveSlabOffset = activeSlab.bumpCursor();
+                    final int waveSlabBudget = activeSlab.remaining();
+                    final int err = compiled.vramStageProgram().executeCompactToActiveSlab(
+                        originsXyz4,
+                        useStage0BiomeHalo ? null : biomesHalo,
+                        prelimCorners4,
+                        beardMeta2,
+                        beardItems8,
+                        beardCursor,
+                        carverMeta,
+                        carverMasksFlat,
+                        carvedChunkCount,
+                        wordsPerCol,
+                        firstMinY + 1,
+                        firstMinY + firstSizeY - 1 - 7,
+                        waveSize,
+                        sectionCount,
+                        seaLevel,
+                        deepFluidY,
+                        firstMinY,
+                        biomeZoomSeed,
+                        activeSlab.buffer(),
+                        waveSlabOffset,
+                        waveSlabBudget,
+                        waveBuffer.streamIndexDirectBuffer(),
+                        outStreamBytes1,
+                        waveBuffer.metaDirectBuffer(),
+                        waveBuffer.heightmapsDirectBuffer(),
+                        outChunkFlags,
+                        outCarverEvents,
+                        outCarverCounts,
+                        useVramLight ? waveBuffer.vramSkyDirectBuffer() : null,
+                        useVramLight ? waveBuffer.vramBlkDirectBuffer() : null,
+                        useVramLight ? waveBuffer.vramLightFlagsDirectBuffer() : null,
+                        outVramLightMeta2,
+                        timings
+                    );
+                    if (err != 0) {
+                        throw new IllegalStateException("OpenCL executeVramPipeline(compact) failed (err=" + err + ")");
+                    }
+                    final int actualStreamBytes = outStreamBytes1[0];
+                    activeSlab.commitBytes(actualStreamBytes);
+                    activeArena.recordWaveDmaTelemetry(actualStreamBytes, worstCaseBytes);
+                    waveBuffer.bindActiveSlab(activeSlab, waveSlabOffset, actualStreamBytes);
+                } finally {
+                    activeArena.returnWriterSlab(activeSlab);
                 }
                 waveBuffer.setGpuHeightmapsValid(true);
                 waveBuffer.setVramLightValid(useVramLight);
                 stats = new DispatchStats(timings[0], timings[1]);
             } else {
+                waveBuffer.clearActiveSlab();
                 waveBuffer.setVramLightValid(false);
                 stats = executeVanillaSurfaceU8Batch(
                     compiled.terrainKernel(),
@@ -2935,6 +3954,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             }
             this.gpuCircuitBreaker.recordSuccess();
         } catch (final RuntimeException ex) {
+            waveBuffer.clearActiveSlab();
             this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
             if (!this.gpuCircuitBreaker.recordFailure("vanilla-surface-wave", ex)) {
                 LOGGER.warn("[GoldLeaf-OpenCL S-004] Vanilla-exact GPU surface wave dispatch failed for {} chunks; falling back to CPU", waveSize, ex);
@@ -3021,7 +4041,8 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                         chunkFuture.complete(Boolean.FALSE);
                     } finally {
                         if (remaining.decrementAndGet() == 0) {
-                            if (this.vanillaSurfaceBufferPool.size() < 6) {
+                            waveBuffer.clearActiveSlab();
+                            if (this.vanillaSurfaceBufferPool.size() < 32) {
                                 this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
                             }
                         }
@@ -3032,6 +4053,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 this.cpuFallbackChunks.increment();
                 chunkFuture.complete(Boolean.FALSE);
                 if (remaining.decrementAndGet() == 0) {
+                    waveBuffer.clearActiveSlab();
                     if (this.vanillaSurfaceBufferPool.size() < 4) {
                         this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
                     }
@@ -3178,6 +4200,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     private static GoldLeafOpenClBridge.@Nullable VramStageProgram buildVramStageProgram(
         final int deviceIndex,
+        final @Nullable CompiledDensityKernel biomeHaloKernel,
         final CompiledDensityKernel terrainKernel,
         final CompiledDensityKernel surfaceKernel,
         final CompiledDensityKernel packKernel,
@@ -3187,9 +4210,13 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final @Nullable CompiledDensityKernel featureKernel,
         final @Nullable CompiledDensityKernel vramLightKernel
     ) {
-        final int[] ops = new int[8];
-        final GoldLeafOpenClBridge.CompiledKernel[] kerns = new GoldLeafOpenClBridge.CompiledKernel[8];
+        final int[] ops = new int[9];
+        final GoldLeafOpenClBridge.CompiledKernel[] kerns = new GoldLeafOpenClBridge.CompiledKernel[9];
         int count = 0;
+        if (biomeHaloKernel != null && biomeHaloKernel.hasLiveGpuKernel()) {
+            ops[count] = GoldLeafOpenClBridge.STAGE_BIOMES_HALO_U8;
+            kerns[count++] = biomeHaloKernel.gpuKernel();
+        }
         ops[count] = GoldLeafOpenClBridge.STAGE_TERRAIN_FILL;
         kerns[count++] = terrainKernel.gpuKernel();
         if (hasAquifers && carverKernel != null && carverKernel.hasLiveGpuKernel()) {
@@ -3225,6 +4252,8 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     }
 
     public record CompiledVanillaSurfaceKernel(
+        @Nullable CompiledDensityKernel biomeHaloKernel,
+        net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> @Nullable [] rtreeBiomePalette,
         CompiledDensityKernel terrainKernel,
         CompiledDensityKernel surfaceKernel,
         CompiledDensityKernel packKernel,
@@ -3235,6 +4264,12 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         GoldLeafOpenClBridge.@Nullable VramStageProgram vramStageProgram,
         GpuVanillaSurfaceCompiler.CompiledVanillaSurfaceProgram surfaceProgram
     ) {
+        public boolean hasLiveBiomeHaloStage() {
+            return this.biomeHaloKernel != null
+                && this.biomeHaloKernel.hasLiveGpuKernel()
+                && this.rtreeBiomePalette != null;
+        }
+
         public boolean hasLiveCarverMaskKernel() {
             return this.carverMaskKernel != null && this.carverMaskKernel.hasLiveGpuKernel();
         }

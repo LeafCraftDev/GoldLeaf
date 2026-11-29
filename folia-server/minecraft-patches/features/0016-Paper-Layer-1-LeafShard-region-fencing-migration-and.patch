@@ -349,7 +349,7 @@ index 6b142ca35fbb5d15c1b7df72f61c9b3c8d559a5a..23af90ddb9b0ab20b24b0ae2db34b9f6
  
                      ThreadedRegionSection<R, S> neighbourSection = this.sections.get(neighbourKey);
 diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
-index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea9663c791 100644
+index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..1f751346848363c074836e78f9955e682a451d7a 100644
 --- a/io/papermc/paper/threadedregions/TickRegions.java
 +++ b/io/papermc/paper/threadedregions/TickRegions.java
 @@ -42,19 +42,9 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
@@ -404,7 +404,7 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea
      }
  
      @Override
-@@ -125,6 +128,10 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -125,6 +126,10 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
          scheduler.descheduleRegion(data.tickHandle);
          // old handle cannot be scheduled anymore, copy to a new handle
          data.tickHandle = data.tickHandle.copy();
@@ -415,7 +415,7 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea
      }
  
      @Override
-@@ -136,6 +143,10 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -136,6 +141,10 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
              profiler.profilerGroup.preMerge(from, into);
          }
          // Folia end - profiler
@@ -426,7 +426,7 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea
      }
  
      @Override
-@@ -147,6 +158,14 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -147,6 +156,14 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
              profiler.profilerGroup.preSplit(from, into);
          }
          // Folia end - profiler
@@ -441,7 +441,7 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea
      }
  
      public static final class TickRegionSectionData implements ThreadedRegionizer.ThreadedRegionSectionData {}
-@@ -205,6 +224,9 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -205,6 +222,9 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
          private final RegionStats regionStats;
  
          private final AtomicBoolean hasPackets = new AtomicBoolean(false);
@@ -451,7 +451,7 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea
  
          public volatile ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle profiler; // Folia - profiler
  
-@@ -216,7 +238,9 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -216,7 +236,9 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
          }
  
          public void setHasTasks() {
@@ -462,7 +462,7 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea
          }
  
          public void setHasPackets() {
-@@ -483,6 +507,20 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -483,6 +505,20 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
              final ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle profiler = io.papermc.paper.threadedregions.TickRegionScheduler.getProfiler(); // Folia - profiler
              profiler.startTick(); try { // Folia - profiler
              MinecraftServer.getServer().tickServer(startTime, scheduledEnd, TimeUnit.MILLISECONDS.toMillis(10L), this.region);
@@ -483,7 +483,7 @@ index a6ab9cb01f4f49f5f44b6ed324fa6d51139aabb6..01c03d75c7e9492bc731734eecaae4ea
              } finally { profiler.stopTick(); } // Folia - profiler
          }
  
-@@ -490,25 +528,33 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -490,25 +526,33 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
          protected void runRegionTasks(final BooleanSupplier canContinue) {
              final ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle profiler = io.papermc.paper.threadedregions.TickRegionScheduler.getProfiler(); // Folia start - profiler
              profiler.startInBetweenTick(); try { // Folia - profiler

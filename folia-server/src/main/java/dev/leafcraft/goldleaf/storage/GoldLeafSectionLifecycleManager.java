@@ -4,11 +4,17 @@ import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
 import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
 import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
+import dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter;
+import dev.leafcraft.goldleaf.compute.LcaModeAPackKernel;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import io.github.dailystruggle.anvil.LcaModeABlockSection;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,6 +49,8 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     private static final int MAX_PENDING_TASKS = 4096;
     private static final int SECTION_VOXELS = LcaSectionBacking.BULK_4096_CAPACITY;
     private static final long OUTER_RING_COLD_DEMOTE_DELAY_MS = 1_000L;
+    private static final long GPU_COALESCE_FLUSH_DELAY_MS = 50L;
+    private static final boolean BENCH_COMPACTION_TELEMETRY = Boolean.getBoolean("goldleaf.bench.compactionTelemetry");
 
     private static final GoldLeafSectionLifecycleManager GLOBAL = new GoldLeafSectionLifecycleManager();
 
@@ -52,8 +60,13 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     private final AtomicLong dirtyCompactions = new AtomicLong();
     private final AtomicLong hotMutableCompactions = new AtomicLong();
     private final AtomicLong generatedSectionsCompacted = new AtomicLong();
+    private final AtomicLong gpuBatchedCompactions = new AtomicLong();
+    private final AtomicLong gpuCompactionBatches = new AtomicLong();
     private final AtomicLong epochFenceAborts = new AtomicLong();
     private final AtomicLong entityChunksRefrozen = new AtomicLong();
+    private final Object gpuBatchLock = new Object();
+    private final List<PendingGpuCompaction> pendingGpuBatch = new ArrayList<>(64);
+    private @Nullable ScheduledFuture<?> pendingGpuFlushFuture;
 
     private GoldLeafSectionLifecycleManager() {
         this.worker = new ScheduledThreadPoolExecutor(1, runnable -> {
@@ -63,6 +76,18 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             return t;
         });
         this.worker.setRemoveOnCancelPolicy(true);
+        if (BENCH_COMPACTION_TELEMETRY) {
+            this.worker.scheduleAtFixedRate(
+                () -> LOGGER.info("[GoldLeaf-Compaction] {}", formatTelemetrySummary()),
+                10L,
+                10L,
+                TimeUnit.SECONDS
+            );
+            Runtime.getRuntime().addShutdownHook(new Thread(
+                () -> LOGGER.info("[GoldLeaf-Compaction-Final] {}", formatTelemetrySummary()),
+                "GoldLeaf-Compaction-Telemetry"
+            ));
+        }
     }
 
     public static GoldLeafSectionLifecycleManager global() {
@@ -106,8 +131,10 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                     if (cold.tryDemoteCleanToCold()) {
                         this.cleanDemotions.incrementAndGet();
                     }
+                } else if (cold instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap) {
+                    scheduleDirtyOffHeapModeACompaction(world, worldId, chunk, chunkX, chunkZ, section, offHeap, quietDelayMs);
                 } else if (cold instanceof GoldLeafModeABlockSectionBacking modeA) {
-                    scheduleDirtyModeACompaction(world, chunk, chunkX, chunkZ, section, modeA, quietDelayMs);
+                    scheduleDirtyModeACompaction(world, worldId, chunk, chunkX, chunkZ, section, modeA, quietDelayMs);
                 } else if (cold instanceof GoldLeafBlockSectionBacking gl) {
                     scheduleDirtyWarmCompaction(world, chunk, section, gl, quietDelayMs);
                 }
@@ -223,12 +250,33 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 if (!isChunkStillLoaded(world, chunkRef.get())) {
                     return;
                 }
+                final boolean useGpuBatch = isModeAFlatEnabled(cfg.storage) && isAutosaveGpuPackEnabled();
                 final List<EncodedSectionAttachment> encoded = new ArrayList<>(snapshots.size());
                 for (final SectionSnapshotTask task : snapshots) {
                     final LevelChunkSection sec = task.sectionRef.get();
                     if (sec == null || !isChunkStillLoaded(world, chunkRef.get()) || sec.paper$getSectionEpoch() != task.epoch) {
                         this.epochFenceAborts.incrementAndGet();
                         continue;
+                    }
+                    if (useGpuBatch) {
+                        final LcaModeAPackKernel.SectionInput input =
+                            AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(task.voxels);
+                        if (input != null) {
+                            enqueueForGpuBatch(new PendingGpuCompaction(
+                                new WeakReference<>(world),
+                                worldId,
+                                chunkX,
+                                chunkZ,
+                                chunkRef,
+                                task.sectionRef,
+                                task.epoch,
+                                null,
+                                true,
+                                CompactionKind.GENERATED,
+                                input
+                            ));
+                            continue;
+                        }
                     }
                     if (isModeAFlatEnabled(cfg.storage)) {
                         final GoldLeafModeABlockSectionBacking modeABacking =
@@ -335,8 +383,97 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         return this.entityChunksRefrozen.get();
     }
 
+    private void scheduleDirtyOffHeapModeACompaction(
+        final ServerLevel world,
+        final String worldId,
+        final LevelChunk chunk,
+        final int chunkX,
+        final int chunkZ,
+        final LevelChunkSection section,
+        final GoldLeafOffHeapModeABlockSectionBacking offHeap,
+        final long delayMs
+    ) {
+        if (!tryAcquireTaskSlot()) {
+            return;
+        }
+        final int observedEpoch = section.paper$getSectionEpoch();
+        final WeakReference<LevelChunk> chunkRef = new WeakReference<>(chunk);
+        final WeakReference<LevelChunkSection> sectionRef = new WeakReference<>(section);
+        final WeakReference<GoldLeafOffHeapModeABlockSectionBacking> offHeapRef = new WeakReference<>(offHeap);
+        this.worker.schedule(() -> {
+            try {
+                final LevelChunkSection sec = sectionRef.get();
+                final GoldLeafOffHeapModeABlockSectionBacking liveOffHeap = offHeapRef.get();
+                if (sec == null || liveOffHeap == null || !isChunkStillLoaded(world, chunkRef.get()) || sec.paper$getSectionEpoch() != observedEpoch) {
+                    this.epochFenceAborts.incrementAndGet();
+                    return;
+                }
+                final GoldLeafConfig liveCfg = GoldLeafConfig.get();
+                if (isAutosaveGpuPackEnabled() && isModeAFlatEnabled(liveCfg != null ? liveCfg.storage : null)) {
+                    final int[] voxels = liveOffHeap.snapshotDirtyMergedVoxels();
+                    if (voxels == null) {
+                        return;
+                    }
+                    final LcaModeAPackKernel.SectionInput input =
+                        AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(voxels);
+                    if (input != null) {
+                        final String targetWorld = liveOffHeap.worldId() != null ? liveOffHeap.worldId() : worldId;
+                        enqueueForGpuBatch(new PendingGpuCompaction(
+                            new WeakReference<>(world),
+                            targetWorld,
+                            chunkX,
+                            chunkZ,
+                            chunkRef,
+                            sectionRef,
+                            observedEpoch,
+                            new WeakReference<>(liveOffHeap),
+                            false,
+                            CompactionKind.DIRTY,
+                            input
+                        ));
+                        return;
+                    }
+                }
+                final GoldLeafModeABlockSectionBacking.CompactionResult result = liveOffHeap.compactDirtyOffThread();
+                if (result == null) {
+                    return;
+                }
+                ((ChunkSystemServerLevel) world).moonrise$getChunkTaskScheduler().scheduleChunkTask(
+                    chunkX,
+                    chunkZ,
+                    () -> {
+                        final LevelChunkSection attachSec = sectionRef.get();
+                        final LevelChunk attachChunk = chunkRef.get();
+                        if (attachSec == null
+                            || !isChunkStillLoaded(world, attachChunk)
+                            || attachSec.paper$getSectionEpoch() != observedEpoch
+                            || attachSec.getStates().paper$getColdBacking() != liveOffHeap) {
+                            this.epochFenceAborts.incrementAndGet();
+                            return;
+                        }
+                        if (result.compactedBacking() == null) {
+                            attachSec.getStates().paper$installUniform(result.uniformFallback());
+                        } else {
+                            attachSec.getStates().paper$attachColdBacking(result.compactedBacking(), result.uniformFallback());
+                        }
+                        this.dirtyCompactions.incrementAndGet();
+                    },
+                    Priority.LOW
+                );
+            } catch (final Throwable t) {
+                if (t instanceof Error err) {
+                    throw err;
+                }
+                LOGGER.warn("Off-tick off-heap Mode A section compaction failed for ({}, {})", chunkX, chunkZ, t);
+            } finally {
+                this.pendingTasks.decrementAndGet();
+            }
+        }, delayMs, TimeUnit.MILLISECONDS);
+    }
+
     private void scheduleDirtyModeACompaction(
         final ServerLevel world,
+        final String worldId,
         final LevelChunk chunk,
         final int chunkX,
         final int chunkZ,
@@ -358,6 +495,32 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 if (sec == null || liveModeA == null || !isChunkStillLoaded(world, chunkRef.get()) || sec.paper$getSectionEpoch() != observedEpoch) {
                     this.epochFenceAborts.incrementAndGet();
                     return;
+                }
+                final GoldLeafConfig liveCfg = GoldLeafConfig.get();
+                if (isAutosaveGpuPackEnabled() && isModeAFlatEnabled(liveCfg != null ? liveCfg.storage : null)) {
+                    final int[] voxels = liveModeA.snapshotDirtyMergedVoxels();
+                    if (voxels == null) {
+                        return;
+                    }
+                    final LcaModeAPackKernel.SectionInput input =
+                        AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(voxels);
+                    if (input != null) {
+                        final String targetWorld = liveModeA.worldId() != null ? liveModeA.worldId() : worldId;
+                        enqueueForGpuBatch(new PendingGpuCompaction(
+                            new WeakReference<>(world),
+                            targetWorld,
+                            chunkX,
+                            chunkZ,
+                            chunkRef,
+                            sectionRef,
+                            observedEpoch,
+                            new WeakReference<>(liveModeA),
+                            false,
+                            CompactionKind.DIRTY,
+                            input
+                        ));
+                        return;
+                    }
                 }
                 final GoldLeafModeABlockSectionBacking.CompactionResult result = liveModeA.compactDirtyOffThread();
                 if (result == null) {
@@ -426,6 +589,27 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                     voxels[i] = Block.getId(liveFlat.getByIndex(i));
                 }
                 final String targetWorld = liveFlat.worldId() != null ? liveFlat.worldId() : worldId;
+                final GoldLeafConfig liveCfg = GoldLeafConfig.get();
+                if (isAutosaveGpuPackEnabled() && isModeAFlatEnabled(liveCfg != null ? liveCfg.storage : null)) {
+                    final LcaModeAPackKernel.SectionInput input =
+                        AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(voxels);
+                    if (input != null) {
+                        enqueueForGpuBatch(new PendingGpuCompaction(
+                            new WeakReference<>(world),
+                            targetWorld,
+                            chunkX,
+                            chunkZ,
+                            chunkRef,
+                            sectionRef,
+                            observedEpoch,
+                            new WeakReference<>(liveFlat),
+                            false,
+                            CompactionKind.DIRTY,
+                            input
+                        ));
+                        return;
+                    }
+                }
                 final GoldLeafModeABlockSectionBacking compacted =
                     GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(voxels, targetWorld, Block::stateById, Block::getId);
                 final BlockState uniformFallback = compacted != null
@@ -555,6 +739,26 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                                     return;
                                 }
                                 final GoldLeafConfig liveCfg = GoldLeafConfig.get();
+                                if (isAutosaveGpuPackEnabled() && isModeAFlatEnabled(liveCfg != null ? liveCfg.storage : null)) {
+                                    final LcaModeAPackKernel.SectionInput input =
+                                        AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(voxels);
+                                    if (input != null) {
+                                        enqueueForGpuBatch(new PendingGpuCompaction(
+                                            new WeakReference<>(world),
+                                            worldId,
+                                            chunkX,
+                                            chunkZ,
+                                            chunkRef,
+                                            sectionRef,
+                                            observedEpoch,
+                                            null,
+                                            true,
+                                            CompactionKind.HOT_MUTABLE,
+                                            input
+                                        ));
+                                        return;
+                                    }
+                                }
                                 final ColdSectionBackingSpi<BlockState> toAttach;
                                 final BlockState uniformState;
                                 if (isModeAFlatEnabled(liveCfg != null ? liveCfg.storage : null)) {
@@ -760,6 +964,299 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
 
     public long epochFenceAborts() {
         return this.epochFenceAborts.get();
+    }
+
+    public long gpuBatchedCompactions() {
+        return this.gpuBatchedCompactions.get();
+    }
+
+    public long gpuCompactionBatches() {
+        return this.gpuCompactionBatches.get();
+    }
+
+    public String formatTelemetrySummary() {
+        return "cleanDemotions=" + this.cleanDemotions.get()
+            + " dirtyCompactions=" + this.dirtyCompactions.get()
+            + " hotMutableCompactions=" + this.hotMutableCompactions.get()
+            + " generatedSectionsCompacted=" + this.generatedSectionsCompacted.get()
+            + " gpuBatchedCompactions=" + this.gpuBatchedCompactions.get()
+            + " gpuCompactionBatches=" + this.gpuCompactionBatches.get()
+            + " epochFenceAborts=" + this.epochFenceAborts.get()
+            + " coordGpuPacked=" + AutosaveLcaModeAPackCoordinator.totalGpuPackedSections()
+            + " coordCpuFallback=" + AutosaveLcaModeAPackCoordinator.totalCpuFallbackSections()
+            + " coordMicroBatches=" + AutosaveLcaModeAPackCoordinator.totalMicroBatches();
+    }
+
+    private static boolean isAutosaveGpuPackEnabled() {
+        return AutosaveLcaModeAPackCoordinator.isGpuPackingActive();
+    }
+
+    /**
+     * Enqueues a 2..16-state Mode A section snapshot into the single-threaded cross-chunk GPU
+     * coalescing queue on {@code GoldLeaf-Section-Compactor} ({@code goldleaf-ADR-027} §3.1).
+     */
+    private void enqueueForGpuBatch(final PendingGpuCompaction item) {
+        final boolean flushNow;
+        synchronized (this.gpuBatchLock) {
+            this.pendingGpuBatch.add(item);
+            final int minSections = GoldLeafWorkloadArbiter.global().currentPolicy().autosaveLcaPackMinSections();
+            final int flushTarget = Math.min(LcaModeAPackKernel.MAX_SECTIONS_PER_MICRO_BATCH, Math.max(minSections, 32));
+            if (this.pendingGpuBatch.size() >= flushTarget) {
+                flushNow = true;
+            } else {
+                flushNow = false;
+                if (this.pendingGpuFlushFuture == null || this.pendingGpuFlushFuture.isDone()) {
+                    this.pendingGpuFlushFuture = this.worker.schedule(
+                        this::flushPendingGpuBatch,
+                        GPU_COALESCE_FLUSH_DELAY_MS,
+                        TimeUnit.MILLISECONDS
+                    );
+                }
+            }
+        }
+        if (flushNow) {
+            flushPendingGpuBatch();
+        }
+    }
+
+    private void flushPendingGpuBatch() {
+        final List<PendingGpuCompaction> drained;
+        synchronized (this.gpuBatchLock) {
+            final ScheduledFuture<?> scheduled = this.pendingGpuFlushFuture;
+            this.pendingGpuFlushFuture = null;
+            if (scheduled != null && !scheduled.isDone()) {
+                scheduled.cancel(false);
+            }
+            if (this.pendingGpuBatch.isEmpty()) {
+                return;
+            }
+            drained = new ArrayList<>(this.pendingGpuBatch);
+            this.pendingGpuBatch.clear();
+        }
+
+        final List<PendingGpuCompaction> liveItems = new ArrayList<>(drained.size());
+        final List<LcaModeAPackKernel.SectionInput> inputs = new ArrayList<>(drained.size());
+        for (final PendingGpuCompaction item : drained) {
+            final ServerLevel world = item.worldRef.get();
+            final LevelChunk chunk = item.chunkRef.get();
+            final LevelChunkSection sec = item.sectionRef.get();
+            if (world == null || sec == null || !isChunkStillLoaded(world, chunk) || sec.paper$getSectionEpoch() != item.observedEpoch) {
+                this.epochFenceAborts.incrementAndGet();
+                continue;
+            }
+            liveItems.add(item);
+            inputs.add(item.input);
+        }
+        if (liveItems.isEmpty()) {
+            return;
+        }
+
+        try {
+            final Map<ChunkAttachKey, List<GpuAttachEntry>> byChunk = new LinkedHashMap<>();
+            if (GoldLeafConfig.get().compute.arbiter.autosaveLcaPackDirectSlab) {
+                final AutosaveLcaModeAPackCoordinator.SlabBatchResult slabBatch =
+                    AutosaveLcaModeAPackCoordinator.packBatchToSlab(inputs, SectionPackSink.ATTACH_RAM);
+                if (slabBatch.gpuPackedCount() > 0) {
+                    this.gpuBatchedCompactions.addAndGet(slabBatch.gpuPackedCount());
+                }
+                if (slabBatch.microBatchDispatches() > 0) {
+                    this.gpuCompactionBatches.addAndGet(slabBatch.microBatchDispatches());
+                }
+                final List<AutosaveLcaModeAPackCoordinator.SlabSliceHandle> slices = slabBatch.slices();
+                for (int i = 0; i < liveItems.size(); i++) {
+                    final AutosaveLcaModeAPackCoordinator.SlabSliceHandle slice = slices.get(i);
+                    try {
+                        final PendingGpuCompaction item = liveItems.get(i);
+                        final ServerLevel world = item.worldRef.get();
+                        if (world == null) {
+                            this.epochFenceAborts.incrementAndGet();
+                            continue;
+                        }
+                        final ColdSectionBackingSpi<BlockState> backing;
+                        final BlockState uniformState;
+                        if (slice.isUniform() || !slice.hasOffHeapSlice()) {
+                            backing = null;
+                            uniformState = resolveUniformFallback(slice.uniformStateId() >= 0
+                                ? slice.uniformStateId()
+                                : item.input.paletteRuntimeIds()[0]);
+                        } else {
+                            final GoldLeafOffHeapModeABlockSectionBacking offHeap = slice.tryActivateOffHeap(item.worldId);
+                            backing = offHeap;
+                            uniformState = offHeap != null
+                                ? offHeap.uniformFallback()
+                                : resolveUniformFallback(item.input.paletteRuntimeIds()[0]);
+                        }
+                        final ChunkAttachKey key = new ChunkAttachKey(world, item.chunkX, item.chunkZ);
+                        byChunk.computeIfAbsent(key, ignored -> new ArrayList<>(4))
+                            .add(new GpuAttachEntry(
+                                item.chunkRef,
+                                item.sectionRef,
+                                item.observedEpoch,
+                                item.expectedColdBackingRef,
+                                item.expectedNullColdBacking,
+                                item.kind,
+                                backing,
+                                uniformState
+                            ));
+                    } finally {
+                        slice.releaseAttachPin();
+                    }
+                }
+            } else {
+                final AutosaveLcaModeAPackCoordinator.BatchResult batchResult =
+                    AutosaveLcaModeAPackCoordinator.packBatch(inputs);
+                if (batchResult.gpuPackedCount() > 0) {
+                    this.gpuBatchedCompactions.addAndGet(batchResult.gpuPackedCount());
+                }
+                if (batchResult.microBatchDispatches() > 0) {
+                    this.gpuCompactionBatches.addAndGet(batchResult.microBatchDispatches());
+                }
+                final List<LcaModeAPackKernel.DecodedSection> decoded = batchResult.sections();
+                for (int i = 0; i < liveItems.size(); i++) {
+                    final PendingGpuCompaction item = liveItems.get(i);
+                    final ServerLevel world = item.worldRef.get();
+                    if (world == null) {
+                        this.epochFenceAborts.incrementAndGet();
+                        continue;
+                    }
+                    final LcaModeAPackKernel.DecodedSection dec = decoded.get(i);
+                    final ColdSectionBackingSpi<BlockState> backing;
+                    final BlockState uniformState;
+                    if (dec.outMode() == LcaModeAPackKernel.OUT_MODE_UNIFORM || dec.modeASection() == null) {
+                        backing = null;
+                        uniformState = resolveUniformFallback(dec.uniformStateId() >= 0
+                            ? dec.uniformStateId()
+                            : item.input.paletteRuntimeIds()[0]);
+                    } else {
+                        final LcaModeABlockSection modeA = dec.modeASection();
+                        final GoldLeafModeABlockSectionBacking heapBacking = GoldLeafModeABlockSectionBacking.fromExtracted(
+                            modeA,
+                            item.worldId,
+                            Block::stateById,
+                            Block::getId
+                        );
+                        backing = heapBacking;
+                        uniformState = heapBacking != null
+                            ? heapBacking.uniformFallback()
+                            : resolveUniformFallback(item.input.paletteRuntimeIds()[0]);
+                    }
+                    final ChunkAttachKey key = new ChunkAttachKey(world, item.chunkX, item.chunkZ);
+                    byChunk.computeIfAbsent(key, ignored -> new ArrayList<>(4))
+                        .add(new GpuAttachEntry(
+                            item.chunkRef,
+                            item.sectionRef,
+                            item.observedEpoch,
+                            item.expectedColdBackingRef,
+                            item.expectedNullColdBacking,
+                            item.kind,
+                            backing,
+                            uniformState
+                        ));
+                }
+            }
+            for (final Map.Entry<ChunkAttachKey, List<GpuAttachEntry>> group : byChunk.entrySet()) {
+                final ChunkAttachKey key = group.getKey();
+                final List<GpuAttachEntry> entries = group.getValue();
+                ((ChunkSystemServerLevel) key.world).moonrise$getChunkTaskScheduler().scheduleChunkTask(
+                    key.chunkX,
+                    key.chunkZ,
+                    () -> attachGpuCompactedEntries(key.world, entries),
+                    Priority.LOW
+                );
+            }
+        } catch (final Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("[GoldLeaf-Arbiter S-004] Coalesced GPU background compaction batch failed ({} sections)", liveItems.size(), t);
+        }
+    }
+
+    private void attachGpuCompactedEntries(final ServerLevel world, final List<GpuAttachEntry> entries) {
+        for (final GpuAttachEntry entry : entries) {
+            final LevelChunk chunk = entry.chunkRef.get();
+            final LevelChunkSection sec = entry.sectionRef.get();
+            if (sec == null || !isChunkStillLoaded(world, chunk) || sec.paper$getSectionEpoch() != entry.observedEpoch) {
+                releaseAbortedBacking(entry.backing);
+                this.epochFenceAborts.incrementAndGet();
+                continue;
+            }
+            if (entry.kind == CompactionKind.GENERATED && chunk != null && chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                releaseAbortedBacking(entry.backing);
+                this.epochFenceAborts.incrementAndGet();
+                continue;
+            }
+            final PalettedContainer<BlockState> states = sec.getStates();
+            final ColdSectionBackingSpi<BlockState> currentCold = states.paper$getColdBacking();
+            if (entry.expectedNullColdBacking) {
+                if (currentCold != null) {
+                    releaseAbortedBacking(entry.backing);
+                    this.epochFenceAborts.incrementAndGet();
+                    continue;
+                }
+            } else {
+                final ColdSectionBackingSpi<BlockState> expected = entry.expectedColdBackingRef != null
+                    ? entry.expectedColdBackingRef.get()
+                    : null;
+                if (expected == null || currentCold != expected) {
+                    releaseAbortedBacking(entry.backing);
+                    this.epochFenceAborts.incrementAndGet();
+                    continue;
+                }
+            }
+            if (entry.backing == null) {
+                states.paper$installUniform(entry.uniformState);
+            } else {
+                states.paper$attachColdBacking(entry.backing, entry.uniformState);
+            }
+            switch (entry.kind) {
+                case DIRTY -> this.dirtyCompactions.incrementAndGet();
+                case HOT_MUTABLE -> this.hotMutableCompactions.incrementAndGet();
+                case GENERATED -> this.generatedSectionsCompacted.incrementAndGet();
+            }
+        }
+    }
+
+    private static void releaseAbortedBacking(final @Nullable ColdSectionBackingSpi<BlockState> backing) {
+        if (backing != null) {
+            backing.releaseSnapshotLease();
+        }
+    }
+
+    private enum CompactionKind {
+        DIRTY,
+        HOT_MUTABLE,
+        GENERATED
+    }
+
+    private record PendingGpuCompaction(
+        WeakReference<ServerLevel> worldRef,
+        String worldId,
+        int chunkX,
+        int chunkZ,
+        WeakReference<LevelChunk> chunkRef,
+        WeakReference<LevelChunkSection> sectionRef,
+        int observedEpoch,
+        @Nullable WeakReference<ColdSectionBackingSpi<BlockState>> expectedColdBackingRef,
+        boolean expectedNullColdBacking,
+        CompactionKind kind,
+        LcaModeAPackKernel.SectionInput input
+    ) {
+    }
+
+    private record ChunkAttachKey(ServerLevel world, int chunkX, int chunkZ) {
+    }
+
+    private record GpuAttachEntry(
+        WeakReference<LevelChunk> chunkRef,
+        WeakReference<LevelChunkSection> sectionRef,
+        int observedEpoch,
+        @Nullable WeakReference<ColdSectionBackingSpi<BlockState>> expectedColdBackingRef,
+        boolean expectedNullColdBacking,
+        CompactionKind kind,
+        @Nullable ColdSectionBackingSpi<BlockState> backing,
+        BlockState uniformState
+    ) {
     }
 
     private record SectionSnapshotTask(WeakReference<LevelChunkSection> sectionRef, int epoch, int[] voxels) {

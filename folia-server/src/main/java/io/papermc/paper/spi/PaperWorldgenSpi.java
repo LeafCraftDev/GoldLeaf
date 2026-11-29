@@ -238,6 +238,15 @@ public final class PaperWorldgenSpi {
         default void primeFreshChunkBiomes(final ServerLevel level, final ChunkAccess chunk) {
         }
 
+        default void primeFreshChunkBiomes(
+            final ServerLevel level,
+            final ChunkGenerator generator,
+            final @Nullable StructureManager structureManager,
+            final ChunkAccess chunk
+        ) {
+            primeFreshChunkBiomes(level, chunk);
+        }
+
         default void recordFreshChunkGenerated(final ServerLevel level, final ChunkAccess chunk) {
         }
 
@@ -414,6 +423,18 @@ public final class PaperWorldgenSpi {
         final Provider p = provider;
         if (p != null) {
             p.primeFreshChunkBiomes(level, chunk);
+        }
+    }
+
+    public static void primeFreshChunkBiomes(
+        final ServerLevel level,
+        final ChunkGenerator generator,
+        final @Nullable StructureManager structureManager,
+        final ChunkAccess chunk
+    ) {
+        final Provider p = provider;
+        if (p != null) {
+            p.primeFreshChunkBiomes(level, generator, structureManager, chunk);
         }
     }
 

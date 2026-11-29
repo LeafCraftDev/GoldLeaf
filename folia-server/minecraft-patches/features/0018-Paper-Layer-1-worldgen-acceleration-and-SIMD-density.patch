@@ -122,10 +122,10 @@ index d3d1831ff4fabd87d4b18da0b28a0d75d82dfbc7..220b6f9ed1fe296c981fe73ddcbf782b
 +    // GoldLeaf end - Wave 4 heightmap-guided skylight column propagator
  }
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 29ceeaff8ee2b9a6737a278e37fcef97ce308cd5..b100da2af7d487ab195a1290bf3cea2eb5731bcf 100644
+index 8c2d90b73e0fc4b66ac7f108ab3c6cdc08181826..3dd41f79b62af2eb0c0cbb6552a613984d459109 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
-@@ -2787,26 +2787,37 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2788,26 +2788,37 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @Override
      public void updatePOIOnBlockStateChange(final BlockPos pos, final BlockState oldState, final BlockState newState) {

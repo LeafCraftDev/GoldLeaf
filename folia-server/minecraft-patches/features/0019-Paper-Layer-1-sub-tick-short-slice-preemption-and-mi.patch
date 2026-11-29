@@ -128,10 +128,10 @@ index 6ecf91847d36fcb1f5a4ba7e114677ea5908b041..4261e4318c7c800b47fee4efbd278ec8
              } catch (final Throwable thr) {
                  this.scheduler.regionFailed(this, true, thr);
 diff --git a/io/papermc/paper/threadedregions/TickRegions.java b/io/papermc/paper/threadedregions/TickRegions.java
-index 01c03d75c7e9492bc731734eecaae4ea9663c791..486f9c21d6f3d58a4dbc1ac01d399a6e23622ad8 100644
+index 1f751346848363c074836e78f9955e682a451d7a..b1d6631c77070319a3e900d2c9a1c126d4068f93 100644
 --- a/io/papermc/paper/threadedregions/TickRegions.java
 +++ b/io/papermc/paper/threadedregions/TickRegions.java
-@@ -238,9 +238,9 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -236,9 +236,9 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
          }
  
          public void setHasTasks() {
@@ -143,7 +143,7 @@ index 01c03d75c7e9492bc731734eecaae4ea9663c791..486f9c21d6f3d58a4dbc1ac01d399a6e
          }
  
          public void setHasPackets() {
-@@ -307,7 +307,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -305,7 +305,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
              return this.holderManagerRegionData;
          }
  
@@ -152,7 +152,7 @@ index 01c03d75c7e9492bc731734eecaae4ea9663c791..486f9c21d6f3d58a4dbc1ac01d399a6e
              return (T)this.regionizedData.get(regionizedData);
          }
  
-@@ -528,7 +528,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
+@@ -526,7 +526,7 @@ public final class TickRegions implements ThreadedRegionizer.RegionCallbacks<Tic
          protected void runRegionTasks(final BooleanSupplier canContinue) {
              final ca.spottedleaf.leafprofiler.RegionizedProfiler.Handle profiler = io.papermc.paper.threadedregions.TickRegionScheduler.getProfiler(); // Folia start - profiler
              profiler.startInBetweenTick(); try { // Folia - profiler
@@ -193,7 +193,7 @@ index 08e957e5605561f00de81e20646e132bff42996f..34292310f71dc35609d8146a34b2d3b5
      public ScheduledTask run(final Plugin plugin, final World world, final int chunkX, final int chunkZ, final Consumer<ScheduledTask> task) {
          return this.runDelayed(plugin, world, chunkX, chunkZ, task, 1);
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index b100da2af7d487ab195a1290bf3cea2eb5731bcf..1b57ec4641cf9b6567eea37e104a9e75fdf3df9d 100644
+index 3dd41f79b62af2eb0c0cbb6552a613984d459109..30c5e1810cf4d3e3edb4e54cb45a3105cc1c2611 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -819,6 +819,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -301,7 +301,7 @@ index b100da2af7d487ab195a1290bf3cea2eb5731bcf..1b57ec4641cf9b6567eea37e104a9e75
  
          profiler.push("entityManagement");
          // Paper - rewrite chunk system
-@@ -1499,7 +1529,19 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1500,7 +1530,19 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          profiler.push(entity.typeHolder()::getRegisteredName);
          profiler.incrementCounter("tickNonPassenger");
          entity.commonTick();

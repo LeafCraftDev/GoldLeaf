@@ -69,7 +69,7 @@ public final class GpuLightEngine implements AutoCloseable {
     private final LongAdder totalReadbackNanos = new LongAdder();
     private final LongAdder totalPackNanos = new LongAdder();
 
-    private record PackedLightChunk(
+    static record PackedLightChunk(
         int activeSections,
         boolean hasBlockEmission,
         byte[] voxelInfo
@@ -471,7 +471,7 @@ public final class GpuLightEngine implements AutoCloseable {
      * exact CPU Starlight fallback.
      */
     @SuppressWarnings("unchecked")
-    private static @Nullable PackedLightChunk packChunkVoxels(final ChunkAccess chunk, final Boolean[] emptySections) {
+    static @Nullable PackedLightChunk packChunkVoxels(final ChunkAccess chunk, final Boolean[] emptySections) {
         final LevelChunkSection[] sections = chunk.getSections();
         int highestNonEmpty = -1;
         for (int s = sections.length - 1; s >= 0; s--) {

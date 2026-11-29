@@ -3,6 +3,7 @@ From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 21:14:00 -0600
 Subject: [PATCH] Configurable RegionFileStorage FD cache and idle eviction
 
+
 diff --git a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
 index 1ab7b121b788758a93189da690a78aabdf9e6178..cd8222ce6e8ee6ca20fddd0437019a0c98782b86 100644
 --- a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java

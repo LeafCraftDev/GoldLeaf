@@ -188,10 +188,10 @@ index ac095f59d9f17d8239d6493d1c1e3942139b039f..e7cc9e1d1eb5148903a9a578639b4a0e
              out.writeBytes(uncompressed);
          } else {
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 1b57ec4641cf9b6567eea37e104a9e75fdf3df9d..5c6148692f7c693ca6ef73de11387dabc70896bb 100644
+index 30c5e1810cf4d3e3edb4e54cb45a3105cc1c2611..870e5961e64b673d507dd4b352905dce494fb2d0 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
-@@ -1487,7 +1487,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1488,7 +1488,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          BlockState blockState = this.getBlockState(pos);
          FluidState fluidState = blockState.getFluidState();
          if (fluidState.is(type)) {
@@ -205,7 +205,7 @@ index 1b57ec4641cf9b6567eea37e104a9e75fdf3df9d..5c6148692f7c693ca6ef73de11387dab
          }
          // Paper start - rewrite chunk system
          if ((++this.tickedBlocksOrFluids & 7L) != 0L) {
-@@ -1500,7 +1505,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1501,7 +1506,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private void tickBlock(final BlockPos pos, final Block type) {
          BlockState state = this.getBlockState(pos);
          if (state.is(type)) {
@@ -342,7 +342,7 @@ index d9e84fe0fba7bea59f0074f114d25e8dd0001fa3..1a0e6d32451de293bf8538d941f1cfd8
      }
  
 diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-index 651b9e8a26febc584927bb5a9563e0ce89069bcf..330945ee0ada1183531491f6d984c8666751d834 100644
+index 74180db6fc6e99e4463f65131e8ac4063dc72a20..7ddc2aea7e9bd6ff6e68c79f1e4ff645c3903545 100644
 --- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 @@ -409,6 +409,7 @@ public class ServerGamePacketListenerImpl

@@ -1,8 +1,15 @@
 package dev.leafcraft.goldleaf.worldgen;
 
+import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import io.github.dailystruggle.bytecode.transpile.OpenClBackendEmitter;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.objects.Reference2LongMap;
+import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -651,9 +658,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         }
         if (veinCount < MIN_VEINS_FOR_GPU) {
             final long tFb = System.nanoTime();
-            for (int v = 0; v < veinCount; v++) {
-                runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
-            }
+            flushNativeCpuBatch(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, veinCount);
             this.profCpuFallbackNanos.add(System.nanoTime() - tFb);
             return;
         }
@@ -663,9 +668,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         }
         if (totalSpheres < MIN_SPHERES_FOR_GPU || this.closed.get()) {
             final long tFb = System.nanoTime();
-            for (int v = 0; v < veinCount; v++) {
-                runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
-            }
+            flushNativeCpuBatch(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, veinCount);
             this.profCpuFallbackNanos.add(System.nanoTime() - tFb);
             return;
         }
@@ -780,6 +783,230 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             }
         }
         this.profGpuApplyNanos.add(System.nanoTime() - tApply0);
+    }
+
+    /**
+     * Vanilla-exact Tier 1 native C11/FFM + zero-allocation CPU fast path for
+     * {@code GenerationStep.Decoration.UNDERGROUND_ORES} ({@code goldleaf-ADR-028}, {@code goldleaf-ADR-029}).
+     *
+     * <p>Reuses {@link CompiledOreTargets}, {@link CompiledOrePlacement}, heightmap probes, and cached
+     * {@code 3x3} region chunks, dispatching eligible ore veins to {@code gl_ore_rasterize_veins_batch}
+     * via non-critical FFM (with bit-exact zero-allocation Java fallback if native is disabled).</p>
+     */
+    public static boolean accelerateUndergroundOresNativeCpuStatic(
+        final WorldGenLevel level,
+        final ChunkGenerator generator,
+        final ChunkAccess centerChunk,
+        final WorldgenRandom random,
+        final long decorationSeed,
+        final Reference2LongMap<Holder<Feature>> configuredFeatureSeeds,
+        final boolean hasConfiguredFeatureSeeds,
+        final BlockPos origin,
+        final int stepIndex,
+        final List<PlacedFeature> stepFeatures,
+        final BitSet activeFeatureMask,
+        final FeaturePlacer placer
+    ) {
+        if (!(random.goldleaf$randomSource() instanceof XoroshiroRandomSource xoro)) {
+            return false;
+        }
+
+        final Scratch s = TL_SCRATCH.get();
+        final ChunkPos centerPos = centerChunk.getPos();
+        final int centerCx = centerPos.x();
+        final int centerCz = centerPos.z();
+        final int regionMinX = (centerCx - 1) << 4;
+        final int regionMinZ = (centerCz - 1) << 4;
+        final int minBuildY = level.getMinY();
+        final int maxBuildY = level.getMaxY();
+
+        final ChunkAccess[] placerChunks = placer.goldleaf$regionChunks();
+        final ChunkAccess[] regionChunks;
+        if (placerChunks != null && placerChunks.length == 9) {
+            regionChunks = placerChunks;
+        } else {
+            regionChunks = s.regionChunks;
+            for (int dz = -1; dz <= 1; dz++) {
+                final int rowBase = (dz + 1) * 3;
+                for (int dx = -1; dx <= 1; dx++) {
+                    regionChunks[rowBase + (dx + 1)] = (dx == 0 && dz == 0)
+                        ? centerChunk
+                        : level.getChunk(centerCx + dx, centerCz + dz);
+                }
+            }
+        }
+        final BitSet allBiomesMask = placer.goldleaf$allBiomesFeatureMask();
+        final PlacementContext sharedHeightCtx = new PlacementContext(level, generator, Optional.empty());
+
+        s.veinCount = 0;
+
+        for (int globalIdx = activeFeatureMask.nextSetBit(0);
+             globalIdx >= 0;
+             globalIdx = activeFeatureMask.nextSetBit(globalIdx + 1)) {
+            final PlacedFeature placed = stepFeatures.get(globalIdx);
+            final boolean allBiomesHaveFeature = allBiomesMask != null && allBiomesMask.get(globalIdx);
+            long featurePopSeed = decorationSeed;
+            if (hasConfiguredFeatureSeeds) {
+                final long cfgSeed = configuredFeatureSeeds.getLong(placed.feature());
+                if (cfgSeed != -1L) {
+                    featurePopSeed = random.setDecorationSeed(cfgSeed, origin.getX(), origin.getZ());
+                }
+            }
+            random.setFeatureSeed(featurePopSeed, globalIdx, stepIndex);
+
+            final Feature feat = placed.feature().value();
+            if (feat.getClass() == OreFeature.class) {
+                final OreFeature ore = (OreFeature) feat;
+                final float discard = ore.discardChanceOnAirExposure();
+                if ((discard <= 0.0F || discard >= 1.0F) && ore.size() > 0 && ore.size() <= 64 && isStaticTargetCacheSafe(ore)) {
+                    final CompiledOreTargets compiled = SHARED_TARGET_CACHE.computeIfAbsent(ore, CompiledOreTargets::compile);
+                    final CompiledOrePlacement compiledPlacement = SHARED_PLACEMENT_CACHE.computeIfAbsent(placed, CompiledOrePlacement::compile);
+                    if (compiledPlacement != CompiledOrePlacement.GENERIC) {
+                        collectOreVeinsFast(
+                            level, generator, placed, ore, compiled, compiledPlacement, allBiomesHaveFeature,
+                            discard >= 1.0F, random, xoro, origin, sharedHeightCtx, regionChunks, regionMinX, regionMinZ, s
+                        );
+                    } else {
+                        collectOreVeinsForFeature(
+                            level, generator, placed, ore, compiled, allBiomesHaveFeature, discard >= 1.0F,
+                            random, xoro, origin, regionChunks, regionMinX, regionMinZ, s
+                        );
+                    }
+                    if (s.veinCount >= MAX_VEINS_PER_BATCH - 64) {
+                        final int vc = s.veinCount;
+                        s.veinCount = 0;
+                        flushNativeCpuBatch(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, vc);
+                    }
+                    continue;
+                }
+            }
+
+            if (s.veinCount > 0) {
+                final int vc = s.veinCount;
+                s.veinCount = 0;
+                flushNativeCpuBatch(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, vc);
+            }
+            placer.placeWithBiomeCheck(placed, random, origin, allBiomesHaveFeature);
+        }
+
+        if (s.veinCount > 0) {
+            final int vc = s.veinCount;
+            s.veinCount = 0;
+            flushNativeCpuBatch(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, vc);
+        }
+        return true;
+    }
+
+    private static void flushNativeCpuBatch(
+        final WorldGenLevel level,
+        final ChunkAccess[] regionChunks,
+        final int regionMinX,
+        final int regionMinZ,
+        final int minBuildY,
+        final int maxBuildY,
+        final Scratch s,
+        final int veinCount
+    ) {
+        if (veinCount <= 0) {
+            return;
+        }
+        if (!GoldLeafNativeBridge.isAvailable()) {
+            for (int v = 0; v < veinCount; v++) {
+                runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
+            }
+            return;
+        }
+
+        s.ensureNativeCapacity(veinCount);
+        s.nativeMeta4Ints.clear().put(s.veinMeta4, 0, veinCount * 4);
+        s.nativeRel6Floats.clear().put(s.veinRel6, 0, veinCount * 6);
+        s.nativeSeeds2Longs.clear().put(s.veinSeeds2, 0, veinCount * 2);
+        s.nativeTotalInts.put(0, 0);
+
+        final boolean ok = GoldLeafNativeBridge.oreRasterizeVeinsBatch(
+            s.nativeMeta4Seg,
+            s.nativeRel6Seg,
+            s.nativeSeeds2Seg,
+            veinCount,
+            regionMinX,
+            regionMinZ,
+            minBuildY,
+            maxBuildY,
+            s.nativeSlices2Seg,
+            s.nativeVoxelsSeg,
+            Scratch.NATIVE_MAX_VOXELS,
+            s.nativeTotalSeg
+        );
+        if (!ok) {
+            for (int v = 0; v < veinCount; v++) {
+                runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
+            }
+            return;
+        }
+
+        final int totalVoxels = s.nativeTotalInts.get(0);
+        final IntBuffer slicesBuf = s.nativeSlices2Ints;
+        final IntBuffer voxelsBuf = s.nativeVoxelsInts;
+        final BlockPos.MutableBlockPos orePos = s.orePos;
+        final int minSectionY = minBuildY >> 4;
+        final int sectionCount = regionChunks[4].getSections().length;
+
+        for (int v = 0; v < veinCount; v++) {
+            final int base = slicesBuf.get(v * 2);
+            final int count = slicesBuf.get(v * 2 + 1);
+            if (count == 0) {
+                continue;
+            }
+            if (count < 0 || base < 0 || base + count > totalVoxels) {
+                runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
+                continue;
+            }
+            final CompiledOreTargets targets = s.veinTargets[v];
+            final boolean requireBuried = s.veinRequireBuried[v];
+            int cachedChunkIdx = -1;
+            int cachedSecIdx = -1;
+            LevelChunkSection cachedSection = null;
+            final int end = base + count;
+            for (int i = base; i < end; i++) {
+                final int packed = voxelsBuf.get(i);
+                final int rx = packed & 63;
+                final int rz = (packed >>> 6) & 63;
+                final int ry = (packed >>> 12) & 511;
+                final int wy = minBuildY + ry;
+                final int chunkIdx = (rz >> 4) * 3 + (rx >> 4);
+                final int secIdx = (wy >> 4) - minSectionY;
+                if (secIdx < 0 || secIdx >= sectionCount) {
+                    continue;
+                }
+                if (chunkIdx != cachedChunkIdx || secIdx != cachedSecIdx) {
+                    cachedChunkIdx = chunkIdx;
+                    cachedSecIdx = secIdx;
+                    cachedSection = regionChunks[chunkIdx].getSection(secIdx);
+                }
+                if (cachedSection == null || cachedSection.hasOnlyAir()) {
+                    continue;
+                }
+                final int lx = rx & 15;
+                final int ly = wy & 15;
+                final int lz = rz & 15;
+                final BlockState current = cachedSection.getBlockState(lx, ly, lz);
+                if (current.isAir()) {
+                    continue;
+                }
+                final BlockState replacement = targets.resolve(current, wy, regionMinX + rx, regionMinZ + rz, orePos);
+                if (replacement == null) {
+                    continue;
+                }
+                if (requireBuried && isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                    continue;
+                }
+                if (targets.allTargetsSolidNonTicking && (current == targets.stoneState || current == targets.deepslateState || isSolidNonTicking(current))) {
+                    cachedSection.paper$setSolidNonTickingBlockState(lx, ly, lz, replacement);
+                } else {
+                    cachedSection.setBlockState(lx, ly, lz, replacement, false);
+                }
+            }
+        }
     }
 
     /**
@@ -1867,6 +2094,55 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         CompiledOreTargets[] veinTargets = new CompiledOreTargets[MAX_VEINS_PER_BATCH];
         OreFeature[] veinFeatures = new OreFeature[MAX_VEINS_PER_BATCH];
         boolean[] veinRequireBuried = new boolean[MAX_VEINS_PER_BATCH];
+
+        static final int NATIVE_MAX_VOXELS = 32768;
+        int nativeVeinCap = 0;
+        ByteBuffer nativeMeta4Buf;
+        IntBuffer nativeMeta4Ints;
+        MemorySegment nativeMeta4Seg;
+        ByteBuffer nativeRel6Buf;
+        FloatBuffer nativeRel6Floats;
+        MemorySegment nativeRel6Seg;
+        ByteBuffer nativeSeeds2Buf;
+        LongBuffer nativeSeeds2Longs;
+        MemorySegment nativeSeeds2Seg;
+        ByteBuffer nativeSlices2Buf;
+        IntBuffer nativeSlices2Ints;
+        MemorySegment nativeSlices2Seg;
+        ByteBuffer nativeVoxelsBuf;
+        IntBuffer nativeVoxelsInts;
+        MemorySegment nativeVoxelsSeg;
+        ByteBuffer nativeTotalBuf;
+        IntBuffer nativeTotalInts;
+        MemorySegment nativeTotalSeg;
+
+        void ensureNativeCapacity(final int neededVeins) {
+            if (this.nativeVoxelsBuf == null) {
+                this.nativeVoxelsBuf = ByteBuffer.allocateDirect(NATIVE_MAX_VOXELS * Integer.BYTES).order(ByteOrder.nativeOrder());
+                this.nativeVoxelsInts = this.nativeVoxelsBuf.asIntBuffer();
+                this.nativeVoxelsSeg = MemorySegment.ofBuffer(this.nativeVoxelsBuf);
+                this.nativeTotalBuf = ByteBuffer.allocateDirect(Integer.BYTES).order(ByteOrder.nativeOrder());
+                this.nativeTotalInts = this.nativeTotalBuf.asIntBuffer();
+                this.nativeTotalSeg = MemorySegment.ofBuffer(this.nativeTotalBuf);
+            }
+            if (neededVeins <= this.nativeVeinCap) {
+                return;
+            }
+            final int cap = Math.max(MAX_VEINS_PER_BATCH, neededVeins);
+            this.nativeVeinCap = cap;
+            this.nativeMeta4Buf = ByteBuffer.allocateDirect(cap * 4 * Integer.BYTES).order(ByteOrder.nativeOrder());
+            this.nativeMeta4Ints = this.nativeMeta4Buf.asIntBuffer();
+            this.nativeMeta4Seg = MemorySegment.ofBuffer(this.nativeMeta4Buf);
+            this.nativeRel6Buf = ByteBuffer.allocateDirect(cap * 6 * Float.BYTES).order(ByteOrder.nativeOrder());
+            this.nativeRel6Floats = this.nativeRel6Buf.asFloatBuffer();
+            this.nativeRel6Seg = MemorySegment.ofBuffer(this.nativeRel6Buf);
+            this.nativeSeeds2Buf = ByteBuffer.allocateDirect(cap * 2 * Long.BYTES).order(ByteOrder.nativeOrder());
+            this.nativeSeeds2Longs = this.nativeSeeds2Buf.asLongBuffer();
+            this.nativeSeeds2Seg = MemorySegment.ofBuffer(this.nativeSeeds2Buf);
+            this.nativeSlices2Buf = ByteBuffer.allocateDirect(cap * 2 * Integer.BYTES).order(ByteOrder.nativeOrder());
+            this.nativeSlices2Ints = this.nativeSlices2Buf.asIntBuffer();
+            this.nativeSlices2Seg = MemorySegment.ofBuffer(this.nativeSlices2Buf);
+        }
 
         void growVeins(final int newCap) {
             this.veinMeta4 = java.util.Arrays.copyOf(this.veinMeta4, newCap * 4);

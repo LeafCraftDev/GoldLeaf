@@ -261,7 +261,7 @@ index 240416aba0ad4649e1db401aff2565f972f5ca11..ff18c9ad37e67c8f50c008d2e3c6e04f
                  } else {
                      if (this.storageUpdating != this.storageVisible) {
 diff --git a/ca/spottedleaf/moonrise/patches/starlight/util/SaveUtil.java b/ca/spottedleaf/moonrise/patches/starlight/util/SaveUtil.java
-index 95154636727366adfb4fb67e7db8b09f3684f853..2809a4ad220ba8a96a13043b04e0113e1d3e3035 100644
+index b790bd079b04d48359b22b299a408479d9eb2cf5..9651bb29e6e12a089cd4fea8f32d318020d06749 100644
 --- a/ca/spottedleaf/moonrise/patches/starlight/util/SaveUtil.java
 +++ b/ca/spottedleaf/moonrise/patches/starlight/util/SaveUtil.java
 @@ -166,7 +166,7 @@ public final class SaveUtil {

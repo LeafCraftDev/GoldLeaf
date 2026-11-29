@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.worldgen;
 import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr;
 import io.github.dailystruggle.bytecode.transpile.ConceptBackendEmitter;
 import io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass;
+import io.github.dailystruggle.bytecode.transpile.CpuSimdCBackendEmitter;
 import io.github.dailystruggle.bytecode.transpile.OpenClBackendEmitter;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -175,6 +176,68 @@ public final class GpuVanillaSurfaceCompiler {
         }
     }
 
+    /**
+     * Host C11 surface program reusing {@link GpuVanillaSurfaceCompiler}'s exact {@code MaterialRule}
+     * helpers, {@code BlockState} palette, and biome ID table for {@link NativeCpuTerrainAccelerator}.
+     */
+    record CompiledCpuSurfaceProgram(
+        String c11Source,
+        String entrySymbol,
+        BlockState[] blockPalette,
+        Map<ResourceKey<Biome>, Integer> biomeKeyToId,
+        boolean defaultFluidIsAir,
+        boolean hasHeightmaps,
+        java.util.concurrent.ConcurrentHashMap<Holder<Biome>, Byte> holderIdCache,
+        DensityFunctionIrLowerer.@Nullable SeedTables seedTables,
+        byte[] clayBands64,
+        long[] rngSeeds
+    ) {
+        CompiledCpuSurfaceProgram(
+            final String c11Source,
+            final String entrySymbol,
+            final BlockState[] blockPalette,
+            final Map<ResourceKey<Biome>, Integer> biomeKeyToId,
+            final boolean defaultFluidIsAir,
+            final boolean hasHeightmaps
+        ) {
+            this(c11Source, entrySymbol, blockPalette, biomeKeyToId, defaultFluidIsAir, hasHeightmaps,
+                new java.util.concurrent.ConcurrentHashMap<>(128), null, new byte[64], new long[2]);
+        }
+
+        CompiledCpuSurfaceProgram(
+            final String c11Source,
+            final String entrySymbol,
+            final BlockState[] blockPalette,
+            final Map<ResourceKey<Biome>, Integer> biomeKeyToId,
+            final boolean defaultFluidIsAir,
+            final boolean hasHeightmaps,
+            final DensityFunctionIrLowerer.@Nullable SeedTables seedTables,
+            final byte[] clayBands64,
+            final long[] rngSeeds
+        ) {
+            this(c11Source, entrySymbol, blockPalette, biomeKeyToId, defaultFluidIsAir, hasHeightmaps,
+                new java.util.concurrent.ConcurrentHashMap<>(128), seedTables, clayBands64, rngSeeds);
+        }
+
+        byte mapBiomeByte(final Holder<Biome> biome) {
+            final Byte cached = this.holderIdCache.get(biome);
+            if (cached != null) {
+                return cached;
+            }
+            int mapped = UNREFERENCED_BIOME_ID;
+            final var keyOpt = biome.unwrapKey();
+            if (keyOpt.isPresent()) {
+                final Integer id = this.biomeKeyToId.get(keyOpt.get());
+                if (id != null) {
+                    mapped = id;
+                }
+            }
+            final byte b = (byte) mapped;
+            this.holderIdCache.putIfAbsent(biome, b);
+            return b;
+        }
+    }
+
     private record PositionalRngSpec(boolean isLegacy, long seedLo, long seedHi) {
         private static final String LEGACY_PREFIX = "LegacyPositionalRandomFactory{";
 
@@ -242,8 +305,39 @@ public final class GpuVanillaSurfaceCompiler {
         boolean usesPrelimSurface = false;
         boolean usesTemperature = false;
         boolean usesFrozenTemperature = false;
+        boolean dynamicSeedTables = false;
+        final List<Long> dynamicRngSeeds = new ArrayList<>(16);
         boolean unsupported = false;
         String unsupportedReason = "";
+
+        int allocDynamicRngSlot(final PositionalRngSpec spec) {
+            final int slot = this.dynamicRngSeeds.size();
+            this.dynamicRngSeeds.add(spec.seedLo());
+            this.dynamicRngSeeds.add(spec.seedHi());
+            return slot;
+        }
+
+        long[] dynamicRngSeedsArray() {
+            if (this.dynamicRngSeeds.isEmpty()) {
+                return new long[] { 0L, 0L };
+            }
+            final long[] out = new long[this.dynamicRngSeeds.size()];
+            for (int i = 0; i < out.length; i++) {
+                out[i] = this.dynamicRngSeeds.get(i);
+            }
+            return out;
+        }
+
+        byte[] extractClayBands64() {
+            final byte[] out = new byte[64];
+            if (this.usesClayBands) {
+                final BlockState[] bands = this.materialSystem.goldleaf$clayBands();
+                for (int i = 0; i < 64; i++) {
+                    out[i] = (byte) this.blockToId.getOrDefault(bands[i % bands.length], 1).intValue();
+                }
+            }
+            return out;
+        }
 
         CompilationContext(
             final RandomState randomState,
@@ -498,7 +592,9 @@ public final class GpuVanillaSurfaceCompiler {
             }
         }
         if (ctx.usesTemperature && possibleBiomes != null && !ctx.unsupported) {
-            for (final Holder<Biome> b : possibleBiomes) {
+            final List<Holder<Biome>> sortedBiomes = new ArrayList<>(possibleBiomes);
+            sortedBiomes.sort(java.util.Comparator.comparing(h -> h.unwrapKey().map(k -> k.identifier().toString()).orElse("")));
+            for (final Holder<Biome> b : sortedBiomes) {
                 ctx.registerPossibleBiome(b);
             }
         }
@@ -668,8 +764,8 @@ public final class GpuVanillaSurfaceCompiler {
         surfSb.append(auxHelpersNonInline);
         surfSb.append('\n');
 
-        emitXoroshiroAndBiomeHelpers(surfSb, ctx, erodedBadlandsId, frozenOceanId, deepFrozenOceanId);
-        emitMaterialRuleEvaluator(surfSb, rootRule, ctx, allAuxCalls);
+        emitXoroshiroAndBiomeHelpers(surfSb, ctx, erodedBadlandsId, frozenOceanId, deepFrozenOceanId, false);
+        emitMaterialRuleEvaluator(surfSb, rootRule, ctx, allAuxCalls, false);
         emitSurfaceApplyKernel(
             surfSb,
             ctx,
@@ -696,6 +792,187 @@ public final class GpuVanillaSurfaceCompiler {
             ctx.blockPalette.toArray(new BlockState[0]),
             Map.copyOf(ctx.biomeKeyToId),
             3
+        );
+    }
+
+    /**
+     * Compiles Mojang's live {@link MaterialRule} AST directly into pure standard C ({@code Java -> IR -> C})
+     * via {@link CpuSimdCBackendEmitter#emitMultiEntryHelpers} (zero OpenCL, zero {@code gl_lut_spill},
+     * zero {@code INT64_Q32_FP32}/{@code mul_hi} shims) exporting
+     * {@value OpenClToCpuC11Adapter#SURFACE_CPU_KERNEL_NAME} ({@code goldleaf-ADR-029}).
+     */
+    static @Nullable CompiledCpuSurfaceProgram compileForCpu(
+        final NoiseGeneratorSettings settings,
+        final RandomState randomState,
+        final WorldGenerationContext worldGenContext,
+        final boolean generateFlatBedrock,
+        final @Nullable Collection<Holder<Biome>> possibleBiomes,
+        final CpuSimdCBackendEmitter cEmitter,
+        final ConceptBackendEmitter.EmitOptions emitOptions,
+        final String moduleBaseName
+    ) {
+        return compileForCpu(
+            settings, randomState, worldGenContext, generateFlatBedrock,
+            possibleBiomes, cEmitter, emitOptions, moduleBaseName,
+            CpuSimdCBackendEmitter.DynamicSeedConfig.NONE
+        );
+    }
+
+    static @Nullable CompiledCpuSurfaceProgram compileForCpu(
+        final NoiseGeneratorSettings settings,
+        final RandomState randomState,
+        final WorldGenerationContext worldGenContext,
+        final boolean generateFlatBedrock,
+        final @Nullable Collection<Holder<Biome>> possibleBiomes,
+        final CpuSimdCBackendEmitter cEmitter,
+        final ConceptBackendEmitter.EmitOptions emitOptions,
+        final String moduleBaseName,
+        final CpuSimdCBackendEmitter.DynamicSeedConfig dynamicSeed
+    ) {
+        Objects.requireNonNull(settings, "settings");
+        Objects.requireNonNull(randomState, "randomState");
+        Objects.requireNonNull(worldGenContext, "worldGenContext");
+        Objects.requireNonNull(cEmitter, "cEmitter");
+        Objects.requireNonNull(emitOptions, "emitOptions");
+        Objects.requireNonNull(dynamicSeed, "dynamicSeed");
+        final boolean dyn = dynamicSeed.enabled();
+        final String kernelName = dynamicSeed.symbolPrefix() + OpenClToCpuC11Adapter.SURFACE_CPU_KERNEL_NAME;
+
+        final PositionalRandomFactory noiseRandom = randomState.surfaceSystem().goldleaf$noiseRandom();
+        final PositionalRngSpec noiseRng = PositionalRngSpec.from(noiseRandom);
+        if (noiseRng == null) {
+            return null;
+        }
+
+        final CompilationContext ctx = new CompilationContext(randomState, worldGenContext, settings, generateFlatBedrock);
+        ctx.dynamicSeedTables = dyn;
+        final int erodedBadlandsId = ctx.addBiomeKey(Biomes.ERODED_BADLANDS);
+        final int frozenOceanId = ctx.addBiomeKey(Biomes.FROZEN_OCEAN);
+        final int deepFrozenOceanId = ctx.addBiomeKey(Biomes.DEEP_FROZEN_OCEAN);
+        ctx.recordBiomeTemperature(erodedBadlandsId, 2.0f, false);
+        ctx.recordBiomeTemperature(frozenOceanId, 0.0f, true);
+        ctx.recordBiomeTemperature(deepFrozenOceanId, 0.5f, true);
+
+        ctx.surfaceNoiseAuxIdx = ctx.addAuxDensity(
+            DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.SURFACE), 1.0, 1.0)
+        );
+        final MaterialRule rootRule = settings.materialRule().value();
+        collectRuleResources(rootRule, ctx);
+        if (ctx.usesTemperature && possibleBiomes != null && !ctx.unsupported) {
+            final List<Holder<Biome>> sortedBiomes = new ArrayList<>(possibleBiomes);
+            sortedBiomes.sort(java.util.Comparator.comparing(h -> h.unwrapKey().map(k -> k.identifier().toString()).orElse("")));
+            for (final Holder<Biome> b : sortedBiomes) {
+                ctx.registerPossibleBiome(b);
+            }
+        }
+        if (ctx.unsupported) {
+            return null;
+        }
+
+        if (ctx.hasOreVeinRules) {
+            ctx.oreVeininessAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.ORE_VEININESS), 1.5, 1.5)
+            );
+            ctx.oreVeinAAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.ORE_VEIN_A), 4.0, 4.0)
+            );
+            ctx.oreVeinBAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.ORE_VEIN_B), 4.0, 4.0)
+            );
+            ctx.oreGapAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.ORE_GAP), 1.0, 1.0)
+            );
+        }
+        if (ctx.usesSurfaceSecondary) {
+            ctx.surfaceSecondaryAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.SURFACE_SECONDARY), 1.0, 1.0)
+            );
+        }
+        if (ctx.usesClayBands) {
+            ctx.clayBandsOffsetAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.CLAY_BANDS_OFFSET), 1.0, 1.0)
+            );
+            ctx.badlandsSurfaceAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.BADLANDS_SURFACE), 1.0, 1.0)
+            );
+            ctx.badlandsPillarAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.BADLANDS_PILLAR), 0.2, 0.2)
+            );
+            ctx.badlandsPillarRoofAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.BADLANDS_PILLAR_ROOF), 0.75, 0.75)
+            );
+            ctx.icebergSurfaceAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.ICEBERG_SURFACE), 1.0, 1.0)
+            );
+            ctx.icebergPillarAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.ICEBERG_PILLAR), 1.28, 1.28)
+            );
+            ctx.icebergPillarRoofAuxIdx = ctx.addAuxDensity(
+                DensityFunctions.noise(randomState.goldleaf$noises().getOrThrow(Noises.ICEBERG_PILLAR_ROOF), 1.17, 1.17)
+            );
+            ctx.snowBlockId = ctx.addBlock(Blocks.SNOW_BLOCK.defaultBlockState());
+            ctx.packedIceId = ctx.addBlock(Blocks.PACKED_ICE.defaultBlockState());
+            for (final BlockState band : ctx.materialSystem.goldleaf$clayBands()) {
+                ctx.addBlock(band);
+            }
+            if (ctx.unsupported) {
+                return null;
+            }
+        }
+
+        final DensityFunction.CompileContext compileCtx = randomState.paper$compileContext();
+        final DensityFunctionIrLowerer.MultiLoweringResult auxLowered = DensityFunctionIrLowerer.lowerMulti(
+            ctx.auxDensityFunctions,
+            compileCtx,
+            moduleBaseName + "_cpu_aux",
+            false,
+            dyn
+        );
+        if (!auxLowered.isSupported() || auxLowered.module() == null) {
+            return null;
+        }
+        final BytecodeConceptIr.ConceptModule auxForOpt = dyn
+            ? DensityFunctionIrLowerer.withoutDynamicSeedLuts(auxLowered.module())
+            : auxLowered.module();
+        final BytecodeConceptIr.ConceptModule auxOptimized = ConceptOptimizerPass.optimize(
+            auxForOpt,
+            NON_INLINE_OPT_CONFIG
+        );
+        final CpuSimdCBackendEmitter.MultiEntryHelpersC surfMulti = cEmitter.emitMultiEntryHelpers(
+            auxOptimized,
+            auxLowered.entryFunctionNames(),
+            emitOptions,
+            true,
+            dynamicSeed
+        );
+        final List<String> allAuxCalls = surfMulti.entryCallExprs();
+        final List<String> allAuxVec8Calls = surfMulti.entryVec8CallExprs();
+
+        final StringBuilder cSb = new StringBuilder(surfMulti.helpersSource().length() + 16384);
+        cSb.append(surfMulti.helpersSource());
+        cSb.append("\n/* === Direct Host C MaterialRule Helpers (shared with GpuVanillaSurfaceCompiler) === */\n");
+        cSb.append("typedef uint8_t uchar;\n");
+        cSb.append("typedef uint16_t ushort;\n");
+        cSb.append("typedef uint32_t uint;\n");
+        cSb.append("typedef uint64_t ulong;\n");
+        cSb.append("static inline int gl_host_min_i(int a, int b) { return a < b ? a : b; }\n");
+        cSb.append("static inline int gl_host_max_i(int a, int b) { return a > b ? a : b; }\n");
+        cSb.append("static inline int gl_host_clamp_i(int x, int lo, int hi) { return x < lo ? lo : (x > hi ? hi : x); }\n");
+        cSb.append("static inline float gl_host_clamp_f(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }\n\n");
+        emitXoroshiroAndBiomeHelpers(cSb, ctx, erodedBadlandsId, frozenOceanId, deepFrozenOceanId, true);
+        emitMaterialRuleEvaluator(cSb, rootRule, ctx, allAuxCalls, true);
+        emitCpuSurfaceApplyFunction(cSb, ctx, allAuxCalls, allAuxVec8Calls, noiseRng, kernelName);
+
+        return new CompiledCpuSurfaceProgram(
+            cSb.toString(),
+            kernelName,
+            ctx.blockPalette.toArray(new BlockState[0]),
+            Map.copyOf(ctx.biomeKeyToId),
+            ctx.defaultFluidIsAir,
+            ctx.blockPalette.size() <= 64,
+            dyn ? DensityFunctionIrLowerer.SeedTables.extract(auxLowered.module()) : null,
+            ctx.extractClayBands64(),
+            ctx.dynamicRngSeedsArray()
         );
     }
 
@@ -809,24 +1086,33 @@ public final class GpuVanillaSurfaceCompiler {
         final CompilationContext ctx,
         final int erodedBadlandsId,
         final int frozenOceanId,
-        final int deepFrozenOceanId
+        final int deepFrozenOceanId,
+        final boolean hostC
     ) {
+        final String gq = hostC ? "" : "__global ";
+        final String cq = hostC ? "static const " : "__constant ";
+        final String lq = hostC ? "" : "__local ";
+        final String rq = hostC ? "GL_RESTRICT" : "restrict";
+        final String i64 = hostC ? "int64_t" : "long";
+        final String i64Sfx = hostC ? "LL" : "L";
+        final String u64Sfx = hostC ? "ULL" : "UL";
+        final String clampFn = hostC ? "gl_host_clamp_i" : "clamp";
         sb.append("static inline ulong gl_rotl64(const ulong x, const int k) {\n");
         sb.append("    return (x << k) | (x >> (64 - k));\n");
         sb.append("}\n\n");
 
         sb.append("static inline ulong gl_mth_get_seed(const int x, const int y, const int z) {\n");
-        sb.append("    long seed = (long)(x * 3129871) ^ ((long)z * 116129781L) ^ (long)y;\n");
-        sb.append("    seed = seed * seed * 42317861L + seed * 11L;\n");
+        sb.append("    ").append(i64).append(" seed = (").append(i64).append(")(x * 3129871) ^ ((").append(i64).append(")z * 116129781").append(i64Sfx).append(") ^ (").append(i64).append(")y;\n");
+        sb.append("    seed = seed * seed * 42317861").append(i64Sfx).append(" + seed * 11").append(i64Sfx).append(";\n");
         sb.append("    return (ulong)(seed >> 16);\n");
         sb.append("}\n\n");
 
         sb.append("static inline ulong gl_xoroshiro_next(ulong* s0_p, ulong* s1_p) {\n");
         sb.append("    ulong s0 = *s0_p;\n");
         sb.append("    ulong s1 = *s1_p;\n");
-        sb.append("    if ((s0 | s1) == 0UL) {\n");
-        sb.append("        s0 = 0x9E3779B97F4A7C15UL;\n");
-        sb.append("        s1 = 0x6A09E667F3BCC909UL;\n");
+        sb.append("    if ((s0 | s1) == 0").append(u64Sfx).append(") {\n");
+        sb.append("        s0 = 0x9E3779B97F4A7C15").append(u64Sfx).append(";\n");
+        sb.append("        s1 = 0x6A09E667F3BCC909").append(u64Sfx).append(";\n");
         sb.append("    }\n");
         sb.append("    ulong res = gl_rotl64(s0 + s1, 17) + s0;\n");
         sb.append("    s1 ^= s0;\n");
@@ -858,13 +1144,13 @@ public final class GpuVanillaSurfaceCompiler {
 
         // Exact Java LegacyRandomSource (48-bit LCG, pure FP32, zero FP64) for Nether/End and legacy datapacks
         sb.append("static inline ulong gl_legacy_init(const int x, const int y, const int z, const ulong factory_seed) {\n");
-        sb.append("    return ((gl_mth_get_seed(x, y, z) ^ factory_seed) ^ 25214903917UL) & 281474976710655UL;\n");
+        sb.append("    return ((gl_mth_get_seed(x, y, z) ^ factory_seed) ^ 25214903917").append(u64Sfx).append(") & 281474976710655").append(u64Sfx).append(";\n");
         sb.append("}\n\n");
 
         sb.append("static inline int gl_legacy_next(ulong* s_p, const int bits) {\n");
-        sb.append("    const ulong next_s = ((*s_p) * 25214903917UL + 11UL) & 281474976710655UL;\n");
+        sb.append("    const ulong next_s = ((*s_p) * 25214903917").append(u64Sfx).append(" + 11").append(u64Sfx).append(") & 281474976710655").append(u64Sfx).append(";\n");
         sb.append("    *s_p = next_s;\n");
-        sb.append("    return (int)((long)next_s >> (48 - bits));\n");
+        sb.append("    return (int)((").append(i64).append(")next_s >> (48 - bits));\n");
         sb.append("}\n\n");
 
         sb.append("static inline float gl_legacy_next_float(ulong* s_p) {\n");
@@ -879,7 +1165,7 @@ public final class GpuVanillaSurfaceCompiler {
 
         sb.append("static inline int gl_legacy_next_int(ulong* s_p, const int bound) {\n");
         sb.append("    if ((bound & (bound - 1)) == 0) {\n");
-        sb.append("        return (int)(((long)bound * (long)gl_legacy_next(s_p, 31)) >> 31);\n");
+        sb.append("        return (int)(((").append(i64).append(")bound * (").append(i64).append(")gl_legacy_next(s_p, 31)) >> 31);\n");
         sb.append("    }\n");
         sb.append("    int sample;\n");
         sb.append("    int modulo;\n");
@@ -902,18 +1188,18 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    return gl_legacy_next_float(&s) < prob ? 1 : 0;\n");
         sb.append("}\n\n");
 
-        sb.append("static inline long gl_lcg_next(const long seed, const long salt) {\n");
-        sb.append("    return seed * (seed * 6364136223846793005L + 1442695040888963407L) + salt;\n");
+        sb.append("static inline ").append(i64).append(" gl_lcg_next(const ").append(i64).append(" seed, const ").append(i64).append(" salt) {\n");
+        sb.append("    return seed * (seed * 6364136223846793005").append(i64Sfx).append(" + 1442695040888963407").append(i64Sfx).append(") + salt;\n");
         sb.append("}\n\n");
 
-        sb.append("static inline float gl_biome_fiddle(const long rval) {\n");
-        sb.append("    return (float)(((rval >> 24) & 1023L) - 512L) * (0.9f / 1024.0f);\n");
+        sb.append("static inline float gl_biome_fiddle(const ").append(i64).append(" rval) {\n");
+        sb.append("    return (float)(((rval >> 24) & 1023").append(i64Sfx).append(") - 512").append(i64Sfx).append(") * (0.9f / 1024.0f);\n");
         sb.append("}\n\n");
 
         sb.append("static inline int gl_biome_manager_get(\n");
         sb.append("    const int x, const int y, const int z,\n");
-        sb.append("    const long zoom_seed,\n");
-        sb.append("    __global const uchar* restrict chunk_biomes,\n");
+        sb.append("    const ").append(i64).append(" zoom_seed,\n");
+        sb.append("    ").append(gq).append("const uchar* ").append(rq).append(" chunk_biomes,\n");
         sb.append("    const int min_qx, const int min_qy, const int min_qz, const int q_size_y)\n");
         sb.append("{\n");
         sb.append("    const int abs_x = x - 2;\n");
@@ -937,13 +1223,13 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("        const float dx = xe ? fx : (fx - 1.0f);\n");
         sb.append("        const float dy = ye ? fy : (fy - 1.0f);\n");
         sb.append("        const float dz = ze ? fz : (fz - 1.0f);\n");
-        sb.append("        long rv = zoom_seed;\n");
-        sb.append("        rv = gl_lcg_next(rv, (long)cx);\n");
-        sb.append("        rv = gl_lcg_next(rv, (long)cy);\n");
-        sb.append("        rv = gl_lcg_next(rv, (long)cz);\n");
-        sb.append("        rv = gl_lcg_next(rv, (long)cx);\n");
-        sb.append("        rv = gl_lcg_next(rv, (long)cy);\n");
-        sb.append("        rv = gl_lcg_next(rv, (long)cz);\n");
+        sb.append("        ").append(i64).append(" rv = zoom_seed;\n");
+        sb.append("        rv = gl_lcg_next(rv, (").append(i64).append(")cx);\n");
+        sb.append("        rv = gl_lcg_next(rv, (").append(i64).append(")cy);\n");
+        sb.append("        rv = gl_lcg_next(rv, (").append(i64).append(")cz);\n");
+        sb.append("        rv = gl_lcg_next(rv, (").append(i64).append(")cx);\n");
+        sb.append("        rv = gl_lcg_next(rv, (").append(i64).append(")cy);\n");
+        sb.append("        rv = gl_lcg_next(rv, (").append(i64).append(")cz);\n");
         sb.append("        const float fidx = gl_biome_fiddle(rv); rv = gl_lcg_next(rv, zoom_seed);\n");
         sb.append("        const float fidy = gl_biome_fiddle(rv); rv = gl_lcg_next(rv, zoom_seed);\n");
         sb.append("        const float fidz = gl_biome_fiddle(rv);\n");
@@ -954,17 +1240,17 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    int qx = ((min_i & 4) == 0 ? parent_x : (parent_x + 1)) - min_qx + 1;\n");
         sb.append("    int qy = ((min_i & 2) == 0 ? parent_y : (parent_y + 1)) - min_qy;\n");
         sb.append("    int qz = ((min_i & 1) == 0 ? parent_z : (parent_z + 1)) - min_qz + 1;\n");
-        sb.append("    qx = clamp(qx, 0, 5);\n");
-        sb.append("    qz = clamp(qz, 0, 5);\n");
-        sb.append("    qy = clamp(qy, 0, q_size_y - 1);\n");
+        sb.append("    qx = ").append(clampFn).append("(qx, 0, 5);\n");
+        sb.append("    qz = ").append(clampFn).append("(qz, 0, 5);\n");
+        sb.append("    qy = ").append(clampFn).append("(qy, 0, q_size_y - 1);\n");
         sb.append("    return (int)chunk_biomes[(qx + qz * 6) * q_size_y + qy];\n");
         sb.append("}\n\n");
 
         sb.append("static inline int gl_biome_in_mask(\n");
         sb.append("    int* biome_id_p,\n");
         sb.append("    const int x, const int y, const int z,\n");
-        sb.append("    const long zoom_seed,\n");
-        sb.append("    __global const uchar* restrict chunk_biomes,\n");
+        sb.append("    const ").append(i64).append(" zoom_seed,\n");
+        sb.append("    ").append(gq).append("const uchar* ").append(rq).append(" chunk_biomes,\n");
         sb.append("    const int min_qx, const int min_qy, const int min_qz, const int q_size_y,\n");
         sb.append("    const ulong m0, const ulong m1, const ulong m2, const ulong m3)\n");
         sb.append("{\n");
@@ -973,16 +1259,16 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("        b = gl_biome_manager_get(x, y, z, zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y);\n");
         sb.append("        *biome_id_p = b;\n");
         sb.append("    }\n");
-        sb.append("    if (b < 64) return (int)((m0 >> b) & 1UL);\n");
-        sb.append("    if (b < 128) return (int)((m1 >> (b - 64)) & 1UL);\n");
-        sb.append("    if (b < 192) return (int)((m2 >> (b - 128)) & 1UL);\n");
-        sb.append("    if (b < 254) return (int)((m3 >> (b - 192)) & 1UL);\n");
+        sb.append("    if (b < 64) return (int)((m0 >> b) & 1").append(u64Sfx).append(");\n");
+        sb.append("    if (b < 128) return (int)((m1 >> (b - 64)) & 1").append(u64Sfx).append(");\n");
+        sb.append("    if (b < 192) return (int)((m2 >> (b - 128)) & 1").append(u64Sfx).append(");\n");
+        sb.append("    if (b < 254) return (int)((m3 >> (b - 192)) & 1").append(u64Sfx).append(");\n");
         sb.append("    return 0;\n");
         sb.append("}\n\n");
 
-        if (ctx.usesClayBands) {
+        if (ctx.usesClayBands && !(hostC && ctx.dynamicSeedTables)) {
             final BlockState[] bands = ctx.materialSystem.goldleaf$clayBands();
-            sb.append("__constant uchar gl_clay_bands[64] = {");
+            sb.append(cq).append("uchar gl_clay_bands[64] = {");
             for (int i = 0; i < 64; i++) {
                 if (i > 0) {
                     sb.append(',');
@@ -998,24 +1284,30 @@ public final class GpuVanillaSurfaceCompiler {
 
         final boolean needFrozenSimplex = ctx.icebergSurfaceAuxIdx >= 0 || (ctx.usesTemperature && ctx.usesFrozenTemperature);
         if (needFrozenSimplex || ctx.usesTemperature) {
-            emitSimplex2dCore(sb);
+            emitSimplex2dCore(sb, hostC);
         }
         if (needFrozenSimplex) {
-            emitFrozenOceanSimplexHelpers(sb);
+            emitFrozenOceanSimplexHelpers(sb, hostC);
         }
         if (ctx.usesTemperature) {
-            emitTemperatureConditionHelpers(sb, ctx);
+            emitTemperatureConditionHelpers(sb, ctx, hostC);
         }
         if (ctx.hasOreVeinRules) {
-            sb.append("static inline float gl_ore_trilinear(__local const float* grid, const int lx, const int by, const int lz) {\n");
+            sb.append("static inline float gl_ore_trilinear(").append(lq).append("const float* grid, const int lx, const int by, const int lz) {\n");
             sb.append("    const int rel_y = by + 64;\n");
             sb.append("    const int cx = lx >> 2;\n");
             sb.append("    const int cy = rel_y >> 3;\n");
             sb.append("    const float fx = (float)(lx & 3) * 0.25f;\n");
             sb.append("    const float fz = (float)(lz & 3) * 0.25f;\n");
             sb.append("    const float fy = (float)(rel_y & 7) * 0.125f;\n");
-            sb.append("    const int b0 = cy * 10 + cx;\n");
-            sb.append("    const int b1 = b0 + 10;\n");
+            if (hostC) {
+                sb.append("    const int cz = lz >> 2;\n");
+                sb.append("    const int b0 = cy * 25 + cz * 5 + cx;\n");
+                sb.append("    const int b1 = b0 + 25;\n");
+            } else {
+                sb.append("    const int b0 = cy * 10 + cx;\n");
+                sb.append("    const int b1 = b0 + 10;\n");
+            }
             sb.append("    const float x00 = grid[b0] + fx * (grid[b0 + 1] - grid[b0]);\n");
             sb.append("    const float x10 = grid[b1] + fx * (grid[b1 + 1] - grid[b1]);\n");
             sb.append("    const float x01 = grid[b0 + 5] + fx * (grid[b0 + 6] - grid[b0 + 5]);\n");
@@ -1027,10 +1319,12 @@ public final class GpuVanillaSurfaceCompiler {
         }
     }
 
-    private static void emitSimplex2dCore(final StringBuilder sb) {
-        sb.append("__constant float gl_s2_gx[12] = {1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,0.0f,0.0f,0.0f,0.0f};\n");
-        sb.append("__constant float gl_s2_gy[12] = {1.0f,1.0f,-1.0f,-1.0f,0.0f,0.0f,0.0f,0.0f,1.0f,-1.0f,1.0f,-1.0f};\n");
-        sb.append("static inline float gl_simplex_2d(__constant const uchar* perm, const float xin, const float yin) {\n");
+    private static void emitSimplex2dCore(final StringBuilder sb, final boolean hostC) {
+        final String cq = hostC ? "static const " : "__constant ";
+        final String cpq = hostC ? "const " : "__constant const ";
+        sb.append(cq).append("float gl_s2_gx[12] = {1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,1.0f,-1.0f,0.0f,0.0f,0.0f,0.0f};\n");
+        sb.append(cq).append("float gl_s2_gy[12] = {1.0f,1.0f,-1.0f,-1.0f,0.0f,0.0f,0.0f,0.0f,1.0f,-1.0f,1.0f,-1.0f};\n");
+        sb.append("static inline float gl_simplex_2d(").append(cpq).append("uchar* perm, const float xin, const float yin) {\n");
         sb.append("    const float F2 = 0.3660254037844386f;\n");
         sb.append("    const float G2 = 0.21132486540518713f;\n");
         sb.append("    const float s = (xin + yin) * F2;\n");
@@ -1061,11 +1355,16 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("}\n\n");
     }
 
-    private static void emitTemperatureConditionHelpers(final StringBuilder sb, final CompilationContext ctx) {
+    private static void emitTemperatureConditionHelpers(final StringBuilder sb, final CompilationContext ctx, final boolean hostC) {
+        final String gq = hostC ? "" : "__global ";
+        final String cq = hostC ? "static const " : "__constant ";
+        final String rq = hostC ? "GL_RESTRICT" : "restrict";
+        final String i64 = hostC ? "int64_t" : "long";
+        final String u64Sfx = hostC ? "ULL" : "UL";
         final net.minecraft.world.level.levelgen.WorldgenRandom tempRng =
             new net.minecraft.world.level.levelgen.WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(1234L));
-        emitSimplexPermTable(sb, "gl_simplex_temp_perm", buildSimplexPerms(tempRng));
-        sb.append("__constant float gl_biome_base_temp[256] = {");
+        emitSimplexPermTable(sb, "gl_simplex_temp_perm", buildSimplexPerms(tempRng), hostC);
+        sb.append(cq).append("float gl_biome_base_temp[256] = {");
         for (int i = 0; i < 256; i++) {
             if (i > 0) {
                 sb.append(',');
@@ -1073,17 +1372,17 @@ public final class GpuVanillaSurfaceCompiler {
             sb.append(formatFloatLiteral(ctx.biomeBaseTemp[i]));
         }
         sb.append("};\n");
-        sb.append("__constant ulong gl_biome_frozen_mask[4] = {")
-            .append(toUnsignedHex(ctx.biomeFrozenMask[0])).append(',')
-            .append(toUnsignedHex(ctx.biomeFrozenMask[1])).append(',')
-            .append(toUnsignedHex(ctx.biomeFrozenMask[2])).append(',')
-            .append(toUnsignedHex(ctx.biomeFrozenMask[3])).append("};\n");
+        sb.append(cq).append("ulong gl_biome_frozen_mask[4] = {")
+            .append(toUnsignedHex(ctx.biomeFrozenMask[0], hostC)).append(',')
+            .append(toUnsignedHex(ctx.biomeFrozenMask[1], hostC)).append(',')
+            .append(toUnsignedHex(ctx.biomeFrozenMask[2], hostC)).append(',')
+            .append(toUnsignedHex(ctx.biomeFrozenMask[3], hostC)).append("};\n");
         final int snowLevel = ctx.seaLevel + 17;
         sb.append("static inline int gl_is_cold_enough_to_snow(\n");
         sb.append("    int* biome_id_cache,\n");
         sb.append("    const int bx, const int by, const int bz,\n");
-        sb.append("    const long biome_zoom_seed,\n");
-        sb.append("    __global const uchar* restrict chunk_biomes,\n");
+        sb.append("    const ").append(i64).append(" biome_zoom_seed,\n");
+        sb.append("    ").append(gq).append("const uchar* ").append(rq).append(" chunk_biomes,\n");
         sb.append("    const int min_qx, const int min_qy, const int min_qz, const int q_size_y)\n");
         sb.append("{\n");
         sb.append("    int b = *biome_id_cache;\n");
@@ -1094,7 +1393,7 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    const int ub = b & 255;\n");
         sb.append("    float temp = gl_biome_base_temp[ub];\n");
         if (ctx.usesFrozenTemperature) {
-            sb.append("    if (((gl_biome_frozen_mask[ub >> 6] >> (ub & 63)) & 1UL) != 0UL && gl_frozen_ocean_should_melt(bx, bz) != 0) {\n");
+            sb.append("    if (((gl_biome_frozen_mask[ub >> 6] >> (ub & 63)) & 1").append(u64Sfx).append(") != 0").append(u64Sfx).append(" && gl_frozen_ocean_should_melt(bx, bz) != 0) {\n");
             sb.append("        temp = 0.2f;\n");
             sb.append("    }\n");
         }
@@ -1106,15 +1405,15 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("}\n\n");
     }
 
-    private static void emitFrozenOceanSimplexHelpers(final StringBuilder sb) {
+    private static void emitFrozenOceanSimplexHelpers(final StringBuilder sb, final boolean hostC) {
         final net.minecraft.world.level.levelgen.WorldgenRandom frozenRng =
             new net.minecraft.world.level.levelgen.WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(3456L));
-        emitSimplexPermTable(sb, "gl_simplex_f0_perm", buildSimplexPerms(frozenRng));
-        emitSimplexPermTable(sb, "gl_simplex_f1_perm", buildSimplexPerms(frozenRng));
-        emitSimplexPermTable(sb, "gl_simplex_f2_perm", buildSimplexPerms(frozenRng));
+        emitSimplexPermTable(sb, "gl_simplex_f0_perm", buildSimplexPerms(frozenRng), hostC);
+        emitSimplexPermTable(sb, "gl_simplex_f1_perm", buildSimplexPerms(frozenRng), hostC);
+        emitSimplexPermTable(sb, "gl_simplex_f2_perm", buildSimplexPerms(frozenRng), hostC);
         final net.minecraft.world.level.levelgen.WorldgenRandom infoRng =
             new net.minecraft.world.level.levelgen.WorldgenRandom(new net.minecraft.world.level.levelgen.LegacyRandomSource(2345L));
-        emitSimplexPermTable(sb, "gl_simplex_info_perm", buildSimplexPerms(infoRng));
+        emitSimplexPermTable(sb, "gl_simplex_info_perm", buildSimplexPerms(infoRng), hostC);
         sb.append("static inline int gl_frozen_ocean_should_melt(const int bx, const int bz) {\n");
         sb.append("    const float fx = (float)bx * 0.05f;\n");
         sb.append("    const float fz = (float)bz * 0.05f;\n");
@@ -1148,8 +1447,8 @@ public final class GpuVanillaSurfaceCompiler {
         return perms;
     }
 
-    private static void emitSimplexPermTable(final StringBuilder sb, final String name, final byte[] perms) {
-        sb.append("__constant uchar ").append(name).append("[256] = {");
+    private static void emitSimplexPermTable(final StringBuilder sb, final String name, final byte[] perms, final boolean hostC) {
+        sb.append(hostC ? "static const " : "__constant ").append("uchar ").append(name).append("[256] = {");
         for (int i = 0; i < 256; i++) {
             if (i > 0) {
                 sb.append(',');
@@ -1180,26 +1479,36 @@ public final class GpuVanillaSurfaceCompiler {
     private static void emitLazyNoise2dHelper(
         final StringBuilder sb,
         final CompilationContext ctx,
-        final List<String> auxCalls
+        final List<String> auxCalls,
+        final boolean hostC
     ) {
         final int count = ctx.noise2dToAuxIdx.size();
         if (count == 0) {
             return;
         }
+        final String spillDecl = !hostC
+            ? ", __global const int* restrict gl_lut_spill"
+            : (ctx.dynamicSeedTables ? ", const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins" : "");
         if (count <= 8) {
-            sb.append("static float gl_get_n2d(const int slot, const int bx, const int bz, uint* n2d_mask, float* n2d_cache, __global const int* restrict gl_lut_spill) {\n");
+            sb.append("static float gl_get_n2d(const int slot, const int bx, const int bz, uint* n2d_mask, float* n2d_cache").append(spillDecl).append(") {\n");
             sb.append("    const uint bit = 1u << (uint)slot;\n");
             sb.append("    if ((*n2d_mask & bit) != 0u) {\n");
             sb.append("        return n2d_cache[slot];\n");
             sb.append("    }\n");
         } else {
-            sb.append("static float gl_get_n2d(const int slot, const int bx, const int bz, short* n2d_tag, float* n2d_val, __global const int* restrict gl_lut_spill) {\n");
+            sb.append("static float gl_get_n2d(const int slot, const int bx, const int bz, short* n2d_tag, float* n2d_val").append(spillDecl).append(") {\n");
             sb.append("    const int idx = slot & 7;\n");
             sb.append("    if (n2d_tag[idx] == (short)slot) {\n");
             sb.append("        return n2d_val[idx];\n");
             sb.append("    }\n");
         }
         sb.append("    const int by = 0;\n");
+        if (hostC) {
+            sb.append("    (void)bx; (void)by; (void)bz;\n");
+            if (ctx.dynamicSeedTables) {
+                sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+            }
+        }
         sb.append("    float v = 0.0f;\n");
         sb.append("    switch (slot) {\n");
         int slot = 0;
@@ -1223,13 +1532,19 @@ public final class GpuVanillaSurfaceCompiler {
         final StringBuilder sb,
         final MaterialRule rootRule,
         final CompilationContext ctx,
-        final List<String> auxCalls
+        final List<String> auxCalls,
+        final boolean hostC
     ) {
-        emitLazyNoise2dHelper(sb, ctx, auxCalls);
+        final String gq = hostC ? "" : "__global ";
+        final String lq = hostC ? "" : "__local ";
+        final String rq = hostC ? "GL_RESTRICT" : "restrict";
+        final String i64 = hostC ? "int64_t" : "long";
+        final boolean dyn = hostC && ctx.dynamicSeedTables;
+        emitLazyNoise2dHelper(sb, ctx, auxCalls, hostC);
         sb.append("static int gl_eval_material_rule(\n");
         sb.append("    const int bx, const int by, const int bz,\n");
-        sb.append("    const long biome_zoom_seed,\n");
-        sb.append("    __global const uchar* restrict chunk_biomes,\n");
+        sb.append("    const ").append(i64).append(" biome_zoom_seed,\n");
+        sb.append("    ").append(gq).append("const uchar* ").append(rq).append(" chunk_biomes,\n");
         sb.append("    const int min_qx, const int min_qy, const int min_qz, const int q_size_y,\n");
         sb.append("    const int surface_depth,\n");
         sb.append("    const float surface_secondary,\n");
@@ -1237,25 +1552,55 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    const int grad_x, const int grad_z,\n");
         sb.append("    const int stone_above, const int stone_below,\n");
         sb.append("    const int water_height,\n");
-        sb.append("    const float clay_offset,\n");
+        final boolean hasMoreAfterClay = ctx.hasOreVeinRules || !ctx.noise2dToAuxIdx.isEmpty() || !hostC || dyn;
+        sb.append("    const float clay_offset").append(hasMoreAfterClay ? ",\n" : ")\n");
         if (ctx.hasOreVeinRules) {
             sb.append("    const int lx, const int lz,\n");
             sb.append("    const int ore_has_vein,\n");
-            sb.append("    __local const float* ore_toggle,\n");
-            sb.append("    __local const float* ore_vein_a,\n");
-            sb.append("    __local const float* ore_vein_b,\n");
+            sb.append("    ").append(lq).append("const float* ore_toggle,\n");
+            sb.append("    ").append(lq).append("const float* ore_vein_a,\n");
+            final boolean hasMoreAfterOre = !ctx.noise2dToAuxIdx.isEmpty() || !hostC || dyn;
+            sb.append("    ").append(lq).append("const float* ore_vein_b").append(hasMoreAfterOre ? ",\n" : ")\n");
         }
         if (!ctx.noise2dToAuxIdx.isEmpty()) {
+            final boolean hasMoreAfterN2d = !hostC || dyn;
             if (ctx.noise2dToAuxIdx.size() <= 8) {
-                sb.append("    uint* n2d_mask, float* n2d_cache,\n");
+                sb.append("    uint* n2d_mask, float* n2d_cache").append(hasMoreAfterN2d ? ",\n" : ")\n");
             } else {
-                sb.append("    short* n2d_tag, float* n2d_val,\n");
+                sb.append("    short* n2d_tag, float* n2d_val").append(hasMoreAfterN2d ? ",\n" : ")\n");
             }
         }
-        sb.append("    __global const int* restrict gl_lut_spill)\n");
+        if (!hostC) {
+            sb.append("    __global const int* restrict gl_lut_spill)\n");
+        } else if (dyn) {
+            sb.append("    const int32_t* GL_RESTRICT gl_perlin_padj_all,\n");
+            sb.append("    const double* GL_RESTRICT gl_perlin_origins,\n");
+            sb.append("    const uint8_t* GL_RESTRICT gl_clay_bands,\n");
+            sb.append("    const uint64_t* GL_RESTRICT gl_rng_seeds,\n");
+            sb.append("    const int32_t generate_flat_bedrock)\n");
+        }
         sb.append("{\n");
+        if (hostC) {
+            sb.append("    (void)bx; (void)by; (void)bz; (void)biome_zoom_seed; (void)chunk_biomes;\n");
+            sb.append("    (void)min_qx; (void)min_qy; (void)min_qz; (void)q_size_y;\n");
+            sb.append("    (void)surface_depth; (void)surface_secondary; (void)min_surface_level;\n");
+            sb.append("    (void)grad_x; (void)grad_z; (void)stone_above; (void)stone_below;\n");
+            sb.append("    (void)water_height; (void)clay_offset;\n");
+            if (ctx.hasOreVeinRules) {
+                sb.append("    (void)lx; (void)lz; (void)ore_has_vein; (void)ore_toggle; (void)ore_vein_a; (void)ore_vein_b;\n");
+            }
+            if (!ctx.noise2dToAuxIdx.isEmpty()) {
+                sb.append(ctx.noise2dToAuxIdx.size() <= 8
+                    ? "    (void)n2d_mask; (void)n2d_cache;\n"
+                    : "    (void)n2d_tag; (void)n2d_val;\n");
+            }
+            if (dyn) {
+                sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins; (void)gl_clay_bands; (void)gl_rng_seeds; (void)generate_flat_bedrock;\n");
+            }
+        }
         sb.append("    int biome_id = -1;\n");
-        emitRuleBody(sb, rootRule, ctx, auxCalls, "    ");
+        sb.append("    (void)biome_id;\n");
+        emitRuleBody(sb, rootRule, ctx, auxCalls, "    ", hostC);
         sb.append("    return -1;\n");
         sb.append("}\n\n");
     }
@@ -1265,18 +1610,19 @@ public final class GpuVanillaSurfaceCompiler {
         final MaterialRule rule,
         final CompilationContext ctx,
         final List<String> auxCalls,
-        final String indent
+        final String indent,
+        final boolean hostC
     ) {
         if (rule instanceof MaterialRule.HolderHolder hh) {
-            emitRuleBody(sb, hh.holder().value(), ctx, auxCalls, indent);
+            emitRuleBody(sb, hh.holder().value(), ctx, auxCalls, indent, hostC);
         } else if (rule instanceof SequenceRule seq) {
             for (final MaterialRule child : seq.sequence()) {
-                emitRuleBody(sb, child, ctx, auxCalls, indent);
+                emitRuleBody(sb, child, ctx, auxCalls, indent, hostC);
             }
         } else if (rule instanceof ConditionRule cond) {
-            final String condExpr = emitConditionExpr(cond.ifTrue(), ctx, auxCalls);
+            final String condExpr = emitConditionExpr(cond.ifTrue(), ctx, auxCalls, hostC);
             sb.append(indent).append("if (").append(condExpr).append(") {\n");
-            emitRuleBody(sb, cond.thenRun(), ctx, auxCalls, indent + "    ");
+            emitRuleBody(sb, cond.thenRun(), ctx, auxCalls, indent + "    ", hostC);
             sb.append(indent).append("}\n");
         } else if (rule instanceof BlockRule blk) {
             final int id = ctx.blockToId.get(blk.resultState());
@@ -1294,12 +1640,22 @@ public final class GpuVanillaSurfaceCompiler {
                 sb.append(indent).append("    if (ov_d > 0.0f) {\n");
                 final PositionalRngSpec oreRng = Objects.requireNonNull(ctx.oreRng, "oreRng");
                 final String oreFloatCall;
-                if (oreRng.isLegacy()) {
-                    sb.append(indent).append("        ulong os = gl_legacy_init(bx, by, bz, ").append(toUnsignedHex(oreRng.seedLo())).append(");\n");
+                if (hostC && ctx.dynamicSeedTables) {
+                    final int slot = ctx.allocDynamicRngSlot(oreRng);
+                    if (oreRng.isLegacy()) {
+                        sb.append(indent).append("        ulong os = gl_legacy_init(bx, by, bz, gl_rng_seeds[").append(slot).append("]);\n");
+                        oreFloatCall = "gl_legacy_next_float(&os)";
+                    } else {
+                        sb.append(indent).append("        ulong os0 = gl_mth_get_seed(bx, by, bz) ^ gl_rng_seeds[").append(slot).append("];\n");
+                        sb.append(indent).append("        ulong os1 = gl_rng_seeds[").append(slot + 1).append("];\n");
+                        oreFloatCall = "gl_xoroshiro_next_float(&os0, &os1)";
+                    }
+                } else if (oreRng.isLegacy()) {
+                    sb.append(indent).append("        ulong os = gl_legacy_init(bx, by, bz, ").append(toUnsignedHex(oreRng.seedLo(), hostC)).append(");\n");
                     oreFloatCall = "gl_legacy_next_float(&os)";
                 } else {
-                    sb.append(indent).append("        ulong os0 = gl_mth_get_seed(bx, by, bz) ^ ").append(toUnsignedHex(oreRng.seedLo())).append(";\n");
-                    sb.append(indent).append("        ulong os1 = ").append(toUnsignedHex(oreRng.seedHi())).append(";\n");
+                    sb.append(indent).append("        ulong os0 = gl_mth_get_seed(bx, by, bz) ^ ").append(toUnsignedHex(oreRng.seedLo(), hostC)).append(";\n");
+                    sb.append(indent).append("        ulong os1 = ").append(toUnsignedHex(oreRng.seedHi(), hostC)).append(";\n");
                     oreFloatCall = "gl_xoroshiro_next_float(&os0, &os1)";
                 }
                 sb.append(indent).append("        if (").append(oreFloatCall).append(" <= ov_d) {\n");
@@ -1320,28 +1676,40 @@ public final class GpuVanillaSurfaceCompiler {
             final int oreId = ctx.blockToId.get(ore.oreBlock());
             final int rawOreId = ctx.blockToId.get(ore.rawOreBlock());
             final int fillerId = ctx.blockToId.get(ore.fillerBlock());
+            final String minIntFn = hostC ? "gl_host_min_i" : "min";
+            final String clampFloatFn = hostC ? "gl_host_clamp_f" : "clamp";
             sb.append(indent).append("if (ore_has_vein != 0 && by >= ").append(minY).append(" && by < ").append(maxY).append(") {\n");
             sb.append(indent).append("    const float vt = gl_ore_trilinear(ore_toggle, lx, by, lz);\n");
             sb.append(indent).append("    const float v_signed = ").append(whenPos ? "vt" : "-vt").append(";\n");
             sb.append(indent).append("    if (v_signed >= 0.4f) {\n");
-            sb.append(indent).append("        const float dist_edge = (float)min(").append(maxY).append(" - by, by - ").append(minY).append(");\n");
-            sb.append(indent).append("        const float roundoff = clamp(dist_edge * 0.05f, 0.0f, 1.0f) * 0.2f - 0.2f;\n");
+            sb.append(indent).append("        const float dist_edge = (float)").append(minIntFn).append("(").append(maxY).append(" - by, by - ").append(minY).append(");\n");
+            sb.append(indent).append("        const float roundoff = ").append(clampFloatFn).append("(dist_edge * 0.05f, 0.0f, 1.0f) * 0.2f - 0.2f;\n");
             sb.append(indent).append("        if (v_signed - 0.4f + roundoff >= 0.0f) {\n");
             sb.append(indent).append("            const float va = fabs(gl_ore_trilinear(ore_vein_a, lx, by, lz));\n");
             sb.append(indent).append("            const float vb = fabs(gl_ore_trilinear(ore_vein_b, lx, by, lz));\n");
             sb.append(indent).append("            if (0.08f - fmax(va, vb) >= 0.0f) {\n");
             final PositionalRngSpec oreRng = Objects.requireNonNull(ctx.oreRng, "oreRng");
             final String oreFloatCall;
-            if (oreRng.isLegacy()) {
-                sb.append(indent).append("                ulong os = gl_legacy_init(bx, by, bz, ").append(toUnsignedHex(oreRng.seedLo())).append(");\n");
+            if (hostC && ctx.dynamicSeedTables) {
+                final int slot = ctx.allocDynamicRngSlot(oreRng);
+                if (oreRng.isLegacy()) {
+                    sb.append(indent).append("                ulong os = gl_legacy_init(bx, by, bz, gl_rng_seeds[").append(slot).append("]);\n");
+                    oreFloatCall = "gl_legacy_next_float(&os)";
+                } else {
+                    sb.append(indent).append("                ulong os0 = gl_mth_get_seed(bx, by, bz) ^ gl_rng_seeds[").append(slot).append("];\n");
+                    sb.append(indent).append("                ulong os1 = gl_rng_seeds[").append(slot + 1).append("];\n");
+                    oreFloatCall = "gl_xoroshiro_next_float(&os0, &os1)";
+                }
+            } else if (oreRng.isLegacy()) {
+                sb.append(indent).append("                ulong os = gl_legacy_init(bx, by, bz, ").append(toUnsignedHex(oreRng.seedLo(), hostC)).append(");\n");
                 oreFloatCall = "gl_legacy_next_float(&os)";
             } else {
-                sb.append(indent).append("                ulong os0 = gl_mth_get_seed(bx, by, bz) ^ ").append(toUnsignedHex(oreRng.seedLo())).append(";\n");
-                sb.append(indent).append("                ulong os1 = ").append(toUnsignedHex(oreRng.seedHi())).append(";\n");
+                sb.append(indent).append("                ulong os0 = gl_mth_get_seed(bx, by, bz) ^ ").append(toUnsignedHex(oreRng.seedLo(), hostC)).append(";\n");
+                sb.append(indent).append("                ulong os1 = ").append(toUnsignedHex(oreRng.seedHi(), hostC)).append(";\n");
                 oreFloatCall = "gl_xoroshiro_next_float(&os0, &os1)";
             }
             sb.append(indent).append("                if (").append(oreFloatCall).append(" <= 0.7f) {\n");
-            sb.append(indent).append("                    const float rich = 0.1f + clamp((fabs(vt) - 0.4f) * 5.0f, 0.0f, 1.0f) * 0.2f;\n");
+            sb.append(indent).append("                    const float rich = 0.1f + ").append(clampFloatFn).append("((fabs(vt) - 0.4f) * 5.0f, 0.0f, 1.0f) * 0.2f;\n");
             sb.append(indent).append("                    if (").append(oreFloatCall).append(" < rich && (-0.3f - (").append(auxCalls.get(ctx.oreGapAuxIdx)).append(")) < 0.0f) {\n");
             sb.append(indent).append("                        return (").append(oreFloatCall).append(" < ").append(formatFloatLiteral(ore.rawOreChance())).append(") ? ").append(rawOreId).append(" : ").append(oreId).append(";\n");
             sb.append(indent).append("                    }\n");
@@ -1417,13 +1785,14 @@ public final class GpuVanillaSurfaceCompiler {
     private static String emitConditionExpr(
         final MaterialCondition cond,
         final CompilationContext ctx,
-        final List<String> auxCalls
+        final List<String> auxCalls,
+        final boolean hostC
     ) {
         if (cond instanceof MaterialCondition.HolderHolder hh) {
-            return emitConditionExpr(hh.holder().value(), ctx, auxCalls);
+            return emitConditionExpr(hh.holder().value(), ctx, auxCalls, hostC);
         }
         if (cond instanceof NotCondition not) {
-            return "(!(" + emitConditionExpr(not.target(), ctx, auxCalls) + "))";
+            return "(!(" + emitConditionExpr(not.target(), ctx, auxCalls, hostC) + "))";
         }
         if (cond instanceof BiomeCondition bc) {
             long m0 = 0L, m1 = 0L, m2 = 0L, m3 = 0L;
@@ -1440,7 +1809,7 @@ public final class GpuVanillaSurfaceCompiler {
                 }
             }
             return "gl_biome_in_mask(&biome_id, bx, by, bz, biome_zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y, "
-                + toUnsignedHex(m0) + ", " + toUnsignedHex(m1) + ", " + toUnsignedHex(m2) + ", " + toUnsignedHex(m3) + ")";
+                + toUnsignedHex(m0, hostC) + ", " + toUnsignedHex(m1, hostC) + ", " + toUnsignedHex(m2, hostC) + ", " + toUnsignedHex(m3, hostC) + ")";
         }
         if (cond instanceof StoneDepthCondition sdc) {
             final String depthVar = sdc.surfaceType() == CaveSurface.CEILING ? "stone_below" : "stone_above";
@@ -1491,9 +1860,12 @@ public final class GpuVanillaSurfaceCompiler {
                     }
                     cacheSlot++;
                 }
+                final String spillArg = !hostC
+                    ? ", gl_lut_spill"
+                    : (ctx.dynamicSeedTables ? ", gl_perlin_padj_all, gl_perlin_origins" : "");
                 valExpr = ctx.noise2dToAuxIdx.size() <= 8
-                    ? "gl_get_n2d(" + cacheSlot + ", bx, bz, n2d_mask, n2d_cache, gl_lut_spill)"
-                    : "gl_get_n2d(" + cacheSlot + ", bx, bz, n2d_tag, n2d_val, gl_lut_spill)";
+                    ? "gl_get_n2d(" + cacheSlot + ", bx, bz, n2d_mask, n2d_cache" + spillArg + ")"
+                    : "gl_get_n2d(" + cacheSlot + ", bx, bz, n2d_tag, n2d_val" + spillArg + ")";
             }
             final String lo = formatFloatLiteral(ntc.minThreshold());
             final String hi = formatFloatLiteral(ntc.maxThreshold());
@@ -1510,19 +1882,45 @@ public final class GpuVanillaSurfaceCompiler {
                 "VerticalGradientCondition random factory"
             );
             final float invSpan = 1.0f / (float) (falseY - trueY);
+            if (hostC && ctx.dynamicSeedTables) {
+                final int slot = ctx.allocDynamicRngSlot(rng);
+                if (rng.isLegacy()) {
+                    return "gl_vertical_gradient_legacy(bx, by, bz, " + trueY + ", " + falseY + ", "
+                        + formatFloatLiteral(invSpan) + ", gl_rng_seeds[" + slot + "])";
+                }
+                return "gl_vertical_gradient(bx, by, bz, " + trueY + ", " + falseY + ", "
+                    + formatFloatLiteral(invSpan) + ", gl_rng_seeds[" + slot + "], gl_rng_seeds[" + (slot + 1) + "])";
+            }
             if (rng.isLegacy()) {
                 return "gl_vertical_gradient_legacy(bx, by, bz, " + trueY + ", " + falseY + ", "
-                    + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo()) + ")";
+                    + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo(), hostC) + ")";
             }
             return "gl_vertical_gradient(bx, by, bz, " + trueY + ", " + falseY + ", "
-                + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo()) + ", "
-                + toUnsignedHex(rng.seedHi()) + ")";
+                + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo(), hostC) + ", "
+                + toUnsignedHex(rng.seedHi(), hostC) + ")";
         }
         if (cond instanceof io.papermc.paper.world.worldgen.OptionallyFlatBedrockCondition ofb) {
-            final boolean hasFlatBedrock = ctx.generateFlatBedrock;
             final int tempTrueY = ofb.trueAtAndBelow().resolveY(ctx.worldGenContext);
             final int tempFalseY = ofb.falseAtAndAbove().resolveY(ctx.worldGenContext);
             final int flatY = ofb.isRoof() ? Math.max(tempFalseY, tempTrueY) - 1 : Math.min(tempFalseY, tempTrueY);
+            if (hostC && ctx.dynamicSeedTables) {
+                if (tempTrueY >= tempFalseY) {
+                    return "(generate_flat_bedrock ? (by <= " + flatY + ") : (by <= " + tempTrueY + "))";
+                }
+                final PositionalRngSpec rng = Objects.requireNonNull(
+                    PositionalRngSpec.from(ctx.randomState.getOrCreateRandomFactory(ofb.randomName())),
+                    "OptionallyFlatBedrockCondition random factory"
+                );
+                final int slot = ctx.allocDynamicRngSlot(rng);
+                final float invSpan = 1.0f / (float) (tempFalseY - tempTrueY);
+                final String gradExpr = rng.isLegacy()
+                    ? "gl_vertical_gradient_legacy(bx, by, bz, " + tempTrueY + ", " + tempFalseY + ", "
+                        + formatFloatLiteral(invSpan) + ", gl_rng_seeds[" + slot + "])"
+                    : "gl_vertical_gradient(bx, by, bz, " + tempTrueY + ", " + tempFalseY + ", "
+                        + formatFloatLiteral(invSpan) + ", gl_rng_seeds[" + slot + "], gl_rng_seeds[" + (slot + 1) + "])";
+                return "(generate_flat_bedrock ? (by <= " + flatY + ") : " + gradExpr + ")";
+            }
+            final boolean hasFlatBedrock = ctx.generateFlatBedrock;
             final int trueY = hasFlatBedrock ? flatY : tempTrueY;
             final int falseY = hasFlatBedrock ? flatY : tempFalseY;
             if (trueY >= falseY) {
@@ -1535,11 +1933,11 @@ public final class GpuVanillaSurfaceCompiler {
             final float invSpan = 1.0f / (float) (falseY - trueY);
             if (rng.isLegacy()) {
                 return "gl_vertical_gradient_legacy(bx, by, bz, " + trueY + ", " + falseY + ", "
-                    + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo()) + ")";
+                    + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo(), hostC) + ")";
             }
             return "gl_vertical_gradient(bx, by, bz, " + trueY + ", " + falseY + ", "
-                + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo()) + ", "
-                + toUnsignedHex(rng.seedHi()) + ")";
+                + formatFloatLiteral(invSpan) + ", " + toUnsignedHex(rng.seedLo(), hostC) + ", "
+                + toUnsignedHex(rng.seedHi(), hostC) + ")";
         }
         if (cond instanceof TemperatureCondition) {
             return "gl_is_cold_enough_to_snow(&biome_id, bx, by, bz, biome_zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y)";
@@ -1560,7 +1958,28 @@ public final class GpuVanillaSurfaceCompiler {
         final int gXz = hasCoarse ? coarseSpec.gridSizeXz() : 5;
         final int gY = hasCoarse ? coarseSpec.gridSizeY() : 3;
         final int nCh = hasCoarse ? coarseSpec.coarseFunctionNames().size() : 0;
-        final int coarseTotal = hasCoarse ? (gXz * gY * gXz * nCh) : 0;
+        final int pts2d = gXz * gXz;
+        final int pts3d = gXz * gY * gXz;
+        final boolean[] chIs2D = new boolean[nCh];
+        final int[] chOffsets = new int[nCh];
+        final int[] chSlotStart = new int[nCh];
+        final int[] chSlotEnd = new int[nCh];
+        int coarseLocalSize = 0;
+        int totalCoarseSlots = 0;
+        if (hasCoarse) {
+            for (int c = 0; c < nCh; c++) {
+                final String fnName = coarseSpec.coarseFunctionNames().get(c);
+                chIs2D[c] = isCoarseChannel2D(primaryPrefix, fnName);
+                chOffsets[c] = coarseLocalSize;
+                final int pts = chIs2D[c] ? pts2d : pts3d;
+                coarseLocalSize += pts;
+                // Align every channel's dispatch slice to 32-lane warp boundaries for zero SIMT divergence.
+                final int aligned = ((pts + 31) / 32) * 32;
+                chSlotStart[c] = totalCoarseSlots;
+                totalCoarseSlots += aligned;
+                chSlotEnd[c] = totalCoarseSlots;
+            }
+        }
 
         sb.append("static inline float gl_bury_contrib(const float dx, const float dy, const float dz) {\n");
         sb.append("    const float d2 = dx * dx + dy * dy + dz * dz;\n");
@@ -1603,38 +2022,57 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    const int bx = orig.x + lx;\n");
         sb.append("    const int bz = orig.z + lz;\n");
         if (hasCoarse) {
-            sb.append("    __local float coarse_vals[").append(coarseTotal).append("];\n");
-            sb.append("    for (int idx = tid; idx < ").append(coarseTotal).append("; idx += 256) {\n");
-            sb.append("        int rem = idx;\n");
-            sb.append("        const int ch = rem % ").append(nCh).append("; rem /= ").append(nCh).append(";\n");
-            sb.append("        const int cx = rem % ").append(gXz).append("; rem /= ").append(gXz).append(";\n");
-            sb.append("        const int cz = rem % ").append(gXz).append("; rem /= ").append(gXz).append(";\n");
-            sb.append("        const int cy = rem;\n");
-            sb.append("        const int cbx = orig.x + cx * ").append(cellXz).append(";\n");
-            sb.append("        const int cby = sec_min_y + cy * ").append(cellY).append(";\n");
-            sb.append("        const int cbz = orig.z + cz * ").append(cellXz).append(";\n");
-            sb.append("        float cv = 0.0f;\n");
+            sb.append("    __local float coarse_vals[").append(coarseLocalSize).append("];\n");
+            sb.append("    for (int slot = tid; slot < ").append(totalCoarseSlots).append("; slot += 256) {\n");
             for (int c = 0; c < nCh; c++) {
                 final String fnName = coarseSpec.coarseFunctionNames().get(c);
                 final boolean isQ32 = primaryPrefix.contains("long " + fnName + "(");
                 final boolean acceptsSpill = primaryPrefix.contains(fnName + "(int ") && primaryPrefix.contains("gl_lut_spill");
-                final String call = acceptsSpill
-                    ? fnName + "(cbx, cby, cbz, gl_lut_spill)"
-                    : fnName + "(cbx, cby, cbz)";
-                sb.append(c == 0 ? "        if (ch == 0) { cv = " : "        else if (ch == " + c + ") { cv = ");
-                if (isQ32) {
-                    sb.append("q32_to_f32(").append(call).append("); }\n");
+                final int pts = chIs2D[c] ? pts2d : pts3d;
+                sb.append(c == 0 ? "        if (slot < " : "        else if (slot < ").append(chSlotEnd[c]).append(") {\n");
+                sb.append("            const int pt = slot - ").append(chSlotStart[c]).append(";\n");
+                sb.append("            if (pt < ").append(pts).append(") {\n");
+                sb.append("                const int cx = pt % ").append(gXz).append(";\n");
+                if (chIs2D[c]) {
+                    sb.append("                const int cz = pt / ").append(gXz).append(";\n");
+                    sb.append("                const int cbx = orig.x + cx * ").append(cellXz).append(";\n");
+                    sb.append("                const int cbz = orig.z + cz * ").append(cellXz).append(";\n");
+                    final String call = acceptsSpill
+                        ? fnName + "(cbx, sec_min_y, cbz, gl_lut_spill)"
+                        : fnName + "(cbx, sec_min_y, cbz)";
+                    sb.append("                coarse_vals[").append(chOffsets[c]).append(" + pt] = ");
+                    sb.append(isQ32 ? "q32_to_f32(" + call + ")" : "(float)(" + call + ")").append(";\n");
                 } else {
-                    sb.append("(float)(").append(call).append("); }\n");
+                    sb.append("                const int tmp = pt / ").append(gXz).append(";\n");
+                    sb.append("                const int cz = tmp % ").append(gXz).append(";\n");
+                    sb.append("                const int cy = tmp / ").append(gXz).append(";\n");
+                    sb.append("                const int cbx = orig.x + cx * ").append(cellXz).append(";\n");
+                    sb.append("                const int cby = sec_min_y + cy * ").append(cellY).append(";\n");
+                    sb.append("                const int cbz = orig.z + cz * ").append(cellXz).append(";\n");
+                    final String call = acceptsSpill
+                        ? fnName + "(cbx, cby, cbz, gl_lut_spill)"
+                        : fnName + "(cbx, cby, cbz)";
+                    sb.append("                coarse_vals[").append(chOffsets[c]).append(" + pt] = ");
+                    sb.append(isQ32 ? "q32_to_f32(" + call + ")" : "(float)(" + call + ")").append(";\n");
                 }
+                sb.append("            }\n");
+                sb.append("        }\n");
             }
-            sb.append("        coarse_vals[idx] = cv;\n");
             sb.append("    }\n");
             sb.append("    barrier(CLK_LOCAL_MEM_FENCE);\n");
             sb.append("    const int cx0 = lx / ").append(cellXz).append(";\n");
             sb.append("    const int cz0 = lz / ").append(cellXz).append(";\n");
             sb.append("    const float tx = (float)(lx - cx0 * ").append(cellXz).append(") * ").append(1.0f / cellXz).append("f;\n");
             sb.append("    const float tz = (float)(lz - cz0 * ").append(cellXz).append(") * ").append(1.0f / cellXz).append("f;\n");
+            for (int c = 0; c < nCh; c++) {
+                if (chIs2D[c]) {
+                    sb.append("    const int b2d_").append(c).append(" = ").append(chOffsets[c]).append(" + cz0 * ").append(gXz).append(" + cx0;\n");
+                    sb.append("    const float interp_").append(c).append(" = ");
+                    sb.append("(coarse_vals[b2d_").append(c).append("] + tx * (coarse_vals[b2d_").append(c).append(" + 1] - coarse_vals[b2d_").append(c).append("])) + tz * (");
+                    sb.append("(coarse_vals[b2d_").append(c).append(" + ").append(gXz).append("] + tx * (coarse_vals[b2d_").append(c).append(" + ").append(gXz + 1).append("] - coarse_vals[b2d_").append(c).append(" + ").append(gXz).append("])) - ");
+                    sb.append("(coarse_vals[b2d_").append(c).append("] + tx * (coarse_vals[b2d_").append(c).append(" + 1] - coarse_vals[b2d_").append(c).append("])));\n");
+                }
+            }
         }
         sb.append("    const int sec_voxel_base = sec_gid * 4096;\n");
         sb.append("    const int2 bmeta = batch_beard_meta[batch_idx];\n");
@@ -1649,31 +2087,64 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("            if (sec_min_y + 15 >= imin_y && sec_min_y <= imax_y) { sec_has_beard = 1; break; }\n");
         sb.append("        }\n");
         sb.append("    }\n");
-        sb.append("    for (int ly = 0; ly < 16; ly++) {\n");
-        sb.append("        const int by = sec_min_y + ly;\n");
-        sb.append("        ");
-        if (hasCoarse) {
-            sb.append("const int cy0 = ly / ").append(cellY).append(";\n");
-            sb.append("        const float ty = (float)(ly - cy0 * ").append(cellY).append(") * ").append(1.0f / cellY).append("f;\n");
+        final boolean hoistedCellY = hasCoarse && (16 % cellY == 0);
+        if (hoistedCellY) {
+            final int cellsY = 16 / cellY;
+            final float invCellY = 1.0f / (float) cellY;
+            sb.append("    for (int cy0 = 0; cy0 < ").append(cellsY).append("; cy0++) {\n");
+            sb.append("        const int cell_base = (cy0 * ").append(gXz).append(" + cz0) * ").append(gXz).append(" + cx0;\n");
             for (int c = 0; c < nCh; c++) {
-                sb.append("        float interp_").append(c).append(";\n");
-                sb.append("        {\n");
-                sb.append("            const int b000 = (((cy0 * ").append(gXz).append(" + cz0) * ").append(gXz).append(" + cx0) * ").append(nCh).append(" + ").append(c).append(");\n");
-                sb.append("            const int b100 = b000 + ").append(nCh).append(";\n");
-                sb.append("            const int b001 = b000 + ").append(gXz * nCh).append(";\n");
-                sb.append("            const int b101 = b001 + ").append(nCh).append(";\n");
-                sb.append("            const int b010 = b000 + ").append(gXz * gXz * nCh).append(";\n");
-                sb.append("            const int b110 = b010 + ").append(nCh).append(";\n");
-                sb.append("            const int b011 = b010 + ").append(gXz * nCh).append(";\n");
-                sb.append("            const int b111 = b011 + ").append(nCh).append(";\n");
-                sb.append("            const float y00 = coarse_vals[b000] + ty * (coarse_vals[b010] - coarse_vals[b000]);\n");
-                sb.append("            const float y10 = coarse_vals[b100] + ty * (coarse_vals[b110] - coarse_vals[b100]);\n");
-                sb.append("            const float y01 = coarse_vals[b001] + ty * (coarse_vals[b011] - coarse_vals[b001]);\n");
-                sb.append("            const float y11 = coarse_vals[b101] + ty * (coarse_vals[b111] - coarse_vals[b101]);\n");
-                sb.append("            const float x0 = y00 + tx * (y10 - y00);\n");
-                sb.append("            const float x1 = y01 + tx * (y11 - y01);\n");
-                sb.append("            interp_").append(c).append(" = x0 + tz * (x1 - x0);\n");
-                sb.append("        }\n");
+                if (!chIs2D[c]) {
+                    sb.append("        const int cb_").append(c).append(" = ").append(chOffsets[c]).append(" + cell_base;\n");
+                    sb.append("        const float bot_").append(c).append(" = ");
+                    sb.append("(coarse_vals[cb_").append(c).append("] + tx * (coarse_vals[cb_").append(c).append(" + 1] - coarse_vals[cb_").append(c).append("])) + tz * (");
+                    sb.append("(coarse_vals[cb_").append(c).append(" + ").append(gXz).append("] + tx * (coarse_vals[cb_").append(c).append(" + ").append(gXz + 1).append("] - coarse_vals[cb_").append(c).append(" + ").append(gXz).append("])) - ");
+                    sb.append("(coarse_vals[cb_").append(c).append("] + tx * (coarse_vals[cb_").append(c).append(" + 1] - coarse_vals[cb_").append(c).append("])));\n");
+                    sb.append("        const float top_").append(c).append(" = ");
+                    sb.append("(coarse_vals[cb_").append(c).append(" + ").append(pts2d).append("] + tx * (coarse_vals[cb_").append(c).append(" + ").append(pts2d + 1).append("] - coarse_vals[cb_").append(c).append(" + ").append(pts2d).append("])) + tz * (");
+                    sb.append("(coarse_vals[cb_").append(c).append(" + ").append(pts2d + gXz).append("] + tx * (coarse_vals[cb_").append(c).append(" + ").append(pts2d + gXz + 1).append("] - coarse_vals[cb_").append(c).append(" + ").append(pts2d + gXz).append("])) - ");
+                    sb.append("(coarse_vals[cb_").append(c).append(" + ").append(pts2d).append("] + tx * (coarse_vals[cb_").append(c).append(" + ").append(pts2d + 1).append("] - coarse_vals[cb_").append(c).append(" + ").append(pts2d).append("])));\n");
+                    sb.append("        const float step_").append(c).append(" = (top_").append(c).append(" - bot_").append(c).append(") * ").append(invCellY).append("f;\n");
+                }
+            }
+            sb.append("        for (int sub_y = 0; sub_y < ").append(cellY).append("; sub_y++) {\n");
+            sb.append("            const int ly = cy0 * ").append(cellY).append(" + sub_y;\n");
+            sb.append("            const int by = sec_min_y + ly;\n");
+            for (int c = 0; c < nCh; c++) {
+                if (!chIs2D[c]) {
+                    sb.append("            const float interp_").append(c).append(" = bot_").append(c).append(" + step_").append(c).append(" * (float)sub_y;\n");
+                }
+            }
+        } else {
+            sb.append("    for (int ly = 0; ly < 16; ly++) {\n");
+            sb.append("        const int by = sec_min_y + ly;\n");
+            sb.append("        ");
+            if (hasCoarse) {
+                sb.append("const int cy0 = ly / ").append(cellY).append(";\n");
+                sb.append("        const float ty = (float)(ly - cy0 * ").append(cellY).append(") * ").append(1.0f / cellY).append("f;\n");
+                sb.append("        const int cell_base = (cy0 * ").append(gXz).append(" + cz0) * ").append(gXz).append(" + cx0;\n");
+                for (int c = 0; c < nCh; c++) {
+                    if (!chIs2D[c]) {
+                        sb.append("        float interp_").append(c).append(";\n");
+                        sb.append("        {\n");
+                        sb.append("            const int b000 = ").append(chOffsets[c]).append(" + cell_base;\n");
+                        sb.append("            const int b100 = b000 + 1;\n");
+                        sb.append("            const int b001 = b000 + ").append(gXz).append(";\n");
+                        sb.append("            const int b101 = b001 + 1;\n");
+                        sb.append("            const int b010 = b000 + ").append(pts2d).append(";\n");
+                        sb.append("            const int b110 = b010 + 1;\n");
+                        sb.append("            const int b011 = b010 + ").append(gXz).append(";\n");
+                        sb.append("            const int b111 = b011 + 1;\n");
+                        sb.append("            const float y00 = coarse_vals[b000] + ty * (coarse_vals[b010] - coarse_vals[b000]);\n");
+                        sb.append("            const float y10 = coarse_vals[b100] + ty * (coarse_vals[b110] - coarse_vals[b100]);\n");
+                        sb.append("            const float y01 = coarse_vals[b001] + ty * (coarse_vals[b011] - coarse_vals[b001]);\n");
+                        sb.append("            const float y11 = coarse_vals[b101] + ty * (coarse_vals[b111] - coarse_vals[b101]);\n");
+                        sb.append("            const float x0 = y00 + tx * (y10 - y00);\n");
+                        sb.append("            const float x1 = y01 + tx * (y11 - y01);\n");
+                        sb.append("            interp_").append(c).append(" = x0 + tz * (x1 - x0);\n");
+                        sb.append("        }\n");
+                    }
+                }
             }
         }
         sb.append("        float d = ").append(combinerCallExpr).append(";\n");
@@ -1720,8 +2191,64 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("            code = ").append(defaultFluidIsAir ? "0" : "2").append(";\n");
         sb.append("        }\n");
         sb.append("        out_voxels[sec_voxel_base + ((ly << 8) | (lz << 4) | lx)] = code;\n");
+        if (hoistedCellY) {
+            sb.append("        }\n");
+        }
         sb.append("    }\n");
         sb.append("}\n");
+    }
+
+    private static boolean isCoarseChannel2D(final String source, final String fnName) {
+        final String needle = fnName + "(";
+        int searchFrom = 0;
+        while (true) {
+            final int idx = source.indexOf(needle, searchFrom);
+            if (idx < 0) {
+                return false;
+            }
+            searchFrom = idx + needle.length();
+            if (idx > 0) {
+                final char prev = source.charAt(idx - 1);
+                if (Character.isJavaIdentifierPart(prev)) {
+                    continue;
+                }
+            }
+            final int closeParen = source.indexOf(')', searchFrom);
+            if (closeParen < 0) {
+                return false;
+            }
+            int openBrace = closeParen + 1;
+            while (openBrace < source.length() && Character.isWhitespace(source.charAt(openBrace))) {
+                openBrace++;
+            }
+            if (openBrace >= source.length() || source.charAt(openBrace) != '{') {
+                continue;
+            }
+            final String[] params = source.substring(searchFrom, closeParen).split(",");
+            if (params.length < 3) {
+                return false;
+            }
+            final String[] yTokens = params[1].trim().split("\\s+");
+            final String yParam = yTokens[yTokens.length - 1];
+            if (yParam.isEmpty()) {
+                return false;
+            }
+            int depth = 1;
+            int pos = openBrace + 1;
+            while (pos < source.length() && depth > 0) {
+                final char ch = source.charAt(pos++);
+                if (ch == '{') {
+                    depth++;
+                } else if (ch == '}') {
+                    depth--;
+                }
+            }
+            if (depth != 0) {
+                return false;
+            }
+            final String body = source.substring(openBrace + 1, pos - 1);
+            return !java.util.regex.Pattern.compile("\\b" + java.util.regex.Pattern.quote(yParam) + "\\b").matcher(body).find();
+        }
     }
 
     private static void emitSurfaceApplyKernel(
@@ -2078,6 +2605,509 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("}\n");
     }
 
+    private static void emitCpuSurfaceApplyFunction(
+        final StringBuilder sb,
+        final CompilationContext ctx,
+        final List<String> auxCalls,
+        final List<String> auxVec8Calls,
+        final PositionalRngSpec noiseRng,
+        final String kernelName
+    ) {
+        final boolean dyn = ctx.dynamicSeedTables;
+        final int noiseRngSlot = dyn ? ctx.allocDynamicRngSlot(noiseRng) : -1;
+        final boolean canGpuPack4Bit = ctx.blockPalette.size() <= 64;
+        long surfOpaqueMask = 0L;
+        long oceanOpaqueMask = 0L;
+        if (canGpuPack4Bit) {
+            final var surfPred = net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG.isOpaque();
+            final var oceanPred = net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
+            for (int i = 0; i < ctx.blockPalette.size(); i++) {
+                final BlockState st = ctx.blockPalette.get(i);
+                if (surfPred.test(st)) {
+                    surfOpaqueMask |= (1L << i);
+                }
+                if (oceanPred.test(st)) {
+                    oceanOpaqueMask |= (1L << i);
+                }
+            }
+        }
+
+        if (ctx.hasOreVeinRules) {
+            // Static 5x5x16 = 400 coarse ore-vein coordinate offset tables (eliminating 4-strip duplication on CPU).
+            sb.append("static const int32_t gl_ore_dx400[400] = {");
+            for (int i = 0; i < 400; i++) {
+                if (i > 0) sb.append(',');
+                sb.append((i % 5) << 2);
+            }
+            sb.append("};\n");
+            sb.append("static const int32_t gl_ore_dz400[400] = {");
+            for (int i = 0; i < 400; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(((i / 5) % 5) << 2);
+            }
+            sb.append("};\n");
+            sb.append("static const int32_t gl_ore_y400[400] = {");
+            for (int i = 0; i < 400; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(-64 + ((i / 25) << 3));
+            }
+            sb.append("};\n\n");
+        }
+
+        sb.append("GL_EXPORT int32_t ").append(kernelName).append("(\n")
+            .append("    uint8_t* GL_RESTRICT out_voxels,\n")
+            .append("    uint16_t* GL_RESTRICT out_meta,\n")
+            .append("    uint8_t* GL_RESTRICT out_chunk_flag,\n")
+            .append("    int32_t origin_bx,\n")
+            .append("    int32_t origin_by,\n")
+            .append("    int32_t origin_bz,\n")
+            .append("    const uint8_t* GL_RESTRICT chunk_biomes,\n")
+            .append("    const float* GL_RESTRICT prelim_corners4,\n")
+            .append("    int32_t section_count,\n")
+            .append("    int32_t min_block_y,\n")
+            .append("    int64_t biome_zoom_seed,\n")
+            .append("    uint16_t* GL_RESTRICT out_heightmaps");
+        if (dyn) {
+            sb.append(",\n")
+                .append("    const int32_t* GL_RESTRICT gl_perlin_padj_all,\n")
+                .append("    const double* GL_RESTRICT gl_perlin_origins,\n")
+                .append("    const uint8_t* GL_RESTRICT gl_clay_bands,\n")
+                .append("    const uint64_t* GL_RESTRICT gl_rng_seeds,\n")
+                .append("    int32_t generate_flat_bedrock");
+        }
+        sb.append("\n) {\n")
+            .append("    (void)origin_by;\n");
+        if (dyn) {
+            sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins; (void)gl_clay_bands; (void)gl_rng_seeds; (void)generate_flat_bedrock;\n");
+        }
+        sb.append("    if (out_voxels == NULL || out_meta == NULL || out_chunk_flag == NULL || chunk_biomes == NULL || prelim_corners4 == NULL || section_count <= 0 || section_count > 64) {\n")
+            .append("        return -1;\n")
+            .append("    }\n")
+            .append("    const int q_size_y = section_count * 4;\n")
+            .append("    const int min_qx = origin_bx >> 2;\n")
+            .append("    const int min_qy = min_block_y >> 2;\n")
+            .append("    const int min_qz = origin_bz >> 2;\n")
+            .append("    const int max_block_y = min_block_y + section_count * 16 - 1;\n")
+            .append("    int top_non_empty_sec = -1;\n")
+            .append("    for (int s = section_count - 1; s >= 0; --s) {\n")
+            .append("        const uint64_t* GL_RESTRICT w = (const uint64_t*)(out_voxels + ((size_t)s << 12));\n")
+            .append("        uint64_t acc = 0ULL;\n")
+            .append("        for (int i = 0; i < 512; ++i) { acc |= w[i]; }\n")
+            .append("        if (acc != 0ULL) { top_non_empty_sec = s; break; }\n")
+            .append("    }\n")
+            .append("    const int scan_max_y = top_non_empty_sec >= 0 ? (min_block_y + top_non_empty_sec * 16 + 15) : (min_block_y - 1);\n")
+            .append("    int max_written_y = scan_max_y;\n")
+            .append("    int col_world_surface[256];\n")
+            .append("    int col_surf_biome[256];\n")
+            .append("    int chunk_special_flag = 0;\n")
+            .append("    for (int lz = 0; lz < 16; ++lz) {\n")
+            .append("        const int bz = origin_bz + lz;\n")
+            .append("        for (int lx = 0; lx < 16; ++lx) {\n")
+            .append("            const int bx = origin_bx + lx;\n")
+            .append("            const int col_idx = (lz << 4) | lx;\n")
+            .append("            int world_surf_y = min_block_y;\n")
+            .append("            for (int y = scan_max_y; y >= min_block_y; --y) {\n")
+            .append("                const int s_idx = (y - min_block_y) >> 4;\n")
+            .append("                if (out_voxels[s_idx * 4096 + (((y & 15) << 8) | col_idx)] != 0) {\n")
+            .append("                    world_surf_y = y + 1;\n")
+            .append("                    break;\n")
+            .append("                }\n")
+            .append("            }\n")
+            .append("            const int surf_biome = gl_biome_manager_get(bx, world_surf_y, bz, biome_zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y);\n")
+            .append("            col_surf_biome[col_idx] = surf_biome;\n");
+        if (ctx.badlandsSurfaceAuxIdx >= 0) {
+            sb.append("            if (surf_biome == GL_BIOME_ERODED_BADLANDS) {\n")
+                .append("                const int by = 0;\n")
+                .append("                const float bs = fabs(").append(auxCalls.get(ctx.badlandsSurfaceAuxIdx)).append(" * 8.25f);\n")
+                .append("                const float bp = ").append(auxCalls.get(ctx.badlandsPillarAuxIdx)).append(" * 15.0f;\n")
+                .append("                const float pbuf = fmin(bs, bp);\n")
+                .append("                if (pbuf > 0.0f) {\n")
+                .append("                    const float pfloor = fabs(").append(auxCalls.get(ctx.badlandsPillarRoofAuxIdx)).append(" * 1.5f);\n")
+                .append("                    const float ext_top = 64.0f + fmin(pbuf * pbuf * 2.5f, ceil(pfloor * 50.0f) + 24.0f);\n")
+                .append("                    const int ext_start_y = gl_host_min_i((int)floor(ext_top), max_block_y);\n")
+                .append("                    if (world_surf_y <= ext_start_y) {\n")
+                .append("                        int hit_water = 0;\n")
+                .append("                        for (int ey = ext_start_y; ey >= min_block_y; --ey) {\n")
+                .append("                            const uchar ec = out_voxels[((ey - min_block_y) >> 4) * 4096 + (((ey & 15) << 8) | col_idx)];\n")
+                .append("                            if (ec == 1) break;\n")
+                .append("                            if (ec == 2) { hit_water = 1; break; }\n")
+                .append("                        }\n")
+                .append("                        if (hit_water == 0) {\n")
+                .append("                            for (int ey = ext_start_y; ey >= min_block_y; --ey) {\n")
+                .append("                                const int ev_idx = ((ey - min_block_y) >> 4) * 4096 + (((ey & 15) << 8) | col_idx);\n")
+                .append("                                if (out_voxels[ev_idx] != 0) break;\n")
+                .append("                                out_voxels[ev_idx] = 1;\n")
+                .append("                            }\n")
+                .append("                            if (ext_start_y + 1 > world_surf_y) world_surf_y = ext_start_y + 1;\n")
+                .append("                        }\n")
+                .append("                    }\n")
+                .append("                }\n")
+                .append("            }\n");
+            if (ctx.icebergSurfaceAuxIdx < 0) {
+                sb.append("            if (surf_biome == GL_BIOME_FROZEN_OCEAN || surf_biome == GL_BIOME_DEEP_FROZEN_OCEAN) { chunk_special_flag = 1; }\n");
+            }
+        } else {
+            sb.append("            if (surf_biome == GL_BIOME_ERODED_BADLANDS || surf_biome == GL_BIOME_FROZEN_OCEAN || surf_biome == GL_BIOME_DEEP_FROZEN_OCEAN) { chunk_special_flag = 1; }\n");
+        }
+        sb.append("            col_world_surface[col_idx] = world_surf_y;\n")
+            .append("            if (world_surf_y > max_written_y) max_written_y = world_surf_y;\n")
+            .append("        }\n")
+            .append("    }\n")
+            .append("    if (chunk_special_flag == 0) {\n");
+
+        // Precompute 256 per-column surface noises in 32 x 8-wide AVX2 batches (with portable scalar fallback).
+        final String surfNoiseV8 = vec8ExprOrEmpty(auxVec8Calls, ctx.surfaceNoiseAuxIdx);
+        final String surfSecV8 = ctx.usesSurfaceSecondary ? vec8ExprOrEmpty(auxVec8Calls, ctx.surfaceSecondaryAuxIdx) : "";
+        final String clayOffV8 = ctx.usesClayBands ? vec8ExprOrEmpty(auxVec8Calls, ctx.clayBandsOffsetAuxIdx) : "";
+        sb.append("        GL_ALIGNAS(32) float col_surf_noise[256];\n");
+        if (ctx.usesSurfaceSecondary) {
+            sb.append("        GL_ALIGNAS(32) float col_surf_sec[256];\n");
+        }
+        if (ctx.usesClayBands) {
+            sb.append("        GL_ALIGNAS(32) float col_clay_off[256];\n");
+        }
+        final boolean canVec8Cols = !surfNoiseV8.isEmpty()
+            && (!ctx.usesSurfaceSecondary || !surfSecV8.isEmpty())
+            && (!ctx.usesClayBands || !clayOffV8.isEmpty());
+        if (canVec8Cols) {
+            sb.append("#if defined(__AVX2__)\n")
+                .append("        {\n")
+                .append("            const __m256i by_v8 = _mm256_setzero_si256();\n")
+                .append("            const __m256i lx_lo = _mm256_add_epi32(_mm256_set1_epi32(origin_bx), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));\n")
+                .append("            const __m256i lx_hi = _mm256_add_epi32(_mm256_set1_epi32(origin_bx), _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15));\n")
+                .append("            (void)by_v8;\n")
+                .append("            for (int lz = 0; lz < 16; ++lz) {\n")
+                .append("                const __m256i bz_v8 = _mm256_set1_epi32(origin_bz + lz);\n")
+                .append("                const int row = lz << 4;\n")
+                .append("                __m256i bx_v8 = lx_lo;\n")
+                .append("                _mm256_store_ps(col_surf_noise + row, ").append(surfNoiseV8).append(");\n");
+            if (ctx.usesSurfaceSecondary) {
+                sb.append("                _mm256_store_ps(col_surf_sec + row, ").append(surfSecV8).append(");\n");
+            }
+            if (ctx.usesClayBands) {
+                sb.append("                _mm256_store_ps(col_clay_off + row, ").append(clayOffV8).append(");\n");
+            }
+            sb.append("                bx_v8 = lx_hi;\n")
+                .append("                _mm256_store_ps(col_surf_noise + row + 8, ").append(surfNoiseV8).append(");\n");
+            if (ctx.usesSurfaceSecondary) {
+                sb.append("                _mm256_store_ps(col_surf_sec + row + 8, ").append(surfSecV8).append(");\n");
+            }
+            if (ctx.usesClayBands) {
+                sb.append("                _mm256_store_ps(col_clay_off + row + 8, ").append(clayOffV8).append(");\n");
+            }
+            sb.append("            }\n")
+                .append("        }\n")
+                .append("#else\n");
+        }
+        sb.append("        for (int lz = 0; lz < 16; ++lz) {\n")
+            .append("            const int bz = origin_bz + lz;\n")
+            .append("            const int by = 0; (void)by;\n")
+            .append("            for (int lx = 0; lx < 16; ++lx) {\n")
+            .append("                const int bx = origin_bx + lx;\n")
+            .append("                const int ci = (lz << 4) | lx;\n")
+            .append("                col_surf_noise[ci] = ").append(auxCalls.get(ctx.surfaceNoiseAuxIdx)).append(";\n");
+        if (ctx.usesSurfaceSecondary) {
+            sb.append("                col_surf_sec[ci] = ").append(auxCalls.get(ctx.surfaceSecondaryAuxIdx)).append(";\n");
+        }
+        if (ctx.usesClayBands) {
+            sb.append("                col_clay_off[ci] = ").append(auxCalls.get(ctx.clayBandsOffsetAuxIdx)).append(";\n");
+        }
+        sb.append("            }\n")
+            .append("        }\n");
+        if (canVec8Cols) {
+            sb.append("#endif\n");
+        }
+
+        // Precompute unified 5x5x16 = 400 coarse ore-vein grid once per chunk in 50 x 8-wide AVX2 batches.
+        if (ctx.hasOreVeinRules) {
+            final String oreTogV8 = vec8ExprOrEmpty(auxVec8Calls, ctx.oreVeininessAuxIdx);
+            final String oreAV8 = vec8ExprOrEmpty(auxVec8Calls, ctx.oreVeinAAuxIdx);
+            final String oreBV8 = vec8ExprOrEmpty(auxVec8Calls, ctx.oreVeinBAuxIdx);
+            final boolean canVec8Ore = !oreTogV8.isEmpty() && !oreAV8.isEmpty() && !oreBV8.isEmpty();
+            sb.append("        int ore_has_vein = 0;\n")
+                .append("        GL_ALIGNAS(32) float ore_toggle[400];\n")
+                .append("        GL_ALIGNAS(32) float ore_vein_a[400];\n")
+                .append("        GL_ALIGNAS(32) float ore_vein_b[400];\n");
+            if (canVec8Ore) {
+                sb.append("#if defined(__AVX2__)\n")
+                    .append("        {\n")
+                    .append("            const __m256i ox_v8 = _mm256_set1_epi32(origin_bx);\n")
+                    .append("            const __m256i oz_v8 = _mm256_set1_epi32(origin_bz);\n")
+                    .append("            for (int oidx = 0; oidx < 400; oidx += 8) {\n")
+                    .append("                const __m256i bx_v8 = _mm256_add_epi32(ox_v8, _mm256_loadu_si256((const __m256i*)(gl_ore_dx400 + oidx)));\n")
+                    .append("                const __m256i by_v8 = _mm256_loadu_si256((const __m256i*)(gl_ore_y400 + oidx));\n")
+                    .append("                const __m256i bz_v8 = _mm256_add_epi32(oz_v8, _mm256_loadu_si256((const __m256i*)(gl_ore_dz400 + oidx)));\n")
+                    .append("                const __m256 ov_v8 = ").append(oreTogV8).append(";\n")
+                    .append("                _mm256_store_ps(ore_toggle + oidx, ov_v8);\n")
+                    .append("                if (ore_has_vein == 0) {\n")
+                    .append("                    for (int k = 0; k < 8; ++k) {\n")
+                    .append("                        const int by = gl_ore_y400[oidx + k];\n")
+                    .append("                        const float ov = ore_toggle[oidx + k];\n")
+                    .append("                        if ((by >= 0 && by <= 56 && ov >= 0.38f) || (by >= -64 && by <= 0 && ov <= -0.38f)) { ore_has_vein = 1; break; }\n")
+                    .append("                    }\n")
+                    .append("                }\n")
+                    .append("            }\n")
+                    .append("            if (ore_has_vein != 0) {\n")
+                    .append("                for (int oidx = 0; oidx < 400; oidx += 8) {\n")
+                    .append("                    const __m256i bx_v8 = _mm256_add_epi32(ox_v8, _mm256_loadu_si256((const __m256i*)(gl_ore_dx400 + oidx)));\n")
+                    .append("                    const __m256i by_v8 = _mm256_loadu_si256((const __m256i*)(gl_ore_y400 + oidx));\n")
+                    .append("                    const __m256i bz_v8 = _mm256_add_epi32(oz_v8, _mm256_loadu_si256((const __m256i*)(gl_ore_dz400 + oidx)));\n")
+                    .append("                    _mm256_store_ps(ore_vein_a + oidx, ").append(oreAV8).append(");\n")
+                    .append("                    _mm256_store_ps(ore_vein_b + oidx, ").append(oreBV8).append(");\n")
+                    .append("                }\n")
+                    .append("            }\n")
+                    .append("        }\n")
+                    .append("#else\n");
+            }
+            sb.append("        for (int oidx = 0; oidx < 400; ++oidx) {\n")
+                .append("            const int bx = origin_bx + gl_ore_dx400[oidx];\n")
+                .append("            const int by = gl_ore_y400[oidx];\n")
+                .append("            const int bz = origin_bz + gl_ore_dz400[oidx];\n")
+                .append("            const float ov = ").append(auxCalls.get(ctx.oreVeininessAuxIdx)).append(";\n")
+                .append("            ore_toggle[oidx] = ov;\n")
+                .append("            if ((by >= 0 && by <= 56 && ov >= 0.38f) || (by >= -64 && by <= 0 && ov <= -0.38f)) { ore_has_vein = 1; }\n")
+                .append("        }\n")
+                .append("        if (ore_has_vein != 0) {\n")
+                .append("            for (int oidx = 0; oidx < 400; ++oidx) {\n")
+                .append("                const int bx = origin_bx + gl_ore_dx400[oidx];\n")
+                .append("                const int by = gl_ore_y400[oidx];\n")
+                .append("                const int bz = origin_bz + gl_ore_dz400[oidx];\n")
+                .append("                ore_vein_a[oidx] = ").append(auxCalls.get(ctx.oreVeinAAuxIdx)).append(";\n")
+                .append("                ore_vein_b[oidx] = ").append(auxCalls.get(ctx.oreVeinBAuxIdx)).append(";\n")
+                .append("            }\n")
+                .append("        }\n");
+            if (canVec8Ore) {
+                sb.append("#endif\n");
+            }
+        }
+        sb.append("        for (int lz = 0; lz < 16; ++lz) {\n")
+            .append("            const int bz = origin_bz + lz;\n")
+            .append("            for (int lx = 0; lx < 16; ++lx) {\n")
+            .append("                const int bx = origin_bx + lx;\n")
+            .append("                const int col_idx = (lz << 4) | lx;\n")
+            .append("                const int world_surf_y = col_world_surface[col_idx];\n")
+            .append("                const int surf_biome = col_surf_biome[col_idx];\n")
+            .append("                (void)surf_biome;\n")
+            .append("                const int grad_x = col_world_surface[(lz << 4) | gl_host_min_i(lx + 1, 15)] - col_world_surface[(lz << 4) | gl_host_max_i(lx - 1, 0)];\n")
+            .append("                const int grad_z = col_world_surface[(gl_host_min_i(lz + 1, 15) << 4) | lx] - col_world_surface[(gl_host_max_i(lz - 1, 0) << 4) | lx];\n")
+            .append("                const int by = 0;\n")
+            .append("                (void)by;\n")
+            .append("                const float surf_noise_val = col_surf_noise[col_idx];\n");
+        if (dyn) {
+            if (noiseRng.isLegacy()) {
+                sb.append("                ulong ns = gl_legacy_init(bx, 0, bz, gl_rng_seeds[").append(noiseRngSlot).append("]);\n")
+                    .append("                const int surface_depth = (int)(surf_noise_val * 2.75f + 3.0f + gl_legacy_next_double_f32(&ns) * 0.25f);\n");
+            } else {
+                sb.append("                ulong ns0 = gl_mth_get_seed(bx, 0, bz) ^ gl_rng_seeds[").append(noiseRngSlot).append("];\n")
+                    .append("                ulong ns1 = gl_rng_seeds[").append(noiseRngSlot + 1).append("];\n")
+                    .append("                const int surface_depth = (int)(surf_noise_val * 2.75f + 3.0f + gl_xoroshiro_next_double_f32(&ns0, &ns1) * 0.25f);\n");
+            }
+        } else if (noiseRng.isLegacy()) {
+            sb.append("                ulong ns = gl_legacy_init(bx, 0, bz, ").append(toUnsignedHex(noiseRng.seedLo(), true)).append(");\n")
+                .append("                const int surface_depth = (int)(surf_noise_val * 2.75f + 3.0f + gl_legacy_next_double_f32(&ns) * 0.25f);\n");
+        } else {
+            sb.append("                ulong ns0 = gl_mth_get_seed(bx, 0, bz) ^ ").append(toUnsignedHex(noiseRng.seedLo(), true)).append(";\n")
+                .append("                ulong ns1 = ").append(toUnsignedHex(noiseRng.seedHi(), true)).append(";\n")
+                .append("                const int surface_depth = (int)(surf_noise_val * 2.75f + 3.0f + gl_xoroshiro_next_double_f32(&ns0, &ns1) * 0.25f);\n");
+        }
+        if (ctx.usesSurfaceSecondary) {
+            sb.append("                const float surface_secondary = col_surf_sec[col_idx];\n");
+        } else {
+            sb.append("                const float surface_secondary = 0.0f;\n");
+        }
+        if (ctx.usesClayBands) {
+            sb.append("                const float clay_offset = col_clay_off[col_idx];\n");
+        } else {
+            sb.append("                const float clay_offset = 0.0f;\n");
+        }
+        if (ctx.usesPrelimSurface) {
+            sb.append("                    const float pfx = (float)lx * 0.0625f;\n")
+                .append("                    const float pfz = (float)lz * 0.0625f;\n")
+                .append("                    const float px0 = prelim_corners4[0] + pfx * (prelim_corners4[1] - prelim_corners4[0]);\n")
+                .append("                    const float px1 = prelim_corners4[2] + pfx * (prelim_corners4[3] - prelim_corners4[2]);\n")
+                .append("                    const float prelim_val = px0 + pfz * (px1 - px0);\n")
+                .append("                    const int min_surface_level = (int)floor(prelim_val) + surface_depth - 8;\n");
+        } else {
+            sb.append("                    const int min_surface_level = min_block_y;\n");
+        }
+        if (!ctx.noise2dToAuxIdx.isEmpty()) {
+            if (ctx.noise2dToAuxIdx.size() <= 8) {
+                sb.append("                    uint n2d_mask = 0u;\n")
+                    .append("                    float n2d_cache[").append(ctx.noise2dToAuxIdx.size()).append("] = {0};\n");
+            } else {
+                sb.append("                    short n2d_tag[8] = {-1, -1, -1, -1, -1, -1, -1, -1};\n")
+                    .append("                    float n2d_val[8] = {0};\n");
+            }
+        }
+        final String airCond = ctx.defaultFluidIsAir ? "(old_code == 0 || old_code == 2)" : "(old_code == 0)";
+        final String fluidCond = ctx.defaultFluidIsFluid ? "(old_code == 2 || old_code == 3)" : "(old_code == 3)";
+        final String ceilCond = (ctx.defaultFluidIsAir || ctx.defaultFluidIsFluid) ? "(nc == 0 || nc == 2 || nc == 3)" : "(nc == 0 || nc == 3)";
+        sb.append("                    int stone_above = 0;\n")
+            .append("                    int water_height = -2147483648;\n")
+            .append("                    int next_ceiling_y = 2147483647;\n")
+            .append("                    const int start_y = gl_host_min_i(world_surf_y, max_block_y);\n")
+            .append("                    for (int y = start_y; y >= min_block_y; --y) {\n")
+            .append("                        const int s_idx = (y - min_block_y) >> 4;\n")
+            .append("                        const int ly = y & 15;\n")
+            .append("                        const int v_idx = s_idx * 4096 + ((ly << 8) | col_idx);\n")
+            .append("                        const uchar old_code = out_voxels[v_idx];\n")
+            .append("                        if ").append(airCond).append(" {\n")
+            .append("                            stone_above = 0;\n")
+            .append("                            water_height = -2147483648;\n")
+            .append("                        } else if ").append(fluidCond).append(" {\n")
+            .append("                            if (water_height == -2147483648) water_height = y + 1;\n")
+            .append("                        } else {\n")
+            .append("                            if (next_ceiling_y >= y) {\n")
+            .append("                                next_ceiling_y = min_block_y;\n")
+            .append("                                for (int look_y = y - 1; look_y >= min_block_y; --look_y) {\n")
+            .append("                                    const int ls = (look_y - min_block_y) >> 4;\n")
+            .append("                                    const uchar nc = out_voxels[ls * 4096 + (((look_y & 15) << 8) | col_idx)];\n")
+            .append("                                    if ").append(ceilCond).append(" { next_ceiling_y = look_y + 1; break; }\n")
+            .append("                                }\n")
+            .append("                            }\n")
+            .append("                            stone_above++;\n")
+            .append("                            const int stone_below = y - next_ceiling_y + 1;\n")
+            .append("                            const int mat = gl_eval_material_rule(\n")
+            .append("                                bx, y, bz, biome_zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y,\n")
+            .append("                                surface_depth, surface_secondary, min_surface_level,\n")
+            .append("                                grad_x, grad_z, stone_above, stone_below, water_height, ");
+        final boolean hasMoreAfterClay = ctx.hasOreVeinRules || !ctx.noise2dToAuxIdx.isEmpty() || dyn;
+        sb.append(hasMoreAfterClay ? "clay_offset,\n" : "clay_offset);\n");
+        if (ctx.hasOreVeinRules) {
+            sb.append("                                lx, lz, ore_has_vein, ore_toggle, ore_vein_a, ");
+            sb.append((!ctx.noise2dToAuxIdx.isEmpty() || dyn) ? "ore_vein_b,\n" : "ore_vein_b);\n");
+        }
+        if (!ctx.noise2dToAuxIdx.isEmpty()) {
+            if (ctx.noise2dToAuxIdx.size() <= 8) {
+                sb.append(dyn ? "                                &n2d_mask, n2d_cache,\n" : "                                &n2d_mask, n2d_cache);\n");
+            } else {
+                sb.append(dyn ? "                                n2d_tag, n2d_val,\n" : "                                n2d_tag, n2d_val);\n");
+            }
+        }
+        if (dyn) {
+            sb.append("                                gl_perlin_padj_all, gl_perlin_origins, gl_clay_bands, gl_rng_seeds, generate_flat_bedrock);\n");
+        }
+        sb.append("                            if (mat >= 0) { out_voxels[v_idx] = (uchar)mat; }\n")
+            .append("                        }\n")
+            .append("                    }\n");
+        if (ctx.icebergSurfaceAuxIdx >= 0) {
+            sb.append("                    if (surf_biome == GL_BIOME_FROZEN_OCEAN || surf_biome == GL_BIOME_DEEP_FROZEN_OCEAN) {\n")
+                .append("                        const float ice_surf = fabs(").append(auxCalls.get(ctx.icebergSurfaceAuxIdx)).append(" * 8.25f);\n")
+                .append("                        const float ice_pil = ").append(auxCalls.get(ctx.icebergPillarAuxIdx)).append(" * 15.0f;\n")
+                .append("                        const float iceberg = fmin(ice_surf, ice_pil);\n")
+                .append("                        if (iceberg > 1.8f) {\n")
+                .append("                            const float ice_roof = fabs(").append(auxCalls.get(ctx.icebergPillarRoofAuxIdx)).append(" * 1.5f);\n")
+                .append("                            float top = fmin(iceberg * iceberg * 1.2f, ceil(ice_roof * 40.0f) + 14.0f);\n")
+                .append("                            if (surf_biome == GL_BIOME_DEEP_FROZEN_OCEAN || gl_frozen_ocean_should_melt(bx, bz)) { top -= 2.0f; }\n")
+                .append("                            if (top > 2.0f) {\n")
+                .append("                                const int ext_bot = (int)((float)").append(ctx.seaLevel).append(" - top - 7.0f);\n")
+                .append("                                const int ext_top = (int)(top + (float)").append(ctx.seaLevel).append(");\n");
+            final String fsNextDouble;
+            if (dyn) {
+                if (noiseRng.isLegacy()) {
+                    sb.append("                                ulong fs = gl_legacy_init(bx, 0, bz, gl_rng_seeds[").append(noiseRngSlot).append("]);\n")
+                        .append("                                const int max_snow = 2 + gl_legacy_next_int(&fs, 4);\n")
+                        .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + gl_legacy_next_int(&fs, 10);\n");
+                    fsNextDouble = "gl_legacy_next_double_f32(&fs)";
+                } else {
+                    sb.append("                                ulong fs0 = gl_mth_get_seed(bx, 0, bz) ^ gl_rng_seeds[").append(noiseRngSlot).append("];\n")
+                        .append("                                ulong fs1 = gl_rng_seeds[").append(noiseRngSlot + 1).append("];\n")
+                        .append("                                const int max_snow = 2 + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 4ULL) >> 32);\n")
+                        .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 10ULL) >> 32);\n");
+                    fsNextDouble = "gl_xoroshiro_next_double_f32(&fs0, &fs1)";
+                }
+            } else if (noiseRng.isLegacy()) {
+                sb.append("                                ulong fs = gl_legacy_init(bx, 0, bz, ").append(toUnsignedHex(noiseRng.seedLo(), true)).append(");\n")
+                    .append("                                const int max_snow = 2 + gl_legacy_next_int(&fs, 4);\n")
+                    .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + gl_legacy_next_int(&fs, 10);\n");
+                fsNextDouble = "gl_legacy_next_double_f32(&fs)";
+            } else {
+                sb.append("                                ulong fs0 = gl_mth_get_seed(bx, 0, bz) ^ ").append(toUnsignedHex(noiseRng.seedLo(), true)).append(";\n")
+                    .append("                                ulong fs1 = ").append(toUnsignedHex(noiseRng.seedHi(), true)).append(";\n")
+                    .append("                                const int max_snow = 2 + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 4ULL) >> 32);\n")
+                    .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 10ULL) >> 32);\n");
+                fsNextDouble = "gl_xoroshiro_next_double_f32(&fs0, &fs1)";
+            }
+            sb.append("                                int snow_d = 0;\n")
+                .append("                                const int fy_start = gl_host_min_i(gl_host_max_i(world_surf_y, ext_top + 1), max_block_y);\n")
+                .append("                                if (fy_start > max_written_y) max_written_y = fy_start;\n")
+                .append("                                const int fy_end = gl_host_max_i(min_surface_level, min_block_y);\n")
+                .append("                                for (int fy = fy_start; fy >= fy_end; --fy) {\n")
+                .append("                                    const int fv_idx = ((fy - min_block_y) >> 4) * 4096 + (((fy & 15) << 8) | col_idx);\n")
+                .append("                                    const uchar fc = out_voxels[fv_idx];\n")
+                .append("                                    int place_ice = 0;\n")
+                .append("                                    if (fc == 0 && fy < ext_top && ").append(fsNextDouble).append(" > 0.01f) place_ice = 1;\n")
+                .append("                                    else if (fc == 2 && fy > ext_bot && fy < ").append(ctx.seaLevel).append(" && ").append(fsNextDouble).append(" > 0.15f) place_ice = 1;\n")
+                .append("                                    if (place_ice != 0) {\n")
+                .append("                                        if (snow_d <= max_snow && fy > min_snow_y) { out_voxels[fv_idx] = (uchar)").append(ctx.snowBlockId).append("; snow_d++; }\n")
+                .append("                                        else { out_voxels[fv_idx] = (uchar)").append(ctx.packedIceId).append("; }\n")
+                .append("                                    }\n")
+                .append("                                }\n")
+                .append("                            }\n")
+                .append("                        }\n")
+                .append("                    }\n");
+        }
+        sb.append("            }\n")
+            .append("        }\n")
+            .append("    }\n");
+
+        if (canGpuPack4Bit) {
+            sb.append("    if (out_heightmaps != NULL) {\n")
+                .append("        const int hm_start_ry = max_written_y >= min_block_y ? gl_host_min_i(section_count * 16 - 1, max_written_y - min_block_y) : -1;\n")
+                .append("        for (int col_idx = 0; col_idx < 256; ++col_idx) {\n")
+                .append("            int col_hm_surf = 0;\n")
+                .append("            int col_hm_ocean = 0;\n")
+                .append("            for (int ry = hm_start_ry; ry >= 0; --ry) {\n")
+                .append("                const uint c = (uint)out_voxels[(ry >> 4) * 4096 + (((ry & 15) << 8) | col_idx)];\n")
+                .append("                if (c != 0u) {\n")
+                .append("                    const ulong c_bit = (1ULL << c);\n")
+                .append("                    if (col_hm_surf == 0 && (").append(toUnsignedHex(surfOpaqueMask, true)).append(" & c_bit) != 0ULL) col_hm_surf = ry + 1;\n")
+                .append("                    if ((").append(toUnsignedHex(oceanOpaqueMask, true)).append(" & c_bit) != 0ULL) {\n")
+                .append("                        col_hm_ocean = ry + 1;\n")
+                .append("                        if (col_hm_surf == 0) col_hm_surf = ry + 1;\n")
+                .append("                        break;\n")
+                .append("                    }\n")
+                .append("                }\n")
+                .append("            }\n")
+                .append("            out_heightmaps[col_idx] = (ushort)col_hm_surf;\n")
+                .append("            out_heightmaps[256 + col_idx] = (ushort)col_hm_ocean;\n")
+                .append("        }\n")
+                .append("    }\n");
+        }
+
+        // Compute CompactVanillaSurfaceWritebackBuffer per-section metadata: [nonEmpty, mode(1=UNIFORM,0=RAW_U8), uniformCode, fluid]
+        final String metaNonEmptyCond = ctx.defaultFluidIsAir ? "(c != 0u && c != 2u)" : "(c != 0u)";
+        final String metaFluidCond = ctx.defaultFluidIsFluid ? "(c == 2u || c == 3u)" : "(c == 3u)";
+        sb.append("    for (int s = 0; s < section_count; ++s) {\n")
+            .append("        const uchar* __restrict__ sv = out_voxels + ((size_t)s << 12);\n")
+            .append("        uint non_empty = 0u;\n")
+            .append("        uint fluid_cnt = 0u;\n")
+            .append("        uint first_c = (uint)sv[0];\n")
+            .append("        uint uniform_flag = 1u;\n")
+            .append("        for (int i = 0; i < 4096; ++i) {\n")
+            .append("            const uint c = (uint)sv[i];\n")
+            .append("            if (c != first_c) uniform_flag = 0u;\n")
+            .append("            if ").append(metaNonEmptyCond).append(" non_empty++;\n")
+            .append("            if ").append(metaFluidCond).append(" fluid_cnt++;\n")
+            .append("        }\n")
+            .append("        out_meta[s * 4 + 0] = (ushort)non_empty;\n")
+            .append("        out_meta[s * 4 + 1] = (ushort)uniform_flag;\n")
+            .append("        out_meta[s * 4 + 2] = (ushort)first_c;\n")
+            .append("        out_meta[s * 4 + 3] = (ushort)fluid_cnt;\n")
+            .append("    }\n")
+            .append("    *out_chunk_flag = (uchar)(chunk_special_flag != 0 ? 1 : 0);\n")
+            .append("    return 0;\n")
+            .append("}\n");
+    }
+
+    private static String vec8ExprOrEmpty(final List<String> vec8Calls, final int idx) {
+        if (idx < 0 || idx >= vec8Calls.size()) {
+            return "";
+        }
+        final String expr = vec8Calls.get(idx);
+        return expr != null ? expr : "";
+    }
+
     private static OpenClBackendEmitter.DensityVolumeProgram buildPackSectionsProgram(
         final List<BlockState> blockPalette,
         final boolean defaultFluidIsAir,
@@ -2118,7 +3148,11 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    const int batch_count,\n");
         sb.append("    const int section_count,\n");
         sb.append("    __global const uint* restrict block_dict_ids,\n");
-        sb.append("    const int has_block_dict)\n");
+        sb.append("    const int has_block_dict,\n");
+        sb.append("    __global uchar* restrict out_stream,\n");
+        sb.append("    __global uint* restrict out_stream_index,\n");
+        sb.append("    __global volatile uint* restrict stream_cursor,\n");
+        sb.append("    const int enable_stream_compact)\n");
         sb.append("{\n");
         sb.append("    const int sec_gid = (int)get_group_id(0);\n");
         sb.append("    const int tid = (int)get_local_id(0);\n");
@@ -2131,6 +3165,7 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    __local uint sec_fluid_cnt[256];\n");
         sb.append("    __local uint sec_min_code[256];\n");
         sb.append("    __local uint sec_max_code[256];\n");
+        sb.append("    __local uint stream_meta[3];\n");
         if (canGpuPack4Bit) {
             sb.append("    __local ulong sec_used_mask[256];\n");
             sb.append("    __local uint sec_tick_fluid[256];\n");
@@ -2751,13 +3786,92 @@ public final class GpuVanillaSurfaceCompiler {
             sb.append("        out_meta[m_off + 2] = (ushort)sec_min_code[0];\n");
             sb.append("        out_meta[m_off + 3] = (ushort)sec_fluid_cnt[0];\n");
             sb.append("    }\n");
+            sb.append("    if (enable_stream_compact != 0) {\n");
+            sb.append("        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);\n");
+            sb.append("        if (tid == 0) {\n");
+            sb.append("            uint sec_bytes = 0u;\n");
+            sb.append("            uint aux_len = 0u;\n");
+            sb.append("            if (sec_non_empty[0] > 0u && out_mode_val != 1u) {\n");
+            sb.append("                if (out_mode_val == 3u) {\n");
+            sb.append("                    uint dr_len = (uint)((__global ushort*)(out_voxels + sec_base))[0];\n");
+            sb.append("                    if (dr_len > 0u && dr_len <= 3968u) {\n");
+            sb.append("                        sec_bytes = 32u + dr_len;\n");
+            sb.append("                        aux_len = dr_len;\n");
+            sb.append("                    } else {\n");
+            sb.append("                        sec_bytes = 4096u;\n");
+            sb.append("                    }\n");
+            sb.append("                } else if (out_mode_val == 2u) {\n");
+            sb.append("                    uint fb = (uint)out_voxels[sec_base + 2058];\n");
+            sb.append("                    uint flat_bytes = (fb >= 1u && fb <= 4u) ? (fb * 512u) : 2048u;\n");
+            sb.append("                    sec_bytes = flat_bytes + 88u;\n");
+            sb.append("                    aux_len = flat_bytes;\n");
+            sb.append("                } else {\n");
+            sb.append("                    sec_bytes = 4096u;\n");
+            sb.append("                }\n");
+            sb.append("            }\n");
+            sb.append("            uint dst_off = 0u;\n");
+            sb.append("            if (sec_bytes > 0u) {\n");
+            sb.append("                uint aligned = (sec_bytes + 15u) & ~15u;\n");
+            sb.append("                dst_off = atomic_add(stream_cursor, aligned);\n");
+            sb.append("            }\n");
+            sb.append("            stream_meta[0] = dst_off;\n");
+            sb.append("            stream_meta[1] = sec_bytes;\n");
+            sb.append("            stream_meta[2] = aux_len;\n");
+            sb.append("            out_stream_index[sec_gid * 2 + 0] = dst_off;\n");
+            sb.append("            out_stream_index[sec_gid * 2 + 1] = sec_bytes;\n");
+            sb.append("        }\n");
+            sb.append("        barrier(CLK_LOCAL_MEM_FENCE);\n");
+            sb.append("        const uint dst_off = stream_meta[0];\n");
+            sb.append("        const uint sec_bytes = stream_meta[1];\n");
+            sb.append("        const uint aux_len = stream_meta[2];\n");
+            sb.append("        if (sec_bytes > 0u) {\n");
+            sb.append("            if (out_mode_val == 3u && aux_len > 0u) {\n");
+            sb.append("                if (tid < 32) {\n");
+            sb.append("                    out_stream[dst_off + (uint)tid] = out_voxels[sec_base + tid];\n");
+            sb.append("                }\n");
+            sb.append("                for (uint b = (uint)tid; b < aux_len; b += 256u) {\n");
+            sb.append("                    out_stream[dst_off + 32u + b] = out_voxels[sec_base + 128 + (int)b];\n");
+            sb.append("                }\n");
+            sb.append("            } else if (out_mode_val == 2u && aux_len > 0u) {\n");
+            sb.append("                for (uint b = (uint)tid; b < aux_len; b += 256u) {\n");
+            sb.append("                    out_stream[dst_off + b] = out_voxels[sec_base + (int)b];\n");
+            sb.append("                }\n");
+            sb.append("                if (tid < 88) {\n");
+            sb.append("                    out_stream[dst_off + aux_len + (uint)tid] = out_voxels[sec_base + 2048 + tid];\n");
+            sb.append("                }\n");
+            sb.append("            } else {\n");
+            sb.append("                for (uint b = (uint)tid; b < sec_bytes; b += 256u) {\n");
+            sb.append("                    out_stream[dst_off + b] = out_voxels[sec_base + (int)b];\n");
+            sb.append("                }\n");
+            sb.append("            }\n");
+            sb.append("        }\n");
+            sb.append("    }\n");
         } else {
+            sb.append("    const uint raw_mode_val = (sec_min_code[0] == sec_max_code[0]) ? 1u : 0u;\n");
             sb.append("    if (tid == 0) {\n");
             sb.append("        const int m_off = sec_gid * 4;\n");
             sb.append("        out_meta[m_off + 0] = (ushort)sec_non_empty[0];\n");
-            sb.append("        out_meta[m_off + 1] = (ushort)(sec_min_code[0] == sec_max_code[0] ? 1 : 0);\n");
+            sb.append("        out_meta[m_off + 1] = (ushort)raw_mode_val;\n");
             sb.append("        out_meta[m_off + 2] = (ushort)sec_min_code[0];\n");
             sb.append("        out_meta[m_off + 3] = (ushort)sec_fluid_cnt[0];\n");
+            sb.append("    }\n");
+            sb.append("    if (enable_stream_compact != 0) {\n");
+            sb.append("        if (tid == 0) {\n");
+            sb.append("            uint sec_bytes = (sec_non_empty[0] > 0u && raw_mode_val == 0u) ? 4096u : 0u;\n");
+            sb.append("            uint dst_off = (sec_bytes > 0u) ? atomic_add(stream_cursor, 4096u) : 0u;\n");
+            sb.append("            stream_meta[0] = dst_off;\n");
+            sb.append("            stream_meta[1] = sec_bytes;\n");
+            sb.append("            out_stream_index[sec_gid * 2 + 0] = dst_off;\n");
+            sb.append("            out_stream_index[sec_gid * 2 + 1] = sec_bytes;\n");
+            sb.append("        }\n");
+            sb.append("        barrier(CLK_LOCAL_MEM_FENCE);\n");
+            sb.append("        const uint dst_off = stream_meta[0];\n");
+            sb.append("        const uint sec_bytes = stream_meta[1];\n");
+            sb.append("        if (sec_bytes > 0u) {\n");
+            sb.append("            for (uint b = (uint)tid; b < 4096u; b += 256u) {\n");
+            sb.append("                out_stream[dst_off + b] = out_voxels[sec_base + (int)b];\n");
+            sb.append("            }\n");
+            sb.append("        }\n");
             sb.append("    }\n");
         }
         sb.append("}\n");
@@ -2766,7 +3880,7 @@ public final class GpuVanillaSurfaceCompiler {
         return new OpenClBackendEmitter.DensityVolumeProgram(
             PACK_KERNEL_NAME,
             src,
-            sha256("PACK_U8_V5_H3_DR\n" + src, emptySpill),
+            sha256("PACK_U8_V6_COMPACT_STREAM_DR\n" + src, emptySpill),
             emptySpill,
             0,
             0,
@@ -2863,7 +3977,11 @@ public final class GpuVanillaSurfaceCompiler {
     }
 
     private static String toUnsignedHex(final long v) {
-        return "0x" + Long.toHexString(v).toUpperCase() + "UL";
+        return toUnsignedHex(v, false);
+    }
+
+    private static String toUnsignedHex(final long v, final boolean hostC) {
+        return "0x" + Long.toHexString(v).toUpperCase() + (hostC ? "ULL" : "UL");
     }
 
     private static String formatFloatLiteral(final double v) {

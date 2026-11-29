@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.network;
 
+import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -101,6 +102,12 @@ public final class LcaAntiXrayFastPath {
         if (blockIds.length != SECTION_BLOCKS) {
             throw new IllegalArgumentException("Expected 4096 block IDs, got " + blockIds.length);
         }
+        if (GoldLeafNativeBridge.isAntiXrayEnabled()) {
+            final long[] outMask = GoldLeafNativeBridge.threadLocalLong1();
+            if (GoldLeafNativeBridge.antixrayOctreeMask64(blockIds, airBlockId, outMask) == GoldLeafNativeBridge.GL_OK) {
+                return outMask[0];
+            }
+        }
         long mask = 0L;
         for (int idx = 0; idx < SECTION_BLOCKS; idx++) {
             if (blockIds[idx] != airBlockId) {
@@ -139,6 +146,15 @@ public final class LcaAntiXrayFastPath {
         Objects.requireNonNull(opaqueMask, "opaqueMask");
         if (sourceBlockIds.length != SECTION_BLOCKS || outputBlockIds.length != SECTION_BLOCKS) {
             throw new IllegalArgumentException("Source and output arrays must have length 4096");
+        }
+        if (GoldLeafNativeBridge.isAntiXrayEnabled()) {
+            final int[] stats = GoldLeafNativeBridge.threadLocalStats3();
+            if (GoldLeafNativeBridge.antixrayObfuscateMode1(
+                sourceBlockIds, outputBlockIds, octreeOccupancyMask64,
+                hiddenOreMask, opaqueMask, replacementBlockId, assumeBoundaryOpaque, stats
+            ) == GoldLeafNativeBridge.GL_OK) {
+                return new ObfuscationStats(SectionAction.OBFUSCATE_WITH_OCTREE, stats[0], stats[1], stats[2]);
+            }
         }
         System.arraycopy(sourceBlockIds, 0, outputBlockIds, 0, SECTION_BLOCKS);
 
@@ -207,6 +223,15 @@ public final class LcaAntiXrayFastPath {
         }
         if (replacementBlockIds.length == 0) {
             throw new IllegalArgumentException("replacementBlockIds must not be empty");
+        }
+        if (GoldLeafNativeBridge.isAntiXrayEnabled()) {
+            final int[] stats = GoldLeafNativeBridge.threadLocalStats3();
+            if (GoldLeafNativeBridge.antixrayObfuscateMode2(
+                sourceBlockIds, outputBlockIds, octreeOccupancyMask64,
+                opaqueMask, replacementBlockIds, assumeBoundaryOpaque, stats
+            ) == GoldLeafNativeBridge.GL_OK) {
+                return new ObfuscationStats(SectionAction.OBFUSCATE_WITH_OCTREE, stats[0], stats[1], stats[2]);
+            }
         }
         System.arraycopy(sourceBlockIds, 0, outputBlockIds, 0, SECTION_BLOCKS);
 

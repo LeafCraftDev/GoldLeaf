@@ -23,6 +23,7 @@ public final class CompactVanillaSurfaceWritebackBuffer {
     public static final int VOXEL_BYTES_PER_SECTION = 4096;
     public static final int META_SHORTS_PER_SECTION = 4;
     public static final int META_BYTES_PER_SECTION = META_SHORTS_PER_SECTION * Short.BYTES;
+    public static final int STREAM_INDEX_BYTES_PER_SECTION = 2 * Integer.BYTES;
     public static final int HEIGHTMAP_BYTES_PER_CHUNK = 512 * Short.BYTES;
     public static final int MODE_RAW_U8 = 0;
     public static final int MODE_UNIFORM = 1;
@@ -31,7 +32,11 @@ public final class CompactVanillaSurfaceWritebackBuffer {
 
     private ByteBuffer voxelsDirectBuf;
     private ByteBuffer metaDirectBuf;
+    private ByteBuffer streamIndexDirectBuf;
     private ByteBuffer heightmapsDirectBuf;
+    private dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab;
+    private int activeSlabWaveOffset;
+    private int activeSlabStreamBytes;
     private ByteBuffer vramSkyDirectBuf;
     private ByteBuffer vramBlkDirectBuf;
     private ByteBuffer vramLightFlagsDirectBuf;
@@ -61,6 +66,8 @@ public final class CompactVanillaSurfaceWritebackBuffer {
                 .order(ByteOrder.LITTLE_ENDIAN);
             this.metaDirectBuf = ByteBuffer.allocateDirect(Math.multiplyExact(sections, META_BYTES_PER_SECTION))
                 .order(ByteOrder.LITTLE_ENDIAN);
+            this.streamIndexDirectBuf = ByteBuffer.allocateDirect(Math.multiplyExact(sections, STREAM_INDEX_BYTES_PER_SECTION))
+                .order(ByteOrder.LITTLE_ENDIAN);
             this.capacitySections = sections;
         }
         if (chunks > this.capacityChunks || this.heightmapsDirectBuf == null) {
@@ -80,6 +87,58 @@ public final class CompactVanillaSurfaceWritebackBuffer {
 
     public ByteBuffer metaDirectBuffer() {
         return this.metaDirectBuf;
+    }
+
+    public ByteBuffer streamIndexDirectBuffer() {
+        return this.streamIndexDirectBuf;
+    }
+
+    public void bindActiveSlab(
+        final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab slab,
+        final int waveByteOffset,
+        final int actualStreamBytes
+    ) {
+        clearActiveSlab();
+        if (slab != null) {
+            slab.beginWaveRead();
+            this.activeSlab = slab;
+            this.activeSlabWaveOffset = waveByteOffset;
+            this.activeSlabStreamBytes = actualStreamBytes;
+        }
+    }
+
+    public void clearActiveSlab() {
+        final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab prev = this.activeSlab;
+        this.activeSlab = null;
+        this.activeSlabWaveOffset = 0;
+        this.activeSlabStreamBytes = 0;
+        if (prev != null) {
+            prev.endWaveRead();
+        }
+    }
+
+    public boolean isCompactStreamActive() {
+        return this.activeSlab != null;
+    }
+
+    public dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab() {
+        return this.activeSlab;
+    }
+
+    public int activeSlabStreamBytes() {
+        return this.activeSlabStreamBytes;
+    }
+
+    public ByteBuffer activeVoxelsBuffer() {
+        return this.activeSlab != null ? this.activeSlab.buffer() : this.voxelsDirectBuf;
+    }
+
+    public int readSectionStreamOffset(final int globalSectionIndex) {
+        return this.activeSlabWaveOffset + this.streamIndexDirectBuf.getInt(globalSectionIndex * STREAM_INDEX_BYTES_PER_SECTION);
+    }
+
+    public int readSectionStreamLength(final int globalSectionIndex) {
+        return this.streamIndexDirectBuf.getInt(globalSectionIndex * STREAM_INDEX_BYTES_PER_SECTION + Integer.BYTES);
     }
 
     public ByteBuffer heightmapsDirectBuffer() {

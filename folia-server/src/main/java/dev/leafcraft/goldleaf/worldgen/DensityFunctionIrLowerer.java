@@ -74,7 +74,62 @@ public final class DensityFunctionIrLowerer {
 
     private static final String OWNER = "dev/leafcraft/goldleaf/worldgen/LoweredDensity";
     private static final String LUT_PERLIN_PADJ = "gl_perlin_padj_all";
+    private static final String LUT_PERLIN_ORIGINS = "gl_perlin_origins";
     private static final String HELPER_PERLIN = "gl_perlin_3d";
+
+    /**
+     * Extracted seed-dependent noise permutation ({@code gl_perlin_padj_all}) and origin offset
+     * ({@code gl_perlin_origins}) tables from a {@link ConceptModule} lowered with
+     * {@code dynamicSeedTables = true} ({@code goldleaf-ADR-029}).
+     */
+    public record SeedTables(int[] perlinPAdj, double[] perlinOrigins) {
+        public static SeedTables extract(final ConceptModule module) {
+            int[] padj = new int[1];
+            double[] origins = new double[1];
+            if (module != null) {
+                for (final ConceptLut lut : module.lookupTables()) {
+                    if (LUT_PERLIN_PADJ.equals(lut.symbolName()) && !lut.values().isEmpty()) {
+                        padj = new int[lut.values().size()];
+                        for (int i = 0; i < padj.length; i++) {
+                            padj[i] = lut.values().get(i).intValue();
+                        }
+                    } else if (LUT_PERLIN_ORIGINS.equals(lut.symbolName()) && !lut.values().isEmpty()) {
+                        origins = new double[lut.values().size()];
+                        for (int i = 0; i < origins.length; i++) {
+                            origins[i] = lut.values().get(i).doubleValue();
+                        }
+                    }
+                }
+            }
+            return new SeedTables(padj, origins);
+        }
+    }
+
+    /**
+     * Returns a shallow copy of {@code module} with {@code gl_perlin_padj_all} and
+     * {@code gl_perlin_origins} stripped from {@link ConceptModule#lookupTables()} so
+     * {@link ConceptOptimizerPass} does not constant-fold dynamic seed-table {@code LutLoad}s
+     * into seed-specific literals ({@code goldleaf-ADR-029}).
+     */
+    public static ConceptModule withoutDynamicSeedLuts(final ConceptModule module) {
+        final List<ConceptLut> filtered = new ArrayList<>(module.lookupTables().size());
+        for (final ConceptLut lut : module.lookupTables()) {
+            if (!LUT_PERLIN_PADJ.equals(lut.symbolName()) && !LUT_PERLIN_ORIGINS.equals(lut.symbolName())) {
+                filtered.add(lut);
+            }
+        }
+        return new ConceptModule(
+            module.moduleName(),
+            filtered,
+            module.helperFunctions(),
+            module.entryFunction(),
+            module.kernel3D(),
+            module.workgroupPipeline(),
+            module.unmappedReasons(),
+            module.liftedMethodSymbols(),
+            module.liftedFieldSymbols()
+        );
+    }
     private static final String HELPER_PERLIN_DESC = "(IDDD)F";
     private static final String HELPER_SMEARED_PERLIN = "gl_perlin_3d_smeared";
     private static final String HELPER_SMEARED_PERLIN_DESC = "(IDDDDDD)F";
@@ -129,9 +184,20 @@ public final class DensityFunctionIrLowerer {
         final boolean assumeAlignedCoarseGrid,
         final boolean macroNoiseOctaves
     ) {
+        return lower(root, compileContext, moduleName, assumeAlignedCoarseGrid, macroNoiseOctaves, false);
+    }
+
+    public static LoweringResult lower(
+        final DensityFunction root,
+        final DensityFunction.@Nullable CompileContext compileContext,
+        final String moduleName,
+        final boolean assumeAlignedCoarseGrid,
+        final boolean macroNoiseOctaves,
+        final boolean dynamicSeedTables
+    ) {
         Objects.requireNonNull(root, "root");
         Objects.requireNonNull(moduleName, "moduleName");
-        final SharedLutState sharedLuts = new SharedLutState(macroNoiseOctaves);
+        final SharedLutState sharedLuts = new SharedLutState(macroNoiseOctaves, dynamicSeedTables);
         final LoweringContext ctx = new LoweringContext(compileContext, assumeAlignedCoarseGrid, sharedLuts, null);
         try {
             final ConceptExpr resultExpr = ctx.lowerNode(
@@ -144,19 +210,7 @@ public final class DensityFunctionIrLowerer {
             ctx.stmts.add(new ConceptStmt.Return(resultExpr));
             final List<ConceptLut> luts = new ArrayList<>();
             final List<ConceptFunction> helpers = new ArrayList<>();
-            if (!ctx.sharedLuts.packedPAdjWords.isEmpty()) {
-                luts.add(new ConceptLut(OWNER, LUT_PERLIN_PADJ, LUT_PERLIN_PADJ, ConceptType.I32, ctx.sharedLuts.packedPAdjWords));
-                if (ctx.sharedLuts.usesPlainPerlin) {
-                    helpers.add(buildPerlin3dHelper());
-                }
-                if (ctx.sharedLuts.usesSmearedPerlin) {
-                    helpers.add(buildSmearedPerlin3dHelper());
-                }
-                if (ctx.sharedLuts.usesEndIsland) {
-                    helpers.add(buildEndIslandHelper());
-                }
-            }
-            helpers.addAll(ctx.sharedLuts.extraHelpers);
+            appendSharedLutsAndHelpers(ctx.sharedLuts, luts, helpers);
             final ConceptFunction entry = new ConceptFunction(
                 OWNER,
                 "evalDensity",
@@ -219,12 +273,22 @@ public final class DensityFunctionIrLowerer {
         final String moduleName,
         final boolean assumeAlignedCoarseGrid
     ) {
+        return lowerMulti(roots, compileContext, moduleName, assumeAlignedCoarseGrid, false);
+    }
+
+    public static MultiLoweringResult lowerMulti(
+        final List<DensityFunction> roots,
+        final DensityFunction.@Nullable CompileContext compileContext,
+        final String moduleName,
+        final boolean assumeAlignedCoarseGrid,
+        final boolean dynamicSeedTables
+    ) {
         Objects.requireNonNull(roots, "roots");
         Objects.requireNonNull(moduleName, "moduleName");
         if (roots.isEmpty()) {
             return MultiLoweringResult.unsupported("lowerMulti requires at least one root DensityFunction");
         }
-        final SharedLutState sharedLuts = new SharedLutState(false);
+        final SharedLutState sharedLuts = new SharedLutState(false, dynamicSeedTables);
         final List<ConceptFunction> rootFunctions = new ArrayList<>(roots.size());
         final List<String> entryNames = new ArrayList<>(roots.size());
         int totalLowered = 0;
@@ -262,19 +326,7 @@ public final class DensityFunctionIrLowerer {
             }
             final List<ConceptLut> luts = new ArrayList<>();
             final List<ConceptFunction> helpers = new ArrayList<>();
-            if (!sharedLuts.packedPAdjWords.isEmpty()) {
-                luts.add(new ConceptLut(OWNER, LUT_PERLIN_PADJ, LUT_PERLIN_PADJ, ConceptType.I32, sharedLuts.packedPAdjWords));
-                if (sharedLuts.usesPlainPerlin) {
-                    helpers.add(buildPerlin3dHelper());
-                }
-                if (sharedLuts.usesSmearedPerlin) {
-                    helpers.add(buildSmearedPerlin3dHelper());
-                }
-                if (sharedLuts.usesEndIsland) {
-                    helpers.add(buildEndIslandHelper());
-                }
-            }
-            helpers.addAll(sharedLuts.extraHelpers);
+            appendSharedLutsAndHelpers(sharedLuts, luts, helpers);
             for (int i = 1; i < rootFunctions.size(); i++) {
                 helpers.add(rootFunctions.get(i));
             }
@@ -305,12 +357,22 @@ public final class DensityFunctionIrLowerer {
         final String moduleName,
         final boolean assumeAlignedCoarseGrid
     ) {
+        return lowerSharedBiomeClimate6(climate6, compileContext, moduleName, assumeAlignedCoarseGrid, false);
+    }
+
+    public static LoweringResult lowerSharedBiomeClimate6(
+        final List<DensityFunction> climate6,
+        final DensityFunction.@Nullable CompileContext compileContext,
+        final String moduleName,
+        final boolean assumeAlignedCoarseGrid,
+        final boolean dynamicSeedTables
+    ) {
         Objects.requireNonNull(climate6, "climate6");
         Objects.requireNonNull(moduleName, "moduleName");
         if (climate6.size() != 6) {
             return LoweringResult.unsupported("lowerSharedBiomeClimate6 requires 6 channels, got " + climate6.size());
         }
-        final SharedLutState sharedLuts = new SharedLutState(false);
+        final SharedLutState sharedLuts = new SharedLutState(false, dynamicSeedTables);
         final LoweringContext ctx = new LoweringContext(compileContext, assumeAlignedCoarseGrid, sharedLuts, null);
         try {
             final ConceptExpr.Var bx = new ConceptExpr.Var("bx", ConceptType.I32);
@@ -328,19 +390,7 @@ public final class DensityFunctionIrLowerer {
             }
             final List<ConceptLut> luts = new ArrayList<>();
             final List<ConceptFunction> helpers = new ArrayList<>();
-            if (!sharedLuts.packedPAdjWords.isEmpty()) {
-                luts.add(new ConceptLut(OWNER, LUT_PERLIN_PADJ, LUT_PERLIN_PADJ, ConceptType.I32, sharedLuts.packedPAdjWords));
-                if (sharedLuts.usesPlainPerlin) {
-                    helpers.add(buildPerlin3dHelper());
-                }
-                if (sharedLuts.usesSmearedPerlin) {
-                    helpers.add(buildSmearedPerlin3dHelper());
-                }
-                if (sharedLuts.usesEndIsland) {
-                    helpers.add(buildEndIslandHelper());
-                }
-            }
-            helpers.addAll(sharedLuts.extraHelpers);
+            appendSharedLutsAndHelpers(sharedLuts, luts, helpers);
             final ConceptFunction entry = new ConceptFunction(
                 OWNER,
                 "evalBiomeClimate6",
@@ -426,12 +476,22 @@ public final class DensityFunctionIrLowerer {
         final String moduleName,
         final boolean macroNoiseOctaves
     ) {
+        return lowerSplitForSectionFill(root, compileContext, moduleName, macroNoiseOctaves, false);
+    }
+
+    public static SplitLoweringResult lowerSplitForSectionFill(
+        final DensityFunction root,
+        final DensityFunction.@Nullable CompileContext compileContext,
+        final String moduleName,
+        final boolean macroNoiseOctaves,
+        final boolean dynamicSeedTables
+    ) {
         Objects.requireNonNull(root, "root");
         Objects.requireNonNull(moduleName, "moduleName");
         final CoarseChannelDiscovery discovery = new CoarseChannelDiscovery();
         discovery.visit(root);
         if (!discovery.compatible || discovery.channels.isEmpty()) {
-            final LoweringResult dense = lower(root, compileContext, moduleName, false, macroNoiseOctaves);
+            final LoweringResult dense = lower(root, compileContext, moduleName, false, macroNoiseOctaves, dynamicSeedTables);
             return new SplitLoweringResult(
                 dense.module(),
                 null,
@@ -442,7 +502,7 @@ public final class DensityFunctionIrLowerer {
             );
         }
 
-        final SharedLutState sharedLuts = new SharedLutState(macroNoiseOctaves);
+        final SharedLutState sharedLuts = new SharedLutState(macroNoiseOctaves, dynamicSeedTables);
         final List<ConceptFunction> helpers = new ArrayList<>();
         final List<String> coarseFnNames = new ArrayList<>(discovery.channels.size());
         final IdentityHashMap<InterpolatedFunction, String> channelParams = new IdentityHashMap<>();
@@ -513,19 +573,7 @@ public final class DensityFunctionIrLowerer {
 
             final List<ConceptLut> luts = new ArrayList<>();
             final List<ConceptFunction> allHelpers = new ArrayList<>();
-            if (!sharedLuts.packedPAdjWords.isEmpty()) {
-                luts.add(new ConceptLut(OWNER, LUT_PERLIN_PADJ, LUT_PERLIN_PADJ, ConceptType.I32, sharedLuts.packedPAdjWords));
-                if (sharedLuts.usesPlainPerlin) {
-                    allHelpers.add(buildPerlin3dHelper());
-                }
-                if (sharedLuts.usesSmearedPerlin) {
-                    allHelpers.add(buildSmearedPerlin3dHelper());
-                }
-                if (sharedLuts.usesEndIsland) {
-                    allHelpers.add(buildEndIslandHelper());
-                }
-            }
-            allHelpers.addAll(sharedLuts.extraHelpers);
+            appendSharedLutsAndHelpers(sharedLuts, luts, allHelpers);
             allHelpers.addAll(helpers);
 
             final List<ConceptParam> entryParams = new ArrayList<>(3 + coarseFnNames.size());
@@ -820,10 +868,35 @@ public final class DensityFunctionIrLowerer {
         }
     }
 
+    private static void appendSharedLutsAndHelpers(
+        final SharedLutState sharedLuts,
+        final List<ConceptLut> luts,
+        final List<ConceptFunction> helpers
+    ) {
+        if (!sharedLuts.packedPAdjWords.isEmpty()) {
+            luts.add(new ConceptLut(OWNER, LUT_PERLIN_PADJ, LUT_PERLIN_PADJ, ConceptType.I32, sharedLuts.packedPAdjWords));
+            if (sharedLuts.usesPlainPerlin) {
+                helpers.add(buildPerlin3dHelper());
+            }
+            if (sharedLuts.usesSmearedPerlin) {
+                helpers.add(buildSmearedPerlin3dHelper());
+            }
+            if (sharedLuts.usesEndIsland) {
+                helpers.add(buildEndIslandHelper());
+            }
+        }
+        if (sharedLuts.dynamicSeedTables && !sharedLuts.packedOrigins.isEmpty()) {
+            luts.add(new ConceptLut(OWNER, LUT_PERLIN_ORIGINS, LUT_PERLIN_ORIGINS, ConceptType.F64, sharedLuts.packedOrigins));
+        }
+        helpers.addAll(sharedLuts.extraHelpers);
+    }
+
     private static final class SharedLutState {
         final IdentityHashMap<Noise, List<PerlinLayerSpec>> compiledNoiseCache = new IdentityHashMap<>();
         final List<Number> packedPAdjWords = new ArrayList<>();
+        final List<Number> packedOrigins = new ArrayList<>();
         final boolean macroNoiseOctaves;
+        final boolean dynamicSeedTables;
         int noiseOctaves;
         boolean usesPlainPerlin;
         boolean usesSmearedPerlin;
@@ -832,11 +905,16 @@ public final class DensityFunctionIrLowerer {
         final List<ConceptFunction> extraHelpers = new ArrayList<>();
 
         SharedLutState() {
-            this(false);
+            this(false, false);
         }
 
         SharedLutState(final boolean macroNoiseOctaves) {
+            this(macroNoiseOctaves, false);
+        }
+
+        SharedLutState(final boolean macroNoiseOctaves, final boolean dynamicSeedTables) {
             this.macroNoiseOctaves = macroNoiseOctaves;
+            this.dynamicSeedTables = dynamicSeedTables;
         }
     }
 
@@ -1187,15 +1265,45 @@ public final class DensityFunctionIrLowerer {
             final boolean canMemoize
         ) {
             final ConceptExpr in = ensureVar(lowerNode(rc.input(), xExpr, yExpr, zExpr, canMemoize), "rc_");
-            final ConceptExpr inRange = lowerNode(rc.whenInRange(), xExpr, yExpr, zExpr, canMemoize);
-            final ConceptExpr outRange = lowerNode(rc.whenOutOfRange(), xExpr, yExpr, zExpr, canMemoize);
             final ConceptExpr cond = new ConceptExpr.BinaryOp(
                 BinaryOperator.LOGICAL_AND,
                 geF32(in, f32(rc.minInclusive())),
                 ltF32(in, f32(rc.maxExclusive())),
                 ConceptType.BOOL
             );
-            return new ConceptExpr.Ternary(cond, inRange, outRange, ConceptType.F32);
+            final List<ConceptStmt> prevStmts = this.stmts;
+            final IdentityHashMap<DensityFunction, ConceptExpr> prevDag = this.dagMemo;
+            final Map<String, ConceptExpr> prevShift = this.shift2dMemo;
+
+            final List<ConceptStmt> thenStmts = new ArrayList<>();
+            final ConceptExpr inRange;
+            final List<ConceptStmt> elseStmts = new ArrayList<>();
+            final ConceptExpr outRange;
+            try {
+                this.stmts = thenStmts;
+                this.dagMemo = new IdentityHashMap<>(prevDag);
+                this.shift2dMemo = new LinkedHashMap<>(prevShift);
+                inRange = lowerNode(rc.whenInRange(), xExpr, yExpr, zExpr, canMemoize);
+
+                this.stmts = elseStmts;
+                this.dagMemo = new IdentityHashMap<>(prevDag);
+                this.shift2dMemo = new LinkedHashMap<>(prevShift);
+                outRange = lowerNode(rc.whenOutOfRange(), xExpr, yExpr, zExpr, canMemoize);
+            } finally {
+                this.stmts = prevStmts;
+                this.dagMemo = prevDag;
+                this.shift2dMemo = prevShift;
+            }
+
+            if (thenStmts.isEmpty() && elseStmts.isEmpty()) {
+                return new ConceptExpr.Ternary(cond, inRange, outRange, ConceptType.F32);
+            }
+            final String resName = nextTemp("rc_res_");
+            this.locals.put(resName, ConceptType.F32);
+            thenStmts.add(new ConceptStmt.Assign(resName, ConceptType.F32, inRange));
+            elseStmts.add(new ConceptStmt.Assign(resName, ConceptType.F32, outRange));
+            this.stmts.add(new ConceptStmt.If(cond, thenStmts, elseStmts));
+            return new ConceptExpr.Var(resName, ConceptType.F32);
         }
 
         private ConceptExpr lowerIntervalSelect(
@@ -1456,10 +1564,19 @@ public final class DensityFunctionIrLowerer {
             final ConceptExpr bz = bindLocal("nz_", ConceptType.F64, nz);
             ConceptExpr sum = null;
             for (PerlinLayerSpec layer : layers) {
-                final ConceptExpr sx = addF64(wrapCoord(mulF64(bx, f64(layer.frequency))), f64(layer.offsetX));
+                final ConceptExpr offX = this.sharedLuts.dynamicSeedTables
+                    ? new ConceptExpr.LutLoad(LUT_PERLIN_ORIGINS, i32(layer.originIndex), ConceptType.F64)
+                    : f64(layer.offsetX);
+                final ConceptExpr offY = this.sharedLuts.dynamicSeedTables
+                    ? new ConceptExpr.LutLoad(LUT_PERLIN_ORIGINS, i32(layer.originIndex + 1), ConceptType.F64)
+                    : f64(layer.offsetY);
+                final ConceptExpr offZ = this.sharedLuts.dynamicSeedTables
+                    ? new ConceptExpr.LutLoad(LUT_PERLIN_ORIGINS, i32(layer.originIndex + 2), ConceptType.F64)
+                    : f64(layer.offsetZ);
+                final ConceptExpr sx = addF64(wrapCoord(mulF64(bx, f64(layer.frequency))), offX);
                 final ConceptExpr origY = mulF64(by, f64(layer.frequency));
-                final ConceptExpr sy = addF64(wrapCoord(origY), f64(layer.offsetY));
-                final ConceptExpr sz = addF64(wrapCoord(mulF64(bz, f64(layer.frequency))), f64(layer.offsetZ));
+                final ConceptExpr sy = addF64(wrapCoord(origY), offY);
+                final ConceptExpr sz = addF64(wrapCoord(mulF64(bz, f64(layer.frequency))), offZ);
                 final ConceptExpr sample;
                 if (layer.fudgeYScale > 0.0) {
                     sample = new ConceptExpr.Call(
@@ -1546,7 +1663,8 @@ public final class DensityFunctionIrLowerer {
                 final double ox = smeared.paper$getOffsetX();
                 final double oy = smeared.paper$getOffsetY();
                 final double oz = smeared.paper$getOffsetZ();
-                out.add(new PerlinLayerSpec(permOffset, freqScale, ampScale, ox, oy, oz, smeared.paper$getFudgeYScale()));
+                final int originIdx = appendOriginTriple(ox, oy, oz);
+                out.add(new PerlinLayerSpec(permOffset, originIdx, freqScale, ampScale, ox, oy, oz, smeared.paper$getFudgeYScale()));
                 this.sharedLuts.usesSmearedPerlin = true;
                 this.sharedLuts.noiseOctaves++;
                 return true;
@@ -1568,7 +1686,8 @@ public final class DensityFunctionIrLowerer {
                 final double ox = perlin.paper$getOffsetX();
                 final double oy = perlin.paper$getOffsetY();
                 final double oz = perlin.paper$getOffsetZ();
-                out.add(new PerlinLayerSpec(permOffset, freqScale, ampScale, ox, oy, oz, 0.0));
+                final int originIdx = appendOriginTriple(ox, oy, oz);
+                out.add(new PerlinLayerSpec(permOffset, originIdx, freqScale, ampScale, ox, oy, oz, 0.0));
                 this.sharedLuts.usesPlainPerlin = true;
                 this.sharedLuts.noiseOctaves++;
                 return;
@@ -1584,6 +1703,14 @@ public final class DensityFunctionIrLowerer {
                 return;
             }
             throw new UnsupportedNodeException("Unsupported Noise implementation: " + noise.getClass().getName());
+        }
+
+        private int appendOriginTriple(final double ox, final double oy, final double oz) {
+            final int idx = this.sharedLuts.packedOrigins.size();
+            this.sharedLuts.packedOrigins.add(ox);
+            this.sharedLuts.packedOrigins.add(oy);
+            this.sharedLuts.packedOrigins.add(oz);
+            return idx;
         }
 
         private int appendPAdjTable(final char[] pAdj) {
@@ -2006,6 +2133,7 @@ public final class DensityFunctionIrLowerer {
 
     private record PerlinLayerSpec(
         int permOffset,
+        int originIndex,
         double frequency,
         float amplitude,
         double offsetX,

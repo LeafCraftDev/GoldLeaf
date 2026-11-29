@@ -1,0 +1,563 @@
+package dev.leafcraft.goldleaf.compute;
+
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.worldgen.OpenClFailureCircuitBreaker;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Lock-free unified GPU/CPU workload priority arbiter ({@code goldleaf-ADR-027}).
+ *
+ * <p>Coordinates GPU admission, admission-level preemption, {@code worldgen-quiet-window-ms}
+ * gating, {@code P3} cadence step-down signaling, and shared VRAM budget accounting across four
+ * explicit priority lanes ({@link PriorityLane}). All internal state uses lock-free
+ * {@link AtomicLong}/{@link AtomicInteger} CAS loops with zero references to
+ * {@link GoldLeafComputeServiceImpl} or OpenCL mutexes, mechanically preventing lock-ordering
+ * inversions across worldgen and steady-state compute threads.</p>
+ *
+ * @governedBy goldleaf-ADR-027, goldleaf-ADR-004, goldleaf-ADR-017
+ * @trace S-002, S-004, S-005
+ */
+@NullMarked
+public final class GoldLeafWorkloadArbiter {
+
+    public enum PriorityLane {
+        P0_CRITICAL_BURST,
+        P1_WORLDGEN,
+        P2_STEADY_STATE_IO_NET,
+        P3_PACED_ECOSYSTEM
+    }
+
+    public enum SpillReason {
+        NONE,
+        ARBITER_DISABLED,
+        BELOW_BATCH_THRESHOLD,
+        WORLDGEN_ACTIVE_PREEMPTED,
+        P0_BURST_PREEMPTED,
+        P2_QUEUE_SATURATED,
+        VRAM_BUDGET_EXCEEDED,
+        CIRCUIT_BREAKER_OPEN
+    }
+
+    /**
+     * Immutable policy snapshot derived from {@link GoldLeafConfig.Compute.Arbiter} or tests.
+     */
+    public record ArbiterPolicy(
+        boolean enabled,
+        long worldgenQuietWindowNanos,
+        int steadyStateMaxVramSharePct,
+        long maxTotalVramBytes,
+        long p2MaxDispatchNanos,
+        int maxConcurrentP2Dispatches,
+        int pacerMaxLendPct,
+        boolean autosaveLcaPackEnabled,
+        int autosaveLcaPackMinSections,
+        boolean antiXrayEnabled,
+        int antiXrayMinSections,
+        boolean dynamicLightEnabled,
+        int dynamicLightMinChunks,
+        boolean massExplosionEnabled,
+        int massExplosionMinBatch,
+        boolean trackerBroadphaseEnabled,
+        int trackerBroadphaseMinPairs
+    ) {
+        public ArbiterPolicy {
+            if (worldgenQuietWindowNanos < TimeUnit.MILLISECONDS.toNanos(50L)) {
+                throw new IllegalArgumentException("worldgenQuietWindowNanos must be >= 50 ms");
+            }
+            if (steadyStateMaxVramSharePct < 10 || steadyStateMaxVramSharePct > 90) {
+                throw new IllegalArgumentException("steadyStateMaxVramSharePct must be in [10, 90]");
+            }
+            if (maxTotalVramBytes <= 0L) {
+                throw new IllegalArgumentException("maxTotalVramBytes must be > 0");
+            }
+            if (p2MaxDispatchNanos < TimeUnit.MILLISECONDS.toNanos(1L)
+                || p2MaxDispatchNanos > TimeUnit.MILLISECONDS.toNanos(10L)) {
+                throw new IllegalArgumentException("p2MaxDispatchNanos must be in [1, 10] ms");
+            }
+            if (maxConcurrentP2Dispatches < 1) {
+                throw new IllegalArgumentException("maxConcurrentP2Dispatches must be >= 1");
+            }
+            if (pacerMaxLendPct < 0 || pacerMaxLendPct > 80) {
+                throw new IllegalArgumentException("pacerMaxLendPct must be in [0, 80]");
+            }
+        }
+
+        public long maxSteadyStateVramBytes() {
+            return Math.max(1L, (this.maxTotalVramBytes * this.steadyStateMaxVramSharePct) / 100L);
+        }
+
+        public static ArbiterPolicy fromConfig(final GoldLeafConfig.@Nullable Compute computeCfg) {
+            final long totalVram = computeCfg != null && computeCfg.maxTotalVramBytes > 0L
+                ? computeCfg.maxTotalVramBytes
+                : 256L * 1024L * 1024L;
+            final boolean computeEnabled = computeCfg == null || computeCfg.enabled;
+            final GoldLeafConfig.Compute.@Nullable Arbiter arb = computeCfg != null ? computeCfg.arbiter : null;
+            if (arb == null) {
+                return new ArbiterPolicy(
+                    computeEnabled,
+                    TimeUnit.MILLISECONDS.toNanos(250L),
+                    60,
+                    totalVram,
+                    TimeUnit.MILLISECONDS.toNanos(2L),
+                    2,
+                    50,
+                    computeEnabled,
+                    16,
+                    false,
+                    16,
+                    false,
+                    4,
+                    false,
+                    4,
+                    false,
+                    10000
+                );
+            }
+            return new ArbiterPolicy(
+                computeEnabled && arb.enabled,
+                TimeUnit.MILLISECONDS.toNanos(Math.max(50, arb.worldgenQuietWindowMs)),
+                Math.max(10, Math.min(90, arb.steadyStateMaxVramSharePct)),
+                totalVram,
+                TimeUnit.MILLISECONDS.toNanos(Math.max(1, Math.min(10, arb.p2MaxDispatchMs))),
+                2,
+                Math.max(0, Math.min(80, arb.pacerMaxLendPct)),
+                arb.autosaveLcaPackEnabled,
+                Math.max(1, arb.autosaveLcaPackMinSections),
+                arb.antiXrayEnabled,
+                Math.max(1, arb.antiXrayMinSections),
+                arb.dynamicLightEnabled,
+                Math.max(1, arb.dynamicLightMinChunks),
+                arb.massExplosionEnabled,
+                Math.max(1, arb.massExplosionMinBatch),
+                arb.trackerBroadphaseEnabled,
+                Math.max(1, arb.trackerBroadphaseMinPairs)
+            );
+        }
+    }
+
+    /**
+     * Idempotent resource lease released automatically via try-with-resources ({@code S-002}).
+     */
+    public interface Lease extends AutoCloseable {
+        PriorityLane lane();
+
+        long reservedVramBytes();
+
+        boolean isClosed();
+
+        default void closeAt(final long nowNanos) {
+            close();
+        }
+
+        @Override
+        void close();
+    }
+
+    /**
+     * Result of a GPU dispatch admission request.
+     */
+    public record DispatchAdmission(
+        boolean admittedGpu,
+        SpillReason spillReason,
+        @Nullable Lease lease
+    ) {
+        public static DispatchAdmission admitted(final Lease lease) {
+            return new DispatchAdmission(true, SpillReason.NONE, Objects.requireNonNull(lease, "lease"));
+        }
+
+        public static DispatchAdmission spill(final SpillReason reason) {
+            return new DispatchAdmission(false, Objects.requireNonNull(reason, "reason"), null);
+        }
+    }
+
+    /**
+     * Point-in-time telemetry snapshot for diagnostics and verification tests.
+     */
+    public record ArbiterSnapshot(
+        int activeP0Dispatches,
+        int activeWorldgenWaves,
+        int activeP2Dispatches,
+        int activeP3Dispatches,
+        long activeWorldgenVramBytes,
+        long activeSteadyStateVramBytes,
+        long p0Admitted,
+        long p1Admitted,
+        long p2Admitted,
+        long p2SpilledCpu,
+        long p3Admitted,
+        long p3SpilledCpu,
+        long p3StepDownSignals
+    ) {
+    }
+
+    private static final GoldLeafWorkloadArbiter GLOBAL = new GoldLeafWorkloadArbiter(() -> {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        return ArbiterPolicy.fromConfig(cfg != null ? cfg.compute : null);
+    });
+
+    private final Supplier<ArbiterPolicy> policySupplier;
+
+    private final AtomicInteger activeP0 = new AtomicInteger(0);
+    private final AtomicInteger activeP1 = new AtomicInteger(0);
+    private final AtomicInteger activeP2 = new AtomicInteger(0);
+    private final AtomicInteger activeP3 = new AtomicInteger(0);
+
+    private final AtomicLong lastWorldgenActiveNanos = new AtomicLong(Long.MIN_VALUE);
+    private final AtomicLong activeWorldgenVramBytes = new AtomicLong(0L);
+    private final AtomicLong activeSteadyStateVramBytes = new AtomicLong(0L);
+
+    private final AtomicLong p0Admitted = new AtomicLong(0L);
+    private final AtomicLong p1Admitted = new AtomicLong(0L);
+    private final AtomicLong p2Admitted = new AtomicLong(0L);
+    private final AtomicLong p2SpilledCpu = new AtomicLong(0L);
+    private final AtomicLong p3Admitted = new AtomicLong(0L);
+    private final AtomicLong p3SpilledCpu = new AtomicLong(0L);
+    private final AtomicLong p3StepDownSignals = new AtomicLong(0L);
+
+    public GoldLeafWorkloadArbiter(final ArbiterPolicy policy) {
+        this(() -> Objects.requireNonNull(policy, "policy"));
+    }
+
+    public GoldLeafWorkloadArbiter(final Supplier<ArbiterPolicy> policySupplier) {
+        this.policySupplier = Objects.requireNonNull(policySupplier, "policySupplier");
+    }
+
+    public static GoldLeafWorkloadArbiter global() {
+        return GLOBAL;
+    }
+
+    public ArbiterPolicy currentPolicy() {
+        return this.policySupplier.get();
+    }
+
+    /**
+     * Marks a {@code P1_WORLDGEN} wave active using the current wall-clock monotonic timestamp
+     * and returns an idempotent {@link Lease} ({@code S-002}).
+     */
+    public Lease enterWorldgenWave(final long estimatedVramBytes) {
+        return enterWorldgenWaveInternal(estimatedVramBytes, System.nanoTime(), true);
+    }
+
+    /**
+     * Marks a {@code P1_WORLDGEN} wave active at an explicit deterministic timestamp {@code nowNanos}
+     * and returns an idempotent {@link Lease} ({@code S-002}).
+     */
+    public Lease enterWorldgenWave(final long estimatedVramBytes, final long nowNanos) {
+        return enterWorldgenWaveInternal(estimatedVramBytes, nowNanos, false);
+    }
+
+    private Lease enterWorldgenWaveInternal(
+        final long estimatedVramBytes,
+        final long nowNanos,
+        final boolean useWallClockOnClose
+    ) {
+        final long vram = Math.max(0L, estimatedVramBytes);
+        this.activeP1.incrementAndGet();
+        recordMonotonicTimestamp(this.lastWorldgenActiveNanos, nowNanos);
+        if (vram > 0L) {
+            this.activeWorldgenVramBytes.addAndGet(vram);
+        }
+        this.p1Admitted.incrementAndGet();
+        return new ActiveLease(PriorityLane.P1_WORLDGEN, vram, true, useWallClockOnClose);
+    }
+
+    /**
+     * Returns {@code true} when no {@code P1_WORLDGEN} waves are active and the configured
+     * {@code worldgen-quiet-window-ms} has elapsed since the last worldgen wave activity.
+     */
+    public boolean isWorldgenQuiescent(final long nowNanos) {
+        if (this.activeP1.get() > 0) {
+            return false;
+        }
+        final long last = this.lastWorldgenActiveNanos.get();
+        if (last == Long.MIN_VALUE) {
+            return true;
+        }
+        final long quietWindow = this.policySupplier.get().worldgenQuietWindowNanos();
+        return (nowNanos - last) >= quietWindow;
+    }
+
+    /**
+     * Returns {@code true} if {@code P3_PACED_ECOSYSTEM} sessions should step down cadence due
+     * to active {@code P0_CRITICAL_BURST} or {@code P1_WORLDGEN} utilization.
+     */
+    public boolean shouldStepDownP3(final long nowNanos) {
+        if (!this.policySupplier.get().enabled()) {
+            return false;
+        }
+        final boolean busy = this.activeP0.get() > 0 || !isWorldgenQuiescent(nowNanos);
+        if (busy) {
+            this.p3StepDownSignals.incrementAndGet();
+        }
+        return busy;
+    }
+
+    /**
+     * Attempts lock-free GPU dispatch admission for {@code lane}. When admitted, the caller MUST
+     * close the returned {@link DispatchAdmission#lease()} in a {@code try-with-resources} block
+     * ({@code S-002}). When spilled, the caller executes directly on Tier 1/Tier 0 CPU ({@code S-004}).
+     */
+    public DispatchAdmission tryAcquireGpuDispatch(
+        final PriorityLane lane,
+        final long estimatedVramBytes,
+        final int batchSize,
+        final int minBatchThreshold,
+        final @Nullable OpenClFailureCircuitBreaker circuitBreaker,
+        final long nowNanos
+    ) {
+        Objects.requireNonNull(lane, "lane");
+        final ArbiterPolicy policy = this.policySupplier.get();
+        final long vram = Math.max(0L, estimatedVramBytes);
+
+        if (circuitBreaker != null && circuitBreaker.state() == OpenClFailureCircuitBreaker.State.OPEN) {
+            recordSpill(lane);
+            return DispatchAdmission.spill(SpillReason.CIRCUIT_BREAKER_OPEN);
+        }
+        if (batchSize < Math.max(1, minBatchThreshold)) {
+            recordSpill(lane);
+            return DispatchAdmission.spill(SpillReason.BELOW_BATCH_THRESHOLD);
+        }
+
+        if (lane == PriorityLane.P1_WORLDGEN) {
+            return DispatchAdmission.admitted(enterWorldgenWave(vram, nowNanos));
+        }
+
+        if (!policy.enabled()) {
+            // When arbiter is disabled, P0/P3 still respect circuit breaker and batch threshold
+            // while P2 steady-state offloads spill to CPU.
+            if (lane == PriorityLane.P2_STEADY_STATE_IO_NET) {
+                recordSpill(lane);
+                return DispatchAdmission.spill(SpillReason.ARBITER_DISABLED);
+            }
+            return acquireUnarbited(lane, vram);
+        }
+
+        if (lane == PriorityLane.P0_CRITICAL_BURST) {
+            if (!tryReserveSteadyStateVram(vram, policy.maxTotalVramBytes(), true)) {
+                return DispatchAdmission.spill(SpillReason.VRAM_BUDGET_EXCEEDED);
+            }
+            this.activeP0.incrementAndGet();
+            this.p0Admitted.incrementAndGet();
+            return DispatchAdmission.admitted(new ActiveLease(PriorityLane.P0_CRITICAL_BURST, vram, false, false));
+        }
+
+        if (lane == PriorityLane.P2_STEADY_STATE_IO_NET) {
+            if (this.activeP0.get() > 0) {
+                this.p2SpilledCpu.incrementAndGet();
+                return DispatchAdmission.spill(SpillReason.P0_BURST_PREEMPTED);
+            }
+            if (!isWorldgenQuiescent(nowNanos)) {
+                this.p2SpilledCpu.incrementAndGet();
+                return DispatchAdmission.spill(SpillReason.WORLDGEN_ACTIVE_PREEMPTED);
+            }
+            if (!tryIncrementCapped(this.activeP2, policy.maxConcurrentP2Dispatches())) {
+                this.p2SpilledCpu.incrementAndGet();
+                return DispatchAdmission.spill(SpillReason.P2_QUEUE_SATURATED);
+            }
+            if (!tryReserveSteadyStateVram(vram, policy.maxSteadyStateVramBytes(), false)) {
+                this.activeP2.decrementAndGet();
+                this.p2SpilledCpu.incrementAndGet();
+                return DispatchAdmission.spill(SpillReason.VRAM_BUDGET_EXCEEDED);
+            }
+            this.p2Admitted.incrementAndGet();
+            return DispatchAdmission.admitted(new ActiveLease(PriorityLane.P2_STEADY_STATE_IO_NET, vram, false, false));
+        }
+
+        // P3_PACED_ECOSYSTEM: preempted immediately during P0 bursts; bounded by steady-state VRAM share.
+        if (this.activeP0.get() > 0) {
+            this.p3SpilledCpu.incrementAndGet();
+            return DispatchAdmission.spill(SpillReason.P0_BURST_PREEMPTED);
+        }
+        if (!tryReserveSteadyStateVram(vram, policy.maxSteadyStateVramBytes(), false)) {
+            this.p3SpilledCpu.incrementAndGet();
+            return DispatchAdmission.spill(SpillReason.VRAM_BUDGET_EXCEEDED);
+        }
+        this.activeP3.incrementAndGet();
+        this.p3Admitted.incrementAndGet();
+        return DispatchAdmission.admitted(new ActiveLease(PriorityLane.P3_PACED_ECOSYSTEM, vram, false, false));
+    }
+
+    public ArbiterSnapshot snapshot() {
+        return new ArbiterSnapshot(
+            this.activeP0.get(),
+            this.activeP1.get(),
+            this.activeP2.get(),
+            this.activeP3.get(),
+            this.activeWorldgenVramBytes.get(),
+            this.activeSteadyStateVramBytes.get(),
+            this.p0Admitted.get(),
+            this.p1Admitted.get(),
+            this.p2Admitted.get(),
+            this.p2SpilledCpu.get(),
+            this.p3Admitted.get(),
+            this.p3SpilledCpu.get(),
+            this.p3StepDownSignals.get()
+        );
+    }
+
+    private DispatchAdmission acquireUnarbited(final PriorityLane lane, final long vram) {
+        if (lane == PriorityLane.P0_CRITICAL_BURST) {
+            this.activeP0.incrementAndGet();
+            this.p0Admitted.incrementAndGet();
+        } else {
+            this.activeP3.incrementAndGet();
+            this.p3Admitted.incrementAndGet();
+        }
+        if (vram > 0L) {
+            this.activeSteadyStateVramBytes.addAndGet(vram);
+        }
+        return DispatchAdmission.admitted(new ActiveLease(lane, vram, false, false));
+    }
+
+    private void recordSpill(final PriorityLane lane) {
+        if (lane == PriorityLane.P2_STEADY_STATE_IO_NET) {
+            this.p2SpilledCpu.incrementAndGet();
+        } else if (lane == PriorityLane.P3_PACED_ECOSYSTEM) {
+            this.p3SpilledCpu.incrementAndGet();
+        }
+    }
+
+    private boolean tryReserveSteadyStateVram(final long requested, final long steadyLimit, final boolean allowFullBudget) {
+        if (requested <= 0L) {
+            return true;
+        }
+        final long totalCap = this.policySupplier.get().maxTotalVramBytes();
+        final long effectiveCap = allowFullBudget ? totalCap : Math.min(steadyLimit, totalCap);
+        while (true) {
+            final long currentSteady = this.activeSteadyStateVramBytes.get();
+            final long currentWorldgen = this.activeWorldgenVramBytes.get();
+            if (currentSteady > effectiveCap - requested) {
+                return false;
+            }
+            if (currentSteady + currentWorldgen > totalCap - requested) {
+                return false;
+            }
+            if (this.activeSteadyStateVramBytes.compareAndSet(currentSteady, currentSteady + requested)) {
+                return true;
+            }
+        }
+    }
+
+    private static boolean tryIncrementCapped(final AtomicInteger counter, final int maxExclusiveOrInclusiveCap) {
+        while (true) {
+            final int cur = counter.get();
+            if (cur >= maxExclusiveOrInclusiveCap) {
+                return false;
+            }
+            if (counter.compareAndSet(cur, cur + 1)) {
+                return true;
+            }
+        }
+    }
+
+    private static void recordMonotonicTimestamp(final AtomicLong target, final long nowNanos) {
+        while (true) {
+            final long prev = target.get();
+            if (prev != Long.MIN_VALUE && nowNanos <= prev) {
+                return;
+            }
+            if (target.compareAndSet(prev, nowNanos)) {
+                return;
+            }
+        }
+    }
+
+    private static void decrementNonNegative(final AtomicInteger counter) {
+        while (true) {
+            final int cur = counter.get();
+            if (cur <= 0) {
+                return;
+            }
+            if (counter.compareAndSet(cur, cur - 1)) {
+                return;
+            }
+        }
+    }
+
+    private static void subtractNonNegative(final AtomicLong counter, final long delta) {
+        if (delta <= 0L) {
+            return;
+        }
+        while (true) {
+            final long cur = counter.get();
+            final long next = Math.max(0L, cur - delta);
+            if (counter.compareAndSet(cur, next)) {
+                return;
+            }
+        }
+    }
+
+    private final class ActiveLease implements Lease {
+        private final PriorityLane lane;
+        private final long reservedVramBytes;
+        private final boolean worldgenVramPool;
+        private final boolean useWallClockOnClose;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private ActiveLease(
+            final PriorityLane lane,
+            final long reservedVramBytes,
+            final boolean worldgenVramPool,
+            final boolean useWallClockOnClose
+        ) {
+            this.lane = lane;
+            this.reservedVramBytes = reservedVramBytes;
+            this.worldgenVramPool = worldgenVramPool;
+            this.useWallClockOnClose = useWallClockOnClose;
+        }
+
+        @Override
+        public PriorityLane lane() {
+            return this.lane;
+        }
+
+        @Override
+        public long reservedVramBytes() {
+            return this.reservedVramBytes;
+        }
+
+        @Override
+        public boolean isClosed() {
+            return this.closed.get();
+        }
+
+        @Override
+        public void closeAt(final long nowNanos) {
+            release(nowNanos, true);
+        }
+
+        @Override
+        public void close() {
+            release(this.useWallClockOnClose ? System.nanoTime() : Long.MIN_VALUE, this.useWallClockOnClose);
+        }
+
+        private void release(final long closeNowNanos, final boolean updateTimestamp) {
+            if (!this.closed.compareAndSet(false, true)) {
+                return;
+            }
+            if (this.worldgenVramPool) {
+                subtractNonNegative(GoldLeafWorkloadArbiter.this.activeWorldgenVramBytes, this.reservedVramBytes);
+            } else {
+                subtractNonNegative(GoldLeafWorkloadArbiter.this.activeSteadyStateVramBytes, this.reservedVramBytes);
+            }
+            switch (this.lane) {
+                case P0_CRITICAL_BURST -> decrementNonNegative(GoldLeafWorkloadArbiter.this.activeP0);
+                case P1_WORLDGEN -> {
+                    if (updateTimestamp) {
+                        recordMonotonicTimestamp(GoldLeafWorkloadArbiter.this.lastWorldgenActiveNanos, closeNowNanos);
+                    }
+                    decrementNonNegative(GoldLeafWorkloadArbiter.this.activeP1);
+                }
+                case P2_STEADY_STATE_IO_NET -> decrementNonNegative(GoldLeafWorkloadArbiter.this.activeP2);
+                case P3_PACED_ECOSYSTEM -> decrementNonNegative(GoldLeafWorkloadArbiter.this.activeP3);
+            }
+        }
+    }
+}

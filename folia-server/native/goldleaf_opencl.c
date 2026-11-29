@@ -70,7 +70,7 @@ typedef void* cl_event;
 
 #define MAX_OPENCL_PLATFORMS 8
 #define MAX_OPENCL_DEVICES 8
-#define GOLDLEAF_DMA_SLOTS 2
+#define GOLDLEAF_DMA_SLOTS 4
 #define GOLDLEAF_ORE_SLOTS 4
 #define GOLDLEAF_LIGHT_SLOTS 4
 
@@ -122,16 +122,31 @@ typedef struct {
     cl_mem compact_meta_buf;
     cl_mem compact_meta_host_buf;
     uint16_t* compact_meta_host_ptr;
+    cl_mem compact_stream_buf;
+    cl_mem compact_stream_index_buf;
+    cl_mem stream_index_host_buf;
+    uint32_t* stream_index_host_ptr;
+    cl_mem stream_cursor_buf;
+    cl_mem stream_cursor_host_buf;
+    uint32_t* stream_cursor_host_ptr;
     size_t compact_cap_sections;
     cl_mem biomes_halo_buf;
     int8_t* biomes_halo_host;
     size_t biomes_halo_cap_bytes;
+    cl_mem core_biomes_buf;
+    cl_mem core_biomes_host_buf;
+    int8_t* core_biomes_host_ptr;
+    size_t core_biomes_cap_bytes;
     cl_mem prelim_corners_buf;
     float* prelim_corners_host;
     size_t prelim_corners_cap_bytes;
     cl_mem chunk_flags_buf;
+    cl_mem chunk_flags_host_buf;
+    int8_t* chunk_flags_host_ptr;
     size_t chunk_flags_cap_bytes;
     cl_mem heightmaps_buf;
+    cl_mem heightmaps_host_buf;
+    uint16_t* heightmaps_host_ptr;
     size_t heightmaps_cap_bytes;
     cl_mem beard_meta_buf;
     int32_t* beard_meta_host;
@@ -247,6 +262,13 @@ typedef struct {
 
 typedef struct {
     int device_index;
+    cl_mem mem;
+    void* mapped_ptr;
+    size_t size_bytes;
+} GoldLeafPinnedSlabHandle;
+
+typedef struct {
+    int device_index;
     cl_program program;
     cl_kernel kernel;
     cl_kernel terrain_aquifer_kernel;
@@ -267,6 +289,7 @@ typedef struct {
 #define GOLDLEAF_STAGE_FEATURES_U8      6
 #define GOLDLEAF_STAGE_VRAM_LIGHT_U8    7
 #define GOLDLEAF_STAGE_PACK_SECTIONS_U8 8
+#define GOLDLEAF_STAGE_BIOMES_HALO_U8   9
 
 typedef struct {
     int opcode;
@@ -282,6 +305,7 @@ typedef struct {
     int has_aquifer;
     int has_carver_mask;
     int has_carver_apply;
+    int has_biomes_halo;
     int has_features;
     int has_vram_light;
     pthread_mutex_t stats_mutex;
@@ -382,6 +406,34 @@ static void release_slot_compact_buffers_locked(GpuDmaSlot* slot) {
         fn_clReleaseMemObject(slot->compact_meta_buf);
         slot->compact_meta_buf = NULL;
     }
+    if (slot->compact_stream_buf) {
+        fn_clReleaseMemObject(slot->compact_stream_buf);
+        slot->compact_stream_buf = NULL;
+    }
+    if (slot->compact_stream_index_buf) {
+        fn_clReleaseMemObject(slot->compact_stream_index_buf);
+        slot->compact_stream_index_buf = NULL;
+    }
+    if (slot->stream_index_host_buf) {
+        if (slot->stream_index_host_ptr && slot->queue) {
+            fn_clEnqueueUnmapMemObject(slot->queue, slot->stream_index_host_buf, slot->stream_index_host_ptr, 0, NULL, NULL);
+            slot->stream_index_host_ptr = NULL;
+        }
+        fn_clReleaseMemObject(slot->stream_index_host_buf);
+        slot->stream_index_host_buf = NULL;
+    }
+    if (slot->stream_cursor_host_buf) {
+        if (slot->stream_cursor_host_ptr && slot->queue) {
+            fn_clEnqueueUnmapMemObject(slot->queue, slot->stream_cursor_host_buf, slot->stream_cursor_host_ptr, 0, NULL, NULL);
+            slot->stream_cursor_host_ptr = NULL;
+        }
+        fn_clReleaseMemObject(slot->stream_cursor_host_buf);
+        slot->stream_cursor_host_buf = NULL;
+    }
+    if (slot->stream_cursor_buf) {
+        fn_clReleaseMemObject(slot->stream_cursor_buf);
+        slot->stream_cursor_buf = NULL;
+    }
     if (slot->queue) {
         finish_queue_checked(slot->queue, "compact_buffers_teardown");
     }
@@ -434,11 +486,40 @@ static void release_dma_slot_locked(GpuDmaSlot* slot) {
     free(slot->prelim_corners_host);
     slot->prelim_corners_host = NULL;
     slot->prelim_corners_cap_bytes = 0;
+    if (slot->core_biomes_host_buf) {
+        if (slot->core_biomes_host_ptr && slot->queue) {
+            fn_clEnqueueUnmapMemObject(slot->queue, slot->core_biomes_host_buf, slot->core_biomes_host_ptr, 0, NULL, NULL);
+            slot->core_biomes_host_ptr = NULL;
+        }
+        fn_clReleaseMemObject(slot->core_biomes_host_buf);
+        slot->core_biomes_host_buf = NULL;
+    }
+    if (slot->core_biomes_buf) {
+        fn_clReleaseMemObject(slot->core_biomes_buf);
+        slot->core_biomes_buf = NULL;
+    }
+    slot->core_biomes_cap_bytes = 0;
+    if (slot->chunk_flags_host_buf) {
+        if (slot->chunk_flags_host_ptr && slot->queue) {
+            fn_clEnqueueUnmapMemObject(slot->queue, slot->chunk_flags_host_buf, slot->chunk_flags_host_ptr, 0, NULL, NULL);
+            slot->chunk_flags_host_ptr = NULL;
+        }
+        fn_clReleaseMemObject(slot->chunk_flags_host_buf);
+        slot->chunk_flags_host_buf = NULL;
+    }
     if (slot->chunk_flags_buf) {
         fn_clReleaseMemObject(slot->chunk_flags_buf);
         slot->chunk_flags_buf = NULL;
     }
     slot->chunk_flags_cap_bytes = 0;
+    if (slot->heightmaps_host_buf) {
+        if (slot->heightmaps_host_ptr && slot->queue) {
+            fn_clEnqueueUnmapMemObject(slot->queue, slot->heightmaps_host_buf, slot->heightmaps_host_ptr, 0, NULL, NULL);
+            slot->heightmaps_host_ptr = NULL;
+        }
+        fn_clReleaseMemObject(slot->heightmaps_host_buf);
+        slot->heightmaps_host_buf = NULL;
+    }
     if (slot->heightmaps_buf) {
         fn_clReleaseMemObject(slot->heightmaps_buf);
         slot->heightmaps_buf = NULL;
@@ -710,6 +791,22 @@ static cl_int ensure_slot_compact_buffers_locked(
         release_slot_compact_buffers_locked(slot);
         return err != CL_SUCCESS ? err : -6;
     }
+    slot->compact_stream_buf = fn_clCreateBuffer(dev->context, CL_MEM_READ_WRITE, alloc_words_bytes, NULL, &err);
+    if (!slot->compact_stream_buf || err != CL_SUCCESS) {
+        release_slot_compact_buffers_locked(slot);
+        return err != CL_SUCCESS ? err : -6;
+    }
+    size_t alloc_stream_idx_bytes = new_sec_cap * 2U * sizeof(uint32_t);
+    slot->compact_stream_index_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, alloc_stream_idx_bytes, NULL, &err);
+    if (!slot->compact_stream_index_buf || err != CL_SUCCESS) {
+        release_slot_compact_buffers_locked(slot);
+        return err != CL_SUCCESS ? err : -6;
+    }
+    slot->stream_cursor_buf = fn_clCreateBuffer(dev->context, CL_MEM_READ_WRITE, sizeof(uint32_t), NULL, &err);
+    if (!slot->stream_cursor_buf || err != CL_SUCCESS) {
+        release_slot_compact_buffers_locked(slot);
+        return err != CL_SUCCESS ? err : -6;
+    }
     cl_int map_err = CL_SUCCESS;
     slot->compact_words_host_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, alloc_words_bytes, NULL, &map_err);
     if (slot->compact_words_host_buf && map_err == CL_SUCCESS) {
@@ -730,6 +827,28 @@ static cl_int ensure_slot_compact_buffers_locked(
             fn_clReleaseMemObject(slot->compact_meta_host_buf);
             slot->compact_meta_host_buf = NULL;
             slot->compact_meta_host_ptr = NULL;
+        }
+    }
+    map_err = CL_SUCCESS;
+    slot->stream_index_host_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, alloc_stream_idx_bytes, NULL, &map_err);
+    if (slot->stream_index_host_buf && map_err == CL_SUCCESS) {
+        slot->stream_index_host_ptr = (uint32_t*)fn_clEnqueueMapBuffer(
+            slot->queue, slot->stream_index_host_buf, 1, CL_MAP_READ, 0, alloc_stream_idx_bytes, 0, NULL, NULL, &map_err);
+        if (!slot->stream_index_host_ptr || map_err != CL_SUCCESS) {
+            fn_clReleaseMemObject(slot->stream_index_host_buf);
+            slot->stream_index_host_buf = NULL;
+            slot->stream_index_host_ptr = NULL;
+        }
+    }
+    map_err = CL_SUCCESS;
+    slot->stream_cursor_host_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, sizeof(uint32_t), NULL, &map_err);
+    if (slot->stream_cursor_host_buf && map_err == CL_SUCCESS) {
+        slot->stream_cursor_host_ptr = (uint32_t*)fn_clEnqueueMapBuffer(
+            slot->queue, slot->stream_cursor_host_buf, 1, CL_MAP_READ, 0, sizeof(uint32_t), 0, NULL, NULL, &map_err);
+        if (!slot->stream_cursor_host_ptr || map_err != CL_SUCCESS) {
+            fn_clReleaseMemObject(slot->stream_cursor_host_buf);
+            slot->stream_cursor_host_buf = NULL;
+            slot->stream_cursor_host_ptr = NULL;
         }
     }
     slot->compact_cap_sections = new_sec_cap;
@@ -2076,7 +2195,7 @@ static cl_int ensure_slot_biomes_and_flags_locked(
             slot->biomes_halo_cap_bytes = 0;
             return -7;
         }
-        slot->biomes_halo_buf = fn_clCreateBuffer(dev->context, CL_MEM_READ_ONLY, biomes_bytes, NULL, &err);
+        slot->biomes_halo_buf = fn_clCreateBuffer(dev->context, CL_MEM_READ_WRITE, biomes_bytes, NULL, &err);
         if (err != CL_SUCCESS || !slot->biomes_halo_buf) {
             free(slot->biomes_halo_host);
             slot->biomes_halo_host = NULL;
@@ -2107,19 +2226,47 @@ static cl_int ensure_slot_biomes_and_flags_locked(
         slot->prelim_corners_cap_bytes = prelim_bytes;
     }
     if (flags_bytes > slot->chunk_flags_cap_bytes) {
+        if (slot->chunk_flags_host_buf) {
+            if (slot->chunk_flags_host_ptr && slot->queue) {
+                fn_clEnqueueUnmapMemObject(slot->queue, slot->chunk_flags_host_buf, slot->chunk_flags_host_ptr, 0, NULL, NULL);
+                slot->chunk_flags_host_ptr = NULL;
+            }
+            fn_clReleaseMemObject(slot->chunk_flags_host_buf);
+            slot->chunk_flags_host_buf = NULL;
+        }
         if (slot->chunk_flags_buf) {
             fn_clReleaseMemObject(slot->chunk_flags_buf);
             slot->chunk_flags_buf = NULL;
         }
-        slot->chunk_flags_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, flags_bytes, NULL, &err);
+        size_t alloc_flags = flags_bytes < 64U ? 64U : flags_bytes;
+        slot->chunk_flags_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, alloc_flags, NULL, &err);
         if (err != CL_SUCCESS || !slot->chunk_flags_buf) {
             slot->chunk_flags_cap_bytes = 0;
             return err != CL_SUCCESS ? err : -11;
         }
-        slot->chunk_flags_cap_bytes = flags_bytes;
+        cl_int map_err = CL_SUCCESS;
+        slot->chunk_flags_host_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, alloc_flags, NULL, &map_err);
+        if (slot->chunk_flags_host_buf && map_err == CL_SUCCESS) {
+            slot->chunk_flags_host_ptr = (int8_t*)fn_clEnqueueMapBuffer(
+                slot->queue, slot->chunk_flags_host_buf, 1, CL_MAP_READ, 0, alloc_flags, 0, NULL, NULL, &map_err);
+            if (!slot->chunk_flags_host_ptr || map_err != CL_SUCCESS) {
+                fn_clReleaseMemObject(slot->chunk_flags_host_buf);
+                slot->chunk_flags_host_buf = NULL;
+                slot->chunk_flags_host_ptr = NULL;
+            }
+        }
+        slot->chunk_flags_cap_bytes = alloc_flags;
     }
     size_t hm_bytes = flags_bytes * 512 * sizeof(uint16_t);
     if (hm_bytes > slot->heightmaps_cap_bytes) {
+        if (slot->heightmaps_host_buf) {
+            if (slot->heightmaps_host_ptr && slot->queue) {
+                fn_clEnqueueUnmapMemObject(slot->queue, slot->heightmaps_host_buf, slot->heightmaps_host_ptr, 0, NULL, NULL);
+                slot->heightmaps_host_ptr = NULL;
+            }
+            fn_clReleaseMemObject(slot->heightmaps_host_buf);
+            slot->heightmaps_host_buf = NULL;
+        }
         if (slot->heightmaps_buf) {
             fn_clReleaseMemObject(slot->heightmaps_buf);
             slot->heightmaps_buf = NULL;
@@ -2129,8 +2276,61 @@ static cl_int ensure_slot_biomes_and_flags_locked(
             slot->heightmaps_cap_bytes = 0;
             return err != CL_SUCCESS ? err : -11;
         }
+        cl_int map_err = CL_SUCCESS;
+        slot->heightmaps_host_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, hm_bytes, NULL, &map_err);
+        if (slot->heightmaps_host_buf && map_err == CL_SUCCESS) {
+            slot->heightmaps_host_ptr = (uint16_t*)fn_clEnqueueMapBuffer(
+                slot->queue, slot->heightmaps_host_buf, 1, CL_MAP_READ, 0, hm_bytes, 0, NULL, NULL, &map_err);
+            if (!slot->heightmaps_host_ptr || map_err != CL_SUCCESS) {
+                fn_clReleaseMemObject(slot->heightmaps_host_buf);
+                slot->heightmaps_host_buf = NULL;
+                slot->heightmaps_host_ptr = NULL;
+            }
+        }
         slot->heightmaps_cap_bytes = hm_bytes;
     }
+    return CL_SUCCESS;
+}
+
+static cl_int ensure_slot_core_biomes_locked(
+    GoldLeafDeviceState* dev,
+    GpuDmaSlot* slot,
+    size_t core_bytes
+) {
+    if (core_bytes <= slot->core_biomes_cap_bytes && slot->core_biomes_buf) {
+        return CL_SUCCESS;
+    }
+    if (slot->core_biomes_host_buf) {
+        if (slot->core_biomes_host_ptr && slot->queue) {
+            fn_clEnqueueUnmapMemObject(slot->queue, slot->core_biomes_host_buf, slot->core_biomes_host_ptr, 0, NULL, NULL);
+            slot->core_biomes_host_ptr = NULL;
+        }
+        fn_clReleaseMemObject(slot->core_biomes_host_buf);
+        slot->core_biomes_host_buf = NULL;
+    }
+    if (slot->core_biomes_buf) {
+        fn_clReleaseMemObject(slot->core_biomes_buf);
+        slot->core_biomes_buf = NULL;
+    }
+    cl_int err = CL_SUCCESS;
+    size_t alloc_bytes = core_bytes < 65536U ? 65536U : core_bytes;
+    slot->core_biomes_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, alloc_bytes, NULL, &err);
+    if (err != CL_SUCCESS || !slot->core_biomes_buf) {
+        slot->core_biomes_cap_bytes = 0;
+        return err != CL_SUCCESS ? err : -10;
+    }
+    cl_int map_err = CL_SUCCESS;
+    slot->core_biomes_host_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR, alloc_bytes, NULL, &map_err);
+    if (slot->core_biomes_host_buf && map_err == CL_SUCCESS) {
+        slot->core_biomes_host_ptr = (int8_t*)fn_clEnqueueMapBuffer(
+            slot->queue, slot->core_biomes_host_buf, 1, CL_MAP_READ, 0, alloc_bytes, 0, NULL, NULL, &map_err);
+        if (!slot->core_biomes_host_ptr || map_err != CL_SUCCESS) {
+            fn_clReleaseMemObject(slot->core_biomes_host_buf);
+            slot->core_biomes_host_buf = NULL;
+            slot->core_biomes_host_ptr = NULL;
+        }
+    }
+    slot->core_biomes_cap_bytes = alloc_bytes;
     return CL_SUCCESS;
 }
 
@@ -2672,8 +2872,13 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     err |= fn_clSetKernelArg(p_handle->kernel, 1, sizeof(cl_mem), &slot->compact_meta_buf);
     err |= fn_clSetKernelArg(p_handle->kernel, 2, sizeof(int32_t), &arg_batch);
     err |= fn_clSetKernelArg(p_handle->kernel, 3, sizeof(int32_t), &arg_sections);
+    int32_t arg_enable_stream = 0;
     err |= fn_clSetKernelArg(p_handle->kernel, 4, sizeof(cl_mem), &pack_dict_buf);
     err |= fn_clSetKernelArg(p_handle->kernel, 5, sizeof(int32_t), &arg_has_dict);
+    err |= fn_clSetKernelArg(p_handle->kernel, 6, sizeof(cl_mem), &slot->compact_stream_buf);
+    err |= fn_clSetKernelArg(p_handle->kernel, 7, sizeof(cl_mem), &slot->compact_stream_index_buf);
+    err |= fn_clSetKernelArg(p_handle->kernel, 8, sizeof(cl_mem), &slot->stream_cursor_buf);
+    err |= fn_clSetKernelArg(p_handle->kernel, 9, sizeof(int32_t), &arg_enable_stream);
     if (err == CL_SUCCESS) {
         err = fn_clEnqueueNDRangeKernel(slot->queue, p_handle->kernel, 1, NULL, &terrain_global_ws, &local_ws, 0, NULL, &kern_ev5);
     }
@@ -2760,6 +2965,12 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
                     size_t flat_bytes = (flat_bits >= 1 && flat_bits <= 4) ? ((size_t)flat_bits * 512U) : 2048U;
                     memcpy(sec_dst, sec_src, flat_bytes);
                     memcpy(sec_dst + 2048, sec_src + 2048, 88);
+                } else if (mode == 3) {
+                    const uint8_t* sec_src = src_v + s * 4096;
+                    uint8_t* sec_dst = dst_v + s * 4096;
+                    uint16_t dr_len = (uint16_t)sec_src[0] | ((uint16_t)sec_src[1] << 8);
+                    size_t copy_len = (dr_len > 0 && dr_len <= 3968U) ? (128U + (size_t)dr_len) : 4096U;
+                    memcpy(sec_dst, sec_src, copy_len);
                 } else {
                     memcpy(dst_v + s * 4096, src_v + s * 4096, 4096);
                 }
@@ -2767,7 +2978,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
         (*env)->SetByteArrayRegion(env, jOutChunkFlags, 0, (jsize)flags_bytes, flags_tmp);
     }
-    if (flags_tmp && flags_tmp != flags_stack) {
+    if (flags_tmp && flags_tmp != flags_stack && flags_tmp != (jbyte*)slot->chunk_flags_host_ptr) {
         free(flags_tmp);
     }
     uint64_t t_read1 = monotonic_ns();
@@ -3785,6 +3996,7 @@ JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridg
         }
         cl_kernel kern = NULL;
         switch (op) {
+            case GOLDLEAF_STAGE_BIOMES_HALO_U8:
             case GOLDLEAF_STAGE_TERRAIN_FILL:
             case GOLDLEAF_STAGE_SURFACE_RULES:
             case GOLDLEAF_STAGE_CARVER_MASK:
@@ -3808,7 +4020,8 @@ JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridg
         pipe->stages[i].opcode = op;
         pipe->stages[i].handle = kh;
         pipe->stages[i].kernel = kern;
-        if (op == GOLDLEAF_STAGE_TERRAIN_AQUIFER) pipe->has_aquifer = 1;
+        if (op == GOLDLEAF_STAGE_BIOMES_HALO_U8) pipe->has_biomes_halo = 1;
+        else if (op == GOLDLEAF_STAGE_TERRAIN_AQUIFER) pipe->has_aquifer = 1;
         else if (op == GOLDLEAF_STAGE_CARVER_MASK) pipe->has_carver_mask = 1;
         else if (op == GOLDLEAF_STAGE_CARVER_APPLY) pipe->has_carver_apply = 1;
         else if (op == GOLDLEAF_STAGE_FEATURES_U8) pipe->has_features = 1;
@@ -3892,6 +4105,10 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     jint minBlockY,
     jlong biomeZoomSeed,
     jobject jOutVoxelsDirectBuf,
+    jint outVoxelsByteOffset,
+    jint outVoxelsMaxBytes,
+    jobject jOutStreamIndexDirectBuf,
+    jintArray jOutStreamBytes1,
     jobject jOutMetaDirectBuf,
     jobject jOutHeightmapsDirectBuf,
     jbyteArray jOutChunkFlags,
@@ -3901,11 +4118,12 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     jobject jOutVramBlkDirectBuf,
     jobject jOutVramLightFlagsDirectBuf,
     jintArray jOutVramLightMeta2,
+    jbyteArray jOutCoreBiomes,
     jlongArray jOutTimingsNanos
 ) {
     (void)cls;
     GoldLeafVramPipelineHandle* pipe = (GoldLeafVramPipelineHandle*)(uintptr_t)jPipeHandle;
-    if (!pipe || !jOriginsXyz4 || !jBiomesHalo || !jPrelimCorners4
+    if (!pipe || !jOriginsXyz4 || (!pipe->has_biomes_halo && !jBiomesHalo) || !jPrelimCorners4
         || !jOutVoxelsDirectBuf || !jOutMetaDirectBuf || !jOutChunkFlags) {
         return -1;
     }
@@ -3915,6 +4133,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     size_t total_sections = (size_t)batchCount * (size_t)sectionCount;
     size_t voxels_bytes = total_sections * 4096U;
     size_t meta_bytes = total_sections * 4U * sizeof(uint16_t);
+    size_t stream_index_bytes = total_sections * 2U * sizeof(uint32_t);
     size_t biomes_bytes = (size_t)batchCount * 36U * (size_t)sectionCount * 4U;
     size_t prelim_bytes = (size_t)batchCount * 4U * sizeof(float);
     size_t flags_bytes = (size_t)batchCount;
@@ -3924,9 +4143,23 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     jlong out_voxels_cap = (*env)->GetDirectBufferCapacity(env, jOutVoxelsDirectBuf);
     void* out_meta_ptr = (*env)->GetDirectBufferAddress(env, jOutMetaDirectBuf);
     jlong out_meta_cap = (*env)->GetDirectBufferCapacity(env, jOutMetaDirectBuf);
-    if (!out_voxels_ptr || !out_meta_ptr
-        || (size_t)out_voxels_cap < voxels_bytes
-        || (size_t)out_meta_cap < meta_bytes) {
+    int use_compact_stream = (jOutStreamIndexDirectBuf != NULL && jOutStreamBytes1 != NULL) ? 1 : 0;
+    void* out_stream_index_ptr = NULL;
+    if (!out_voxels_ptr || !out_meta_ptr || (size_t)out_meta_cap < meta_bytes) {
+        return -3;
+    }
+    if (use_compact_stream) {
+        if (outVoxelsByteOffset < 0 || outVoxelsMaxBytes < (jint)voxels_bytes
+            || (size_t)outVoxelsByteOffset + (size_t)outVoxelsMaxBytes > (size_t)out_voxels_cap) {
+            return -3;
+        }
+        out_stream_index_ptr = (*env)->GetDirectBufferAddress(env, jOutStreamIndexDirectBuf);
+        jlong out_stream_idx_cap = (*env)->GetDirectBufferCapacity(env, jOutStreamIndexDirectBuf);
+        if (!out_stream_index_ptr || (size_t)out_stream_idx_cap < stream_index_bytes
+            || (*env)->GetArrayLength(env, jOutStreamBytes1) < 1) {
+            return -3;
+        }
+    } else if ((size_t)out_voxels_cap < voxels_bytes) {
         return -3;
     }
     void* out_hm_ptr = NULL;
@@ -4007,6 +4240,14 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
             return (jint)err;
         }
     }
+    size_t core_biomes_bytes = (size_t)batchCount * 16U * (size_t)sectionCount * 4U;
+    if (pipe->has_biomes_halo && jOutCoreBiomes) {
+        err = ensure_slot_core_biomes_locked(dev, slot, core_biomes_bytes);
+        if (err != CL_SUCCESS) {
+            pthread_mutex_unlock(&slot->slot_mutex);
+            return (jint)err;
+        }
+    }
 
     if (slot->origins_host_ptr) {
         (*env)->GetIntArrayRegion(env, jOriginsXyz4, 0, batchCount * 4, (jint*)slot->origins_host_ptr);
@@ -4022,7 +4263,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
             (size_t)batchCount * 4U * sizeof(int32_t), origins, 0, NULL, NULL);
         (*env)->ReleaseIntArrayElements(env, jOriginsXyz4, origins, JNI_ABORT);
     }
-    if (err == CL_SUCCESS) {
+    if (err == CL_SUCCESS && !pipe->has_biomes_halo && jBiomesHalo) {
         (*env)->GetByteArrayRegion(env, jBiomesHalo, 0, (jsize)biomes_bytes, (jbyte*)slot->biomes_halo_host);
         err = fn_clEnqueueWriteBuffer(slot->queue, slot->biomes_halo_buf, 0, 0, biomes_bytes, slot->biomes_halo_host, 0, NULL, NULL);
     }
@@ -4081,6 +4322,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     size_t local_ws_64 = 64;
     size_t terrain_global_ws = total_sections * local_ws;
     size_t surface_global_ws = (size_t)batchCount * 4U * local_ws_64;
+    size_t biome_halo_global_ws = (size_t)batchCount * 2U * local_ws_64;
     size_t chunk_global_ws = (size_t)batchCount * local_ws;
 
     cl_event stage_events[GOLDLEAF_MAX_VRAM_STAGES];
@@ -4094,6 +4336,23 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
 
         pthread_mutex_lock(&kh->kernel_arg_mutex);
         switch (st->opcode) {
+            case GOLDLEAF_STAGE_BIOMES_HALO_U8: {
+                cl_mem core_buf = (jOutCoreBiomes && slot->core_biomes_buf) ? slot->core_biomes_buf : dev->dummy_spill_buf;
+                int32_t arg_q_size_y = arg_sections * 4;
+                int32_t arg_write_core = (jOutCoreBiomes && slot->core_biomes_buf) ? 1 : 0;
+                err |= fn_clSetKernelArg(st->kernel, 0, sizeof(cl_mem), &slot->biomes_halo_buf);
+                err |= fn_clSetKernelArg(st->kernel, 1, sizeof(cl_mem), &core_buf);
+                err |= fn_clSetKernelArg(st->kernel, 2, sizeof(cl_mem), &slot->origins_buf);
+                err |= fn_clSetKernelArg(st->kernel, 3, sizeof(int32_t), &arg_batch);
+                err |= fn_clSetKernelArg(st->kernel, 4, sizeof(int32_t), &arg_q_size_y);
+                err |= fn_clSetKernelArg(st->kernel, 5, sizeof(int32_t), &arg_write_core);
+                err |= fn_clSetKernelArg(st->kernel, 6, sizeof(cl_mem), &spill);
+                if (err == CL_SUCCESS) {
+                    err = fn_clEnqueueNDRangeKernel(slot->queue, st->kernel, 1, NULL, &biome_halo_global_ws, &local_ws_64, 0, NULL, &stage_events[si]);
+                }
+                break;
+            }
+
             case GOLDLEAF_STAGE_TERRAIN_FILL:
                 err |= fn_clSetKernelArg(st->kernel, 0, sizeof(cl_mem), &slot->compact_words_buf);
                 err |= fn_clSetKernelArg(st->kernel, 1, sizeof(cl_mem), &slot->origins_buf);
@@ -4220,12 +4479,23 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
             case GOLDLEAF_STAGE_PACK_SECTIONS_U8: {
                 cl_mem pack_dict_buf = kh->block_dict_buf ? kh->block_dict_buf : dev->dummy_spill_buf;
                 int32_t arg_has_dict = kh->block_dict_buf ? 1 : 0;
+                int32_t arg_enable_stream = use_compact_stream;
+                if (use_compact_stream && err == CL_SUCCESS) {
+                    uint32_t zero_cursor = 0U;
+                    err = fn_clEnqueueWriteBuffer(
+                        slot->queue, slot->stream_cursor_buf, 0, 0, sizeof(uint32_t), &zero_cursor, 0, NULL, NULL
+                    );
+                }
                 err |= fn_clSetKernelArg(st->kernel, 0, sizeof(cl_mem), &slot->compact_words_buf);
                 err |= fn_clSetKernelArg(st->kernel, 1, sizeof(cl_mem), &slot->compact_meta_buf);
                 err |= fn_clSetKernelArg(st->kernel, 2, sizeof(int32_t), &arg_batch);
                 err |= fn_clSetKernelArg(st->kernel, 3, sizeof(int32_t), &arg_sections);
                 err |= fn_clSetKernelArg(st->kernel, 4, sizeof(cl_mem), &pack_dict_buf);
                 err |= fn_clSetKernelArg(st->kernel, 5, sizeof(int32_t), &arg_has_dict);
+                err |= fn_clSetKernelArg(st->kernel, 6, sizeof(cl_mem), &slot->compact_stream_buf);
+                err |= fn_clSetKernelArg(st->kernel, 7, sizeof(cl_mem), &slot->compact_stream_index_buf);
+                err |= fn_clSetKernelArg(st->kernel, 8, sizeof(cl_mem), &slot->stream_cursor_buf);
+                err |= fn_clSetKernelArg(st->kernel, 9, sizeof(int32_t), &arg_enable_stream);
                 if (err == CL_SUCCESS) {
                     err = fn_clEnqueueNDRangeKernel(slot->queue, st->kernel, 1, NULL, &terrain_global_ws, &local_ws, 0, NULL, &stage_events[si]);
                 }
@@ -4250,12 +4520,41 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     uint64_t t_read0 = monotonic_ns();
     void* voxels_dst = slot->compact_words_host_ptr ? (void*)slot->compact_words_host_ptr : out_voxels_ptr;
     void* meta_dst = slot->compact_meta_host_ptr ? (void*)slot->compact_meta_host_ptr : out_meta_ptr;
-    err = fn_clEnqueueReadBuffer(slot->queue, slot->compact_words_buf, 0, 0, voxels_bytes, voxels_dst, 0, NULL, NULL);
+    void* stream_idx_dst = slot->stream_index_host_ptr ? (void*)slot->stream_index_host_ptr : out_stream_index_ptr;
+    void* hm_dst = (out_hm_ptr && slot->heightmaps_host_ptr) ? (void*)slot->heightmaps_host_ptr : out_hm_ptr;
+    jbyte flags_stack[64];
+    jbyte* flags_tmp = slot->chunk_flags_host_ptr
+        ? (jbyte*)slot->chunk_flags_host_ptr
+        : (flags_bytes <= 64 ? flags_stack : (jbyte*)malloc(flags_bytes));
+    jbyte* core_biomes_tmp = NULL;
+    if (pipe->has_biomes_halo && jOutCoreBiomes && slot->core_biomes_buf) {
+        core_biomes_tmp = slot->core_biomes_host_ptr
+            ? (jbyte*)slot->core_biomes_host_ptr
+            : (jbyte*)malloc(core_biomes_bytes);
+        if (!core_biomes_tmp) {
+            err = -7;
+        }
+    }
+
+    uint32_t actual_stream_bytes = 0U;
     if (err == CL_SUCCESS) {
-        err = fn_clEnqueueReadBuffer(slot->queue, slot->compact_meta_buf, 0, 0, meta_bytes, meta_dst, 0, NULL, NULL);
+        if (use_compact_stream) {
+            err = fn_clEnqueueReadBuffer(slot->queue, slot->compact_meta_buf, 0, 0, meta_bytes, meta_dst, 0, NULL, NULL);
+            if (err == CL_SUCCESS) {
+                err = fn_clEnqueueReadBuffer(slot->queue, slot->compact_stream_index_buf, 0, 0, stream_index_bytes, stream_idx_dst, 0, NULL, NULL);
+            }
+        } else {
+            err = fn_clEnqueueReadBuffer(slot->queue, slot->compact_words_buf, 0, 0, voxels_bytes, voxels_dst, 0, NULL, NULL);
+            if (err == CL_SUCCESS) {
+                err = fn_clEnqueueReadBuffer(slot->queue, slot->compact_meta_buf, 0, 0, meta_bytes, meta_dst, 0, NULL, NULL);
+            }
+        }
     }
     if (err == CL_SUCCESS && out_hm_ptr) {
-        err = fn_clEnqueueReadBuffer(slot->queue, slot->heightmaps_buf, 0, 0, heightmaps_bytes, out_hm_ptr, 0, NULL, NULL);
+        err = fn_clEnqueueReadBuffer(slot->queue, slot->heightmaps_buf, 0, 0, heightmaps_bytes, hm_dst, 0, NULL, NULL);
+    }
+    if (err == CL_SUCCESS && core_biomes_tmp) {
+        err = fn_clEnqueueReadBuffer(slot->queue, slot->core_biomes_buf, 0, 0, core_biomes_bytes, core_biomes_tmp, 0, NULL, NULL);
     }
     jint vram_light_meta_stack[128];
     jint* vram_light_meta_tmp = NULL;
@@ -4280,8 +4579,6 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
     }
 
-    jbyte flags_stack[64];
-    jbyte* flags_tmp = flags_bytes <= 64 ? flags_stack : (jbyte*)malloc(flags_bytes);
     jint counts_stack[64];
     jint* counts_tmp = NULL;
     if (pipe->has_carver_apply && jOutCarverCounts) {
@@ -4296,9 +4593,61 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
     }
     if (err == CL_SUCCESS && flags_tmp) {
-        err = fn_clEnqueueReadBuffer(slot->queue, slot->chunk_flags_buf, 1, 0, flags_bytes, flags_tmp, 0, NULL, NULL);
+        err = fn_clEnqueueReadBuffer(slot->queue, slot->chunk_flags_buf, use_compact_stream ? 0 : 1, 0, flags_bytes, flags_tmp, 0, NULL, NULL);
     } else if (!flags_tmp) {
         err = -7;
+    }
+
+    cl_event stream_ev = NULL;
+    if (err == CL_SUCCESS && use_compact_stream) {
+        uint32_t* cursor_dst = slot->stream_cursor_host_ptr ? slot->stream_cursor_host_ptr : &actual_stream_bytes;
+        err = fn_clEnqueueReadBuffer(slot->queue, slot->stream_cursor_buf, 1, 0, sizeof(uint32_t), cursor_dst, 0, NULL, NULL);
+        if (err == CL_SUCCESS) {
+            actual_stream_bytes = *cursor_dst;
+            if (actual_stream_bytes > (uint32_t)outVoxelsMaxBytes) {
+                fprintf(
+                    stderr,
+                    "[GoldLeaf-OpenCL S-004] Compact stream overflow: actual=%u > max=%d\n",
+                    (unsigned)actual_stream_bytes,
+                    (int)outVoxelsMaxBytes
+                );
+                err = -11;
+            } else if (actual_stream_bytes > 0U) {
+                uint8_t* active_slab_dst = (uint8_t*)out_voxels_ptr + (size_t)outVoxelsByteOffset;
+                err = fn_clEnqueueReadBuffer(
+                    slot->queue,
+                    slot->compact_stream_buf,
+                    0,
+                    0,
+                    (size_t)actual_stream_bytes,
+                    active_slab_dst,
+                    0,
+                    NULL,
+                    &stream_ev
+                );
+            }
+        }
+    }
+
+    // Overlap CPU metadata/core-biome copies with compact_stream PCIe DMA transfer into ActiveSlab
+    if (err == CL_SUCCESS) {
+        if (use_compact_stream) {
+            if (slot->compact_meta_host_ptr) {
+                memcpy(out_meta_ptr, slot->compact_meta_host_ptr, meta_bytes);
+            }
+            if (slot->stream_index_host_ptr) {
+                memcpy(out_stream_index_ptr, slot->stream_index_host_ptr, stream_index_bytes);
+            }
+        }
+        if (out_hm_ptr && slot->heightmaps_host_ptr) {
+            memcpy(out_hm_ptr, slot->heightmaps_host_ptr, heightmaps_bytes);
+        }
+        if (core_biomes_tmp && jOutCoreBiomes) {
+            (*env)->SetByteArrayRegion(env, jOutCoreBiomes, 0, (jsize)core_biomes_bytes, core_biomes_tmp);
+        }
+    }
+    if (core_biomes_tmp && core_biomes_tmp != (jbyte*)slot->core_biomes_host_ptr) {
+        free(core_biomes_tmp);
     }
 
     if (err == CL_SUCCESS && pipe->has_vram_light && vram_light_meta_tmp) {
@@ -4328,35 +4677,54 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         free(counts_tmp);
     }
 
-    if (err == CL_SUCCESS) {
-        if (slot->compact_meta_host_ptr) {
-            memcpy(out_meta_ptr, slot->compact_meta_host_ptr, meta_bytes);
+    if (stream_ev) {
+        if (err == CL_SUCCESS) {
+            err = fn_clWaitForEvents(1, &stream_ev);
         }
-        if (slot->compact_words_host_ptr) {
-            const uint16_t* m = (const uint16_t*)meta_dst;
-            const uint8_t* src_v = (const uint8_t*)slot->compact_words_host_ptr;
-            uint8_t* dst_v = (uint8_t*)out_voxels_ptr;
-            for (size_t s = 0; s < total_sections; s++) {
-                uint16_t non_empty = m[s * 4 + 0];
-                uint16_t mode = m[s * 4 + 1];
-                if (non_empty == 0 || mode == 1) {
-                    continue;
-                }
-                if (mode == 2) {
-                    const uint8_t* sec_src = src_v + s * 4096U;
-                    uint8_t* sec_dst = dst_v + s * 4096U;
-                    uint8_t flat_bits = sec_src[2058];
-                    size_t flat_bytes = (flat_bits >= 1 && flat_bits <= 4) ? ((size_t)flat_bits * 512U) : 2048U;
-                    memcpy(sec_dst, sec_src, flat_bytes);
-                    memcpy(sec_dst + 2048, sec_src + 2048, 88);
-                } else {
-                    memcpy(dst_v + s * 4096U, src_v + s * 4096U, 4096U);
+        fn_clReleaseEvent(stream_ev);
+        stream_ev = NULL;
+    }
+
+    if (err == CL_SUCCESS) {
+        if (use_compact_stream) {
+            jint out_bytes_val = (jint)actual_stream_bytes;
+            (*env)->SetIntArrayRegion(env, jOutStreamBytes1, 0, 1, &out_bytes_val);
+        } else {
+            if (slot->compact_meta_host_ptr) {
+                memcpy(out_meta_ptr, slot->compact_meta_host_ptr, meta_bytes);
+            }
+            if (slot->compact_words_host_ptr) {
+                const uint16_t* m = (const uint16_t*)meta_dst;
+                const uint8_t* src_v = (const uint8_t*)slot->compact_words_host_ptr;
+                uint8_t* dst_v = (uint8_t*)out_voxels_ptr;
+                for (size_t s = 0; s < total_sections; s++) {
+                    uint16_t non_empty = m[s * 4 + 0];
+                    uint16_t mode = m[s * 4 + 1];
+                    if (non_empty == 0 || mode == 1) {
+                        continue;
+                    }
+                    if (mode == 2) {
+                        const uint8_t* sec_src = src_v + s * 4096U;
+                        uint8_t* sec_dst = dst_v + s * 4096U;
+                        uint8_t flat_bits = sec_src[2058];
+                        size_t flat_bytes = (flat_bits >= 1 && flat_bits <= 4) ? ((size_t)flat_bits * 512U) : 2048U;
+                        memcpy(sec_dst, sec_src, flat_bytes);
+                        memcpy(sec_dst + 2048, sec_src + 2048, 88);
+                    } else if (mode == 3) {
+                        const uint8_t* sec_src = src_v + s * 4096U;
+                        uint8_t* sec_dst = dst_v + s * 4096U;
+                        uint16_t dr_len = (uint16_t)sec_src[0] | ((uint16_t)sec_src[1] << 8);
+                        size_t copy_len = (dr_len > 0 && dr_len <= 3968U) ? (128U + (size_t)dr_len) : 4096U;
+                        memcpy(sec_dst, sec_src, copy_len);
+                    } else {
+                        memcpy(dst_v + s * 4096U, src_v + s * 4096U, 4096U);
+                    }
                 }
             }
         }
         (*env)->SetByteArrayRegion(env, jOutChunkFlags, 0, (jsize)flags_bytes, flags_tmp);
     }
-    if (flags_tmp && flags_tmp != flags_stack) {
+    if (flags_tmp && flags_tmp != flags_stack && flags_tmp != (jbyte*)slot->chunk_flags_host_ptr) {
         free(flags_tmp);
     }
     uint64_t t_read1 = monotonic_ns();
@@ -4406,4 +4774,120 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         (*env)->SetLongArrayRegion(env, jOutTimingsNanos, 0, 2, timings);
     }
     return (jint)err;
+}
+
+JNIEXPORT jobject JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeAllocPinnedSlab(
+    JNIEnv* env,
+    jclass cls,
+    jint deviceIndex,
+    jint sizeBytes,
+    jlongArray jOutHandle1
+) {
+    (void)cls;
+    if (!g_initialized || deviceIndex < 0 || deviceIndex >= g_device_count
+        || sizeBytes <= 0 || !jOutHandle1 || (*env)->GetArrayLength(env, jOutHandle1) < 1) {
+        return NULL;
+    }
+    GoldLeafDeviceState* dev = &g_devices[deviceIndex];
+    if (!dev->context || !dev->compute_queue) {
+        return NULL;
+    }
+    cl_int err = CL_SUCCESS;
+    cl_mem mem = fn_clCreateBuffer(
+        dev->context,
+        CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+        (size_t)sizeBytes,
+        NULL,
+        &err
+    );
+    if (!mem || err != CL_SUCCESS) {
+        fprintf(
+            stderr,
+            "[GoldLeaf-OpenCL S-004] nativeAllocPinnedSlab clCreateBuffer(%d B) failed: %s (%d)\n",
+            (int)sizeBytes,
+            goldleaf_cl_err_name(err),
+            (int)err
+        );
+        return NULL;
+    }
+    pthread_mutex_lock(&dev->compute_mutex);
+    void* mapped = fn_clEnqueueMapBuffer(
+        dev->compute_queue,
+        mem,
+        1,
+        CL_MAP_READ | CL_MAP_WRITE,
+        0,
+        (size_t)sizeBytes,
+        0,
+        NULL,
+        NULL,
+        &err
+    );
+    pthread_mutex_unlock(&dev->compute_mutex);
+    if (!mapped || err != CL_SUCCESS) {
+        fprintf(
+            stderr,
+            "[GoldLeaf-OpenCL S-004] nativeAllocPinnedSlab clEnqueueMapBuffer(%d B) failed: %s (%d)\n",
+            (int)sizeBytes,
+            goldleaf_cl_err_name(err),
+            (int)err
+        );
+        fn_clReleaseMemObject(mem);
+        return NULL;
+    }
+    GoldLeafPinnedSlabHandle* handle = (GoldLeafPinnedSlabHandle*)calloc(1, sizeof(GoldLeafPinnedSlabHandle));
+    if (!handle) {
+        pthread_mutex_lock(&dev->compute_mutex);
+        fn_clEnqueueUnmapMemObject(dev->compute_queue, mem, mapped, 0, NULL, NULL);
+        finish_queue_checked(dev->compute_queue, "pinned_slab_oom_unmap");
+        pthread_mutex_unlock(&dev->compute_mutex);
+        fn_clReleaseMemObject(mem);
+        return NULL;
+    }
+    handle->device_index = (int)deviceIndex;
+    handle->mem = mem;
+    handle->mapped_ptr = mapped;
+    handle->size_bytes = (size_t)sizeBytes;
+
+    jobject direct_buf = (*env)->NewDirectByteBuffer(env, mapped, (jlong)sizeBytes);
+    if (!direct_buf) {
+        pthread_mutex_lock(&dev->compute_mutex);
+        fn_clEnqueueUnmapMemObject(dev->compute_queue, mem, mapped, 0, NULL, NULL);
+        finish_queue_checked(dev->compute_queue, "pinned_slab_jni_fail_unmap");
+        pthread_mutex_unlock(&dev->compute_mutex);
+        fn_clReleaseMemObject(mem);
+        free(handle);
+        return NULL;
+    }
+    jlong hval = (jlong)(uintptr_t)handle;
+    (*env)->SetLongArrayRegion(env, jOutHandle1, 0, 1, &hval);
+    return direct_buf;
+}
+
+JNIEXPORT void JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeReleasePinnedSlab(
+    JNIEnv* env,
+    jclass cls,
+    jlong jSlabHandle
+) {
+    (void)env;
+    (void)cls;
+    GoldLeafPinnedSlabHandle* handle = (GoldLeafPinnedSlabHandle*)(uintptr_t)jSlabHandle;
+    if (!handle) {
+        return;
+    }
+    if (handle->device_index >= 0 && handle->device_index < g_device_count) {
+        GoldLeafDeviceState* dev = &g_devices[handle->device_index];
+        if (handle->mem && handle->mapped_ptr && dev->compute_queue) {
+            pthread_mutex_lock(&dev->compute_mutex);
+            fn_clEnqueueUnmapMemObject(dev->compute_queue, handle->mem, handle->mapped_ptr, 0, NULL, NULL);
+            finish_queue_checked(dev->compute_queue, "pinned_slab_release_unmap");
+            pthread_mutex_unlock(&dev->compute_mutex);
+        }
+    }
+    if (handle->mem) {
+        fn_clReleaseMemObject(handle->mem);
+        handle->mem = NULL;
+    }
+    handle->mapped_ptr = NULL;
+    free(handle);
 }

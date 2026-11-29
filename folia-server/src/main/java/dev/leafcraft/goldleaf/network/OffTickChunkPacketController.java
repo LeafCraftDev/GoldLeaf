@@ -176,8 +176,18 @@ public interface OffTickChunkPacketController {
         }, Holder.WORKER_POOL);
     }
 
+    /**
+     * Submits a deferred chunk-packet wire-encoding task onto GoldLeaf's bounded daemon worker
+     * pool ({@code GoldLeaf-ChunkEncode-*}, {@code goldleaf-ADR-031} §3.1, {@code S-005}).
+     */
+    static void submitDeferredEncode(final Runnable task) {
+        Objects.requireNonNull(task, "task");
+        Holder.WORKER_POOL.execute(task);
+    }
+
     static boolean isEnabled() {
-        return GoldLeafConfig.get().network.antiXrayOffTickEncoding && Holder.current != null;
+        final GoldLeafConfig.Network net = GoldLeafConfig.get().network;
+        return (net.offTickChunkPacketEncoding || net.antiXrayOffTickEncoding) && Holder.current != null;
     }
 
     static @Nullable OffTickChunkPacketController get() {
@@ -196,7 +206,7 @@ public interface OffTickChunkPacketController {
         private static final Logger LOGGER = LoggerFactory.getLogger(OffTickChunkPacketController.class);
         private static final AtomicInteger THREAD_ID = new AtomicInteger(1);
         private static final ExecutorService WORKER_POOL = Executors.newFixedThreadPool(
-            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)),
+            Math.max(2, Math.min(6, Runtime.getRuntime().availableProcessors() / 2)),
             runnable -> {
                 final Thread t = new Thread(runnable, "GoldLeaf-ChunkEncode-" + THREAD_ID.getAndIncrement());
                 t.setDaemon(true);

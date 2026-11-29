@@ -990,9 +990,11 @@ public final class GoldLeafOpenClBridge {
     public static final int STAGE_FEATURES_U8 = 6;
     public static final int STAGE_VRAM_LIGHT_U8 = 7;
     public static final int STAGE_PACK_SECTIONS_U8 = 8;
+    public static final int STAGE_BIOMES_HALO_U8 = 9;
 
     public static String stageOpcodeName(final int opcode) {
         return switch (opcode) {
+            case STAGE_BIOMES_HALO_U8 -> "BIOMES_HALO_U8";
             case STAGE_TERRAIN_FILL -> "TERRAIN_FILL";
             case STAGE_TERRAIN_AQUIFER -> "TERRAIN_AQUIFER";
             case STAGE_SURFACE_RULES -> "SURFACE_RULES";
@@ -1016,17 +1018,20 @@ public final class GoldLeafOpenClBridge {
 
         private final int deviceIndex;
         private final int stageCount;
+        private final boolean hasBiomesHalo;
         private final boolean hasVramLight;
         private final AtomicLong nativeHandle;
 
         private VramStageProgram(
             final int deviceIndex,
             final int stageCount,
+            final boolean hasBiomesHalo,
             final boolean hasVramLight,
             final long nativeHandle
         ) {
             this.deviceIndex = deviceIndex;
             this.stageCount = stageCount;
+            this.hasBiomesHalo = hasBiomesHalo;
             this.hasVramLight = hasVramLight;
             this.nativeHandle = new AtomicLong(nativeHandle);
         }
@@ -1037,6 +1042,10 @@ public final class GoldLeafOpenClBridge {
 
         public int stageCount() {
             return this.stageCount;
+        }
+
+        public boolean hasBiomesHalo() {
+            return this.hasBiomesHalo;
         }
 
         public boolean hasVramLight() {
@@ -1112,6 +1121,10 @@ public final class GoldLeafOpenClBridge {
                 minBlockY,
                 biomeZoomSeed,
                 outVoxelsDirectBuf,
+                0,
+                0,
+                null,
+                null,
                 outMetaDirectBuf,
                 outHeightmapsDirectBuf,
                 outChunkFlags,
@@ -1121,6 +1134,175 @@ public final class GoldLeafOpenClBridge {
                 outVramBlkDirectBuf,
                 outVramLightFlagsDirectBuf,
                 outVramLightMeta2,
+                null,
+                outTimingsNanos
+            );
+        }
+
+        /**
+         * Executes the VRAM pipeline and DMAs the variable-length compacted Mode A stream directly
+         * into the caller's active pinned slab memory at {@code outActiveSlabBuf + outVoxelsByteOffset},
+         * with zero intermediate staging copy and zero 4 KiB stride padding ({@code goldleaf-ADR-017}).
+         */
+        public int executeCompactToActiveSlab(
+            final int[] originsXyz4,
+            final byte @Nullable [] biomesHalo,
+            final float[] prelimCorners4,
+            final int[] beardMeta2,
+            final int[] beardItems8,
+            final int beardItemCount,
+            final int @Nullable [] carverMeta,
+            final int @Nullable [] carverMasks,
+            final int carvedChunkCount,
+            final int wordsPerCol,
+            final int minCarveY,
+            final int maxCarveY,
+            final int batchCount,
+            final int sectionCount,
+            final int seaLevel,
+            final int deepFluidY,
+            final int minBlockY,
+            final long biomeZoomSeed,
+            final ByteBuffer outActiveSlabBuf,
+            final int outVoxelsByteOffset,
+            final int outVoxelsMaxBytes,
+            final ByteBuffer outStreamIndexDirectBuf,
+            final int[] outStreamBytes1,
+            final ByteBuffer outMetaDirectBuf,
+            final @Nullable ByteBuffer outHeightmapsDirectBuf,
+            final byte[] outChunkFlags,
+            final int @Nullable [] outCarverEvents,
+            final int @Nullable [] outCarverCounts,
+            final @Nullable ByteBuffer outVramSkyDirectBuf,
+            final @Nullable ByteBuffer outVramBlkDirectBuf,
+            final @Nullable ByteBuffer outVramLightFlagsDirectBuf,
+            final int @Nullable [] outVramLightMeta2,
+            final long @Nullable [] outTimingsNanos
+        ) {
+            return executeCompactToActiveSlab(
+                originsXyz4,
+                biomesHalo,
+                prelimCorners4,
+                beardMeta2,
+                beardItems8,
+                beardItemCount,
+                carverMeta,
+                carverMasks,
+                carvedChunkCount,
+                wordsPerCol,
+                minCarveY,
+                maxCarveY,
+                batchCount,
+                sectionCount,
+                seaLevel,
+                deepFluidY,
+                minBlockY,
+                biomeZoomSeed,
+                outActiveSlabBuf,
+                outVoxelsByteOffset,
+                outVoxelsMaxBytes,
+                outStreamIndexDirectBuf,
+                outStreamBytes1,
+                outMetaDirectBuf,
+                outHeightmapsDirectBuf,
+                outChunkFlags,
+                outCarverEvents,
+                outCarverCounts,
+                outVramSkyDirectBuf,
+                outVramBlkDirectBuf,
+                outVramLightFlagsDirectBuf,
+                outVramLightMeta2,
+                null,
+                outTimingsNanos
+            );
+        }
+
+        public int executeCompactToActiveSlab(
+            final int[] originsXyz4,
+            final byte @Nullable [] biomesHalo,
+            final float[] prelimCorners4,
+            final int[] beardMeta2,
+            final int[] beardItems8,
+            final int beardItemCount,
+            final int @Nullable [] carverMeta,
+            final int @Nullable [] carverMasks,
+            final int carvedChunkCount,
+            final int wordsPerCol,
+            final int minCarveY,
+            final int maxCarveY,
+            final int batchCount,
+            final int sectionCount,
+            final int seaLevel,
+            final int deepFluidY,
+            final int minBlockY,
+            final long biomeZoomSeed,
+            final ByteBuffer outActiveSlabBuf,
+            final int outVoxelsByteOffset,
+            final int outVoxelsMaxBytes,
+            final ByteBuffer outStreamIndexDirectBuf,
+            final int[] outStreamBytes1,
+            final ByteBuffer outMetaDirectBuf,
+            final @Nullable ByteBuffer outHeightmapsDirectBuf,
+            final byte[] outChunkFlags,
+            final int @Nullable [] outCarverEvents,
+            final int @Nullable [] outCarverCounts,
+            final @Nullable ByteBuffer outVramSkyDirectBuf,
+            final @Nullable ByteBuffer outVramBlkDirectBuf,
+            final @Nullable ByteBuffer outVramLightFlagsDirectBuf,
+            final int @Nullable [] outVramLightMeta2,
+            final byte @Nullable [] outCoreBiomes,
+            final long @Nullable [] outTimingsNanos
+        ) {
+            final long handle = this.nativeHandle.get();
+            if (handle == 0L) {
+                throw new IllegalStateException("VramStageProgram has been closed");
+            }
+            Objects.requireNonNull(outActiveSlabBuf, "outActiveSlabBuf");
+            Objects.requireNonNull(outStreamIndexDirectBuf, "outStreamIndexDirectBuf");
+            Objects.requireNonNull(outStreamBytes1, "outStreamBytes1");
+            Objects.requireNonNull(outMetaDirectBuf, "outMetaDirectBuf");
+            if (!outActiveSlabBuf.isDirect() || !outStreamIndexDirectBuf.isDirect() || !outMetaDirectBuf.isDirect()
+                || (outHeightmapsDirectBuf != null && !outHeightmapsDirectBuf.isDirect())
+                || (outVramSkyDirectBuf != null && !outVramSkyDirectBuf.isDirect())
+                || (outVramBlkDirectBuf != null && !outVramBlkDirectBuf.isDirect())
+                || (outVramLightFlagsDirectBuf != null && !outVramLightFlagsDirectBuf.isDirect())) {
+                throw new IllegalArgumentException("DMA writeback buffers must be direct ByteBuffers");
+            }
+            return nativeExecuteVramPipeline(
+                handle,
+                originsXyz4,
+                biomesHalo,
+                prelimCorners4,
+                beardMeta2,
+                beardItems8,
+                beardItemCount,
+                carverMeta,
+                carverMasks,
+                carvedChunkCount,
+                wordsPerCol,
+                minCarveY,
+                maxCarveY,
+                batchCount,
+                sectionCount,
+                seaLevel,
+                deepFluidY,
+                minBlockY,
+                biomeZoomSeed,
+                outActiveSlabBuf,
+                outVoxelsByteOffset,
+                outVoxelsMaxBytes,
+                outStreamIndexDirectBuf,
+                outStreamBytes1,
+                outMetaDirectBuf,
+                outHeightmapsDirectBuf,
+                outChunkFlags,
+                outCarverEvents,
+                outCarverCounts,
+                outVramSkyDirectBuf,
+                outVramBlkDirectBuf,
+                outVramLightFlagsDirectBuf,
+                outVramLightMeta2,
+                outCoreBiomes,
                 outTimingsNanos
             );
         }
@@ -1164,6 +1346,7 @@ public final class GoldLeafOpenClBridge {
             return null;
         }
         final long[] handles = new long[stageKernels.length];
+        boolean hasBiomesHalo = false;
         boolean hasVramLight = false;
         for (int i = 0; i < stageKernels.length; i++) {
             final CompiledKernel k = stageKernels[i];
@@ -1171,7 +1354,9 @@ public final class GoldLeafOpenClBridge {
                 return null;
             }
             handles[i] = k.nativeHandle.get();
-            if (stageOpcodes[i] == STAGE_VRAM_LIGHT_U8) {
+            if (stageOpcodes[i] == STAGE_BIOMES_HALO_U8) {
+                hasBiomesHalo = true;
+            } else if (stageOpcodes[i] == STAGE_VRAM_LIGHT_U8) {
                 hasVramLight = true;
             }
         }
@@ -1179,7 +1364,7 @@ public final class GoldLeafOpenClBridge {
         if (pipeHandle == 0L) {
             return null;
         }
-        return new VramStageProgram(deviceIndex, stageOpcodes.length, hasVramLight, pipeHandle);
+        return new VramStageProgram(deviceIndex, stageOpcodes.length, hasBiomesHalo, hasVramLight, pipeHandle);
     }
 
     private static native long nativeCreateVramPipeline(
@@ -1201,7 +1386,7 @@ public final class GoldLeafOpenClBridge {
     private static native int nativeExecuteVramPipeline(
         long pipeHandle,
         int[] originsXyz4,
-        byte[] biomesHalo,
+        byte @Nullable [] biomesHalo,
         float[] prelimCorners4,
         int[] beardMeta2,
         int[] beardItems8,
@@ -1219,6 +1404,10 @@ public final class GoldLeafOpenClBridge {
         int minBlockY,
         long biomeZoomSeed,
         ByteBuffer outVoxelsDirectBuf,
+        int outVoxelsByteOffset,
+        int outVoxelsMaxBytes,
+        @Nullable ByteBuffer outStreamIndexDirectBuf,
+        int @Nullable [] outStreamBytes1,
         ByteBuffer outMetaDirectBuf,
         @Nullable ByteBuffer outHeightmapsDirectBuf,
         byte[] outChunkFlags,
@@ -1228,8 +1417,33 @@ public final class GoldLeafOpenClBridge {
         @Nullable ByteBuffer outVramBlkDirectBuf,
         @Nullable ByteBuffer outVramLightFlagsDirectBuf,
         int @Nullable [] outVramLightMeta2,
+        byte @Nullable [] outCoreBiomes,
         long @Nullable [] outTimingsNanos
     );
+
+    public record PinnedHostSlab(int deviceIndex, ByteBuffer buffer, long nativeHandle) {}
+
+    public static @Nullable PinnedHostSlab allocPinnedSlab(final int deviceIndex, final int sizeBytes) {
+        if (!isAvailable() || deviceIndex < 0 || sizeBytes <= 0) {
+            return null;
+        }
+        final long[] handleOut = new long[1];
+        final ByteBuffer buf = nativeAllocPinnedSlab(deviceIndex, sizeBytes, handleOut);
+        if (buf == null || handleOut[0] == 0L) {
+            return null;
+        }
+        return new PinnedHostSlab(deviceIndex, buf, handleOut[0]);
+    }
+
+    public static void releasePinnedSlab(final long nativeHandle) {
+        if (nativeHandle != 0L && isAvailable()) {
+            nativeReleasePinnedSlab(nativeHandle);
+        }
+    }
+
+    private static native @Nullable ByteBuffer nativeAllocPinnedSlab(int deviceIndex, int sizeBytes, long[] outHandle1);
+
+    private static native void nativeReleasePinnedSlab(long slabHandle);
 
     private static native void nativeReleaseProgram(long handle);
 

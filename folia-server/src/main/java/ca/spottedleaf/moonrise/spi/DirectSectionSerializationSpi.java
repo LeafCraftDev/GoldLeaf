@@ -3,7 +3,9 @@ package ca.spottedleaf.moonrise.spi;
 import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import org.jspecify.annotations.Nullable;
 
@@ -33,6 +35,27 @@ public interface DirectSectionSerializationSpi {
     default @Nullable SerializableChunkData tryDeserializeDirect(
         final ServerLevel level,
         final PalettedContainerFactory containerFactory,
+        final CompoundTag chunkData
+    ) {
+        return null;
+    }
+
+    /**
+     * Direct off-heap chunk activation bypassing {@link SerializableChunkData}, intermediate
+     * {@code DataLayer} wrappers, dead vanilla {@code queueSectionData} calls, and duplicate
+     * Starlight light-array clones ({@code goldleaf-ADR-030}).
+     *
+     * @param level            target server level
+     * @param containerFactory paletted container factory for block states and biomes
+     * @param chunkPos         expected chunk coordinates
+     * @param chunkData        carrier tag holding direct off-heap load attachment
+     * @return activated {@link ProtoChunk}, or {@code null} to fall back fail-closed to
+     *         {@code upgradeChunkTag} + {@link SerializableChunkData#parse}
+     */
+    default @Nullable ProtoChunk tryActivateDirectProtoChunk(
+        final ServerLevel level,
+        final PalettedContainerFactory containerFactory,
+        final ChunkPos chunkPos,
         final CompoundTag chunkData
     ) {
         return null;

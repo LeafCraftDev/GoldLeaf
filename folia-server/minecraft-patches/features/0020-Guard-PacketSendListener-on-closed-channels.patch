@@ -3,6 +3,7 @@ From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 21:14:00 -0600
 Subject: [PATCH] Guard PacketSendListener on closed channels
 
+
 diff --git a/net/minecraft/network/PacketSendListener.java b/net/minecraft/network/PacketSendListener.java
 index cf02121b48890c3c50b35c7f95c6dbd1ba1fdfe3..cfd41fb0379b5b066b98442d7c34edfa25d5f002 100644
 --- a/net/minecraft/network/PacketSendListener.java

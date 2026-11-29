@@ -21,6 +21,7 @@ class VramStageProgramTest {
         assertEquals("FEATURES_U8", GoldLeafOpenClBridge.stageOpcodeName(GoldLeafOpenClBridge.STAGE_FEATURES_U8));
         assertEquals("VRAM_LIGHT_U8", GoldLeafOpenClBridge.stageOpcodeName(GoldLeafOpenClBridge.STAGE_VRAM_LIGHT_U8));
         assertEquals("PACK_SECTIONS_U8", GoldLeafOpenClBridge.stageOpcodeName(GoldLeafOpenClBridge.STAGE_PACK_SECTIONS_U8));
+        assertEquals("BIOMES_HALO_U8", GoldLeafOpenClBridge.stageOpcodeName(GoldLeafOpenClBridge.STAGE_BIOMES_HALO_U8));
     }
 
     @Test

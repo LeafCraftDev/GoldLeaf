@@ -122,4 +122,55 @@ class WorldgenWaveCoalescerTest {
         final CompletableFuture<Integer> rejected = coalescer.submit(key, 3);
         assertTrue(rejected.isCompletedExceptionally());
     }
+
+    @Test
+    void adaptiveCoalescerAccumulatesLargerWaveWhileBusyAndDrainsOnCompletion() throws Exception {
+        final CountDownLatch firstStarted = new CountDownLatch(1);
+        final CountDownLatch releaseFirst = new CountDownLatch(1);
+        final List<Integer> observedBatchSizes = new CopyOnWriteArrayList<>();
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try (WorldgenWaveCoalescer<Integer, Integer> coalescer = new WorldgenWaveCoalescer<>(
+            4,
+            TimeUnit.MILLISECONDS.toNanos(2L),
+            (key, batch) -> {
+                observedBatchSizes.add(batch.size());
+                if (batch.get(0) == 1) {
+                    firstStarted.countDown();
+                    try {
+                        releaseFirst.await(5, TimeUnit.SECONDS);
+                    } catch (final InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return batch;
+            },
+            pool
+        )) {
+            final WorldgenWaveCoalescer.WaveKey key = new WorldgenWaveCoalescer.WaveKey("minecraft:overworld", 123);
+            // Fill wave 1 immediately so inFlightWaves == 1
+            final List<CompletableFuture<Integer>> w1 = new ArrayList<>();
+            for (int i = 1; i <= 4; i++) {
+                w1.add(coalescer.submit(key, i));
+            }
+            assertTrue(firstStarted.await(2, TimeUnit.SECONDS));
+
+            // Submit 2 items while wave 1 is busy; adaptive ceiling defers early 2ms flush so a 3rd item joins
+            final CompletableFuture<Integer> f5 = coalescer.submit(key, 5);
+            final CompletableFuture<Integer> f6 = coalescer.submit(key, 6);
+            Thread.sleep(3L);
+            final CompletableFuture<Integer> f7 = coalescer.submit(key, 7);
+            releaseFirst.countDown();
+
+            for (int i = 0; i < 4; i++) {
+                assertEquals(i + 1, w1.get(i).get(2, TimeUnit.SECONDS));
+            }
+            assertEquals(5, f5.get(2, TimeUnit.SECONDS));
+            assertEquals(6, f6.get(2, TimeUnit.SECONDS));
+            assertEquals(7, f7.get(2, TimeUnit.SECONDS));
+            // Wave 1 had 4 items, wave 2 coalesced items 5+6+7 into a single batch of 3
+            assertEquals(List.of(4, 3), observedBatchSizes);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }

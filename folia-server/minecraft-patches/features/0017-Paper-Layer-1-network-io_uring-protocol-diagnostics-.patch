@@ -412,7 +412,7 @@ index 4f52b4d4f1d64599435bb0c252764275e640b83e..d8f08f3b107dd6468629c2c65a81385e
          // Folia end - region threading
          final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler();
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 882874b3513e1bdc32f03751e8adc359b882d33a..29ceeaff8ee2b9a6737a278e37fcef97ce308cd5 100644
+index 0c3993cabba01bc84333d250b221f55aaf36832a..8c2d90b73e0fc4b66ac7f108ab3c6cdc08181826 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -885,6 +885,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -439,7 +439,7 @@ index 882874b3513e1bdc32f03751e8adc359b882d33a..29ceeaff8ee2b9a6737a278e37fcef97
  
          profiler.push("entityManagement");
          // Paper - rewrite chunk system
-@@ -1990,7 +2000,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1991,7 +2001,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          }
  
          this.getChunkSource().blockChanged(pos);
@@ -448,7 +448,7 @@ index 882874b3513e1bdc32f03751e8adc359b882d33a..29ceeaff8ee2b9a6737a278e37fcef97
          if (this.paperConfig().misc.updatePathfindingOnBlockUpdate) { // Paper - option to disable pathfinding updates
          VoxelShape oldShape = old.getCollisionShape(this, pos);
          VoxelShape newShape = current.getCollisionShape(this, pos);
-@@ -3030,7 +3040,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -3031,7 +3041,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      public PathTypeCache getPathTypeCache() {
@@ -457,7 +457,7 @@ index 882874b3513e1bdc32f03751e8adc359b882d33a..29ceeaff8ee2b9a6737a278e37fcef97
      }
  
      public void waitForEntities(final ChunkPos centerChunk, final int radius) {
-@@ -3177,7 +3187,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -3178,7 +3188,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      // Paper start - optimize redstone (Alternate Current)
      @Override
      public alternate.current.wire.WireHandler getWireHandler() {
@@ -571,7 +571,7 @@ index 010180899d69d0457dcc9feee4f1c062c5354995..d9e84fe0fba7bea59f0074f114d25e8d
          } catch (final Exception e) {
              LOGGER.error("Couldn't handle custom payload on channel {}", identifier, e);
 diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
-index e26167a0943b370c7a4d2aec7a798254955d9413..651b9e8a26febc584927bb5a9563e0ce89069bcf 100644
+index 1bc39cc63b6f9bcaaadb29cfaeb73b4ac05bec4f..74180db6fc6e99e4463f65131e8ac4063dc72a20 100644
 --- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
 @@ -1390,6 +1390,15 @@ public class ServerGamePacketListenerImpl
@@ -590,7 +590,7 @@ index e26167a0943b370c7a4d2aec7a798254955d9413..651b9e8a26febc584927bb5a9563e0ce
          // Paper start - Book size limits
          final io.papermc.paper.configuration.type.number.IntOr.Disabled pageMax = io.papermc.paper.configuration.GlobalConfiguration.get().itemValidation.bookSize.pageMax;
          if (!this.cserver.isPrimaryThread() && pageMax.enabled()) {
-@@ -2880,6 +2889,12 @@ public class ServerGamePacketListenerImpl
+@@ -2882,6 +2891,12 @@ public class ServerGamePacketListenerImpl
      }
  
      public void sendPlayerChatMessage(final PlayerChatMessage message, final ChatType.Bound chatType) {

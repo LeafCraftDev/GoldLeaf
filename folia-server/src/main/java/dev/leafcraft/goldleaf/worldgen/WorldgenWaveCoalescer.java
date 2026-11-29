@@ -12,6 +12,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -55,6 +56,7 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
         private List<PendingItem<T, R>> items = new ArrayList<>();
         private @Nullable ScheduledFuture<?> flushHandle;
         private long generation;
+        private long firstItemNanos;
 
         synchronized @Nullable List<PendingItem<T, R>> appendOrDetach(
             final WaveKey key,
@@ -64,22 +66,51 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
             if (this.items.size() >= WorldgenWaveCoalescer.this.maxWaveSize) {
                 return this.detachLocked();
             }
-            if (this.items.size() == 1 && this.flushHandle == null) {
-                final long expectedGeneration = this.generation;
-                this.flushHandle = WorldgenWaveCoalescer.this.flushScheduler.schedule(
-                    () -> WorldgenWaveCoalescer.this.flushBucketIfGenerationMatches(key, this, expectedGeneration),
-                    WorldgenWaveCoalescer.this.flushDeadlineNanos,
-                    TimeUnit.NANOSECONDS
-                );
+            if (this.items.size() == 1) {
+                this.firstItemNanos = System.nanoTime();
+                if (this.flushHandle == null) {
+                    this.scheduleFlushLocked(key, WorldgenWaveCoalescer.this.flushDeadlineNanos);
+                }
             }
             return null;
         }
 
-        synchronized @Nullable List<PendingItem<T, R>> detachIfGenerationMatches(final long expectedGeneration) {
+        synchronized @Nullable List<PendingItem<T, R>> detachIfGenerationMatches(
+            final WaveKey key,
+            final long expectedGeneration
+        ) {
             if (this.generation != expectedGeneration || this.items.isEmpty()) {
                 return null;
             }
+            // Adaptive coalescing: when another wave is already executing on GPU, allow the bucket
+            // to accumulate toward maxWaveSize (up to busyFlushCeilingNanos) instead of launching
+            // tiny waves that under-saturate GPU SMs. Idle GPUs still flush strictly at flushDeadlineNanos.
+            if (WorldgenWaveCoalescer.this.inFlightWaves.get() > 0
+                && !WorldgenWaveCoalescer.this.closed.get()) {
+                final long elapsed = System.nanoTime() - this.firstItemNanos;
+                final long remaining = WorldgenWaveCoalescer.this.busyFlushCeilingNanos - elapsed;
+                if (remaining > 0L) {
+                    this.flushHandle = null;
+                    this.scheduleFlushLocked(key, Math.min(WorldgenWaveCoalescer.this.flushDeadlineNanos, remaining));
+                    return null;
+                }
+            }
             return this.detachLocked();
+        }
+
+        synchronized @Nullable List<PendingItem<T, R>> detachIfReadyOnWaveComplete(final int activeInFlight) {
+            if (this.items.isEmpty()) {
+                return null;
+            }
+            // Zero-gap dispatch when the GPU just went idle with queued work, plus DMA prefetch overlap when 1 wave is in flight.
+            final boolean idleGpuHasWork = activeInFlight == 0;
+            final boolean prefetchReady = activeInFlight == 1
+                && this.items.size() >= Math.max(8, WorldgenWaveCoalescer.this.maxWaveSize >>> 2);
+            final long elapsed = System.nanoTime() - this.firstItemNanos;
+            if (idleGpuHasWork || prefetchReady || elapsed >= WorldgenWaveCoalescer.this.busyFlushCeilingNanos) {
+                return this.detachLocked();
+            }
+            return null;
         }
 
         synchronized @Nullable List<PendingItem<T, R>> detachAll() {
@@ -89,10 +120,20 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
             return this.detachLocked();
         }
 
+        private void scheduleFlushLocked(final WaveKey key, final long delayNanos) {
+            final long expectedGeneration = this.generation;
+            this.flushHandle = WorldgenWaveCoalescer.this.flushScheduler.schedule(
+                () -> WorldgenWaveCoalescer.this.flushBucketIfGenerationMatches(key, this, expectedGeneration),
+                Math.max(1L, delayNanos),
+                TimeUnit.NANOSECONDS
+            );
+        }
+
         private List<PendingItem<T, R>> detachLocked() {
             final List<PendingItem<T, R>> detached = this.items;
             this.items = new ArrayList<>();
             this.generation++;
+            this.firstItemNanos = 0L;
             if (this.flushHandle != null) {
                 this.flushHandle.cancel(false);
                 this.flushHandle = null;
@@ -103,8 +144,15 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
 
     private final int maxWaveSize;
     private final long flushDeadlineNanos;
+    private final long busyFlushCeilingNanos;
+    private final AtomicInteger inFlightWaves = new AtomicInteger(0);
     private final BiFunction<WaveKey, List<T>, List<R>> batchDispatcher;
     private final Executor dispatchExecutor;
+
+    /** Returns the number of wave dispatches currently executing downstream. */
+    public int inFlightWaves() {
+        return this.inFlightWaves.get();
+    }
     private final ScheduledExecutorService flushScheduler;
     private final boolean ownsFlushScheduler;
     private final ConcurrentHashMap<WaveKey, WaveBucket> buckets = new ConcurrentHashMap<>();
@@ -145,6 +193,10 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
         }
         this.maxWaveSize = maxWaveSize;
         this.flushDeadlineNanos = flushDeadlineNanos;
+        this.busyFlushCeilingNanos = Math.max(
+            flushDeadlineNanos,
+            Math.min(flushDeadlineNanos * 4L, TimeUnit.MILLISECONDS.toNanos(12L))
+        );
         this.batchDispatcher = Objects.requireNonNull(batchDispatcher, "batchDispatcher");
         this.dispatchExecutor = Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
         this.flushScheduler = Objects.requireNonNull(flushScheduler, "flushScheduler");
@@ -211,7 +263,7 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
         final WaveBucket bucket,
         final long expectedGeneration
     ) {
-        final List<PendingItem<T, R>> detached = bucket.detachIfGenerationMatches(expectedGeneration);
+        final List<PendingItem<T, R>> detached = bucket.detachIfGenerationMatches(key, expectedGeneration);
         if (detached != null) {
             this.dispatchDetached(key, detached);
         }
@@ -223,9 +275,15 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
             tasks.add(item.task());
         }
         final List<T> immutableTasks = List.copyOf(tasks);
+        this.inFlightWaves.incrementAndGet();
         try {
             this.dispatchExecutor.execute(() -> {
-                try {
+                dev.leafcraft.goldleaf.scheduler.GoldLeafPredictPacer.global().recordLaneActivity(
+                    dev.leafcraft.goldleaf.scheduler.GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH,
+                    System.nanoTime()
+                );
+                try (dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter.Lease ignored =
+                         dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter.global().enterWorldgenWave(0L)) {
                     final List<R> results = this.batchDispatcher.apply(key, immutableTasks);
                     if (results == null || results.size() != batch.size()) {
                         final IllegalStateException mismatch = new IllegalStateException(
@@ -248,9 +306,21 @@ public final class WorldgenWaveCoalescer<T, R> implements Closeable {
                     for (final PendingItem<T, R> item : batch) {
                         item.future().completeExceptionally(t);
                     }
+                } finally {
+                    final int remainingInFlight = this.inFlightWaves.decrementAndGet();
+                    if (!this.closed.get()) {
+                        final WaveBucket bucket = this.buckets.get(key);
+                        if (bucket != null) {
+                            final List<PendingItem<T, R>> next = bucket.detachIfReadyOnWaveComplete(remainingInFlight);
+                            if (next != null) {
+                                this.dispatchDetached(key, next);
+                            }
+                        }
+                    }
                 }
             });
         } catch (final Throwable submitError) {
+            this.inFlightWaves.decrementAndGet();
             LOGGER.warn("GoldLeaf worldgen wave executor rejected dispatch for {}", key, submitError);
             for (final PendingItem<T, R> item : batch) {
                 item.future().completeExceptionally(submitError);

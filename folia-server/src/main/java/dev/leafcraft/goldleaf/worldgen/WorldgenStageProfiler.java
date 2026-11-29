@@ -135,5 +135,30 @@ public final class WorldgenStageProfiler {
         if (hasSamples()) {
             LOGGER.info("{}", formatSummary(phase));
         }
+        final long offHeapChunks = dev.leafcraft.goldleaf.storage.LcaRegionStorageProvider.directOffHeapReadChunks();
+        final long edgeSkip = ca.spottedleaf.moonrise.patches.chunk_system.scheduling.task.ChunkLightTask.goldleaf$reloadEdgeCheckSkipped();
+        final long edgeExec = ca.spottedleaf.moonrise.patches.chunk_system.scheduling.task.ChunkLightTask.goldleaf$reloadEdgeCheckExecuted();
+        if (offHeapChunks > 0L || edgeSkip > 0L || edgeExec > 0L) {
+            final double bindMs =
+                dev.leafcraft.goldleaf.storage.LcaRegionStorageProvider.directOffHeapBindNanos() / 1_000_000.0;
+            LOGGER.info(
+                String.format(
+                    Locale.ROOT,
+                    "[GoldLeaf-ReloadTelemetry] (%s) directOffHeapChunks=%d directProtoActivated=%d bindMs=%.1f fastNbtBypass=%d fastNbtParse=%d "
+                        + "heapStagingCopies=%d coldFastConstructs=%d recalcCalls=%d lightEdgeSkip=%d lightEdgeExec=%d",
+                    phase,
+                    offHeapChunks,
+                    dev.leafcraft.goldleaf.storage.LcaDirectSectionSerializer.directProtoChunksActivated(),
+                    bindMs,
+                    dev.leafcraft.goldleaf.storage.LcaRegionStorageProvider.directOffHeapFastNbtBypassed(),
+                    dev.leafcraft.goldleaf.storage.LcaRegionStorageProvider.directOffHeapFastNbtParsed(),
+                    io.github.dailystruggle.anvil.LcaRegionReader.DirectOffHeapChunkView.totalHeapChunkStagingCopies(),
+                    net.minecraft.world.level.chunk.LevelChunkSection.paper$coldBackedFastConstructs(),
+                    net.minecraft.world.level.chunk.LevelChunkSection.paper$recalcBlockCountsCalls(),
+                    edgeSkip,
+                    edgeExec
+                )
+            );
+        }
     }
 }

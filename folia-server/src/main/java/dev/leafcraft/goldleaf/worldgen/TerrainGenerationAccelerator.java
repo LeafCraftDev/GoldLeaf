@@ -249,6 +249,15 @@ public interface TerrainGenerationAccelerator {
     default void primeFreshChunkBiomes(final ServerLevel level, final ChunkAccess chunk) {
     }
 
+    default void primeFreshChunkBiomes(
+        final ServerLevel level,
+        final net.minecraft.world.level.chunk.ChunkGenerator generator,
+        final net.minecraft.world.level.@Nullable StructureManager structureManager,
+        final ChunkAccess chunk
+    ) {
+        primeFreshChunkBiomes(level, chunk);
+    }
+
     default boolean isNoOp() {
         return false;
     }

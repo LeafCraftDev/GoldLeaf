@@ -124,6 +124,7 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
     private final Supplier<ComputePolicy> policySupplier;
     private final Path kernelCacheDir;
     private final boolean forceCpuFallback;
+    private final GoldLeafWorkloadArbiter workloadArbiter;
     private final Map<String, Function<String, KernelDescriptor>> builtInFactories;
     private final ExecutorService workerPool;
     private final ScheduledExecutorService pacingScheduler;
@@ -173,12 +174,23 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
         final Path kernelCacheDir,
         final boolean forceCpuFallback
     ) {
+        this(policySupplier, kernelCacheDir, forceCpuFallback, GoldLeafWorkloadArbiter.global());
+    }
+
+    public GoldLeafComputeServiceImpl(
+        final Supplier<ComputePolicy> policySupplier,
+        final Path kernelCacheDir,
+        final boolean forceCpuFallback,
+        final GoldLeafWorkloadArbiter workloadArbiter
+    ) {
         this.policySupplier = Objects.requireNonNull(policySupplier, "policySupplier");
         this.kernelCacheDir = Objects.requireNonNull(kernelCacheDir, "kernelCacheDir");
         this.forceCpuFallback = forceCpuFallback;
+        this.workloadArbiter = Objects.requireNonNull(workloadArbiter, "workloadArbiter");
 
         final Map<String, Function<String, KernelDescriptor>> builtIns = new HashMap<>();
         builtIns.put(BuiltInKernels.MASS_EXPLOSION_RAYCAST, MassExplosionRaycastKernel::builtInDescriptor);
+        builtIns.put(LcaModeAPackKernel.KERNEL_ID, LcaModeAPackKernel::builtInDescriptor);
         this.builtInFactories = Collections.unmodifiableMap(builtIns);
 
         final int threads = Math.max(1, Math.min(16, this.policySupplier.get().workerThreads()));
@@ -247,6 +259,23 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
             );
         }
         return openInternal(descriptor);
+    }
+
+    /**
+     * Dispatches a request synchronously on the calling off-tick thread when the caller already
+     * holds a {@link GoldLeafWorkloadArbiter.Lease} for the dispatch, avoiding double-counting
+     * lane concurrency and shared VRAM reservations ({@code goldleaf-ADR-027}, {@code S-002}).
+     */
+    public DispatchResult dispatchPreAdmittedSync(
+        final ComputeKernelHandle handle,
+        final DispatchRequest request
+    ) {
+        Objects.requireNonNull(handle, "handle");
+        Objects.requireNonNull(request, "request");
+        if (handle instanceof ManagedKernelHandle managed) {
+            return managed.dispatchPreAdmittedSync(request);
+        }
+        return handle.dispatchAsync(request).join();
     }
 
     @Override
@@ -525,7 +554,29 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
             Objects.requireNonNull(request, "request");
             validateRequest(request);
             final long seq = this.frameCounter.incrementAndGet();
-            return CompletableFuture.supplyAsync(() -> executeSync(request, seq), GoldLeafComputeServiceImpl.this.workerPool);
+            final GoldLeafWorkloadArbiter.PriorityLane lane = resolvePriorityLane(this.descriptor.kernelId());
+            return CompletableFuture.supplyAsync(
+                () -> executeSync(request, seq, lane, false),
+                GoldLeafComputeServiceImpl.this.workerPool
+            );
+        }
+
+        DispatchResult dispatchPreAdmittedSync(final DispatchRequest request) {
+            Objects.requireNonNull(request, "request");
+            validateRequest(request);
+            final long seq = this.frameCounter.incrementAndGet();
+            final GoldLeafWorkloadArbiter.PriorityLane lane = resolvePriorityLane(this.descriptor.kernelId());
+            return executeSync(request, seq, lane, true);
+        }
+
+        private static GoldLeafWorkloadArbiter.PriorityLane resolvePriorityLane(final String kernelId) {
+            if (BuiltInKernels.MASS_EXPLOSION_RAYCAST.equals(kernelId)) {
+                return GoldLeafWorkloadArbiter.PriorityLane.P0_CRITICAL_BURST;
+            }
+            if (LcaModeAPackKernel.KERNEL_ID.equals(kernelId)) {
+                return GoldLeafWorkloadArbiter.PriorityLane.P2_STEADY_STATE_IO_NET;
+            }
+            return GoldLeafWorkloadArbiter.PriorityLane.P3_PACED_ECOSYSTEM;
         }
 
         @Override
@@ -590,7 +641,20 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
             }
         }
 
-        private DispatchResult executeSync(final DispatchRequest request, final long seq) {
+        private DispatchResult executeSync(
+            final DispatchRequest request,
+            final long seq,
+            final GoldLeafWorkloadArbiter.PriorityLane lane
+        ) {
+            return executeSync(request, seq, lane, false);
+        }
+
+        private DispatchResult executeSync(
+            final DispatchRequest request,
+            final long seq,
+            final GoldLeafWorkloadArbiter.PriorityLane lane,
+            final boolean preAdmitted
+        ) {
             synchronized (this.dispatchLock) {
                 if (this.handleClosed.get()) {
                     throw new IllegalStateException("ComputeKernelHandle '" + this.descriptor.kernelId() + "' is closed");
@@ -598,53 +662,68 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
                 if (this.compiledKernel != null
                     && !this.compiledKernel.isClosed()
                     && GoldLeafComputeServiceImpl.this.gpuCircuitBreaker.tryAcquireGpu()) {
-                    final ByteBuffer directIn = ensureDirectInputLocked(request.input(), request.inputBytes());
-                    final boolean callerOutDirect = request.output().isDirect();
-                    final ByteBuffer directOut = callerOutDirect
-                        ? request.output()
-                        : ensureDirectOutputLocked(request.outputBytes());
-                    final long[] timings = new long[2];
-                    final int rc = this.compiledKernel.dispatchComputeKernel(
-                        directIn,
-                        request.inputBytes(),
-                        this.persistentVram,
-                        directOut,
-                        request.outputBytes(),
-                        request.params(),
-                        request.globalWorkItems(),
-                        request.localWorkItems(),
-                        request.clearOutputBeforeDispatch(),
-                        timings
-                    );
-                    if (rc == 0) {
-                        GoldLeafComputeServiceImpl.this.gpuCircuitBreaker.recordSuccess();
-                        if (!callerOutDirect) {
-                            final ByteBuffer src = directOut.duplicate();
-                            src.position(0).limit(request.outputBytes());
-                            final ByteBuffer dst = request.output().duplicate();
-                            dst.position(0).limit(request.outputBytes());
-                            dst.put(src);
+                    final long estimatedVram = (long) request.inputBytes() + (long) request.outputBytes();
+                    final GoldLeafWorkloadArbiter.DispatchAdmission admission = preAdmitted
+                        ? null
+                        : GoldLeafComputeServiceImpl.this.workloadArbiter.tryAcquireGpuDispatch(
+                            lane,
+                            estimatedVram,
+                            1,
+                            1,
+                            GoldLeafComputeServiceImpl.this.gpuCircuitBreaker,
+                            System.nanoTime()
+                        );
+                    if (preAdmitted || (admission != null && admission.admittedGpu() && admission.lease() != null)) {
+                        try (GoldLeafWorkloadArbiter.Lease ignored = admission != null ? admission.lease() : null) {
+                            final ByteBuffer directIn = ensureDirectInputLocked(request.input(), request.inputBytes());
+                            final boolean callerOutDirect = request.output().isDirect();
+                            final ByteBuffer directOut = callerOutDirect
+                                ? request.output()
+                                : ensureDirectOutputLocked(request.outputBytes());
+                            final long[] timings = new long[2];
+                            final int rc = this.compiledKernel.dispatchComputeKernel(
+                                directIn,
+                                request.inputBytes(),
+                                this.persistentVram,
+                                directOut,
+                                request.outputBytes(),
+                                request.params(),
+                                request.globalWorkItems(),
+                                request.localWorkItems(),
+                                request.clearOutputBeforeDispatch(),
+                                timings
+                            );
+                            if (rc == 0) {
+                                GoldLeafComputeServiceImpl.this.gpuCircuitBreaker.recordSuccess();
+                                if (!callerOutDirect) {
+                                    final ByteBuffer src = directOut.duplicate();
+                                    src.position(0).limit(request.outputBytes());
+                                    final ByteBuffer dst = request.output().duplicate();
+                                    dst.position(0).limit(request.outputBytes());
+                                    dst.put(src);
+                                }
+                                return new DispatchResult(
+                                    ExecutionBackend.OPENCL_GPU,
+                                    timings[0],
+                                    timings[1],
+                                    request.outputBytes(),
+                                    seq
+                                );
+                            }
+                            final boolean tripped = GoldLeafComputeServiceImpl.this.gpuCircuitBreaker.recordFailure(
+                                rc,
+                                "compute:" + this.descriptor.kernelId(),
+                                null
+                            );
+                            if (!tripped) {
+                                LOGGER.warn(
+                                    "[GoldLeaf-Compute S-004] OpenCL dispatch failed for '{}' ({} / rc={}); falling back to CPU",
+                                    this.descriptor.kernelId(),
+                                    OpenClFailureCircuitBreaker.describeErrorCode(rc),
+                                    rc
+                                );
+                            }
                         }
-                        return new DispatchResult(
-                            ExecutionBackend.OPENCL_GPU,
-                            timings[0],
-                            timings[1],
-                            request.outputBytes(),
-                            seq
-                        );
-                    }
-                    final boolean tripped = GoldLeafComputeServiceImpl.this.gpuCircuitBreaker.recordFailure(
-                        rc,
-                        "compute:" + this.descriptor.kernelId(),
-                        null
-                    );
-                    if (!tripped) {
-                        LOGGER.warn(
-                            "[GoldLeaf-Compute S-004] OpenCL dispatch failed for '{}' ({} / rc={}); falling back to CPU",
-                            this.descriptor.kernelId(),
-                            OpenClFailureCircuitBreaker.describeErrorCode(rc),
-                            rc
-                        );
                     }
                 }
 
@@ -771,7 +850,11 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
             try {
                 GoldLeafComputeServiceImpl.this.workerPool.execute(() -> {
                     try {
-                        final DispatchResult result = this.handle.executeSync(latest, seq);
+                        final DispatchResult result = this.handle.executeSync(
+                            latest,
+                            seq,
+                            GoldLeafWorkloadArbiter.PriorityLane.P3_PACED_ECOSYSTEM
+                        );
                         this.completed.incrementAndGet();
                         checkBudgetAndStepDown(result);
                         try {
@@ -805,20 +888,22 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
 
         private void checkBudgetAndStepDown(final DispatchResult result) {
             final long budgetNanos = GoldLeafComputeServiceImpl.this.policySupplier.get().maxGpuBudgetNanosPerTick();
-            if (result.computeNanos() > budgetNanos) {
-                if (this.consecutiveOverruns.incrementAndGet() >= CONSECUTIVE_OVERRUNS_BEFORE_STEPDOWN) {
+            final boolean arbiterStepDown = GoldLeafComputeServiceImpl.this.workloadArbiter.shouldStepDownP3(System.nanoTime());
+            if (result.computeNanos() > budgetNanos || arbiterStepDown) {
+                if (arbiterStepDown || this.consecutiveOverruns.incrementAndGet() >= CONSECUTIVE_OVERRUNS_BEFORE_STEPDOWN) {
                     this.consecutiveOverruns.set(0);
                     final int current = this.effectiveHz.get();
                     if (current > MIN_TARGET_HZ) {
                         final int stepped = Math.max(MIN_TARGET_HZ, current / 2);
                         if (this.effectiveHz.compareAndSet(current, stepped)) {
                             LOGGER.warn(
-                                "[GoldLeaf-Compute S-004] Kernel '{}' exceeded per-tick compute budget ({} ns > {} ns); stepping cadence {} Hz -> {} Hz",
+                                "[GoldLeaf-Compute S-004] Kernel '{}' stepping cadence {} Hz -> {} Hz (compute={} ns, budget={} ns, arbiterPressure={})",
                                 this.handle.kernelId(),
+                                current,
+                                stepped,
                                 result.computeNanos(),
                                 budgetNanos,
-                                current,
-                                stepped
+                                arbiterStepDown
                             );
                             reschedule(stepped);
                         }

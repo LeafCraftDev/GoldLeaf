@@ -101,4 +101,23 @@ public interface ColdSectionBackingSpi<T> {
     default @Nullable ColdSectionBackingSpi<T> snapshotCopy() {
         return null;
     }
+
+    /**
+     * Deterministically releases any off-heap slab lease held by a snapshot copy created via
+     * {@link #snapshotCopy()} ({@code goldleaf-ADR-031}, {@code S-002}). Safe to call multiple
+     * times; {@link java.lang.ref.Cleaner} remains as a leak-prevention backstop.
+     */
+    default void releaseSnapshotLease() {
+    }
+
+    /**
+     * Returns a 2-bit Starlight light-opacity hint for this clean cold section:
+     * {@code 0} = mixed/unknown (or dirty), {@code 1} = all-opaque non-emitting,
+     * {@code 2} = all-transparent non-emitting.
+     *
+     * @return 2-bit light-opacity hint
+     */
+    default byte lightOpacityHint() {
+        return 0;
+    }
 }

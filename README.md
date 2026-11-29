@@ -5,7 +5,7 @@
   <p>
     <a href="https://leafcraft.net/mc/goldleaf/">Website</a> &middot;
     <a href="./docs/OVERVIEW.md">Overview &amp; Design Guide</a> &middot;
-    <a href="./docs/adr/README.md">Architecture ADRs (001&ndash;017)</a> &middot;
+    <a href="./docs/adr/README.md">Architecture ADRs (001&ndash;027)</a> &middot;
     <a href="./REGION_LOGIC.md">Folia Region Logic</a>
   </p>
 </div>
@@ -35,7 +35,7 @@ GoldLeaf solves all three structurally—targeting both ends of the hardware bar
 | Capability | Summary |
 | :--- | :--- |
 | **Workstation-Aware Region Threading** | Detects the host's physical core envelope and unlocks multi-region tick parallelism on 4–8+ core machines automatically while reserving headroom for Netty, chunk I/O, and GC. |
-| **Drop-In `.mca` Default + Opt-In `.lca` Storage** | Defaults to stock `.mca` (`auto-migrate-mca: false`) so dropping the JAR in place never mutates existing worlds. Opting into `LCA-ICD-3.0` delivers `~50%` smaller disk footprint, `~15.5x` faster shutdown saves, and 4-tier `SEC-DED` self-healing—backed by an MIT bidirectional `.lca <-> .mca` CLI with `--dry-run` and `--verify`. |
+| **Native `.lca` Default + Non-Destructive `.mca` Auto-Detect** | New worlds default to `LCA-ICD-3.0` (`storage.format: lca`, `mode-a`) for `~53%` smaller disk footprint, true zero-copy off-heap GPU/disk ↔ active memory activation (`0` `recalcBlockCounts()` scans, up to `8,191 ch/s` warmed NVMe reload with flat `50 ms` max tick RTT), ordered `writev` gather saves, and inline L1-cache `SEC-DED` + `CBIT` self-healing—while existing `.mca` worlds are auto-detected and preserved untouched (`auto-migrate-mca: false`), backed by an MIT bidirectional `.lca <-> .mca` CLI with `--dry-run` and `--verify`. |
 | **2.88x Faster Warm Boots (Leyden AOT)** | Verified on OpenJDK 25 (`GoldLeaf 26.3`): direct Paperclip-order classpath launch with `-XX:AOTCache` reduces warm startup from `6.83 s` to `2.36 s` (`Done 2.04 s`) with zero NMS patches, paired with per-phase boot/shutdown waterfall telemetry and bounded off-thread plugin JAR/YAML prefetch. |
 | **Vanilla Technical Parity** | Zero default-on mechanics tweaks. Preserves Paper's `unsupported-settings` verbatim and provides opt-in, region-safe technical client protocol SPIs (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`) and fake-player/bot guardrails. |
 | **Honest Folia Diagnostics & Hardening** | Off-thread, zero-classloading plugin safety preflight flags Folia-incompatible plugins at boot; startup hardware advisor warns of config conflicts without silently editing your YAML; adaptive per-player chunk-gen backpressure and decode-time packet/NBT guards harden public servers. |
@@ -51,7 +51,7 @@ For a full plain-English walkthrough and comparison against Paper, Purpur/LeafMC
 
 - **`threading`** — Workstation-aware tick-thread auto-tuning (`auto-tune-workstation: true`, optional min/max bounds).
 - **`diagnostics`** — Startup hardware summary, boot/shutdown telemetry, chunk telemetry SPI, and off-thread plugin safety preflight.
-- **`storage`** — Region storage format (`mca` default, opt-in `lca`), migration backup guards, and `LCA-ICD-3.0` codec options.
+- **`storage`** — Region storage format (`lca` default for new worlds with non-destructive `.mca` auto-detection and `auto-migrate-mca: false`), migration backup guards, and `LCA-ICD-3.0` codec options.
 - **`network`** — Negotiated `LCA_NET_V1` wire-delta chunk streaming and `LeafShard` Tier 4 RPC hooks.
 - **`worldgen`** — Layer 1 batch-dispatch SPI, wave coalescer, and worker pacing (vanilla-exact by default).
 - **`protocols`** — Opt-in region-safe `Servux`, `Syncmatica`, `Jade`, and `AppleSkin` SPIs (all `false` by default).
@@ -74,8 +74,8 @@ Requires **JDK 25**.
 # Apply upstream Paper/Folia and GoldLeaf patches
 ./gradlew applyAllPatches
 
-# Build the runnable Paperclip bundler JAR
-./gradlew createMojmapBundlerJar
+# Build the runnable Paperclip JAR
+./gradlew :folia-server:createPaperclipJar
 ```
 
 For architecture decisions, benchmark tables, and SPI contracts, browse **[`docs/adr/README.md`](./docs/adr/README.md)**.

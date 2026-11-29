@@ -39,7 +39,7 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 | :--- | :--- | :--- | :--- | :--- |
 | **Regionized multi-core ticking** | No (1 main thread) | No (1 main thread) | Yes (`<= 8` cores defaults to 1 thread) | **Yes (auto-tuned for 4–8+ cores)** |
 | **Vanilla redstone & farm parity by default** | Yes | Often relaxed by popular tuning presets | Yes | **Strict invariant (zero gameplay-breaking defaults)** |
-| **Native `.lca` world storage (opt-in)** | No (`.mca` only) | No (`.mca` / third-party `.linear`) | No (`.mca` only) | **Yes (`~50%` smaller, `~15.5x` faster saves, MIT `.mca` round-trip)** |
+| **Native `.lca` world storage (default; `.mca` auto-detect)** | No (`.mca` only) | No (`.mca` / third-party `.linear`) | No (`.mca` only) | **Yes (`~53%` smaller, zero-copy off-heap reload up to `8,191 ch/s`, MIT `.mca` round-trip)** |
 | **Warm boot via JDK 25 Leyden AOT** | Manual | Manual | Manual | **First-class workflow (`6.83 s` -> `2.36 s`, `2.88x` faster)** |
 | **Boot-time Folia plugin safety preflight** | N/A | N/A | Manual (`folia-supported` flag only) | **Zero-classload bytecode preflight + runtime hazard SPI** |
 | **Patch stack footprint on MC `26.3+`** | Baseline | Hundreds of gameplay & tweak patches | Thin (`22` patches) | **Thin SPIs layered cleanly over Folia** |
@@ -56,6 +56,7 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 ### Pillar 2: Native `.lca` World Storage with Zero Lock-In
 - **Native `.lca` default with non-destructive `.mca` auto-detection:** `storage.format` defaults to `"lca"` (`storage.lca-mode = "mode-a"`, unified O(1) `Disk = Memory = GPU DMA` format achieving `-60.9%` to `-65.7%` vs `.mca` with zero Zstd/Zlib) for new worlds while automatically detecting and preserving existing `.mca` region folders non-destructively when `storage.auto-migrate-mca = false` (`goldleaf-ADR-005`, `goldleaf-ADR-014`). Dropping the GoldLeaf JAR onto an existing server makes **zero** unsolicited changes to your world files.
 - **Opt-in `LCA-ICD-3.0` storage (`goldleaf-ADR-005`):** When enabled, `.lca` eliminates `.mca` 4 KiB sector fragmentation and `CompoundTag`/`NbtIo` section churn—cutting disk usage by `~50%`, accelerating shutdown saves by `~15.5x`, adding 4-tier `SEC-DED` self-healing against bit rot, and freeing generator threads from save-queue backpressure.
+- **True Zero-Copy Disk ↔ Active Memory & GPU DMA (`goldleaf-ADR-030`):** Uncompressed `.lca` Mode A serves as the native format across GPU VRAM compaction (`63.6x` smaller PCIe DMA), active off-heap `LevelChunkSection` memory, and NVMe disk. Reloads bind directly over off-heap `DirectByteBuffer` slabs with inline L1-cache `SEC-DED` + `CBIT T5/T6/T6b` verification, direct `ProtoChunk` activation (`0` `SerializableChunkData` / `0` `recalcBlockCounts()`), and O(1) Starlight section opacity hints—reaching `7,449–8,192 ch/s` warmed NVMe reload (`+27%–50%` faster than `.mca`) at flat `50 ms` max tick RTT and `-53.5%` disk usage.
 - **Reversible MIT Migration CLI (`goldleaf-ADR-014`):** A standalone, MIT-licensed `.lca <-> .mca` tool supports `--dry-run` (exact savings and health report with zero writes) and `--verify` (full chunk-by-chunk semantic round-trip verification) so you can return to vanilla `.mca` at any time.
 
 ### Pillar 3: Fast Restarts & Honest Operational Diagnostics
@@ -136,6 +137,14 @@ Every subsystem in GoldLeaf is documented in a numbered Architecture Decision Re
 - [`goldleaf-ADR-017`](adr/goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md) — Typed-AST-to-IR OpenCL worldgen pipeline and throughput envelope
 - [`goldleaf-ADR-018`](adr/goldleaf-ADR-018-opt-in-chat-signing-disable-secure-seed-and-offline-plugin-audit-cli.md) — Zero-boot plugin audit CLI, opt-in chat signing disable, and 1024-bit secure seed seams
 - [`goldleaf-ADR-019`](adr/goldleaf-ADR-019-reproducible-multi-fork-benchmark-harness-and-vanilla-parity-gate.md) — Reproducible multi-fork benchmark harness and automated vanilla-parity gate
+- [`goldleaf-ADR-020`](adr/goldleaf-ADR-020-velocity-and-direction-aware-player-chunk-prioritization.md) — Velocity and facing-direction player chunk prioritization
+- [`goldleaf-ADR-021`](adr/goldleaf-ADR-021-closed-channel-packet-fallback-guard.md) — Closed-channel guard in `PacketSendListener` fallback delivery
+- [`goldleaf-ADR-022`](adr/goldleaf-ADR-022-outbound-chunk-entity-and-slot-packet-too-large-fallbacks.md) — Outbound chunk, block-entity, entity, and container-slot `PacketTooLarge` fallbacks
+- [`goldleaf-ADR-023`](adr/goldleaf-ADR-023-region-file-storage-fd-cache-cap-and-idle-eviction.md) — Configurable `RegionFileStorage` FD cache cap and idle eviction
+- [`goldleaf-ADR-024`](adr/goldleaf-ADR-024-datapack-worldgen-ast-coverage-and-parity-contract.md) — Datapack worldgen AST coverage, dimension isolation, and parity contract
+- [`goldleaf-ADR-025`](adr/goldleaf-ADR-025-minecraft-26-4-forward-port-architecture.md) — Minecraft `26.4` forward-port architecture
+- [`goldleaf-ADR-026`](adr/goldleaf-ADR-026-worldgen-gpu-pipelining-priming-and-inline-continuation.md) — Worldgen GPU pipelining, `STRUCTURE_REFERENCES` biome priming, and inline terrain continuation
+- [`goldleaf-ADR-030`](adr/goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md) — True zero-copy GPU DMA, symmetric disk-to-active-memory `.lca` activation, inline L1-cache ECC, and O(1) Starlight opacity hints
 
 ---
 

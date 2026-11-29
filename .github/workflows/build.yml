@@ -31,3 +31,6 @@ jobs:
 
       - name: Build
         run: ./gradlew build --stacktrace
+
+      - name: Test Leyden AOT Launcher
+        run: python3 -m unittest discover -s scripts -p "test_goldleaf_launch.py" -v

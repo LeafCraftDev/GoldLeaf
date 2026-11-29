@@ -3,6 +3,7 @@ From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 21:14:00 -0600
 Subject: [PATCH] Chunk and entity packet too large fallbacks
 
+
 diff --git a/net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket.java b/net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket.java
 index 2122ff56412a2ad412eb8b2f0e4538aab4257bf2..c4166e34d690624919417e2db1563eae8f4edc66 100644
 --- a/net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket.java

@@ -184,6 +184,14 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
         return out;
     }
 
+    int @Nullable [] snapshotDirtyMergedVoxels() {
+        final int[] table = this.dirtyTable;
+        if (table == null || this.dirtyCount.get() == 0) {
+            return null;
+        }
+        return materializeRuntimeVoxels(table);
+    }
+
     public @Nullable CompactionResult compactDirtyOffThread() {
         final int[] table = this.dirtyTable;
         if (table == null || this.dirtyCount.get() == 0) {

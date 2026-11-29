@@ -110,8 +110,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
 
         final Heightmap oceanFloor = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG);
         final Heightmap worldSurface = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG);
-        final ByteBuffer voxelsBuf = buffer.voxelsDirectBuffer();
-        final java.nio.LongBuffer voxelsLongBuf = voxelsBuf.asLongBuffer();
+        final boolean compactStream = buffer.isCompactStreamActive();
+        final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab = buffer.activeSlab();
+        final ByteBuffer voxelsBuf = buffer.activeVoxelsBuffer();
         final int baseSection = batchIndex * sectionCount;
         final ApplyScratch scratch = APPLY_SCRATCH.get();
         byte[] sectionVoxels = scratch.sectionVoxels;
@@ -217,18 +218,25 @@ public final class CompactVanillaSurfaceWritebackApplier {
                 continue;
             }
 
-            final int byteOffset = globalSection * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
+            final int byteOffset = compactStream
+                ? buffer.readSectionStreamOffset(globalSection)
+                : (globalSection * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION);
+            final int streamLen = compactStream
+                ? buffer.readSectionStreamLength(globalSection)
+                : CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
             final int fluidCount = buffer.readFluidCount(globalSection);
 
             if (sectionMode == CompactVanillaSurfaceWritebackBuffer.MODE_DELTA_ROARING) {
-                // Zero-CPU-re-encode Unified LCA Mode A (BLOCK_MODE_DELTA_ROARING) directly from GPU VRAM Stage 8
+                // Zero-copy activation of GPU VRAM Stage 8 Unified LCA Mode A (BLOCK_MODE_DELTA_ROARING)
                 final int drPayloadLen = Short.toUnsignedInt(voxelsBuf.getShort(byteOffset));
                 final int localPalSize = Byte.toUnsignedInt(voxelsBuf.get(byteOffset + 2));
                 final int lcaBlockMode = Byte.toUnsignedInt(voxelsBuf.get(byteOffset + 3));
                 final int tickingFluidCnt = Short.toUnsignedInt(voxelsBuf.getShort(byteOffset + 4));
                 final int lcaCurveId = Byte.toUnsignedInt(voxelsBuf.get(byteOffset + 6));
                 final long octreeMask64 = voxelsBuf.getLong(byteOffset + 8);
-                if (localPalSize >= 2 && localPalSize <= 16 && drPayloadLen > 0 && drPayloadLen <= 3968) {
+                final int drPayloadOff = compactStream ? (byteOffset + 32) : (byteOffset + 128);
+                final boolean streamBoundsOk = !compactStream || (streamLen >= 32 + drPayloadLen);
+                if (streamBoundsOk && localPalSize >= 2 && localPalSize <= 16 && drPayloadLen > 0 && drPayloadLen <= 3968) {
                     final BlockState[] drPalette = new BlockState[localPalSize];
                     final int[] drRuntimeIds = new int[localPalSize];
                     for (int k = 0; k < localPalSize; k++) {
@@ -242,10 +250,29 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             chunkHasMotionDiff = true;
                         }
                     }
-                    final byte[] drPayload = new byte[drPayloadLen];
-                    voxelsBuf.get(byteOffset + 128, drPayload, 0, drPayloadLen);
-                    final io.github.dailystruggle.anvil.LcaModeABlockSection modeASec =
-                        io.github.dailystruggle.anvil.LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+                    // True zero-copy direct activation over OpenCL-pinned active slab memory (0 byte[] copy)
+                    final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
+                        compactStream
+                            ? dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                                useDirectFlatColdBacking ? activeSlab : null,
+                                voxelsBuf,
+                                drPayloadOff,
+                                drPayloadLen,
+                                lcaCurveId,
+                                lcaBlockMode,
+                                octreeMask64,
+                                drPalette,
+                                drRuntimeIds,
+                                null
+                            )
+                            : null;
+                    final io.github.dailystruggle.anvil.LcaModeABlockSection modeASec;
+                    if (offHeapBacking != null) {
+                        modeASec = null;
+                    } else {
+                        final byte[] drPayload = new byte[drPayloadLen];
+                        voxelsBuf.get(drPayloadOff, drPayload, 0, drPayloadLen);
+                        modeASec = io.github.dailystruggle.anvil.LcaModeABlockSection.fromPreEncodedDeltaRoaring(
                             drPayload,
                             0,
                             drPayloadLen,
@@ -254,11 +281,16 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             octreeMask64,
                             drRuntimeIds
                         );
-                    if (modeASec != null) {
+                    }
+                    if (offHeapBacking != null || modeASec != null) {
                         int[] matOrd = null;
                         if (surfRemaining > 0 || oceanRemaining > 0) {
                             matOrd = new int[4096];
-                            modeASec.materializeOrdinals(matOrd);
+                            if (offHeapBacking != null) {
+                                offHeapBacking.materializeOrdinals(matOrd);
+                            } else {
+                                modeASec.materializeOrdinals(matOrd);
+                            }
                             for (int ly = 15; ly >= 0 && (surfRemaining > 0 || oceanRemaining > 0); ly--) {
                                 final int worldY = sectionMinY + ly + 1;
                                 final int yBase = ly << 8;
@@ -291,28 +323,35 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             }
                         }
                         if (useDirectFlatColdBacking) {
-                            final dev.leafcraft.goldleaf.storage.GoldLeafModeABlockSectionBacking modeABacking =
-                                new dev.leafcraft.goldleaf.storage.GoldLeafModeABlockSectionBacking(
-                                    modeASec,
-                                    drPalette,
-                                    null
-                                );
+                            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> coldToInstall =
+                                offHeapBacking != null
+                                    ? offHeapBacking
+                                    : new dev.leafcraft.goldleaf.storage.GoldLeafModeABlockSectionBacking(
+                                        modeASec,
+                                        drPalette,
+                                        null
+                                    );
                             if (section.paper$installBulkColdBacking(
-                                modeABacking,
+                                coldToInstall,
                                 drPalette,
                                 (short) nonEmpty,
                                 (short) fluidCount,
                                 (short) tickingFluidCnt
                             )) {
+                                if (offHeapBacking != null) {
+                                    dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global().recordZeroCopySectionActivated();
+                                }
                                 continue;
                             }
                         }
-                        // Cold backing disabled or rejected (e.g. randomly-ticking LAVA/GRASS_BLOCK/ICE or
-                        // special-colliding block): install materialized 4-bit palette so we never fall through
-                        // to raw-u8 decoding of the Delta-Roaring header/payload bytes.
+                        // Cold backing disabled (e.g. .mca mode) or rejected: materialize 4-bit palette
                         if (matOrd == null) {
                             matOrd = new int[4096];
-                            modeASec.materializeOrdinals(matOrd);
+                            if (offHeapBacking != null) {
+                                offHeapBacking.materializeOrdinals(matOrd);
+                            } else {
+                                modeASec.materializeOrdinals(matOrd);
+                            }
                         }
                         final long[] packed4Bit = new long[256];
                         for (int yz = 0; yz < 256; yz++) {
@@ -358,12 +397,12 @@ public final class CompactVanillaSurfaceWritebackApplier {
 
             if (sectionMode == CompactVanillaSurfaceWritebackBuffer.MODE_PACKED_4BIT) {
                 // Zero-voxel-loop GPU-compacted 1/2/3/4-bit Mode A section install
-                final int longBase = globalSection << 9;
-                final long usedMask = voxelsLongBuf.get(longBase + 256);
-                final int tickingFluidCnt = Short.toUnsignedInt(voxelsBuf.getShort(byteOffset + 2056));
-                final int rawFlatBits = Byte.toUnsignedInt(voxelsBuf.get(byteOffset + 2058));
+                final int metaOff = compactStream ? (byteOffset + streamLen - 88) : (byteOffset + 2048);
+                final long usedMask = voxelsBuf.getLong(metaOff);
+                final int tickingFluidCnt = Short.toUnsignedInt(voxelsBuf.getShort(metaOff + 8));
+                final int rawFlatBits = Byte.toUnsignedInt(voxelsBuf.get(metaOff + 10));
                 final int flatBits = (rawFlatBits >= 1 && rawFlatBits <= 4) ? rawFlatBits : 4;
-                final long octreeMask64 = voxelsBuf.getLong(byteOffset + 2064);
+                final long octreeMask64 = voxelsBuf.getLong(metaOff + 16);
                 localPalette.clear();
                 long m = usedMask;
                 while (m != 0L) {
@@ -386,13 +425,13 @@ public final class CompactVanillaSurfaceWritebackApplier {
                         : new byte[flatByteLen];
                     voxelsBuf.get(byteOffset, flatBytes, 0, flatByteLen);
                     int[] preResolvedDictIds = null;
-                    final int firstDictId = voxelsBuf.getInt(byteOffset + 2072);
+                    final int firstDictId = voxelsBuf.getInt(metaOff + 24);
                     if (firstDictId >= 0) {
                         preResolvedDictIds = new int[localPalSize];
                         preResolvedDictIds[0] = firstDictId;
                         boolean allValid = true;
                         for (int k = 1; k < localPalSize; k++) {
-                            final int did = voxelsBuf.getInt(byteOffset + 2072 + (k << 2));
+                            final int did = voxelsBuf.getInt(metaOff + 24 + (k << 2));
                             if (did < 0) {
                                 allValid = false;
                                 break;
@@ -428,7 +467,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
                 }
                 final long[] packed4Bit = new long[256];
                 if (flatBits == 4) {
-                    voxelsLongBuf.get(longBase, packed4Bit, 0, 256);
+                    for (int row = 0; row < 256; row++) {
+                        packed4Bit[row] = voxelsBuf.getLong(byteOffset + (row << 3));
+                    }
                 } else {
                     final int flatByteLen = (4096 * flatBits) >>> 3;
                     final byte[] tmpFlat = new byte[flatByteLen];

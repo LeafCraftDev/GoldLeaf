@@ -126,27 +126,20 @@ public final class LcaResidencyManager implements ChunkResidencySpi {
         Objects.requireNonNull(worldId, "worldId");
         Objects.requireNonNull(provider, "provider");
         this.storageProviders.put(worldId, provider);
-        final String[] wgDict = this.worldgenBlockDictionaries.get(worldId);
-        if (wgDict != null) {
-            provider.delegate().setWorldgenBlockDictionary(wgDict);
-        }
     }
 
     /**
-     * Registers a world's canonical GPU worldgen block-state palette and binds it immediately to
-     * any active {@link LcaRegionStorageProvider} for {@code worldId} (and to future providers on
-     * registration), enabling O(1) DMA-resolved dictionary IDs on fresh `.lca` saves.
+     * Records a world's canonical GPU worldgen block-state palette for diagnostics.
+     *
+     * <p>{@link GoldLeafPrioritizedLcaDictionary} is the sole authoritative writer of
+     * {@link LcaRegionFileStorage}'s bound block dictionary ({@code goldleaf-ADR-030}), so this
+     * method intentionally does not overwrite the storage dictionary with a separate palette.</p>
      */
     public void registerWorldgenBlockDictionary(final String worldId, final String[] canonicalPalette) {
         if (worldId == null || canonicalPalette == null || canonicalPalette.length == 0) {
             return;
         }
-        final String[] copy = canonicalPalette.clone();
-        this.worldgenBlockDictionaries.put(worldId, copy);
-        final LcaRegionStorageProvider provider = this.storageProviders.get(worldId);
-        if (provider != null) {
-            provider.delegate().setWorldgenBlockDictionary(copy);
-        }
+        this.worldgenBlockDictionaries.put(worldId, canonicalPalette.clone());
     }
 
     public void unregisterStorageProvider(final String worldId, final LcaRegionStorageProvider provider) {

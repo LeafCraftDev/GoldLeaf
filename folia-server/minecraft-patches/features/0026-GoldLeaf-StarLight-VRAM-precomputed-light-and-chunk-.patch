@@ -177,10 +177,10 @@ index 724a970e5198faa8fbd4aeaf08b2c1079ae75a27..0d2ea2ad992dec40b2ccd4bad4b8f918
              // flush ticket changes
              this.flushDelayedTicketOps();
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-index 3c29be8be0ae20100a946238bb71aab23240e4ff..e28b94da4f81bfd228a5814612879d9cfc7560f1 100644
+index 68a9fda32c09c067c0bdb3436be5a33852392d46..bc80601b063c3b2eacc3ced7c2c749bcc38ea199 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-@@ -1368,9 +1368,15 @@ public final class ChunkHolderManager {
+@@ -1369,9 +1369,15 @@ public final class ChunkHolderManager {
          // We do need to process updates here so that any addTicket that is synchronised before this call does not go missed.
          this.processTicketUpdates();
  
@@ -586,7 +586,7 @@ index 220b6f9ed1fe296c981fe73ddcbf782b7f5e0db8..53a843fd539adabb24bc4605587c2cce
              for (int y = highestNonEmptySection; y >= this.minLightSection; --y) {
                  this.checkNullSection(chunkX, y, chunkZ, false);
 diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
-index 1b74af157a70867cf3a62ac8faf7e015dd2b7bac..775c4f6537910a913446858b3df025294335ecbe 100644
+index b7a2ea42eb457cfb28a49094fe8dd1dfd6dbc417..aee796d11c069a5b6a4ed4fca7938630074e10f7 100644
 --- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
 +++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
 @@ -599,6 +599,89 @@ public abstract class StarLightEngine {

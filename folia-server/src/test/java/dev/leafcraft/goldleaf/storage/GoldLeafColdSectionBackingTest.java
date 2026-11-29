@@ -841,10 +841,17 @@ class GoldLeafColdSectionBackingTest {
             assertEquals(pal4[((i >>> 4) + (i & 15)) & 3], gpu4Bit.getByIndex(i));
         }
 
-        // 4. Fail-closed guard: ticking block in palette rejects paper$installBulkColdBacking
+        // 4. Ticking blocks in palette are accepted directly in cold backing (populating tickingBlocks),
+        // while null palette entries remain fail-closed rejected.
         final LevelChunkSection airSec = new LevelChunkSection(new PalettedContainer<>(air, blockStrategy, null), biomes);
-        final BlockState[] tickingPal = {air, Blocks.GRASS_BLOCK.defaultBlockState()};
-        assertFalse(airSec.paper$installBulkColdBacking(gpu2Bit, tickingPal, (short) 10, (short) 0, (short) 0));
+        final BlockState[] nullEntryPal = {air, null};
+        assertFalse(airSec.paper$installBulkColdBacking(gpu2Bit, nullEntryPal, (short) 10, (short) 0, (short) 0));
+        final BlockState[] tickingPal = {air, Blocks.GRASS_BLOCK.defaultBlockState(), stone};
+        final GoldLeafFlatBlockSectionBacking ticking2Bit =
+            GoldLeafFlatBlockSectionBacking.fromGpuPackedFlatBytes(gpu2Bit.flatBytes(), 2, tickingPal, -1L, null, null, -1);
+        assertTrue(airSec.paper$installBulkColdBacking(ticking2Bit, tickingPal, (short) 2048, (short) 0, (short) 0));
+        assertTrue(airSec.isRandomlyTickingBlocks());
+        assertTrue(airSec.moonrise$getTickingBlockList().size() > 0);
     }
 
     @Test

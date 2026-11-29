@@ -75,6 +75,46 @@ public final class GoldLeafConfig {
     @Comment("Public ComputeService off-tick GPU/CPU compute SPI settings (ADR-004, ADR-017).")
     public Compute compute = new Compute();
 
+    @Setting("native-accel")
+    @Comment("Tier 1 native C11/SIMD accelerator settings via JDK 25 FFM (goldleaf-ADR-028).")
+    public NativeAccel nativeAccel = new NativeAccel();
+
+    @ConfigSerializable
+    public static final class NativeAccel {
+
+        @Setting("enabled")
+        @Comment("Enables Tier 1 native C11/SIMD acceleration via JDK 25 FFM when libgoldleaf_native passes ABI verification.")
+        public boolean enabled = true;
+
+        @Setting("offheap-slab-max-mb")
+        @Comment("Hard cap in MiB for pooled off-heap MemorySegment scratch slabs (must be in [4, 512]).")
+        public int offheapSlabMaxMb = 64;
+
+        @Setting("lca-codec")
+        @Comment("Enables native flat-bitpack and Mode A codec acceleration in anvil-api via LcaNativeCodecSpi.")
+        public boolean lcaCodec = true;
+
+        @Setting("anti-xray")
+        @Comment("Enables native 4,096-voxel Anti-Xray 6-neighbor occlusion acceleration in LcaAntiXrayFastPath.")
+        public boolean antiXray = true;
+
+        @Setting("starlight-stencil")
+        @Comment("Enables native intra-section Starlight nibble light stencil acceleration when available.")
+        public boolean starlightStencil = true;
+
+        @Setting("pathtype-bake")
+        @Comment("Enables native static PathType section baking when available.")
+        public boolean pathtypeBake = true;
+
+        @Setting("tracker-sweep")
+        @Comment("Enables native SoA entity-tracker distance sweep acceleration when available.")
+        public boolean trackerSweep = true;
+
+        @Setting("explosion-raycast")
+        @Comment("Enables native small-batch explosion raycast acceleration when available.")
+        public boolean explosionRaycast = true;
+    }
+
     @ConfigSerializable
     public static final class Threading {
 
@@ -405,6 +445,10 @@ public final class GoldLeafConfig {
         @Comment("Minimum seenBy viewer count before BroadcastPacketEncoder pre-encodes eligible entity packets once (0 disables, else >= 2; ADR-009).")
         public int entityTrackerSharedBroadcastThreshold = 8;
 
+        @Setting("off-tick-chunk-packet-encoding")
+        @Comment("Enables deferred off-tick ClientboundLevelChunkPacketData encoding (ready=false -> true) on GoldLeaf-ChunkEncode-* workers for clean chunk sends (goldleaf-ADR-031).")
+        public boolean offTickChunkPacketEncoding = true;
+
         @Setting("anti-xray-off-tick-encoding")
         @Comment("Opt-in off-tick chunk packet assembly and Anti-Xray obfuscation over immutable sectionEpoch snapshots (ADR-009).")
         public boolean antiXrayOffTickEncoding = false;
@@ -476,6 +520,38 @@ public final class GoldLeafConfig {
         @Setting("gpu-in-vram-features")
         @Comment("Opt-in in-VRAM GPU Pass 4 features (3D Hilbert ores, FreezeTopLayer snow/ice, springs, and intra-chunk ground-cover vegetation; default false).")
         public boolean gpuInVramFeatures = false;
+
+        @Setting("native-cpu-enabled")
+        @Comment("Enables Tier 1 native C11/SIMD CPU worldgen backend when bundled Vanilla library passes ABI check (default true; goldleaf-ADR-029).")
+        public boolean nativeCpuEnabled = true;
+
+        @Setting("gpu-min-wave-size")
+        @Comment("Minimum chunk wave size on discrete GPUs before routing to Tier 2 GPU; smaller sparse waves execute inline on Tier 1 Native CPU (>= 1, default 4; goldleaf-ADR-029).")
+        public int gpuMinWaveSize = 4;
+
+        @Setting("igpu-min-wave-size")
+        @Comment("Minimum chunk wave size on unified-memory integrated GPUs before routing to Tier 2 iGPU (>= 1, default 2; goldleaf-ADR-029).")
+        public int igpuMinWaveSize = 2;
+
+        @Setting("hybrid-cpu-spillover")
+        @Comment("Opt-in: allows idle CPU workers to drain overflow worldgen waves in native SIMD when Tier 2 GPU is saturated (default false until profiled; goldleaf-ADR-029).")
+        public boolean hybridCpuSpillover = false;
+
+        @Setting("native-cpu-aot-compile")
+        @Comment("Opt-in: enables background AOT C11/SIMD compilation for custom datapack NoiseRouters via host toolchain (default false; goldleaf-ADR-029).")
+        public boolean nativeCpuAotCompile = false;
+
+        @Setting("native-cpu-aot-timeout-sec")
+        @Comment("Per-module subprocess timeout in seconds for opt-in datapack native CPU AOT compilation ([5, 120], default 30; goldleaf-ADR-029).")
+        public int nativeCpuAotTimeoutSec = 30;
+
+        @Setting("native-cpu-aot-max-mem-mb")
+        @Comment("Subprocess virtual memory ceiling in MiB for opt-in datapack native CPU AOT compilation ([128, 2048], default 512; goldleaf-ADR-029).")
+        public int nativeCpuAotMaxMemMb = 512;
+
+        @Setting("native-cpu-aot-max-loaded-libs")
+        @Comment("Maximum concurrently loaded datapack AOT native libraries before deterministic LRU Arena eviction ([1, 32], default 8; goldleaf-ADR-029, S-002).")
+        public int nativeCpuAotMaxLoadedLibs = 8;
 
         @Setting("secure-seed")
         @Comment("Opt-in 1024-bit cryptographic secure-seed protection against seedcrackers (default disabled; immutable per world; ADR-018).")
@@ -560,6 +636,94 @@ public final class GoldLeafConfig {
         @Setting("worker-threads")
         @Comment("Dedicated off-tick worker threads for ComputeService dispatch (1..16).")
         public int workerThreads = 2;
+
+        @Setting("arbiter")
+        @Comment("Unified steady-state GPU/CPU workload arbiter and idle headroom lending (goldleaf-ADR-027).")
+        public Arbiter arbiter = new Arbiter();
+
+        @ConfigSerializable
+        public static final class Arbiter {
+
+            @Setting("enabled")
+            @Comment("Enables unified GPU/CPU priority arbitration and idle-worldgen headroom lending (default true).")
+            public boolean enabled = true;
+
+            @Setting("worldgen-quiet-window-ms")
+            @Comment("Milliseconds of worldgen quiescence before P2 steady-state GPU offload or pacer lending activates (>= 50, default 250).")
+            public int worldgenQuietWindowMs = 250;
+
+            @Setting("steady-state-max-vram-share-pct")
+            @Comment("Maximum percentage of shared compute VRAM budget usable by steady-state P2/P3 workloads ([10, 90], default 60).")
+            public int steadyStateMaxVramSharePct = 60;
+
+            @Setting("p2-max-dispatch-ms")
+            @Comment("Maximum per-micro-batch GPU dispatch target in milliseconds for P2 steady-state waves ([1, 10], default 2).")
+            public int p2MaxDispatchMs = 2;
+
+            @Setting("pacer-max-lend-pct")
+            @Comment("Maximum percentage of idle CHUNK_GEN_DISPATCH pacer budget lent to OFF_TICK_LCA_IO and PACKET_FLUSH ([0, 80], default 50).")
+            public int pacerMaxLendPct = 50;
+
+            @Setting("autosave-lca-pack-enabled")
+            @Comment("Enables batched GPU .lca Mode A autosave & background compaction packing on GPU-capable hosts (default true; zero-overhead no-op on CPU-only hosts).")
+            public boolean autosaveLcaPackEnabled = true;
+
+            @Setting("autosave-lca-pack-min-sections")
+            @Comment("Minimum dirty sections per flush required before GPU .lca packing activates (>= 1, default 16).")
+            public int autosaveLcaPackMinSections = 16;
+
+            @Setting("autosave-lca-pack-direct-slab")
+            @Comment("Routes both GPU and CPU Mode A packers directly into GoldLeafActivePinnedArena.ActiveSlab with zero heap LcaModeABlockSection copy (goldleaf-ADR-031).")
+            public boolean autosaveLcaPackDirectSlab = true;
+
+            @Setting("autosave-lca-pack-coalesce-disk-saves")
+            @Comment("Enables cross-chunk disk-save coalescing (<= 64 sections / <= 2 ms deadline) in AutosaveLcaModeAPackCoordinator; auto-bypassed on CPU-only hosts (goldleaf-ADR-031).")
+            public boolean autosaveLcaPackCoalesceDiskSaves = true;
+
+            @Setting("wire-unpack-gpu-enabled")
+            @Comment("Opt-in GPU batch wire unpack kernel (goldleaf:lca_mode_a_unpack_wire_batch) under P2_STEADY_STATE_IO_NET (default false until Gate 10 passes; goldleaf-ADR-031).")
+            public boolean wireUnpackGpuEnabled = false;
+
+            @Setting("wire-unpack-min-sections")
+            @Comment("Minimum queued sections to dispatch clean wire unpack onto a discrete GPU (>= 1, default 32; goldleaf-ADR-031).")
+            public int wireUnpackMinSections = 32;
+
+            @Setting("wire-unpack-igpu-min-sections")
+            @Comment("Minimum queued sections for host-staged wire unpack on unified-memory iGPUs/APUs (>= 1, default 8; goldleaf-ADR-031).")
+            public int wireUnpackIgpuMinSections = 8;
+
+            @Setting("anti-xray-enabled")
+            @Comment("Enables batched GPU off-tick Anti-Xray obfuscation (default false until Gate 10 proof).")
+            public boolean antiXrayEnabled = false;
+
+            @Setting("anti-xray-min-sections")
+            @Comment("Minimum sections per coalesced wave before GPU Anti-Xray activates (>= 1, default 16).")
+            public int antiXrayMinSections = 16;
+
+            @Setting("dynamic-light-enabled")
+            @Comment("Enables batched GPU bulk dynamic re-lighting waves (default false until Gate 10 proof).")
+            public boolean dynamicLightEnabled = false;
+
+            @Setting("dynamic-light-min-chunks")
+            @Comment("Minimum dirty chunks per wave before GPU dynamic re-lighting activates (>= 1, default 4).")
+            public int dynamicLightMinChunks = 4;
+
+            @Setting("mass-explosion-enabled")
+            @Comment("Enables coalesced GPU raycasting for spatially disjoint same-tick mass explosions (default false until Gate 10 proof).")
+            public boolean massExplosionEnabled = false;
+
+            @Setting("mass-explosion-min-batch")
+            @Comment("Minimum spatially disjoint same-tick explosions required before GPU raycasting activates (>= 1, default 4).")
+            public int massExplosionMinBatch = 4;
+
+            @Setting("tracker-broadphase-enabled")
+            @Comment("Enables crowded-hub GPU entity-tracker broad-phase sweeps (default false until Gate 10 proof).")
+            public boolean trackerBroadphaseEnabled = false;
+
+            @Setting("tracker-broadphase-min-pairs")
+            @Comment("Minimum entity-player pairs per region before GPU broad-phase activates (>= 1, default 10000).")
+            public int trackerBroadphaseMinPairs = 10000;
+        }
     }
 
     public static GoldLeafConfig defaults() {
@@ -602,6 +766,7 @@ public final class GoldLeafConfig {
                 dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
                 existing.close();
             }
+            registerOrResetNativeCpuAccelerator(configDirectory, loaded);
             return;
         }
         if (!dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.isAvailable()) {
@@ -615,6 +780,7 @@ public final class GoldLeafConfig {
             LOGGER.warn(
                 "[GoldLeaf-OpenCL] worldgen.opencl-gpu-enabled is true, but no usable OpenCL GPU device was found; falling back to CPU."
             );
+            registerOrResetNativeCpuAccelerator(configDirectory, loaded);
             return;
         }
         final Path cacheDir = configDirectory.toAbsolutePath().normalize().getParent() != null
@@ -631,9 +797,13 @@ public final class GoldLeafConfig {
             && desiredKey.equals(activeOpenClKey)) {
             return;
         }
-        if (current instanceof dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator existing) {
+        if (current instanceof AutoCloseable existing) {
             dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
-            existing.close();
+            try {
+                existing.close();
+            } catch (final Exception ex) {
+                LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous TerrainGenerationAccelerator", ex);
+            }
         }
         final dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator accel =
             new dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator(cacheDir);
@@ -646,6 +816,37 @@ public final class GoldLeafConfig {
             loaded.worldgen.waveMaxSize,
             loaded.worldgen.waveFlushDeadlineMs,
             cacheDir
+        );
+    }
+
+    private static void registerOrResetNativeCpuAccelerator(final Path configDirectory, final GoldLeafConfig loaded) {
+        final dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator current =
+            dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.get();
+        final boolean wantNativeCpu = loaded.worldgen.nativeCpuEnabled
+            && !dev.leafcraft.goldleaf.worldgen.NativeCpuWorldgenBridge.isDisabledByProperty()
+            && (dev.leafcraft.goldleaf.worldgen.NativeCpuWorldgenBridge.isAvailable()
+                || loaded.worldgen.nativeCpuAotCompile);
+        if (!wantNativeCpu) {
+            if (current instanceof dev.leafcraft.goldleaf.worldgen.NativeCpuTerrainAccelerator existing) {
+                dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
+                existing.close();
+            }
+            return;
+        }
+        if (current instanceof dev.leafcraft.goldleaf.worldgen.NativeCpuTerrainAccelerator) {
+            return;
+        }
+        final Path nativeCacheDir = configDirectory.toAbsolutePath().normalize().getParent() != null
+            ? configDirectory.toAbsolutePath().normalize().getParent().resolve("cache").resolve("goldleaf-native-cpu")
+            : configDirectory.resolve("cache").resolve("goldleaf-native-cpu");
+        final dev.leafcraft.goldleaf.worldgen.NativeCpuTerrainAccelerator cpuAccel =
+            new dev.leafcraft.goldleaf.worldgen.NativeCpuTerrainAccelerator(nativeCacheDir);
+        dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.register(cpuAccel);
+        LOGGER.info(
+            "[GoldLeaf-NativeCPU] Registered Tier 1 Native CPU C11/SIMD TerrainGenerationAccelerator (parityMode={}, aotDatapacks={}, cacheDir={})",
+            loaded.worldgen.parityMode,
+            loaded.worldgen.nativeCpuAotCompile,
+            nativeCacheDir
         );
     }
 
@@ -716,6 +917,9 @@ public final class GoldLeafConfig {
         }
         if (this.compute == null) {
             this.compute = new Compute();
+        }
+        if (this.nativeAccel == null) {
+            this.nativeAccel = new NativeAccel();
         }
         if (this.compute.customKernelAllowlist == null) {
             this.compute.customKernelAllowlist = new java.util.ArrayList<>();
@@ -816,6 +1020,36 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml worldgen.apply-pool-threads must be in [0, 64], got "
                     + this.worldgen.applyPoolThreads
+            );
+        }
+        if (this.worldgen.gpuMinWaveSize < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.gpu-min-wave-size must be >= 1, got "
+                    + this.worldgen.gpuMinWaveSize
+            );
+        }
+        if (this.worldgen.igpuMinWaveSize < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.igpu-min-wave-size must be >= 1, got "
+                    + this.worldgen.igpuMinWaveSize
+            );
+        }
+        if (this.worldgen.nativeCpuAotTimeoutSec < 5 || this.worldgen.nativeCpuAotTimeoutSec > 120) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.native-cpu-aot-timeout-sec must be in [5, 120], got "
+                    + this.worldgen.nativeCpuAotTimeoutSec
+            );
+        }
+        if (this.worldgen.nativeCpuAotMaxMemMb < 128 || this.worldgen.nativeCpuAotMaxMemMb > 2048) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.native-cpu-aot-max-mem-mb must be in [128, 2048], got "
+                    + this.worldgen.nativeCpuAotMaxMemMb
+            );
+        }
+        if (this.worldgen.nativeCpuAotMaxLoadedLibs < 1 || this.worldgen.nativeCpuAotMaxLoadedLibs > 32) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.native-cpu-aot-max-loaded-libs must be in [1, 32], got "
+                    + this.worldgen.nativeCpuAotMaxLoadedLibs
             );
         }
         final DirectionalChunkPriority dcp = this.worldgen.directionalChunkPriority;
@@ -1022,6 +1256,81 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml compute.worker-threads must be in [1, 16], got "
                     + this.compute.workerThreads
+            );
+        }
+        if (this.compute.arbiter == null) {
+            this.compute.arbiter = new Compute.Arbiter();
+        }
+        if (this.compute.arbiter.worldgenQuietWindowMs < 50) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.worldgen-quiet-window-ms must be >= 50, got "
+                    + this.compute.arbiter.worldgenQuietWindowMs
+            );
+        }
+        if (this.compute.arbiter.steadyStateMaxVramSharePct < 10 || this.compute.arbiter.steadyStateMaxVramSharePct > 90) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.steady-state-max-vram-share-pct must be in [10, 90], got "
+                    + this.compute.arbiter.steadyStateMaxVramSharePct
+            );
+        }
+        if (this.compute.arbiter.p2MaxDispatchMs < 1 || this.compute.arbiter.p2MaxDispatchMs > 10) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.p2-max-dispatch-ms must be in [1, 10], got "
+                    + this.compute.arbiter.p2MaxDispatchMs
+            );
+        }
+        if (this.compute.arbiter.pacerMaxLendPct < 0 || this.compute.arbiter.pacerMaxLendPct > 80) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.pacer-max-lend-pct must be in [0, 80], got "
+                    + this.compute.arbiter.pacerMaxLendPct
+            );
+        }
+        if (this.compute.arbiter.autosaveLcaPackMinSections < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.autosave-lca-pack-min-sections must be >= 1, got "
+                    + this.compute.arbiter.autosaveLcaPackMinSections
+            );
+        }
+        if (this.compute.arbiter.wireUnpackMinSections < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.wire-unpack-min-sections must be >= 1, got "
+                    + this.compute.arbiter.wireUnpackMinSections
+            );
+        }
+        if (this.compute.arbiter.wireUnpackIgpuMinSections < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.wire-unpack-igpu-min-sections must be >= 1, got "
+                    + this.compute.arbiter.wireUnpackIgpuMinSections
+            );
+        }
+        if (this.compute.arbiter.antiXrayMinSections < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.anti-xray-min-sections must be >= 1, got "
+                    + this.compute.arbiter.antiXrayMinSections
+            );
+        }
+        if (this.compute.arbiter.dynamicLightMinChunks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.dynamic-light-min-chunks must be >= 1, got "
+                    + this.compute.arbiter.dynamicLightMinChunks
+            );
+        }
+        if (this.compute.arbiter.massExplosionMinBatch < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.mass-explosion-min-batch must be >= 1, got "
+                    + this.compute.arbiter.massExplosionMinBatch
+            );
+        }
+        if (this.compute.arbiter.trackerBroadphaseMinPairs < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml compute.arbiter.tracker-broadphase-min-pairs must be >= 1, got "
+                    + this.compute.arbiter.trackerBroadphaseMinPairs
+            );
+        }
+        if (this.nativeAccel.offheapSlabMaxMb < 4 || this.nativeAccel.offheapSlabMaxMb > 512) {
+            throw new ConfigurateException(
+                "goldleaf.yml native-accel.offheap-slab-max-mb must be in [4, 512], got "
+                    + this.nativeAccel.offheapSlabMaxMb
             );
         }
         this.configVersion = CURRENT_VERSION;

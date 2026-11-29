@@ -32,6 +32,12 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-024](goldleaf-ADR-024-datapack-worldgen-ast-coverage-and-parity-contract.md) | Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract | Accepted (Implemented) |
 | [goldleaf-ADR-025](goldleaf-ADR-025-minecraft-26-4-forward-port-architecture.md) | Minecraft 26.4 Forward-Port Architecture (Per-Block Biomes, Worldgen GPU Pipeline, and Lifecycle Patches) | Accepted (Storage SDK Implemented; Server Rebase Pending Upstream) |
 | [goldleaf-ADR-026](goldleaf-ADR-026-worldgen-gpu-pipelining-priming-and-inline-continuation.md) | Worldgen GPU Pipelining, `STRUCTURE_REFERENCES` Biome Priming, and Inline Terrain Continuation | Accepted (Implemented) |
+| [goldleaf-ADR-027](goldleaf-ADR-027-steady-state-gpu-cpu-workload-arbiter-and-non-worldgen-offload.md) | Unified Steady-State GPU/CPU Workload Arbiter and Non-Worldgen Offload Routing | Proposed |
+| [goldleaf-ADR-028](goldleaf-ADR-028-native-c11-simd-accelerator-boundary-via-jdk25-ffm.md) | Native C11 / SIMD Accelerator Boundary (`libgoldleaf_native`) via JDK 25 FFM | Proposed |
+| [goldleaf-ADR-029](goldleaf-ADR-029-ir-generated-native-cpu-worldgen-and-heterogeneous-accelerator-roadmap.md) | IR-Generated Native CPU Worldgen Backend (C11/SIMD & ISPC) and Heterogeneous Accelerator Roadmap | Proposed |
+| [goldleaf-ADR-030](goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md) | True Zero-Copy GPU DMA and Symmetric Disk-to-Active-Memory `.lca` Activation (ICD v3) | Accepted |
+| [goldleaf-ADR-031](goldleaf-ADR-031-bidirectional-cpu-gpu-section-codec-and-unified-ram-disk-sinks.md) | Bidirectional CPU/GPU `.lca` Mode A Section Codec and Unified RAM/Disk Sinks | Accepted (Stages A & B Implemented; Stages C & D Deferred) |
+| [goldleaf-ADR-032](goldleaf-ADR-032-vram-before-dma-tiered-section-residency-and-compute-chaining.md) | VRAM-Before-DMA Tiered Section Residency and Multi-Consumer Compute Chaining | Proposed |
 
 ## Template
 

@@ -184,8 +184,10 @@ public final class NetworkBootstrapRegistrar {
                     return true;
                 }
                 final OffTickChunkPacketController offTickController = OffTickChunkPacketController.get();
+                final GoldLeafConfig.Network netCfg = GoldLeafConfig.get().network;
                 return offTickController != null
-                    && GoldLeafConfig.get().network.antiXrayOffTickEncoding
+                    && ((!shouldModify && netCfg.offTickChunkPacketEncoding)
+                        || (shouldModify && netCfg.antiXrayOffTickEncoding))
                     && offTickController.trySendOffTick(connection, level, chunk, shouldModify);
             }
 
