@@ -5,10 +5,13 @@ import ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser;
 import ca.spottedleaf.moonrise.spi.ChunkResidencySpi;
 import ca.spottedleaf.moonrise.spi.DirectSectionSerializationSpi;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.sharding.GoldLeafShardLeaseTable;
 import io.github.dailystruggle.anvil.LcaDecodedChunkMeta;
 import io.github.dailystruggle.anvil.LcaRegionFileStorage;
 import io.github.dailystruggle.anvil.LcaRegionReader;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
+import io.papermc.paper.threadedregions.TickRegions;
+import io.papermc.paper.threadedregions.spi.RegionShardFence;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -19,6 +22,7 @@ import java.nio.file.Path;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import net.minecraft.SharedConstants;
@@ -52,8 +56,10 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     private final boolean isRegionVoxelStorage;
     private final AtomicLong directCoWWriteBypasses = new AtomicLong();
     private final AtomicLong postWriteResidencyReadBacks = new AtomicLong();
+    private final LongAdder fencedRemoteWritesSkipped = new LongAdder();
     private final Object prioritizedDictSyncLock = new Object();
     private final AtomicInteger lastBoundPrioritizedDictVersion = new AtomicInteger(-1);
+    private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public LcaRegionStorageProvider(final Path folder, final LcaRegionFileStorage storage) {
         this(folder, storage, inferWorldId(folder), LcaRegionFileStorage.inferStorageKindFromPath(folder) == 0);
@@ -161,6 +167,69 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         return this.postWriteResidencyReadBacks.get();
     }
 
+    public long fencedRemoteWritesSkipped() {
+        return this.fencedRemoteWritesSkipped.sum();
+    }
+
+    public String storageCategory() {
+        final Path name = this.folder.getFileName();
+        return name != null ? name.toString() : "region";
+    }
+
+    private Path regionFilePath(final int chunkX, final int chunkZ) {
+        return this.folder.resolve("r." + (chunkX >> 5) + "." + (chunkZ >> 5) + ".lca");
+    }
+
+    private boolean isRemotelyLeasedForWriteFence(final int chunkX, final int chunkZ) {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.sharding == null || !cfg.sharding.enabled
+            || cfg.sharding.storage == null || !cfg.sharding.storage.enforceLeaseWriteFence) {
+            return false;
+        }
+        final RegionShardFence fence = RegionShardFence.get();
+        if (fence == null) {
+            return false;
+        }
+        final int rawShift = TickRegions.getRegionChunkShift();
+        final int sectionShift = rawShift >= 31 ? 4 : rawShift;
+        final int sectionX = chunkX >> sectionShift;
+        final int sectionZ = chunkZ >> sectionShift;
+        if (fence instanceof GoldLeafShardLeaseTable table) {
+            return table.resolveRemoteShardIdForWorld(this.worldId, sectionX, sectionZ) != null;
+        }
+        return fence.isRemoteLeasedSection(null, sectionX, sectionZ);
+    }
+
+    private void notifyDirtyRegionForColdSync(final int chunkX, final int chunkZ) {
+        final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
+        if (coordinator == null) {
+            return;
+        }
+        coordinator.markDirtyRegion(
+            this.worldId,
+            storageCategory(),
+            chunkX >> 5,
+            chunkZ >> 5,
+            regionFilePath(chunkX, chunkZ),
+            this
+        );
+    }
+
+    private void hydrateFromColdStoreIfMissing(final int chunkX, final int chunkZ) throws IOException {
+        final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
+        if (coordinator == null || isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            return;
+        }
+        coordinator.hydrateIfMissingLocally(
+            this.worldId,
+            storageCategory(),
+            chunkX >> 5,
+            chunkZ >> 5,
+            regionFilePath(chunkX, chunkZ),
+            this
+        );
+    }
+
     public Path folder() {
         return this.folder;
     }
@@ -181,6 +250,21 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final int chunkZ,
         final @Nullable CompoundTag compound
     ) throws IOException {
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            if (compound != null
+                && compound.paper$getDirectLoadAttachment() instanceof LcaDirectSectionSerializer.DirectFreshLcaWritePayload freshPayload) {
+                freshPayload.releaseResources();
+            }
+            this.fencedRemoteWritesSkipped.increment();
+            return new MoonriseRegionFileIO.RegionDataController.WriteData(
+                compound,
+                MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
+                null,
+                ignoredRegionFile -> {
+                }
+            );
+        }
+
         if (compound == null) {
             return new MoonriseRegionFileIO.RegionDataController.WriteData(
                 null,
@@ -236,6 +320,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                             freshPayload.onFlushComplete()
                         );
                         this.directCoWWriteBypasses.incrementAndGet();
+                        notifyDirtyRegionForColdSync(chunkX, chunkZ);
                         if (!isFullStatus || !shouldPopulateResidencyOnIo()) {
                             LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
                         } else {
@@ -262,6 +347,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             null,
             ignoredRegionFile -> {
                 this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
+                notifyDirtyRegionForColdSync(chunkX, chunkZ);
                 if (!isFullStatus || !shouldPopulateResidencyOnIo()) {
                     // Never pin incomplete ProtoChunk frames into residency, and skip post-write disk
                     // read-back when native cold backing is active with zero connected LCA_NET_V1 clients.
@@ -292,6 +378,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final int chunkX,
         final int chunkZ
     ) throws IOException {
+        hydrateFromColdStoreIfMissing(chunkX, chunkZ);
         if (isNativeColdBackingReadEligible()) {
             final LcaRegionReader.DirectOffHeapChunkView directOffHeapView =
                 this.storage.readDirectOffHeapChunkView(
@@ -468,6 +555,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
 
     @Override
     public @Nullable CompoundTag read(final int chunkX, final int chunkZ) throws IOException {
+        hydrateFromColdStoreIfMissing(chunkX, chunkZ);
         try (DataInputStream input = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
             if (input == null) {
                 return null;
@@ -680,6 +768,14 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         if (SharedConstants.DEBUG_DONT_SAVE_WORLD) {
             return;
         }
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            if (compound != null
+                && compound.paper$getDirectLoadAttachment() instanceof LcaDirectSectionSerializer.DirectFreshLcaWritePayload freshPayload) {
+                freshPayload.releaseResources();
+            }
+            this.fencedRemoteWritesSkipped.increment();
+            return;
+        }
         if (compound == null) {
             this.storage.removeChunk(chunkX, chunkZ);
             LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
@@ -718,6 +814,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                     freshPayload.onFlushComplete()
                 );
                 this.directCoWWriteBypasses.incrementAndGet();
+                notifyDirtyRegionForColdSync(chunkX, chunkZ);
                 if (!isFullChunkStatus(freshPayload.statusName()) || !shouldPopulateResidencyOnIo()) {
                     LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
                 } else {
@@ -735,6 +832,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         }
         final byte[] nbtBytes = rawOut.toByteArray();
         this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
+        notifyDirtyRegionForColdSync(chunkX, chunkZ);
         installOrEvictColdFrameForStatus(chunkX, chunkZ, compound);
     }
 
@@ -812,6 +910,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final int chunkZ,
         final Function<String, Integer> runtimeStateLookup
     ) throws IOException {
+        hydrateFromColdStoreIfMissing(chunkX, chunkZ);
         return this.storage.readRawChunkFrame(chunkX, chunkZ, runtimeStateLookup);
     }
 
@@ -824,7 +923,11 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final IntFunction<int[]> dirtySectionVoxels,
         final byte @Nullable [] updatedResidualNbtOrNull
     ) throws IOException {
-        return this.storage.commitAndGetSplicedChunkFrameCoW(
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            this.fencedRemoteWritesSkipped.increment();
+            return null;
+        }
+        final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
             chunkX,
             chunkZ,
             coldChunkFrame,
@@ -832,6 +935,10 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             dirtySectionVoxels,
             updatedResidualNbtOrNull
         );
+        if (result != null) {
+            notifyDirtyRegionForColdSync(chunkX, chunkZ);
+        }
+        return result;
     }
 
     public byte @Nullable [] commitAndGetSplicedChunkFrameCoW(
@@ -844,7 +951,11 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final @Nullable IntFunction<byte[]> updatedSectionBlockLight,
         final byte @Nullable [] updatedResidualNbtOrNull
     ) throws IOException {
-        return this.storage.commitAndGetSplicedChunkFrameCoW(
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            this.fencedRemoteWritesSkipped.increment();
+            return null;
+        }
+        final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
             chunkX,
             chunkZ,
             coldChunkFrame,
@@ -854,10 +965,19 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             updatedSectionBlockLight,
             updatedResidualNbtOrNull
         );
+        if (result != null) {
+            notifyDirtyRegionForColdSync(chunkX, chunkZ);
+        }
+        return result;
+    }
+
+    public boolean isClosed() {
+        return this.closed.get();
     }
 
     @Override
     public void close() throws IOException {
+        this.closed.set(true);
         if (this.isRegionVoxelStorage) {
             LcaResidencyManager.global().unregisterStorageProvider(this.worldId, this);
         }

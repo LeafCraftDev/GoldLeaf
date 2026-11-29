@@ -1,5 +1,6 @@
 package io.papermc.paper.threadedregions.spi;
 
+import java.util.Objects;
 import java.util.UUID;
 import net.minecraft.server.level.ServerLevel;
 import org.jspecify.annotations.Nullable;
@@ -12,6 +13,17 @@ import org.jspecify.annotations.Nullable;
  * proxy switching without patching Folia's core regionizer.</p>
  */
 public interface RegionMigrationHook {
+
+    /**
+     * Target world and chunk coordinates announced by a peer shard in an inbound {@code 0x14}
+     * player handoff frame so {@code PrepareSpawnTask} spawns the incoming player in the intended
+     * local section rather than stale {@code playerdata}.
+     */
+    record PendingPlayerHandoff(String worldId, int targetChunkX, int targetChunkZ) {
+        public PendingPlayerHandoff {
+            Objects.requireNonNull(worldId, "worldId");
+        }
+    }
 
     default void onPreMerge(final @Nullable ServerLevel world, final long fromRegionId, final long intoRegionId) {
     }
@@ -42,6 +54,47 @@ public interface RegionMigrationHook {
         final int targetChunkX,
         final int targetChunkZ
     ) {
+    }
+
+    /**
+     * Atomically consumes and returns any pending inbound cross-shard handoff target for
+     * {@code playerId}, or {@code null} if none is pending or the entry has expired.
+     *
+     * @param playerId joining player UUID
+     * @return pending handoff target coordinates, or {@code null}
+     */
+    default @Nullable PendingPlayerHandoff consumePendingPlayerHandoff(final UUID playerId) {
+        return null;
+    }
+
+    /**
+     * Returns {@code true} if the active migration hook wants {@code ServerPlayer} to serialize
+     * an inline gzipped player NBT snapshot prior to {@link #onProxyPlayerSwitchRequest}
+     * ({@code goldleaf-ADR-034}).
+     */
+    default boolean wantsInlinePlayerStateSnapshot(final UUID playerId) {
+        return false;
+    }
+
+    /**
+     * Delivers an inline gzipped player NBT snapshot captured immediately before cross-shard
+     * handoff so inventory, health, XP, enderchest, and position transfer atomically to
+     * {@code targetShardId} ({@code goldleaf-ADR-034}).
+     */
+    default void onPlayerStateSnapshotReady(
+        final @Nullable ServerLevel world,
+        final UUID playerId,
+        final String targetShardId,
+        final byte[] compressedNbt
+    ) {
+    }
+
+    /**
+     * Atomically consumes and returns any pending inbound gzipped player NBT snapshot for
+     * {@code playerId}, or {@code null} if none is pending or expired ({@code goldleaf-ADR-034}).
+     */
+    default byte @Nullable [] consumePendingPlayerState(final UUID playerId) {
+        return null;
     }
 
     static @Nullable RegionMigrationHook get() {

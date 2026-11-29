@@ -125,6 +125,38 @@ public final class GoldLeafConfig {
         @Setting("forward-cross-seam-ticks")
         @Comment("Forwards scheduled block/fluid ticks targeting remotely leased sections over the LSHD peer mesh.")
         public boolean forwardCrossSeamTicks = true;
+
+        @Setting("storage")
+        @Comment("Disaggregated sharded storage settings: lease-gated .lca writes, async cold origin store, LRU local NVMe eviction, and inline player-state handoff (goldleaf-ADR-034).")
+        public Storage storage = new Storage();
+
+        @ConfigSerializable
+        public static final class Storage {
+
+            @Setting("enforce-lease-write-fence")
+            @Comment("When sharding is enabled, refuses local .lca disk writes for chunks in remotely leased sections so halo chunks never amplify local disk or SSD TBW (default true).")
+            public boolean enforceLeaseWriteFence = true;
+
+            @Setting("cold-store-dir")
+            @Comment("Optional shared POSIX/NFS/CephFS/local directory backing the cold durable .lca origin store (blank disables cold store).")
+            public String coldStoreDir = "";
+
+            @Setting("local-nvme-cache-max-mb")
+            @Comment("Maximum local NVMe .lca cache size in MiB before fail-closed LRU eviction removes closed, unowned, cold-synced regions (0 = unlimited).")
+            public long localNvmeCacheMaxMb = 0L;
+
+            @Setting("cold-sync-interval-sec")
+            @Comment("Background off-tick interval in seconds for flushing dirty .lca regions to the cold store and running LRU eviction (must be >= 5).")
+            public int coldSyncIntervalSec = 60;
+
+            @Setting("inline-player-state-handoff")
+            @Comment("Transfers compressed player NBT snapshots inline over LSHD 0x15 during cross-shard handoffs so inventory and position carry over atomically (default true).")
+            public boolean inlinePlayerStateHandoff = true;
+
+            @Setting("shared-playerdata-dir")
+            @Comment("Optional shared POSIX/NFS directory for authoritative playerdata/<uuid>.dat across shards (blank uses each server's local world/playerdata).")
+            public String sharedPlayerdataDir = "";
+        }
     }
 
     @ConfigSerializable
@@ -1675,6 +1707,27 @@ public final class GoldLeafConfig {
                     "goldleaf.yml sharding.peers[" + entry.getKey() + "] must be host:port, got " + entry.getValue()
                 );
             }
+        }
+        if (this.sharding.storage == null) {
+            this.sharding.storage = new Sharding.Storage();
+        }
+        if (this.sharding.storage.localNvmeCacheMaxMb < 0L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.local-nvme-cache-max-mb must be >= 0, got "
+                    + this.sharding.storage.localNvmeCacheMaxMb
+            );
+        }
+        if (this.sharding.storage.coldSyncIntervalSec < 5) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.cold-sync-interval-sec must be >= 5, got "
+                    + this.sharding.storage.coldSyncIntervalSec
+            );
+        }
+        if (this.sharding.storage.coldStoreDir == null) {
+            this.sharding.storage.coldStoreDir = "";
+        }
+        if (this.sharding.storage.sharedPlayerdataDir == null) {
+            this.sharding.storage.sharedPlayerdataDir = "";
         }
         this.configVersion = CURRENT_VERSION;
     }

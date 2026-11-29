@@ -347,4 +347,61 @@ class GoldLeafShardEngineTest {
         assertNull(DirtyVoxelHaloSink.get());
         assertNull(RegionShardArbitrator.get());
     }
+
+    @Test
+    void inboundPlayerHandoffBufferedForLocalShardWithTtlAndSingleConsume() {
+        final AtomicLong clock = new AtomicLong(10_000L);
+        final GoldLeafShardLeaseTable leaseTable = new GoldLeafShardLeaseTable("shard-a", clock::get);
+        final GoldLeafShardPeerTransport transport = GoldLeafShardPeerTransport.createLoopback(
+            "shard-a",
+            Set.of("shard-b"),
+            (target, bytes) -> {
+            }
+        );
+        try (
+            GoldLeafShardEngine engine = new GoldLeafShardEngine(
+                shardingConfig("shard-a"),
+                leaseTable,
+                transport,
+                new LcaResidencyManager(64),
+                clock::get
+            )
+        ) {
+            final UUID playerId = UUID.randomUUID();
+            final UUID otherPlayerId = UUID.randomUUID();
+
+            // Handoff addressed to another shard must be ignored by shard-a
+            engine.onInboundFrame(
+                "shard-b",
+                GoldLeafShardPeerTransport.encodePlayerHandoff(
+                    new GoldLeafShardPeerTransport.PlayerHandoff("minecraft:overworld", otherPlayerId, "shard-b", "shard-c", 5, 6)
+                )
+            );
+            assertNull(engine.consumePendingPlayerHandoff(otherPlayerId));
+
+            // Handoff addressed to shard-a is stored and consumed once
+            engine.onInboundFrame(
+                "shard-b",
+                GoldLeafShardPeerTransport.encodePlayerHandoff(
+                    new GoldLeafShardPeerTransport.PlayerHandoff("minecraft:overworld", playerId, "shard-b", "shard-a", 33, -4)
+                )
+            );
+            final var consumed = engine.consumePendingPlayerHandoff(playerId);
+            assertNotNull(consumed);
+            assertEquals("minecraft:overworld", consumed.worldId());
+            assertEquals(33, consumed.targetChunkX());
+            assertEquals(-4, consumed.targetChunkZ());
+            assertNull(engine.consumePendingPlayerHandoff(playerId), "Pending handoff must be consumed atomically");
+
+            // Expired handoff must return null
+            engine.onInboundFrame(
+                "shard-b",
+                GoldLeafShardPeerTransport.encodePlayerHandoff(
+                    new GoldLeafShardPeerTransport.PlayerHandoff("minecraft:overworld", playerId, "shard-b", "shard-a", 12, 8)
+                )
+            );
+            clock.addAndGet(30_000L);
+            assertNull(engine.consumePendingPlayerHandoff(playerId), "Expired pending handoff must not be returned");
+        }
+    }
 }

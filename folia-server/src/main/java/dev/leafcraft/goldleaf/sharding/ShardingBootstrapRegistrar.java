@@ -2,13 +2,17 @@ package dev.leafcraft.goldleaf.sharding;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient;
+import dev.leafcraft.goldleaf.storage.FileSystemColdRegionBlobStore;
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
+import dev.leafcraft.goldleaf.storage.ShardedColdStorageCoordinator;
 import dev.leafcraft.goldleaf.storage.StorageBootstrapRegistrar;
 import io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink;
 import io.papermc.paper.threadedregions.spi.RegionMigrationHook;
 import io.papermc.paper.threadedregions.spi.RegionShardArbitrator;
 import io.papermc.paper.threadedregions.spi.RegionShardFence;
 import java.io.IOException;
+import java.nio.file.Path;
+import net.minecraft.world.level.storage.PlayerDataStorage;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,6 +32,7 @@ public final class ShardingBootstrapRegistrar {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ShardingBootstrapRegistrar.class);
     private static volatile @Nullable GoldLeafShardEngine activeEngine;
+    private static volatile @Nullable ShardedColdStorageCoordinator activeColdStorage;
 
     private ShardingBootstrapRegistrar() {
     }
@@ -39,6 +44,12 @@ public final class ShardingBootstrapRegistrar {
             previous.close();
             activeEngine = null;
         }
+        final ShardedColdStorageCoordinator previousCold = activeColdStorage;
+        if (previousCold != null) {
+            previousCold.close();
+            activeColdStorage = null;
+        }
+        PlayerDataStorage.setSharedPlayerDirOverride(null);
         if (config == null || config.sharding == null || !config.sharding.enabled) {
             return;
         }
@@ -68,6 +79,29 @@ public final class ShardingBootstrapRegistrar {
             if (StorageBootstrapRegistrar.getRemoteShardRpcClient() instanceof LshdRemoteShardRpcClient rpcClient) {
                 engine.attachRpcClient(rpcClient);
             }
+            if (config.sharding.storage != null) {
+                if (config.sharding.storage.coldStoreDir != null && !config.sharding.storage.coldStoreDir.isBlank()) {
+                    final FileSystemColdRegionBlobStore coldStore = new FileSystemColdRegionBlobStore(
+                        Path.of(config.sharding.storage.coldStoreDir)
+                    );
+                    final long maxBytes = config.sharding.storage.localNvmeCacheMaxMb > 0L
+                        ? config.sharding.storage.localNvmeCacheMaxMb * 1024L * 1024L
+                        : 0L;
+                    final ShardedColdStorageCoordinator coordinator = new ShardedColdStorageCoordinator(
+                        coldStore,
+                        leaseTable,
+                        maxBytes,
+                        config.sharding.storage.coldSyncIntervalSec,
+                        true
+                    );
+                    activeColdStorage = coordinator;
+                    ShardedColdStorageCoordinator.setActive(coordinator);
+                }
+                if (config.sharding.storage.sharedPlayerdataDir != null
+                    && !config.sharding.storage.sharedPlayerdataDir.isBlank()) {
+                    PlayerDataStorage.setSharedPlayerDirOverride(Path.of(config.sharding.storage.sharedPlayerdataDir));
+                }
+            }
             LOGGER.info(
                 "[GoldLeaf-Shard] Native sharding engine enabled (nodeId='{}', udp={}:{}, peers={})",
                 config.sharding.nodeId,
@@ -93,6 +127,12 @@ public final class ShardingBootstrapRegistrar {
             previous.close();
             activeEngine = null;
         }
+        final ShardedColdStorageCoordinator previousCold = activeColdStorage;
+        if (previousCold != null) {
+            previousCold.close();
+            activeColdStorage = null;
+        }
+        PlayerDataStorage.setSharedPlayerDirOverride(null);
     }
 
     public static @Nullable GoldLeafShardEngine getActiveEngine() {

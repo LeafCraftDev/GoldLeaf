@@ -253,6 +253,50 @@ class RegionShardSeamsTest {
     }
 
     @Test
+    void liftingShardFenceMergesPreviouslyFencedRegionsOnAddChunk() {
+        RegionShardFence.register((world, sx, sz, nx, nz) -> (sx <= 0 && nx >= 1) || (sx >= 1 && nx <= 0));
+
+        final ThreadedRegionizer<DummyRegionData, DummySectionData> regionizer = createRegionizer();
+        regionizer.addChunk(0, 0);
+        regionizer.addChunk(16, 0);
+        final var rLeft = regionizer.getRegionAtUnsynchronised(0, 0);
+        final var rRight = regionizer.getRegionAtUnsynchronised(16, 0);
+        assertNotSame(rLeft, rRight, "Fenced sections must start in separate regions");
+
+        // Empty section (1, 0) while keeping it in this.sections (prior to dead-section removal), then lift fence
+        regionizer.removeChunk(16, 0);
+        RegionShardFence.resetDefault();
+
+        // Re-adding chunk (16, 0) to existing section (1, 0) must merge rRight with adjacent unfenced rLeft
+        regionizer.addChunk(16, 0);
+        final var mergedLeft = regionizer.getRegionAtUnsynchronised(0, 0);
+        final var mergedRight = regionizer.getRegionAtUnsynchronised(16, 0);
+        assertSame(mergedLeft, mergedRight, "Lifting a RegionShardFence must allow adjacent existing sections to merge on addChunk");
+        assertTrue(mergedRight.tryMarkTicking(() -> false), "Merged region must remain active/tickable");
+        mergedRight.markNotTicking();
+    }
+
+    @Test
+    void transientRegionReactivatedWhenAllPendingMergesResolveInAddChunk() {
+        final ThreadedRegionizer<DummyRegionData, DummySectionData> regionizer = createRegionizer();
+        regionizer.addChunk(0, 0);
+        final var r0 = regionizer.getRegionAtUnsynchronised(0, 0);
+        // Mark r0 ticking so a nearby addChunk creates a transient region waiting on r0
+        assertTrue(r0.tryMarkTicking(() -> false));
+        regionizer.addChunk(32, 0); // section (2, 0) is within searchRadius=2 of (0, 0) -> STATE_TRANSIENT
+        final var rTransient = regionizer.getRegionAtUnsynchronised(32, 0);
+        assertNotSame(r0, rTransient);
+        assertFalse(rTransient.tryMarkTicking(() -> false), "Region waiting on ticking neighbour must be transient");
+
+        // Release r0 (merges rTransient into r0), then test another transient merge followed by addChunk on an empty section
+        r0.markNotTicking();
+        final var merged = regionizer.getRegionAtUnsynchronised(32, 0);
+        assertSame(regionizer.getRegionAtUnsynchronised(0, 0), merged);
+        assertTrue(merged.tryMarkTicking(() -> false), "Merged region must be active/tickable");
+        merged.markNotTicking();
+    }
+
+    @Test
     void dirtyVoxelHaloBufferPreservedAcrossRegionMergeAndSplit() {
         final List<Long> flushedChunkKeys = new ArrayList<>();
         DirtyVoxelHaloSink.register(new DirtyVoxelHaloSink() {
@@ -311,5 +355,56 @@ class RegionShardSeamsTest {
         flushedChunkKeys.clear();
         splitRight.flushDirtyVoxelHalo(102L);
         assertEquals(List.of(CoordinateUtils.getChunkKey(16, 0)), flushedChunkKeys);
+    }
+
+    @Test
+    void iterateTickingChunksFasterSurvivesMidTickChunkRemovalWithoutNpe() throws Exception {
+        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.level.chunk.LevelChunk> entityTickingChunks =
+            new ca.spottedleaf.moonrise.common.list.ReferenceList<>(new net.minecraft.world.level.chunk.LevelChunk[0]);
+        final net.minecraft.world.level.chunk.LevelChunk chunkA = Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
+        final net.minecraft.world.level.chunk.LevelChunk chunkB = Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
+        entityTickingChunks.add(chunkA);
+        entityTickingChunks.add(chunkB);
+
+        final RegionizedWorldData worldData = Mockito.mock(RegionizedWorldData.class);
+        Mockito.when(worldData.getEntityTickingChunks()).thenReturn(entityTickingChunks);
+
+        final net.minecraft.server.MinecraftServer server = Mockito.mock(net.minecraft.server.MinecraftServer.class);
+        Mockito.doAnswer(inv -> {
+            entityTickingChunks.remove(chunkB);
+            return null;
+        }).when((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer) server).moonrise$executeMidTickTasks();
+
+        final net.minecraft.world.level.gamerules.GameRules gameRules = Mockito.mock(net.minecraft.world.level.gamerules.GameRules.class);
+        Mockito.when(gameRules.get(net.minecraft.world.level.gamerules.GameRules.RANDOM_TICK_SPEED)).thenReturn(3);
+
+        final ServerLevel level = Mockito.mock(ServerLevel.class);
+        Mockito.when(level.getGameRules()).thenReturn(gameRules);
+        Mockito.when(level.getCurrentWorldData()).thenReturn(worldData);
+        Mockito.when(level.getServer()).thenReturn(server);
+
+        final List<net.minecraft.world.level.chunk.LevelChunk> ticked = new ArrayList<>();
+        Mockito.doAnswer(inv -> {
+            final net.minecraft.world.level.chunk.LevelChunk arg = inv.getArgument(0);
+            if (arg == null) {
+                throw new NullPointerException("Cannot invoke \"LevelChunk.getPos()\" because \"chunk\" is null");
+            }
+            ticked.add(arg);
+            return null;
+        }).when(level).tickChunk(Mockito.any(), Mockito.anyInt());
+
+        final net.minecraft.server.level.ServerChunkCache cache = Mockito.mock(
+            net.minecraft.server.level.ServerChunkCache.class,
+            Mockito.CALLS_REAL_METHODS
+        );
+        final java.lang.reflect.Field levelField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("level");
+        levelField.setAccessible(true);
+        levelField.set(cache, level);
+
+        final java.lang.reflect.Method iterate = net.minecraft.server.level.ServerChunkCache.class.getDeclaredMethod("iterateTickingChunksFaster");
+        iterate.setAccessible(true);
+        iterate.invoke(cache);
+
+        assertEquals(List.of(chunkA), ticked, "Mid-tick removal must stop iteration cleanly without passing null to tickChunk");
     }
 }

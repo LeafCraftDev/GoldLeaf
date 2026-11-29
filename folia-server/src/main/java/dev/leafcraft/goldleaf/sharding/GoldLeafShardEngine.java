@@ -5,6 +5,7 @@ import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient;
 import dev.leafcraft.goldleaf.storage.LcaChunkResidencyCache;
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
+import dev.leafcraft.goldleaf.storage.ShardedColdStorageCoordinator;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import io.papermc.paper.threadedregions.TickRegions;
 import io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink;
@@ -17,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import net.minecraft.core.BlockPos;
@@ -44,6 +46,55 @@ public final class GoldLeafShardEngine implements
     AutoCloseable {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(GoldLeafShardEngine.class);
+    private static final long PENDING_HANDOFF_TTL_MS = 30_000L;
+
+    private record StoredPendingHandoff(RegionMigrationHook.PendingPlayerHandoff target, long expiresAtMs) {
+    }
+
+    private record StoredPendingPlayerState(byte[] compressedNbt, long expiresAtMs) {
+    }
+
+    private static final class FragmentAssembly {
+        final byte[][] parts;
+        final long expiresAtMs;
+        int receivedCount;
+
+        FragmentAssembly(final int totalFragments, final long expiresAtMs) {
+            this.parts = new byte[totalFragments][];
+            this.expiresAtMs = expiresAtMs;
+        }
+
+        synchronized byte @Nullable [] accept(final int index, final byte[] bytes) {
+            if (index < 0 || index >= this.parts.length) {
+                return null;
+            }
+            if (this.parts[index] == null) {
+                this.parts[index] = bytes;
+                this.receivedCount++;
+            }
+            if (this.receivedCount < this.parts.length) {
+                return null;
+            }
+            int totalLen = 0;
+            for (final byte[] p : this.parts) {
+                totalLen += p.length;
+            }
+            final byte[] merged = new byte[totalLen];
+            int pos = 0;
+            for (final byte[] p : this.parts) {
+                System.arraycopy(p, 0, merged, pos, p.length);
+                pos += p.length;
+            }
+            return merged;
+        }
+    }
+
+    private record OutboundPlayerStateTransfer(
+        String targetShardId,
+        java.util.List<byte[]> encodedFragments,
+        long expiresAtMs
+    ) {
+    }
 
     private final GoldLeafConfig.Sharding config;
     private final GoldLeafShardLeaseTable leaseTable;
@@ -51,6 +102,11 @@ public final class GoldLeafShardEngine implements
     private final LcaResidencyManager residencyManager;
     private final LongSupplier clockMs;
     private final ConcurrentHashMap<UUID, Long> inFlightHandoffUntilMs = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, StoredPendingHandoff> pendingInboundHandoffs = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, StoredPendingPlayerState> pendingInboundPlayerStates = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, FragmentAssembly> inboundFragmentAssemblies = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, OutboundPlayerStateTransfer> unackedOutboundTransfers = new ConcurrentHashMap<>();
+    private final AtomicLong transferIdSeq = new AtomicLong(1L);
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private volatile @Nullable LshdRemoteShardRpcClient attachedRpcClient;
@@ -65,6 +121,10 @@ public final class GoldLeafShardEngine implements
     private final AtomicLong seamTicksForwarded = new AtomicLong();
     private final AtomicLong playerHandoffsEmitted = new AtomicLong();
     private final AtomicLong tier4ProbesServed = new AtomicLong();
+    private final LongAdder playerStateSnapshotsEmitted = new LongAdder();
+    private final LongAdder playerStateSnapshotsReceived = new LongAdder();
+    private final LongAdder playerStateAcksReceived = new LongAdder();
+    private final LongAdder oversizedPlayerStateSnapshotsSkipped = new LongAdder();
 
     public GoldLeafShardEngine(
         final GoldLeafConfig.Sharding config,
@@ -230,8 +290,156 @@ public final class GoldLeafShardEngine implements
             targetChunkX,
             targetChunkZ
         );
-        this.transport.sendFrame(targetShardId, GoldLeafShardPeerTransport.encodePlayerHandoff(handoff));
+        this.transport.broadcastFrame(GoldLeafShardPeerTransport.encodePlayerHandoff(handoff));
         this.playerHandoffsEmitted.incrementAndGet();
+    }
+
+    @Override
+    public void onRegionInactive(final @Nullable ServerLevel world, final long regionId) {
+        final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
+        if (coordinator != null) {
+            coordinator.requestAsyncFlush();
+        }
+    }
+
+    @Override
+    public void onRegionDestroy(final @Nullable ServerLevel world, final long regionId) {
+        final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
+        if (coordinator != null) {
+            coordinator.requestAsyncFlush();
+        }
+    }
+
+    @Override
+    public RegionMigrationHook.@Nullable PendingPlayerHandoff consumePendingPlayerHandoff(final UUID playerId) {
+        if (this.closed.get() || playerId == null) {
+            return null;
+        }
+        final StoredPendingHandoff entry = this.pendingInboundHandoffs.remove(playerId);
+        if (entry == null || this.clockMs.getAsLong() >= entry.expiresAtMs()) {
+            return null;
+        }
+        return entry.target();
+    }
+
+    @Override
+    public boolean wantsInlinePlayerStateSnapshot(final UUID playerId) {
+        if (this.closed.get() || playerId == null || this.config.storage == null
+            || !this.config.storage.inlinePlayerStateHandoff) {
+            return false;
+        }
+        return !this.isPlayerInHandoff(playerId);
+    }
+
+    @Override
+    public void onPlayerStateSnapshotReady(
+        final @Nullable ServerLevel world,
+        final UUID playerId,
+        final String targetShardId,
+        final byte[] compressedNbt
+    ) {
+        if (this.closed.get() || playerId == null || targetShardId == null || targetShardId.isBlank()
+            || compressedNbt == null || compressedNbt.length == 0) {
+            return;
+        }
+        if (this.leaseTable.localNodeId().equals(targetShardId)) {
+            return;
+        }
+        if (compressedNbt.length > GoldLeafShardPeerTransport.MAX_PLAYER_STATE_SNAPSHOT_BYTES) {
+            this.oversizedPlayerStateSnapshotsSkipped.increment();
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Skipping inline 0x15 player-state snapshot for {} -> {} ({} bytes exceeds {} byte reliable-UDP cap; configure sharding.storage.shared-playerdata-dir for oversized inventories)",
+                playerId,
+                targetShardId,
+                compressedNbt.length,
+                GoldLeafShardPeerTransport.MAX_PLAYER_STATE_SNAPSHOT_BYTES
+            );
+            return;
+        }
+        final String worldId = GoldLeafShardLeaseTable.resolveWorldId(world);
+        final int mtu = GoldLeafShardPeerTransport.PLAYER_STATE_FRAGMENT_MTU_BYTES;
+        final int totalFragments = (compressedNbt.length + mtu - 1) / mtu;
+        final long transferId = this.transferIdSeq.getAndIncrement();
+        final java.util.List<byte[]> encodedFragments = new java.util.ArrayList<>(totalFragments);
+        try {
+            for (int idx = 0; idx < totalFragments; idx++) {
+                final int start = idx * mtu;
+                final int len = Math.min(mtu, compressedNbt.length - start);
+                final byte[] slice = java.util.Arrays.copyOfRange(compressedNbt, start, start + len);
+                final int crc = GoldLeafShardPeerTransport.computeCrc32c(slice);
+                final var fragment = new GoldLeafShardPeerTransport.PlayerStateSnapshotFragment(
+                    worldId,
+                    playerId,
+                    this.leaseTable.localNodeId(),
+                    targetShardId,
+                    transferId,
+                    idx,
+                    totalFragments,
+                    crc,
+                    slice
+                );
+                encodedFragments.add(GoldLeafShardPeerTransport.encodePlayerStateFragment(fragment));
+            }
+            final long now = this.clockMs.getAsLong();
+            if (this.unackedOutboundTransfers.size() >= 64) {
+                this.unackedOutboundTransfers.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs());
+            }
+            this.unackedOutboundTransfers.put(
+                transferId,
+                new OutboundPlayerStateTransfer(targetShardId, encodedFragments, now + PENDING_HANDOFF_TTL_MS)
+            );
+            boolean allSent = true;
+            for (final byte[] frame : encodedFragments) {
+                if (!this.transport.sendFrame(targetShardId, frame)) {
+                    allSent = false;
+                }
+            }
+            if (allSent) {
+                this.playerStateSnapshotsEmitted.increment();
+            }
+        } catch (final IOException ex) {
+            this.unackedOutboundTransfers.remove(transferId);
+            this.oversizedPlayerStateSnapshotsSkipped.increment();
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Failed to encode inline 0x15 player-state snapshot for {} -> {}",
+                playerId,
+                targetShardId,
+                ex
+            );
+        }
+    }
+
+    /**
+     * Retransmits any unacknowledged outbound {@code 0x15} player-state transfers (ARQ retry
+     * helper for UDP packet-loss recovery).
+     */
+    public int retransmitUnackedPlayerStates() {
+        final long now = this.clockMs.getAsLong();
+        int retried = 0;
+        for (final var entry : this.unackedOutboundTransfers.entrySet()) {
+            final OutboundPlayerStateTransfer transfer = entry.getValue();
+            if (now >= transfer.expiresAtMs()) {
+                this.unackedOutboundTransfers.remove(entry.getKey(), transfer);
+                continue;
+            }
+            for (final byte[] frame : transfer.encodedFragments()) {
+                this.transport.sendFrame(transfer.targetShardId(), frame);
+            }
+            retried++;
+        }
+        return retried;
+    }
+
+    @Override
+    public byte @Nullable [] consumePendingPlayerState(final UUID playerId) {
+        if (this.closed.get() || playerId == null) {
+            return null;
+        }
+        final StoredPendingPlayerState entry = this.pendingInboundPlayerStates.remove(playerId);
+        if (entry == null || this.clockMs.getAsLong() >= entry.expiresAtMs()) {
+            return null;
+        }
+        return entry.compressedNbt();
     }
 
     // =========================================================================
@@ -392,9 +600,73 @@ public final class GoldLeafShardEngine implements
                 }
                 case GoldLeafShardPeerTransport.FRAME_PLAYER_HANDOFF -> {
                     final var handoff = GoldLeafShardPeerTransport.decodePlayerHandoff(frameBytes);
+                    if (this.leaseTable.localNodeId().equals(handoff.targetShardId())) {
+                        final long now = this.clockMs.getAsLong();
+                        if (this.pendingInboundHandoffs.size() >= 64) {
+                            this.pendingInboundHandoffs.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs());
+                        }
+                        this.pendingInboundHandoffs.put(
+                            handoff.playerId(),
+                            new StoredPendingHandoff(
+                                new RegionMigrationHook.PendingPlayerHandoff(
+                                    handoff.worldId(),
+                                    handoff.targetChunkX(),
+                                    handoff.targetChunkZ()
+                                ),
+                                now + PENDING_HANDOFF_TTL_MS
+                            )
+                        );
+                    }
                     final var listener = this.handoffListener;
                     if (listener != null) {
                         listener.accept(handoff);
+                    }
+                }
+                case GoldLeafShardPeerTransport.FRAME_PLAYER_STATE_SNAPSHOT -> {
+                    final var fragment = GoldLeafShardPeerTransport.decodePlayerStateFragment(frameBytes);
+                    if (this.leaseTable.localNodeId().equals(fragment.targetShardId())) {
+                        final long now = this.clockMs.getAsLong();
+                        final byte[] completePayload;
+                        if (fragment.totalFragments() == 1) {
+                            completePayload = fragment.fragmentBytes();
+                        } else {
+                            if (this.inboundFragmentAssemblies.size() >= 64) {
+                                this.inboundFragmentAssemblies.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs);
+                            }
+                            final FragmentAssembly assembly = this.inboundFragmentAssemblies.computeIfAbsent(
+                                fragment.transferId(),
+                                ignored -> new FragmentAssembly(fragment.totalFragments(), now + PENDING_HANDOFF_TTL_MS)
+                            );
+                            completePayload = assembly.accept(fragment.fragmentIndex(), fragment.fragmentBytes());
+                            if (completePayload != null) {
+                                this.inboundFragmentAssemblies.remove(fragment.transferId(), assembly);
+                            }
+                        }
+                        if (completePayload != null) {
+                            if (this.pendingInboundPlayerStates.size() >= 64) {
+                                this.pendingInboundPlayerStates.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs());
+                            }
+                            this.pendingInboundPlayerStates.put(
+                                fragment.playerId(),
+                                new StoredPendingPlayerState(completePayload, now + PENDING_HANDOFF_TTL_MS)
+                            );
+                            this.playerStateSnapshotsReceived.increment();
+                            final var ack = new GoldLeafShardPeerTransport.PlayerStateAck(
+                                fragment.playerId(),
+                                this.leaseTable.localNodeId(),
+                                fragment.transferId()
+                            );
+                            this.transport.sendFrame(
+                                fragment.sourceShardId(),
+                                GoldLeafShardPeerTransport.encodePlayerStateAck(ack)
+                            );
+                        }
+                    }
+                }
+                case GoldLeafShardPeerTransport.FRAME_PLAYER_STATE_ACK -> {
+                    final var ack = GoldLeafShardPeerTransport.decodePlayerStateAck(frameBytes);
+                    if (this.unackedOutboundTransfers.remove(ack.transferId()) != null) {
+                        this.playerStateAcksReceived.increment();
                     }
                 }
                 default -> {
@@ -462,12 +734,29 @@ public final class GoldLeafShardEngine implements
         return this.tier4ProbesServed.get();
     }
 
+    public long playerStateSnapshotsEmitted() {
+        return this.playerStateSnapshotsEmitted.sum();
+    }
+
+    public long playerStateSnapshotsReceived() {
+        return this.playerStateSnapshotsReceived.sum();
+    }
+
+    public long playerStateAcksReceived() {
+        return this.playerStateAcksReceived.sum();
+    }
+
+    public long oversizedPlayerStateSnapshotsSkipped() {
+        return this.oversizedPlayerStateSnapshotsSkipped.sum();
+    }
+
     @Override
     public void close() {
         if (!this.closed.compareAndSet(false, true)) {
             return;
         }
         this.inFlightHandoffUntilMs.clear();
+        this.pendingInboundHandoffs.clear();
         this.transport.close();
     }
 }

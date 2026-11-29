@@ -52,9 +52,19 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_LEASE_SYNC = 0x13;
     /** Frame {@code 0x14}: Cross-shard player handoff / proxy switch request. */
     public static final byte FRAME_PLAYER_HANDOFF = 0x14;
+    /** Frame {@code 0x15}: MTU-safe fragmented, CRC-32C-verified player-state snapshot ({@code goldleaf-ADR-034}). */
+    public static final byte FRAME_PLAYER_STATE_SNAPSHOT = 0x15;
+    /** Frame {@code 0x16}: Reliable-UDP ACK confirming reassembly of a {@code 0x15} transfer ({@code goldleaf-ADR-034}). */
+    public static final byte FRAME_PLAYER_STATE_ACK = 0x16;
 
     public static final int MAX_UDP_DATAGRAM_BYTES = 65_507;
     public static final int MAX_HALO_BATCH_ENTRIES = 16_384;
+    /** MTU-safe per-fragment payload size for {@code 0x15} UDP datagrams to avoid IP fragmentation. */
+    public static final int PLAYER_STATE_FRAGMENT_MTU_BYTES = 1_200;
+    /** Maximum fragments per {@code 0x15} transfer (128 * 1,200B = 153,600B max reassembled state). */
+    public static final int MAX_PLAYER_STATE_FRAGMENTS = 128;
+    /** Maximum total reassembled player-state payload bytes ({@code S-004}). */
+    public static final int MAX_PLAYER_STATE_SNAPSHOT_BYTES = PLAYER_STATE_FRAGMENT_MTU_BYTES * MAX_PLAYER_STATE_FRAGMENTS;
 
     public record HaloVoxelBatch(
         String worldId,
@@ -99,6 +109,26 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         String targetShardId,
         int targetChunkX,
         int targetChunkZ
+    ) {
+    }
+
+    public record PlayerStateSnapshotFragment(
+        String worldId,
+        UUID playerId,
+        String sourceShardId,
+        String targetShardId,
+        long transferId,
+        int fragmentIndex,
+        int totalFragments,
+        int crc32c,
+        byte[] fragmentBytes
+    ) {
+    }
+
+    public record PlayerStateAck(
+        UUID playerId,
+        String ackingShardId,
+        long transferId
     ) {
     }
 
@@ -176,6 +206,7 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
 
         final DatagramChannel ch = DatagramChannel.open();
         try {
+            ch.setOption(java.net.StandardSocketOptions.SO_REUSEADDR, true);
             ch.configureBlocking(true);
             ch.bind(new InetSocketAddress(bindHost, bindPort));
         } catch (final IOException ex) {
@@ -512,6 +543,111 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             final int targetChunkZ = in.readInt();
             return new PlayerHandoff(worldId, playerId, sourceShardId, targetShardId, targetChunkX, targetChunkZ);
         }
+    }
+
+    public static byte[] encodePlayerStateFragment(final PlayerStateSnapshotFragment fragment) throws IOException {
+        Objects.requireNonNull(fragment, "fragment");
+        final byte[] payload = Objects.requireNonNull(fragment.fragmentBytes(), "fragmentBytes");
+        if (payload.length == 0 || payload.length > PLAYER_STATE_FRAGMENT_MTU_BYTES) {
+            throw new IOException(
+                "Player state fragment size out of bounds (1.." + PLAYER_STATE_FRAGMENT_MTU_BYTES + "): " + payload.length
+            );
+        }
+        if (fragment.totalFragments() <= 0 || fragment.totalFragments() > MAX_PLAYER_STATE_FRAGMENTS
+            || fragment.fragmentIndex() < 0 || fragment.fragmentIndex() >= fragment.totalFragments()) {
+            throw new IOException(
+                "Invalid fragment bounds: index=" + fragment.fragmentIndex() + ", total=" + fragment.totalFragments()
+            );
+        }
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(96 + payload.length);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_PLAYER_STATE_SNAPSHOT);
+            out.writeUTF(fragment.worldId());
+            out.writeLong(fragment.playerId().getMostSignificantBits());
+            out.writeLong(fragment.playerId().getLeastSignificantBits());
+            out.writeUTF(fragment.sourceShardId());
+            out.writeUTF(fragment.targetShardId());
+            out.writeLong(fragment.transferId());
+            out.writeShort(fragment.fragmentIndex());
+            out.writeShort(fragment.totalFragments());
+            out.writeInt(fragment.crc32c());
+            out.writeInt(payload.length);
+            out.write(payload);
+        }
+        return baos.toByteArray();
+    }
+
+    public static PlayerStateSnapshotFragment decodePlayerStateFragment(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_PLAYER_STATE_SNAPSHOT)) {
+            final String worldId = in.readUTF();
+            final UUID playerId = new UUID(in.readLong(), in.readLong());
+            final String sourceShardId = in.readUTF();
+            final String targetShardId = in.readUTF();
+            final long transferId = in.readLong();
+            final int fragmentIndex = in.readUnsignedShort();
+            final int totalFragments = in.readUnsignedShort();
+            final int expectedCrc = in.readInt();
+            final int fragLen = in.readInt();
+            if (totalFragments <= 0 || totalFragments > MAX_PLAYER_STATE_FRAGMENTS
+                || fragmentIndex >= totalFragments
+                || fragLen <= 0 || fragLen > PLAYER_STATE_FRAGMENT_MTU_BYTES) {
+                throw new IOException(
+                    "Invalid 0x15 fragment header: index=" + fragmentIndex + "/" + totalFragments + ", len=" + fragLen
+                );
+            }
+            final byte[] payload = in.readNBytes(fragLen);
+            if (payload.length != fragLen) {
+                throw new IOException("Truncated 0x15 fragment: expected " + fragLen + ", got " + payload.length);
+            }
+            final int actualCrc = computeCrc32c(payload);
+            if (actualCrc != expectedCrc) {
+                throw new IOException(
+                    "CRC-32C mismatch on 0x15 fragment: expected=0x" + Integer.toHexString(expectedCrc)
+                        + ", actual=0x" + Integer.toHexString(actualCrc)
+                );
+            }
+            return new PlayerStateSnapshotFragment(
+                worldId,
+                playerId,
+                sourceShardId,
+                targetShardId,
+                transferId,
+                fragmentIndex,
+                totalFragments,
+                expectedCrc,
+                payload
+            );
+        }
+    }
+
+    public static byte[] encodePlayerStateAck(final PlayerStateAck ack) {
+        Objects.requireNonNull(ack, "ack");
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_PLAYER_STATE_ACK);
+            out.writeLong(ack.playerId().getMostSignificantBits());
+            out.writeLong(ack.playerId().getLeastSignificantBits());
+            out.writeUTF(ack.ackingShardId());
+            out.writeLong(ack.transferId());
+        } catch (final IOException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        return baos.toByteArray();
+    }
+
+    public static PlayerStateAck decodePlayerStateAck(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_PLAYER_STATE_ACK)) {
+            final UUID playerId = new UUID(in.readLong(), in.readLong());
+            final String ackingShardId = in.readUTF();
+            final long transferId = in.readLong();
+            return new PlayerStateAck(playerId, ackingShardId, transferId);
+        }
+    }
+
+    public static int computeCrc32c(final byte[] bytes) {
+        final java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
+        crc.update(bytes, 0, bytes.length);
+        return (int) crc.getValue();
     }
 
     private static void writeHeader(final DataOutputStream out, final byte frameType) throws IOException {
