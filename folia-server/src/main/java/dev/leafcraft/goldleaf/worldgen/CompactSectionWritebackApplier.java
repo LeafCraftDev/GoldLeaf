@@ -185,7 +185,7 @@ public final class CompactSectionWritebackApplier {
         final boolean gpuCountsExact = !nonAirFlags[0] && nonAirFlags[1] && nonAirFlags[2] && nonAirFlags[3]
             && !fluidFlags[0] && !fluidFlags[1] && fluidFlags[2] && fluidFlags[3];
         final int[] remapLut = identityMap ? null : buildRemapByteLut(codeMap);
-        final boolean useDirectFlatColdBacking = identityMap && isDirectFlatColdBackingEnabled();
+        final boolean useDirectFlatColdBacking = identityMap && AbstractCompactWritebackBuffer.isDirectFlatColdBackingEnabled();
 
         final int[] surfPendingRow = new int[16];
         final int[] oceanPendingRow = new int[16];
@@ -213,25 +213,15 @@ public final class CompactSectionWritebackApplier {
 
             if (uniform > 0) {
                 uniformNonAir++;
-                final BlockState state = palette4[uniform];
-                final short nonEmpty = nonAirFlags[uniform] ? (short) 4096 : (short) 0;
-                final short fluid = fluidFlags[uniform] ? (short) 4096 : (short) 0;
-                final short tickingFluid = tickingFluidFlags[uniform] ? (short) 4096 : (short) 0;
-                if (!section.paper$installUniformBlockSection(state, nonEmpty, fluid, tickingFluid)) {
-                    for (int ly = 15; ly >= 0; ly--) {
-                        for (int lz = 0; lz < 16; lz++) {
-                            for (int lx = 0; lx < 16; lx++) {
-                                section.setBlockState(lx, ly, lz, state, false);
-                            }
-                        }
-                    }
-                }
+                AbstractCompactWritebackBuffer.installUniformBlockSection(
+                    section, palette4[uniform], nonAirFlags[uniform], fluidFlags[uniform], tickingFluidFlags[uniform]
+                );
                 final int topHeight = sectionMinY + 16;
                 if (surfRemaining > 0 && surfOpaque[uniform]) {
-                    surfRemaining = resolveUniformHeightmap(worldSurface, surfPendingRow, surfRemaining, topHeight);
+                    surfRemaining = AbstractCompactWritebackBuffer.resolveUniformHeightmap(worldSurface, surfPendingRow, surfRemaining, topHeight);
                 }
                 if (oceanRemaining > 0 && oceanOpaque[uniform]) {
-                    oceanRemaining = resolveUniformHeightmap(oceanFloor, oceanPendingRow, oceanRemaining, topHeight);
+                    oceanRemaining = AbstractCompactWritebackBuffer.resolveUniformHeightmap(oceanFloor, oceanPendingRow, oceanRemaining, topHeight);
                 }
                 writtenVoxels += 4096;
                 continue;
@@ -380,38 +370,6 @@ public final class CompactSectionWritebackApplier {
         }
 
         return new ApplyStats(skippedAir, uniformNonAir, mixed, writtenVoxels);
-    }
-
-    private static boolean isDirectFlatColdBackingEnabled() {
-        final GoldLeafConfig cfg = GoldLeafConfig.get();
-        if (cfg == null || cfg.storage == null || !cfg.storage.lcaNativeSectionBacking) {
-            return false;
-        }
-        return !("mode-b".equalsIgnoreCase(cfg.storage.lcaMode)
-            || "archival".equalsIgnoreCase(cfg.storage.lcaMode)
-            || cfg.storage.lcaModeBLcd2);
-    }
-
-    private static int resolveUniformHeightmap(
-        final Heightmap heightmap,
-        final int[] pendingRow,
-        int remaining,
-        final int height
-    ) {
-        for (int lz = 0; lz < 16 && remaining > 0; lz++) {
-            int pend = pendingRow[lz];
-            if (pend == 0) {
-                continue;
-            }
-            while (pend != 0) {
-                final int lx = Integer.numberOfTrailingZeros(pend);
-                heightmap.paper$setHeightBulk(lx, lz, height);
-                remaining--;
-                pend &= pend - 1;
-            }
-            pendingRow[lz] = 0;
-        }
-        return remaining;
     }
 
     /**

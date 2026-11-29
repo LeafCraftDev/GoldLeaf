@@ -88,6 +88,30 @@ public final class NativeCpuWorldgenBridge {
         byte[] packedModeABytes,
         boolean executedNative
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof SectionFillResult other
+                && java.util.Arrays.equals(this.ordinals, other.ordinals)
+                && this.nonAirCount == other.nonAirCount
+                && java.util.Arrays.equals(this.packedModeABytes, other.packedModeABytes)
+                && this.executedNative == other.executedNative);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Arrays.hashCode(this.ordinals);
+            result = 31 * result + Integer.hashCode(this.nonAirCount);
+            result = 31 * result + java.util.Arrays.hashCode(this.packedModeABytes);
+            return 31 * result + Boolean.hashCode(this.executedNative);
+        }
+
+        @Override
+        public String toString() {
+            return "SectionFillResult[ordinals=" + java.util.Arrays.toString(this.ordinals)
+                + ", nonAirCount=" + this.nonAirCount
+                + ", packedModeABytes=" + java.util.Arrays.toString(this.packedModeABytes)
+                + ", executedNative=" + this.executedNative + "]";
+        }
     }
 
     public static boolean isDisabledByProperty() {

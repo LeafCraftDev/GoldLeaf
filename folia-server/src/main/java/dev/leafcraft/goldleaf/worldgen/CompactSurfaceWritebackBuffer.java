@@ -1,9 +1,7 @@
 package dev.leafcraft.goldleaf.worldgen;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.LongBuffer;
-import java.nio.ShortBuffer;
 
 /**
  * Reusable off-heap direct {@link ByteBuffer} container for 4-bit (16-state) fused
@@ -18,7 +16,7 @@ import java.nio.ShortBuffer;
  * @governedBy goldleaf-ADR-004, goldleaf-ADR-017
  * @trace S-002, S-004
  */
-public final class CompactSurfaceWritebackBuffer {
+public final class CompactSurfaceWritebackBuffer extends AbstractCompactWritebackBuffer {
 
     public static final int CODE_AIR = 0;
     public static final int CODE_STONE = 1;
@@ -40,73 +38,25 @@ public final class CompactSurfaceWritebackBuffer {
 
     public static final int LONGS_PER_SECTION = 256;
     public static final int WORD_BYTES_PER_SECTION = LONGS_PER_SECTION * Long.BYTES;
-    public static final int META_SHORTS_PER_SECTION = 4;
-    public static final int META_BYTES_PER_SECTION = META_SHORTS_PER_SECTION * Short.BYTES;
     public static final int TOTAL_BYTES_PER_SECTION = WORD_BYTES_PER_SECTION + META_BYTES_PER_SECTION;
 
-    private int capacitySections;
-    private ByteBuffer wordsDirectBuffer;
     private LongBuffer wordsLongView;
-    private ByteBuffer metaDirectBuffer;
-    private ShortBuffer metaShortView;
 
     public CompactSurfaceWritebackBuffer(final int initialSectionCapacity) {
-        if (initialSectionCapacity <= 0) {
-            throw new IllegalArgumentException("initialSectionCapacity must be > 0");
-        }
-        allocate(initialSectionCapacity);
+        super(initialSectionCapacity, WORD_BYTES_PER_SECTION);
     }
 
-    public void ensureCapacity(final int batchCount, final int sectionCount) {
-        if (batchCount <= 0 || sectionCount <= 0) {
-            throw new IllegalArgumentException("batchCount and sectionCount must be > 0");
-        }
-        final int requiredSections = Math.multiplyExact(batchCount, sectionCount);
-        if (requiredSections > this.capacitySections) {
-            allocate(requiredSections);
-        }
-    }
-
-    private void allocate(final int sections) {
-        final int wordBytes = Math.multiplyExact(sections, WORD_BYTES_PER_SECTION);
-        final int metaBytes = Math.multiplyExact(sections, META_BYTES_PER_SECTION);
-        this.wordsDirectBuffer = ByteBuffer.allocateDirect(wordBytes).order(ByteOrder.LITTLE_ENDIAN);
-        this.wordsLongView = this.wordsDirectBuffer.asLongBuffer();
-        this.metaDirectBuffer = ByteBuffer.allocateDirect(metaBytes).order(ByteOrder.LITTLE_ENDIAN);
-        this.metaShortView = this.metaDirectBuffer.asShortBuffer();
-        this.capacitySections = sections;
-    }
-
-    public int capacitySections() {
-        return this.capacitySections;
-    }
-
-    public ByteBuffer wordsDirectBuffer() {
-        return this.wordsDirectBuffer;
-    }
-
-    public ByteBuffer metaDirectBuffer() {
-        return this.metaDirectBuffer;
-    }
-
-    public int nonEmptyCount(final int globalSectionIndex) {
-        return this.metaShortView.get(globalSectionIndex << 2) & 0xFFFF;
-    }
-
-    public int fluidCount(final int globalSectionIndex) {
-        return this.metaShortView.get((globalSectionIndex << 2) + 1) & 0xFFFF;
+    @Override
+    protected void onAllocated(final ByteBuffer wordsBuffer) {
+        this.wordsLongView = wordsBuffer.asLongBuffer();
     }
 
     public int codeMask16(final int globalSectionIndex) {
-        return this.metaShortView.get((globalSectionIndex << 2) + 2) & 0xFFFF;
+        return rawCodeMask(globalSectionIndex);
     }
 
     public int uniformCode(final int globalSectionIndex) {
-        final int mask = codeMask16(globalSectionIndex);
-        if (Integer.bitCount(mask) == 1) {
-            return Integer.numberOfTrailingZeros(mask);
-        }
-        return -1;
+        return uniformCodeFromMask(codeMask16(globalSectionIndex));
     }
 
     public long packedRowLong(final int globalSectionIndex, final int ly, final int lz) {

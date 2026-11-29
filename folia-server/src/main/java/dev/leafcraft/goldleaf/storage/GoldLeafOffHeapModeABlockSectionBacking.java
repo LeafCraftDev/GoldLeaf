@@ -11,6 +11,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
@@ -248,20 +250,20 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         final int[] slots;
         final boolean linear;
         volatile int count;
-        volatile int version;
-        volatile long octantMask;
+        final AtomicInteger version;
+        final AtomicLong octantMask;
 
         DirtyOverlay(final int[] slots, final boolean linear, final int count, final int version, final long octantMask) {
             this.slots = slots;
             this.linear = linear;
             this.count = count;
-            this.version = version;
-            this.octantMask = octantMask;
+            this.version = new AtomicInteger(version);
+            this.octantMask = new AtomicLong(octantMask);
         }
 
         int lookup(final int pos12) {
             final long oBit = 1L << YZX_TO_OCTANT6[pos12];
-            if ((this.octantMask & oBit) == 0L) {
+            if ((this.octantMask.get() & oBit) == 0L) {
                 return -1;
             }
             final int[] s = this.slots;
@@ -297,7 +299,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             for (int i = 0; i < s.length; i++) {
                 cloned[i] = (int) INT_ARRAY_VH.getAcquire(s, i);
             }
-            return new DirtyOverlay(cloned, this.linear, this.count, this.version, this.octantMask);
+            return new DirtyOverlay(cloned, this.linear, this.count, this.version.get(), this.octantMask.get());
         }
     }
 
@@ -1085,7 +1087,9 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             }
         }
         final int ord = queryVoxelOrdinal(pos12);
-        return this.palette[ord < this.palette.length ? ord : 0];
+        return (ord >= 0 && ord < this.palette.length)
+            ? this.palette[ord]
+            : (this.palette.length > 0 ? this.palette[0] : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
     }
 
     @Override
@@ -1305,7 +1309,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if (ov == null || ov.count == 0) {
             return computeCleanWireSize(globalBits);
         }
-        final int currentVersion = ov.version;
+        final int currentVersion = ov.version.get();
         final WireScratch scratch = WIRE_SCRATCH.get();
         final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
         if (distinctLen == 1) {
@@ -1334,7 +1338,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             writeCleanWire(buffer, globalBits);
             return;
         }
-        final int currentVersion = ov.version;
+        final int currentVersion = ov.version.get();
         final WireScratch scratch = WIRE_SCRATCH.get();
         final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
         final int[] voxels = scratch.ordinals;
@@ -2434,166 +2438,6 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
     }
 
-    private static void emitContainerToBytes(
-        final byte[] buf,
-        int pos,
-        final int limit,
-        final int[] curveToYzx,
-        final int @Nullable [] chunkBase,
-        final int chunkShift,
-        final int chunkMask,
-        final byte[] outYzx,
-        final byte ord
-    ) {
-        final int word16 = ((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF);
-        pos += 2;
-        final int tag = (word16 >>> 14) & 3;
-        final int countOrIdx = word16 & 0x3FFF;
-        if (tag == TAG_SINGLETON) {
-            final int subTag = (countOrIdx >>> 12) & 3;
-            final int idx12 = countOrIdx & 0x0FFF;
-            if (subTag == 0) {
-                final int h = chunkBase != null ? (chunkBase[idx12 >>> chunkShift] | (idx12 & chunkMask)) : idx12;
-                outYzx[curveToYzx[h]] = ord;
-            } else if (subTag == 1 || subTag == 2) {
-                final int runLen = (subTag == 1)
-                    ? ((buf[pos] & 0xFF) + 2)
-                    : ((((buf[pos] & 0xFF) << 8) | (buf[pos + 1] & 0xFF)) + 2);
-                emitRunToBytes(idx12, idx12 + runLen, curveToYzx, chunkBase, chunkShift, chunkMask, outYzx, ord);
-            } else {
-                final int lens = buf[pos++] & 0xFF;
-                final int runLen0 = (lens >>> 4) + 1;
-                final int runLen1 = (lens & 0x0F) + 1;
-                int adjGap = buf[pos++] & 0xFF;
-                if (adjGap >= 240) {
-                    adjGap = ((adjGap & 0x0F) << 8) | (buf[pos] & 0xFF);
-                }
-                final int end0 = idx12 + runLen0;
-                emitRunToBytes(idx12, end0, curveToYzx, chunkBase, chunkShift, chunkMask, outYzx, ord);
-                final int start1 = end0 + 1 + adjGap;
-                emitRunToBytes(start1, start1 + runLen1, curveToYzx, chunkBase, chunkShift, chunkMask, outYzx, ord);
-            }
-            return;
-        }
-        if (tag == TAG_BITMAP) {
-            if (countOrIdx == 512 || (countOrIdx & 0x1000) != 0) {
-                final int byteLen = (countOrIdx == 512) ? 512 : (countOrIdx & 0x0FFF);
-                final int wordCount = byteLen >>> 3;
-                for (int w = 0; w < wordCount; w++) {
-                    long bits64 = readLongBE(buf, pos);
-                    pos += 8;
-                    if (bits64 == 0L) {
-                        continue;
-                    }
-                    final int baseC = w << 6;
-                    final int baseH = chunkBase != null ? (chunkBase[baseC >>> chunkShift] | (baseC & chunkMask)) : baseC;
-                    while (bits64 != 0L) {
-                        final int bit = Long.numberOfTrailingZeros(bits64);
-                        bits64 &= (bits64 - 1L);
-                        outYzx[curveToYzx[baseH + bit]] = ord;
-                    }
-                }
-            } else {
-                long wordMask64 = readLongBE(buf, pos);
-                pos += 8;
-                while (wordMask64 != 0L) {
-                    final int w = Long.numberOfTrailingZeros(wordMask64);
-                    wordMask64 &= (wordMask64 - 1L);
-                    long bits64 = readLongBE(buf, pos);
-                    pos += 8;
-                    final int baseC = w << 6;
-                    final int baseH = chunkBase != null ? (chunkBase[baseC >>> chunkShift] | (baseC & chunkMask)) : baseC;
-                    while (bits64 != 0L) {
-                        final int bit = Long.numberOfTrailingZeros(bits64);
-                        bits64 &= (bits64 - 1L);
-                        outYzx[curveToYzx[baseH + bit]] = ord;
-                    }
-                }
-            }
-            return;
-        }
-        if (tag == TAG_DELTA_ARRAY) {
-            int cursor = 0;
-            for (int r = 0; r < countOrIdx; r++) {
-                int adjGap = buf[pos++] & 0xFF;
-                if (adjGap >= 240) {
-                    adjGap = ((adjGap & 0x0F) << 8) | (buf[pos++] & 0xFF);
-                }
-                cursor += (r == 0) ? adjGap : (adjGap + 1);
-                final int c = cursor++;
-                final int h = chunkBase != null ? (chunkBase[c >>> chunkShift] | (c & chunkMask)) : c;
-                outYzx[curveToYzx[h]] = ord;
-            }
-            return;
-        }
-        final int subMode = (countOrIdx >>> 12) & 3;
-        final int runCount = countOrIdx & 0x0FFF;
-        final int lBits = 4 - subMode;
-        final int gMax = (1 << (4 + subMode)) - 1;
-        final int lMax = (1 << lBits) - 1;
-        int cursor = 0;
-        for (int r = 0; r < runCount; r++) {
-            final int tok = buf[pos++] & 0xFF;
-            int adjGap = (tok >>> lBits) & gMax;
-            int lenM1 = tok & lMax;
-            if (adjGap == gMax) {
-                final int b0 = buf[pos++] & 0xFF;
-                if (b0 < 240) {
-                    adjGap += b0;
-                } else {
-                    adjGap += ((b0 & 0x0F) << 8) | (buf[pos++] & 0xFF);
-                }
-            }
-            if (lenM1 == lMax) {
-                if (pos < limit && buf[pos] >= 0) {
-                    lenM1 += buf[pos++];
-                } else {
-                    final int extra = readVarIntUnchecked(buf, pos, limit);
-                    pos += varIntSize(extra);
-                    lenM1 += extra;
-                }
-            }
-            cursor += (r == 0) ? adjGap : (adjGap + 1);
-            final int runEnd = cursor + lenM1 + 1;
-            emitRunToBytes(cursor, runEnd, curveToYzx, chunkBase, chunkShift, chunkMask, outYzx, ord);
-            cursor = runEnd;
-        }
-    }
-
-    private static void emitRunToBytes(
-        final int start,
-        final int end,
-        final int[] curveToYzx,
-        final int @Nullable [] chunkBase,
-        final int chunkShift,
-        final int chunkMask,
-        final byte[] outYzx,
-        final byte ord
-    ) {
-        if (chunkBase == null) {
-            if (curveToYzx == CURVE_TO_YZX[CURVE_YZX]) {
-                Arrays.fill(outYzx, start, end, ord);
-                return;
-            }
-            for (int c = start; c < end; c++) {
-                outYzx[curveToYzx[c]] = ord;
-            }
-            return;
-        }
-        int c = start;
-        while (c < end) {
-            final int blockBase = chunkBase[c >>> chunkShift];
-            final int inBlock = c & chunkMask;
-            final int blockEnd = Math.min(end, (c & ~chunkMask) + chunkMask + 1);
-            final int count = blockEnd - c;
-            final int h = blockBase | inBlock;
-            for (int k = 0; k < count; k++) {
-                outYzx[curveToYzx[h + k]] = ord;
-            }
-            c = blockEnd;
-        }
-    }
-
     private static int skipVarInt(final ByteBuffer buf, int pos, final int limit) {
         for (int shift = 0; shift < 35; shift += 7) {
             if (pos >= limit) {
@@ -2673,15 +2517,15 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             for (int i = 0; i < n; i++) {
                 if ((slots[i] >>> 19) == key) {
                     INT_ARRAY_VH.setRelease(slots, i, encoded);
-                    ov.version = ov.version + 1;
+                    ov.version.incrementAndGet();
                     return;
                 }
             }
             if (n < DirtyOverlay.LINEAR_CAP) {
                 INT_ARRAY_VH.setRelease(slots, n, encoded);
                 ov.count = n + 1;
-                ov.version = ov.version + 1;
-                ov.octantMask = ov.octantMask | oBit;
+                ov.version.incrementAndGet();
+                ov.octantMask.accumulateAndGet(oBit, (a, b) -> a | b);
                 return;
             }
             // Spill int[8] linear buffer to 32-slot open-addressing hash and publish atomically.
@@ -2691,7 +2535,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 insertHashEntry(next, nextMask, slots[i]);
             }
             insertHashEntry(next, nextMask, encoded);
-            this.dirtyOverlay = new DirtyOverlay(next, false, n + 1, ov.version + 1, ov.octantMask | oBit);
+            this.dirtyOverlay = new DirtyOverlay(next, false, n + 1, ov.version.get() + 1, ov.octantMask.get() | oBit);
             return;
         }
 
@@ -2704,7 +2548,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             }
             if ((entry >>> 19) == key) {
                 INT_ARRAY_VH.setRelease(slots, slot, encoded);
-                ov.version = ov.version + 1;
+                ov.version.incrementAndGet();
                 return;
             }
             slot = (slot + 1) & mask;
@@ -2714,8 +2558,8 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if ((curCount + 1) * 4 < slots.length * 3) {
             INT_ARRAY_VH.setRelease(slots, slot, encoded);
             ov.count = curCount + 1;
-            ov.version = ov.version + 1;
-            ov.octantMask = ov.octantMask | oBit;
+            ov.version.incrementAndGet();
+            ov.octantMask.accumulateAndGet(oBit, (a, b) -> a | b);
             return;
         }
 
@@ -2729,7 +2573,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             }
         }
         insertHashEntry(next, nextMask, encoded);
-        this.dirtyOverlay = new DirtyOverlay(next, false, curCount + 1, ov.version + 1, ov.octantMask | oBit);
+        this.dirtyOverlay = new DirtyOverlay(next, false, curCount + 1, ov.version.get() + 1, ov.octantMask.get() | oBit);
     }
 
     private static void insertHashEntry(final int[] table, final int mask, final int entry) {

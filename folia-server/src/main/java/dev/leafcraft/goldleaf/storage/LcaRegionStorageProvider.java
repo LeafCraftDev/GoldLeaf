@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.IntFunction;
@@ -52,7 +53,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     private final AtomicLong directCoWWriteBypasses = new AtomicLong();
     private final AtomicLong postWriteResidencyReadBacks = new AtomicLong();
     private final Object prioritizedDictSyncLock = new Object();
-    private volatile int lastBoundPrioritizedDictVersion = -1;
+    private final AtomicInteger lastBoundPrioritizedDictVersion = new AtomicInteger(-1);
 
     public LcaRegionStorageProvider(final Path folder, final LcaRegionFileStorage storage) {
         this(folder, storage, inferWorldId(folder), LcaRegionFileStorage.inferStorageKindFromPath(folder) == 0);
@@ -70,8 +71,10 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         this.isRegionVoxelStorage = isRegionVoxelStorage;
         if (this.isRegionVoxelStorage) {
             if (this.storage.storageKind() == 0 && net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.size() > 0) {
-                this.lastBoundPrioritizedDictVersion = GoldLeafPrioritizedLcaDictionary.get().syncTo(
-                    this.storage, this.lastBoundPrioritizedDictVersion
+                this.lastBoundPrioritizedDictVersion.set(
+                    GoldLeafPrioritizedLcaDictionary.get().syncTo(
+                        this.storage, this.lastBoundPrioritizedDictVersion.get()
+                    )
                 );
             }
             LcaResidencyManager.global().registerStorageProvider(this.worldId, this);
@@ -738,11 +741,11 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     private void syncPrioritizedDictionaryIfNeeded() {
         if (this.isRegionVoxelStorage && this.storage.storageKind() == 0) {
             final GoldLeafPrioritizedLcaDictionary dict = GoldLeafPrioritizedLcaDictionary.get();
-            if (dict.version() != this.lastBoundPrioritizedDictVersion) {
+            if (dict.version() != this.lastBoundPrioritizedDictVersion.get()) {
                 synchronized (this.prioritizedDictSyncLock) {
-                    final int curVer = this.lastBoundPrioritizedDictVersion;
+                    final int curVer = this.lastBoundPrioritizedDictVersion.get();
                     if (dict.version() != curVer) {
-                        this.lastBoundPrioritizedDictVersion = dict.syncTo(this.storage, curVer);
+                        this.lastBoundPrioritizedDictVersion.set(dict.syncTo(this.storage, curVer));
                     }
                 }
             }

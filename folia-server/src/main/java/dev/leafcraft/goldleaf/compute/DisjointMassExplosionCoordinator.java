@@ -43,6 +43,28 @@ public final class DisjointMassExplosionCoordinator {
         boolean dispatchedGpu,
         GoldLeafWorkloadArbiter.SpillReason spillReason
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof WaveResult other
+                && Objects.equals(this.explosions, other.explosions)
+                && java.util.Arrays.equals(this.destroyedBitsetWords, other.destroyedBitsetWords)
+                && this.dispatchedGpu == other.dispatchedGpu
+                && this.spillReason == other.spillReason);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.explosions, this.dispatchedGpu, this.spillReason);
+            return 31 * result + java.util.Arrays.hashCode(this.destroyedBitsetWords);
+        }
+
+        @Override
+        public String toString() {
+            return "WaveResult[explosions=" + this.explosions
+                + ", destroyedBitsetWords=" + java.util.Arrays.toString(this.destroyedBitsetWords)
+                + ", dispatchedGpu=" + this.dispatchedGpu
+                + ", spillReason=" + this.spillReason + "]";
+        }
     }
 
     private DisjointMassExplosionCoordinator() {

@@ -132,184 +132,150 @@ public final class BuiltInTechnicalProtocolHandlers {
         return MAP_WORLD_ID;
     }
 
-    public static final class ServuxHandler implements ClientProtocolHandler {
-        private static final Set<String> CHANNELS = Set.of(TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES);
-        private final ConcurrentHashMap<UUID, TechnicalProtocolCodecs.ServuxStructureQuery> lastQueries = new ConcurrentHashMap<>();
-        private final AtomicLong validQueries = new AtomicLong();
+    private abstract static class AbstractQueryProtocolHandler<Q> implements ClientProtocolHandler {
+        private final String namespace;
+        private final Set<String> channels;
+        private final String permission;
+        private final ConcurrentHashMap<UUID, Q> lastEntries = new ConcurrentHashMap<>();
+        private final AtomicLong validEntries = new AtomicLong();
         private final AtomicLong outboundPackets = new AtomicLong();
+
+        AbstractQueryProtocolHandler(final String namespace, final String channelId, final String permission) {
+            this.namespace = namespace;
+            this.channels = Set.of(channelId);
+            this.permission = permission;
+        }
 
         @Override
         public String namespace() {
-            return "servux";
+            return this.namespace;
         }
 
         @Override
         public Set<String> channelIds() {
-            return CHANNELS;
+            return this.channels;
         }
 
         @Override
         public String requiredPermission() {
-            return "goldleaf.protocol.servux";
+            return this.permission;
+        }
+
+        protected final boolean handleQuery(
+            final UUID playerId,
+            final String channelId,
+            final @Nullable Q decoded,
+            final java.util.function.Function<Q, byte @Nullable []> responder
+        ) {
+            if (decoded == null) {
+                return false;
+            }
+            this.lastEntries.put(playerId, decoded);
+            this.validEntries.incrementAndGet();
+            final PayloadSender sender = payloadSender;
+            if (sender != null) {
+                final byte[] response = responder.apply(decoded);
+                if (response != null && sender.send(playerId, channelId, response)) {
+                    this.outboundPackets.incrementAndGet();
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public void onPlayerQuit(final UUID playerId) {
+            this.lastEntries.remove(playerId);
+        }
+
+        protected final @Nullable Q lastEntry(final UUID playerId) {
+            return this.lastEntries.get(playerId);
+        }
+
+        protected final long validCount() {
+            return this.validEntries.get();
+        }
+
+        public long outboundPackets() {
+            return this.outboundPackets.get();
+        }
+    }
+
+    public static final class ServuxHandler extends AbstractQueryProtocolHandler<TechnicalProtocolCodecs.ServuxStructureQuery> {
+        ServuxHandler() {
+            super("servux", TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES, "goldleaf.protocol.servux");
         }
 
         @Override
         public boolean onCustomPayload(final UUID playerId, final String channelId, final byte[] payload) {
             final GoldLeafConfig cfg = GoldLeafConfig.get();
             final int maxRadius = (cfg != null && cfg.protocols != null) ? Math.max(1, cfg.protocols.servuxMaxStructureRadius) : 128;
-            final TechnicalProtocolCodecs.ServuxStructureQuery query =
-                TechnicalProtocolCodecs.decodeServuxStructureQuery(payload, maxRadius);
-            if (query == null) {
-                return false;
-            }
-            this.lastQueries.put(playerId, query);
-            this.validQueries.incrementAndGet();
-            final PayloadSender sender = payloadSender;
             final ServuxQueryResponder responder = servuxResponder;
-            if (sender != null && responder != null) {
-                final byte[] response = responder.respond(playerId, query);
-                if (response != null && sender.send(playerId, TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES, response)) {
-                    this.outboundPackets.incrementAndGet();
-                }
-            }
-            return true;
-        }
-
-        @Override
-        public void onPlayerQuit(final UUID playerId) {
-            this.lastQueries.remove(playerId);
+            return handleQuery(
+                playerId,
+                TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES,
+                TechnicalProtocolCodecs.decodeServuxStructureQuery(payload, maxRadius),
+                responder != null ? q -> responder.respond(playerId, q) : q -> null
+            );
         }
 
         public TechnicalProtocolCodecs.@Nullable ServuxStructureQuery lastQuery(final UUID playerId) {
-            return this.lastQueries.get(playerId);
+            return lastEntry(playerId);
         }
 
         public long validQueries() {
-            return this.validQueries.get();
-        }
-
-        public long outboundPackets() {
-            return this.outboundPackets.get();
+            return validCount();
         }
     }
 
-    public static final class SyncmaticaHandler implements ClientProtocolHandler {
-        private static final Set<String> CHANNELS = Set.of(TechnicalProtocolCodecs.CHANNEL_SYNCMATICA_MAIN);
-        private final ConcurrentHashMap<UUID, TechnicalProtocolCodecs.SyncmaticaPlacementHeader> lastHeaders = new ConcurrentHashMap<>();
-        private final AtomicLong validHeaders = new AtomicLong();
-        private final AtomicLong outboundPackets = new AtomicLong();
-
-        @Override
-        public String namespace() {
-            return "syncmatica";
-        }
-
-        @Override
-        public Set<String> channelIds() {
-            return CHANNELS;
-        }
-
-        @Override
-        public String requiredPermission() {
-            return "goldleaf.protocol.syncmatica";
+    public static final class SyncmaticaHandler extends AbstractQueryProtocolHandler<TechnicalProtocolCodecs.SyncmaticaPlacementHeader> {
+        SyncmaticaHandler() {
+            super("syncmatica", TechnicalProtocolCodecs.CHANNEL_SYNCMATICA_MAIN, "goldleaf.protocol.syncmatica");
         }
 
         @Override
         public boolean onCustomPayload(final UUID playerId, final String channelId, final byte[] payload) {
             final GoldLeafConfig cfg = GoldLeafConfig.get();
             final int maxBytes = (cfg != null && cfg.protocols != null) ? Math.max(1024, cfg.protocols.syncmaticaMaxFileBytes) : 2 * 1024 * 1024;
-            final TechnicalProtocolCodecs.SyncmaticaPlacementHeader header =
-                TechnicalProtocolCodecs.decodeSyncmaticaHeader(payload, maxBytes);
-            if (header == null) {
-                return false;
-            }
-            this.lastHeaders.put(playerId, header);
-            this.validHeaders.incrementAndGet();
-            final PayloadSender sender = payloadSender;
             final SyncmaticaHeaderResponder responder = syncmaticaResponder;
-            if (sender != null && responder != null) {
-                final byte[] response = responder.respond(playerId, header);
-                if (response != null && sender.send(playerId, TechnicalProtocolCodecs.CHANNEL_SYNCMATICA_MAIN, response)) {
-                    this.outboundPackets.incrementAndGet();
-                }
-            }
-            return true;
-        }
-
-        @Override
-        public void onPlayerQuit(final UUID playerId) {
-            this.lastHeaders.remove(playerId);
+            return handleQuery(
+                playerId,
+                TechnicalProtocolCodecs.CHANNEL_SYNCMATICA_MAIN,
+                TechnicalProtocolCodecs.decodeSyncmaticaHeader(payload, maxBytes),
+                responder != null ? h -> responder.respond(playerId, h) : h -> null
+            );
         }
 
         public TechnicalProtocolCodecs.@Nullable SyncmaticaPlacementHeader lastHeader(final UUID playerId) {
-            return this.lastHeaders.get(playerId);
+            return lastEntry(playerId);
         }
 
         public long validHeaders() {
-            return this.validHeaders.get();
-        }
-
-        public long outboundPackets() {
-            return this.outboundPackets.get();
+            return validCount();
         }
     }
 
-    public static final class JadeHandler implements ClientProtocolHandler {
-        private static final Set<String> CHANNELS = Set.of(TechnicalProtocolCodecs.CHANNEL_JADE_REQUEST);
-        private final ConcurrentHashMap<UUID, TechnicalProtocolCodecs.JadeInspectRequest> lastRequests = new ConcurrentHashMap<>();
-        private final AtomicLong validRequests = new AtomicLong();
-        private final AtomicLong outboundPackets = new AtomicLong();
-
-        @Override
-        public String namespace() {
-            return "jade";
-        }
-
-        @Override
-        public Set<String> channelIds() {
-            return CHANNELS;
-        }
-
-        @Override
-        public String requiredPermission() {
-            return "goldleaf.protocol.jade";
+    public static final class JadeHandler extends AbstractQueryProtocolHandler<TechnicalProtocolCodecs.JadeInspectRequest> {
+        JadeHandler() {
+            super("jade", TechnicalProtocolCodecs.CHANNEL_JADE_REQUEST, "goldleaf.protocol.jade");
         }
 
         @Override
         public boolean onCustomPayload(final UUID playerId, final String channelId, final byte[] payload) {
-            final TechnicalProtocolCodecs.JadeInspectRequest req =
-                TechnicalProtocolCodecs.decodeJadeInspectRequest(payload);
-            if (req == null) {
-                return false;
-            }
-            this.lastRequests.put(playerId, req);
-            this.validRequests.incrementAndGet();
-            final PayloadSender sender = payloadSender;
             final JadeInspectResponder responder = jadeResponder;
-            if (sender != null && responder != null) {
-                final byte[] response = responder.respond(playerId, req);
-                if (response != null && sender.send(playerId, TechnicalProtocolCodecs.CHANNEL_JADE_REQUEST, response)) {
-                    this.outboundPackets.incrementAndGet();
-                }
-            }
-            return true;
-        }
-
-        @Override
-        public void onPlayerQuit(final UUID playerId) {
-            this.lastRequests.remove(playerId);
+            return handleQuery(
+                playerId,
+                TechnicalProtocolCodecs.CHANNEL_JADE_REQUEST,
+                TechnicalProtocolCodecs.decodeJadeInspectRequest(payload),
+                responder != null ? r -> responder.respond(playerId, r) : r -> null
+            );
         }
 
         public TechnicalProtocolCodecs.@Nullable JadeInspectRequest lastRequest(final UUID playerId) {
-            return this.lastRequests.get(playerId);
+            return lastEntry(playerId);
         }
 
         public long validRequests() {
-            return this.validRequests.get();
-        }
-
-        public long outboundPackets() {
-            return this.outboundPackets.get();
+            return validCount();
         }
     }
 

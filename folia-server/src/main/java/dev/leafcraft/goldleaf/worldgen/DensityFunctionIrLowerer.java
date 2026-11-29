@@ -103,6 +103,25 @@ public final class DensityFunctionIrLowerer {
             }
             return new SeedTables(padj, origins);
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof SeedTables other
+                && java.util.Arrays.equals(this.perlinPAdj, other.perlinPAdj)
+                && java.util.Arrays.equals(this.perlinOrigins, other.perlinOrigins));
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * java.util.Arrays.hashCode(this.perlinPAdj)
+                + java.util.Arrays.hashCode(this.perlinOrigins);
+        }
+
+        @Override
+        public String toString() {
+            return "SeedTables[perlinPAdj=" + java.util.Arrays.toString(this.perlinPAdj)
+                + ", perlinOrigins=" + java.util.Arrays.toString(this.perlinOrigins) + "]";
+        }
     }
 
     /**

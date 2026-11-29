@@ -597,6 +597,10 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
                 }
 
                 return loadAndRegisterLibrary(cacheKey, entrySymbol, kernelSymbol, soPath);
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                LOGGER.warn("[GoldLeaf-AOT S-004] Datapack AOT compilation/load interrupted for key '{}': {}", cacheKey, ex.getMessage());
+                return Optional.empty();
             } catch (final Exception ex) {
                 LOGGER.warn("[GoldLeaf-AOT S-004] Datapack AOT compilation/load failed for key '{}': {}", cacheKey, ex.getMessage());
                 return Optional.empty();

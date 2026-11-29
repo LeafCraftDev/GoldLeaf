@@ -907,6 +907,33 @@ public final class GpuBiomeRTree {
         int[] groupRootOffsets,
         int[] flatNodes6D
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof DepthGroupedRTree other
+                && this.groupCount == other.groupCount
+                && Arrays.equals(this.min4, other.min4)
+                && Arrays.equals(this.max4, other.max4)
+                && Arrays.equals(this.groupRootOffsets, other.groupRootOffsets)
+                && Arrays.equals(this.flatNodes6D, other.flatNodes6D));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Integer.hashCode(this.groupCount);
+            result = 31 * result + Arrays.hashCode(this.min4);
+            result = 31 * result + Arrays.hashCode(this.max4);
+            result = 31 * result + Arrays.hashCode(this.groupRootOffsets);
+            return 31 * result + Arrays.hashCode(this.flatNodes6D);
+        }
+
+        @Override
+        public String toString() {
+            return "DepthGroupedRTree[groupCount=" + this.groupCount
+                + ", min4=" + Arrays.toString(this.min4)
+                + ", max4=" + Arrays.toString(this.max4)
+                + ", groupRootOffsets=" + Arrays.toString(this.groupRootOffsets)
+                + ", flatNodes6D=" + Arrays.toString(this.flatNodes6D) + "]";
+        }
     }
 
     private static final class PrunedNode6D {
@@ -1250,6 +1277,44 @@ public final class GpuBiomeRTree {
         List<String> bridgeVars,
         boolean onlyDepthVariesWithY
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof Climate2DSplit other
+                && Objects.equals(this.xParam, other.xParam)
+                && Objects.equals(this.yParam, other.yParam)
+                && Objects.equals(this.zParam, other.zParam)
+                && Arrays.equals(this.chVars, other.chVars)
+                && Objects.equals(this.stmts2D, other.stmts2D)
+                && Objects.equals(this.stmtsY, other.stmtsY)
+                && Objects.equals(this.bridgeVars, other.bridgeVars)
+                && this.onlyDepthVariesWithY == other.onlyDepthVariesWithY);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.xParam,
+                this.yParam,
+                this.zParam,
+                this.stmts2D,
+                this.stmtsY,
+                this.bridgeVars,
+                this.onlyDepthVariesWithY
+            );
+            return 31 * result + Arrays.hashCode(this.chVars);
+        }
+
+        @Override
+        public String toString() {
+            return "Climate2DSplit[xParam=" + this.xParam
+                + ", yParam=" + this.yParam
+                + ", zParam=" + this.zParam
+                + ", chVars=" + Arrays.toString(this.chVars)
+                + ", stmts2D=" + this.stmts2D
+                + ", stmtsY=" + this.stmtsY
+                + ", bridgeVars=" + this.bridgeVars
+                + ", onlyDepthVariesWithY=" + this.onlyDepthVariesWithY + "]";
+        }
     }
 
     static @Nullable Climate2DSplit trySplitClimate6For2DHoisting(final String helperPrefix) {

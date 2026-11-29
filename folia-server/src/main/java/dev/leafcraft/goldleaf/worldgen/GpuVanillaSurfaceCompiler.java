@@ -236,6 +236,51 @@ public final class GpuVanillaSurfaceCompiler {
             this.holderIdCache.putIfAbsent(biome, b);
             return b;
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof CompiledCpuSurfaceProgram other
+                && Objects.equals(this.c11Source, other.c11Source)
+                && Objects.equals(this.entrySymbol, other.entrySymbol)
+                && Arrays.equals(this.blockPalette, other.blockPalette)
+                && Objects.equals(this.biomeKeyToId, other.biomeKeyToId)
+                && this.defaultFluidIsAir == other.defaultFluidIsAir
+                && this.hasHeightmaps == other.hasHeightmaps
+                && Objects.equals(this.holderIdCache, other.holderIdCache)
+                && Objects.equals(this.seedTables, other.seedTables)
+                && Arrays.equals(this.clayBands64, other.clayBands64)
+                && Arrays.equals(this.rngSeeds, other.rngSeeds));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.c11Source,
+                this.entrySymbol,
+                this.biomeKeyToId,
+                this.defaultFluidIsAir,
+                this.hasHeightmaps,
+                this.holderIdCache,
+                this.seedTables
+            );
+            result = 31 * result + Arrays.hashCode(this.blockPalette);
+            result = 31 * result + Arrays.hashCode(this.clayBands64);
+            return 31 * result + Arrays.hashCode(this.rngSeeds);
+        }
+
+        @Override
+        public String toString() {
+            return "CompiledCpuSurfaceProgram[c11Source=" + this.c11Source
+                + ", entrySymbol=" + this.entrySymbol
+                + ", blockPalette=" + Arrays.toString(this.blockPalette)
+                + ", biomeKeyToId=" + this.biomeKeyToId
+                + ", defaultFluidIsAir=" + this.defaultFluidIsAir
+                + ", hasHeightmaps=" + this.hasHeightmaps
+                + ", holderIdCache=" + this.holderIdCache
+                + ", seedTables=" + this.seedTables
+                + ", clayBands64=" + Arrays.toString(this.clayBands64)
+                + ", rngSeeds=" + Arrays.toString(this.rngSeeds) + "]";
+        }
     }
 
     private record PositionalRngSpec(boolean isLegacy, long seedLo, long seedHi) {

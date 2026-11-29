@@ -55,6 +55,27 @@ public final class GoldLeafPrioritizedLcaDictionary {
         String[] canonicalBlockStates,
         String[] canonicalBiomes
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof Snapshot other
+                && this.version == other.version
+                && Arrays.equals(this.canonicalBlockStates, other.canonicalBlockStates)
+                && Arrays.equals(this.canonicalBiomes, other.canonicalBiomes));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Integer.hashCode(this.version);
+            result = 31 * result + Arrays.hashCode(this.canonicalBlockStates);
+            return 31 * result + Arrays.hashCode(this.canonicalBiomes);
+        }
+
+        @Override
+        public String toString() {
+            return "Snapshot[version=" + this.version
+                + ", canonicalBlockStates=" + Arrays.toString(this.canonicalBlockStates)
+                + ", canonicalBiomes=" + Arrays.toString(this.canonicalBiomes) + "]";
+        }
     }
 
     private GoldLeafPrioritizedLcaDictionary(final int maxBlocks, final int maxBiomes) {

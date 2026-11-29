@@ -1,9 +1,7 @@
 package dev.leafcraft.goldleaf.worldgen;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.IntBuffer;
-import java.nio.ShortBuffer;
 
 /**
  * Reusable off-heap direct {@link ByteBuffer} container for compact GPU section-palette DMA
@@ -18,7 +16,7 @@ import java.nio.ShortBuffer;
  * @governedBy goldleaf-ADR-004, goldleaf-ADR-017
  * @trace S-002, S-004
  */
-public final class CompactSectionWritebackBuffer {
+public final class CompactSectionWritebackBuffer extends AbstractCompactWritebackBuffer {
 
     public static final int CODE_AIR = 0;
     public static final int CODE_DEFAULT_BLOCK = 1;
@@ -27,69 +25,21 @@ public final class CompactSectionWritebackBuffer {
 
     public static final int WORDS_PER_SECTION = 256;
     public static final int WORD_BYTES_PER_SECTION = WORDS_PER_SECTION * Integer.BYTES;
-    public static final int META_SHORTS_PER_SECTION = 4;
-    public static final int META_BYTES_PER_SECTION = META_SHORTS_PER_SECTION * Short.BYTES;
     public static final int TOTAL_BYTES_PER_SECTION = WORD_BYTES_PER_SECTION + META_BYTES_PER_SECTION;
 
-    private int capacitySections;
-    private ByteBuffer wordsDirectBuffer;
     private IntBuffer wordsIntView;
-    private ByteBuffer metaDirectBuffer;
-    private ShortBuffer metaShortView;
 
     public CompactSectionWritebackBuffer(final int initialSectionCapacity) {
-        if (initialSectionCapacity <= 0) {
-            throw new IllegalArgumentException("initialSectionCapacity must be > 0");
-        }
-        allocate(initialSectionCapacity);
+        super(initialSectionCapacity, WORD_BYTES_PER_SECTION);
     }
 
-    /**
-     * Ensures off-heap capacity for {@code batchCount * sectionCount} sections, growing lazily
-     * only when a larger wave is dispatched.
-     */
-    public void ensureCapacity(final int batchCount, final int sectionCount) {
-        if (batchCount <= 0 || sectionCount <= 0) {
-            throw new IllegalArgumentException("batchCount and sectionCount must be > 0");
-        }
-        final int requiredSections = Math.multiplyExact(batchCount, sectionCount);
-        if (requiredSections > this.capacitySections) {
-            allocate(requiredSections);
-        }
-    }
-
-    private void allocate(final int sections) {
-        final int wordBytes = Math.multiplyExact(sections, WORD_BYTES_PER_SECTION);
-        final int metaBytes = Math.multiplyExact(sections, META_BYTES_PER_SECTION);
-        this.wordsDirectBuffer = ByteBuffer.allocateDirect(wordBytes).order(ByteOrder.LITTLE_ENDIAN);
-        this.wordsIntView = this.wordsDirectBuffer.asIntBuffer();
-        this.metaDirectBuffer = ByteBuffer.allocateDirect(metaBytes).order(ByteOrder.LITTLE_ENDIAN);
-        this.metaShortView = this.metaDirectBuffer.asShortBuffer();
-        this.capacitySections = sections;
-    }
-
-    public int capacitySections() {
-        return this.capacitySections;
-    }
-
-    public ByteBuffer wordsDirectBuffer() {
-        return this.wordsDirectBuffer;
-    }
-
-    public ByteBuffer metaDirectBuffer() {
-        return this.metaDirectBuffer;
-    }
-
-    public int nonEmptyCount(final int globalSectionIndex) {
-        return this.metaShortView.get(globalSectionIndex << 2) & 0xFFFF;
-    }
-
-    public int fluidCount(final int globalSectionIndex) {
-        return this.metaShortView.get((globalSectionIndex << 2) + 1) & 0xFFFF;
+    @Override
+    protected void onAllocated(final ByteBuffer wordsBuffer) {
+        this.wordsIntView = wordsBuffer.asIntBuffer();
     }
 
     public int codeMask(final int globalSectionIndex) {
-        return this.metaShortView.get((globalSectionIndex << 2) + 2) & 0xFFFF;
+        return rawCodeMask(globalSectionIndex);
     }
 
     /**
@@ -97,11 +47,7 @@ public final class CompactSectionWritebackBuffer {
      * shares that code, or {@code -1} if the section is mixed.
      */
     public int uniformCode(final int globalSectionIndex) {
-        final int mask = codeMask(globalSectionIndex);
-        if (Integer.bitCount(mask) == 1) {
-            return Integer.numberOfTrailingZeros(mask);
-        }
-        return -1;
+        return uniformCodeFromMask(codeMask(globalSectionIndex));
     }
 
     /**

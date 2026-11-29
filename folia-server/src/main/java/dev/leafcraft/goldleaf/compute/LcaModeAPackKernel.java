@@ -66,6 +66,25 @@ public final class LcaModeAPackKernel {
                 );
             }
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof SectionInput other
+                && java.util.Arrays.equals(this.localOrdinals4096, other.localOrdinals4096)
+                && java.util.Arrays.equals(this.paletteRuntimeIds, other.paletteRuntimeIds));
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * java.util.Arrays.hashCode(this.localOrdinals4096)
+                + java.util.Arrays.hashCode(this.paletteRuntimeIds);
+        }
+
+        @Override
+        public String toString() {
+            return "SectionInput[localOrdinals4096=" + java.util.Arrays.toString(this.localOrdinals4096)
+                + ", paletteRuntimeIds=" + java.util.Arrays.toString(this.paletteRuntimeIds) + "]";
+        }
     }
 
     /**
@@ -105,6 +124,45 @@ public final class LcaModeAPackKernel {
 
         public static DirectSlotHeader uniform(final int stateId) {
             return new DirectSlotHeader(OUT_MODE_UNIFORM, 0, 0, 0, 0, 0L, EMPTY_PALETTE, stateId);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof DirectSlotHeader other
+                && this.outMode == other.outMode
+                && this.payloadOffsetInOutBuf == other.payloadOffsetInOutBuf
+                && this.payloadLength == other.payloadLength
+                && this.curveId == other.curveId
+                && this.blockMode == other.blockMode
+                && this.octreeMask64 == other.octreeMask64
+                && java.util.Arrays.equals(this.paletteRuntimeIds, other.paletteRuntimeIds)
+                && this.uniformStateId == other.uniformStateId);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.outMode,
+                this.payloadOffsetInOutBuf,
+                this.payloadLength,
+                this.curveId,
+                this.blockMode,
+                this.octreeMask64,
+                this.uniformStateId
+            );
+            return 31 * result + java.util.Arrays.hashCode(this.paletteRuntimeIds);
+        }
+
+        @Override
+        public String toString() {
+            return "DirectSlotHeader[outMode=" + this.outMode
+                + ", payloadOffsetInOutBuf=" + this.payloadOffsetInOutBuf
+                + ", payloadLength=" + this.payloadLength
+                + ", curveId=" + this.curveId
+                + ", blockMode=" + this.blockMode
+                + ", octreeMask64=" + this.octreeMask64
+                + ", paletteRuntimeIds=" + java.util.Arrays.toString(this.paletteRuntimeIds)
+                + ", uniformStateId=" + this.uniformStateId + "]";
         }
     }
 
@@ -186,6 +244,42 @@ public final class LcaModeAPackKernel {
                 WORKGROUP_SIZE,
                 false
             );
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj || (obj instanceof PackedBatch other
+                && this.sectionCount == other.sectionCount
+                && Objects.equals(this.inputBuffer, other.inputBuffer)
+                && this.inputBytes == other.inputBytes
+                && Objects.equals(this.outputBuffer, other.outputBuffer)
+                && this.outputBytes == other.outputBytes
+                && java.util.Arrays.equals(this.params, other.params)
+                && this.globalWorkItems == other.globalWorkItems);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.sectionCount,
+                this.inputBuffer,
+                this.inputBytes,
+                this.outputBuffer,
+                this.outputBytes,
+                this.globalWorkItems
+            );
+            return 31 * result + java.util.Arrays.hashCode(this.params);
+        }
+
+        @Override
+        public String toString() {
+            return "PackedBatch[sectionCount=" + this.sectionCount
+                + ", inputBuffer=" + this.inputBuffer
+                + ", inputBytes=" + this.inputBytes
+                + ", outputBuffer=" + this.outputBuffer
+                + ", outputBytes=" + this.outputBytes
+                + ", params=" + java.util.Arrays.toString(this.params)
+                + ", globalWorkItems=" + this.globalWorkItems + "]";
         }
     }
 
