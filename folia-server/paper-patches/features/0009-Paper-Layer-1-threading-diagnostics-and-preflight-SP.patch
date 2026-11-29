@@ -119,6 +119,7 @@ index b6dcbd88ea31ea5f87e036afadfb748e5f430fec..05aafd1e54b5d5a0c367d1d974905131
      }
  
 diff --git a/src/main/java/io/papermc/paper/plugin/provider/source/PluginFlagProviderSource.java b/src/main/java/io/papermc/paper/plugin/provider/source/PluginFlagProviderSource.java
+index ac55ae0e30119556f01e2e36c20fc63a111fae5f..6f92815329cc74558c7d3953656557a1c474cfa7 100644
 --- a/src/main/java/io/papermc/paper/plugin/provider/source/PluginFlagProviderSource.java
 +++ b/src/main/java/io/papermc/paper/plugin/provider/source/PluginFlagProviderSource.java
 @@ -27,6 +27,9 @@ public class PluginFlagProviderSource implements ProviderSource<List<Path>, List
@@ -131,7 +132,7 @@ diff --git a/src/main/java/io/papermc/paper/plugin/provider/source/PluginFlagPro
          return files;
      }
  
- diff --git a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
+diff --git a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
 index 9012d664958c433478ecb774241d7555d8c1a35e..2071e638a2075f62aecac33581d02e7081475de9 100644
 --- a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
 +++ b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
@@ -320,7 +321,7 @@ index 922d82af5289db65f562da82eb51c0a4eb7a3107..811dba81649c9ca0a91711b4bde0bfd8
 +            try {
 +                run.run();
 +            } catch (final Throwable throwable) {
-+                plugin.getLogger().log(Level.WARNING, "Immediate global task for " + plugin.getPluginMeta().getDisplayName() + " generated an exception", throwable);
++                plugin.getLogger().log(Level.WARNING, "Immediate global task for " + plugin.getDescription().getFullName() + " generated an exception", throwable);
 +            }
 +        });
 +    }
@@ -330,7 +331,7 @@ index 922d82af5289db65f562da82eb51c0a4eb7a3107..811dba81649c9ca0a91711b4bde0bfd8
      public ScheduledTask run(final Plugin plugin, final Consumer<ScheduledTask> task) {
          return this.runDelayed(plugin, task, 1);
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index 2cc1b8c44e1f76f3e058d631f101aa06ee5edc2a..a1fbc2e8c660fe86218b7d4f835deb736c45e285 100644
+index 25fb3d3fd8626ae6a5f24b2ff334e0100b629e9a..141ee1b731c775cb691613efa485435f88aff357 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -613,7 +613,9 @@ public final class CraftServer implements Server {

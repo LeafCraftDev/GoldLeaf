@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.scheduler;
 
 import dev.leafcraft.goldleaf.storage.LcaChunkResidencyCache;
+import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
 import dev.leafcraft.goldleaf.storage.RegionStorageProvider;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import io.papermc.paper.threadedregions.scheduler.AsyncReadRouter;
@@ -54,6 +55,7 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
     }
 
     private final LcaChunkResidencyCache residencyCache;
+    private final @Nullable Function<String, LcaChunkResidencyCache> worldResidencyResolver;
     private final @Nullable LcaChunkResidencyCache haloCache;
     private final @Nullable RegionStorageProvider coldStorageProvider;
     private final @Nullable RemoteShardChunkRpcClient remoteShardRpcClient;
@@ -62,7 +64,7 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
         final LcaChunkResidencyCache residencyCache,
         final @Nullable RegionStorageProvider coldStorageProvider
     ) {
-        this(residencyCache, null, coldStorageProvider, null);
+        this(residencyCache, null, null, coldStorageProvider, null);
     }
 
     public TieredChunkReadRouter(
@@ -70,7 +72,7 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
         final @Nullable RegionStorageProvider coldStorageProvider,
         final @Nullable RemoteShardChunkRpcClient remoteShardRpcClient
     ) {
-        this(residencyCache, null, coldStorageProvider, remoteShardRpcClient);
+        this(residencyCache, null, null, coldStorageProvider, remoteShardRpcClient);
     }
 
     public TieredChunkReadRouter(
@@ -79,7 +81,18 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
         final @Nullable RegionStorageProvider coldStorageProvider,
         final @Nullable RemoteShardChunkRpcClient remoteShardRpcClient
     ) {
+        this(residencyCache, null, haloCache, coldStorageProvider, remoteShardRpcClient);
+    }
+
+    public TieredChunkReadRouter(
+        final LcaChunkResidencyCache residencyCache,
+        final @Nullable Function<String, LcaChunkResidencyCache> worldResidencyResolver,
+        final @Nullable LcaChunkResidencyCache haloCache,
+        final @Nullable RegionStorageProvider coldStorageProvider,
+        final @Nullable RemoteShardChunkRpcClient remoteShardRpcClient
+    ) {
         this.residencyCache = Objects.requireNonNull(residencyCache, "residencyCache");
+        this.worldResidencyResolver = worldResidencyResolver;
         this.haloCache = haloCache;
         this.coldStorageProvider = coldStorageProvider;
         this.remoteShardRpcClient = remoteShardRpcClient;
@@ -132,14 +145,57 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
         final @Nullable MidTickReadDrain midTickReadDrain,
         final boolean requestLiveMidTickRead
     ) {
+        return this.probeChunk(
+            LcaResidencyManager.DEFAULT_WORLD_ID,
+            chunkKey,
+            chunkX,
+            chunkZ,
+            runtimeStateLookup,
+            residentReader,
+            coldDiskReader,
+            fallbackSupplier,
+            asyncIoExecutor,
+            localInterruptExecutor,
+            midTickReadDrain,
+            requestLiveMidTickRead
+        );
+    }
+
+    /**
+     * Multi-world latency-tiered probe resolving the target world's residency cache and
+     * passing {@code worldId} to Tier 4 remote shard RPCs.
+     */
+    public <T> CompletableFuture<RoutedReadResult<T>> probeChunk(
+        final @Nullable String worldId,
+        final long chunkKey,
+        final int chunkX,
+        final int chunkZ,
+        final Function<String, Integer> runtimeStateLookup,
+        final Function<LcaChunkResidencyCache.FrozenReadSnapshot, T> residentReader,
+        final Function<RawChunkFrameSnapshot, T> coldDiskReader,
+        final Supplier<T> fallbackSupplier,
+        final Executor asyncIoExecutor,
+        final @Nullable Executor localInterruptExecutor,
+        final @Nullable MidTickReadDrain midTickReadDrain,
+        final boolean requestLiveMidTickRead
+    ) {
         Objects.requireNonNull(runtimeStateLookup, "runtimeStateLookup");
         Objects.requireNonNull(residentReader, "residentReader");
         Objects.requireNonNull(coldDiskReader, "coldDiskReader");
         Objects.requireNonNull(fallbackSupplier, "fallbackSupplier");
         Objects.requireNonNull(asyncIoExecutor, "asyncIoExecutor");
 
+        final String resolvedWorldId = (worldId == null || worldId.isEmpty())
+            ? LcaResidencyManager.DEFAULT_WORLD_ID
+            : worldId;
+        final LcaChunkResidencyCache targetCache = this.worldResidencyResolver != null
+            ? this.worldResidencyResolver.apply(resolvedWorldId)
+            : this.residencyCache;
+
         // Tier 0 / Tier 1: lock-free, cache-line-isolated resident immutable snapshot lookup
-        final LcaChunkResidencyCache.FrozenReadSnapshot snapshot = this.residencyCache.getReadSnapshot(chunkKey);
+        final LcaChunkResidencyCache.FrozenReadSnapshot snapshot = targetCache != null
+            ? targetCache.getReadSnapshot(chunkKey)
+            : null;
         if (snapshot != null) {
             if (!snapshot.isClean() && requestLiveMidTickRead && midTickReadDrain != null) {
                 try {
@@ -177,10 +233,10 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
             }
         }
 
-        // Tier 4: remote LeafShard non-blocking async RPC (goldleaf-ADR-002, S-005)
-        if (this.remoteShardRpcClient != null && this.remoteShardRpcClient.isRemoteOwned(chunkKey, chunkX, chunkZ)) {
+        // Tier 4: remote LeafShard / GoldLeaf shard non-blocking async RPC (goldleaf-ADR-002, S-005)
+        if (this.remoteShardRpcClient != null && this.remoteShardRpcClient.isRemoteOwned(resolvedWorldId, chunkKey, chunkX, chunkZ)) {
             return this.remoteShardRpcClient
-                .fetchRemoteChunkFrame(chunkKey, chunkX, chunkZ, runtimeStateLookup)
+                .fetchRemoteChunkFrame(resolvedWorldId, chunkKey, chunkX, chunkZ, runtimeStateLookup)
                 .handle((remoteFrame, error) -> {
                     if (error != null) {
                         if (isCancellation(error)) {

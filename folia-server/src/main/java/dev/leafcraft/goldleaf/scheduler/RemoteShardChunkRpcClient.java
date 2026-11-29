@@ -25,6 +25,19 @@ public interface RemoteShardChunkRpcClient extends Closeable {
     boolean isRemoteOwned(long chunkKey, int chunkX, int chunkZ);
 
     /**
+     * Multi-world ownership check returning {@code true} if the given chunk in {@code worldId} is
+     * currently owned by a remote {@code LeafShard} / GoldLeaf shard node outside this node's halo.
+     */
+    default boolean isRemoteOwned(
+        final @Nullable String worldId,
+        final long chunkKey,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        return this.isRemoteOwned(chunkKey, chunkX, chunkZ);
+    }
+
+    /**
      * Dispatches a strictly non-blocking asynchronous Tier 4 chunk-frame read RPC to the owning
      * remote shard ({@code S-005}).
      *
@@ -38,6 +51,20 @@ public interface RemoteShardChunkRpcClient extends Closeable {
         int chunkZ,
         Function<String, Integer> runtimeStateLookup
     );
+
+    /**
+     * Multi-world overload dispatching a non-blocking Tier 4 chunk-frame read RPC for
+     * {@code worldId}.
+     */
+    default CompletableFuture<@Nullable RawChunkFrameSnapshot> fetchRemoteChunkFrame(
+        final @Nullable String worldId,
+        final long chunkKey,
+        final int chunkX,
+        final int chunkZ,
+        final Function<String, Integer> runtimeStateLookup
+    ) {
+        return this.fetchRemoteChunkFrame(chunkKey, chunkX, chunkZ, runtimeStateLookup);
+    }
 
     /**
      * Closes the RPC client and deterministically cancels all in-flight RPC futures ({@code S-002}).

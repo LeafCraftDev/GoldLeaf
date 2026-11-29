@@ -1,13 +1,15 @@
 package io.papermc.paper.threadedregions;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
+import ca.spottedleaf.concurrentutil.collection.MultiThreadedQueue;
+import dev.leafcraft.goldleaf.scheduler.RegionChunkPacer;
 import java.lang.reflect.Field;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Verifies {@link RegionizedTaskQueue.RegionTaskQueueData#drainTasks(long)} soft per-tick chunk
@@ -23,8 +25,8 @@ public final class RegionizedChunkTaskDrainBudgetTest {
     ) throws Exception {
         final Field queueField = RegionizedTaskQueue.WorldRegionTaskData.class.getDeclaredField("globalChunkTask");
         queueField.setAccessible(true);
-        final ca.spottedleaf.concurrentutil.collection.MultiThreadedQueue<Runnable> queue =
-            (ca.spottedleaf.concurrentutil.collection.MultiThreadedQueue<Runnable>) queueField.get(worldData);
+        final MultiThreadedQueue<Runnable> queue =
+            (MultiThreadedQueue<Runnable>) queueField.get(worldData);
         queue.add(task);
     }
 
@@ -62,9 +64,9 @@ public final class RegionizedChunkTaskDrainBudgetTest {
     void predictiveBudgetPacerStopsBeforeOverrunningRemainingTickHeadroom() throws Exception {
         final RegionizedTaskQueue.WorldRegionTaskData worldData = new RegionizedTaskQueue.WorldRegionTaskData(null);
         final RegionizedTaskQueue.RegionTaskQueueData regionData = new RegionizedTaskQueue.RegionTaskQueueData(worldData, null);
-        final dev.leafcraft.goldleaf.scheduler.RegionChunkPacer pacer =
-            new dev.leafcraft.goldleaf.scheduler.RegionChunkPacer(
-                dev.leafcraft.goldleaf.scheduler.RegionChunkPacer.Config.defaults()
+        final RegionChunkPacer pacer =
+            new RegionChunkPacer(
+                RegionChunkPacer.Config.defaults()
             );
         // Prime EWMA to ~2 ms/task
         for (int i = 0; i < 16; i++) {

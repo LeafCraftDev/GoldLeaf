@@ -6,6 +6,7 @@ import dev.leafcraft.goldleaf.network.NetworkBootstrapRegistrar;
 import dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient;
 import dev.leafcraft.goldleaf.scheduler.RemoteShardChunkRpcClient;
 import dev.leafcraft.goldleaf.scheduler.TieredChunkReadRouter;
+import dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar;
 import dev.leafcraft.goldleaf.storage.LcaChunkResidencyCache;
 import dev.leafcraft.goldleaf.storage.RegionStorageProvider;
 import dev.leafcraft.goldleaf.storage.StorageBootstrapRegistrar;
@@ -50,6 +51,7 @@ public final class GoldLeafBootstrap {
         NetworkBootstrapRegistrar.register(config);
         TelemetryAndServicesBootstrapRegistrar.register(config);
         StorageBootstrapRegistrar.rewireTieredReadRouter(config);
+        ShardingBootstrapRegistrar.register(config);
         registered = true;
     }
 

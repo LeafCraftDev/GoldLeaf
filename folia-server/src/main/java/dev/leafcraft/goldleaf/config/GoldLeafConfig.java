@@ -79,6 +79,54 @@ public final class GoldLeafConfig {
     @Comment("Tier 1 native C11/SIMD accelerator settings via JDK 25 FFM (goldleaf-ADR-028).")
     public NativeAccel nativeAccel = new NativeAccel();
 
+    @Setting("sharding")
+    @Comment("Native Layer 2 multi-node Folia region sharding engine settings (opt-in, default false; goldleaf-ADR-001 Stage 4).")
+    public Sharding sharding = new Sharding();
+
+    @ConfigSerializable
+    public static final class Sharding {
+
+        @Setting("enabled")
+        @Comment("Enables GoldLeaf's native Layer 2 multi-node sharding engine without requiring an external sharding plugin (default false).")
+        public boolean enabled = false;
+
+        @Setting("node-id")
+        @Comment("Unique identifier for this GoldLeaf shard node within the cluster (must be non-blank).")
+        public String nodeId = "goldleaf-node-0";
+
+        @Setting("bind-host")
+        @Comment("Local bind address for the non-blocking LSHD UDP peer mesh transport.")
+        public String bindHost = "127.0.0.1";
+
+        @Setting("bind-port")
+        @Comment("Local UDP port for the non-blocking LSHD peer mesh transport ([1024, 65535], or 0 for ephemeral in tests).")
+        public int bindPort = 25590;
+
+        @Setting("peers")
+        @Comment("Map of peer shard node IDs to host:port endpoints (e.g., goldleaf-node-1: 10.0.0.2:25590).")
+        public java.util.Map<String, String> peers = new java.util.LinkedHashMap<>();
+
+        @Setting("lease-ttl-ms")
+        @Comment("Default lease TTL in milliseconds for locally acquired region sections (must be >= 1000).")
+        public long leaseTtlMs = 15_000L;
+
+        @Setting("handoff-cooldown-ms")
+        @Comment("Cooldown/lock window in milliseconds per player during cross-shard handoff to prevent duplicate switches or container dupes (must be >= 100).")
+        public long handoffCooldownMs = 1_500L;
+
+        @Setting("enforce-single-owner-containers")
+        @Comment("Blocks container opens targeting remotely leased sections or while a player handoff is in flight.")
+        public boolean enforceSingleOwnerContainers = true;
+
+        @Setting("arbitrate-cross-seam-combat")
+        @Comment("Defers/arbitrates damage on players in active cross-shard handoff or remotely leased sections.")
+        public boolean arbitrateCrossSeamCombat = true;
+
+        @Setting("forward-cross-seam-ticks")
+        @Comment("Forwards scheduled block/fluid ticks targeting remotely leased sections over the LSHD peer mesh.")
+        public boolean forwardCrossSeamTicks = true;
+    }
+
     @ConfigSerializable
     public static final class NativeAccel {
 
@@ -1590,6 +1638,43 @@ public final class GoldLeafConfig {
                 "goldleaf.yml native-accel.offheap-slab-max-mb must be in [4, 512], got "
                     + this.nativeAccel.offheapSlabMaxMb
             );
+        }
+        if (this.sharding == null) {
+            this.sharding = new Sharding();
+        }
+        if (this.sharding.nodeId == null || this.sharding.nodeId.isBlank()) {
+            throw new ConfigurateException("goldleaf.yml sharding.node-id must not be blank");
+        }
+        if (this.sharding.bindHost == null || this.sharding.bindHost.isBlank()) {
+            throw new ConfigurateException("goldleaf.yml sharding.bind-host must not be blank");
+        }
+        if (this.sharding.bindPort != 0 && (this.sharding.bindPort < 1024 || this.sharding.bindPort > 65535)) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.bind-port must be 0 or in [1024, 65535], got " + this.sharding.bindPort
+            );
+        }
+        if (this.sharding.leaseTtlMs < 1_000L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.lease-ttl-ms must be >= 1000, got " + this.sharding.leaseTtlMs
+            );
+        }
+        if (this.sharding.handoffCooldownMs < 100L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.handoff-cooldown-ms must be >= 100, got " + this.sharding.handoffCooldownMs
+            );
+        }
+        if (this.sharding.peers == null) {
+            this.sharding.peers = new java.util.LinkedHashMap<>();
+        }
+        for (final var entry : this.sharding.peers.entrySet()) {
+            if (entry.getKey() == null || entry.getKey().isBlank()) {
+                throw new ConfigurateException("goldleaf.yml sharding.peers keys must not be blank");
+            }
+            if (entry.getValue() == null || entry.getValue().isBlank() || !entry.getValue().contains(":")) {
+                throw new ConfigurateException(
+                    "goldleaf.yml sharding.peers[" + entry.getKey() + "] must be host:port, got " + entry.getValue()
+                );
+            }
         }
         this.configVersion = CURRENT_VERSION;
     }

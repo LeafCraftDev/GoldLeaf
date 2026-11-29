@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.scheduler;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import io.github.dailystruggle.anvil.stream.LcaRemoteStreamCodec;
 import java.io.ByteArrayInputStream;
@@ -70,10 +71,26 @@ public final class LshdRemoteShardRpcClient implements RemoteShardChunkRpcClient
     @FunctionalInterface
     public interface RemoteShardLocator {
         @Nullable String resolveRemoteShardId(long chunkKey, int chunkX, int chunkZ);
+
+        default @Nullable String resolveRemoteShardId(
+            final @Nullable String worldId,
+            final long chunkKey,
+            final int chunkX,
+            final int chunkZ
+        ) {
+            return this.resolveRemoteShardId(chunkKey, chunkX, chunkZ);
+        }
     }
 
     /** Decoded Tier 4 {@code LSHD} chunk-probe request frame. */
-    public record ProbeRequest(long requestId, int chunkX, int chunkZ) {
+    public record ProbeRequest(long requestId, String worldId, int chunkX, int chunkZ) {
+        public ProbeRequest {
+            worldId = (worldId == null || worldId.isEmpty()) ? LcaResidencyManager.DEFAULT_WORLD_ID : worldId;
+        }
+
+        public ProbeRequest(final long requestId, final int chunkX, final int chunkZ) {
+            this(requestId, LcaResidencyManager.DEFAULT_WORLD_ID, chunkX, chunkZ);
+        }
     }
 
     /** Decoded Tier 4 {@code LSHD} chunk-probe response frame. */
@@ -135,10 +152,20 @@ public final class LshdRemoteShardRpcClient implements RemoteShardChunkRpcClient
 
     @Override
     public boolean isRemoteOwned(final long chunkKey, final int chunkX, final int chunkZ) {
+        return this.isRemoteOwned(LcaResidencyManager.DEFAULT_WORLD_ID, chunkKey, chunkX, chunkZ);
+    }
+
+    @Override
+    public boolean isRemoteOwned(
+        final @Nullable String worldId,
+        final long chunkKey,
+        final int chunkX,
+        final int chunkZ
+    ) {
         if (this.closed.get()) {
             return false;
         }
-        final String shardId = this.shardLocator.resolveRemoteShardId(chunkKey, chunkX, chunkZ);
+        final String shardId = this.shardLocator.resolveRemoteShardId(worldId, chunkKey, chunkX, chunkZ);
         return shardId != null && !shardId.isEmpty();
     }
 
@@ -149,12 +176,23 @@ public final class LshdRemoteShardRpcClient implements RemoteShardChunkRpcClient
         final int chunkZ,
         final Function<String, Integer> runtimeStateLookup
     ) {
+        return this.fetchRemoteChunkFrame(LcaResidencyManager.DEFAULT_WORLD_ID, chunkKey, chunkX, chunkZ, runtimeStateLookup);
+    }
+
+    @Override
+    public CompletableFuture<@Nullable RawChunkFrameSnapshot> fetchRemoteChunkFrame(
+        final @Nullable String worldId,
+        final long chunkKey,
+        final int chunkX,
+        final int chunkZ,
+        final Function<String, Integer> runtimeStateLookup
+    ) {
         Objects.requireNonNull(runtimeStateLookup, "runtimeStateLookup");
         if (this.closed.get()) {
             return CompletableFuture.failedFuture(new CancellationException("LshdRemoteShardRpcClient is closed"));
         }
 
-        final String targetShardId = this.shardLocator.resolveRemoteShardId(chunkKey, chunkX, chunkZ);
+        final String targetShardId = this.shardLocator.resolveRemoteShardId(worldId, chunkKey, chunkX, chunkZ);
         if (targetShardId == null || targetShardId.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
@@ -176,7 +214,7 @@ public final class LshdRemoteShardRpcClient implements RemoteShardChunkRpcClient
             return future;
         }
 
-        final byte[] encodedRequest = encodeProbeRequest(requestId, chunkX, chunkZ);
+        final byte[] encodedRequest = encodeProbeRequest(requestId, worldId, chunkX, chunkZ);
         try {
             this.frameSender.accept(targetShardId, encodedRequest);
         } catch (final Throwable sendFailure) {
@@ -272,10 +310,25 @@ public final class LshdRemoteShardRpcClient implements RemoteShardChunkRpcClient
     // =========================================================================
 
     /**
-     * Encodes an {@code LSHD} v1 Tier 4 chunk-probe request frame (22 bytes).
+     * Encodes an {@code LSHD} v1 Tier 4 chunk-probe request frame (22 bytes for default Overworld).
      */
     public static byte[] encodeProbeRequest(final long requestId, final int chunkX, final int chunkZ) {
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream(22);
+        return encodeProbeRequest(requestId, LcaResidencyManager.DEFAULT_WORLD_ID, chunkX, chunkZ);
+    }
+
+    /**
+     * Encodes a multi-world {@code LSHD} v1 Tier 4 chunk-probe request frame (22 bytes for default
+     * Overworld, or 22 bytes + UTF {@code worldId} for non-default dimensions).
+     */
+    public static byte[] encodeProbeRequest(
+        final long requestId,
+        final @Nullable String worldId,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        final boolean includeWorldId = worldId != null && !worldId.isEmpty()
+            && !LcaResidencyManager.DEFAULT_WORLD_ID.equals(worldId);
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(includeWorldId ? 24 + worldId.length() : 22);
         try (DataOutputStream out = new DataOutputStream(baos)) {
             out.writeInt(PEER_FRAME_MAGIC);
             out.writeByte(PEER_FRAME_VERSION);
@@ -283,6 +336,9 @@ public final class LshdRemoteShardRpcClient implements RemoteShardChunkRpcClient
             out.writeLong(requestId);
             out.writeInt(chunkX);
             out.writeInt(chunkZ);
+            if (includeWorldId) {
+                out.writeUTF(worldId);
+            }
         } catch (final IOException impossible) {
             throw new IllegalStateException(impossible);
         }
@@ -295,15 +351,25 @@ public final class LshdRemoteShardRpcClient implements RemoteShardChunkRpcClient
      */
     public static ProbeRequest decodeProbeRequest(final byte[] frameBytes) throws IOException {
         Objects.requireNonNull(frameBytes, "frameBytes");
-        if (frameBytes.length != 22) {
+        if (frameBytes.length < 22) {
             throw new IOException("Invalid LSHD Tier 4 request length: " + frameBytes.length);
         }
-        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(frameBytes))) {
+        final ByteArrayInputStream bais = new ByteArrayInputStream(frameBytes);
+        try (DataInputStream in = new DataInputStream(bais)) {
             validateHeader(in, FRAME_TIER4_CHUNK_PROBE_REQ);
             final long requestId = in.readLong();
             final int chunkX = in.readInt();
             final int chunkZ = in.readInt();
-            return new ProbeRequest(requestId, chunkX, chunkZ);
+            final String worldId;
+            if (frameBytes.length == 22) {
+                worldId = LcaResidencyManager.DEFAULT_WORLD_ID;
+            } else {
+                worldId = in.readUTF();
+                if (bais.available() != 0) {
+                    throw new IOException("Invalid LSHD Tier 4 request trailing bytes: " + bais.available());
+                }
+            }
+            return new ProbeRequest(requestId, worldId, chunkX, chunkZ);
         }
     }
 

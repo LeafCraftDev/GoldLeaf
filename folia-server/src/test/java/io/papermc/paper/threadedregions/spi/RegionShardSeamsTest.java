@@ -1,15 +1,23 @@
 package io.papermc.paper.threadedregions.spi;
 
+import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
+import io.papermc.paper.configuration.WorldConfiguration;
+import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.ThreadedRegionizer;
+import io.papermc.paper.threadedregions.TickRegions;
 import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.minecraft.SharedConstants;
+import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -20,11 +28,25 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RegionShardSeamsTest {
 
+    @BeforeAll
+    static void bootstrapRegistries() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
     @AfterEach
     void resetAllSpis() {
         RegionShardFence.resetDefault();
         RegionMigrationHook.resetDefault();
         DirtyVoxelHaloSink.resetDefault();
+    }
+
+    private static ServerLevel mockLevel() {
+        final ServerLevel level = Mockito.mock(ServerLevel.class);
+        final WorldConfiguration worldConfig = Mockito.mock(WorldConfiguration.class);
+        worldConfig.hopper = Mockito.mock(WorldConfiguration.Hopper.class);
+        Mockito.when(level.paperConfig()).thenReturn(worldConfig);
+        return level;
     }
 
     private static final class DummyRegionData
@@ -46,9 +68,13 @@ class RegionShardSeamsTest {
     }
 
     private static ThreadedRegionizer<DummyRegionData, DummySectionData> createRegionizer() {
+        return createRegionizer(0.5);
+    }
+
+    private static ThreadedRegionizer<DummyRegionData, DummySectionData> createRegionizer(final double maxDeadRegionPercent) {
         return new ThreadedRegionizer<DummyRegionData, DummySectionData>(
             2,
-            0.5,
+            maxDeadRegionPercent,
             1,
             1,
             4,
@@ -168,5 +194,122 @@ class RegionShardSeamsTest {
         hook.onProxyPlayerSwitchRequest(null, UUID.randomUUID(), "shard-b", 32, -16);
         assertEquals(List.of("merge:1->2"), events);
         assertEquals(1, switches.get());
+    }
+
+    @Test
+    void fencedRemoveChunkDoesNotNpeOrUnderflowAcrossShardBoundary() {
+        RegionShardFence.register((world, sx, sz, nx, nz) -> (sx <= 0 && nx >= 1) || (sx >= 1 && nx <= 0));
+
+        // Case A: fenced neighbour section (1, 0) was never created
+        final ThreadedRegionizer<DummyRegionData, DummySectionData> regionizerA = createRegionizer();
+        regionizerA.addChunk(0, 0);
+        regionizerA.removeChunk(0, 0);
+        final var rA = regionizerA.getRegionAtUnsynchronised(0, 0);
+        assertTrue(rA.tryMarkTicking(() -> false));
+        rA.markNotTicking();
+
+        // Case B: fenced neighbour section (1, 0) exists in a separate region
+        final ThreadedRegionizer<DummyRegionData, DummySectionData> regionizerB = createRegionizer();
+        regionizerB.addChunk(0, 0);
+        regionizerB.addChunk(16, 0);
+        final var rLeft = regionizerB.getRegionAtUnsynchronised(0, 0);
+        final var rRight = regionizerB.getRegionAtUnsynchronised(16, 0);
+        assertNotSame(rLeft, rRight);
+
+        // Removing (0, 0) must NOT underflow (1, 0)'s nonEmptyNeighbours
+        regionizerB.removeChunk(0, 0);
+        assertTrue(rLeft.tryMarkTicking(() -> false));
+        rLeft.markNotTicking();
+        assertSame(rRight, regionizerB.getRegionAtUnsynchronised(16, 0));
+
+        // Removing (16, 0) afterwards must also succeed cleanly
+        regionizerB.removeChunk(16, 0);
+        assertTrue(rRight.tryMarkTicking(() -> false));
+        rRight.markNotTicking();
+    }
+
+    @Test
+    void fencedOnRegionReleaseSplitsMergedRegionAcrossNewFence() {
+        final ThreadedRegionizer<DummyRegionData, DummySectionData> regionizer = createRegionizer(0.1);
+        // Merge sections (0, 0), (1, 0), and (2, 0) into one region while unfenced
+        regionizer.addChunk(0, 0);
+        regionizer.addChunk(16, 0);
+        regionizer.addChunk(32, 0);
+        final var merged = regionizer.getRegionAtUnsynchronised(0, 0);
+        assertSame(merged, regionizer.getRegionAtUnsynchronised(16, 0));
+        assertSame(merged, regionizer.getRegionAtUnsynchronised(32, 0));
+
+        // Remove (32, 0) so dead sections exist and trigger recalculation on release,
+        // and install a shard fence between x <= 0 and x >= 1
+        regionizer.removeChunk(32, 0);
+        RegionShardFence.register((world, sx, sz, nx, nz) -> (sx <= 0 && nx >= 1) || (sx >= 1 && nx <= 0));
+
+        assertTrue(merged.tryMarkTicking(() -> false));
+        merged.markNotTicking();
+
+        final var afterLeft = regionizer.getRegionAtUnsynchronised(0, 0);
+        final var afterRight = regionizer.getRegionAtUnsynchronised(16, 0);
+        assertNotSame(afterLeft, afterRight, "onRegionRelease split BFS must separate sections across an active RegionShardFence");
+    }
+
+    @Test
+    void dirtyVoxelHaloBufferPreservedAcrossRegionMergeAndSplit() {
+        final List<Long> flushedChunkKeys = new ArrayList<>();
+        DirtyVoxelHaloSink.register(new DirtyVoxelHaloSink() {
+            @Override
+            public void recordDirtyVoxel(
+                final ServerLevel world,
+                final int chunkX,
+                final int chunkZ,
+                final int sectionY,
+                final int packedCell
+            ) {
+            }
+
+            @Override
+            public void flushRegionHalo(
+                final ServerLevel world,
+                final long regionId,
+                final long[] chunkKeys,
+                final int[] sectionYs,
+                final int[] packedCells,
+                final int count
+            ) {
+                for (int i = 0; i < count; i++) {
+                    flushedChunkKeys.add(chunkKeys[i]);
+                }
+            }
+        });
+
+        final ServerLevel level = mockLevel();
+        final TickRegions.TickRegionData rdFrom = Mockito.mock(TickRegions.TickRegionData.class);
+        final TickRegions.TickRegionData rdInto = Mockito.mock(TickRegions.TickRegionData.class);
+        final RegionizedWorldData from = new RegionizedWorldData(level, rdFrom);
+        final RegionizedWorldData into = new RegionizedWorldData(level, rdInto);
+
+        // Merge: dirty voxels buffered in `from` must migrate into `into`
+        from.recordDirtyVoxelHalo(0, 0, 1, 10, 42);
+        from.recordDirtyVoxelHalo(16, 0, 2, 20, 43);
+        RegionizedWorldData.REGION_CALLBACK.merge(from, into, 0L);
+
+        // Split: dirty voxels buffered in `into` must partition into their owning target regions
+        final RegionizedWorldData splitLeft = new RegionizedWorldData(level, Mockito.mock(TickRegions.TickRegionData.class));
+        final RegionizedWorldData splitRight = new RegionizedWorldData(level, Mockito.mock(TickRegions.TickRegionData.class));
+        final Long2ReferenceOpenHashMap<RegionizedWorldData> regionToData = new Long2ReferenceOpenHashMap<>();
+        regionToData.put(CoordinateUtils.getChunkKey(0, 0), splitLeft);
+        regionToData.put(CoordinateUtils.getChunkKey(1, 0), splitRight);
+        final ReferenceOpenHashSet<RegionizedWorldData> dataSet = new ReferenceOpenHashSet<>();
+        dataSet.add(splitLeft);
+        dataSet.add(splitRight);
+
+        RegionizedWorldData.REGION_CALLBACK.split(into, 4, regionToData, dataSet);
+
+        flushedChunkKeys.clear();
+        splitLeft.flushDirtyVoxelHalo(101L);
+        assertEquals(List.of(CoordinateUtils.getChunkKey(0, 0)), flushedChunkKeys);
+
+        flushedChunkKeys.clear();
+        splitRight.flushDirtyVoxelHalo(102L);
+        assertEquals(List.of(CoordinateUtils.getChunkKey(16, 0)), flushedChunkKeys);
     }
 }

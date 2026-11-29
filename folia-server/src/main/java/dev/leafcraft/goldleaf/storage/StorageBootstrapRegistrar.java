@@ -103,6 +103,7 @@ public final class StorageBootstrapRegistrar {
         final LcaChunkResidencyCache defaultCache = LcaResidencyManager.global().cacheForWorld(LcaResidencyManager.DEFAULT_WORLD_ID);
         final TieredChunkReadRouter router = new TieredChunkReadRouter(
             defaultCache,
+            LcaResidencyManager.global()::cacheForWorld,
             haloResidencyCache,
             coldStorageProvider,
             nextRpc

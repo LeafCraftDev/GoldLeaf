@@ -85,6 +85,23 @@ public interface RegionShardFence {
         return false;
     }
 
+    /**
+     * Optional query resolving the owning remote shard ID for {@code (sectionX, sectionZ)},
+     * returning {@code null} if the section is owned locally or unleased.
+     *
+     * @param world    server level containing the section, if available
+     * @param sectionX section X coordinate
+     * @param sectionZ section Z coordinate
+     * @return remote shard identifier, or {@code null} if local/unleased
+     */
+    default @Nullable String resolveRemoteShardId(
+        final @Nullable ServerLevel world,
+        final int sectionX,
+        final int sectionZ
+    ) {
+        return null;
+    }
+
     static @Nullable RegionShardFence get() {
         return Holder.current;
     }

@@ -1,0 +1,216 @@
+package dev.leafcraft.goldleaf.sharding;
+
+import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
+import io.papermc.paper.threadedregions.spi.RegionShardFence;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
+import net.minecraft.server.level.ServerLevel;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Lock-free, epoch-fenced region-section lease table implementing the Layer 1
+ * {@link RegionShardFence} SPI ({@code goldleaf-ADR-001} Stage 4, {@code S-004}, {@code S-005}).
+ *
+ * <p>Tracks active {@link RegionLeaseRecord} ownership per {@code (worldId, sectionX, sectionZ)}
+ * so Folia's {@code ThreadedRegionizer} never merges local sections across remote-leased shard
+ * boundaries, and Layer 2 Tier 4 RPC / arbitration can resolve remote owners in O(1) without
+ * blocking any tick thread.</p>
+ */
+public final class GoldLeafShardLeaseTable implements RegionShardFence {
+
+    public record SectionKey(String worldId, int sectionX, int sectionZ) {
+        public SectionKey {
+            Objects.requireNonNull(worldId, "worldId");
+        }
+    }
+
+    private final String localNodeId;
+    private final LongSupplier clockMs;
+    private final ConcurrentHashMap<SectionKey, RegionLeaseRecord> leases = new ConcurrentHashMap<>();
+
+    public GoldLeafShardLeaseTable(final String localNodeId) {
+        this(localNodeId, System::currentTimeMillis);
+    }
+
+    public GoldLeafShardLeaseTable(final String localNodeId, final LongSupplier clockMs) {
+        Objects.requireNonNull(localNodeId, "localNodeId");
+        if (localNodeId.isBlank()) {
+            throw new IllegalArgumentException("localNodeId must not be blank");
+        }
+        this.localNodeId = localNodeId;
+        this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
+    }
+
+    public String localNodeId() {
+        return this.localNodeId;
+    }
+
+    /**
+     * Atomically acquires or renews a lease for {@code (worldId, sectionX, sectionZ)} if the
+     * section is unleased, expired, already owned by {@code ownerShardId}, or matches
+     * {@code expectedEpoch}.
+     */
+    public @Nullable RegionLeaseRecord tryAcquireLease(
+        final String worldId,
+        final int sectionX,
+        final int sectionZ,
+        final String ownerShardId,
+        final long expectedEpoch,
+        final long ttlMs
+    ) {
+        Objects.requireNonNull(worldId, "worldId");
+        Objects.requireNonNull(ownerShardId, "ownerShardId");
+        if (ownerShardId.isBlank()) {
+            throw new IllegalArgumentException("ownerShardId must not be blank");
+        }
+        final long now = this.clockMs.getAsLong();
+        final long expiresAt = ttlMs > 0L ? now + ttlMs : 0L;
+        final SectionKey key = new SectionKey(worldId, sectionX, sectionZ);
+        final AtomicBoolean granted = new AtomicBoolean(false);
+        final RegionLeaseRecord result = this.leases.compute(key, (k, existing) -> {
+            if (existing == null || existing.isExpiredAt(now)) {
+                final long nextEpoch = existing == null ? Math.max(1L, expectedEpoch + 1L) : existing.leaseEpoch() + 1L;
+                granted.set(true);
+                return new RegionLeaseRecord(worldId, sectionX, sectionZ, ownerShardId, nextEpoch, expiresAt);
+            }
+            if (existing.ownerShardId().equals(ownerShardId) || existing.leaseEpoch() == expectedEpoch) {
+                granted.set(true);
+                return new RegionLeaseRecord(
+                    worldId,
+                    sectionX,
+                    sectionZ,
+                    ownerShardId,
+                    existing.leaseEpoch() + 1L,
+                    expiresAt
+                );
+            }
+            return existing;
+        });
+        return granted.get() ? result : null;
+    }
+
+    /**
+     * Applies an inbound peer lease announcement iff no active lease exists or the inbound
+     * {@code leaseEpoch} strictly dominates the local record (stale-epoch fencing per {@code S-004}).
+     */
+    public boolean applyRemoteLease(final RegionLeaseRecord record) {
+        Objects.requireNonNull(record, "record");
+        final long now = this.clockMs.getAsLong();
+        final SectionKey key = new SectionKey(record.worldName(), record.sectionX(), record.sectionZ());
+        final AtomicBoolean applied = new AtomicBoolean(false);
+        this.leases.compute(key, (k, existing) -> {
+            if (existing == null || existing.isExpiredAt(now) || record.leaseEpoch() > existing.leaseEpoch()) {
+                applied.set(true);
+                return record;
+            }
+            return existing;
+        });
+        return applied.get();
+    }
+
+    /**
+     * Releases a lease if currently held by {@code ownerShardId}.
+     */
+    public boolean releaseLease(
+        final String worldId,
+        final int sectionX,
+        final int sectionZ,
+        final String ownerShardId
+    ) {
+        Objects.requireNonNull(worldId, "worldId");
+        Objects.requireNonNull(ownerShardId, "ownerShardId");
+        final SectionKey key = new SectionKey(worldId, sectionX, sectionZ);
+        final AtomicBoolean removed = new AtomicBoolean(false);
+        this.leases.computeIfPresent(key, (k, existing) -> {
+            if (existing.ownerShardId().equals(ownerShardId)) {
+                removed.set(true);
+                return null;
+            }
+            return existing;
+        });
+        return removed.get();
+    }
+
+    public @Nullable RegionLeaseRecord getActiveLease(final String worldId, final int sectionX, final int sectionZ) {
+        final RegionLeaseRecord record = this.leases.get(new SectionKey(worldId, sectionX, sectionZ));
+        if (record == null) {
+            return null;
+        }
+        if (record.isExpiredAt(this.clockMs.getAsLong())) {
+            this.leases.remove(new SectionKey(worldId, sectionX, sectionZ), record);
+            return null;
+        }
+        return record;
+    }
+
+    public @Nullable String resolveRemoteShardIdForWorld(
+        final @Nullable String worldId,
+        final int sectionX,
+        final int sectionZ
+    ) {
+        final String resolvedWorld = (worldId == null || worldId.isEmpty())
+            ? LcaResidencyManager.DEFAULT_WORLD_ID
+            : worldId;
+        final RegionLeaseRecord lease = this.getActiveLease(resolvedWorld, sectionX, sectionZ);
+        if (lease == null || this.localNodeId.equals(lease.ownerShardId())) {
+            return null;
+        }
+        return lease.ownerShardId();
+    }
+
+    @Override
+    public boolean isMergeFenced(
+        final @Nullable ServerLevel world,
+        final int sectionX,
+        final int sectionZ,
+        final int neighbourX,
+        final int neighbourZ
+    ) {
+        final String worldId = resolveWorldId(world);
+        final String ownerA = effectiveOwner(worldId, sectionX, sectionZ);
+        final String ownerB = effectiveOwner(worldId, neighbourX, neighbourZ);
+        return !ownerA.equals(ownerB);
+    }
+
+    @Override
+    public boolean isRemoteLeasedSection(
+        final @Nullable ServerLevel world,
+        final int sectionX,
+        final int sectionZ
+    ) {
+        return this.resolveRemoteShardId(world, sectionX, sectionZ) != null;
+    }
+
+    @Override
+    public @Nullable String resolveRemoteShardId(
+        final @Nullable ServerLevel world,
+        final int sectionX,
+        final int sectionZ
+    ) {
+        return this.resolveRemoteShardIdForWorld(resolveWorldId(world), sectionX, sectionZ);
+    }
+
+    private String effectiveOwner(final String worldId, final int sectionX, final int sectionZ) {
+        final RegionLeaseRecord lease = this.getActiveLease(worldId, sectionX, sectionZ);
+        return lease != null ? lease.ownerShardId() : this.localNodeId;
+    }
+
+    public int activeLeaseCount() {
+        final long now = this.clockMs.getAsLong();
+        this.leases.values().removeIf(r -> r.isExpiredAt(now));
+        return this.leases.size();
+    }
+
+    public void clear() {
+        this.leases.clear();
+    }
+
+    public static String resolveWorldId(final @Nullable ServerLevel world) {
+        if (world != null && world.dimension() != null && world.dimension().identifier() != null) {
+            return world.dimension().identifier().toString();
+        }
+        return LcaResidencyManager.DEFAULT_WORLD_ID;
+    }
+}

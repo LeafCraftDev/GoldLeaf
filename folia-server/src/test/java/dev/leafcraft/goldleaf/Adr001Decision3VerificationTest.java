@@ -26,10 +26,12 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.LongArrayTag;
 import net.minecraft.nbt.NbtUtils;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -52,6 +54,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * </ul>
  */
 class Adr001Decision3VerificationTest {
+
+    @BeforeAll
+    static void bootstrapGameVersion() {
+        SharedConstants.tryDetectVersion();
+    }
 
     @Test
     void workstationAutoTunerEnvelopeUnlocksParallelismOn4To8CoreMachines() {

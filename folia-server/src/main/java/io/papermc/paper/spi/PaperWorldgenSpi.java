@@ -244,7 +244,7 @@ public final class PaperWorldgenSpi {
             final @Nullable StructureManager structureManager,
             final ChunkAccess chunk
         ) {
-            primeFreshChunkBiomes(level, chunk);
+            this.primeFreshChunkBiomes(level, chunk);
         }
 
         default void recordFreshChunkGenerated(final ServerLevel level, final ChunkAccess chunk) {
