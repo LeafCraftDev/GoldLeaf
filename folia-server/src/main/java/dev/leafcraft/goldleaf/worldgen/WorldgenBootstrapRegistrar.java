@@ -305,6 +305,9 @@ public final class WorldgenBootstrapRegistrar {
                 if (accel instanceof IrOpenClTerrainAccelerator openCl) {
                     return openCl.terrainContinuationExecutor();
                 }
+                if (accel instanceof MultiGpuTerrainAccelerator multi) {
+                    return multi.terrainContinuationExecutor();
+                }
                 return null;
             }
 
@@ -339,6 +342,28 @@ public final class WorldgenBootstrapRegistrar {
                         activeFeatureMask,
                         placer
                     );
+                }
+                if (accel instanceof MultiGpuTerrainAccelerator multi) {
+                    final GpuOrePlacementEngine engine = multi.orePlacementEngineFor(
+                        centerChunk.getPos().x(),
+                        centerChunk.getPos().z()
+                    );
+                    if (engine != null) {
+                        return engine.accelerateUndergroundOres(
+                            level,
+                            generator,
+                            centerChunk,
+                            random,
+                            decorationSeed,
+                            configuredFeatureSeeds,
+                            hasConfiguredFeatureSeeds,
+                            origin,
+                            stepIndex,
+                            stepFeatures,
+                            activeFeatureMask,
+                            placer
+                        );
+                    }
                 }
                 final GoldLeafConfig cfg = GoldLeafConfig.get();
                 if (cfg != null && cfg.worldgen != null && cfg.worldgen.hilbertOreVeins) {

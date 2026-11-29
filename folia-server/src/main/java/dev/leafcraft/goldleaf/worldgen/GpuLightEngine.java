@@ -499,6 +499,31 @@ public final class GpuLightEngine implements AutoCloseable {
             }
             final int secBase = s * 4096;
             final PalettedContainer<BlockState> states = section.getStates();
+            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> coldBacking =
+                states.paper$getColdBacking();
+            if (coldBacking != null) {
+                final byte hint = coldBacking.lightOpacityHint();
+                if (hint == LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING) {
+                    Arrays.fill(voxelInfo, secBase, secBase + 4096, (byte) 15);
+                    continue;
+                }
+                if (hint == LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING) {
+                    continue;
+                }
+                for (int i = 0; i < 4096; i++) {
+                    final BlockState st = coldBacking.getByIndex(i);
+                    if (((StarlightAbstractBlockState) st).starlight$isConditionallyFullOpaque()) {
+                        return null;
+                    }
+                    final int op = st.getLightDampening() & 0x0F;
+                    final int em = st.getLightEmission() & 0x0F;
+                    if (em > 0) {
+                        hasBlockEmission = true;
+                    }
+                    voxelInfo[secBase + i] = (byte) ((em << 4) | op);
+                }
+                continue;
+            }
             final PalettedContainer.Data<BlockState> data = states.data;
             final Palette<BlockState> palette = data.palette();
 

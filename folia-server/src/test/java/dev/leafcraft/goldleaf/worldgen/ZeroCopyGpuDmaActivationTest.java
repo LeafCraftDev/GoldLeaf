@@ -1577,42 +1577,21 @@ class ZeroCopyGpuDmaActivationTest {
 
         GoldLeafOffHeapModeABlockSectionBacking.clearThreadReadCacheForTest();
 
-        // Passes 1..7: transient flyover reads exercise bulk-copied byte[] containerContains without premature decode
-        for (int pass = 0; pass < 7; pass++) {
+        // Passes 1..16: direct off-heap reads preserve bit-exact parity with zero ReadCache promotions
+        for (int pass = 0; pass < 16; pass++) {
             for (int s = 0; s < sectionCount; s++) {
-                final int idx = ((pass + 1) << 8) | (((s + pass) & 15) << 4) | ((s * 3 + pass) & 15);
+                final int idx = ((pass & 15) << 8) | (((s + pass) & 15) << 4) | ((s * 3 + pass) & 15);
                 final BlockState got = backings[s].getByIndex(idx);
-                assertEquals(expectedVoxels[s][idx], Block.getId(got), "Transient pass parity mismatch on section " + s);
+                assertEquals(expectedVoxels[s][idx], Block.getId(got), "Direct off-heap parity mismatch on section " + s);
             }
         }
-        final long promotesAfterTransient = GoldLeafOffHeapModeABlockSectionBacking.threadReadCachePromoteCountForTest();
-        assertTrue(promotesAfterTransient <= 2, "Transient (<8 hit) sections should not promote, got " + promotesAfterTransient);
-
-        // Pass 8: 8th hit promotes each genuinely hot section into the 4,096-slot 4-way ReadCache
-        for (int s = 0; s < sectionCount; s++) {
-            final int idx = (5 << 8) | (((s + 1) & 15) << 4) | ((s * 5) & 15);
-            final BlockState got = backings[s].getByIndex(idx);
-            assertEquals(expectedVoxels[s][idx], Block.getId(got), "Promotion pass parity mismatch on section " + s);
-        }
-        final long promotesAfterHot = GoldLeafOffHeapModeABlockSectionBacking.threadReadCachePromoteCountForTest();
-        assertTrue(promotesAfterHot >= sectionCount - 8, "Expected ~" + sectionCount + " promotions, got " + promotesAfterHot);
-
-        // Passes 9..16: 8 full round-robin sweeps across all 128 sections must hit ReadCache in O(1) with zero thrashing
-        for (int pass = 0; pass < 8; pass++) {
-            for (int s = 0; s < sectionCount; s++) {
-                final int idx = ((pass * 2) << 8) | (((s + pass) & 15) << 4) | (((s * 7 + pass) & 15));
-                final BlockState got = backings[s].getByIndex(idx);
-                assertEquals(expectedVoxels[s][idx], Block.getId(got), "Cached pass parity mismatch on section " + s);
-            }
-        }
-        final long promotesAfterSweeps = GoldLeafOffHeapModeABlockSectionBacking.threadReadCachePromoteCountForTest();
-        assertTrue(
-            promotesAfterSweeps <= sectionCount,
-            "Round-robin sweeps across 128 active sections must not thrash ReadCache (promotes=" + promotesAfterSweeps + ")"
+        assertEquals(
+            0L,
+            GoldLeafOffHeapModeABlockSectionBacking.threadReadCachePromoteCountForTest(),
+            "ReadCache must remain eliminated (zero promotions)"
         );
 
-        // Full 4,096-voxel parity check on section 0 (both pre-promotion and post-promotion)
-        GoldLeafOffHeapModeABlockSectionBacking.clearThreadReadCacheForTest();
+        // Full 4,096-voxel parity check on section 0
         final int[] matOrd = new int[4096];
         backings[0].materializeOrdinals(matOrd);
         final BlockState[] pal0 = backings[0].palette();
@@ -1692,6 +1671,300 @@ class ZeroCopyGpuDmaActivationTest {
             assertEquals(Blocks.AIR.defaultBlockState(), reloaded.get(1, 0, 0), "Saved voxel 1 must remain minecraft:air");
         } finally {
             LcaResidencyManager.global().evictWorld(worldId);
+        }
+    }
+
+    @Test
+    void lazyR5bReadIndexAndAtomicW2DirtyOverlayConcurrencyAndLeaseTest() throws Exception {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState dirt = Blocks.DIRT.defaultBlockState();
+        final BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        final BlockState gold = Blocks.GOLD_BLOCK.defaultBlockState();
+        final BlockState diamond = Blocks.DIAMOND_BLOCK.defaultBlockState();
+
+        final int airId = Block.getId(air);
+        final int stoneId = Block.getId(stone);
+        final int dirtId = Block.getId(dirt);
+        final int grassId = Block.getId(grass);
+
+        final int[] voxels = new int[4096];
+        Arrays.fill(voxels, airId);
+        // Occupy octant 0 and octant 63, leaving middle octant (8,8,8) dominant-only
+        for (int y = 0; y < 4; y++) {
+            for (int z = 0; z < 4; z++) {
+                for (int x = 0; x < 4; x++) {
+                    final int yzx = (y << 8) | (z << 4) | x;
+                    voxels[yzx] = ((x + y + z) % 3 == 0) ? stoneId : ((x & 1) == 0 ? dirtId : airId);
+                }
+            }
+        }
+        voxels[(15 << 8) | (15 << 4) | 15] = grassId;
+
+        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        assertNotNull(encoded);
+        final byte[] wireFrame = encoded.toWireSectionFrameBytes();
+        final int payloadLen = encoded.payloadByteLength();
+        final byte[] payload = Arrays.copyOfRange(wireFrame, wireFrame.length - payloadLen, wireFrame.length);
+        final int[] palIds = encoded.paletteRuntimeIds();
+        final BlockState[] palStates = new BlockState[palIds.length];
+        for (int i = 0; i < palIds.length; i++) {
+            palStates[i] = Block.stateById(palIds[i]);
+        }
+
+        final ByteBuffer direct = ByteBuffer.allocateDirect(payload.length + 16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        direct.position(8);
+        direct.put(payload);
+
+        final GoldLeafOffHeapModeABlockSectionBacking backing =
+            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                null,
+                direct,
+                8,
+                payload.length,
+                encoded.curveId(),
+                encoded.blockMode(),
+                encoded.octreeMask64(),
+                palStates,
+                palIds,
+                256,
+                Block::stateById,
+                Block::getId,
+                "test:r5b_w2"
+            );
+        assertNotNull(backing);
+
+        // 1. Lazy R5b invariant: dominant-only octant query does not allocate readIndex
+        assertFalse(backing.hasReadIndex(), "Unread section must keep readIndex null");
+        assertEquals(air, backing.get(8, 8, 8));
+        assertFalse(backing.hasReadIndex(), "Dominant-only octant read must not allocate readIndex");
+
+        // Occupied octant read triggers lazy R5b build and matches all 4,096 voxels
+        assertEquals(stone, backing.get(0, 0, 0));
+        assertTrue(backing.hasReadIndex(), "Occupied octant read must lazily build R5b readIndex");
+        for (int i = 0; i < 4096; i++) {
+            assertEquals(voxels[i], Block.getId(backing.getByIndex(i)), "R5b parity mismatch at " + i);
+        }
+
+        // Evict readIndex and verify transparent rebuild
+        backing.clearReadIndex();
+        assertFalse(backing.hasReadIndex());
+        assertEquals(grass, backing.get(15, 15, 15));
+        assertTrue(backing.hasReadIndex());
+
+        // 2. W2 DirtyOverlay progression: 0 -> 8 (linear) -> 32 (hash) -> 64 (hash)
+        assertEquals(0, backing.dirtyOverlayCapacity());
+        for (int i = 0; i < 8; i++) {
+            backing.setByIndex(100 + i, gold);
+            assertEquals(8, backing.dirtyOverlayCapacity(), "1..8 unique edits must stay in int[8] linear tier");
+            assertEquals(i + 1, backing.dirtyCount());
+        }
+        // In-place overwrites in int[8] must not grow count or trigger spill
+        for (int i = 0; i < 8; i++) {
+            backing.setByIndex(100 + i, diamond);
+            assertEquals(8, backing.dirtyOverlayCapacity());
+            assertEquals(8, backing.dirtyCount());
+            assertEquals(diamond, backing.getByIndex(100 + i));
+        }
+        // 9th unique edit spills cleanly to 32-slot hash
+        backing.setByIndex(108, gold);
+        assertEquals(32, backing.dirtyOverlayCapacity(), "9th unique edit must spill int[8] -> int[32]");
+        assertEquals(9, backing.dirtyCount());
+        assertEquals(9, backing.exportDirtyOverlayEntries().length);
+        for (int i = 0; i < 8; i++) {
+            assertEquals(diamond, backing.getByIndex(100 + i));
+        }
+        assertEquals(gold, backing.getByIndex(108));
+
+        // 3. Concurrent lock-free reader stress across int[8] -> int[32] -> int[64] -> int[128] spill/rehash
+        final GoldLeafOffHeapModeABlockSectionBacking stressBacking =
+            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                null,
+                direct,
+                8,
+                payload.length,
+                encoded.curveId(),
+                encoded.blockMode(),
+                encoded.octreeMask64(),
+                palStates,
+                palIds,
+                256,
+                Block::stateById,
+                Block::getId,
+                "test:r5b_w2_stress"
+            );
+        assertNotNull(stressBacking);
+
+        final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> readerError = new java.util.concurrent.atomic.AtomicReference<>();
+        final int readerCount = 4;
+        final Thread[] readers = new Thread[readerCount];
+        for (int t = 0; t < readerCount; t++) {
+            final int tid = t;
+            readers[t] = new Thread(() -> {
+                try {
+                    int iter = 0;
+                    while (!done.get()) {
+                        final int pos = (iter * 17 + tid * 31) & 4095;
+                        final BlockState st = stressBacking.getByIndex(pos);
+                        final int id = Block.getId(st);
+                        final int baseId = voxels[pos];
+                        if (id != baseId && id != Block.getId(gold) && id != Block.getId(diamond)) {
+                            throw new AssertionError("Torn/invalid state " + st + " at pos=" + pos);
+                        }
+                        if ((iter & 63) == 0) {
+                            stressBacking.exportDirtyOverlayEntries();
+                        }
+                        iter++;
+                    }
+                } catch (final Throwable ex) {
+                    readerError.compareAndSet(null, ex);
+                }
+            }, "w2-stress-reader-" + tid);
+            readers[t].start();
+        }
+
+        try {
+            for (int round = 0; round < 3; round++) {
+                final BlockState target = (round & 1) == 0 ? gold : diamond;
+                for (int i = 0; i < 80; i++) {
+                    final int pos = (i * 37) & 4095;
+                    stressBacking.setByIndex(pos, target);
+                }
+            }
+        } finally {
+            done.set(true);
+            for (final Thread reader : readers) {
+                reader.join(5000L);
+            }
+        }
+        assertNull(readerError.get(), "Concurrent lock-free reader failed: " + readerError.get());
+        assertEquals(80, stressBacking.dirtyCount());
+        assertTrue(stressBacking.dirtyOverlayCapacity() >= 128);
+        for (int i = 0; i < 80; i++) {
+            final int pos = (i * 37) & 4095;
+            assertEquals(gold, stressBacking.getByIndex(pos), "Final written state mismatch at pos=" + pos);
+        }
+
+        // 4. Snapshot copy independence + S-002 idempotent lease release
+        final ColdSectionBackingSpi<BlockState> snap = stressBacking.snapshotCopy();
+        assertInstanceOf(GoldLeafOffHeapModeABlockSectionBacking.class, snap);
+        final GoldLeafOffHeapModeABlockSectionBacking snapBacking = (GoldLeafOffHeapModeABlockSectionBacking) snap;
+        assertEquals(80, snapBacking.dirtyCount());
+        stressBacking.setByIndex(0, diamond);
+        assertEquals(gold, snapBacking.getByIndex(0), "Snapshot copy must be isolated from subsequent mutations");
+        snapBacking.releaseSnapshotLease();
+        snapBacking.releaseSnapshotLease();
+    }
+
+    @Test
+    void packChunkVoxelsReadsColdBackedOceanSectionAccurately() {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState water = Blocks.WATER.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+
+        // Reproduce GPU cold-backed ocean section where palette[0] is STONE (or WATER) while y=15 is AIR:
+        // states.data holds SingleValuePalette(palette[0]) as a placeholder, so packChunkVoxels must read
+        // from ColdSectionBackingSpi instead of states.data.
+        final BlockState[] flatPalette = new BlockState[] {stone, water, air};
+        final byte[] flatBytes = new byte[1024]; // 2 bits/voxel * 4096 / 8
+        for (int i = 0; i < 4096; i++) {
+            final int ly = (i >>> 8) & 15;
+            final int ord = (ly == 15) ? 2 : (ly >= 8 ? 1 : 0); // y=15 air, y=8..14 water, y=0..7 stone
+            final int bitPos = i << 1;
+            flatBytes[bitPos >>> 3] |= (byte) (ord << (bitPos & 7));
+        }
+        final dev.leafcraft.goldleaf.storage.GoldLeafFlatBlockSectionBacking backing =
+            dev.leafcraft.goldleaf.storage.GoldLeafFlatBlockSectionBacking.fromGpuPackedFlatBytes(
+                flatBytes, 2, flatPalette, ~0L, null, null, -1
+            );
+        assertNotNull(backing);
+
+        final PalettedContainer<BlockState> states =
+            new PalettedContainer<>(stone, Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY), null);
+        final PalettedContainer<Holder<Biome>> biomes = new PalettedContainer<>(
+            Holder.direct(null),
+            Strategy.createForBiomes(new net.minecraft.core.IdMap<>() {
+                @Override
+                public int getId(final Holder<Biome> value) {
+                    return 0;
+                }
+
+                @Override
+                public Holder<Biome> byId(final int id) {
+                    return Holder.direct(null);
+                }
+
+                @Override
+                public int size() {
+                    return 1;
+                }
+
+                @Override
+                public java.util.Iterator<Holder<Biome>> iterator() {
+                    return java.util.Collections.emptyIterator();
+                }
+            }),
+            null
+        );
+        final LevelChunkSection oceanSection = LevelChunkSection.paper$createColdBacked(
+            states, biomes, (short) (15 * 256), (short) (7 * 256), (short) 0, (short) 0, (short) 0, backing
+        );
+        states.paper$attachColdBacking(backing, stone);
+
+        final LevelChunkSection solidBelow = LevelChunkSection.paper$createUniform(
+            new PalettedContainer<>(stone, Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY), null),
+            biomes,
+            stone
+        );
+        final LevelChunkSection emptyAbove = LevelChunkSection.paper$createUniform(
+            new PalettedContainer<>(air, Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY), null),
+            biomes,
+            air
+        );
+        final LevelChunkSection[] sections = new LevelChunkSection[] {solidBelow, oceanSection, emptyAbove};
+        final net.minecraft.world.level.chunk.ProtoChunk chunk = new net.minecraft.world.level.chunk.ProtoChunk(
+            new ChunkPos(10, 21),
+            net.minecraft.world.level.chunk.UpgradeData.EMPTY,
+            sections,
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.level.LevelHeightAccessor() {
+                @Override
+                public int getHeight() {
+                    return 48;
+                }
+
+                @Override
+                public int getMinY() {
+                    return 32;
+                }
+            },
+            net.minecraft.world.level.chunk.PalettedContainerFactory.create(org.bukkit.support.RegistryHelper.registryAccess()),
+            null
+        );
+
+        final Boolean[] emptyFlags = new Boolean[] {Boolean.FALSE, Boolean.FALSE, Boolean.TRUE};
+        final GpuLightEngine.PackedLightChunk packed = GpuLightEngine.packChunkVoxels(chunk, emptyFlags);
+        assertNotNull(packed);
+        assertEquals(2, packed.activeSections());
+        final byte[] vox = packed.voxelInfo();
+        // Section 1 (oceanSection): ly=15 must be AIR (opacity 0), ly=14 WATER (opacity 1), ly=0 STONE (opacity 15)
+        assertEquals(0, vox[4096 + ((15 << 8) | (8 << 4) | 8)] & 0x0F, "Cold-backed ocean top air layer must have opacity 0");
+        assertEquals(1, vox[4096 + ((14 << 8) | (8 << 4) | 8)] & 0x0F, "Cold-backed ocean water layer must have opacity 1");
+        assertEquals(15, vox[4096 + ((0 << 8) | (8 << 4) | 8)] & 0x0F, "Cold-backed ocean stone floor must have opacity 15");
+
+        final io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight light =
+            NativeCpuLightEngine.computeChunkLight(chunk, emptyFlags, true);
+        if (light != null) {
+            final byte[] sky = light.skyNibbles();
+            final int sec1Base = 2048;
+            final int airIdx = (15 << 8) | (8 << 4) | 8;
+            final int waterIdx = (14 << 8) | (8 << 4) | 8;
+            final int skyAir = (sky[sec1Base + (airIdx >>> 1)] >>> ((airIdx & 1) << 2)) & 0x0F;
+            final int skyWater = (sky[sec1Base + (waterIdx >>> 1)] >>> ((waterIdx & 1) << 2)) & 0x0F;
+            assertEquals(15, skyAir, "Open air above cold-backed ocean must receive skylight 15, not 14 or 0");
+            assertEquals(14, skyWater, "Top water block below open air must receive skylight 14");
         }
     }
 

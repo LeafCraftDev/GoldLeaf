@@ -132,6 +132,30 @@ public final class GoldLeafConfig {
         @Setting("max-auto-threads")
         @Comment("Optional upper bound applied when auto-tuning tick threads (-1 disables the cap).")
         public int maxAutoThreads = -1;
+
+        @Setting("max-chunk-task-drain-ms")
+        @Comment("Soft per-tick time budget in milliseconds for draining queued chunk tasks in RegionizedTaskQueue#drainTasks() (overflow drains in inter-tick slack; 0 disables, default 12).")
+        public int maxChunkTaskDrainMs = 12;
+
+        @Setting("region-chunk-pacer-enabled")
+        @Comment("Enables per-region predict-api closed-loop chunk pacing, tickingQueue simultaneity damping, and multi-player water-filling fairness (goldleaf-ADR-033, default true).")
+        public boolean regionChunkPacerEnabled = true;
+
+        @Setting("region-pacer-target-mspt-ms")
+        @Comment("Per-region MSPT target in milliseconds for AimdLimiter and BudgetPacer headroom gating (valid range [15.0, 48.0], default 38.0; goldleaf-ADR-033).")
+        public double regionPacerTargetMsptMs = 38.0D;
+
+        @Setting("region-pacer-min-scale")
+        @Comment("Lower floor for per-region AimdLimiter pacing scale (valid range [0.05, 1.0], default 0.15; goldleaf-ADR-033).")
+        public double regionPacerMinScale = 0.15D;
+
+        @Setting("region-pacer-base-ticking-promotions")
+        @Comment("Base per-player tickingQueue promotions per tick when region pacing is active (valid range [1, 64], default 8; goldleaf-ADR-033).")
+        public int regionPacerBaseTickingPromotions = 8;
+
+        @Setting("region-pacer-min-ticking-promotions")
+        @Comment("Guaranteed minimum tickingQueue promotions per tick per player with ready chunks (valid range [1, 16], default 1; goldleaf-ADR-033).")
+        public int regionPacerMinTickingPromotions = 1;
     }
 
     @ConfigSerializable
@@ -277,6 +301,14 @@ public final class GoldLeafConfig {
         @Comment("Half-life / decay window in seconds for per-player generation debt recovery (must be >= 1; ADR-012).")
         public int chunkGenDebtDecaySeconds = 15;
 
+        @Setting("chunk-gen-heap-soft-ratio")
+        @Comment("JVM heap occupancy ratio ([0.50, 0.95], default 0.75) above which chunk generation smoothly paces down and speculative GPU priming pauses.")
+        public double chunkGenHeapSoftRatio = 0.75;
+
+        @Setting("chunk-gen-heap-hard-ratio")
+        @Comment("JVM heap occupancy ratio ([soft + 0.05, 0.98], default 0.85) at or above which new ungenerated chunk enqueues pause (0/tick) while disk loads and unloads drain.")
+        public double chunkGenHeapHardRatio = 0.85;
+
         @Setting("packet-hardening-enabled")
         @Comment("Enforces tighter serverbound NBT depth/byte quotas and structural book/UTF-8 caps at Netty decode time (ADR-012).")
         public boolean packetHardeningEnabled = true;
@@ -400,6 +432,30 @@ public final class GoldLeafConfig {
         @Setting("cold-chunk-ignore-natural-ticks")
         @Comment("Opt-in: ignores natural fluid/block settling ticks on unvisited chunks (inhabitedTime == 0) when skip-save-unmodified-cold-chunks is enabled (default false).")
         public boolean coldChunkIgnoreNaturalTicks = false;
+
+        @Setting("offheap-read-cache-slots")
+        @Comment("Per-thread off-heap Mode A ReadCache slot cap (4 KiB/slot; -1 auto-scales to JVM max heap [256/512/1024], 0 disables, or >= 4).")
+        public int offheapReadCacheSlots = -1;
+
+        @Setting("max-offheap-slab-mb")
+        @Comment("Unified byte cap in MiB across both OpenCL-pinned and unpinned DirectByteBuffer ActiveSlabs (-1 auto-scales to JVM max heap [64/256/512 MiB], 0 disables cap, or >= 16).")
+        public int maxOffheapSlabMb = -1;
+
+        @Setting("slab-pool-idle-ttl-seconds")
+        @Comment("Idle TTL in seconds before unused pooled ActiveSlabs are released back to the OS (0 disables idle eviction, default 30).")
+        public int slabPoolIdleTtlSeconds = 30;
+
+        @Setting("slab-defrag-occupancy-threshold")
+        @Comment("Retired ActiveSlab live-slice occupancy ratio below which surviving slices are evacuated lock-free to reclaim fragmented slabs (0.0 disables, else in (0.0, 0.75], default 0.25).")
+        public double slabDefragOccupancyThreshold = 0.25;
+
+        @Setting("residency-cache-max-mb")
+        @Comment("Byte budget in MiB per world for LcaChunkResidencyCache (-1 auto-scales to JVM max heap [8/32/64 MiB], 0 disables caching new clean base frames, or >= 1).")
+        public int residencyCacheMaxMb = -1;
+
+        @Setting("lca-compact-generated-outer-ring-mode")
+        @Comment("Controls immediate off-tick Mode A compaction of freshly generated outer-ring (> simulation-distance) chunks at ChunkFullTask handoff: 'auto' (active on <= 1 GiB heaps or when live heap >= lca-compact-heap-pressure-ratio), 'always', or 'off'.")
+        public String lcaCompactGeneratedOuterRingMode = "auto";
     }
 
     @ConfigSerializable
@@ -464,6 +520,14 @@ public final class GoldLeafConfig {
         @Setting("opencl-gpu-enabled")
         @Comment("Enables GoldLeaf's native :bytecode-api IR-to-OpenCL GPU terrain accelerator (ADR-004/ADR-017).")
         public boolean openclGpuEnabled = false;
+
+        @Setting("opencl-multi-gpu-enabled")
+        @Comment("Stripes OpenCL worldgen waves across all detected GPUs when opencl-device-index is -1 (default true).")
+        public boolean openclMultiGpuEnabled = true;
+
+        @Setting("opencl-device-index")
+        @Comment("Pins OpenCL worldgen to a single GPU device index (>= 0), or -1 for automatic single/multi-GPU selection (default -1).")
+        public int openclDeviceIndex = -1;
 
         @Setting("section-batched-do-fill")
         @Comment("Hoists LevelChunkSection lookups out of NoiseBasedChunkGenerator#doFill inner Y loop (100% vanilla-exact).")
@@ -738,7 +802,9 @@ public final class GoldLeafConfig {
         Path cacheDir,
         int applyPoolThreads,
         int waveMaxSize,
-        int waveFlushDeadlineMs
+        int waveFlushDeadlineMs,
+        boolean openclMultiGpuEnabled,
+        int openclDeviceIndex
     ) {
     }
 
@@ -762,9 +828,14 @@ public final class GoldLeafConfig {
             dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.get();
         if (!loaded.worldgen.openclGpuEnabled) {
             activeOpenClKey = null;
-            if (current instanceof dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator existing) {
+            if (current instanceof dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator
+                || current instanceof dev.leafcraft.goldleaf.worldgen.MultiGpuTerrainAccelerator) {
                 dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
-                existing.close();
+                try {
+                    ((AutoCloseable) current).close();
+                } catch (final Exception ex) {
+                    LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous OpenCL TerrainGenerationAccelerator", ex);
+                }
             }
             registerOrResetNativeCpuAccelerator(configDirectory, loaded);
             return;
@@ -783,6 +854,36 @@ public final class GoldLeafConfig {
             registerOrResetNativeCpuAccelerator(configDirectory, loaded);
             return;
         }
+        final int detectedDevices = dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.deviceCount();
+        final int requestedDevice = loaded.worldgen.openclDeviceIndex;
+        if (requestedDevice >= detectedDevices) {
+            activeOpenClKey = null;
+            if (loaded.worldgen.requireAccelerator) {
+                throw new ConfigurateException(
+                    "goldleaf.yml worldgen.opencl-device-index=" + requestedDevice
+                        + " is out of range for " + detectedDevices + " detected OpenCL GPU(s)"
+                );
+            }
+            LOGGER.warn(
+                "[GoldLeaf-OpenCL S-004] worldgen.opencl-device-index={} is out of range for {} detected OpenCL GPU(s); falling back to CPU.",
+                requestedDevice,
+                detectedDevices
+            );
+            if (current instanceof AutoCloseable existing) {
+                dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
+                try {
+                    existing.close();
+                } catch (final Exception ex) {
+                    LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous TerrainGenerationAccelerator", ex);
+                }
+            }
+            registerOrResetNativeCpuAccelerator(configDirectory, loaded);
+            return;
+        }
+        final boolean useMultiGpu = loaded.worldgen.openclMultiGpuEnabled
+            && requestedDevice < 0
+            && detectedDevices > 1;
+        final int targetDeviceIndex = requestedDevice >= 0 ? requestedDevice : 0;
         final Path cacheDir = configDirectory.toAbsolutePath().normalize().getParent() != null
             ? configDirectory.toAbsolutePath().normalize().getParent().resolve("cache").resolve("goldleaf-opencl")
             : configDirectory.resolve("cache").resolve("goldleaf-opencl");
@@ -790,11 +891,15 @@ public final class GoldLeafConfig {
             cacheDir,
             loaded.worldgen.applyPoolThreads,
             loaded.worldgen.waveMaxSize,
-            loaded.worldgen.waveFlushDeadlineMs
+            loaded.worldgen.waveFlushDeadlineMs,
+            useMultiGpu,
+            useMultiGpu ? -1 : targetDeviceIndex
         );
-        if (current instanceof dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator existing
-            && existing.isGpuReady()
-            && desiredKey.equals(activeOpenClKey)) {
+        final boolean currentReady = (current instanceof dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator existingSingle
+            && existingSingle.isGpuReady())
+            || (current instanceof dev.leafcraft.goldleaf.worldgen.MultiGpuTerrainAccelerator existingMulti
+            && existingMulti.isGpuReady());
+        if (currentReady && desiredKey.equals(activeOpenClKey)) {
             return;
         }
         if (current instanceof AutoCloseable existing) {
@@ -805,13 +910,40 @@ public final class GoldLeafConfig {
                 LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous TerrainGenerationAccelerator", ex);
             }
         }
+        if (useMultiGpu) {
+            final dev.leafcraft.goldleaf.worldgen.MultiGpuTerrainAccelerator multiAccel =
+                dev.leafcraft.goldleaf.worldgen.MultiGpuTerrainAccelerator.createForAllDevices(cacheDir);
+            dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.register(multiAccel);
+            activeOpenClKey = desiredKey;
+            final StringBuilder names = new StringBuilder();
+            for (int i = 0; i < detectedDevices; i++) {
+                if (i > 0) {
+                    names.append(", ");
+                }
+                names.append('#').append(i).append('=').append(dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.deviceName(i));
+            }
+            LOGGER.info(
+                "[GoldLeaf-OpenCL] Registered MultiGpuTerrainAccelerator ({} GPUs: [{}], parityMode={}, waveMaxSize={}, waveFlushDeadlineMs={}ms, cacheDir={})",
+                detectedDevices,
+                names,
+                loaded.worldgen.parityMode,
+                loaded.worldgen.waveMaxSize,
+                loaded.worldgen.waveFlushDeadlineMs,
+                cacheDir
+            );
+            return;
+        }
         final dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator accel =
-            new dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator(cacheDir);
+            new dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator(
+                new dev.leafcraft.goldleaf.worldgen.OpenClKernelCache(cacheDir),
+                targetDeviceIndex
+            );
         dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.register(accel);
         activeOpenClKey = desiredKey;
         LOGGER.info(
-            "[GoldLeaf-OpenCL] Registered native IR-OpenCL TerrainGenerationAccelerator (device='{}', parityMode={}, waveMaxSize={}, waveFlushDeadlineMs={}ms, cacheDir={})",
-            dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.deviceName(0),
+            "[GoldLeaf-OpenCL] Registered native IR-OpenCL TerrainGenerationAccelerator (deviceIndex={}, device='{}', parityMode={}, waveMaxSize={}, waveFlushDeadlineMs={}ms, cacheDir={})",
+            targetDeviceIndex,
+            dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.deviceName(targetDeviceIndex),
             loaded.worldgen.parityMode,
             loaded.worldgen.waveMaxSize,
             loaded.worldgen.waveFlushDeadlineMs,
@@ -967,6 +1099,59 @@ public final class GoldLeafConfig {
                     + this.storage.coldChunkMinRevisits
             );
         }
+        if (this.storage.offheapReadCacheSlots != -1
+            && this.storage.offheapReadCacheSlots != 0
+            && this.storage.offheapReadCacheSlots < 4) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.offheap-read-cache-slots must be -1 (auto), 0 (disabled), or >= 4, got "
+                    + this.storage.offheapReadCacheSlots
+            );
+        }
+        if (this.storage.maxOffheapSlabMb != -1
+            && this.storage.maxOffheapSlabMb != 0
+            && this.storage.maxOffheapSlabMb < 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.max-offheap-slab-mb must be -1 (auto), 0 (unbounded), or >= 16, got "
+                    + this.storage.maxOffheapSlabMb
+            );
+        }
+        if (this.storage.slabPoolIdleTtlSeconds < 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.slab-pool-idle-ttl-seconds must be >= 0, got "
+                    + this.storage.slabPoolIdleTtlSeconds
+            );
+        }
+        if (!Double.isFinite(this.storage.slabDefragOccupancyThreshold)
+            || this.storage.slabDefragOccupancyThreshold < 0.0
+            || this.storage.slabDefragOccupancyThreshold > 0.75) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.slab-defrag-occupancy-threshold must be in [0.0, 0.75], got "
+                    + this.storage.slabDefragOccupancyThreshold
+            );
+        }
+        if (this.storage.residencyCacheMaxMb < -1) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.residency-cache-max-mb must be -1 (auto), 0 (disabled), or >= 1, got "
+                    + this.storage.residencyCacheMaxMb
+            );
+        }
+        if (this.storage.lcaCompactGeneratedOuterRingMode == null) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.lca-compact-generated-outer-ring-mode must not be null (expected 'auto', 'always', or 'off')"
+            );
+        }
+        final String normalizedOuterRingMode = this.storage.lcaCompactGeneratedOuterRingMode
+            .trim()
+            .toLowerCase(java.util.Locale.ROOT);
+        if (!"auto".equals(normalizedOuterRingMode)
+            && !"always".equals(normalizedOuterRingMode)
+            && !"off".equals(normalizedOuterRingMode)) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.lca-compact-generated-outer-ring-mode must be 'auto', 'always', or 'off', got '"
+                    + this.storage.lcaCompactGeneratedOuterRingMode + "'"
+            );
+        }
+        this.storage.lcaCompactGeneratedOuterRingMode = normalizedOuterRingMode;
         if (this.threading.minAutoThreads < 1) {
             throw new ConfigurateException(
                 "goldleaf.yml threading.min-auto-threads must be >= 1, got " + this.threading.minAutoThreads
@@ -976,6 +1161,57 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml threading.max-auto-threads (" + this.threading.maxAutoThreads
                     + ") must be -1 or >= threading.min-auto-threads (" + this.threading.minAutoThreads + ")"
+            );
+        }
+        if (this.threading.maxChunkTaskDrainMs < 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.max-chunk-task-drain-ms must be >= 0, got "
+                    + this.threading.maxChunkTaskDrainMs
+            );
+        }
+        if (!Double.isFinite(this.threading.regionPacerTargetMsptMs)
+            || this.threading.regionPacerTargetMsptMs < 15.0D
+            || this.threading.regionPacerTargetMsptMs > 48.0D) {
+            LOGGER.warn(
+                "goldleaf.yml threading.region-pacer-target-mspt-ms out of range [15.0, 48.0] (got {}), clamping fail-closed",
+                this.threading.regionPacerTargetMsptMs
+            );
+            this.threading.regionPacerTargetMsptMs = !Double.isFinite(this.threading.regionPacerTargetMsptMs)
+                ? 38.0D
+                : Math.max(15.0D, Math.min(48.0D, this.threading.regionPacerTargetMsptMs));
+        }
+        if (!Double.isFinite(this.threading.regionPacerMinScale)
+            || this.threading.regionPacerMinScale < 0.05D
+            || this.threading.regionPacerMinScale > 1.0D) {
+            LOGGER.warn(
+                "goldleaf.yml threading.region-pacer-min-scale out of range [0.05, 1.0] (got {}), clamping fail-closed",
+                this.threading.regionPacerMinScale
+            );
+            this.threading.regionPacerMinScale = !Double.isFinite(this.threading.regionPacerMinScale)
+                ? 0.15D
+                : Math.max(0.05D, Math.min(1.0D, this.threading.regionPacerMinScale));
+        }
+        if (this.threading.regionPacerBaseTickingPromotions < 1 || this.threading.regionPacerBaseTickingPromotions > 64) {
+            LOGGER.warn(
+                "goldleaf.yml threading.region-pacer-base-ticking-promotions out of range [1, 64] (got {}), clamping fail-closed",
+                this.threading.regionPacerBaseTickingPromotions
+            );
+            this.threading.regionPacerBaseTickingPromotions = Math.max(1, Math.min(64, this.threading.regionPacerBaseTickingPromotions));
+        }
+        if (this.threading.regionPacerMinTickingPromotions < 1
+            || this.threading.regionPacerMinTickingPromotions > 16
+            || this.threading.regionPacerMinTickingPromotions > this.threading.regionPacerBaseTickingPromotions) {
+            LOGGER.warn(
+                "goldleaf.yml threading.region-pacer-min-ticking-promotions out of range [1, min(16, base={})] (got {}), clamping fail-closed",
+                this.threading.regionPacerBaseTickingPromotions,
+                this.threading.regionPacerMinTickingPromotions
+            );
+            this.threading.regionPacerMinTickingPromotions = Math.max(
+                1,
+                Math.min(
+                    Math.min(16, this.threading.regionPacerBaseTickingPromotions),
+                    this.threading.regionPacerMinTickingPromotions
+                )
             );
         }
         if (this.diagnostics.chunkTelemetryMaxListeners < 1) {
@@ -1014,6 +1250,12 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml worldgen.wave-flush-deadline-ms must be in [1, 10], got "
                     + this.worldgen.waveFlushDeadlineMs
+            );
+        }
+        if (this.worldgen.openclDeviceIndex < -1) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.opencl-device-index must be -1 (auto) or >= 0, got "
+                    + this.worldgen.openclDeviceIndex
             );
         }
         if (this.worldgen.applyPoolThreads < 0 || this.worldgen.applyPoolThreads > 64) {
@@ -1186,6 +1428,22 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml anti-exploit.chunk-gen-debt-decay-seconds must be >= 1, got "
                     + this.antiExploit.chunkGenDebtDecaySeconds
+            );
+        }
+        if (!Double.isFinite(this.antiExploit.chunkGenHeapSoftRatio)
+            || this.antiExploit.chunkGenHeapSoftRatio < 0.50
+            || this.antiExploit.chunkGenHeapSoftRatio > 0.95) {
+            throw new ConfigurateException(
+                "goldleaf.yml anti-exploit.chunk-gen-heap-soft-ratio must be in [0.50, 0.95], got "
+                    + this.antiExploit.chunkGenHeapSoftRatio
+            );
+        }
+        if (!Double.isFinite(this.antiExploit.chunkGenHeapHardRatio)
+            || this.antiExploit.chunkGenHeapHardRatio < this.antiExploit.chunkGenHeapSoftRatio + 0.05
+            || this.antiExploit.chunkGenHeapHardRatio > 0.98) {
+            throw new ConfigurateException(
+                "goldleaf.yml anti-exploit.chunk-gen-heap-hard-ratio must be in [soft + 0.05, 0.98], got "
+                    + this.antiExploit.chunkGenHeapHardRatio
             );
         }
         if (this.antiExploit.serverboundNbtMaxBytes < 4096) {

@@ -38,6 +38,7 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-030](goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md) | True Zero-Copy GPU DMA and Symmetric Disk-to-Active-Memory `.lca` Activation (ICD v3) | Accepted |
 | [goldleaf-ADR-031](goldleaf-ADR-031-bidirectional-cpu-gpu-section-codec-and-unified-ram-disk-sinks.md) | Bidirectional CPU/GPU `.lca` Mode A Section Codec and Unified RAM/Disk Sinks | Accepted (Stages A & B Implemented; Stages C & D Deferred) |
 | [goldleaf-ADR-032](goldleaf-ADR-032-vram-before-dma-tiered-section-residency-and-compute-chaining.md) | VRAM-Before-DMA Tiered Section Residency and Multi-Consumer Compute Chaining | Proposed |
+| [goldleaf-ADR-033](goldleaf-ADR-033-per-region-predict-api-chunk-pacing-and-simultaneity-damping.md) | Per-Region `predict-api` Closed-Loop Chunk Pacing, First-Tick Simultaneity Damping, and Multi-Player Water-Filling Fairness | Accepted (In Implementation) |
 
 ## Template
 

@@ -39,7 +39,8 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 | :--- | :--- | :--- | :--- | :--- |
 | **Regionized multi-core ticking** | No (1 main thread) | No (1 main thread) | Yes (`<= 8` cores defaults to 1 thread) | **Yes (auto-tuned for 4–8+ cores)** |
 | **Vanilla redstone & farm parity by default** | Yes | Often relaxed by popular tuning presets | Yes | **Strict invariant (zero gameplay-breaking defaults)** |
-| **Native `.lca` world storage (default; `.mca` auto-detect)** | No (`.mca` only) | No (`.mca` / third-party `.linear`) | No (`.mca` only) | **Yes (`~53%` smaller, zero-copy off-heap reload up to `8,191 ch/s`, MIT `.mca` round-trip)** |
+| **Native `.lca` world storage (default; `.mca` auto-detect)** | No (`.mca` only) | No (`.mca` / third-party `.linear`) | No (`.mca` only) | **Yes (`~53%` smaller, zero-copy off-heap reload up to `8,194 ch/s`, shared `ActiveSlab` RAM/disk sinks, MIT `.mca` round-trip)** |
+| **Accelerated vanilla-exact worldgen (CPU AVX2 + OpenCL GPU)** | Java CPU only | Java CPU only | Java CPU only | **Yes (`921.5 cps` precompiled AVX2 CPU with zero host compiler; `1,433–1,487 cps` OpenCL GPU; `0.0%` 8-bot elytra walls)** |
 | **Warm boot via JDK 25 Leyden AOT** | Manual | Manual | Manual | **First-class workflow (`6.83 s` -> `2.36 s`, `2.88x` faster)** |
 | **Boot-time Folia plugin safety preflight** | N/A | N/A | Manual (`folia-supported` flag only) | **Zero-classload bytecode preflight + runtime hazard SPI** |
 | **Patch stack footprint on MC `26.3+`** | Baseline | Hundreds of gameplay & tweak patches | Thin (`22` patches) | **Thin SPIs layered cleanly over Folia** |
@@ -91,8 +92,9 @@ Every option in `config/goldleaf.yml` governs **infrastructure, hardware envelop
 | `threading` | Workstation-aware Folia tick-thread auto-tuning (`auto-tune-workstation`, min/max bounds) | Auto-tune enabled (`true`) |
 | `diagnostics` | Hardware-envelope startup summary, boot/shutdown telemetry, chunk telemetry SPI, off-thread plugin safety preflight | Enabled (`fail-closed` off by default) |
 | `storage` | Region disk format (`lca` or `mca`), `lca-mode` (`mode-a`/`mode-b`/`archival`), backup guards, and `LCA-ICD-3.0` codec settings | **`lca`** (non-destructive `.mca` auto-detect), `auto-migrate-mca: false` |
-| `network` | Negotiated `LCA_NET_V1` wire-delta chunk streaming and `LeafShard` Tier 4 RPC hooks | Opt-in / negotiated |
-| `worldgen` | Layer 1 worldgen batch-dispatch SPI, wave coalescer, and worker pacing | Vanilla-exact default |
+| `network` | Deferred off-tick chunk packet encoding (`off-tick-chunk-packet-encoding: true`), negotiated `LCA_NET_V1` wire-delta chunk streaming, and `LeafShard` Tier 4 RPC hooks | Off-tick encoding enabled (`true`); `LCA_NET_V1` negotiated |
+| `worldgen` | Layer 1 batch-dispatch SPI, precompiled seed-independent Vanilla C11/AVX2 CPU bundle (`native-cpu-enabled: true`), OpenCL GPU worldgen (`opencl-gpu-enabled`), and wave coalescer | Vanilla-exact default (`native-cpu-enabled: true`) |
+| `compute` | `GoldLeafWorkloadArbiter` (`P0`/`P1`/`P2` lane scheduling), GPU autosave Mode A packing (`autosave-lca-pack`), and shared `ActiveSlab` direct-slab sinks (`SectionPackSink`) | Arbiter active on GPU hosts; zero-overhead bypass on CPU-only hosts |
 | `protocols` | Region-safe technical client protocols (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`) | All `false` (opt-in) |
 | `anti-exploit` | Per-player chunk-gen backpressure and decode-time packet/NBT hardening | Protective defaults |
 | `bots` | Region-safe fake player / bot SPI guardrails | Disabled (`false`, opt-in) |
@@ -144,7 +146,12 @@ Every subsystem in GoldLeaf is documented in a numbered Architecture Decision Re
 - [`goldleaf-ADR-024`](adr/goldleaf-ADR-024-datapack-worldgen-ast-coverage-and-parity-contract.md) — Datapack worldgen AST coverage, dimension isolation, and parity contract
 - [`goldleaf-ADR-025`](adr/goldleaf-ADR-025-minecraft-26-4-forward-port-architecture.md) — Minecraft `26.4` forward-port architecture
 - [`goldleaf-ADR-026`](adr/goldleaf-ADR-026-worldgen-gpu-pipelining-priming-and-inline-continuation.md) — Worldgen GPU pipelining, `STRUCTURE_REFERENCES` biome priming, and inline terrain continuation
+- [`goldleaf-ADR-027`](adr/goldleaf-ADR-027-steady-state-gpu-cpu-workload-arbiter-and-non-worldgen-offload.md) — Unified steady-state GPU/CPU workload arbiter (`GoldLeafWorkloadArbiter`) and non-worldgen offload routing
+- [`goldleaf-ADR-028`](adr/goldleaf-ADR-028-native-c11-simd-accelerator-boundary-via-jdk25-ffm.md) — Native C11 / SIMD accelerator boundary (`libgoldleaf_native`) via JDK 25 FFM
+- [`goldleaf-ADR-029`](adr/goldleaf-ADR-029-ir-generated-native-cpu-worldgen-and-heterogeneous-accelerator-roadmap.md) — IR-generated native CPU worldgen backend (precompiled Vanilla C11/AVX2 bundle, cross-platform fallback) and heterogeneous accelerator roadmap
 - [`goldleaf-ADR-030`](adr/goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md) — True zero-copy GPU DMA, symmetric disk-to-active-memory `.lca` activation, inline L1-cache ECC, and O(1) Starlight opacity hints
+- [`goldleaf-ADR-031`](adr/goldleaf-ADR-031-bidirectional-cpu-gpu-section-codec-and-unified-ram-disk-sinks.md) — Bidirectional CPU/GPU `.lca` Mode A section codec, deferred off-tick chunk packet encoding, and unified `ActiveSlab` RAM/Disk sinks
+- [`goldleaf-ADR-032`](adr/goldleaf-ADR-032-vram-before-dma-tiered-section-residency-and-compute-chaining.md) — VRAM-before-DMA tiered section residency and multi-consumer compute chaining
 
 ---
 

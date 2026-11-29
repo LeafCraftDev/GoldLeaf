@@ -137,6 +137,8 @@ public final class DiagnosticsBootstrapRegistrar {
                 final TerrainGenerationAccelerator accel = TerrainGenerationAccelerator.get();
                 if (accel instanceof IrOpenClTerrainAccelerator openCl) {
                     openCl.logTelemetrySummary("shutdown");
+                } else if (accel instanceof dev.leafcraft.goldleaf.worldgen.MultiGpuTerrainAccelerator multi) {
+                    multi.logTelemetrySummary("shutdown");
                 }
                 WorldgenStageProfiler.GLOBAL.logSummary("shutdown");
                 if (ColdChunkSavePolicy.global().isEnabled()) {

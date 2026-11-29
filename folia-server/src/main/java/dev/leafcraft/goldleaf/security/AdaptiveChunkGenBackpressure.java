@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.DoubleSupplier;
 
 /**
  * Layer 2 adaptive per-player chunk-generation backpressure implementation
@@ -31,6 +32,43 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
 
     private static final double DEBT_THRESHOLD_FOR_PACING = 16.0;
     private static final double MAX_DEBT_FOR_FLOOR = 160.0;
+
+    private final DoubleSupplier heapOccupancySupplier;
+
+    public AdaptiveChunkGenBackpressure() {
+        this(AdaptiveChunkGenBackpressure::currentJvmHeapOccupancy);
+    }
+
+    AdaptiveChunkGenBackpressure(final DoubleSupplier heapOccupancySupplier) {
+        this.heapOccupancySupplier = Objects.requireNonNull(heapOccupancySupplier, "heapOccupancySupplier");
+    }
+
+    /**
+     * Returns current JVM heap occupancy in {@code [0.0, 1.0]} using lock-free {@link Runtime}
+     * counters (zero allocation, zero GC trigger; {@code S-005}).
+     */
+    public static double currentJvmHeapOccupancy() {
+        final Runtime rt = Runtime.getRuntime();
+        final long max = rt.maxMemory();
+        if (max <= 0L || max == Long.MAX_VALUE) {
+            return 0.0;
+        }
+        final long used = Math.max(0L, rt.totalMemory() - rt.freeMemory());
+        return Math.min(1.0, (double) used / (double) max);
+    }
+
+    /**
+     * Returns {@code true} when backpressure is enabled and JVM heap occupancy is at or above
+     * {@code anti-exploit.chunk-gen-heap-soft-ratio}. Used to pause speculative GPU priming and
+     * off-heap ReadCache promotions under heap pressure.
+     */
+    public static boolean isHeapAboveSoftRatio() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.antiExploit == null || !cfg.antiExploit.chunkGenBackpressureEnabled) {
+            return false;
+        }
+        return currentJvmHeapOccupancy() >= cfg.antiExploit.chunkGenHeapSoftRatio;
+    }
 
     private record DebtSnapshot(double value, long lastUpdateNanos) {
         static final DebtSnapshot ZERO = new DebtSnapshot(0.0, 0L);
@@ -82,30 +120,52 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
     ) {
         Objects.requireNonNull(playerId, "playerId");
         final GoldLeafConfig.AntiExploit cfg = GoldLeafConfig.get().antiExploit;
-        if (!cfg.chunkGenBackpressureEnabled || pendingGlobalGenQueue < cfg.chunkGenSaturationWatermark) {
+        if (!cfg.chunkGenBackpressureEnabled) {
             return new PacingDecision(baseMaxGenerations, baseSendDistance, false);
+        }
+
+        // Heap-occupancy safety gate: prevents fast GPU/CPU terrain generation from outrunning
+        // CPU FEATURES and chunk unloads into OutOfMemoryError. Disk-loaded FULL chunks bypass
+        // maxGenerations in RegionizedPlayerChunkLoader and are unaffected.
+        final double heapRatio = this.heapOccupancySupplier.getAsDouble();
+        if (heapRatio >= cfg.chunkGenHeapHardRatio) {
+            return new PacingDecision(0L, baseSendDistance, true);
+        }
+        long heapMaxGens = baseMaxGenerations;
+        boolean heapPaced = false;
+        if (heapRatio >= cfg.chunkGenHeapSoftRatio) {
+            final double span = Math.max(0.01, cfg.chunkGenHeapHardRatio - cfg.chunkGenHeapSoftRatio);
+            final double remainingFraction = Math.max(0.0, Math.min(1.0, (cfg.chunkGenHeapHardRatio - heapRatio) / span));
+            heapMaxGens = baseMaxGenerations <= 0L
+                ? 0L
+                : Math.max(1L, Math.round(baseMaxGenerations * remainingFraction));
+            heapPaced = true;
+        }
+
+        if (pendingGlobalGenQueue < cfg.chunkGenSaturationWatermark) {
+            return new PacingDecision(heapMaxGens, baseSendDistance, heapPaced);
         }
 
         final AtomicReference<DebtSnapshot> ref = this.playerDebt.get(playerId);
         if (ref == null) {
-            // Zero generation debt (e.g., player traversing pre-generated terrain): never penalize.
-            return new PacingDecision(baseMaxGenerations, baseSendDistance, false);
+            // Zero generation debt (e.g., player traversing pre-generated terrain): never penalize queue debt.
+            return new PacingDecision(heapMaxGens, baseSendDistance, heapPaced);
         }
 
         final long decayNanos = TimeUnit.SECONDS.toNanos(cfg.chunkGenDebtDecaySeconds);
         final double currentDebt = ref.updateAndGet(prev -> prev.decayed(nowNanos, decayNanos)).value();
         if (currentDebt < DEBT_THRESHOLD_FOR_PACING) {
-            return new PacingDecision(baseMaxGenerations, baseSendDistance, false);
+            return new PacingDecision(heapMaxGens, baseSendDistance, heapPaced);
         }
 
         final double pressure = Math.min(1.0, (currentDebt - DEBT_THRESHOLD_FOR_PACING) / (MAX_DEBT_FOR_FLOOR - DEBT_THRESHOLD_FOR_PACING));
         final double queueScale = Math.min(2.0, (double) pendingGlobalGenQueue / (double) cfg.chunkGenSaturationWatermark);
         final double severity = Math.min(1.0, pressure * Math.min(1.0, 0.5 + 0.5 * queueScale));
 
-        final long pacedMaxGens = baseMaxGenerations <= 0L
+        final long queuePacedMaxGens = baseMaxGenerations <= 0L
             ? 0L
             : Math.max(1L, Math.round(baseMaxGenerations * (1.0 - 0.85 * severity)));
-        return new PacingDecision(pacedMaxGens, baseSendDistance, true);
+        return new PacingDecision(Math.min(heapMaxGens, queuePacedMaxGens), baseSendDistance, true);
     }
 
     /**

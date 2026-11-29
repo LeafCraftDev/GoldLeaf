@@ -1,10 +1,13 @@
 package dev.leafcraft.goldleaf.storage;
 
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -39,6 +42,8 @@ public final class LcaChunkResidencyCache {
     /** Default cap on resident chunk entries per world cache to bound memory. */
     public static final int DEFAULT_MAX_RESIDENT_CHUNKS = 8192;
 
+    private static final long MIB = 1024L * 1024L;
+    private static final long GIB = 1024L * MIB;
     private static final int CHUNK_HEADER_FIXED_BYTES = 24;
     private static final int SECTION_VOXELS = 4096;
     private static final int SECTION_HEADER_MODE10_YZX = 0x20;
@@ -54,17 +59,69 @@ public final class LcaChunkResidencyCache {
     }
 
     private final int maxResidentChunks;
+    private final long maxResidentBytesOverride;
     private final ConcurrentHashMap<Long, ChunkResidencyEntry> entries = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<Long> insertionOrder = new ConcurrentLinkedQueue<>();
+    private final AtomicLong residentBytes = new AtomicLong();
+    private final AtomicLong cleanBudgetEvictions = new AtomicLong();
 
     public LcaChunkResidencyCache() {
-        this(DEFAULT_MAX_RESIDENT_CHUNKS);
+        this(DEFAULT_MAX_RESIDENT_CHUNKS, -1L);
     }
 
     public LcaChunkResidencyCache(final int maxResidentChunks) {
+        this(maxResidentChunks, -1L);
+    }
+
+    public LcaChunkResidencyCache(final int maxResidentChunks, final long maxResidentBytesOverride) {
         if (maxResidentChunks <= 0) {
             throw new IllegalArgumentException("maxResidentChunks must be > 0, got " + maxResidentChunks);
         }
         this.maxResidentChunks = maxResidentChunks;
+        this.maxResidentBytesOverride = maxResidentBytesOverride;
+    }
+
+    /**
+     * Resolves the per-world byte cap for {@link LcaChunkResidencyCache} from
+     * {@code storage.residency-cache-max-mb} and JVM max heap ({@code <= 1 GiB -> 8 MiB},
+     * {@code <= 4 GiB -> 32 MiB}, {@code > 4 GiB -> 64 MiB}).
+     */
+    public static long resolveMaxResidentBytesForConfig(final int configuredMb, final long maxHeapBytes) {
+        if (configuredMb == 0) {
+            return 0L;
+        }
+        if (configuredMb >= 1) {
+            return configuredMb * MIB;
+        }
+        if (maxHeapBytes > 0L && maxHeapBytes <= GIB) {
+            return 8L * MIB;
+        }
+        if (maxHeapBytes > 0L && maxHeapBytes <= 4L * GIB) {
+            return 32L * MIB;
+        }
+        return 64L * MIB;
+    }
+
+    public long effectiveMaxResidentBytes() {
+        if (this.maxResidentBytesOverride >= 0L) {
+            return this.maxResidentBytesOverride;
+        }
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        final int configuredMb = (cfg != null && cfg.storage != null) ? cfg.storage.residencyCacheMaxMb : -1;
+        return resolveMaxResidentBytesForConfig(configuredMb, Runtime.getRuntime().maxMemory());
+    }
+
+    public long residentBytes() {
+        return Math.max(0L, this.residentBytes.get());
+    }
+
+    public long cleanBudgetEvictions() {
+        return this.cleanBudgetEvictions.get();
+    }
+
+    private static int estimateFrameBytes(final RawChunkFrameSnapshot frame) {
+        final byte[] raw = frame.chunkFrame();
+        return raw != null ? raw.length : 0;
     }
 
     /**
@@ -91,18 +148,64 @@ public final class LcaChunkResidencyCache {
 
     /**
      * Installs or replaces the cold baseline {@link RawChunkFrameSnapshot} for a loaded chunk.
+     * Enforces both {@link #maxResidentChunks} and {@link #effectiveMaxResidentBytes()} by evicting
+     * oldest clean entries first and never silently dropping dirty uncommitted edits ({@code S-002}).
      */
     public void installBaseFrame(final long chunkKey, final RawChunkFrameSnapshot baseFrame) {
         Objects.requireNonNull(baseFrame, "baseFrame");
-        if (this.entries.size() >= this.maxResidentChunks && !this.entries.containsKey(chunkKey)) {
-            return;
-        }
-        this.entries.compute(chunkKey, (key, existing) -> {
-            if (existing == null || !existing.resetBaseFrame(baseFrame)) {
-                return new ChunkResidencyEntry(baseFrame);
+        final int incomingBytes = estimateFrameBytes(baseFrame);
+        final long maxBytes = effectiveMaxResidentBytes();
+        if (!this.entries.containsKey(chunkKey)) {
+            if (maxBytes == 0L || incomingBytes > maxBytes) {
+                return;
             }
+            if (this.entries.size() >= this.maxResidentChunks
+                || this.residentBytes.get() + incomingBytes > maxBytes) {
+                evictCleanToBudget(maxBytes - incomingBytes, this.maxResidentChunks - 1);
+            }
+            if (this.entries.size() >= this.maxResidentChunks
+                || this.residentBytes.get() + incomingBytes > maxBytes) {
+                return;
+            }
+        }
+        final boolean[] inserted = new boolean[1];
+        this.entries.compute(chunkKey, (key, existing) -> {
+            if (existing == null) {
+                inserted[0] = true;
+                this.residentBytes.addAndGet(incomingBytes);
+                return new ChunkResidencyEntry(baseFrame, incomingBytes);
+            }
+            final int prevBytes = existing.trackedBytes();
+            if (!existing.resetBaseFrame(baseFrame, incomingBytes)) {
+                inserted[0] = true;
+                this.residentBytes.addAndGet(incomingBytes - prevBytes);
+                return new ChunkResidencyEntry(baseFrame, incomingBytes);
+            }
+            this.residentBytes.addAndGet(incomingBytes - prevBytes);
             return existing;
         });
+        if (inserted[0]) {
+            this.insertionOrder.offer(chunkKey);
+        }
+    }
+
+    private void evictCleanToBudget(final long targetBytes, final int targetCount) {
+        final int maxProbes = Math.max(16, Math.min(256, this.entries.size() + 8));
+        int probes = 0;
+        while (probes < maxProbes
+            && (this.residentBytes.get() > targetBytes || this.entries.size() > targetCount)) {
+            final Long oldestKey = this.insertionOrder.poll();
+            if (oldestKey == null) {
+                break;
+            }
+            probes++;
+            if (releaseBaseFrameIfClean(oldestKey)) {
+                this.cleanBudgetEvictions.incrementAndGet();
+            } else if (this.entries.containsKey(oldestKey)) {
+                // Dirty entry: preserve uncommitted edits and re-queue at tail for later check.
+                this.insertionOrder.offer(oldestKey);
+            }
+        }
     }
 
     /**
@@ -166,7 +269,13 @@ public final class LcaChunkResidencyCache {
         }
         final long expectedEpoch = snap.epoch();
         final RawChunkFrameSnapshot compacted = spliceFrozenSnapshotToCompactFrame(snap);
-        return entry.tryCommitSwap(expectedEpoch, compacted);
+        final int newBytes = estimateFrameBytes(compacted);
+        final int prevBytes = entry.trackedBytes();
+        if (!entry.tryCommitSwap(expectedEpoch, compacted, newBytes)) {
+            return false;
+        }
+        this.residentBytes.addAndGet(newBytes - prevBytes);
+        return true;
     }
 
     /**
@@ -217,7 +326,13 @@ public final class LcaChunkResidencyCache {
         if (entry == null) {
             return false;
         }
-        return entry.tryCommitSwap(expectedEpoch, committedBaseFrame);
+        final int newBytes = estimateFrameBytes(committedBaseFrame);
+        final int prevBytes = entry.trackedBytes();
+        if (!entry.tryCommitSwap(expectedEpoch, committedBaseFrame, newBytes)) {
+            return false;
+        }
+        this.residentBytes.addAndGet(newBytes - prevBytes);
+        return true;
     }
 
     /**
@@ -227,7 +342,10 @@ public final class LcaChunkResidencyCache {
     public void markUnloadedAndEvict(final long chunkKey) {
         final ChunkResidencyEntry removed = this.entries.remove(chunkKey);
         if (removed != null) {
-            removed.markUnloaded();
+            final int freed = removed.markUnloadedAndDrainBytes();
+            if (freed > 0) {
+                this.residentBytes.addAndGet(-freed);
+            }
         }
     }
 
@@ -241,7 +359,10 @@ public final class LcaChunkResidencyCache {
         this.entries.computeIfPresent(chunkKey, (key, existing) -> {
             final FrozenReadSnapshot snap = existing.publishedSnapshot();
             if (snap != null && snap.isClean()) {
-                existing.markUnloaded();
+                final int freed = existing.markUnloadedAndDrainBytes();
+                if (freed > 0) {
+                    this.residentBytes.addAndGet(-freed);
+                }
                 released[0] = true;
                 return null;
             }
@@ -256,9 +377,11 @@ public final class LcaChunkResidencyCache {
 
     public void clear() {
         for (final ChunkResidencyEntry entry : this.entries.values()) {
-            entry.markUnloaded();
+            entry.markUnloadedAndDrainBytes();
         }
         this.entries.clear();
+        this.insertionOrder.clear();
+        this.residentBytes.set(0L);
     }
 
     /**
@@ -882,6 +1005,7 @@ public final class LcaChunkResidencyCache {
 
         private long epoch = 1L;
         private RawChunkFrameSnapshot baseFrame;
+        private volatile int trackedBytes;
         private int dirtySectionMask;
         private int @Nullable [][] dirtyCellsBySection;
         private int[] dirtyCountsBySection;
@@ -889,12 +1013,17 @@ public final class LcaChunkResidencyCache {
         // Cache-line-isolated published reference for lock-free Tier 0 / Tier 1 readers (null once unloaded)
         private final PaddedSnapshotSlot publishedSlot;
 
-        ChunkResidencyEntry(final RawChunkFrameSnapshot baseFrame) {
+        ChunkResidencyEntry(final RawChunkFrameSnapshot baseFrame, final int trackedBytes) {
             this.baseFrame = baseFrame;
+            this.trackedBytes = trackedBytes;
             final int sectionCount = Math.max(1, baseFrame.sectionCount());
             this.dirtyCellsBySection = new int[sectionCount][];
             this.dirtyCountsBySection = new int[sectionCount];
             this.publishedSlot = new PaddedSnapshotSlot(new FrozenReadSnapshot(baseFrame, 0, null, 1L));
+        }
+
+        int trackedBytes() {
+            return this.trackedBytes;
         }
 
         @Nullable FrozenReadSnapshot publishedSnapshot() {
@@ -907,20 +1036,24 @@ public final class LcaChunkResidencyCache {
             }
         }
 
-        void markUnloaded() {
+        int markUnloadedAndDrainBytes() {
             synchronized (this.writeLock) {
                 this.epoch = (this.epoch + 1L) | UNLOADED_BIT;
                 this.publishedSlot.snapshot = null;
+                final int freed = this.trackedBytes;
+                this.trackedBytes = 0;
+                return freed;
             }
         }
 
-        boolean resetBaseFrame(final RawChunkFrameSnapshot newBase) {
+        boolean resetBaseFrame(final RawChunkFrameSnapshot newBase, final int newBytes) {
             synchronized (this.writeLock) {
                 if ((this.epoch & UNLOADED_BIT) != 0L) {
                     return false;
                 }
                 final long nextEpoch = ++this.epoch;
                 this.baseFrame = newBase;
+                this.trackedBytes = newBytes;
                 this.dirtySectionMask = 0;
                 final int sectionCount = Math.max(1, newBase.sectionCount());
                 this.dirtyCellsBySection = new int[sectionCount][];
@@ -1017,7 +1150,11 @@ public final class LcaChunkResidencyCache {
             }
         }
 
-        boolean tryCommitSwap(final long expectedEpoch, final RawChunkFrameSnapshot committedBaseFrame) {
+        boolean tryCommitSwap(
+            final long expectedEpoch,
+            final RawChunkFrameSnapshot committedBaseFrame,
+            final int newBytes
+        ) {
             synchronized (this.writeLock) {
                 if ((this.epoch & UNLOADED_BIT) != 0L || this.epoch != expectedEpoch) {
                     return false;
@@ -1025,6 +1162,7 @@ public final class LcaChunkResidencyCache {
                 final long nextEpoch = expectedEpoch + 1L;
                 this.epoch = nextEpoch;
                 this.baseFrame = committedBaseFrame;
+                this.trackedBytes = newBytes;
                 this.dirtySectionMask = 0;
                 final int sectionCount = Math.max(1, committedBaseFrame.sectionCount());
                 this.dirtyCellsBySection = new int[sectionCount][];

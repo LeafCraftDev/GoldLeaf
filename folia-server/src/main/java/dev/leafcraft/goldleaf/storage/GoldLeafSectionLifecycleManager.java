@@ -50,6 +50,10 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     private static final int SECTION_VOXELS = LcaSectionBacking.BULK_4096_CAPACITY;
     private static final long OUTER_RING_COLD_DEMOTE_DELAY_MS = 1_000L;
     private static final long GPU_COALESCE_FLUSH_DELAY_MS = 50L;
+    private static final long ARENA_MAINTENANCE_INTERVAL_SECONDS = 10L;
+    private static final long DEFRAG_MIN_RETIRED_AGE_SECONDS = 10L;
+    private static final int DEFRAG_MAX_SECTIONS_PER_PASS = 256;
+    private static final long GIB = 1024L * 1024L * 1024L;
     private static final boolean BENCH_COMPACTION_TELEMETRY = Boolean.getBoolean("goldleaf.bench.compactionTelemetry");
 
     private static final GoldLeafSectionLifecycleManager GLOBAL = new GoldLeafSectionLifecycleManager();
@@ -76,6 +80,25 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             return t;
         });
         this.worker.setRemoveOnCancelPolicy(true);
+        this.worker.scheduleWithFixedDelay(
+            () -> {
+                try {
+                    runArenaMaintenancePass(
+                        GoldLeafActivePinnedArena.global(),
+                        GoldLeafConfig.get(),
+                        System.nanoTime()
+                    );
+                } catch (final Throwable t) {
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
+                    LOGGER.warn("Periodic off-heap slab maintenance failed", t);
+                }
+            },
+            ARENA_MAINTENANCE_INTERVAL_SECONDS,
+            ARENA_MAINTENANCE_INTERVAL_SECONDS,
+            TimeUnit.SECONDS
+        );
         if (BENCH_COMPACTION_TELEMETRY) {
             this.worker.scheduleAtFixedRate(
                 () -> LOGGER.info("[GoldLeaf-Compaction] {}", formatTelemetrySummary()),
@@ -200,16 +223,69 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         }, OUTER_RING_COLD_DEMOTE_DELAY_MS, TimeUnit.MILLISECONDS);
     }
 
+    static void runArenaMaintenancePass(
+        final GoldLeafActivePinnedArena arena,
+        final @Nullable GoldLeafConfig cfg,
+        final long nowNanos
+    ) {
+        if (arena == null || cfg == null || cfg.storage == null) {
+            return;
+        }
+        final int idleTtlSec = cfg.storage.slabPoolIdleTtlSeconds;
+        if (idleTtlSec > 0) {
+            arena.evictIdlePooledSlabs(TimeUnit.SECONDS.toNanos(idleTtlSec), nowNanos);
+        }
+        final double defragThreshold = cfg.storage.slabDefragOccupancyThreshold;
+        if (defragThreshold > 0.0) {
+            arena.evacuateSparseSlabs(
+                defragThreshold,
+                TimeUnit.SECONDS.toNanos(DEFRAG_MIN_RETIRED_AGE_SECONDS),
+                DEFRAG_MAX_SECTIONS_PER_PASS,
+                nowNanos
+            );
+        }
+    }
+
+    static boolean shouldCompactGeneratedOuterRing(
+        final boolean legacyCompactFlag,
+        final @Nullable String outerRingMode,
+        final double pressureRatio,
+        final long maxHeapBytes,
+        final double liveHeapOccupancy
+    ) {
+        if (legacyCompactFlag) {
+            return true;
+        }
+        if (outerRingMode == null || "off".equalsIgnoreCase(outerRingMode)) {
+            return false;
+        }
+        if ("always".equalsIgnoreCase(outerRingMode)) {
+            return true;
+        }
+        // "auto": active immediately on <= 1 GiB (Pi-envelope) heaps or whenever live heap crosses pressure ratio.
+        return (maxHeapBytes > 0L && maxHeapBytes <= GIB) || liveHeapOccupancy >= pressureRatio;
+    }
+
     @Override
     public void onGeneratedChunkFull(final ServerLevel world, final LevelChunk chunk) {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
-        if (cfg == null || cfg.storage == null
-            || !cfg.storage.lcaNativeSectionBacking
-            || !cfg.storage.lcaCompactGeneratedChunks) {
+        if (cfg == null || cfg.storage == null || !cfg.storage.lcaNativeSectionBacking) {
+            return;
+        }
+        if (!shouldCompactGeneratedOuterRing(
+            cfg.storage.lcaCompactGeneratedChunks,
+            cfg.storage.lcaCompactGeneratedOuterRingMode,
+            cfg.storage.lcaCompactHeapPressureRatio,
+            Runtime.getRuntime().maxMemory(),
+            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentJvmHeapOccupancy()
+        )) {
             return;
         }
         if (chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
             // Do not compact actively ticking chunks; they will compact via onChunkDowngraded once outer-ring.
+            return;
+        }
+        if (GoldLeafActivePinnedArena.global().isOverOffHeapBudget()) {
             return;
         }
         final LevelChunkSection[] sections = chunk.getSections();
@@ -219,6 +295,8 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         if (this.pendingTasks.get() >= MAX_PENDING_TASKS) {
             return;
         }
+        // Capture cheap PalettedContainer#copy() on the region tick thread (single array copy,
+        // avoiding a 4,096-voxel loop on the tick thread; S-005).
         final List<SectionSnapshotTask> snapshots = new ArrayList<>(8);
         for (final LevelChunkSection section : sections) {
             if (section == null || section.hasOnlyAir()) {
@@ -232,8 +310,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 continue;
             }
             final int epoch = section.paper$getSectionEpoch();
-            final int[] voxels = snapshotSectionVoxels(section);
-            snapshots.add(new SectionSnapshotTask(new WeakReference<>(section), epoch, voxels));
+            snapshots.add(new SectionSnapshotTask(new WeakReference<>(section), epoch, states.copy()));
         }
         if (snapshots.isEmpty()) {
             return;
@@ -250,17 +327,26 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 if (!isChunkStillLoaded(world, chunkRef.get())) {
                     return;
                 }
-                final boolean useGpuBatch = isModeAFlatEnabled(cfg.storage) && isAutosaveGpuPackEnabled();
+                final boolean modeAFlat = isModeAFlatEnabled(cfg.storage);
+                final boolean useGpuBatch = modeAFlat && isAutosaveGpuPackEnabled();
+                final boolean useDirectSlab = modeAFlat
+                    && cfg.compute != null
+                    && cfg.compute.arbiter != null
+                    && cfg.compute.arbiter.autosaveLcaPackDirectSlab
+                    && !GoldLeafActivePinnedArena.global().isOverOffHeapBudget();
                 final List<EncodedSectionAttachment> encoded = new ArrayList<>(snapshots.size());
+                final List<SectionSnapshotTask> cpuSlabTasks = useDirectSlab && !useGpuBatch ? new ArrayList<>(snapshots.size()) : null;
+                final List<LcaModeAPackKernel.SectionInput> cpuSlabInputs = useDirectSlab && !useGpuBatch ? new ArrayList<>(snapshots.size()) : null;
                 for (final SectionSnapshotTask task : snapshots) {
                     final LevelChunkSection sec = task.sectionRef.get();
                     if (sec == null || !isChunkStillLoaded(world, chunkRef.get()) || sec.paper$getSectionEpoch() != task.epoch) {
                         this.epochFenceAborts.incrementAndGet();
                         continue;
                     }
+                    final int[] voxels = snapshotContainerVoxels(task.statesCopy);
                     if (useGpuBatch) {
                         final LcaModeAPackKernel.SectionInput input =
-                            AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(task.voxels);
+                            AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(voxels);
                         if (input != null) {
                             enqueueForGpuBatch(new PendingGpuCompaction(
                                 new WeakReference<>(world),
@@ -278,14 +364,23 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                             continue;
                         }
                     }
-                    if (isModeAFlatEnabled(cfg.storage)) {
+                    if (cpuSlabInputs != null) {
+                        final LcaModeAPackKernel.SectionInput input =
+                            AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(voxels);
+                        if (input != null) {
+                            cpuSlabTasks.add(task);
+                            cpuSlabInputs.add(input);
+                            continue;
+                        }
+                    }
+                    if (modeAFlat) {
                         final GoldLeafModeABlockSectionBacking modeABacking =
                             GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(
-                                task.voxels, worldId, Block::stateById, Block::getId
+                                voxels, worldId, Block::stateById, Block::getId
                             );
                         final BlockState uniformState = modeABacking != null
                             ? modeABacking.uniformFallback()
-                            : resolveUniformFallback(task.voxels[0]);
+                            : resolveUniformFallback(voxels[0]);
                         encoded.add(new EncodedSectionAttachment(
                             task.sectionRef,
                             task.epoch,
@@ -293,7 +388,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                             uniformState
                         ));
                     } else {
-                        final GoldLeafBlockSectionBacking coldBacking = encodeVoxelsToColdBacking(task.voxels, worldId);
+                        final GoldLeafBlockSectionBacking coldBacking = encodeVoxelsToColdBacking(voxels, worldId);
                         final BlockState uniformState = coldBacking.uniformFallback();
                         encoded.add(new EncodedSectionAttachment(
                             task.sectionRef,
@@ -303,7 +398,38 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         ));
                     }
                 }
+                if (cpuSlabInputs != null && !cpuSlabInputs.isEmpty() && isChunkStillLoaded(world, chunkRef.get())) {
+                    final AutosaveLcaModeAPackCoordinator.SlabBatchResult slabBatch =
+                        AutosaveLcaModeAPackCoordinator.packBatchToSlab(cpuSlabInputs, SectionPackSink.ATTACH_RAM);
+                    final List<AutosaveLcaModeAPackCoordinator.SlabSliceHandle> slices = slabBatch.slices();
+                    for (int i = 0; i < cpuSlabTasks.size() && i < slices.size(); i++) {
+                        final AutosaveLcaModeAPackCoordinator.SlabSliceHandle slice = slices.get(i);
+                        try {
+                            final SectionSnapshotTask task = cpuSlabTasks.get(i);
+                            final ColdSectionBackingSpi<BlockState> backing;
+                            final BlockState uniformState;
+                            if (slice.isUniform() || !slice.hasOffHeapSlice()) {
+                                backing = null;
+                                uniformState = resolveUniformFallback(slice.uniformStateId() >= 0
+                                    ? slice.uniformStateId()
+                                    : cpuSlabInputs.get(i).paletteRuntimeIds()[0]);
+                            } else {
+                                final GoldLeafOffHeapModeABlockSectionBacking offHeap = slice.tryActivateOffHeap(worldId);
+                                backing = offHeap;
+                                uniformState = offHeap != null
+                                    ? offHeap.uniformFallback()
+                                    : resolveUniformFallback(cpuSlabInputs.get(i).paletteRuntimeIds()[0]);
+                            }
+                            encoded.add(new EncodedSectionAttachment(task.sectionRef, task.epoch, backing, uniformState));
+                        } finally {
+                            slice.releaseAttachPin();
+                        }
+                    }
+                }
                 if (encoded.isEmpty() || !isChunkStillLoaded(world, chunkRef.get())) {
+                    for (final EncodedSectionAttachment att : encoded) {
+                        releaseAbortedBacking(att.backing);
+                    }
                     return;
                 }
                 ((ChunkSystemServerLevel) world).moonrise$getChunkTaskScheduler().scheduleChunkTask(
@@ -312,6 +438,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                     () -> {
                         final LevelChunk live = chunkRef.get();
                         if (!isChunkStillLoaded(world, live) || live.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                            for (final EncodedSectionAttachment att : encoded) {
+                                releaseAbortedBacking(att.backing);
+                            }
                             return;
                         }
                         for (final EncodedSectionAttachment att : encoded) {
@@ -319,6 +448,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                             if (sec != null && tryAttachEncodedSection(world, live, sec, att.epoch, att.backing, att.uniformState)) {
                                 this.generatedSectionsCompacted.incrementAndGet();
                             } else {
+                                releaseAbortedBacking(att.backing);
                                 this.epochFenceAborts.incrementAndGet();
                             }
                         }
@@ -871,7 +1001,10 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
      * Captures a 4,096-voxel YZX runtime block-state ID snapshot from a live {@link LevelChunkSection}.
      */
     public static int[] snapshotSectionVoxels(final LevelChunkSection section) {
-        final PalettedContainer<BlockState> states = section.getStates();
+        return snapshotContainerVoxels(section.getStates());
+    }
+
+    private static int[] snapshotContainerVoxels(final PalettedContainer<BlockState> states) {
         final int[] voxels = new int[SECTION_VOXELS];
         for (int pos12 = 0; pos12 < SECTION_VOXELS; pos12++) {
             voxels[pos12] = Block.getId(states.get(pos12));
@@ -1259,32 +1392,11 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     ) {
     }
 
-    private record SectionSnapshotTask(WeakReference<LevelChunkSection> sectionRef, int epoch, int[] voxels) {
-        @Override
-        public boolean equals(final Object obj) {
-            if (this == obj) {
-                return true;
-            }
-            if (!(obj instanceof SectionSnapshotTask other)) {
-                return false;
-            }
-            return this.epoch == other.epoch
-                && java.util.Objects.equals(this.sectionRef, other.sectionRef)
-                && java.util.Arrays.equals(this.voxels, other.voxels);
-        }
-
-        @Override
-        public int hashCode() {
-            int result = java.util.Objects.hash(this.sectionRef, this.epoch);
-            return 31 * result + java.util.Arrays.hashCode(this.voxels);
-        }
-
-        @Override
-        public String toString() {
-            return "SectionSnapshotTask[sectionRef=" + this.sectionRef
-                + ", epoch=" + this.epoch
-                + ", voxels=" + java.util.Arrays.toString(this.voxels) + "]";
-        }
+    private record SectionSnapshotTask(
+        WeakReference<LevelChunkSection> sectionRef,
+        int epoch,
+        PalettedContainer<BlockState> statesCopy
+    ) {
     }
 
     private record EncodedSectionAttachment(

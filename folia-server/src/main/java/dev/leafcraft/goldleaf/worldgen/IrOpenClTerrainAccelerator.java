@@ -456,31 +456,41 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     }
 
     public IrOpenClTerrainAccelerator(final Path cacheDir) {
-        this(new OpenClKernelCache(cacheDir), 0);
+        this(new OpenClKernelCache(cacheDir), 0, 1);
     }
 
     public IrOpenClTerrainAccelerator(final OpenClKernelCache kernelCache, final int deviceIndex) {
+        this(kernelCache, deviceIndex, 1);
+    }
+
+    public IrOpenClTerrainAccelerator(
+        final OpenClKernelCache kernelCache,
+        final int deviceIndex,
+        final int totalDeviceCount
+    ) {
         this.kernelCache = Objects.requireNonNull(kernelCache, "kernelCache");
         this.deviceIndex = deviceIndex;
+        final int safeDeviceCount = Math.max(1, totalDeviceCount);
+        final String gpuTag = safeDeviceCount > 1 ? "-gpu" + deviceIndex : "";
         this.openClEmitter = new OpenClBackendEmitter();
         final int bgPriority = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2);
         final int gpuDispatchPriority = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1);
         final AtomicInteger threadIds = new AtomicInteger(1);
         this.compilerExecutor = Executors.newFixedThreadPool(2, runnable -> {
-            final Thread t = new Thread(runnable, "goldleaf-ir-opencl-compiler-" + threadIds.getAndIncrement());
+            final Thread t = new Thread(runnable, "goldleaf-ir-opencl-compiler" + gpuTag + "-" + threadIds.getAndIncrement());
             t.setDaemon(true);
             t.setPriority(bgPriority);
             return t;
         });
         final AtomicInteger waveThreadIds = new AtomicInteger(1);
         this.waveDispatchExecutor = Executors.newFixedThreadPool(4, runnable -> {
-            final Thread t = new Thread(runnable, "goldleaf-opencl-wave-dispatch-" + waveThreadIds.getAndIncrement());
+            final Thread t = new Thread(runnable, "goldleaf-opencl-wave-dispatch" + gpuTag + "-" + waveThreadIds.getAndIncrement());
             t.setDaemon(true);
             t.setPriority(gpuDispatchPriority);
             return t;
         });
         this.biomeDispatchExecutor = Executors.newSingleThreadExecutor(runnable -> {
-            final Thread t = new Thread(runnable, "goldleaf-opencl-biome-dispatch");
+            final Thread t = new Thread(runnable, "goldleaf-opencl-biome-dispatch" + gpuTag);
             t.setDaemon(true);
             t.setPriority(gpuDispatchPriority);
             return t;
@@ -488,19 +498,19 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         final int configuredApplyThreads = cfg != null && cfg.worldgen != null ? cfg.worldgen.applyPoolThreads : 0;
         final int applyThreads = configuredApplyThreads > 0
-            ? Math.min(64, configuredApplyThreads)
-            : Math.max(4, Runtime.getRuntime().availableProcessors() / 2);
+            ? Math.max(2, Math.min(64, configuredApplyThreads) / safeDeviceCount)
+            : Math.max(4, Runtime.getRuntime().availableProcessors() / (2 * safeDeviceCount));
         final AtomicInteger applyThreadIds = new AtomicInteger(1);
         this.hostApplyExecutor = Executors.newFixedThreadPool(applyThreads, runnable -> {
-            final Thread t = new Thread(runnable, "goldleaf-opencl-host-apply-" + applyThreadIds.getAndIncrement());
+            final Thread t = new Thread(runnable, "goldleaf-opencl-host-apply" + gpuTag + "-" + applyThreadIds.getAndIncrement());
             t.setDaemon(true);
             t.setPriority(gpuDispatchPriority);
             return t;
         });
-        final int continuationThreads = Math.max(4, Runtime.getRuntime().availableProcessors() / 2);
+        final int continuationThreads = Math.max(4, Runtime.getRuntime().availableProcessors() / (2 * safeDeviceCount));
         final AtomicInteger contThreadIds = new AtomicInteger(1);
         this.terrainContinuationExecutor = Executors.newFixedThreadPool(continuationThreads, runnable -> {
-            final Thread t = new Thread(runnable, "goldleaf-terrain-continuation-" + contThreadIds.getAndIncrement());
+            final Thread t = new Thread(runnable, "goldleaf-terrain-continuation" + gpuTag + "-" + contThreadIds.getAndIncrement());
             t.setDaemon(true);
             t.setPriority(gpuDispatchPriority);
             return t;
@@ -1105,6 +1115,11 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         if (this.closed.get() || !isGpuReady() || level == null || generator == null || chunk == null) {
             return;
         }
+        // Pause speculative GPU fused-terrain priming under JVM heap pressure so primed payloads
+        // do not accumulate ahead of CPU FEATURES (on-demand submitTerrainAsync still runs normally).
+        if (dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.isHeapAboveSoftRatio()) {
+            return;
+        }
         try {
             if (generator instanceof NoiseBasedChunkGenerator nbGenerator
                 && nbGenerator.getBiomeSource() instanceof MultiNoiseBiomeSource
@@ -1295,6 +1310,9 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     @Override
     public void primeFreshChunkBiomes(final ServerLevel level, final ChunkAccess chunk) {
         if (this.closed.get() || !isGpuReady() || level == null || chunk == null) {
+            return;
+        }
+        if (dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.isHeapAboveSoftRatio()) {
             return;
         }
         try {
