@@ -138,9 +138,11 @@ public final class EntitySlabTickCoordinator {
         final long k4Calls = K4PathPlanner.totalCalls();
         final long poiNegHits = AcquirePoiReachabilityCache.totalHits();
         final long poiNegStores = AcquirePoiReachabilityCache.totalStores();
-        if (gpu > 0L || cpu > 0L || ovfTicks > 0L || k4Calls > 0L || poiNegHits > 0L || poiNegStores > 0L) {
+        final long trackerEval = RegionEntityTrackerSlab.totalBatchEvaluated();
+        final long trackerSkips = RegionEntityTrackerSlab.totalFastPathSkips();
+        if (gpu > 0L || cpu > 0L || ovfTicks > 0L || k4Calls > 0L || poiNegHits > 0L || poiNegStores > 0L || trackerEval > 0L) {
             LOGGER.info(
-                "[GoldLeaf-EntitySlab] shutdown summary: gpuDispatches={} cpuDispatches={} gpuInFlightSkips={} k2ZeroSkips={} k2GpuPushApplied={} k2TotalChecks={} k3aDespawnSkips={} overflowTicks={} overflowAiChecks={} overflowAiSkips={} overflowFarmExempts={} overflowK3aHits={} k4Calls={} k4Hits={} k4FarmExempts={} k4StuckFallbacks={} k4BlockedFallbacks={} k4Steps={} poiNegCacheHits={} poiNegCacheStores={}",
+                "[GoldLeaf-EntitySlab] shutdown summary: gpuDispatches={} cpuDispatches={} gpuInFlightSkips={} k2ZeroSkips={} k2GpuPushApplied={} k2TotalChecks={} k3aDespawnSkips={} overflowTicks={} overflowAiChecks={} overflowAiSkips={} overflowFarmExempts={} overflowK3aHits={} k4Calls={} k4Hits={} k4FarmExempts={} k4StuckFallbacks={} k4BlockedFallbacks={} k4Steps={} poiNegCacheHits={} poiNegCacheStores={} trackerBatchEval={} trackerFastSkips={}",
                 gpu,
                 cpu,
                 TOTAL_GPU_IN_FLIGHT_SKIPS.get(),
@@ -160,7 +162,9 @@ public final class EntitySlabTickCoordinator {
                 K4PathPlanner.totalBlockedFallbacks(),
                 K4PathPlanner.totalStepsEmitted(),
                 poiNegHits,
-                poiNegStores
+                poiNegStores,
+                trackerEval,
+                trackerSkips
             );
         }
         for (final RegionSlabContext ctx : ALL_CONTEXTS.values()) {
@@ -168,6 +172,7 @@ public final class EntitySlabTickCoordinator {
         }
         ALL_CONTEXTS.clear();
         RegionEntitySlabState.shutdownAll();
+        RegionEntityTrackerSlab.shutdownAll();
         K4PathPlanner.shutdownAll();
     }
 
@@ -598,7 +603,7 @@ public final class EntitySlabTickCoordinator {
             ctx.overflowStartDistance,
             ctx.overflowMaxTickInterval
         );
-        final boolean skip = EntityOverflowGovernor.shouldSkipTick(mob.tickCount, mob.getId(), interval);
+        final boolean skip = EntityOverflowGovernor.shouldSkipTick(mob.level().getGameTime(), mob.getId(), interval);
         if (skip) {
             TOTAL_OVERFLOW_AI_SKIPS.incrementAndGet();
         }

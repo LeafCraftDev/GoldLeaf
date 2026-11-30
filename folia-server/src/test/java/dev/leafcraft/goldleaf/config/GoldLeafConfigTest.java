@@ -255,6 +255,40 @@ class GoldLeafConfigTest {
     }
 
     @Test
+    void yamlUnquotedOffAndDisabledAliasesNormalizeOuterRingModeToOffRoundTrip() throws Exception {
+        // YAML 1.1 (SnakeYAML) parses unquoted `off` as boolean `false`, coerced to "false".
+        for (final String rawYamlValue : new String[] { "off", "'off'", "false", "disabled", "none" }) {
+            final Path yml = this.tempDir.resolve("goldleaf-outer-ring-" + rawYamlValue.replace("'", "q") + ".yml");
+            Files.writeString(
+                yml,
+                """
+                    storage:
+                      lca-compact-generated-outer-ring-mode: %s
+                    """.formatted(rawYamlValue),
+                StandardCharsets.UTF_8
+            );
+            final GoldLeafConfig loaded = GoldLeafConfig.load(yml);
+            assertEquals("off", loaded.storage.lcaCompactGeneratedOuterRingMode, "raw=" + rawYamlValue);
+
+            // Second load verifies the persisted file round-trips cleanly.
+            final GoldLeafConfig reloaded = GoldLeafConfig.load(yml);
+            assertEquals("off", reloaded.storage.lcaCompactGeneratedOuterRingMode, "reloaded raw=" + rawYamlValue);
+        }
+
+        // Ambiguous truthy values must still fail closed.
+        final Path badYml = this.tempDir.resolve("goldleaf-outer-ring-on.yml");
+        Files.writeString(
+            badYml,
+            """
+                storage:
+                  lca-compact-generated-outer-ring-mode: on
+                """,
+            StandardCharsets.UTF_8
+        );
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(badYml));
+    }
+
+    @Test
     void initReusesOpenClAcceleratorWhenConfigUnchangedAndRecreatesOnChange() throws Exception {
         if (!dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.isAvailable()) {
             return;

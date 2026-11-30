@@ -158,6 +158,88 @@ class EntityComputeSlabParityTest {
         assertThrows(ConfigurateException.class, cfg::validate);
     }
 
+    @Test
+    void trackerDeltaSlabC11MatchesJavaBitExactAndClosesCleanly() {
+        final int n = 1024;
+        final Random rng = new Random(0x7EAC4E21L);
+        try (RegionEntityTrackerSlab slab = new RegionEntityTrackerSlab();
+             java.lang.foreign.Arena refArena = java.lang.foreign.Arena.ofConfined()) {
+            assertTrue(slab.ensureCapacity(n) >= n);
+            final java.lang.foreign.MemorySegment refIn = refArena.allocate((long) n * RegionEntityTrackerSlab.RECORD_STRIDE, 64L);
+            final java.lang.foreign.MemorySegment refOut = refArena.allocate(n, 64L);
+            final java.lang.foreign.ValueLayout.OfDouble dLe =
+                java.lang.foreign.ValueLayout.JAVA_DOUBLE_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN);
+            final java.lang.foreign.ValueLayout.OfFloat fLe =
+                java.lang.foreign.ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN);
+
+            int stationary = 0;
+            int moved = 0;
+            for (int i = 0; i < n; i++) {
+                final double bx = (rng.nextDouble() - 0.5D) * 2000.0D;
+                final double by = 64.0D + (rng.nextDouble() - 0.5D) * 40.0D;
+                final double bz = (rng.nextDouble() - 0.5D) * 2000.0D;
+                double cx = bx;
+                double cy = by;
+                double cz = bz;
+                float yRot = (rng.nextFloat() - 0.5f) * 720.0f;
+                float xRot = (rng.nextFloat() - 0.5f) * 180.0f;
+                float headRot = (rng.nextFloat() - 0.5f) * 720.0f;
+                byte lastY = net.minecraft.util.Mth.packDegrees(yRot);
+                byte lastX = net.minecraft.util.Mth.packDegrees(xRot);
+                byte lastH = net.minecraft.util.Mth.packDegrees(headRot);
+
+                switch (i % 6) {
+                    case 0 -> { /* exact stationary */ }
+                    case 1 -> { /* sub-epsilon position jitter */
+                        cx += 1.0e-4D;
+                        cy -= 1.0e-4D;
+                        cz += 1.0e-4D;
+                    }
+                    case 2 -> cx += 0.05D; // pos changed
+                    case 3 -> yRot += 3.5f; // yaw changed
+                    case 4 -> headRot -= 4.2f; // head yaw changed
+                    default -> {
+                        cz -= 0.02D;
+                        xRot += 2.8f;
+                        headRot += 5.0f;
+                    }
+                }
+                slab.writeRecord(i, cx, cy, cz, bx, by, bz, yRot, xRot, headRot, lastY, lastX, lastH);
+                final long off = (long) i * RegionEntityTrackerSlab.RECORD_STRIDE;
+                refIn.set(dLe, off, cx);
+                refIn.set(dLe, off + 8L, cy);
+                refIn.set(dLe, off + 16L, cz);
+                refIn.set(dLe, off + 24L, bx);
+                refIn.set(dLe, off + 32L, by);
+                refIn.set(dLe, off + 40L, bz);
+                refIn.set(fLe, off + 48L, yRot);
+                refIn.set(fLe, off + 52L, xRot);
+                refIn.set(fLe, off + 56L, headRot);
+                refIn.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + 60L, lastY);
+                refIn.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + 61L, lastX);
+                refIn.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + 62L, lastH);
+                refIn.set(java.lang.foreign.ValueLayout.JAVA_BYTE, off + 63L, (byte) 0);
+            }
+
+            assertTrue(slab.evaluateBatch(n));
+            RegionEntityTrackerSlab.evaluateJavaReference(refIn, refOut, n);
+            for (int i = 0; i < n; i++) {
+                final byte expected = refOut.get(java.lang.foreign.ValueLayout.JAVA_BYTE, i);
+                final byte actual = slab.readFlags(i);
+                assertEquals(expected, actual, "tracker delta mismatch at " + i);
+                if (expected == 0) {
+                    stationary++;
+                } else {
+                    moved++;
+                }
+            }
+            assertTrue(stationary > 250 && moved > 500, "expected mix of stationary/moved: " + stationary + "/" + moved);
+            slab.close();
+            assertTrue(slab.isClosed());
+            slab.close(); // idempotent S-002 teardown
+        }
+    }
+
     private static void populateDeterministicWorld(
         final EntityComputeSlab slab,
         final int bufIdx,

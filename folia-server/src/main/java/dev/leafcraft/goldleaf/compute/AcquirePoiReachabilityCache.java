@@ -111,7 +111,7 @@ public final class AcquirePoiReachabilityCache {
         final int slot = slotOf(secKey, poiKey);
         secs[slot] = secKey;
         this.poiKeys[slot] = poiKey;
-        this.expiryTicks[slot] = gameTime + ttlTicks;
+        this.expiryTicks[slot] = gameTime + jitteredTtl(secKey, poiKey, ttlTicks);
         TOTAL_STORES.incrementAndGet();
     }
 
@@ -126,6 +126,20 @@ public final class AcquirePoiReachabilityCache {
         final long sz = (long) (pos.getZ() >> 4) & 0x3FFFFFL;
         final long sy = (long) (pos.getY() >> 4) & 0xFFFFFL;
         return (sx << 42) | (sz << 20) | sy;
+    }
+
+    static int jitteredTtl(final long secKey, final long poiKey, final int baseTtl) {
+        final int span = baseTtl >>> 2; // +/- 25% deterministic jitter to prevent synchronized expiry waves
+        if (span <= 0) {
+            return Math.max(1, baseTtl);
+        }
+        long h = (secKey * 0xBF58476D1CE4E5B9L) ^ (poiKey * 0x94D049BB133111EBL);
+        h ^= (h >>> 31);
+        h *= 0x9E3779B97F4A7C15L;
+        h ^= (h >>> 27);
+        final int range = (span << 1) + 1;
+        final int offset = (int) ((h & 0x7FFFFFFFL) % range) - span;
+        return Math.max(1, baseTtl + offset);
     }
 
     private static int slotOf(final long secKey, final long poiKey) {

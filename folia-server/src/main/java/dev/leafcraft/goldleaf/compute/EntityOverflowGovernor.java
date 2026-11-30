@@ -41,9 +41,9 @@ public final class EntityOverflowGovernor {
     static final double DISTANCE_RAMP_SPAN_BLOCKS = 48.0D;
     static final float NO_PLAYER_DIST_SQ_SENTINEL = 1.0e12f;
 
-    private boolean initialized;
-    private double ewmaMspt;
-    private State state = State.NORMAL;
+    private volatile boolean initialized;
+    private volatile double ewmaMspt;
+    private volatile State state = State.NORMAL;
 
     public EntityOverflowGovernor() {
     }
@@ -168,14 +168,34 @@ public final class EntityOverflowGovernor {
     }
 
     /**
-     * Deterministic cadence check: returns {@code true} when this tick's {@code serverAiStep()}
-     * should be skipped for an entity with {@code tickCount} and {@code entityId}.
+     * Murmur3 32-bit avalanche mixer used to decorrelate sequential entity IDs from spawn ticks
+     * and break even-interval resonance with vanilla {@code (tickCount + id) % 2} goal ticks.
      */
-    public static boolean shouldSkipTick(final int tickCount, final int entityId, final int interval) {
+    static int mix32(int x) {
+        x ^= (x >>> 16);
+        x *= 0x85EBCA6B;
+        x ^= (x >>> 13);
+        x *= 0xC2B2AE35;
+        x ^= (x >>> 16);
+        return x;
+    }
+
+    /**
+     * Deterministic cadence check: returns {@code true} when this tick's {@code serverAiStep()}
+     * should be skipped for an entity with {@code gameTime} and {@code entityId}.
+     */
+    public static boolean shouldSkipTick(final long gameTime, final int entityId, final int interval) {
         if (interval <= 1) {
             return false;
         }
-        return ((tickCount + entityId) & Integer.MAX_VALUE) % interval != 0;
+        return (((int) gameTime + mix32(entityId)) & Integer.MAX_VALUE) % interval != 0;
+    }
+
+    /**
+     * Backward-compatible overload delegating to {@link #shouldSkipTick(long, int, int)}.
+     */
+    public static boolean shouldSkipTick(final int tickCount, final int entityId, final int interval) {
+        return shouldSkipTick((long) tickCount, entityId, interval);
     }
 
     /**

@@ -195,6 +195,15 @@ GL_EXPORT int32_t gl_entity_k4_mlp_eval_batch(
     int32_t sh2
 );
 
+/* Batched exact vanilla ServerEntity position/rotation delta evaluation (goldleaf-ADR-028/035).
+ * Input: count * 64-byte GlTrackerEntity64 records; output: count bytes of bitmask flags
+ * (bit 0 = posChanged >= 7.62939453125E-6, bit 1 = rotChanged >= 1, bit 2 = headRotChanged >= 1). */
+GL_EXPORT int32_t gl_entity_tracker_eval_batch(
+    const uint8_t* in_records64,
+    uint8_t* out_flags,
+    int32_t count
+);
+
 /* Internal scalar / AVX2 implementations wired by goldleaf_native_core.c. */
 int32_t gl_antixray_octree_mask64_scalar(const int32_t* block_ids, int32_t len, int32_t air_id, uint64_t* out_mask);
 int32_t gl_antixray_obfuscate_mode1_scalar(

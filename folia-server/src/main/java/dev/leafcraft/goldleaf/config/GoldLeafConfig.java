@@ -1360,9 +1360,7 @@ public final class GoldLeafConfig {
                 "goldleaf.yml storage.lca-compact-generated-outer-ring-mode must not be null (expected 'auto', 'always', or 'off')"
             );
         }
-        final String normalizedOuterRingMode = this.storage.lcaCompactGeneratedOuterRingMode
-            .trim()
-            .toLowerCase(java.util.Locale.ROOT);
+        final String normalizedOuterRingMode = normalizeOffAlias(this.storage.lcaCompactGeneratedOuterRingMode);
         if (!"auto".equals(normalizedOuterRingMode)
             && !"always".equals(normalizedOuterRingMode)
             && !"off".equals(normalizedOuterRingMode)) {
@@ -1816,7 +1814,7 @@ public final class GoldLeafConfig {
                 "goldleaf.yml entities.fast-pathfinding must not be null (expected 'off', 'under-load', or 'always')"
             );
         }
-        final String normalizedFastPath = this.entities.fastPathfinding.trim().toLowerCase(java.util.Locale.ROOT);
+        final String normalizedFastPath = normalizeOffAlias(this.entities.fastPathfinding);
         if (!"off".equals(normalizedFastPath)
             && !"under-load".equals(normalizedFastPath)
             && !"always".equals(normalizedFastPath)) {
@@ -2030,5 +2028,16 @@ public final class GoldLeafConfig {
             );
         }
         this.configVersion = CURRENT_VERSION;
+    }
+
+    private static String normalizeOffAlias(final String raw) {
+        final String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        // SnakeYAML (YAML 1.1) parses unquoted `off` as boolean `false`, coerced to "false".
+        if ("false".equals(normalized)
+            || "disabled".equals(normalized)
+            || "none".equals(normalized)) {
+            return "off";
+        }
+        return normalized;
     }
 }

@@ -67,7 +67,8 @@ public final class GoldLeafNativeBridge {
         MethodHandle lightComputeChunk,
         MethodHandle lcaUnpackDeltaRoaring,
         MethodHandle entitySlabEvalK1K2K3,
-        MethodHandle entityK4MlpEvalBatch
+        MethodHandle entityK4MlpEvalBatch,
+        MethodHandle entityTrackerEvalBatch
     ) {
     }
 
@@ -522,6 +523,27 @@ public final class GoldLeafNativeBridge {
         }
     }
 
+    public static int entityTrackerEvalBatch(
+        final MemorySegment inRecords64,
+        final MemorySegment outFlags,
+        final int count
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inRecords64 == null || outFlags == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.entityTrackerEvalBatch().invokeExact(
+                inRecords64,
+                outFlags,
+                count
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_tracker_eval_batch downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
     public static long[] threadLocalLong1() {
         return MASK_SCRATCH.get().outLong1;
     }
@@ -713,6 +735,17 @@ public final class GoldLeafNativeBridge {
                 false
             );
 
+            final MethodHandle entityTrackerEvalFn = bindRequired(
+                linker, lookup, "gl_entity_tracker_eval_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
+
             final int detectedIsa = (int) activeIsaFn.invokeExact();
             LOGGER.info(
                 "[GoldLeafNative] Loaded libgoldleaf_native (abi={}, isa={}, path={})",
@@ -721,7 +754,7 @@ public final class GoldLeafNativeBridge {
             return new Handles(
                 abi, activeIsaFn, setIsaFn, octreeFn, mode1Fn, mode2Fn,
                 lcaEncFn, lcaUnpackFn, oreRasterFn, lightComputeFn, lcaDeltaRoaringFn,
-                entitySlabEvalFn, entityK4MlpFn
+                entitySlabEvalFn, entityK4MlpFn, entityTrackerEvalFn
             );
         } catch (final Throwable t) {
             warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);

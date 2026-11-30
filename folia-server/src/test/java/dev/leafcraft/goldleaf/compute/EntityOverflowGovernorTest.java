@@ -213,4 +213,69 @@ class EntityOverflowGovernorTest {
         assertEquals(20, policy.entityOverflowStartDistance());
         assertEquals(6, policy.entityOverflowMaxTickInterval());
     }
+
+    @Test
+    void yamlUnquotedOffAndDisabledAliasesNormalizeToOffRoundTrip(@TempDir final Path tempDir) throws Exception {
+        // YAML 1.1 (SnakeYAML) parses unquoted `off` as boolean `false`, coerced to "false".
+        for (final String rawYamlValue : new String[] { "off", "'off'", "false", "disabled", "none" }) {
+            final Path yml = tempDir.resolve("goldleaf-" + rawYamlValue.replace("'", "q") + ".yml");
+            Files.writeString(yml, """
+                entities:
+                  fast-pathfinding: %s
+                """.formatted(rawYamlValue));
+            final GoldLeafConfig loaded = GoldLeafConfig.load(yml);
+            assertEquals("off", loaded.entities.fastPathfinding, "raw=" + rawYamlValue);
+            final GoldLeafWorkloadArbiter.ArbiterPolicy policy =
+                GoldLeafWorkloadArbiter.ArbiterPolicy.fromGlobalConfig(loaded);
+            assertFalse(policy.entityK4PathEnabled(), "raw=" + rawYamlValue);
+
+            // Second load verifies the persisted file round-trips cleanly.
+            final GoldLeafConfig reloaded = GoldLeafConfig.load(yml);
+            assertEquals("off", reloaded.entities.fastPathfinding, "reloaded raw=" + rawYamlValue);
+        }
+
+        // Ambiguous truthy values must still fail closed.
+        final Path badYml = tempDir.resolve("goldleaf-on.yml");
+        Files.writeString(badYml, """
+            entities:
+              fast-pathfinding: on
+            """);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(badYml));
+    }
+
+    @Test
+    void phaseStaggerDecorrelatesSpawnOrderAndGoalSelectorParity() {
+        final int nMobs = 4000;
+        final int interval = 8;
+        final long gameTime = 5000L;
+        int awakeCount = 0;
+        int awakeEvenGoalParity = 0;
+        int awakeOddGoalParity = 0;
+        for (int i = 0; i < nMobs; i++) {
+            final int entityId = 1000 + i;
+            final int tickCount = 500; // burst-spawned cohort: vanilla (tickCount + entityId) % 8 forced 100% even parity
+            if (!EntityOverflowGovernor.shouldSkipTick(gameTime, entityId, interval)) {
+                awakeCount++;
+                if (((tickCount + entityId) & 1) == 0) {
+                    awakeEvenGoalParity++;
+                } else {
+                    awakeOddGoalParity++;
+                }
+            }
+        }
+        assertTrue(awakeCount >= 400 && awakeCount <= 600, "expected ~500 awake, got " + awakeCount);
+        assertTrue(awakeEvenGoalParity >= 180 && awakeOddGoalParity >= 180,
+            "expected balanced GoalSelector parity, got even=" + awakeEvenGoalParity + " odd=" + awakeOddGoalParity);
+    }
+
+    @Test
+    void acquirePoiReachabilityCacheAppliesDeterministicTtlJitter() {
+        final java.util.Set<Integer> distinctTtls = new java.util.HashSet<>();
+        for (int i = 0; i < 200; i++) {
+            final int ttl = AcquirePoiReachabilityCache.jitteredTtl(0x1234L, (long) i * 31L, 80);
+            assertTrue(ttl >= 60 && ttl <= 100, "jittered TTL out of [60, 100]: " + ttl);
+            distinctTtls.add(ttl);
+        }
+        assertTrue(distinctTtls.size() >= 20, "expected >= 20 distinct jittered TTLs, got " + distinctTtls.size());
+    }
 }

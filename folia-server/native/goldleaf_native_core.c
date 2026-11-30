@@ -1753,3 +1753,72 @@ GL_EXPORT int32_t gl_entity_k4_mlp_eval_batch(
     }
     return GL_OK;
 }
+
+typedef struct {
+    double cur_x;
+    double cur_y;
+    double cur_z;
+    double base_x;
+    double base_y;
+    double base_z;
+    float y_rot;
+    float x_rot;
+    float y_head_rot;
+    int8_t last_y_rot;
+    int8_t last_x_rot;
+    int8_t last_y_head_rot;
+    uint8_t pad;
+} GlTrackerEntity64;
+
+_Static_assert(sizeof(GlTrackerEntity64) == 64, "GlTrackerEntity64 must be 64 bytes");
+
+static inline int8_t gl_pack_degrees(float angle) {
+    const float scaled = (angle * 256.0f) / 360.0f;
+    const int32_t i = (int32_t)scaled;
+    const int32_t fl = (scaled < (float)i) ? (i - 1) : i;
+    return (int8_t)(fl & 0xFF);
+}
+
+GL_EXPORT int32_t gl_entity_tracker_eval_batch(
+    const uint8_t* in_records64,
+    uint8_t* out_flags,
+    int32_t count
+) {
+    if (count == 0) {
+        return GL_OK;
+    }
+    if (in_records64 == NULL || out_flags == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (count < 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+    const GlTrackerEntity64* recs = (const GlTrackerEntity64*)in_records64;
+    for (int32_t i = 0; i < count; i++) {
+        const GlTrackerEntity64 r = recs[i];
+        const double dx = r.cur_x - r.base_x;
+        const double dy = r.cur_y - r.base_y;
+        const double dz = r.cur_z - r.base_z;
+        uint8_t flags = 0u;
+        if (dx * dx + dy * dy + dz * dz >= 7.62939453125E-6) {
+            flags |= 1u;
+        }
+        const int32_t yr = (int32_t)gl_pack_degrees(r.y_rot);
+        const int32_t xr = (int32_t)gl_pack_degrees(r.x_rot);
+        int32_t dyr = yr - (int32_t)r.last_y_rot;
+        if (dyr < 0) dyr = -dyr;
+        int32_t dxr = xr - (int32_t)r.last_x_rot;
+        if (dxr < 0) dxr = -dxr;
+        if (dyr >= 1 || dxr >= 1) {
+            flags |= 2u;
+        }
+        const int32_t hr = (int32_t)gl_pack_degrees(r.y_head_rot);
+        int32_t dhr = hr - (int32_t)r.last_y_head_rot;
+        if (dhr < 0) dhr = -dhr;
+        if (dhr >= 1) {
+            flags |= 4u;
+        }
+        out_flags[i] = flags;
+    }
+    return GL_OK;
+}
