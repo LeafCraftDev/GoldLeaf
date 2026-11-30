@@ -1,5 +1,6 @@
 package io.papermc.paper.sharding;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -108,6 +109,16 @@ public interface ShardStateContributor {
     ) {
         /**
          * Validates fields and defensively copies {@code nbtPayload}.
+         *
+         * @param entityId      unique identifier of the companion entity
+         * @param entityTypeKey namespaced entity type key
+         * @param role          relationship role relative to the player
+         * @param offsetX       X offset relative to the player's position
+         * @param offsetY       Y offset relative to the player's position
+         * @param offsetZ       Z offset relative to the player's position
+         * @param nbtPayload    serialized entity state payload
+         * @throws IllegalArgumentException if {@code entityTypeKey} is blank, any offset is non-finite,
+         *                                  or {@code nbtPayload} exceeds {@link #MAX_COMPANION_NBT_BYTES}
          */
         public CompanionEntityRecord {
             Objects.requireNonNull(entityId, "entityId");
@@ -137,6 +148,40 @@ public interface ShardStateContributor {
         public byte[] nbtPayload() {
             return this.nbtPayload.clone();
         }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final CompanionEntityRecord that)) {
+                return false;
+            }
+            return Double.compare(this.offsetX, that.offsetX) == 0
+                && Double.compare(this.offsetY, that.offsetY) == 0
+                && Double.compare(this.offsetZ, that.offsetZ) == 0
+                && this.entityId.equals(that.entityId)
+                && this.entityTypeKey.equals(that.entityTypeKey)
+                && this.role == that.role
+                && Arrays.equals(this.nbtPayload, that.nbtPayload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.entityId, this.entityTypeKey, this.role, this.offsetX, this.offsetY, this.offsetZ);
+            return 31 * result + Arrays.hashCode(this.nbtPayload);
+        }
+
+        @Override
+        public String toString() {
+            return "CompanionEntityRecord[entityId=" + this.entityId
+                + ", entityTypeKey=" + this.entityTypeKey
+                + ", role=" + this.role
+                + ", offsetX=" + this.offsetX
+                + ", offsetY=" + this.offsetY
+                + ", offsetZ=" + this.offsetZ
+                + ", nbtPayload=" + Arrays.toString(this.nbtPayload) + "]";
+        }
     }
 
     /**
@@ -156,6 +201,13 @@ public interface ShardStateContributor {
     ) {
         /**
          * Validates bounds and defensively copies mutable inputs.
+         *
+         * @param format     payload archetype
+         * @param version    monotonic schema or state version
+         * @param payload    binary payload bytes
+         * @param companions companion entity descriptors
+         * @throws IllegalArgumentException if {@code payload} exceeds {@link #MAX_CONTRIBUTION_PAYLOAD_BYTES}
+         *                                  or {@code companions} exceeds {@link #MAX_COMPANIONS_PER_CONTRIBUTION}
          */
         public StateContribution {
             Objects.requireNonNull(format, "format");
@@ -214,6 +266,34 @@ public interface ShardStateContributor {
         public byte[] payload() {
             return this.payload.clone();
         }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final StateContribution that)) {
+                return false;
+            }
+            return this.version == that.version
+                && this.format == that.format
+                && Arrays.equals(this.payload, that.payload)
+                && this.companions.equals(that.companions);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.format, this.version, this.companions);
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "StateContribution[format=" + this.format
+                + ", version=" + this.version
+                + ", payload=" + Arrays.toString(this.payload)
+                + ", companions=" + this.companions + "]";
+        }
     }
 
     /**
@@ -232,6 +312,11 @@ public interface ShardStateContributor {
     ) {
         /**
          * Validates required context fields.
+         *
+         * @param playerId      migrating player UUID
+         * @param worldName     world or dimension identifier
+         * @param localShardId  identifier of the local shard executing the callback
+         * @param remoteShardId identifier of the peer shard
          */
         public PlayerStateContext {
             Objects.requireNonNull(playerId, "playerId");

@@ -23,7 +23,7 @@ public interface RegionShardArbitrator {
      * region section.
      *
      * @param world       server level scheduling the tick
-     * @param isBlock     {@code true} for block ticks, {@code false} for fluid ticks
+     * @param isBlock     whether this is a block tick ({@code true}) or fluid tick ({@code false})
      * @param pos         target block position
      * @param triggerTick target redstone/world trigger tick
      * @param priority    tick priority value
@@ -88,7 +88,7 @@ public interface RegionShardArbitrator {
      * @param playerId      acting player UUID
      * @param pos           target block position
      * @param faceOrdinal   clicked block face ordinal ({@code 0..5})
-     * @param isPlace       {@code true} for block placement/use, {@code false} for block break
+     * @param isPlace       whether this is a block placement/use ({@code true}) or block break ({@code false})
      * @param itemOrBlockId namespaced item or block identifier
      * @return {@code true} if the target position is remotely leased and an intent was forwarded
      */

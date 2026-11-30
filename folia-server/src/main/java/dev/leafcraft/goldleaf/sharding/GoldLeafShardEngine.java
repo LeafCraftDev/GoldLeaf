@@ -13,6 +13,7 @@ import io.papermc.paper.threadedregions.spi.RegionMigrationHook;
 import io.papermc.paper.threadedregions.spi.RegionShardArbitrator;
 import io.papermc.paper.threadedregions.spi.RegionShardFence;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -89,6 +90,28 @@ public final class GoldLeafShardEngine implements
     }
 
     private record StoredPendingPlayerState(byte[] compressedNbt, long expiresAtMs) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final StoredPendingPlayerState that)) {
+                return false;
+            }
+            return this.expiresAtMs == that.expiresAtMs
+                && Arrays.equals(this.compressedNbt, that.compressedNbt);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Long.hashCode(this.expiresAtMs) + Arrays.hashCode(this.compressedNbt);
+        }
+
+        @Override
+        public String toString() {
+            return "StoredPendingPlayerState[compressedNbt=" + Arrays.toString(this.compressedNbt)
+                + ", expiresAtMs=" + this.expiresAtMs + "]";
+        }
     }
 
     private static final class FragmentAssembly {

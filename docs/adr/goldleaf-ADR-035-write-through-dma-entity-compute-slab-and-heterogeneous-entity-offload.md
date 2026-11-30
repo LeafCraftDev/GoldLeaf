@@ -77,14 +77,14 @@ Only **stateless, mathematically exact** entity pre-filtering and broad-phase ke
   1. Preserve `entities.advanced.min-entities: 256` by default so small isolated farms (`20–150` mobs) remain on CPU or Tier 1 C11 (`0 µs` dispatch floor) without paying GPU enqueue overhead.
   2. Future optimization for massive (`1,000+` mob) low-block-tick void/roof farms or `XDNA 2/3` NPUs **shall** use either (a) adaptive per-region `evalCpu` fallback when rolling `gpuInFlightSkips` exceeds threshold at modest entity counts, or (b) end-of-previous-tick (`T-1`) async dispatch gated by write-through inter-tick dirty flags.
 
-### 2.4 `K4` Hybrid `INT8` MLP Steering Boundary (Offline Prototype; Deferred From Server Runtime)
+### 2.4 `K4` Hybrid `INT8` MLP Steering Boundary (Implemented Opt-In Soft Overflow)
 
 Offline trace distillation (`scripts/train_k4_path_mlp.py`, `scripts/verify_k4_opencl_parity.c`) on `19,168` real vanilla `PathFinder.findPath` traces across `1,396` mobs proved both the opportunity and the hard architectural limit of neural pathing:
 
 - **What Works:** Static per-layer `INT8` MLPs (`Model S` `32→64→32→16`, `4.6 KB`, `141.1 µs` RTX 3090 RT; `Model D` `64→128→128→32`, `28.7 KB`, `734.0 µs` RT) achieve bit-exact `int32` logit parity across Python, C11, and OpenCL (`0` mismatches) and `93.2%` Top-1 (`98.5%` Top-2, `90.4%` villagers vs. `54.1%` greedy) single-step accuracy on unseen mobs.
 - **Hard Limit:** A pure `3×3`/`5×5` local-patch `INT8` MLP cannot see around long non-convex walls, solving only `10.5–15.8%` of long-wall detour cases alone.
 - **Mandatory Hybrid Architecture:** In 100-step closed-loop arena rollouts against 3D `A*`, **Hybrid `Model D INT8 + A* Stuck Fallback`** achieved **`100.0%` goal completion (`1.052×` optimal path length)** while eliminating **`96.0%` of `PathFinder` calls** (`4.0%` `A*` fallback).
-- **Runtime Gate (`goldleaf-ADR-008`, `ADR-131`):** `K4` remains an offline-verified prototype and **shall not** be wired into live server execution without a dedicated `Rule D-005` proposal enforcing (a) Hybrid `INT8 + A*` stuck-fallback, (b) opt-in configuration (`false` by default), and (c) strict gating to non-farm/crowd mobs (excluding technical-farm species/fixtures).
+- **Implemented Runtime Gate (`goldleaf-ADR-008`, `ADR-131`):** Implemented in `K4PathMlpModel` (bundled `GLK4MD01` `Model S` `4,960 B` weights with fail-closed validation and non-blocking async loading per `S-004`/`S-005`) and `K4PathPlanner` (direct chunk-section `3×3` patch sampling, `1..8` targets requiring `reached == true` on multi-target calls, `S-001` walkable-floor & diagonal-corner validation, `TrapDoorBlock` `A*` fallback, and per-navigation stuck-fallback cooldown), gated behind `entities.fast-pathfinding: off` (`off` | `under-load` | `always`) and `entities.protect-mob-farms: true` (patches `0030`–`0031`).
 
 ### 2.5 Configuration (`config/goldleaf.yml`), Arbitration & Verification Gates
 
@@ -127,9 +127,9 @@ GoldLeaf therefore defines an opt-in, **per-region closed-loop 3-tier overflow l
 
 | Overflow Tier | Per-Region EWMA MSPT Trigger | Mechanism | Parity / Safety Boundary |
 |---|---|---|---|
-| **Tier 1: Exact Accelerator** *(normal load)* | `< 35 ms` | `K1+K2+K3a` on GPU/NPU/AVX2 over `EntityComputeSlab` | `100%` exact vanilla & technical-farm parity. |
-| **Tier 2: Learned Accelerator Overflow** *(soft overflow, deferred)* | `35–42 ms` *(exit `< 30 ms`)* | Hybrid `K4 INT8` MLP + `A*` stuck-fallback for non-farm crowd mobs (§2.4) | High visual fidelity; farm species/fixtures exempt. |
-| **Tier 3: Farm-Safe DAB Throttling** *(hard overflow, opt-in)* | `>= 42 ms` *(exit `< 36 ms`; emergency `>= 48 ms`)* | Deterministic `Mob.serverAiStep()` cadence skipping (`1/2`..`1/maxTickInterval`) fed by GPU `K3a` `nearest_player_dist2` (`0` extra distance math) | Disabled by default (`entities.throttle-distant-ai-under-load: false`). Skipped mobs retain `goalFloat` + `jumpControl.tick()` (no drowning) and `noActionTime++` (vanilla despawn); write-through slab keeps `K2` collision valid at `0` re-marshal cost. |
+| **Tier 1: Exact Accelerator** *(normal load)* | `< 35 ms` | `K1+K2+K3a` on GPU/NPU/AVX2 over `EntityComputeSlab`, C11 batched `RegionEntityTrackerSlab` (`gl_entity_tracker_eval_batch`), Mode A hot-read promotion, and per-region `AcquirePoiReachabilityCache` (`±25%` TTL jitter) | `100%` exact vanilla & technical-farm parity. |
+| **Tier 2: Learned Accelerator Overflow** *(soft overflow, opt-in)* | `35–42 ms` *(exit `< 30 ms`)* | Hybrid `K4 INT8` MLP + `A*` stuck-fallback (`K4PathPlanner`, `entities.fast-pathfinding: under-load`) for non-farm crowd mobs (§2.4) | High visual fidelity; farm species/fixtures exempt when `protect-mob-farms: true`. |
+| **Tier 3: Farm-Safe DAB Throttling** *(hard overflow, opt-in)* | `>= 42 ms` *(exit `< 36 ms`; emergency `>= 48 ms`)* | Deterministic `Mob.serverAiStep()` cadence skipping (`1/2`..`1/maxTickInterval`, decorrelated via `((int) gameTime + mix32(entityId)) % interval`) fed by GPU `K3a` `nearest_player_dist2` (`0` extra distance math) | Disabled by default (`entities.throttle-distant-ai-under-load: false`). Skipped mobs retain `goalFloat` + `jumpControl.tick()` (no drowning) and `noActionTime++` (vanilla despawn); write-through slab keeps `K2` collision valid at `0` re-marshal cost. |
 
 - **Hard Technical-Farm Exemption Mask (never throttled in Tier 3):**
   - Named, leashed, or tamed mobs; vehicles and passengers (`Endermite` in minecart); bosses and `Raider`s; mobs with an active combat target (`getTarget() != null`) or recent damage (`hurtTime > 0`).
@@ -157,6 +157,25 @@ GoldLeaf therefore defines an opt-in, **per-region closed-loop 3-tier overflow l
    - `EntityOverflowGovernorTest` (`GoldLeafTestSuite`) verified EWMA hysteresis (`NORMAL` ↔ `HARD_OVERFLOW` ↔ `EMERGENCY`), `K3a` distance-to-cadence scaling, deterministic modulo cadence, and `S-004` fail-closed config bounds.
    - **Live 60s `1,900`-Mob Spark Capture (`devstack/logs/entity-slab-ab-v8-gpu-overflow-dab/`):** `gpuDispatches = 3,272`, `gpuInFlightSkips = 0` (`100.0%` overlap), `overflowAiSkips = 1,847,851 / 3,375,675` (`54.7%` skipped, `overflowK3aHits = 1,797,710`), `overflowFarmExempts = 850,913` (`25.2%` — preserving panicking villagers and active-combat mobs), active tick CPU `36,516 ms` (vs. `38,064 ms` baseline), median MSPT `27.5–28.4 ms`. Confirms that Tier 3 safely sheds distant ambient/livestock CPU while leaving panicking-villager `Brain` (`32.9%`) and combat `PathFinder` (`24.8%`) protected (motivating Tier 2 `K4` / `ADR-131` for those regimes).
    - **Live 45s 3-Dimension Farm A/B With Tier 3 Forced Active (`devstack/logs/multidim-mob-farms-ab-tier3-overflow/`, `enter-mspt: 1.0`, `start-distance: 0`):** `0` errors both runs; `161,419 / 202,510` (`79.7%`) `serverAiStep` ticks skipped with `17,812` farm-exempt ticks; full parity across Overworld (Iron Golem `1` vs. `1`, Villagers `3/3`, Cramming `24` vs. `24` & `15` vs. `15` loot, Despawn `0/20`), Nether (Gold Farm `59/60` vs. `55/60`, Piglin Bartering active, Hoglin Flee `24/24` vs. `24/24`), and End (Enderman XP `59/60` vs. `56/60`, Endermite `1/1`, Minecart `1/1`).
+5. **Expanded Unit, Sanitizer & Tracker Parity Suite (`GoldLeafTestSuite`, `399` tests, patches `0030`–`0032`):**
+   - `./gradlew :folia-server:testGoldLeafNativeSanitizers :folia-server:test --tests "dev.leafcraft.goldleaf.GoldLeafTestSuite"` passed (`0` ASan/UBSan findings): includes `K4PathMlpTest` (`0` `int32` logit mismatches across Python, Java, C11 FFM, and RTX 3090 OpenCL on `1,900` reference samples), `EntityOverflowGovernorTest` (`entities:` YAML round-trip + YAML 1.1 unquoted `off` normalization, `mix32` phase-stagger uniformity & `GoalSelector` parity independence, jittered `AcquirePoi` TTL bounds), and `EntityComputeSlabParityTest` (`1,024`-entity bit-exact C11 `gl_entity_tracker_eval_batch` vs. Java parity + `S-002` `Arena` teardown).
+6. **Live 5-Arm `2,375`-Mob MSPT A/B Retest (`scripts/bench_entity_mspt_ab.py`, `devstack/logs/entity-mspt-ab-20261130T190523Z/scorecard.md`):**
+   - Invulnerable mobs (`doMobSpawning=false`, `4` survival bots, `15s` warmup + `45s` Spark capture) vs. pre-improvement Vanilla Control (`11.57 TPS`, `85.7 ms` 1m med / `161.9 ms` p95):
+     - `Control (Mode A Hot-Read + POI Cache)`: **`18.08 TPS`**, `54.1 ms` med (`-36.9%`), `84.4 ms` p95 (`-47.9%`), `poiNegCacheHits = 601,641`.
+     - `Tier 1 Exact GPU (K1+K2+K3a)`: **`19.54 TPS`**, `48.9 ms` med (`-42.9%`), `87.3 ms` p95, `pushEntities` `-83.0%` (`6,416 → 1,088 ms`).
+     - `Tier 1 GPU + K4 (farm-exempt=true)`: **`19.93 TPS`** (`*20.0 / 20.0 / 19.93`), `45.2 ms` med (`-47.3%`), `72.4 ms` p95 (`-55.3%`).
+     - `Tier 1 GPU + K4 (all mobs)`: **`20.0 / 20.0 / 20.0 TPS`**, `39.1 ms` med (`-54.4%`), `66.1 ms` p95 (`-59.2%`), `PathFinder` `588 ms` (`1.6%`, `-96.8%` vs. original `18,220 ms`).
+     - `Tier 1 GPU + K4 (all) + Tier 3 DAB`: **`20.0 / 20.0 / *20.0 TPS`**, `37.6 ms` med (`-56.1%`), `78.6 ms` p95.
+   - Live 45s 3-dimension mob farm A/B with Hybrid `K4` (`devstack/logs/multidim-mob-farms-ab-k4-hybrid/scorecard.md`): `0` errors both runs (`gpuDispatches = 4,186`, `k2GpuHandled = 91.79%`), full parity across Overworld (Iron Golem `1/1`, Cramming `24/24` & `15/15` loot, Despawn `0/20`), Nether (Gold Farm `57/60` vs. `59/60`, Piglin Bartering `22/25` vs. `22/25`, Hoglin Flee `24/24`), and End (Enderman XP `56/60` vs. `57/60`, Endermite/Minecart `1/1`). Under forced `fast-pathfinding: always` with `max-steps: 12` (`multidim-mob-farms-ab-post-improvements-v2`), trapdoor farms trailed Control slightly (`43/60` vs. `57/60` Gold Farm, `0/30` vs. `4/30` Dropper), confirming why `fast-pathfinding: under-load` + `protect-mob-farms: true` is the recommended posture.
+7. **Live Massive-Scale `5,700`-Mob Stress Test With P95 Wave Smoothing & C11 Tracker Batching (`scripts/bench_entity_mspt_ab.py --profile massive`, `devstack/logs/entity-mspt-massive-5700-ab/` & `entity-mspt-massive-5700-ab-v2/`):**
+   - `5,700` invulnerable mobs (`900` villagers, `1,500` zombies, `600` skeletons, `300` creepers, `1,200` cows, `600` sheep, `600` pigs + `128` active hoppers + `4` survival bots, `8 GB` heap, `15s` warmup + `45s` Spark capture, `0` server errors):
+
+| Arm (`5,700` Mobs, v2 w/ P95 Smoothing + C11 Tracker) | TPS (5s / 10s / 1m) | 10s MSPT min / **med** / p95 / max | 1m MSPT min / **med** / p95 / max | Key Telemetry |
+|---|---|---:|---:|---|
+| **Vanilla Control (All OFF)** | `1.30 / 1.34 / 1.13` *(v1: `1.69`)* | `120.7 / **742.7** / 828.3 / 828.3 ms` | `121.0 / **815.1** / 1,224.7 / 1,224.7 ms` *(v1: `512.9` med / `1,007.6` p95)* | Baseline near-crashing (`PathFinder` `66.3%`, `Brain` `80.0%`) |
+| **GoldLeaf Exact (`gpu-acceleration: true` + POI Cache, `100%` Vanilla)** | `6.65 / 6.39 / 6.50` *(v1: `6.65`)* | `90.8 / **154.9** / 207.9 / 207.9 ms` | `91.1 / **149.3** / 278.6 / 325.4 ms` *(v1: `146.8` med / `241.3` p95)* | `gpuDispatches=4,925` (`0` skips), `poiNegCacheHits=1,944,899`, `k2GpuHandled=99.8%` |
+| **GoldLeaf Recommended (`gpu` + `fast-pathfinding: under-load` + `protect-mob-farms` + `throttle` + C11 Tracker)** | **`10.35 / 10.50 / 9.98`** | **`64.2 / 93.5 / 118.4 / 122.3 ms`** *(`-53.0%` 10s p95 vs. v1 `252.0 ms`)* | `64.5 / **97.5** / 163.0 / 221.2 ms` *(`-36.3%` 1m p95 vs. v1 `255.9 ms`)* | `gpuDispatches=6,089` (`0` skips), `trackerFastSkips=3,510,714/3,646,369` (**`96.28%`**), `dabSkips=73.7%` |
+| **GoldLeaf Max Shield (`gpu` + `fast-pathfinding: always` + `protect-mob-farms: false` + `throttle` + C11 Tracker)** | **`10.56 / 10.66 / 10.44`** | **`22.7 / 92.5 / 118.7 / 119.9 ms`** | **`23.1 / 94.5 / 135.8 / 161.5 ms`** *(`-45.5%` 1m p95 vs. v1 `249.0 ms`)* | `gpuDispatches=6,125` (`0` skips, `100.0%` overlap), `trackerFastSkips=3,464,965/3,579,943` (**`96.79%`**), `PathFinder=1.80%` |
 
 ---
 
@@ -181,7 +200,7 @@ GoldLeaf therefore defines an opt-in, **per-region closed-loop 3-tier overflow l
 - **Negative / Trade-offs:**
   - Adds persistent per-region off-heap memory (`~1.0 MiB` per active region at default `16,384` capacity when enabled) and write-through hooks in `Entity`, `Brain`, `LivingEntity`, `Mob`, `ServerLevel`, and `RegionizedWorldData` (dormant volatile guard when disabled).
   - Isolated low-block-tick regions (`< 55 µs` pre-entity CPU work) see reduced same-tick overlap (`16.7%` skips when forced at `60–100` mobs), requiring either default `min-entities: 256` CPU routing or future `T-1` dispatch for massive void/roof farms.
-  - Net whole-server MSPT on high-villager arenas remains dominated by `Brain` side effects (`32–36%`) and `PathFinder` (`20–23%`) until `ADR-131` Regime 1/2 and/or gated Hybrid `K4` are integrated.
+  - At extreme single-region entity saturation (`5,700` mobs), once `pushEntities` (`2.9%`), `PathFinder` (`1.8%`), and stationary `EntityTracker` updates (`96.8%` skipped) are offloaded, the remaining `~82–94 ms` floor is dominated by Java entity tick housekeeping (`Entity.checkInsideBlocks` on ground sections), `PoiManager` lookups (`7.9%`), and `Entity.move` / `BlockCollisions` (`14.2%`).
 
 ---
 
@@ -192,12 +211,21 @@ GoldLeaf therefore defines an opt-in, **per-region closed-loop 3-tier overflow l
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/RegionEntitySlabState.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/EntitySlabTickCoordinator.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/BrainBitmaskCompiler.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/EntityOverflowGovernor.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/AcquirePoiReachabilityCache.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/K4PathMlpModel.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/K4PathPlanner.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/RegionEntityTrackerSlab.java`
   - `GoldLeaf/folia-server/native/goldleaf_opencl.c`, `GoldLeaf/folia-server/native/goldleaf_native_core.c`, `GoldLeaf/folia-server/native/goldleaf_native.h`
-  - `GoldLeaf/folia-server/src/test/java/dev/leafcraft/goldleaf/compute/EntityComputeSlabParityTest.java`
+  - `GoldLeaf/folia-server/minecraft-patches/features/0030-GoldLeaf-write-through-DMA-entity-compute-slab-overf.patch`
+  - `GoldLeaf/folia-server/minecraft-patches/features/0031-GoldLeaf-Mode-A-hot-read-section-promotion-and-Acqui.patch`
+  - `GoldLeaf/folia-server/minecraft-patches/features/0032-GoldLeaf-C11-entity-tracker-delta-batch-and-exact-en.patch`
+  - `GoldLeaf/folia-server/src/test/java/dev/leafcraft/goldleaf/compute/{EntityComputeSlabParityTest,EntityOverflowGovernorTest,K4PathMlpTest}.java`
 - **Benchmarks, Prototypes & Captured Evidence:**
   - `scripts/capture_settled_entity_spark_profile.py` (`devstack/logs/settled-entity-spark-20261130T081728Z/breakdown.md`)
   - `scripts/bench_entity_dma_compute.py`, `scripts/bench_entity_dma_compute.c` (`devstack/logs/entity-dma-crossover-20261130T084055Z/scorecard.md`)
   - `scripts/train_k4_path_mlp.py`, `scripts/verify_k4_opencl_parity.c` (`devstack/logs/k4-trace-v1/k4_eval_summary.json`)
-  - `scripts/bench_multidim_mob_farms_ab.py` (`devstack/logs/multidim-mob-farms-ab-20261130T110359Z/scorecard.md`)
+  - `scripts/bench_multidim_mob_farms_ab.py` (`devstack/logs/multidim-mob-farms-ab-20261130T110359Z/scorecard.md`, `multidim-mob-farms-ab-k4-hybrid/scorecard.md`)
+  - `scripts/bench_entity_mspt_ab.py` (`devstack/logs/entity-mspt-ab-20261130T190523Z/scorecard.md`, `devstack/logs/entity-mspt-massive-5700-ab/scorecard.md`, `devstack/logs/entity-mspt-massive-5700-ab-v2/`)
 - **Related ADRs:**
   - `goldleaf-ADR-008`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-027`, `goldleaf-ADR-028`, `goldleaf-ADR-029`, `goldleaf-ADR-031`, `docs/adr/ADR-131-three-regime-mob-ai-encoding-and-technical-farm-parity-proofs.md`

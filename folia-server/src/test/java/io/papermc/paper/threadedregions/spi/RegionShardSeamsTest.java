@@ -1,19 +1,27 @@
 package io.papermc.paper.threadedregions.spi;
 
+import ca.spottedleaf.moonrise.common.list.ReferenceList;
 import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
+import ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer;
 import io.papermc.paper.configuration.WorldConfiguration;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.ThreadedRegionizer;
 import io.papermc.paper.threadedregions.TickRegions;
 import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.gamerules.GameRules;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -359,33 +367,33 @@ class RegionShardSeamsTest {
 
     @Test
     void iterateTickingChunksFasterSurvivesMidTickChunkRemovalWithoutNpe() throws Exception {
-        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.level.chunk.LevelChunk> entityTickingChunks =
-            new ca.spottedleaf.moonrise.common.list.ReferenceList<>(new net.minecraft.world.level.chunk.LevelChunk[0]);
-        final net.minecraft.world.level.chunk.LevelChunk chunkA = Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
-        final net.minecraft.world.level.chunk.LevelChunk chunkB = Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
+        final ReferenceList<LevelChunk> entityTickingChunks =
+            new ReferenceList<>(new LevelChunk[0]);
+        final LevelChunk chunkA = Mockito.mock(LevelChunk.class);
+        final LevelChunk chunkB = Mockito.mock(LevelChunk.class);
         entityTickingChunks.add(chunkA);
         entityTickingChunks.add(chunkB);
 
         final RegionizedWorldData worldData = Mockito.mock(RegionizedWorldData.class);
         Mockito.when(worldData.getEntityTickingChunks()).thenReturn(entityTickingChunks);
 
-        final net.minecraft.server.MinecraftServer server = Mockito.mock(net.minecraft.server.MinecraftServer.class);
+        final MinecraftServer server = Mockito.mock(MinecraftServer.class);
         Mockito.doAnswer(inv -> {
             entityTickingChunks.remove(chunkB);
             return null;
-        }).when((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer) server).moonrise$executeMidTickTasks();
+        }).when((ChunkSystemMinecraftServer) server).moonrise$executeMidTickTasks();
 
-        final net.minecraft.world.level.gamerules.GameRules gameRules = Mockito.mock(net.minecraft.world.level.gamerules.GameRules.class);
-        Mockito.when(gameRules.get(net.minecraft.world.level.gamerules.GameRules.RANDOM_TICK_SPEED)).thenReturn(3);
+        final GameRules gameRules = Mockito.mock(GameRules.class);
+        Mockito.when(gameRules.get(GameRules.RANDOM_TICK_SPEED)).thenReturn(3);
 
         final ServerLevel level = Mockito.mock(ServerLevel.class);
         Mockito.when(level.getGameRules()).thenReturn(gameRules);
         Mockito.when(level.getCurrentWorldData()).thenReturn(worldData);
         Mockito.when(level.getServer()).thenReturn(server);
 
-        final List<net.minecraft.world.level.chunk.LevelChunk> ticked = new ArrayList<>();
+        final List<LevelChunk> ticked = new ArrayList<>();
         Mockito.doAnswer(inv -> {
-            final net.minecraft.world.level.chunk.LevelChunk arg = inv.getArgument(0);
+            final LevelChunk arg = inv.getArgument(0);
             if (arg == null) {
                 throw new NullPointerException("Cannot invoke \"LevelChunk.getPos()\" because \"chunk\" is null");
             }
@@ -393,15 +401,15 @@ class RegionShardSeamsTest {
             return null;
         }).when(level).tickChunk(Mockito.any(), Mockito.anyInt());
 
-        final net.minecraft.server.level.ServerChunkCache cache = Mockito.mock(
-            net.minecraft.server.level.ServerChunkCache.class,
+        final ServerChunkCache cache = Mockito.mock(
+            ServerChunkCache.class,
             Mockito.CALLS_REAL_METHODS
         );
-        final java.lang.reflect.Field levelField = net.minecraft.server.level.ServerChunkCache.class.getDeclaredField("level");
+        final Field levelField = ServerChunkCache.class.getDeclaredField("level");
         levelField.setAccessible(true);
         levelField.set(cache, level);
 
-        final java.lang.reflect.Method iterate = net.minecraft.server.level.ServerChunkCache.class.getDeclaredMethod("iterateTickingChunksFaster");
+        final Method iterate = ServerChunkCache.class.getDeclaredMethod("iterateTickingChunksFaster");
         iterate.setAccessible(true);
         iterate.invoke(cache);
 

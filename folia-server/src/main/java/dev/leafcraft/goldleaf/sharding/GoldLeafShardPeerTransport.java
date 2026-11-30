@@ -13,6 +13,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.DatagramChannel;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -97,6 +98,39 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         int[] packedCells,
         int count
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final HaloVoxelBatch that)) {
+                return false;
+            }
+            return this.regionId == that.regionId
+                && this.count == that.count
+                && Objects.equals(this.worldId, that.worldId)
+                && Arrays.equals(this.chunkKeys, that.chunkKeys)
+                && Arrays.equals(this.sectionYs, that.sectionYs)
+                && Arrays.equals(this.packedCells, that.packedCells);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.worldId, this.regionId, this.count);
+            result = 31 * result + Arrays.hashCode(this.chunkKeys);
+            result = 31 * result + Arrays.hashCode(this.sectionYs);
+            return 31 * result + Arrays.hashCode(this.packedCells);
+        }
+
+        @Override
+        public String toString() {
+            return "HaloVoxelBatch[worldId=" + this.worldId
+                + ", regionId=" + this.regionId
+                + ", chunkKeys=" + Arrays.toString(this.chunkKeys)
+                + ", sectionYs=" + Arrays.toString(this.sectionYs)
+                + ", packedCells=" + Arrays.toString(this.packedCells)
+                + ", count=" + this.count + "]";
+        }
     }
 
     public record SeamScheduledTick(
@@ -166,6 +200,40 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         int[] chunkIndices,
         long[] contentHashes
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final LcaManifestSync that)) {
+                return false;
+            }
+            return this.regionX == that.regionX
+                && this.regionZ == that.regionZ
+                && Objects.equals(this.worldId, that.worldId)
+                && Objects.equals(this.storageCategory, that.storageCategory)
+                && Objects.equals(this.requesterShardId, that.requesterShardId)
+                && Arrays.equals(this.chunkIndices, that.chunkIndices)
+                && Arrays.equals(this.contentHashes, that.contentHashes);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.worldId, this.storageCategory, this.regionX, this.regionZ, this.requesterShardId);
+            result = 31 * result + Arrays.hashCode(this.chunkIndices);
+            return 31 * result + Arrays.hashCode(this.contentHashes);
+        }
+
+        @Override
+        public String toString() {
+            return "LcaManifestSync[worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", regionX=" + this.regionX
+                + ", regionZ=" + this.regionZ
+                + ", requesterShardId=" + this.requesterShardId
+                + ", chunkIndices=" + Arrays.toString(this.chunkIndices)
+                + ", contentHashes=" + Arrays.toString(this.contentHashes) + "]";
+        }
     }
 
     public record LcaChunkDelta(
@@ -178,6 +246,41 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         int crc32c,
         byte[] chunkPayload
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final LcaChunkDelta that)) {
+                return false;
+            }
+            return this.regionX == that.regionX
+                && this.regionZ == that.regionZ
+                && this.chunkIndex == that.chunkIndex
+                && this.contentHash == that.contentHash
+                && this.crc32c == that.crc32c
+                && Objects.equals(this.worldId, that.worldId)
+                && Objects.equals(this.storageCategory, that.storageCategory)
+                && Arrays.equals(this.chunkPayload, that.chunkPayload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.worldId, this.storageCategory, this.regionX, this.regionZ, this.chunkIndex, this.contentHash, this.crc32c);
+            return 31 * result + Arrays.hashCode(this.chunkPayload);
+        }
+
+        @Override
+        public String toString() {
+            return "LcaChunkDelta[worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", regionX=" + this.regionX
+                + ", regionZ=" + this.regionZ
+                + ", chunkIndex=" + this.chunkIndex
+                + ", contentHash=" + this.contentHash
+                + ", crc32c=" + this.crc32c
+                + ", chunkPayload=" + Arrays.toString(this.chunkPayload) + "]";
+        }
     }
 
     public record PlayerStateSnapshotFragment(
@@ -191,6 +294,43 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         int crc32c,
         byte[] fragmentBytes
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final PlayerStateSnapshotFragment that)) {
+                return false;
+            }
+            return this.transferId == that.transferId
+                && this.fragmentIndex == that.fragmentIndex
+                && this.totalFragments == that.totalFragments
+                && this.crc32c == that.crc32c
+                && Objects.equals(this.worldId, that.worldId)
+                && Objects.equals(this.playerId, that.playerId)
+                && Objects.equals(this.sourceShardId, that.sourceShardId)
+                && Objects.equals(this.targetShardId, that.targetShardId)
+                && Arrays.equals(this.fragmentBytes, that.fragmentBytes);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.worldId, this.playerId, this.sourceShardId, this.targetShardId, this.transferId, this.fragmentIndex, this.totalFragments, this.crc32c);
+            return 31 * result + Arrays.hashCode(this.fragmentBytes);
+        }
+
+        @Override
+        public String toString() {
+            return "PlayerStateSnapshotFragment[worldId=" + this.worldId
+                + ", playerId=" + this.playerId
+                + ", sourceShardId=" + this.sourceShardId
+                + ", targetShardId=" + this.targetShardId
+                + ", transferId=" + this.transferId
+                + ", fragmentIndex=" + this.fragmentIndex
+                + ", totalFragments=" + this.totalFragments
+                + ", crc32c=" + this.crc32c
+                + ", fragmentBytes=" + Arrays.toString(this.fragmentBytes) + "]";
+        }
     }
 
     public record PlayerStateAck(
@@ -210,6 +350,41 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         int crc32c,
         byte[] payload
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final SharedStateSync that)) {
+                return false;
+            }
+            return this.formatOrdinal == that.formatOrdinal
+                && this.version == that.version
+                && this.timestampMs == that.timestampMs
+                && this.crc32c == that.crc32c
+                && Objects.equals(this.namespace, that.namespace)
+                && Objects.equals(this.key, that.key)
+                && Objects.equals(this.originShardId, that.originShardId)
+                && Arrays.equals(this.payload, that.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.namespace, this.key, this.formatOrdinal, this.version, this.timestampMs, this.originShardId, this.crc32c);
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "SharedStateSync[namespace=" + this.namespace
+                + ", key=" + this.key
+                + ", formatOrdinal=" + this.formatOrdinal
+                + ", version=" + this.version
+                + ", timestampMs=" + this.timestampMs
+                + ", originShardId=" + this.originShardId
+                + ", crc32c=" + this.crc32c
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     private final String localNodeId;

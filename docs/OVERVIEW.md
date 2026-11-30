@@ -95,6 +95,7 @@ Every option in `config/goldleaf.yml` governs **infrastructure, hardware envelop
 | `network` | Deferred off-tick chunk packet encoding (`off-tick-chunk-packet-encoding: true`), negotiated `LCA_NET_V1` wire-delta chunk streaming, and `LeafShard` Tier 4 RPC hooks | Off-tick encoding enabled (`true`); `LCA_NET_V1` negotiated |
 | `worldgen` | Layer 1 batch-dispatch SPI, precompiled seed-independent Vanilla C11/AVX2 CPU bundle (`native-cpu-enabled: true`), OpenCL GPU worldgen (`opencl-gpu-enabled`), and wave coalescer | Vanilla-exact default (`native-cpu-enabled: true`) |
 | `compute` | `GoldLeafWorkloadArbiter` (`P0`/`P1`/`P2` lane scheduling), GPU autosave Mode A packing (`autosave-lca-pack`), and shared `ActiveSlab` direct-slab sinks (`SectionPackSink`) | Arbiter active on GPU hosts; zero-overhead bypass on CPU-only hosts |
+| `entities` | Plain-English entity acceleration & overload controls (`gpu-acceleration`, `fast-pathfinding`, `protect-mob-farms`, `throttle-distant-ai-under-load`, `cache-unreachable-villager-pois`, plus `advanced.*`) (`goldleaf-ADR-035`) | Vanilla-safe defaults (`gpu-acceleration: false`, `fast-pathfinding: off`, `protect-mob-farms: true`, `throttle-distant-ai-under-load: false`, `cache-unreachable-villager-pois: true`) |
 | `protocols` | Region-safe technical client protocols (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`) | All `false` (opt-in) |
 | `anti-exploit` | Per-player chunk-gen backpressure and decode-time packet/NBT hardening | Protective defaults |
 | `bots` | Region-safe fake player / bot SPI guardrails | Disabled (`false`, opt-in) |
@@ -152,6 +153,9 @@ Every subsystem in GoldLeaf is documented in a numbered Architecture Decision Re
 - [`goldleaf-ADR-030`](adr/goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md) — True zero-copy GPU DMA, symmetric disk-to-active-memory `.lca` activation, inline L1-cache ECC, and O(1) Starlight opacity hints
 - [`goldleaf-ADR-031`](adr/goldleaf-ADR-031-bidirectional-cpu-gpu-section-codec-and-unified-ram-disk-sinks.md) — Bidirectional CPU/GPU `.lca` Mode A section codec, deferred off-tick chunk packet encoding, and unified `ActiveSlab` RAM/Disk sinks
 - [`goldleaf-ADR-032`](adr/goldleaf-ADR-032-vram-before-dma-tiered-section-residency-and-compute-chaining.md) — VRAM-before-DMA tiered section residency and multi-consumer compute chaining
+- [`goldleaf-ADR-033`](adr/goldleaf-ADR-033-per-region-predict-api-chunk-pacing-and-simultaneity-damping.md) — Per-region `predict-api` closed-loop chunk pacing and simultaneity damping
+- [`goldleaf-ADR-034`](adr/goldleaf-ADR-034-disaggregated-sharded-storage-and-player-state-handoff.md) — Disaggregated sharded storage and player-state handoff
+- [`goldleaf-ADR-035`](adr/goldleaf-ADR-035-write-through-dma-entity-compute-slab-and-heterogeneous-entity-offload.md) — Write-through DMA `EntityComputeSlab`, C11 batched tracker delta, Hybrid `INT8` fast pathfinding, and per-region farm-safe overflow governor (`2,375` mobs `11.57 → 19.54–20.0 TPS`; `5,700` mobs `1.13–1.69 → 6.50–10.66 TPS` with 3-dimension technical farm parity)
 
 ---
 

@@ -18,6 +18,10 @@ public interface RegionMigrationHook {
      * Target world and chunk coordinates announced by a peer shard in an inbound {@code 0x14}
      * player handoff frame so {@code PrepareSpawnTask} spawns the incoming player in the intended
      * local section rather than stale {@code playerdata}.
+     *
+     * @param worldId      target world identifier
+     * @param targetChunkX target chunk X coordinate
+     * @param targetChunkZ target chunk Z coordinate
      */
     record PendingPlayerHandoff(String worldId, int targetChunkX, int targetChunkZ) {
         public PendingPlayerHandoff {
@@ -71,6 +75,9 @@ public interface RegionMigrationHook {
      * Returns {@code true} if the active migration hook wants {@code ServerPlayer} to serialize
      * an inline gzipped player NBT snapshot prior to {@link #onProxyPlayerSwitchRequest}
      * ({@code goldleaf-ADR-034}).
+     *
+     * @param playerId migrating player UUID
+     * @return {@code true} if an inline player-state snapshot should be serialized
      */
     default boolean wantsInlinePlayerStateSnapshot(final UUID playerId) {
         return false;
@@ -80,6 +87,11 @@ public interface RegionMigrationHook {
      * Delivers an inline gzipped player NBT snapshot captured immediately before cross-shard
      * handoff so inventory, health, XP, enderchest, and position transfer atomically to
      * {@code targetShardId} ({@code goldleaf-ADR-034}).
+     *
+     * @param world         source server level, if available
+     * @param playerId      migrating player UUID
+     * @param targetShardId destination shard identifier
+     * @param compressedNbt serialized player NBT payload
      */
     default void onPlayerStateSnapshotReady(
         final @Nullable ServerLevel world,
@@ -92,6 +104,9 @@ public interface RegionMigrationHook {
     /**
      * Atomically consumes and returns any pending inbound gzipped player NBT snapshot for
      * {@code playerId}, or {@code null} if none is pending or expired ({@code goldleaf-ADR-034}).
+     *
+     * @param playerId joining player UUID
+     * @return pending serialized player NBT payload, or {@code null}
      */
     default byte @Nullable [] consumePendingPlayerState(final UUID playerId) {
         return null;
@@ -102,6 +117,9 @@ public interface RegionMigrationHook {
      * and the origin disconnect path should suppress writing {@code playerdata}, {@code stats},
      * and {@code advancements} so it cannot overwrite newer destination-shard state on shared
      * storage ({@code goldleaf-ADR-034}, {@code S-004}).
+     *
+     * @param playerId disconnecting player UUID
+     * @return {@code true} if disconnect disk saves should be suppressed
      */
     default boolean shouldSuppressDisconnectSave(final UUID playerId) {
         return false;

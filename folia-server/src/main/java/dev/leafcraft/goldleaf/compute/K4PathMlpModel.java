@@ -13,6 +13,8 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -200,6 +202,36 @@ public final class K4PathMlpModel implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     public record ReferenceSamples(int n, int dIn, int dOut, byte[] xIn, int[] refLogits) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final ReferenceSamples that)) {
+                return false;
+            }
+            return this.n == that.n
+                && this.dIn == that.dIn
+                && this.dOut == that.dOut
+                && Arrays.equals(this.xIn, that.xIn)
+                && Arrays.equals(this.refLogits, that.refLogits);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.n, this.dIn, this.dOut);
+            result = 31 * result + Arrays.hashCode(this.xIn);
+            return 31 * result + Arrays.hashCode(this.refLogits);
+        }
+
+        @Override
+        public String toString() {
+            return "ReferenceSamples[n=" + this.n
+                + ", dIn=" + this.dIn
+                + ", dOut=" + this.dOut
+                + ", xIn=" + Arrays.toString(this.xIn)
+                + ", refLogits=" + Arrays.toString(this.refLogits) + "]";
+        }
     }
 
     private K4PathMlpModel(

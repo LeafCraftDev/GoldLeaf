@@ -1,5 +1,6 @@
 package io.papermc.paper.sharding;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Set;
 import org.jspecify.annotations.Nullable;
@@ -63,6 +64,16 @@ public interface ShardStateService {
     ) {
         /**
          * Validates fields and defensively copies {@code payload}.
+         *
+         * @param namespace     logical namespace
+         * @param key           entry key within {@code namespace}
+         * @param format        payload format archetype
+         * @param version       monotonic version counter
+         * @param timestampMs   epoch millisecond timestamp
+         * @param originShardId shard identifier that originated this update
+         * @param payload       binary payload bytes
+         * @throws IllegalArgumentException if {@code namespace} or {@code key} is blank,
+         *                                  or {@code payload} exceeds {@link #MAX_SHARED_STATE_PAYLOAD_BYTES}
          */
         public SharedStateEntry {
             Objects.requireNonNull(namespace, "namespace");
@@ -92,6 +103,40 @@ public interface ShardStateService {
         @Override
         public byte[] payload() {
             return this.payload.clone();
+        }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final SharedStateEntry that)) {
+                return false;
+            }
+            return this.version == that.version
+                && this.timestampMs == that.timestampMs
+                && this.namespace.equals(that.namespace)
+                && this.key.equals(that.key)
+                && this.format == that.format
+                && this.originShardId.equals(that.originShardId)
+                && Arrays.equals(this.payload, that.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.namespace, this.key, this.format, this.version, this.timestampMs, this.originShardId);
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "SharedStateEntry[namespace=" + this.namespace
+                + ", key=" + this.key
+                + ", format=" + this.format
+                + ", version=" + this.version
+                + ", timestampMs=" + this.timestampMs
+                + ", originShardId=" + this.originShardId
+                + ", payload=" + Arrays.toString(this.payload) + "]";
         }
     }
 

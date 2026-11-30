@@ -153,6 +153,10 @@ public final class PlayerStateDictionaryCodec {
     /**
      * Encodes {@code tag} using {@link #CODEC_GZIP_FALLBACK} ({@code 0x02} prefix + compressed NBT)
      * for oversized player snapshots (e.g., shulker-box-heavy inventories).
+     *
+     * @param tag player compound tag to encode
+     * @return encoded payload bytes prefixed with {@link #CODEC_GZIP_FALLBACK}
+     * @throws IOException if NBT compression fails
      */
     public static byte[] encodeGzipFallback(final CompoundTag tag) throws IOException {
         Objects.requireNonNull(tag, "tag");
@@ -166,6 +170,11 @@ public final class PlayerStateDictionaryCodec {
      * Performs direct random-access decoding of a single top-level field from a
      * {@link #CODEC_SHARED_DICT_V1} payload without decoding unrelated fields such as
      * {@code Inventory} or {@code recipeBook}.
+     *
+     * @param payload   encoded player-state payload bytes
+     * @param fieldName top-level NBT field name to read
+     * @return decoded tag for {@code fieldName}, or {@code null} if absent
+     * @throws IOException if the payload is empty, malformed, or cannot be decoded
      */
     public static @Nullable Tag readTopLevelField(final byte[] payload, final String fieldName) throws IOException {
         Objects.requireNonNull(payload, "payload");
