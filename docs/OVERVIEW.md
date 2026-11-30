@@ -1,6 +1,6 @@
 # GoldLeaf — What It Is, What It Does, and Why It Exists
 
-**GoldLeaf** is an open-source **Folia `26.3+` (JDK 25)** multithreaded Minecraft server fork maintained by LeafCraft. It is built for technical survival servers and high-concurrency worlds that want **regionized multi-core scaling, modern world storage, and fast restarts without sacrificing vanilla redstone or farm mechanics**.
+**GoldLeaf** is an open-source **Folia `26.3+` (JDK 25)** multithreaded Minecraft server fork maintained by LeafCraft. It is built for technical survival servers and high-concurrency worlds that want **regionized multi-core scaling, modern world storage, and fast restarts without adding gameplay-breaking throttling on top of Paper/Folia**.
 
 ---
 
@@ -29,7 +29,7 @@ Rather than competing for the middle-of-the-road single-VPS Paper market, GoldLe
 | **Floor: Surplus & Secondhand Hardware** | 4–8 core ex-office PCs and workstations (`i5-8500T`, `i7-9700`, Xeon/Precision towers, 8–16 GB RAM, NVMe or HDD) | Weak single-core IPC chokes single-threaded Paper while leaving 80%+ of CPU cores idle; stock Folia collapses `<= 8` cores to `1` tick thread by default. | Hardware-envelope auto-tuning unlocks multi-region parallelism out of the box while reserving headroom for Netty, chunk I/O, and GC. |
 | **Ceiling: Multi-Node Mega-Servers** | 500–2,000+ players across one seamless world on multiple physical nodes | Single-machine ceiling forces servers into hard-walled proxy lobbies or closed-source sharding stacks. | First-class `LeafShard` region-lease fencing, 4-byte `LCAS` halo deltas, and `.lca` region handoffs let one world span multiple machines. |
 
-Both ends of the barbell suffer from the exact same four bottlenecks: **storage/save stalls**, **heap density**, **multi-core/multi-node scaling**, and **worldgen bursts**. GoldLeaf addresses all four structurally—never by weakening vanilla mechanics.
+Both ends of the barbell suffer from the exact same four bottlenecks: **storage/save stalls**, **heap density**, **multi-core/multi-node scaling**, and **worldgen bursts**. GoldLeaf addresses all four structurally—never by adding mechanics-weakening shortcuts on top of Paper/Folia.
 
 ---
 
@@ -38,7 +38,7 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 | Capability | Paper | Purpur / LeafMC | Stock Folia | GoldLeaf |
 | :--- | :--- | :--- | :--- | :--- |
 | **Regionized multi-core ticking** | No (1 main thread) | No (1 main thread) | Yes (`<= 8` cores defaults to 1 thread) | **Yes (auto-tuned for 4–8+ cores)** |
-| **Vanilla redstone & farm parity by default** | Yes | Often relaxed by popular tuning presets | Yes | **Strict invariant (zero gameplay-breaking defaults)** |
+| **Vanilla technical & farm parity by default** | Paper defaults (vanilla redstone dust; `unsupported-settings` exploits off & Spigot activation ranges on by default) | Paper defaults; often relaxed further by popular tuning presets | Paper defaults + regionized tick isolation (Starlight lighting, no cross-region tick sync) | **Matches Paper/Folia defaults (zero extra gameplay-breaking defaults; `paper-global.yml` / `spigot.yml` preserved verbatim)** |
 | **Native `.lca` world storage (default; `.mca` auto-detect)** | No (`.mca` only) | No (`.mca` / third-party `.linear`) | No (`.mca` only) | **Yes (`~53%` smaller, zero-copy off-heap reload up to `8,194 ch/s`, shared `ActiveSlab` RAM/disk sinks, MIT `.mca` round-trip)** |
 | **Accelerated vanilla-exact worldgen (CPU AVX2 + OpenCL GPU)** | Java CPU only | Java CPU only | Java CPU only | **Yes (`921.5 cps` precompiled AVX2 CPU with zero host compiler; `1,433–1,487 cps` OpenCL GPU; `0.0%` 8-bot elytra walls)** |
 | **Warm boot via JDK 25 Leyden AOT** | Manual | Manual | Manual | **First-class workflow (`6.83 s` -> `2.36 s`, `2.88x` faster)** |
@@ -49,9 +49,9 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 
 ## 4. The Six Pillars of GoldLeaf
 
-### Pillar 1: Vanilla-Faithful Performance & Auto-Tuned Threading
-- **Zero gameplay-breaking defaults:** GoldLeaf never ships default-on optimizations that alter redstone update order, hopper/piston timings, or mob farm behavior (`goldleaf-ADR-008`, `goldleaf-ADR-013`).
-- **Paper `unsupported-settings` preserved:** Technical SMP toggles in `paper-global.yml` (`allow-piston-duplication`, `allow-permanent-block-break-exploits`, `allow-headless-pistons`, etc.) remain untouched with identical semantics (`goldleaf-ADR-014`).
+### Pillar 1: Paper/Folia-Faithful Performance & Auto-Tuned Threading
+- **No extra gameplay-breaking defaults:** GoldLeaf adds zero default-on optimizations that alter redstone update order, hopper/piston timings, or mob farm behavior beyond upstream Paper, Spigot, and Folia (`goldleaf-ADR-008`, `goldleaf-ADR-013`).
+- **Upstream Paper/Spigot/Folia defaults preserved verbatim (`goldleaf-ADR-014`):** Unlike forks that silently override Paper configs (such as Leaves' default-on `mc-technical-survival-mode`), GoldLeaf leaves `paper-global.yml`, `paper-world-defaults.yml`, and `spigot.yml` untouched. Paper's `unsupported-settings` (`allow-piston-duplication`, `allow-permanent-block-break-exploits`, `allow-headless-pistons`, `allow-unsafe-end-portal-teleportation`, `skip-tripwire-hook-placement-validation`) therefore remain `false` by default for public-server safety, and Spigot's `entity-activation-range`, Paper world defaults (`collisions.max-entity-collisions`, `hopper.cooldown-when-full`, villager sensor tick rates), Starlight lighting, and Folia's regionized tick isolation apply unchanged. Technical SMPs that rely on TNT/carpet/sand duping, bedrock breaking, or vanilla-distance mob activation should explicitly enable those toggles in `paper-global.yml` and raise `entity-activation-range` in `spigot.yml`.
 - **Workstation-aware threading (`goldleaf-ADR-003`):** When `threaded-regions.threads <= 0`, `TickThreadAutoTuner` inspects the host's logical core envelope and allocates multi-region tick threads safely instead of collapsing 4–8 core machines to a single thread.
 
 ### Pillar 2: Native `.lca` World Storage with Zero Lock-In
@@ -85,7 +85,7 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 
 ## 5. Configuration Surface (`config/goldleaf.yml`)
 
-Every option in `config/goldleaf.yml` governs **infrastructure, hardware envelope, storage, network offload, or opt-in SPIs**—never gameplay mechanics. Invalid values fail closed at startup rather than silently falling back (`S-004`).
+Every option in `config/goldleaf.yml` governs **infrastructure, hardware envelope, storage, network offload, or opt-in SPIs**—never gameplay mechanics. Upstream gameplay and exploit settings remain untouched in `paper-global.yml`, `paper-world-defaults.yml`, and `spigot.yml`. Invalid values fail closed at startup rather than silently falling back (`S-004`).
 
 | Section | Purpose | Default Posture |
 | :--- | :--- | :--- |

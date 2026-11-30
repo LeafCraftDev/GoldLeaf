@@ -26,7 +26,7 @@
 2. **Stock Folia leaves smaller hardware behind.** By default, Folia collapses any machine with `<= 8` cores down to `1` tick thread—leaving 80%+ of a secondhand 4–8 core workstation idle—and still pays full vanilla `.mca` 4 KiB sector fragmentation and `CompoundTag`/`NbtIo` save stalls.
 3. **Worlds shouldn't be locked into proprietary formats.** Admins rightly distrust custom region formats that are hard to audit or impossible to convert back to vanilla `.mca`.
 
-GoldLeaf solves all three structurally—targeting both ends of the hardware barbell (**4–8 core surplus workstations** and **500–2,000+ player multi-node worlds**) with **zero gameplay-breaking defaults**.
+GoldLeaf solves all three structurally—targeting both ends of the hardware barbell (**4–8 core surplus workstations** and **500–2,000+ player multi-node worlds**) while adding **zero gameplay-breaking defaults on top of Paper/Folia**.
 
 ---
 
@@ -39,7 +39,7 @@ GoldLeaf solves all three structurally—targeting both ends of the hardware bar
 | **Precompiled Native CPU (AVX2) + OpenCL GPU Worldgen & Compute** | Ships precompiled seed-independent Vanilla `26.3` C11/AVX2 worldgen kernels (`libgoldleaf_worldgen_vanilla.{so,dll}` + `gcc`/`clang` source fallback for `arm64`/`riscv64`, `921.5 cps` on CPU with zero host compiler) alongside OpenCL 1.2 GPU worldgen (`1,433–1,487 cps`, zero `FP64`) and `GoldLeafWorkloadArbiter` steady-state GPU/CPU offload—eliminating 8-bot elytra walls (`0.0%` vs `29.8–40.3%` on stock Folia/Paper). |
 | **Opt-In GPU/C11 Entity Offload & Farm-Safe Overflow** | Write-through 4096B/64B DMA `EntityComputeSlab` (exact `Brain` gating, GPU entity push repulsion, despawn distances), C11 batched `EntityTracker` deltas (`96.3–96.8%` stationary fast-path skips), Mode A hot-read promotion, per-region unreachable-POI caching, opt-in Hybrid `INT8` fast pathfinding (`A*` stuck-fallback), and farm-safe distant AI throttling—raising `2,375` mobs from `11.57 → 19.54–20.0 TPS` and `5,700` mobs from `1.13–1.69 → 6.50–10.66 TPS` while passing Overworld/Nether/End technical farm parity. |
 | **2.88x Faster Warm Boots (Leyden AOT)** | Verified on OpenJDK 25 (`GoldLeaf 26.3`): direct Paperclip-order classpath launch with `-XX:AOTCache` reduces warm startup from `6.83 s` to `2.36 s` (`Done 2.04 s`) with zero NMS patches, paired with per-phase boot/shutdown waterfall telemetry and bounded off-thread plugin JAR/YAML prefetch. |
-| **Vanilla Technical Parity** | Zero default-on mechanics tweaks. Preserves Paper's `unsupported-settings` verbatim and provides opt-in, region-safe technical client protocol SPIs (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`) and fake-player/bot guardrails. |
+| **Paper/Folia Parity & Technical SMP Surface** | Adds zero default-on mechanics tweaks on top of Paper/Folia. Preserves upstream `paper-global.yml`, `paper-world-defaults.yml`, and `spigot.yml` verbatim (`unsupported-settings` stay `false` by default for public-server safety—enable them in `paper-global.yml` for TNT/sand duping or bedrock breaking, and tune `spigot.yml` `entity-activation-range` as on stock Paper/Folia) while providing opt-in, region-safe technical client protocol SPIs (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`) and fake-player/bot guardrails. |
 | **Honest Folia Diagnostics & Hardening** | Off-thread, zero-classloading plugin safety preflight flags Folia-incompatible plugins at boot; startup hardware advisor warns of config conflicts without silently editing your YAML; adaptive per-player chunk-gen backpressure and decode-time packet/NBT guards harden public servers. |
 | **Thin-SPI, Upstream-First Patch Stack** | Layer 1 generic SPIs use standard Paper/Folia/Moonrise packages so generic fixes can be submitted upstream; Layer 2 wires `config/goldleaf.yml` and external engines (`LeafAnvil`, `LeafShard`, `LeafGen`). |
 
@@ -49,7 +49,7 @@ For a full plain-English walkthrough and comparison against Paper, Purpur/LeafMC
 
 ## Configuration (`config/goldleaf.yml`)
 
-`config/goldleaf.yml` governs **hardware envelope, storage, diagnostics, network offload, and opt-in SPIs**—never gameplay mechanics. Invalid settings fail closed on startup rather than silently falling back.
+`config/goldleaf.yml` governs **hardware envelope, storage, diagnostics, network offload, and opt-in SPIs**—never gameplay mechanics. Upstream Paper/Spigot gameplay settings (`paper-global.yml`, `paper-world-defaults.yml`, `spigot.yml`) are left untouched. Invalid settings fail closed on startup rather than silently falling back.
 
 - **`threading`** — Workstation-aware tick-thread auto-tuning (`auto-tune-workstation: true`, optional min/max bounds).
 - **`diagnostics`** — Startup hardware summary, boot/shutdown telemetry, chunk telemetry SPI, and off-thread plugin safety preflight.
