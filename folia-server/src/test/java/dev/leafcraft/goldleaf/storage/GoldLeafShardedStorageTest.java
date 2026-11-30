@@ -551,6 +551,217 @@ class GoldLeafShardedStorageTest {
         }
     }
 
+    @Test
+    void crashFailoverRecoversWorldDataFromColdStoreAfterLeaseExpiryAndLocalNvmeLoss(@TempDir final Path tempDir)
+        throws Exception {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        cfg.sharding = new GoldLeafConfig.Sharding();
+        cfg.sharding.enabled = true;
+        cfg.sharding.nodeId = "shard-a";
+
+        final AtomicLong clock = new AtomicLong(100_000L);
+        final GoldLeafShardLeaseTable leaseA = new GoldLeafShardLeaseTable("shard-a", clock::get);
+        final GoldLeafShardLeaseTable leaseB = new GoldLeafShardLeaseTable("shard-b", clock::get);
+
+        // Section (4, 0) covers chunks x=[64..79], z=[0..15] -> region r.2.0.lca
+        final RegionShardFence.RegionLeaseRecord initialLease = leaseA.tryAcquireLease(
+            LcaResidencyManager.DEFAULT_WORLD_ID,
+            4,
+            0,
+            "shard-a",
+            0L,
+            5_000L
+        );
+        assertNotNull(initialLease);
+        assertEquals(1L, initialLease.leaseEpoch());
+        assertTrue(leaseB.applyRemoteLease(initialLease));
+        RegionShardFence.register(leaseA);
+
+        final Path coldDir = tempDir.resolve("cold-origin");
+        final Path shardARegionDir = tempDir.resolve("shard-a").resolve("world").resolve("region");
+        final Path shardBRegionDir = tempDir.resolve("shard-b").resolve("world").resolve("region");
+        Files.createDirectories(shardARegionDir);
+        Files.createDirectories(shardBRegionDir);
+
+        final FileSystemColdRegionBlobStore coldStoreA = new FileSystemColdRegionBlobStore(coldDir);
+        try (ShardedColdStorageCoordinator coordA = new ShardedColdStorageCoordinator(
+            coldStoreA,
+            leaseA,
+            0L,
+            60,
+            false
+        )) {
+            ShardedColdStorageCoordinator.setActive(coordA);
+            try (LcaRegionStorageProvider providerA = LcaRegionStorageProvider.open(
+                shardARegionDir,
+                cfg.storage,
+                LcaResidencyManager.DEFAULT_WORLD_ID
+            )) {
+                final CompoundTag chunk = minimalChunkTag(65, 1);
+                chunk.putString("GoldLeafFailoverMarker", "survived-sigkill-and-nvme-loss");
+                providerA.write(65, 1, chunk);
+                providerA.flush();
+                assertEquals(1, coordA.flushDirtyRegions(), "Checkpointed region must upload to cold origin");
+                assertTrue(coldStoreA.hasRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 2, 0));
+            }
+        }
+
+        // Simulate abrupt SIGKILL + complete local NVMe loss on shard-a (lease never released gracefully)
+        Files.deleteIfExists(shardARegionDir.resolve("r.2.0.lca"));
+        assertFalse(Files.exists(shardARegionDir.resolve("r.2.0.lca")));
+
+        // Advance clock past lease-ttl-ms -> shard-b takes over expired lease at strictly higher epoch
+        clock.addAndGet(6_000L);
+        final RegionShardFence.RegionLeaseRecord failoverLease = leaseB.tryAcquireLease(
+            LcaResidencyManager.DEFAULT_WORLD_ID,
+            4,
+            0,
+            "shard-b",
+            0L,
+            60_000L
+        );
+        assertNotNull(failoverLease, "Surviving shard-b must acquire expired lease after crash");
+        assertEquals("shard-b", failoverLease.ownerShardId());
+        assertEquals(2L, failoverLease.leaseEpoch(), "Failover lease epoch must strictly dominate crashed epoch");
+
+        // Stale epoch=1 announcement from a rebooted shard-a must be rejected fail-closed (S-004)
+        assertFalse(
+            leaseB.applyRemoteLease(initialLease),
+            "Stale crashed-shard lease epoch must be rejected after takeover"
+        );
+        assertEquals("shard-b", leaseB.getActiveLease(LcaResidencyManager.DEFAULT_WORLD_ID, 4, 0).ownerShardId());
+
+        // Switch active node context to shard-b with empty local NVMe and dead peer hydrator
+        cfg.sharding.nodeId = "shard-b";
+        RegionShardFence.register(leaseB);
+        final FileSystemColdRegionBlobStore coldStoreB = new FileSystemColdRegionBlobStore(coldDir);
+        try (ShardedColdStorageCoordinator coordB = new ShardedColdStorageCoordinator(
+            coldStoreB,
+            leaseB,
+            0L,
+            60,
+            false
+        )) {
+            // Peer-first hydration fails because shard-a is dead -> must fall back to ColdRegionBlobStore
+            coordB.setPeerRegionHydrator((worldId, cat, rx, rz, localPath) -> false);
+            ShardedColdStorageCoordinator.setActive(coordB);
+            try (LcaRegionStorageProvider providerB = LcaRegionStorageProvider.open(
+                shardBRegionDir,
+                cfg.storage,
+                LcaResidencyManager.DEFAULT_WORLD_ID
+            )) {
+                assertFalse(Files.exists(shardBRegionDir.resolve("r.2.0.lca")));
+                final CompoundTag recovered = providerB.read(65, 1);
+                assertNotNull(recovered, "Surviving shard-b must hydrate r.2.0.lca from cold store after shard-a crash");
+                assertEquals(
+                    "survived-sigkill-and-nvme-loss",
+                    recovered.getStringOr("GoldLeafFailoverMarker", "")
+                );
+                assertEquals(0L, coordB.peerHydrations(), "Dead peer must not count as peer hydration");
+                assertEquals(1L, coordB.coldHydrations(), "Cold origin fallback must hydrate the crashed region");
+            }
+        }
+    }
+
+    @Test
+    void gracefulShutdownFlushesDirtyRegionForRollingUpgradeTakeover(@TempDir final Path tempDir) throws Exception {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        cfg.sharding = new GoldLeafConfig.Sharding();
+        cfg.sharding.enabled = true;
+        cfg.sharding.nodeId = "shard-v1";
+
+        final AtomicLong clock = new AtomicLong(200_000L);
+        final GoldLeafShardLeaseTable leaseV1 = new GoldLeafShardLeaseTable("shard-v1", clock::get);
+        final GoldLeafShardLeaseTable leaseV2 = new GoldLeafShardLeaseTable("shard-v2", clock::get);
+        // Section (6, 0) covers chunks x=[96..111], z=[0..15] -> region r.3.0.lca
+        final RegionShardFence.RegionLeaseRecord lease1 = leaseV1.tryAcquireLease(
+            LcaResidencyManager.DEFAULT_WORLD_ID,
+            6,
+            0,
+            "shard-v1",
+            0L,
+            60_000L
+        );
+        assertNotNull(lease1);
+        assertTrue(leaseV2.applyRemoteLease(lease1));
+        RegionShardFence.register(leaseV1);
+
+        final Path coldDir = tempDir.resolve("cold-origin");
+        final Path v1RegionDir = tempDir.resolve("shard-v1").resolve("world").resolve("region");
+        final Path v2RegionDir = tempDir.resolve("shard-v2").resolve("world").resolve("region");
+        Files.createDirectories(v1RegionDir);
+        Files.createDirectories(v2RegionDir);
+
+        // Write on shard-v1 WITHOUT manual flushDirtyRegions(); close() must flush synchronously (RPO = 0)
+        final FileSystemColdRegionBlobStore coldStoreV1 = new FileSystemColdRegionBlobStore(coldDir);
+        final ShardedColdStorageCoordinator coordV1 = new ShardedColdStorageCoordinator(
+            coldStoreV1,
+            leaseV1,
+            0L,
+            60,
+            false
+        );
+        ShardedColdStorageCoordinator.setActive(coordV1);
+        try (LcaRegionStorageProvider providerV1 = LcaRegionStorageProvider.open(
+            v1RegionDir,
+            cfg.storage,
+            LcaResidencyManager.DEFAULT_WORLD_ID
+        )) {
+            final CompoundTag chunk = minimalChunkTag(97, 2);
+            chunk.putString("UpgradeGeneration", "v1-before-drain");
+            providerV1.write(97, 2, chunk);
+            providerV1.flush();
+        }
+        assertFalse(
+            coldStoreV1.hasRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 3, 0),
+            "Region should still be pending upload prior to graceful shutdown"
+        );
+        coordV1.close();
+        assertEquals(1L, coordV1.coldUploads(), "Graceful close() must synchronously flush dirty region to cold store");
+
+        // Rolling upgrade takeover on shard-v2 at epoch=2 with empty local NVMe
+        final RegionShardFence.RegionLeaseRecord lease2 = leaseV2.tryAcquireLease(
+            LcaResidencyManager.DEFAULT_WORLD_ID,
+            6,
+            0,
+            "shard-v2",
+            lease1.leaseEpoch(),
+            60_000L
+        );
+        assertNotNull(lease2);
+        assertEquals(2L, lease2.leaseEpoch());
+        cfg.sharding.nodeId = "shard-v2";
+        RegionShardFence.register(leaseV2);
+
+        final FileSystemColdRegionBlobStore coldStoreV2 = new FileSystemColdRegionBlobStore(coldDir);
+        try (ShardedColdStorageCoordinator coordV2 = new ShardedColdStorageCoordinator(
+            coldStoreV2,
+            leaseV2,
+            0L,
+            60,
+            false
+        )) {
+            ShardedColdStorageCoordinator.setActive(coordV2);
+            try (LcaRegionStorageProvider providerV2 = LcaRegionStorageProvider.open(
+                v2RegionDir,
+                cfg.storage,
+                LcaResidencyManager.DEFAULT_WORLD_ID
+            )) {
+                final CompoundTag hydrated = providerV2.read(97, 2);
+                assertNotNull(hydrated, "shard-v2 must hydrate r.3.0.lca flushed by shard-v1 graceful shutdown");
+                assertEquals("v1-before-drain", hydrated.getStringOr("UpgradeGeneration", ""));
+
+                // Post-upgrade write on shard-v2 must succeed and upload back to cold origin
+                hydrated.putString("UpgradeGeneration", "v2-after-takeover");
+                providerV2.write(97, 2, hydrated);
+                providerV2.flush();
+                assertEquals(1, coordV2.flushDirtyRegions());
+                assertEquals(1L, coordV2.coldHydrations());
+                assertEquals(1L, coordV2.coldUploads());
+            }
+        }
+    }
+
     private static CompoundTag minimalChunkTag(final int chunkX, final int chunkZ) {
         final CompoundTag tag = new CompoundTag();
         tag.putInt("DataVersion", 4189);
