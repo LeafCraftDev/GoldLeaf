@@ -41,6 +41,12 @@ final class StorageMemoryEnvelopeTest {
         assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(100, 8L * GIB));
         assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(4, 512L * MIB));
         assertEquals(0L, GoldLeafOffHeapModeABlockSectionBacking.threadReadCachePromoteCountForTest());
+
+        // Read-triggered HOT_MUTABLE promotion stays disabled below 1 GiB max heap
+        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 512L * MIB));
+        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(0, 4L * GIB));
+        assertEquals(2048, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 1L * GIB));
+        assertEquals(2048, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 4L * GIB));
     }
 
     @Test

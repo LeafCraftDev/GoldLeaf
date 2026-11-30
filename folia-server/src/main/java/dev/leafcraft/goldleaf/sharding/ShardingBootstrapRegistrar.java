@@ -6,6 +6,7 @@ import dev.leafcraft.goldleaf.storage.FileSystemColdRegionBlobStore;
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
 import dev.leafcraft.goldleaf.storage.ShardedColdStorageCoordinator;
 import dev.leafcraft.goldleaf.storage.StorageBootstrapRegistrar;
+import io.papermc.paper.sharding.ShardStateService;
 import io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink;
 import io.papermc.paper.threadedregions.spi.RegionMigrationHook;
 import io.papermc.paper.threadedregions.spi.RegionShardArbitrator;
@@ -33,13 +34,33 @@ public final class ShardingBootstrapRegistrar {
     private static final Logger LOGGER = LoggerFactory.getLogger(ShardingBootstrapRegistrar.class);
     private static volatile @Nullable GoldLeafShardEngine activeEngine;
     private static volatile @Nullable ShardedColdStorageCoordinator activeColdStorage;
+    private static volatile @Nullable ShardingProductionHooks activeHooks;
+    private static volatile @Nullable BuiltInScoreboardSyncBridge activeScoreboardBridge;
+    private static volatile @Nullable CrossShardPlayerReplicaManager activeReplicaManager;
 
     private ShardingBootstrapRegistrar() {
     }
 
     public static synchronized void register(final @Nullable GoldLeafConfig config) {
+        final CrossShardPlayerReplicaManager previousReplica = activeReplicaManager;
+        if (previousReplica != null) {
+            previousReplica.close();
+            activeReplicaManager = null;
+        }
+        final BuiltInScoreboardSyncBridge previousScoreboard = activeScoreboardBridge;
+        if (previousScoreboard != null) {
+            previousScoreboard.close();
+            activeScoreboardBridge = null;
+        }
+        GoldLeafShardStateService.global().unregisterAllForOwner(BuiltInShardingDataContributors.OWNER_ID);
+        final ShardingProductionHooks previousHooks = activeHooks;
+        if (previousHooks != null) {
+            previousHooks.close();
+            activeHooks = null;
+        }
         final GoldLeafShardEngine previous = activeEngine;
         if (previous != null) {
+            GoldLeafShardStateService.global().attachEngine(null);
             unregisterIfOwned(previous);
             previous.close();
             activeEngine = null;
@@ -51,6 +72,7 @@ public final class ShardingBootstrapRegistrar {
         }
         PlayerDataStorage.setSharedPlayerDirOverride(null);
         if (config == null || config.sharding == null || !config.sharding.enabled) {
+            ShardStateService.register(GoldLeafShardStateService.global());
             return;
         }
         try {
@@ -92,7 +114,12 @@ public final class ShardingBootstrapRegistrar {
                         leaseTable,
                         maxBytes,
                         config.sharding.storage.coldSyncIntervalSec,
-                        true
+                        true,
+                        config.sharding.storage.coldUploadMaxMbps,
+                        config.sharding.storage.overlapRingRegions,
+                        config.sharding.storage.peerDeltaSyncEnabled,
+                        engine,
+                        System::nanoTime
                     );
                     activeColdStorage = coordinator;
                     ShardedColdStorageCoordinator.setActive(coordinator);
@@ -102,6 +129,14 @@ public final class ShardingBootstrapRegistrar {
                     PlayerDataStorage.setSharedPlayerDirOverride(Path.of(config.sharding.storage.sharedPlayerdataDir));
                 }
             }
+            activeHooks = ShardingProductionHooks.attachLive(engine, activeColdStorage);
+            GoldLeafShardStateService.global().attachEngine(engine);
+            BuiltInShardingDataContributors.registerAll(GoldLeafShardStateService.global());
+            activeScoreboardBridge = BuiltInScoreboardSyncBridge.attachLive(GoldLeafShardStateService.global());
+            if (config.sharding.visibility != null && config.sharding.visibility.enabled) {
+                activeReplicaManager = CrossShardPlayerReplicaManager.attachLive(engine, config.sharding.visibility);
+            }
+            ShardStateService.register(GoldLeafShardStateService.global());
             LOGGER.info(
                 "[GoldLeaf-Shard] Native sharding engine enabled (nodeId='{}', udp={}:{}, peers={})",
                 config.sharding.nodeId,
@@ -121,8 +156,25 @@ public final class ShardingBootstrapRegistrar {
     }
 
     public static synchronized void shutdown() {
+        final CrossShardPlayerReplicaManager previousReplica = activeReplicaManager;
+        if (previousReplica != null) {
+            previousReplica.close();
+            activeReplicaManager = null;
+        }
+        final BuiltInScoreboardSyncBridge previousScoreboard = activeScoreboardBridge;
+        if (previousScoreboard != null) {
+            previousScoreboard.close();
+            activeScoreboardBridge = null;
+        }
+        GoldLeafShardStateService.global().unregisterAllForOwner(BuiltInShardingDataContributors.OWNER_ID);
+        final ShardingProductionHooks previousHooks = activeHooks;
+        if (previousHooks != null) {
+            previousHooks.close();
+            activeHooks = null;
+        }
         final GoldLeafShardEngine previous = activeEngine;
         if (previous != null) {
+            GoldLeafShardStateService.global().attachEngine(null);
             unregisterIfOwned(previous);
             previous.close();
             activeEngine = null;
@@ -137,6 +189,10 @@ public final class ShardingBootstrapRegistrar {
 
     public static @Nullable GoldLeafShardEngine getActiveEngine() {
         return activeEngine;
+    }
+
+    public static @Nullable ShardingProductionHooks getActiveHooks() {
+        return activeHooks;
     }
 
     private static void unregisterIfOwned(final GoldLeafShardEngine engine) {

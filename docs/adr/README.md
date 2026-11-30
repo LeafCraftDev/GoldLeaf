@@ -40,6 +40,7 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-032](goldleaf-ADR-032-vram-before-dma-tiered-section-residency-and-compute-chaining.md) | VRAM-Before-DMA Tiered Section Residency and Multi-Consumer Compute Chaining | Proposed |
 | [goldleaf-ADR-033](goldleaf-ADR-033-per-region-predict-api-chunk-pacing-and-simultaneity-damping.md) | Per-Region `predict-api` Closed-Loop Chunk Pacing, First-Tick Simultaneity Damping, and Multi-Player Water-Filling Fairness | Accepted (In Implementation) |
 | [goldleaf-ADR-034](goldleaf-ADR-034-disaggregated-sharded-storage-and-player-state-handoff.md) | Disaggregated Sharded World Storage & Authoritative Player-State Handoff | Accepted (Implemented) |
+| [goldleaf-ADR-035](goldleaf-ADR-035-write-through-dma-entity-compute-slab-and-heterogeneous-entity-offload.md) | Write-Through DMA `EntityComputeSlab`, Exact `K1+K2+K3a` Offload, and Heterogeneous Entity Compute Boundary | Accepted (`K1+K2+K3a` Implemented Opt-In; `K4` Offline-Verified Prototype) |
 
 ## Template
 

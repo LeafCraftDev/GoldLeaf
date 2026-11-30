@@ -36,7 +36,8 @@ public final class GoldLeafOpenClBridge {
     private static final String BUNDLED_NATIVE_RESOURCE = "META-INF/native/linux-x86_64/libgoldleaf_opencl.so";
     private static final String NATIVE_LIB_PROPERTY = "goldleaf.opencl.lib";
 
-    private static final AtomicBoolean LOAD_ATTEMPTED = new AtomicBoolean(false);
+    private static final Object INIT_LOCK = new Object();
+    private static volatile boolean loadCompleted;
     private static volatile boolean nativeLoaded;
     private static volatile int initResult = -99;
 
@@ -49,24 +50,34 @@ public final class GoldLeafOpenClBridge {
      * @return number of usable OpenCL GPU devices, or {@code 0} when unavailable
      */
     public static int initialize() {
-        if (LOAD_ATTEMPTED.compareAndSet(false, true)) {
-            nativeLoaded = loadNativeLibrary();
-            if (nativeLoaded) {
-                try {
-                    initResult = nativeInit();
-                    if (initResult > 0) {
-                        LOGGER.info(
-                            "[GoldLeaf-OpenCL] Initialized {} OpenCL GPU device(s); primary='{}'",
-                            initResult,
-                            nativeDeviceName(0)
-                        );
+        if (!loadCompleted) {
+            synchronized (INIT_LOCK) {
+                if (!loadCompleted) {
+                    final boolean loaded = loadNativeLibrary();
+                    if (loaded) {
+                        try {
+                            final int res = nativeInit();
+                            initResult = res;
+                            nativeLoaded = true;
+                            if (res > 0) {
+                                LOGGER.info(
+                                    "[GoldLeaf-OpenCL] Initialized {} OpenCL GPU device(s); primary='{}'",
+                                    res,
+                                    nativeDeviceName(0)
+                                );
+                            } else {
+                                LOGGER.info("[GoldLeaf-OpenCL] No usable OpenCL GPU devices found (initResult={}).", res);
+                            }
+                        } catch (final UnsatisfiedLinkError err) {
+                            LOGGER.warn("[GoldLeaf-OpenCL S-004] JNI link error during nativeInit: {}", err.getMessage());
+                            nativeLoaded = false;
+                            initResult = -3;
+                        }
                     } else {
-                        LOGGER.info("[GoldLeaf-OpenCL] No usable OpenCL GPU devices found (initResult={}).", initResult);
+                        nativeLoaded = false;
+                        initResult = -1;
                     }
-                } catch (final UnsatisfiedLinkError err) {
-                    LOGGER.warn("[GoldLeaf-OpenCL S-004] JNI link error during nativeInit: {}", err.getMessage());
-                    nativeLoaded = false;
-                    initResult = -3;
+                    loadCompleted = true;
                 }
             }
         }
@@ -1444,6 +1455,102 @@ public final class GoldLeafOpenClBridge {
     private static native @Nullable ByteBuffer nativeAllocPinnedSlab(int deviceIndex, int sizeBytes, long[] outHandle1);
 
     private static native void nativeReleasePinnedSlab(long slabHandle);
+
+    public static long createEntitySlabQueue(
+        final int deviceIndex,
+        final int maxInBytes,
+        final int maxCellsBytes,
+        final int maxOutBytes
+    ) {
+        if (!isAvailable() || deviceIndex < 0 || maxInBytes <= 0 || maxCellsBytes <= 0 || maxOutBytes <= 0) {
+            return 0L;
+        }
+        return nativeCreateEntitySlabQueue(deviceIndex, maxInBytes, maxCellsBytes, maxOutBytes);
+    }
+
+    public static int submitEntitySlabAsync(
+        final long queueHandle,
+        final int bufIdx,
+        final @Nullable CompiledKernel clearKernel,
+        final @Nullable CompiledKernel buildKernel,
+        final CompiledKernel evalKernel,
+        final ByteBuffer pinnedInDirectBuf,
+        final int inBytes,
+        final ByteBuffer pinnedOutDirectBuf,
+        final int outBytes,
+        final int cap,
+        final int nEntities,
+        final int nPlayers,
+        final int nArchetypes,
+        final int modeFlags
+    ) {
+        if (queueHandle == 0L || evalKernel == null || evalKernel.isClosed() || pinnedInDirectBuf == null || pinnedOutDirectBuf == null) {
+            return OpenClFailureCircuitBreaker.CL_INVALID_VALUE;
+        }
+        final long evalHandle = evalKernel.nativeHandle.get();
+        if (evalHandle == 0L) {
+            return OpenClFailureCircuitBreaker.CL_INVALID_KERNEL;
+        }
+        final long clearHandle = (clearKernel != null && !clearKernel.isClosed()) ? clearKernel.nativeHandle.get() : 0L;
+        final long buildHandle = (buildKernel != null && !buildKernel.isClosed()) ? buildKernel.nativeHandle.get() : 0L;
+        return nativeSubmitEntitySlabAsync(
+            queueHandle,
+            bufIdx,
+            clearHandle,
+            buildHandle,
+            evalHandle,
+            pinnedInDirectBuf,
+            inBytes,
+            pinnedOutDirectBuf,
+            outBytes,
+            cap,
+            nEntities,
+            nPlayers,
+            nArchetypes,
+            modeFlags
+        );
+    }
+
+    /**
+     * Non-blocking completion poll for an in-flight double-buffered entity slab dispatch.
+     *
+     * @return {@code 1} if {@code CL_COMPLETE}, {@code 0} if still in flight, or {@code < 0} on OpenCL error
+     */
+    public static int pollEntitySlabComplete(final long queueHandle, final int bufIdx) {
+        if (queueHandle == 0L) {
+            return OpenClFailureCircuitBreaker.CL_INVALID_VALUE;
+        }
+        return nativePollEntitySlabComplete(queueHandle, bufIdx);
+    }
+
+    public static void destroyEntitySlabQueue(final long queueHandle) {
+        if (queueHandle != 0L && isAvailable()) {
+            nativeDestroyEntitySlabQueue(queueHandle);
+        }
+    }
+
+    private static native long nativeCreateEntitySlabQueue(int deviceIndex, int maxInBytes, int maxCellsBytes, int maxOutBytes);
+
+    private static native int nativeSubmitEntitySlabAsync(
+        long queueHandle,
+        int bufIdx,
+        long clearKernelHandle,
+        long buildKernelHandle,
+        long evalKernelHandle,
+        ByteBuffer pinnedInDirectBuf,
+        int inBytes,
+        ByteBuffer pinnedOutDirectBuf,
+        int outBytes,
+        int cap,
+        int nEntities,
+        int nPlayers,
+        int nArchetypes,
+        int modeFlags
+    );
+
+    private static native int nativePollEntitySlabComplete(long queueHandle, int bufIdx);
+
+    private static native void nativeDestroyEntitySlabQueue(long queueHandle);
 
     private static native void nativeReleaseProgram(long handle);
 

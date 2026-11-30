@@ -97,6 +97,16 @@ public interface RegionMigrationHook {
         return null;
     }
 
+    /**
+     * Returns {@code true} when this shard recently handed {@code playerId} off to a peer shard
+     * and the origin disconnect path should suppress writing {@code playerdata}, {@code stats},
+     * and {@code advancements} so it cannot overwrite newer destination-shard state on shared
+     * storage ({@code goldleaf-ADR-034}, {@code S-004}).
+     */
+    default boolean shouldSuppressDisconnectSave(final UUID playerId) {
+        return false;
+    }
+
     static @Nullable RegionMigrationHook get() {
         return Holder.current;
     }

@@ -65,7 +65,9 @@ public final class GoldLeafNativeBridge {
         MethodHandle lcaUnpackFlatOrdinals,
         MethodHandle oreRasterizeVeinsBatch,
         MethodHandle lightComputeChunk,
-        MethodHandle lcaUnpackDeltaRoaring
+        MethodHandle lcaUnpackDeltaRoaring,
+        MethodHandle entitySlabEvalK1K2K3,
+        MethodHandle entityK4MlpEvalBatch
     ) {
     }
 
@@ -437,6 +439,89 @@ public final class GoldLeafNativeBridge {
         }
     }
 
+    public static int entitySlabEvalK1K2K3(
+        final MemorySegment inBuf,
+        final MemorySegment outBuf,
+        final int cap,
+        final int nEntities,
+        final int nPlayers,
+        final int nArchetypes,
+        final int modeFlags
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inBuf == null || outBuf == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.entitySlabEvalK1K2K3().invokeExact(
+                inBuf,
+                outBuf,
+                cap,
+                nEntities,
+                nPlayers,
+                nArchetypes,
+                modeFlags
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_slab_eval_k1k2k3 downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int entityK4MlpEvalBatch(
+        final MemorySegment xIn,
+        final MemorySegment w1,
+        final MemorySegment b1,
+        final MemorySegment w2,
+        final MemorySegment b2,
+        final MemorySegment w3,
+        final MemorySegment b3,
+        final MemorySegment outLogits,
+        final MemorySegment outPacked,
+        final int n,
+        final int dIn,
+        final int h1,
+        final int h2,
+        final int dOut,
+        final int m1,
+        final int sh1,
+        final int m2,
+        final int sh2
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || xIn == null || w1 == null || b1 == null || w2 == null || b2 == null
+            || w3 == null || b3 == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            final MemorySegment outLogitsArg = outLogits != null ? outLogits : MemorySegment.NULL;
+            final MemorySegment outPackedArg = outPacked != null ? outPacked : MemorySegment.NULL;
+            return (int) h.entityK4MlpEvalBatch().invokeExact(
+                xIn,
+                w1,
+                b1,
+                w2,
+                b2,
+                w3,
+                b3,
+                outLogitsArg,
+                outPackedArg,
+                n,
+                dIn,
+                h1,
+                h2,
+                dOut,
+                m1,
+                sh1,
+                m2,
+                sh2
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_k4_mlp_eval_batch downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
     public static long[] threadLocalLong1() {
         return MASK_SCRATCH.get().outLong1;
     }
@@ -597,6 +682,36 @@ public final class GoldLeafNativeBridge {
                 ),
                 true, criticalHeap
             );
+            // Non-critical FFM downcall: region entity slab K1+K2+K3 evaluation on off-heap pinned buffers.
+            final MethodHandle entitySlabEvalFn = bindRequired(
+                linker, lookup, "gl_entity_slab_eval_k1k2k3",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
+            // Non-critical FFM downcall: Tier-2 Hybrid K4 INT8 MLP single/batch evaluator.
+            final MethodHandle entityK4MlpFn = bindRequired(
+                linker, lookup, "gl_entity_k4_mlp_eval_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
 
             final int detectedIsa = (int) activeIsaFn.invokeExact();
             LOGGER.info(
@@ -605,7 +720,8 @@ public final class GoldLeafNativeBridge {
             );
             return new Handles(
                 abi, activeIsaFn, setIsaFn, octreeFn, mode1Fn, mode2Fn,
-                lcaEncFn, lcaUnpackFn, oreRasterFn, lightComputeFn, lcaDeltaRoaringFn
+                lcaEncFn, lcaUnpackFn, oreRasterFn, lightComputeFn, lcaDeltaRoaringFn,
+                entitySlabEvalFn, entityK4MlpFn
             );
         } catch (final Throwable t) {
             warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);

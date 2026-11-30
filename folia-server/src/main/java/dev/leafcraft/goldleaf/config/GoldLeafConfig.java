@@ -55,6 +55,10 @@ public final class GoldLeafConfig {
     @Comment("Layer 1 worldgen acceleration SPI, section-batched doFill, wave coalescer, and worker pacing (ADR-004).")
     public Worldgen worldgen = new Worldgen();
 
+    @Setting("entities")
+    @Comment("Entity simulation acceleration, fast pathfinding, and overload protection settings.")
+    public Entities entities = new Entities();
+
     @Setting("protocols")
     @Comment("Opt-in region-safe technical client protocol SPI settings (all protocols default false; ADR-010).")
     public Protocols protocols = new Protocols();
@@ -114,6 +118,10 @@ public final class GoldLeafConfig {
         @Comment("Cooldown/lock window in milliseconds per player during cross-shard handoff to prevent duplicate switches or container dupes (must be >= 100).")
         public long handoffCooldownMs = 1_500L;
 
+        @Setting("handoff-hysteresis-blocks")
+        @Comment("Minimum distance in blocks a player must travel past a shard seam into a remotely leased section before triggering handoff (0 disables, range [0, 128], default 32 = 2 chunks).")
+        public int handoffHysteresisBlocks = 32;
+
         @Setting("enforce-single-owner-containers")
         @Comment("Blocks container opens targeting remotely leased sections or while a player handoff is in flight.")
         public boolean enforceSingleOwnerContainers = true;
@@ -129,6 +137,34 @@ public final class GoldLeafConfig {
         @Setting("storage")
         @Comment("Disaggregated sharded storage settings: lease-gated .lca writes, async cold origin store, LRU local NVMe eviction, and inline player-state handoff (goldleaf-ADR-034).")
         public Storage storage = new Storage();
+
+        @Setting("visibility")
+        @Comment("Cross-shard resident replica ServerPlayer visibility, tab-list sync, and promote/demote-in-place settings.")
+        public Visibility visibility = new Visibility();
+
+        @ConfigSerializable
+        public static final class Visibility {
+
+            @Setting("enabled")
+            @Comment("Enables cross-shard resident replica ServerPlayer visibility and promote/demote-in-place handoffs when sharding is enabled (default true).")
+            public boolean enabled = true;
+
+            @Setting("view-distance-blocks")
+            @Comment("Maximum horizontal distance in blocks at which a remote player is materialized as a resident replica ServerPlayer near local viewers ([16, 512], default 128).")
+            public int viewDistanceBlocks = 128;
+
+            @Setting("max-visible-shadow-players")
+            @Comment("Maximum concurrent resident replica ServerPlayer entities materialized per shard ([0, 256], default 40).")
+            public int maxVisibleShadowPlayers = 40;
+
+            @Setting("sync-tab-list")
+            @Comment("Synchronizes remote players into local clients' tab-list across shards (default true).")
+            public boolean syncTabList = true;
+
+            @Setting("broadcast-interval-ms")
+            @Comment("Off-tick interval in milliseconds for batched 0x1C player kinematic broadcasts ([50, 1000], default 100).")
+            public int broadcastIntervalMs = 100;
+        }
 
         @ConfigSerializable
         public static final class Storage {
@@ -156,6 +192,18 @@ public final class GoldLeafConfig {
             @Setting("shared-playerdata-dir")
             @Comment("Optional shared POSIX/NFS directory for authoritative playerdata/<uuid>.dat across shards (blank uses each server's local world/playerdata).")
             public String sharedPlayerdataDir = "";
+
+            @Setting("cold-upload-max-mbps")
+            @Comment("Maximum off-tick bandwidth in Mbps for uploading dirty .lca regions to the cold store (0 = unlimited, default 240 Mbps / 30 MB/s; S-005).")
+            public int coldUploadMaxMbps = 240;
+
+            @Setting("overlap-ring-regions")
+            @Comment("Number of 32x32 .lca region rings around active remote leases or live subscriptions pinned on local NVMe against LRU eviction (0..4, default 1).")
+            public int overlapRingRegions = 1;
+
+            @Setting("peer-delta-sync-enabled")
+            @Comment("When true, prefers peer-to-peer chunk-hash manifest delta sync (0x19/0x1A) before falling back to cold-store region fetches (default true).")
+            public boolean peerDeltaSyncEnabled = true;
         }
     }
 
@@ -480,6 +528,10 @@ public final class GoldLeafConfig {
         @Setting("lca-hot-promote-dirty-threshold")
         @Comment("Unique dirty voxels per section before promoting that individual section to native mutable SimpleBitStorage (0 disables; ADR-005 Stage 4).")
         public int lcaHotPromoteDirtyThreshold = 64;
+
+        @Setting("lca-hot-promote-read-threshold")
+        @Comment("Delta-Roaring voxel reads on a cold section before promoting that individual section to native SimpleBitStorage (0 disables; automatically 0 when -Xmx < 1 GiB).")
+        public int lcaHotPromoteReadThreshold = 2048;
 
         @Setting("lca-compact-quiet-window-ticks")
         @Comment("Quiet ticks required before off-tick compaction demotes a dirty/HOT_MUTABLE section back to COLD_LCA (ADR-005 Stage 4).")
@@ -867,6 +919,94 @@ public final class GoldLeafConfig {
             @Setting("tracker-broadphase-min-pairs")
             @Comment("Minimum entity-player pairs per region before GPU broad-phase activates (>= 1, default 10000).")
             public int trackerBroadphaseMinPairs = 10000;
+        }
+    }
+
+    @ConfigSerializable
+    public static final class Entities {
+
+        @Setting("gpu-acceleration")
+        @Comment("Offloads exact entity pushing, despawn distance, and mob AI checks to your GPU (or native CPU SIMD if no GPU is present). 100% vanilla behavior and farm-safe (default false).")
+        public boolean gpuAcceleration = false;
+
+        @Setting("fast-pathfinding")
+        @Comment("Uses a lightweight built-in neural pathfinder with automatic vanilla A* fallback when mobs get stuck. Near-vanilla; cuts pathfinding CPU heavily. Options: 'off', 'under-load', 'always' (default 'off').")
+        public String fastPathfinding = "off";
+
+        @Setting("protect-mob-farms")
+        @Comment("Keeps villagers in farms/trading halls, bartering piglins, fleeing hoglins, and mobs in minecarts/boats on exact vanilla AI and pathfinding (default true).")
+        public boolean protectMobFarms = true;
+
+        @Setting("throttle-distant-ai-under-load")
+        @Comment("Slows AI tick rate for distant, non-farm mobs only when a region falls behind (MSPT > throttle-enter-mspt). Never throttles mobs when TPS is healthy (default false).")
+        public boolean throttleDistantAiUnderLoad = false;
+
+        @Setting("cache-unreachable-villager-pois")
+        @Comment("Prevents crowds of villagers from repeatedly pathfinding to the same unreachable bed or workstation. 100% farm-safe; bypasses beds/workstations within 6 blocks (default true).")
+        public boolean cacheUnreachableVillagerPois = true;
+
+        @Setting("advanced")
+        @Comment("Optional power-user tuning for entity acceleration, fast pathfinding, and overload throttling.")
+        public Advanced advanced = new Advanced();
+
+        @ConfigSerializable
+        public static final class Advanced {
+
+            @Setting("backend")
+            @Comment("Compute backend for entity acceleration: 'auto' (GPU with native CPU fallback), 'gpu', or 'cpu' (default 'auto').")
+            public String backend = "auto";
+
+            @Setting("min-entities")
+            @Comment("Minimum active entities in a region before entity acceleration dispatches (>= 1, default 256).")
+            public int minEntities = 256;
+
+            @Setting("max-entities-per-region")
+            @Comment("Maximum accelerated entity slots per region ([256, 65536], default 16384).")
+            public int maxEntitiesPerRegion = 16384;
+
+            @Setting("fast-path-enter-mspt")
+            @Comment("Region MSPT threshold to activate fast pathfinding when fast-pathfinding is 'under-load' ([1.0, 200.0], default 35.0).")
+            public double fastPathEnterMspt = 35.0D;
+
+            @Setting("fast-path-exit-mspt")
+            @Comment("Region MSPT threshold to return to vanilla pathfinding after load subsides (< fast-path-enter-mspt, [0.5, 199.0], default 30.0).")
+            public double fastPathExitMspt = 30.0D;
+
+            @Setting("fast-path-max-steps")
+            @Comment("Maximum validated steps emitted per fast-pathfinding call ([1, 32], default 12).")
+            public int fastPathMaxSteps = 12;
+
+            @Setting("fast-path-retry-cooldown-ticks")
+            @Comment("Ticks to stay on vanilla A* after a mob stalls against a wall ([10, 400], default 80).")
+            public int fastPathRetryCooldownTicks = 80;
+
+            @Setting("fast-path-weights-file")
+            @Comment("Optional external pathfinding weight file; leave empty to use the built-in weights.")
+            public String fastPathWeightsFile = "";
+
+            @Setting("throttle-enter-mspt")
+            @Comment("Region MSPT threshold to start throttling distant non-farm mob AI ([1.0, 200.0], default 42.0).")
+            public double throttleEnterMspt = 42.0D;
+
+            @Setting("throttle-exit-mspt")
+            @Comment("Region MSPT threshold to stop throttling distant mob AI (< throttle-enter-mspt, [0.5, 199.0], default 36.0).")
+            public double throttleExitMspt = 36.0D;
+
+            @Setting("throttle-emergency-mspt")
+            @Comment("Region MSPT emergency threshold allowing close-range non-farm throttling (>= throttle-enter-mspt, [2.0, 250.0], default 48.0).")
+            public double throttleEmergencyMspt = 48.0D;
+
+            @Setting("throttle-start-distance")
+            @Comment("Minimum distance in blocks from the nearest player before a non-farm mob can be throttled ([0, 128], default 16).")
+            public int throttleStartDistance = 16;
+
+            @Setting("throttle-max-interval")
+            @Comment("Maximum AI tick interval for distant non-farm mobs under load ([2, 20], default 8).")
+            public int throttleMaxInterval = 8;
+
+            @Setting("unreachable-poi-cache-ttl-ticks")
+            @Comment("How long (in ticks) to remember an unreachable distant villager bed/workstation ([20, 400], default 80 = 4s).")
+            public int unreachablePoiCacheTtlTicks = 80;
         }
     }
 
@@ -1665,6 +1805,127 @@ public final class GoldLeafConfig {
                     + this.compute.arbiter.trackerBroadphaseMinPairs
             );
         }
+        if (this.entities == null) {
+            this.entities = new Entities();
+        }
+        if (this.entities.advanced == null) {
+            this.entities.advanced = new Entities.Advanced();
+        }
+        if (this.entities.fastPathfinding == null) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.fast-pathfinding must not be null (expected 'off', 'under-load', or 'always')"
+            );
+        }
+        final String normalizedFastPath = this.entities.fastPathfinding.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"off".equals(normalizedFastPath)
+            && !"under-load".equals(normalizedFastPath)
+            && !"always".equals(normalizedFastPath)) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.fast-pathfinding must be 'off', 'under-load', or 'always', got '"
+                    + this.entities.fastPathfinding + "'"
+            );
+        }
+        this.entities.fastPathfinding = normalizedFastPath;
+        final Entities.Advanced entAdv = this.entities.advanced;
+        if (entAdv.minEntities < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.min-entities must be >= 1, got " + entAdv.minEntities
+            );
+        }
+        if (entAdv.maxEntitiesPerRegion < 256 || entAdv.maxEntitiesPerRegion > 65536) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.max-entities-per-region must be in [256, 65536], got "
+                    + entAdv.maxEntitiesPerRegion
+            );
+        }
+        if (entAdv.backend == null) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.backend must not be null (expected 'auto', 'gpu', or 'cpu')"
+            );
+        }
+        final String normalizedEntityBackend = entAdv.backend.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"auto".equals(normalizedEntityBackend)
+            && !"gpu".equals(normalizedEntityBackend)
+            && !"cpu".equals(normalizedEntityBackend)) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.backend must be 'auto', 'gpu', or 'cpu', got '"
+                    + entAdv.backend + "'"
+            );
+        }
+        entAdv.backend = normalizedEntityBackend;
+        if (!Double.isFinite(entAdv.fastPathEnterMspt)
+            || entAdv.fastPathEnterMspt < 1.0D
+            || entAdv.fastPathEnterMspt > 200.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.fast-path-enter-mspt must be in [1.0, 200.0], got "
+                    + entAdv.fastPathEnterMspt
+            );
+        }
+        if (!Double.isFinite(entAdv.fastPathExitMspt)
+            || entAdv.fastPathExitMspt < 0.5D
+            || entAdv.fastPathExitMspt >= entAdv.fastPathEnterMspt) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.fast-path-exit-mspt must be in [0.5, fast-path-enter-mspt), got "
+                    + entAdv.fastPathExitMspt
+            );
+        }
+        if (entAdv.fastPathMaxSteps < 1 || entAdv.fastPathMaxSteps > 32) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.fast-path-max-steps must be in [1, 32], got "
+                    + entAdv.fastPathMaxSteps
+            );
+        }
+        if (entAdv.fastPathRetryCooldownTicks < 10 || entAdv.fastPathRetryCooldownTicks > 400) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.fast-path-retry-cooldown-ticks must be in [10, 400], got "
+                    + entAdv.fastPathRetryCooldownTicks
+            );
+        }
+        if (entAdv.fastPathWeightsFile == null) {
+            entAdv.fastPathWeightsFile = "";
+        }
+        if (!Double.isFinite(entAdv.throttleEnterMspt)
+            || entAdv.throttleEnterMspt < 1.0D
+            || entAdv.throttleEnterMspt > 200.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.throttle-enter-mspt must be in [1.0, 200.0], got "
+                    + entAdv.throttleEnterMspt
+            );
+        }
+        if (!Double.isFinite(entAdv.throttleExitMspt)
+            || entAdv.throttleExitMspt < 0.5D
+            || entAdv.throttleExitMspt >= entAdv.throttleEnterMspt) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.throttle-exit-mspt must be in [0.5, throttle-enter-mspt), got "
+                    + entAdv.throttleExitMspt
+            );
+        }
+        if (!Double.isFinite(entAdv.throttleEmergencyMspt)
+            || entAdv.throttleEmergencyMspt < entAdv.throttleEnterMspt
+            || entAdv.throttleEmergencyMspt > 250.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.throttle-emergency-mspt must be in [throttle-enter-mspt, 250.0], got "
+                    + entAdv.throttleEmergencyMspt
+            );
+        }
+        if (entAdv.throttleStartDistance < 0 || entAdv.throttleStartDistance > 128) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.throttle-start-distance must be in [0, 128], got "
+                    + entAdv.throttleStartDistance
+            );
+        }
+        if (entAdv.throttleMaxInterval < 2 || entAdv.throttleMaxInterval > 20) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.throttle-max-interval must be in [2, 20], got "
+                    + entAdv.throttleMaxInterval
+            );
+        }
+        if (entAdv.unreachablePoiCacheTtlTicks < 20 || entAdv.unreachablePoiCacheTtlTicks > 400) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.unreachable-poi-cache-ttl-ticks must be in [20, 400], got "
+                    + entAdv.unreachablePoiCacheTtlTicks
+            );
+        }
         if (this.nativeAccel.offheapSlabMaxMb < 4 || this.nativeAccel.offheapSlabMaxMb > 512) {
             throw new ConfigurateException(
                 "goldleaf.yml native-accel.offheap-slab-max-mb must be in [4, 512], got "
@@ -1693,6 +1954,12 @@ public final class GoldLeafConfig {
         if (this.sharding.handoffCooldownMs < 100L) {
             throw new ConfigurateException(
                 "goldleaf.yml sharding.handoff-cooldown-ms must be >= 100, got " + this.sharding.handoffCooldownMs
+            );
+        }
+        if (this.sharding.handoffHysteresisBlocks < 0 || this.sharding.handoffHysteresisBlocks > 128) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.handoff-hysteresis-blocks must be in [0, 128], got "
+                    + this.sharding.handoffHysteresisBlocks
             );
         }
         if (this.sharding.peers == null) {
@@ -1728,6 +1995,39 @@ public final class GoldLeafConfig {
         }
         if (this.sharding.storage.sharedPlayerdataDir == null) {
             this.sharding.storage.sharedPlayerdataDir = "";
+        }
+        if (this.sharding.storage.coldUploadMaxMbps < 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.cold-upload-max-mbps must be >= 0, got "
+                    + this.sharding.storage.coldUploadMaxMbps
+            );
+        }
+        if (this.sharding.storage.overlapRingRegions < 0 || this.sharding.storage.overlapRingRegions > 4) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.overlap-ring-regions must be in [0, 4], got "
+                    + this.sharding.storage.overlapRingRegions
+            );
+        }
+        if (this.sharding.visibility == null) {
+            this.sharding.visibility = new Sharding.Visibility();
+        }
+        if (this.sharding.visibility.viewDistanceBlocks < 16 || this.sharding.visibility.viewDistanceBlocks > 512) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.visibility.view-distance-blocks must be in [16, 512], got "
+                    + this.sharding.visibility.viewDistanceBlocks
+            );
+        }
+        if (this.sharding.visibility.maxVisibleShadowPlayers < 0 || this.sharding.visibility.maxVisibleShadowPlayers > 256) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.visibility.max-visible-shadow-players must be in [0, 256], got "
+                    + this.sharding.visibility.maxVisibleShadowPlayers
+            );
+        }
+        if (this.sharding.visibility.broadcastIntervalMs < 50 || this.sharding.visibility.broadcastIntervalMs > 1_000) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.visibility.broadcast-interval-ms must be in [50, 1000], got "
+                    + this.sharding.visibility.broadcastIntervalMs
+            );
         }
         this.configVersion = CURRENT_VERSION;
     }

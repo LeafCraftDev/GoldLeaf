@@ -314,12 +314,15 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     private final boolean allPaletteTransparentNonEmitting;
     private final boolean anyPaletteLightEmitting;
     private final int hotPromoteDirtyThreshold;
+    private final int hotPromoteReadThreshold;
     private final IntFunction<BlockState> stateById;
     private final ToIntFunction<BlockState> idByState;
     private final @Nullable String worldId;
 
     private volatile @Nullable DirtyOverlay dirtyOverlay;
     private volatile @Nullable LcaDeltaRoaringReadIndex readIndex;
+    private int deltaRoaringReadHits;
+    private boolean hotReadPromoteReady;
 
     private GoldLeafOffHeapModeABlockSectionBacking(
         final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
@@ -422,6 +425,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         this.allPaletteTransparentNonEmitting = allTransparent;
         this.anyPaletteLightEmitting = anyEmitter;
         this.hotPromoteDirtyThreshold = Math.max(0, hotPromoteDirtyThreshold);
+        this.hotPromoteReadThreshold = resolveConfiguredHotPromoteReadThreshold();
         this.stateById = Objects.requireNonNull(stateById, "stateById");
         this.idByState = Objects.requireNonNull(idByState, "idByState");
         this.worldId = worldId;
@@ -722,6 +726,19 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             return Math.max(0, cfg.storage.lcaHotPromoteDirtyThreshold);
         }
         return 64;
+    }
+
+    public static int resolveHotPromoteReadThresholdForConfig(final int configuredThreshold, final long maxHeapBytes) {
+        if (configuredThreshold <= 0 || maxHeapBytes < (1024L * 1024L * 1024L)) {
+            return 0;
+        }
+        return configuredThreshold;
+    }
+
+    private static int resolveConfiguredHotPromoteReadThreshold() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        final int configured = (cfg != null && cfg.storage != null) ? cfg.storage.lcaHotPromoteReadThreshold : 2048;
+        return resolveHotPromoteReadThresholdForConfig(configured, Runtime.getRuntime().maxMemory());
     }
 
     public GoldLeafActivePinnedArena.@Nullable ActiveSlab activeSlab() {
@@ -1463,6 +1480,11 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     @Override
+    public boolean shouldPromoteOnHotRead() {
+        return this.hotReadPromoteReady;
+    }
+
+    @Override
     public boolean tryDemoteCleanToCold() {
         return false;
     }
@@ -1517,6 +1539,13 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         final int activeIdx = mapYzxToActiveCurveIdx(pos12);
         if (activeIdx < 0) {
             return 0;
+        }
+        final int readThresh = this.hotPromoteReadThreshold;
+        if (readThresh > 0 && !this.hotReadPromoteReady) {
+            final int hits = ++this.deltaRoaringReadHits;
+            if (hits >= readThresh) {
+                this.hotReadPromoteReady = true;
+            }
         }
         final SlabSliceView view = this.sliceView;
         LcaDeltaRoaringReadIndex idx = this.readIndex;

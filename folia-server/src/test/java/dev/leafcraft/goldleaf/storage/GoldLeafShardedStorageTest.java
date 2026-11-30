@@ -19,6 +19,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -331,6 +334,221 @@ class GoldLeafShardedStorageTest {
             """
         );
         assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(badYaml));
+
+        final Path badMbpsYaml = tempDir.resolve("bad-mbps-goldleaf.yml");
+        Files.writeString(
+            badMbpsYaml,
+            """
+            config-version: 1
+            sharding:
+              storage:
+                cold-upload-max-mbps: -10
+            """
+        );
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(badMbpsYaml));
+
+        final Path badRingYaml = tempDir.resolve("bad-ring-goldleaf.yml");
+        Files.writeString(
+            badRingYaml,
+            """
+            config-version: 1
+            sharding:
+              storage:
+                overlap-ring-regions: 9
+            """
+        );
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(badRingYaml));
+    }
+
+    @Test
+    void overlapRingPinningPeerFirstHydrationAndTokenBucketUploadPacing(@TempDir final Path tempDir) throws Exception {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        cfg.sharding = new GoldLeafConfig.Sharding();
+        cfg.sharding.enabled = true;
+        cfg.sharding.nodeId = "shard-a";
+
+        final GoldLeafShardLeaseTable leaseTable = new GoldLeafShardLeaseTable("shard-a");
+        // Region (2, 0) covers sections x=[4..5], z=[0..1] -> remotely leased to shard-b
+        leaseTable.tryAcquireLease(LcaResidencyManager.DEFAULT_WORLD_ID, 4, 0, "shard-b", 0L, 60_000L);
+        RegionShardFence.register(leaseTable);
+
+        final Path coldDir = tempDir.resolve("cold");
+        final Path regionDir = tempDir.resolve("shard-a-world").resolve("region");
+        Files.createDirectories(regionDir);
+
+        final AtomicLong nanoClock = new AtomicLong(1_000_000_000L);
+        try (
+            FileSystemColdRegionBlobStore coldStore = new FileSystemColdRegionBlobStore(coldDir);
+            ShardedColdStorageCoordinator coordinator = new ShardedColdStorageCoordinator(
+                coldStore,
+                leaseTable,
+                1L, // 1 byte cap so eligible unpinned regions evict immediately
+                60,
+                false,
+                1, // 1 Mbps = 125_000 bytes/sec burst
+                1, // 1-region overlap ring
+                true,
+                null,
+                nanoClock::get
+            )
+        ) {
+            ShardedColdStorageCoordinator.setActive(coordinator);
+
+            // Region (1, 0) is adjacent (distance 1) to remote-leased region (2, 0) -> pinned!
+            // Region (-5, 0) is far from any remote lease -> eligible for eviction once closed & uploaded
+            assertTrue(coordinator.isPinnedOverlapRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 1, 0));
+            assertFalse(coordinator.isPinnedOverlapRegion(LcaResidencyManager.DEFAULT_WORLD_ID, -5, 0));
+
+            final Path pinnedPath = regionDir.resolve("r.1.0.lca");
+            final Path coldEvictPath = regionDir.resolve("r.-5.0.lca");
+            try (LcaRegionStorageProvider provider = LcaRegionStorageProvider.open(
+                regionDir,
+                cfg.storage,
+                LcaResidencyManager.DEFAULT_WORLD_ID
+            )) {
+                provider.write(32, 0, minimalChunkTag(32, 0)); // region (1, 0)
+                provider.write(-160, 0, minimalChunkTag(-160, 0)); // region (-5, 0)
+
+                // Overlap delta apply writes locally without marking dirty for cold-store upload (S-004)
+                provider.applyInboundOverlapChunkDelta(64, 0, minimalChunkTag(64, 0)); // region (2, 0)
+                assertEquals(1L, provider.overlapDeltasApplied());
+            }
+
+            // First flush uploads both small regions (well within 125KB burst)
+            assertEquals(2, coordinator.flushDirtyRegions());
+            assertFalse(coldStore.hasRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 2, 0),
+                "Overlap delta apply must never upload remotely leased region to cold store");
+
+            // Eviction must evict far region (-5, 0) while keeping pinned overlap region (1, 0)
+            assertEquals(1, coordinator.evictColdLocalRegionsIfNeeded());
+            assertTrue(Files.isRegularFile(pinnedPath), "1-region overlap ring .lca must be pinned against LRU eviction");
+            assertFalse(Files.exists(coldEvictPath), "Non-adjacent cold region must be evicted");
+            assertTrue(coordinator.overlapPinEvictionsSkipped() >= 1L);
+
+            // Peer-first hydration satisfies missing region (10, 0) without touching ColdRegionBlobStore
+            final Path peerHydratedPath = regionDir.resolve("r.10.0.lca");
+            coordinator.setPeerRegionHydrator((worldId, cat, rx, rz, localPath) -> {
+                Files.write(localPath, new byte[]{1, 2, 3, 4});
+                return true;
+            });
+            assertTrue(coordinator.hydrateIfMissingLocally(
+                LcaResidencyManager.DEFAULT_WORLD_ID, "region", 10, 0, peerHydratedPath, null
+            ));
+            assertEquals(1L, coordinator.peerHydrations());
+            assertEquals(0L, coordinator.coldHydrations());
+
+            // Token-bucket bandwidth cap throttles burst > 125 KB/s until clock advances
+            final Path big1 = regionDir.resolve("r.20.0.lca");
+            final Path big2 = regionDir.resolve("r.21.0.lca");
+            Files.write(big1, new byte[200_000]);
+            Files.write(big2, new byte[200_000]);
+            coordinator.markDirtyRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 20, 0, big1, null);
+            coordinator.markDirtyRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 21, 0, big2, null);
+
+            final int firstBatch = coordinator.flushDirtyRegions();
+            assertEquals(1, firstBatch, "Second 200KB upload must be throttled after burst exhaustion");
+            assertTrue(coordinator.coldUploadsThrottled() >= 1L);
+
+            // Advance nanoClock by 2 seconds -> refills 250KB -> remaining region uploads cleanly
+            nanoClock.addAndGet(2_000_000_000L);
+            assertEquals(1, coordinator.flushDirtyRegions());
+        }
+    }
+
+    @Test
+    void chunkHashLcaManifestSyncSkipsIdenticalChunksAndRejectsCorruptDeltas() throws Exception {
+        final AtomicLong clock = new AtomicLong(50_000L);
+        final AtomicReference<GoldLeafShardEngine> refA = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> refB = new AtomicReference<>();
+
+        final GoldLeafConfig.Sharding cfgA = new GoldLeafConfig.Sharding();
+        cfgA.enabled = true;
+        cfgA.nodeId = "shard-a";
+        final GoldLeafConfig.Sharding cfgB = new GoldLeafConfig.Sharding();
+        cfgB.enabled = true;
+        cfgB.nodeId = "shard-b";
+
+        final GoldLeafShardPeerTransport transportA = GoldLeafShardPeerTransport.createLoopback(
+            "shard-a",
+            Set.of("shard-b"),
+            (target, bytes) -> {
+                if ("shard-b".equals(target) && refB.get() != null) {
+                    refB.get().onInboundFrame("shard-a", bytes);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportB = GoldLeafShardPeerTransport.createLoopback(
+            "shard-b",
+            Set.of("shard-a"),
+            (target, bytes) -> {
+                if ("shard-a".equals(target) && refA.get() != null) {
+                    refA.get().onInboundFrame("shard-b", bytes);
+                }
+            }
+        );
+
+        try (
+            GoldLeafShardEngine engineA = new GoldLeafShardEngine(
+                cfgA, new GoldLeafShardLeaseTable("shard-a", clock::get), transportA, new LcaResidencyManager(64), clock::get
+            );
+            GoldLeafShardEngine engineB = new GoldLeafShardEngine(
+                cfgB, new GoldLeafShardLeaseTable("shard-b", clock::get), transportB, new LcaResidencyManager(64), clock::get
+            )
+        ) {
+            refA.set(engineA);
+            refB.set(engineB);
+
+            final byte[] chunk0 = new byte[]{10, 20, 30, 40};
+            final byte[] chunk1 = new byte[]{50, 60, 70, 80};
+            final byte[] chunk2Updated = new byte[]{99, 98, 97, 96};
+
+            // Owner shard-a holds 3 chunks in region (0, 0)
+            engineA.setLcaRegionChunkSource((worldId, cat, rx, rz) -> Map.of(
+                0, chunk0,
+                1, chunk1,
+                2, chunk2Updated
+            ));
+
+            final List<GoldLeafShardPeerTransport.LcaChunkDelta> receivedOnB = new ArrayList<>();
+            engineB.setLcaChunkDeltaListener(receivedOnB::add);
+
+            // Requester shard-b already has identical chunk 0 & chunk 1, but stale chunk 2
+            final Map<Integer, Long> localHashesOnB = Map.of(
+                0, GoldLeafShardPeerTransport.computeContentHash64(chunk0),
+                1, GoldLeafShardPeerTransport.computeContentHash64(chunk1),
+                2, GoldLeafShardPeerTransport.computeContentHash64(new byte[]{1, 1, 1, 1})
+            );
+            assertTrue(engineB.requestRegionManifestDeltaSync(
+                "shard-a", LcaResidencyManager.DEFAULT_WORLD_ID, "region", 0, 0, localHashesOnB
+            ));
+
+            // Identical chunks 0 & 1 transfer 0 B; only changed chunk 2 transfers via 0x1A
+            assertEquals(2L, engineA.lcaChunksSkippedIdentical());
+            assertEquals(1L, engineA.lcaChunkDeltasSent());
+            assertEquals(1L, engineB.lcaChunkDeltasReceived());
+            assertEquals(1, receivedOnB.size());
+            assertEquals(2, receivedOnB.get(0).chunkIndex());
+            assertArrayEquals(chunk2Updated, receivedOnB.get(0).chunkPayload());
+
+            // Corrupt CRC-32C on 0x1A delta must be rejected fail-closed (S-004)
+            final byte[] validDeltaFrame = GoldLeafShardPeerTransport.encodeLcaChunkDelta(
+                new GoldLeafShardPeerTransport.LcaChunkDelta(
+                    LcaResidencyManager.DEFAULT_WORLD_ID,
+                    "region",
+                    0,
+                    0,
+                    5,
+                    GoldLeafShardPeerTransport.computeContentHash64(chunk0),
+                    GoldLeafShardPeerTransport.computeCrc32c(chunk0),
+                    chunk0
+                )
+            );
+            validDeltaFrame[validDeltaFrame.length - 1] ^= 0x33;
+            final long rejectedBefore = engineB.malformedFramesRejected();
+            engineB.onInboundFrame("shard-a", validDeltaFrame);
+            assertEquals(rejectedBefore + 1L, engineB.malformedFramesRejected(), "Corrupt 0x1A delta must fail closed");
+            assertEquals(1, receivedOnB.size(), "Corrupt 0x1A delta must never reach listener");
+        }
     }
 
     private static CompoundTag minimalChunkTag(final int chunkX, final int chunkZ) {

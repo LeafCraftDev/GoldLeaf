@@ -102,6 +102,30 @@ public interface RegionShardFence {
         return null;
     }
 
+    /**
+     * Optional border-hysteresis gate invoked by {@code ServerPlayer#doTick} to decide whether a
+     * player at {@code (blockX, blockZ)} inside remote-leased section {@code (sectionX, sectionZ)}
+     * has penetrated past the configured seam deadband and should initiate cross-shard handoff.
+     *
+     * @param world       server level containing the section, if available
+     * @param sectionX    region-grid section X coordinate
+     * @param sectionZ    region-grid section Z coordinate
+     * @param blockX      player world X coordinate
+     * @param blockZ      player world Z coordinate
+     * @param regionShift chunk-to-section shift (typically 4, i.e., 256 blocks per section)
+     * @return {@code true} if handoff should trigger now; {@code false} if inside deadband or local
+     */
+    default boolean shouldTriggerHandoff(
+        final @Nullable ServerLevel world,
+        final int sectionX,
+        final int sectionZ,
+        final double blockX,
+        final double blockZ,
+        final int regionShift
+    ) {
+        return this.isRemoteLeasedSection(world, sectionX, sectionZ);
+    }
+
     static @Nullable RegionShardFence get() {
         return Holder.current;
     }

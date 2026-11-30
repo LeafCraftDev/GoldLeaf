@@ -65,8 +65,190 @@ public final class GoldLeafWorkloadArbiter {
         boolean massExplosionEnabled,
         int massExplosionMinBatch,
         boolean trackerBroadphaseEnabled,
-        int trackerBroadphaseMinPairs
+        int trackerBroadphaseMinPairs,
+        boolean entitySlabOffloadEnabled,
+        int entitySlabMinEntities,
+        int entitySlabMaxCapacity,
+        String entitySlabBackend,
+        boolean entityOverflowDabEnabled,
+        double entityOverflowEnterMspt,
+        double entityOverflowExitMspt,
+        double entityOverflowEmergencyMspt,
+        int entityOverflowStartDistance,
+        int entityOverflowMaxTickInterval,
+        boolean entityK4PathEnabled,
+        String entityK4Mode,
+        double entityK4EnterMspt,
+        double entityK4ExitMspt,
+        boolean entityK4FarmExempt,
+        int entityK4MaxHorizon,
+        int entityK4StuckCooldownTicks,
+        String entityK4WeightsPath
     ) {
+        public ArbiterPolicy(
+            final boolean enabled,
+            final long worldgenQuietWindowNanos,
+            final int steadyStateMaxVramSharePct,
+            final long maxTotalVramBytes,
+            final long p2MaxDispatchNanos,
+            final int maxConcurrentP2Dispatches,
+            final int pacerMaxLendPct,
+            final boolean autosaveLcaPackEnabled,
+            final int autosaveLcaPackMinSections,
+            final boolean antiXrayEnabled,
+            final int antiXrayMinSections,
+            final boolean dynamicLightEnabled,
+            final int dynamicLightMinChunks,
+            final boolean massExplosionEnabled,
+            final int massExplosionMinBatch,
+            final boolean trackerBroadphaseEnabled,
+            final int trackerBroadphaseMinPairs,
+            final boolean entitySlabOffloadEnabled,
+            final int entitySlabMinEntities,
+            final int entitySlabMaxCapacity,
+            final String entitySlabBackend,
+            final boolean entityOverflowDabEnabled,
+            final double entityOverflowEnterMspt,
+            final double entityOverflowExitMspt,
+            final double entityOverflowEmergencyMspt,
+            final int entityOverflowStartDistance,
+            final int entityOverflowMaxTickInterval
+        ) {
+            this(
+                enabled,
+                worldgenQuietWindowNanos,
+                steadyStateMaxVramSharePct,
+                maxTotalVramBytes,
+                p2MaxDispatchNanos,
+                maxConcurrentP2Dispatches,
+                pacerMaxLendPct,
+                autosaveLcaPackEnabled,
+                autosaveLcaPackMinSections,
+                antiXrayEnabled,
+                antiXrayMinSections,
+                dynamicLightEnabled,
+                dynamicLightMinChunks,
+                massExplosionEnabled,
+                massExplosionMinBatch,
+                trackerBroadphaseEnabled,
+                trackerBroadphaseMinPairs,
+                entitySlabOffloadEnabled,
+                entitySlabMinEntities,
+                entitySlabMaxCapacity,
+                entitySlabBackend,
+                entityOverflowDabEnabled,
+                entityOverflowEnterMspt,
+                entityOverflowExitMspt,
+                entityOverflowEmergencyMspt,
+                entityOverflowStartDistance,
+                entityOverflowMaxTickInterval,
+                false,
+                "overflow",
+                35.0D,
+                30.0D,
+                true,
+                4,
+                40,
+                ""
+            );
+        }
+        public ArbiterPolicy(
+            final boolean enabled,
+            final long worldgenQuietWindowNanos,
+            final int steadyStateMaxVramSharePct,
+            final long maxTotalVramBytes,
+            final long p2MaxDispatchNanos,
+            final int maxConcurrentP2Dispatches,
+            final int pacerMaxLendPct,
+            final boolean autosaveLcaPackEnabled,
+            final int autosaveLcaPackMinSections,
+            final boolean antiXrayEnabled,
+            final int antiXrayMinSections,
+            final boolean dynamicLightEnabled,
+            final int dynamicLightMinChunks,
+            final boolean massExplosionEnabled,
+            final int massExplosionMinBatch,
+            final boolean trackerBroadphaseEnabled,
+            final int trackerBroadphaseMinPairs,
+            final boolean entitySlabOffloadEnabled,
+            final int entitySlabMinEntities,
+            final int entitySlabMaxCapacity,
+            final String entitySlabBackend
+        ) {
+            this(
+                enabled,
+                worldgenQuietWindowNanos,
+                steadyStateMaxVramSharePct,
+                maxTotalVramBytes,
+                p2MaxDispatchNanos,
+                maxConcurrentP2Dispatches,
+                pacerMaxLendPct,
+                autosaveLcaPackEnabled,
+                autosaveLcaPackMinSections,
+                antiXrayEnabled,
+                antiXrayMinSections,
+                dynamicLightEnabled,
+                dynamicLightMinChunks,
+                massExplosionEnabled,
+                massExplosionMinBatch,
+                trackerBroadphaseEnabled,
+                trackerBroadphaseMinPairs,
+                entitySlabOffloadEnabled,
+                entitySlabMinEntities,
+                entitySlabMaxCapacity,
+                entitySlabBackend,
+                false,
+                42.0D,
+                36.0D,
+                48.0D,
+                16,
+                8
+            );
+        }
+        public ArbiterPolicy(
+            final boolean enabled,
+            final long worldgenQuietWindowNanos,
+            final int steadyStateMaxVramSharePct,
+            final long maxTotalVramBytes,
+            final long p2MaxDispatchNanos,
+            final int maxConcurrentP2Dispatches,
+            final int pacerMaxLendPct,
+            final boolean autosaveLcaPackEnabled,
+            final int autosaveLcaPackMinSections,
+            final boolean antiXrayEnabled,
+            final int antiXrayMinSections,
+            final boolean dynamicLightEnabled,
+            final int dynamicLightMinChunks,
+            final boolean massExplosionEnabled,
+            final int massExplosionMinBatch,
+            final boolean trackerBroadphaseEnabled,
+            final int trackerBroadphaseMinPairs
+        ) {
+            this(
+                enabled,
+                worldgenQuietWindowNanos,
+                steadyStateMaxVramSharePct,
+                maxTotalVramBytes,
+                p2MaxDispatchNanos,
+                maxConcurrentP2Dispatches,
+                pacerMaxLendPct,
+                autosaveLcaPackEnabled,
+                autosaveLcaPackMinSections,
+                antiXrayEnabled,
+                antiXrayMinSections,
+                dynamicLightEnabled,
+                dynamicLightMinChunks,
+                massExplosionEnabled,
+                massExplosionMinBatch,
+                trackerBroadphaseEnabled,
+                trackerBroadphaseMinPairs,
+                false,
+                256,
+                16384,
+                "auto"
+            );
+        }
+
         public ArbiterPolicy {
             if (worldgenQuietWindowNanos < TimeUnit.MILLISECONDS.toNanos(50L)) {
                 throw new IllegalArgumentException("worldgenQuietWindowNanos must be >= 50 ms");
@@ -87,18 +269,102 @@ public final class GoldLeafWorkloadArbiter {
             if (pacerMaxLendPct < 0 || pacerMaxLendPct > 80) {
                 throw new IllegalArgumentException("pacerMaxLendPct must be in [0, 80]");
             }
+            if (entitySlabMinEntities < 1) {
+                throw new IllegalArgumentException("entitySlabMinEntities must be >= 1");
+            }
+            if (entitySlabMaxCapacity < 256 || entitySlabMaxCapacity > 65536) {
+                throw new IllegalArgumentException("entitySlabMaxCapacity must be in [256, 65536]");
+            }
+            entitySlabBackend = entitySlabBackend == null ? "auto" : entitySlabBackend.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!Double.isFinite(entityOverflowEnterMspt) || entityOverflowEnterMspt < 1.0D || entityOverflowEnterMspt > 200.0D) {
+                throw new IllegalArgumentException("entityOverflowEnterMspt must be in [1.0, 200.0]");
+            }
+            if (!Double.isFinite(entityOverflowExitMspt) || entityOverflowExitMspt < 0.5D || entityOverflowExitMspt >= entityOverflowEnterMspt) {
+                throw new IllegalArgumentException("entityOverflowExitMspt must be in [0.5, entityOverflowEnterMspt)");
+            }
+            if (!Double.isFinite(entityOverflowEmergencyMspt) || entityOverflowEmergencyMspt < entityOverflowEnterMspt || entityOverflowEmergencyMspt > 250.0D) {
+                throw new IllegalArgumentException("entityOverflowEmergencyMspt must be in [entityOverflowEnterMspt, 250.0]");
+            }
+            if (entityOverflowStartDistance < 0 || entityOverflowStartDistance > 128) {
+                throw new IllegalArgumentException("entityOverflowStartDistance must be in [0, 128]");
+            }
+            if (entityOverflowMaxTickInterval < 2 || entityOverflowMaxTickInterval > 20) {
+                throw new IllegalArgumentException("entityOverflowMaxTickInterval must be in [2, 20]");
+            }
+            entityK4Mode = entityK4Mode == null ? "overflow" : entityK4Mode.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!"overflow".equals(entityK4Mode) && !"always".equals(entityK4Mode)) {
+                entityK4Mode = "overflow";
+            }
+            if (!Double.isFinite(entityK4EnterMspt) || entityK4EnterMspt < 1.0D || entityK4EnterMspt > 200.0D) {
+                throw new IllegalArgumentException("entityK4EnterMspt must be in [1.0, 200.0]");
+            }
+            if (!Double.isFinite(entityK4ExitMspt) || entityK4ExitMspt < 0.5D || entityK4ExitMspt >= entityK4EnterMspt) {
+                throw new IllegalArgumentException("entityK4ExitMspt must be in [0.5, entityK4EnterMspt)");
+            }
+            if (entityK4MaxHorizon < 1 || entityK4MaxHorizon > 32) {
+                throw new IllegalArgumentException("entityK4MaxHorizon must be in [1, 32]");
+            }
+            if (entityK4StuckCooldownTicks < 10 || entityK4StuckCooldownTicks > 400) {
+                throw new IllegalArgumentException("entityK4StuckCooldownTicks must be in [10, 400]");
+            }
+            entityK4WeightsPath = entityK4WeightsPath == null ? "" : entityK4WeightsPath.trim();
         }
 
         public long maxSteadyStateVramBytes() {
             return Math.max(1L, (this.maxTotalVramBytes * this.steadyStateMaxVramSharePct) / 100L);
         }
 
+        public static ArbiterPolicy fromGlobalConfig(final @Nullable GoldLeafConfig cfg) {
+            return fromConfig(cfg != null ? cfg.compute : null, cfg != null ? cfg.entities : null);
+        }
+
         public static ArbiterPolicy fromConfig(final GoldLeafConfig.@Nullable Compute computeCfg) {
+            return fromConfig(computeCfg, null);
+        }
+
+        public static ArbiterPolicy fromConfig(
+            final GoldLeafConfig.@Nullable Compute computeCfg,
+            final GoldLeafConfig.@Nullable Entities entitiesCfg
+        ) {
             final long totalVram = computeCfg != null && computeCfg.maxTotalVramBytes > 0L
                 ? computeCfg.maxTotalVramBytes
                 : 256L * 1024L * 1024L;
             final boolean computeEnabled = computeCfg == null || computeCfg.enabled;
             final GoldLeafConfig.Compute.@Nullable Arbiter arb = computeCfg != null ? computeCfg.arbiter : null;
+            final GoldLeafConfig.Entities ent = entitiesCfg != null ? entitiesCfg : new GoldLeafConfig.Entities();
+            final GoldLeafConfig.Entities.Advanced entAdv = ent.advanced != null
+                ? ent.advanced
+                : new GoldLeafConfig.Entities.Advanced();
+
+            final String normalizedBackend = entAdv.backend != null
+                ? entAdv.backend.trim().toLowerCase(java.util.Locale.ROOT)
+                : "auto";
+            final String safeBackend = ("gpu".equals(normalizedBackend) || "cpu".equals(normalizedBackend))
+                ? normalizedBackend
+                : "auto";
+
+            final String normalizedFastPath = ent.fastPathfinding != null
+                ? ent.fastPathfinding.trim().toLowerCase(java.util.Locale.ROOT)
+                : "off";
+            final boolean fastPathEnabled = "under-load".equals(normalizedFastPath) || "always".equals(normalizedFastPath);
+            final String fastPathInternalMode = "always".equals(normalizedFastPath) ? "always" : "overflow";
+
+            final double clampedEnter = Double.isFinite(entAdv.throttleEnterMspt)
+                ? Math.max(1.0D, Math.min(200.0D, entAdv.throttleEnterMspt))
+                : 42.0D;
+            final double clampedExit = Double.isFinite(entAdv.throttleExitMspt)
+                ? Math.max(0.5D, Math.min(clampedEnter - 0.5D, entAdv.throttleExitMspt))
+                : Math.min(36.0D, clampedEnter - 0.5D);
+            final double clampedEmergency = Double.isFinite(entAdv.throttleEmergencyMspt)
+                ? Math.max(clampedEnter, Math.min(250.0D, entAdv.throttleEmergencyMspt))
+                : Math.max(48.0D, clampedEnter);
+            final double clampedK4Enter = Double.isFinite(entAdv.fastPathEnterMspt)
+                ? Math.max(1.0D, Math.min(200.0D, entAdv.fastPathEnterMspt))
+                : 35.0D;
+            final double clampedK4Exit = Double.isFinite(entAdv.fastPathExitMspt)
+                ? Math.max(0.5D, Math.min(clampedK4Enter - 0.5D, entAdv.fastPathExitMspt))
+                : Math.min(30.0D, clampedK4Enter - 0.5D);
+
             if (arb == null) {
                 return new ArbiterPolicy(
                     computeEnabled,
@@ -117,7 +383,25 @@ public final class GoldLeafWorkloadArbiter {
                     false,
                     4,
                     false,
-                    10000
+                    10000,
+                    ent.gpuAcceleration,
+                    Math.max(1, entAdv.minEntities),
+                    Math.max(256, Math.min(65536, entAdv.maxEntitiesPerRegion)),
+                    safeBackend,
+                    ent.throttleDistantAiUnderLoad,
+                    clampedEnter,
+                    clampedExit,
+                    clampedEmergency,
+                    Math.max(0, Math.min(128, entAdv.throttleStartDistance)),
+                    Math.max(2, Math.min(20, entAdv.throttleMaxInterval)),
+                    fastPathEnabled,
+                    fastPathInternalMode,
+                    clampedK4Enter,
+                    clampedK4Exit,
+                    ent.protectMobFarms,
+                    Math.max(1, Math.min(32, entAdv.fastPathMaxSteps)),
+                    Math.max(10, Math.min(400, entAdv.fastPathRetryCooldownTicks)),
+                    entAdv.fastPathWeightsFile != null ? entAdv.fastPathWeightsFile : ""
                 );
             }
             return new ArbiterPolicy(
@@ -137,7 +421,25 @@ public final class GoldLeafWorkloadArbiter {
                 arb.massExplosionEnabled,
                 Math.max(1, arb.massExplosionMinBatch),
                 arb.trackerBroadphaseEnabled,
-                Math.max(1, arb.trackerBroadphaseMinPairs)
+                Math.max(1, arb.trackerBroadphaseMinPairs),
+                ent.gpuAcceleration,
+                Math.max(1, entAdv.minEntities),
+                Math.max(256, Math.min(65536, entAdv.maxEntitiesPerRegion)),
+                safeBackend,
+                ent.throttleDistantAiUnderLoad,
+                clampedEnter,
+                clampedExit,
+                clampedEmergency,
+                Math.max(0, Math.min(128, entAdv.throttleStartDistance)),
+                Math.max(2, Math.min(20, entAdv.throttleMaxInterval)),
+                fastPathEnabled,
+                fastPathInternalMode,
+                clampedK4Enter,
+                clampedK4Exit,
+                ent.protectMobFarms,
+                Math.max(1, Math.min(32, entAdv.fastPathMaxSteps)),
+                Math.max(10, Math.min(400, entAdv.fastPathRetryCooldownTicks)),
+                entAdv.fastPathWeightsFile != null ? entAdv.fastPathWeightsFile : ""
             );
         }
     }
@@ -199,7 +501,7 @@ public final class GoldLeafWorkloadArbiter {
 
     private static final GoldLeafWorkloadArbiter GLOBAL = new GoldLeafWorkloadArbiter(() -> {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
-        return ArbiterPolicy.fromConfig(cfg != null ? cfg.compute : null);
+        return ArbiterPolicy.fromGlobalConfig(cfg);
     });
 
     private final Supplier<ArbiterPolicy> policySupplier;

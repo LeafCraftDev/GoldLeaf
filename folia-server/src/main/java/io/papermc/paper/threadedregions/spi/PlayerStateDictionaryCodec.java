@@ -48,6 +48,8 @@ public final class PlayerStateDictionaryCodec {
 
     public static final byte CODEC_SHARED_DICT_V1 = 0x01;
     public static final byte CODEC_GZIP_FALLBACK = 0x02;
+    /** Payloads larger than this threshold automatically switch to {@link #CODEC_GZIP_FALLBACK} when GZIP is smaller. */
+    public static final int GZIP_FALLBACK_THRESHOLD_BYTES = 32_768;
 
     private static final int MAX_DEPTH = 64;
     private static final int MAX_COLLECTION_ENTRIES = 16_384;
@@ -138,7 +140,26 @@ public final class PlayerStateDictionaryCodec {
             }
             dataBuf.writeTo(out);
         }
-        return outBuf.toByteArray();
+        final byte[] dictEncoded = outBuf.toByteArray();
+        if (dictEncoded.length > GZIP_FALLBACK_THRESHOLD_BYTES) {
+            final byte[] gzipped = encodeGzipFallback(tag);
+            if (gzipped.length < dictEncoded.length) {
+                return gzipped;
+            }
+        }
+        return dictEncoded;
+    }
+
+    /**
+     * Encodes {@code tag} using {@link #CODEC_GZIP_FALLBACK} ({@code 0x02} prefix + compressed NBT)
+     * for oversized player snapshots (e.g., shulker-box-heavy inventories).
+     */
+    public static byte[] encodeGzipFallback(final CompoundTag tag) throws IOException {
+        Objects.requireNonNull(tag, "tag");
+        final ByteArrayOutputStream gzBuf = new ByteArrayOutputStream(4096);
+        gzBuf.write(CODEC_GZIP_FALLBACK);
+        NbtIo.writeCompressed(tag, gzBuf);
+        return gzBuf.toByteArray();
     }
 
     /**

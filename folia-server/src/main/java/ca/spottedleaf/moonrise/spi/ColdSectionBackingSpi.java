@@ -83,6 +83,17 @@ public interface ColdSectionBackingSpi<T> {
     }
 
     /**
+     * Returns {@code true} when sustained read density on a compressed Delta-Roaring section
+     * warrants promoting this individual {@link PalettedContainer} to native {@code SimpleBitStorage}
+     * ({@code HOT_MUTABLE}) so entity collision and pathfinding pay O(1) array reads.
+     *
+     * @return {@code true} if this section should promote to {@code HOT_MUTABLE} on read
+     */
+    default boolean shouldPromoteOnHotRead() {
+        return false;
+    }
+
+    /**
      * Attempts an O(1), zero-re-encode demotion of a clean hydrated section back to compressed
      * {@code COLD_LCA} base-frame residency.
      *

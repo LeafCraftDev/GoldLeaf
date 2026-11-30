@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.storage;
 
+import dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardLeaseTable;
 import io.papermc.paper.threadedregions.TickRegions;
 import io.papermc.paper.threadedregions.spi.RegionShardFence;
@@ -16,6 +17,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongSupplier;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,18 +61,47 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
     ) {
     }
 
+    @FunctionalInterface
+    public interface PeerRegionHydrator {
+        /**
+         * Attempts peer-first off-tick hydration (e.g., via {@code 0x19}/{@code 0x1A} chunk-hash
+         * delta sync) into {@code localPath} before falling back to {@link ColdRegionBlobStore}.
+         */
+        boolean tryHydrateFromPeer(
+            String worldId,
+            String storageCategory,
+            int regionX,
+            int regionZ,
+            Path localPath
+        ) throws IOException;
+    }
+
     private final ColdRegionBlobStore coldStore;
     private final @Nullable GoldLeafShardLeaseTable leaseTable;
+    private final @Nullable GoldLeafShardEngine shardEngine;
     private final long localNvmeCacheMaxBytes;
     private final int syncIntervalSec;
+    private final int coldUploadMaxMbps;
+    private final int overlapRingRegions;
+    private final boolean peerDeltaSyncEnabled;
+    private final LongSupplier nanoClock;
+    private final Object uploadBucketLock = new Object();
+    private final double uploadBytesPerSec;
+    private final double uploadBucketBurstBytes;
+    private double availableUploadTokensBytes;
+    private long lastUploadBucketRefillNanos;
+    private volatile @Nullable PeerRegionHydrator peerRegionHydrator;
     private final ConcurrentHashMap<RegionBlobKey, TrackedLocalRegion> tracked = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final @Nullable ScheduledExecutorService scheduler;
 
     private final LongAdder coldHydrations = new LongAdder();
+    private final LongAdder peerHydrations = new LongAdder();
     private final LongAdder coldUploads = new LongAdder();
+    private final LongAdder coldUploadsThrottled = new LongAdder();
     private final LongAdder localEvictions = new LongAdder();
     private final LongAdder evictionRefusals = new LongAdder();
+    private final LongAdder overlapPinEvictionsSkipped = new LongAdder();
 
     public ShardedColdStorageCoordinator(
         final ColdRegionBlobStore coldStore,
@@ -79,10 +110,52 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
         final int syncIntervalSec,
         final boolean startBackgroundThread
     ) {
+        this(
+            coldStore,
+            leaseTable,
+            localNvmeCacheMaxBytes,
+            syncIntervalSec,
+            startBackgroundThread,
+            0,
+            1,
+            true,
+            null,
+            System::nanoTime
+        );
+    }
+
+    public ShardedColdStorageCoordinator(
+        final ColdRegionBlobStore coldStore,
+        final @Nullable GoldLeafShardLeaseTable leaseTable,
+        final long localNvmeCacheMaxBytes,
+        final int syncIntervalSec,
+        final boolean startBackgroundThread,
+        final int coldUploadMaxMbps,
+        final int overlapRingRegions,
+        final boolean peerDeltaSyncEnabled,
+        final @Nullable GoldLeafShardEngine shardEngine,
+        final LongSupplier nanoClock
+    ) {
         this.coldStore = Objects.requireNonNull(coldStore, "coldStore");
         this.leaseTable = leaseTable;
+        this.shardEngine = shardEngine;
         this.localNvmeCacheMaxBytes = Math.max(0L, localNvmeCacheMaxBytes);
         this.syncIntervalSec = Math.max(5, syncIntervalSec);
+        this.coldUploadMaxMbps = Math.max(0, coldUploadMaxMbps);
+        this.overlapRingRegions = Math.max(0, overlapRingRegions);
+        this.peerDeltaSyncEnabled = peerDeltaSyncEnabled;
+        this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+        if (this.coldUploadMaxMbps > 0) {
+            this.uploadBytesPerSec = (this.coldUploadMaxMbps * 1_000_000.0D) / 8.0D;
+            this.uploadBucketBurstBytes = this.uploadBytesPerSec;
+            this.availableUploadTokensBytes = this.uploadBucketBurstBytes;
+            this.lastUploadBucketRefillNanos = this.nanoClock.getAsLong();
+        } else {
+            this.uploadBytesPerSec = 0.0D;
+            this.uploadBucketBurstBytes = 0.0D;
+            this.availableUploadTokensBytes = 0.0D;
+            this.lastUploadBucketRefillNanos = 0L;
+        }
         if (startBackgroundThread) {
             this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
                 final Thread t = new Thread(r, "GoldLeaf-ColdStorage-Sync");
@@ -98,6 +171,10 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
         } else {
             this.scheduler = null;
         }
+    }
+
+    public void setPeerRegionHydrator(final @Nullable PeerRegionHydrator hydrator) {
+        this.peerRegionHydrator = hydrator;
     }
 
     public static @Nullable ShardedColdStorageCoordinator getActive() {
@@ -151,6 +228,25 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
         if (this.closed.get() || localPath == null || Files.isRegularFile(localPath)) {
             return false;
         }
+        final PeerRegionHydrator peerHydrator = this.peerDeltaSyncEnabled ? this.peerRegionHydrator : null;
+        if (peerHydrator != null && peerHydrator.tryHydrateFromPeer(worldId, storageCategory, regionX, regionZ, localPath)) {
+            this.peerHydrations.increment();
+            if (Files.isRegularFile(localPath)) {
+                final long mtime = Files.getLastModifiedTime(localPath).toMillis();
+                final long size = Files.size(localPath);
+                final RegionBlobKey key = new RegionBlobKey(worldId, storageCategory, regionX, regionZ);
+                this.tracked.put(key, new TrackedLocalRegion(
+                    key,
+                    localPath,
+                    provider,
+                    System.currentTimeMillis(),
+                    false,
+                    mtime,
+                    size
+                ));
+            }
+            return true;
+        }
         final boolean hydrated = this.coldStore.fetchRegionIfPresent(
             worldId,
             storageCategory,
@@ -196,6 +292,10 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
             try {
                 final long mtimeBefore = Files.getLastModifiedTime(info.localPath()).toMillis();
                 final long sizeBefore = Files.size(info.localPath());
+                if (!tryConsumeUploadTokens(sizeBefore)) {
+                    this.coldUploadsThrottled.increment();
+                    continue;
+                }
                 this.coldStore.uploadRegionAtomic(
                     key.worldId(),
                     key.storageCategory(),
@@ -295,7 +395,12 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
         if (hasActiveLocalLeaseForRegion(candidate.key().worldId(), candidate.key().regionX(), candidate.key().regionZ())) {
             return false;
         }
-        // Guard 3 (S-004): verify local file has not changed since last verified cold upload AND exists in cold store
+        // Guard 3 (Overlap Pinning): never evict a region in the configured overlap ring or actively subscribed
+        if (isPinnedOverlapRegion(candidate.key().worldId(), candidate.key().regionX(), candidate.key().regionZ())) {
+            this.overlapPinEvictionsSkipped.increment();
+            return false;
+        }
+        // Guard 4 (S-004): verify local file has not changed since last verified cold upload AND exists in cold store
         try {
             final long currentMtime = Files.getLastModifiedTime(candidate.localPath()).toMillis();
             final long currentSize = Files.size(candidate.localPath());
@@ -312,6 +417,75 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
             LOGGER.warn("[GoldLeaf-ColdStore S-004] Skipping eviction after durability check error", ex);
             return false;
         }
+    }
+
+    private boolean tryConsumeUploadTokens(final long bytes) {
+        if (this.coldUploadMaxMbps <= 0 || bytes <= 0L) {
+            return true;
+        }
+        synchronized (this.uploadBucketLock) {
+            final long now = this.nanoClock.getAsLong();
+            final long elapsedNanos = Math.max(0L, now - this.lastUploadBucketRefillNanos);
+            if (elapsedNanos > 0L) {
+                final double refill = (elapsedNanos / 1_000_000_000.0D) * this.uploadBytesPerSec;
+                this.availableUploadTokensBytes = Math.min(this.uploadBucketBurstBytes, this.availableUploadTokensBytes + refill);
+                this.lastUploadBucketRefillNanos = now;
+            }
+            if (this.availableUploadTokensBytes <= 0.0D) {
+                return false;
+            }
+            this.availableUploadTokensBytes -= bytes;
+            return true;
+        }
+    }
+
+    /**
+     * Returns {@code true} if {@code (worldId, regionX, regionZ)} is pinned against local NVMe LRU
+     * eviction because it is actively subscribed or lies within {@code overlapRingRegions} of an
+     * active remote lease.
+     */
+    public boolean isPinnedOverlapRegion(final String worldId, final int regionX, final int regionZ) {
+        if (this.overlapRingRegions <= 0) {
+            return false;
+        }
+        if (this.shardEngine != null && this.shardEngine.isSubscribedToRegion(worldId, regionX, regionZ)) {
+            return true;
+        }
+        if (this.leaseTable == null) {
+            return false;
+        }
+        for (int dx = -this.overlapRingRegions; dx <= this.overlapRingRegions; dx++) {
+            for (int dz = -this.overlapRingRegions; dz <= this.overlapRingRegions; dz++) {
+                if (hasActiveRemoteLeaseForRegion(worldId, regionX + dx, regionZ + dz)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasActiveRemoteLeaseForRegion(final String worldId, final int regionX, final int regionZ) {
+        if (this.leaseTable == null) {
+            return false;
+        }
+        final int rawShift = TickRegions.getRegionChunkShift();
+        final int sectionShift = rawShift >= 31 ? 4 : rawShift;
+        final int minChunkX = regionX << 5;
+        final int minChunkZ = regionZ << 5;
+        final int maxChunkX = minChunkX + 31;
+        final int maxChunkZ = minChunkZ + 31;
+        final int minSecX = minChunkX >> sectionShift;
+        final int maxSecX = maxChunkX >> sectionShift;
+        final int minSecZ = minChunkZ >> sectionShift;
+        final int maxSecZ = maxChunkZ >> sectionShift;
+        for (int sx = minSecX; sx <= maxSecX; sx++) {
+            for (int sz = minSecZ; sz <= maxSecZ; sz++) {
+                if (this.leaseTable.resolveRemoteShardIdForWorld(worldId, sx, sz) != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private boolean hasActiveLocalLeaseForRegion(final String worldId, final int regionX, final int regionZ) {
@@ -371,8 +545,16 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
         return this.coldHydrations.sum();
     }
 
+    public long peerHydrations() {
+        return this.peerHydrations.sum();
+    }
+
     public long coldUploads() {
         return this.coldUploads.sum();
+    }
+
+    public long coldUploadsThrottled() {
+        return this.coldUploadsThrottled.sum();
     }
 
     public long localEvictions() {
@@ -381,6 +563,10 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
 
     public long evictionRefusals() {
         return this.evictionRefusals.sum();
+    }
+
+    public long overlapPinEvictionsSkipped() {
+        return this.overlapPinEvictionsSkipped.sum();
     }
 
     @Override

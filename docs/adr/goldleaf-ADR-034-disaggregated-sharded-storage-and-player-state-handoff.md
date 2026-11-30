@@ -75,11 +75,33 @@ sharding:
     cold-sync-interval-sec: 60
     inline-player-state-handoff: true
     shared-playerdata-dir: ""
+    cold-upload-max-mbps: 240
+    overlap-ring-regions: 1
+    peer-delta-sync-enabled: true
 ```
 
 ---
 
-## 5. Invariants & Verification
+## 5. Amendment: Generic Subscriber Packed Updates, Optimistic Block Arbitration, Overlap Pinning & Chunk-Hash `.lca` Delta Dedup
+
+To eliminate inter-shard network amplification on 1 Gbps links and remove any player-visible "read-only" wall at shard boundaries, `goldleaf-ADR-034` is extended with four mechanisms:
+
+1. **Generic Subscriber-Based Packed Updates (`LSHD` `0x18` + `0x10`):**
+   - Any shard loading or keeping a live copy of a `32x32` region `(worldId, regionX, regionZ)` subscribes via `FRAME_REGION_SUBSCRIPTION` (`0x18`, with TTL heartbeat) and unsubscribes on unload/close (`LcaRegionStorageProvider`).
+   - `GoldLeafShardEngine#flushRegionHalo` routes `0x10` packed voxel updates strictly to active region subscribers (never broadcasting to unsubscribed shards or `Quicksilver`).
+2. **Optimistic Block-Edit Arbitration with Authoritative Reconcile (`LSHD` `0x17`):**
+   - Thin volatile-null-checked hooks in `ServerPlayerGameMode#destroyBlock` and `useItemOn` invoke `RegionShardArbitrator#onOptimisticBlockAction` when targeting a remotely leased section, preserving `0 ms` local responsiveness while forwarding `FRAME_BLOCK_ACTION_INTENT` (`0x17`) to the lease owner.
+   - The lease owner executes authoritative checks and emits a `0x10` packed update (or rollback) to all active region subscribers.
+3. **Chunk-Hash `.lca` Manifest Delta Sync (`LSHD` `0x19` / `0x1A`) & Peer-First Hydration:**
+   - Before transferring terrain across peers, shards exchange compact `(chunkIndex, contentHash64)` manifests (`0x19`) and ship only changed chunks (`0x1A` with CRC-32C + content-hash verification, `S-004`), transferring `0 B` for identical chunks.
+   - `ShardedColdStorageCoordinator#hydrateIfMissingLocally` attempts peer-first hydration (`PeerRegionHydrator`) before falling back to `ColdRegionBlobStore#fetchRegionIfPresent`.
+4. **1-Region Overlap Pinning & Token-Bucket Cold-Upload Pacing:**
+   - Local `.lca` regions within `overlap-ring-regions` (default `1`) of an active remote lease or live subscription are pinned against local NVMe LRU eviction (`ShardedColdStorageCoordinator#isPinnedOverlapRegion`) and updated off-tick via `LcaRegionStorageProvider#applyInboundOverlapChunkDelta` without marking the non-owning shard as an authoritative cold-store writer (`S-004`).
+   - `ShardedColdStorageCoordinator#flushDirtyRegions` paces `ColdRegionBlobStore#uploadRegionAtomic` via an off-tick token-bucket ceiling (`cold-upload-max-mbps`, default `240` Mbps / `30 MB/s`, `0` = unlimited) so `save-all` bursts cannot saturate a 1 Gbps link (`S-005`).
+
+---
+
+## 6. Invariants & Verification
 
 - **`S-002` (Resource Teardown):** Fenced writes immediately call `DirectFreshLcaWritePayload#releaseResources()`; `ShardedColdStorageCoordinator` and `ColdRegionBlobStore` implement idempotent `AutoCloseable` shutdown in `ShardingBootstrapRegistrar`.
 - **`S-004` (Fail-Closed Durability & Validation):** LRU eviction refuses to delete unuploaded, dirty, open, or locally-leased `.lca` files; malformed/oversized `0x15` frames are rejected with `WARNING` logs; invalid config bounds fail startup closed.

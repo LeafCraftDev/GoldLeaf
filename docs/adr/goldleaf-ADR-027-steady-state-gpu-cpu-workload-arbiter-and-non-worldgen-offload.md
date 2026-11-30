@@ -63,7 +63,7 @@ Every steady-state offload **shall** enforce a configurable minimum batch thresh
 ### 4. Explicit Non-Goals (Permanent Vanilla-Fidelity & Latency Guardrails)
 
 GoldLeaf **shall not** offload the following workloads to GPU:
-- Per-tick redstone wire/component propagation, hoppers, pistons, fluid ticks, mob `Brain<E>` / `GoalSelector` evaluation, or entity physics/collisions (tight sequential causal chains, branchy state, strict RNG order, and region-thread confinement per `goldleaf-ADR-008`, `goldleaf-ADR-013`).
+- Per-tick redstone wire/component propagation, hoppers, pistons, fluid ticks, stateful mob `Brain<E>` / `GoalSelector` side effects, or sequential entity physics/cramming-boundary damage (tight sequential causal chains, branchy state, strict RNG order, and region-thread confinement per `goldleaf-ADR-008`, `goldleaf-ADR-013`). *Amendment (`goldleaf-ADR-035`):* stateless, exact algebraic entity pre-filtering and broad-phase push repulsion (`K1+K2+K3a`) over a persistent write-through 4096B DMA `EntityComputeSlab` with non-blocking same-tick overlap and cramming/vehicle fallbacks are explicitly admitted opt-in under `goldleaf-ADR-035`.
 - Single-block edits, single-torch light updates, single-creeper explosions, or tiny per-entity Netty packet compression (PCIe round-trip exceeds total CPU execution time; CPU shared-buffer broadcast `SharedBroadcastPacketEncoder` and native `io_uring` remain canonical).
 
 ### 5. Configuration Surface (`config/goldleaf.yml`) & Mandatory Verification Gates

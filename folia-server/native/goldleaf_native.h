@@ -145,6 +145,56 @@ GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
     int32_t out_len
 );
 
+/* Persistent 4096B/64B DMA EntityComputeSlab fused K1+K2+K3 kernel (goldleaf-ADR-027/028). */
+#define GL_ENTITY_SLAB_CELL_BUCKETS 4096
+#define GL_ENTITY_SLAB_MAX_ARCHETYPES 64
+#define GL_ENTITY_SLAB_MAX_BEHAVIORS 64
+#define GL_ENTITY_SLAB_MAX_PLAYERS 128
+
+#define GL_ENTITY_FLAG_PUSHABLE        1u
+#define GL_ENTITY_FLAG_SIMPLE_PUSHABLE 2u
+#define GL_ENTITY_FLAG_OVERSIZED       4u
+#define GL_ENTITY_FLAG_HAS_BRAIN       8u
+
+#define GL_ENTITY_MODE_K1 1
+#define GL_ENTITY_MODE_K2 2
+#define GL_ENTITY_MODE_K3 4
+#define GL_ENTITY_MODE_REGION_HAS_OVERSIZED 8
+
+GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
+    const uint8_t* in_buf,
+    uint8_t* out_buf,
+    int32_t cap,
+    int32_t n_entities,
+    int32_t n_players,
+    int32_t n_archetypes,
+    int32_t mode_flags
+);
+
+/* Tier-2 Hybrid K4 INT8 MLP batch/single evaluator (goldleaf-ADR-035 §2.4).
+ * Matches Python QuantizedMLP.forward_int8 and OpenCL k4_int8_mlp bit-for-bit.
+ * out_logits (n * d_out int32) and/or out_packed (n int32) may be NULL if unused. */
+GL_EXPORT int32_t gl_entity_k4_mlp_eval_batch(
+    const int8_t* x_in,
+    const int8_t* w1,
+    const int32_t* b1,
+    const int8_t* w2,
+    const int32_t* b2,
+    const int8_t* w3,
+    const int32_t* b3,
+    int32_t* out_logits,
+    int32_t* out_packed,
+    int32_t n,
+    int32_t d_in,
+    int32_t h1,
+    int32_t h2,
+    int32_t d_out,
+    int32_t m1,
+    int32_t sh1,
+    int32_t m2,
+    int32_t sh2
+);
+
 /* Internal scalar / AVX2 implementations wired by goldleaf_native_core.c. */
 int32_t gl_antixray_octree_mask64_scalar(const int32_t* block_ids, int32_t len, int32_t air_id, uint64_t* out_mask);
 int32_t gl_antixray_obfuscate_mode1_scalar(

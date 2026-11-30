@@ -1,11 +1,14 @@
 package dev.leafcraft.goldleaf.storage;
 
+import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser;
 import ca.spottedleaf.moonrise.spi.ChunkResidencySpi;
 import ca.spottedleaf.moonrise.spi.DirectSectionSerializationSpi;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardLeaseTable;
+import dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar;
 import io.github.dailystruggle.anvil.LcaDecodedChunkMeta;
 import io.github.dailystruggle.anvil.LcaRegionFileStorage;
 import io.github.dailystruggle.anvil.LcaRegionReader;
@@ -19,7 +22,11 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -57,8 +64,10 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     private final AtomicLong directCoWWriteBypasses = new AtomicLong();
     private final AtomicLong postWriteResidencyReadBacks = new AtomicLong();
     private final LongAdder fencedRemoteWritesSkipped = new LongAdder();
+    private final LongAdder overlapDeltasApplied = new LongAdder();
     private final Object prioritizedDictSyncLock = new Object();
     private final AtomicInteger lastBoundPrioritizedDictVersion = new AtomicInteger(-1);
+    private final Set<Long> subscribedRemoteRegions = ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public LcaRegionStorageProvider(final Path folder, final LcaRegionFileStorage storage) {
@@ -216,6 +225,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     }
 
     private void hydrateFromColdStoreIfMissing(final int chunkX, final int chunkZ) throws IOException {
+        notifyRemoteRegionSubscriptionIfNeeded(chunkX, chunkZ);
         final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
         if (coordinator == null || isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
             return;
@@ -228,6 +238,53 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             regionFilePath(chunkX, chunkZ),
             this
         );
+    }
+
+    private void notifyRemoteRegionSubscriptionIfNeeded(final int chunkX, final int chunkZ) {
+        if (!this.isRegionVoxelStorage) {
+            return;
+        }
+        final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+        if (engine == null) {
+            return;
+        }
+        final int rawShift = TickRegions.getRegionChunkShift();
+        final int sectionShift = rawShift >= 31 ? 4 : rawShift;
+        final String remoteOwner = engine.leaseTable().resolveRemoteShardIdForWorld(
+            this.worldId,
+            chunkX >> sectionShift,
+            chunkZ >> sectionShift
+        );
+        if (remoteOwner == null) {
+            return;
+        }
+        final int regionX = chunkX >> 5;
+        final int regionZ = chunkZ >> 5;
+        final long regionKey = CoordinateUtils.getChunkKey(regionX, regionZ);
+        if (this.subscribedRemoteRegions.add(regionKey)) {
+            engine.subscribeToRegion(
+                this.worldId,
+                regionX,
+                regionZ,
+                remoteOwner,
+                GoldLeafShardEngine.DEFAULT_REGION_SUBSCRIPTION_TTL_MS
+            );
+        }
+    }
+
+    /**
+     * Unsubscribes this storage provider from packed {@code 0x10} updates for a non-owned region
+     * when it is unloaded or evicted from local memory/NVMe ({@code S-002}).
+     */
+    public void unsubscribeRemoteRegion(final int regionX, final int regionZ) {
+        final long regionKey = CoordinateUtils.getChunkKey(regionX, regionZ);
+        if (!this.subscribedRemoteRegions.remove(regionKey)) {
+            return;
+        }
+        final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+        if (engine != null) {
+            engine.unsubscribeFromRegion(this.worldId, regionX, regionZ);
+        }
     }
 
     public Path folder() {
@@ -971,6 +1028,82 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         return result;
     }
 
+    /**
+     * Applies an inbound owner chunk delta ({@code 0x10}/{@code 0x1A}) to the local overlap
+     * {@code .lca} region off-tick without marking this shard as an authoritative cold-store
+     * writer ({@code S-004}, {@code S-005}).
+     */
+    public void applyInboundOverlapChunkDelta(
+        final int chunkX,
+        final int chunkZ,
+        final CompoundTag chunkTag
+    ) throws IOException {
+        Objects.requireNonNull(chunkTag, "chunkTag");
+        final ByteArrayOutputStream rawOut = new ByteArrayOutputStream(4096);
+        try (DataOutputStream dataOut = new DataOutputStream(rawOut)) {
+            NbtIo.write(chunkTag, dataOut);
+        }
+        final byte[] nbtBytes = rawOut.toByteArray();
+        applyInboundOverlapChunkDeltaBytes(chunkX, chunkZ, nbtBytes);
+    }
+
+    /**
+     * Applies raw Mojang binary NBT bytes from an inbound {@code 0x1A} peer chunk delta to the
+     * local overlap {@code .lca} region off-tick without marking this shard as an authoritative
+     * cold-store writer ({@code S-004}, {@code S-005}).
+     */
+    public void applyInboundOverlapChunkDeltaBytes(
+        final int chunkX,
+        final int chunkZ,
+        final byte[] rawNbtBytes
+    ) throws IOException {
+        Objects.requireNonNull(rawNbtBytes, "rawNbtBytes");
+        if (rawNbtBytes.length == 0 || this.closed.get()) {
+            return;
+        }
+        this.storage.writeChunkNbtBytes(chunkX, chunkZ, rawNbtBytes, 0, rawNbtBytes.length);
+        this.overlapDeltasApplied.increment();
+    }
+
+    /**
+     * Reads all occupied chunks in the specified 32x32 {@code .lca} region as raw Mojang binary
+     * NBT payloads indexed by {@code (localZ << 5) | localX} ({@code 0..1023}) for peer-first
+     * {@code 0x19}/{@code 0x1A} delta sync. Must be called strictly off-tick ({@code S-005}).
+     */
+    public Map<Integer, byte[]> readRegionChunkNbtPayloads(
+        final int regionX,
+        final int regionZ
+    ) throws IOException {
+        if (this.closed.get()) {
+            return Map.of();
+        }
+        final int baseChunkX = regionX << 5;
+        final int baseChunkZ = regionZ << 5;
+        final Map<Integer, byte[]> payloads = new HashMap<>();
+        for (int localZ = 0; localZ < 32; localZ++) {
+            final int chunkZ = baseChunkZ + localZ;
+            for (int localX = 0; localX < 32; localX++) {
+                final int chunkX = baseChunkX + localX;
+                if (!this.storage.doesChunkExist(chunkX, chunkZ)) {
+                    continue;
+                }
+                try (DataInputStream in = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
+                    if (in != null) {
+                        final byte[] bytes = in.readAllBytes();
+                        if (bytes.length > 0) {
+                            payloads.put((localZ << 5) | localX, bytes);
+                        }
+                    }
+                }
+            }
+        }
+        return payloads;
+    }
+
+    public long overlapDeltasApplied() {
+        return this.overlapDeltasApplied.sum();
+    }
+
     public boolean isClosed() {
         return this.closed.get();
     }
@@ -978,6 +1111,17 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     @Override
     public void close() throws IOException {
         this.closed.set(true);
+        final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+        if (engine != null && !this.subscribedRemoteRegions.isEmpty()) {
+            for (final long regionKey : this.subscribedRemoteRegions) {
+                engine.unsubscribeFromRegion(
+                    this.worldId,
+                    CoordinateUtils.getChunkX(regionKey),
+                    CoordinateUtils.getChunkZ(regionKey)
+                );
+            }
+        }
+        this.subscribedRemoteRegions.clear();
         if (this.isRegionVoxelStorage) {
             LcaResidencyManager.global().unregisterStorageProvider(this.worldId, this);
         }

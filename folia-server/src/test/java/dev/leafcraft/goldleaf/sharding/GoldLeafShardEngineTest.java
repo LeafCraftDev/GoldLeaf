@@ -144,7 +144,8 @@ class GoldLeafShardEngineTest {
             ));
             assertEquals("node-b", nodeA.leaseTable().resolveRemoteShardId(null, 1, 0));
 
-            // 2. DirtyVoxelHaloSink flush streams 0x10 batch to peer
+            // 2. DirtyVoxelHaloSink flush streams 0x10 batch strictly to active region subscribers
+            assertTrue(nodeB.subscribeToRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0, "node-a", 10_000L));
             nodeA.flushRegionHalo(
                 null,
                 77L,
@@ -402,6 +403,189 @@ class GoldLeafShardEngineTest {
             );
             clock.addAndGet(30_000L);
             assertNull(engine.consumePendingPlayerHandoff(playerId), "Expired pending handoff must not be returned");
+        }
+    }
+
+    @Test
+    void subscriberScopedPackedUpdatesRouteStrictlyToActiveSubscribersAndExpire() {
+        final AtomicLong clock = new AtomicLong(5_000L);
+        final AtomicReference<GoldLeafShardEngine> nodeARef = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> nodeBRef = new AtomicReference<>();
+        final List<String> sentTargets = new ArrayList<>();
+
+        final GoldLeafShardPeerTransport transportA = GoldLeafShardPeerTransport.createLoopback(
+            "node-a",
+            Set.of("node-b", "node-c", "quicksilver"),
+            (target, bytes) -> {
+                sentTargets.add(target);
+                if ("node-b".equals(target) && nodeBRef.get() != null) {
+                    nodeBRef.get().onInboundFrame("node-a", bytes);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportB = GoldLeafShardPeerTransport.createLoopback(
+            "node-b",
+            Set.of("node-a"),
+            (target, bytes) -> {
+                if ("node-a".equals(target) && nodeARef.get() != null) {
+                    nodeARef.get().onInboundFrame("node-b", bytes);
+                }
+            }
+        );
+
+        try (
+            GoldLeafShardEngine nodeA = new GoldLeafShardEngine(
+                shardingConfig("node-a"),
+                new GoldLeafShardLeaseTable("node-a", clock::get),
+                transportA,
+                new LcaResidencyManager(64),
+                clock::get
+            );
+            GoldLeafShardEngine nodeB = new GoldLeafShardEngine(
+                shardingConfig("node-b"),
+                new GoldLeafShardLeaseTable("node-b", clock::get),
+                transportB,
+                new LcaResidencyManager(64),
+                clock::get
+            )
+        ) {
+            nodeARef.set(nodeA);
+            nodeBRef.set(nodeB);
+
+            final List<GoldLeafShardPeerTransport.HaloVoxelBatch> receivedB = new ArrayList<>();
+            nodeB.setHaloBatchListener(receivedB::add);
+
+            final long[] chunkKeys = new long[]{CoordinateUtils.getChunkKey(15, 0)};
+            final int[] sectionYs = new int[]{4};
+            final int[] packedCells = new int[]{DirtyVoxelHaloSink.packDirtyVoxel(12, 42)};
+
+            // Without any 0x18 subscriber, zero 0x10 frames are sent (including zero to quicksilver)
+            nodeA.flushRegionHalo(null, 1L, chunkKeys, sectionYs, packedCells, 1);
+            assertTrue(sentTargets.isEmpty(), "No 0x10 frames should be sent when there are no subscribers");
+            assertEquals(1L, nodeA.haloBatchesDroppedNoSubscribers());
+
+            // node-b subscribes to region (0, 0) with 5_000 ms TTL
+            assertTrue(nodeB.subscribeToRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0, "node-a", 5_000L));
+            assertEquals(Set.of("node-b"), nodeA.activeSubscribersForRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0));
+
+            nodeA.flushRegionHalo(null, 2L, chunkKeys, sectionYs, packedCells, 1);
+            assertEquals(List.of("node-b"), sentTargets, "Only subscribed node-b should receive 0x10 (never node-c or quicksilver)");
+            assertEquals(1, receivedB.size());
+
+            // Advance clock past TTL -> subscription expires cleanly (S-002)
+            sentTargets.clear();
+            clock.addAndGet(5_500L);
+            nodeA.flushRegionHalo(null, 3L, chunkKeys, sectionYs, packedCells, 1);
+            assertTrue(sentTargets.isEmpty(), "Expired subscription must stop receiving 0x10 updates");
+            assertEquals(1, receivedB.size());
+
+            // Re-subscribe then explicitly unsubscribe -> stops immediately
+            assertTrue(nodeB.subscribeToRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0, "node-a", 10_000L));
+            assertTrue(nodeB.unsubscribeFromRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0));
+            assertTrue(nodeA.activeSubscribersForRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0).isEmpty());
+            nodeA.flushRegionHalo(null, 4L, chunkKeys, sectionYs, packedCells, 1);
+            assertTrue(sentTargets.isEmpty(), "Unsubscribed peer must not receive 0x10 updates");
+        }
+    }
+
+    @Test
+    void optimisticBlockActionForwardsIntentAndReconcilesAcceptAndRejectViaPackedUpdates() {
+        final AtomicLong clock = new AtomicLong(20_000L);
+        final AtomicReference<GoldLeafShardEngine> nodeARef = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> nodeBRef = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> nodeCRef = new AtomicReference<>();
+
+        final GoldLeafShardPeerTransport transportA = GoldLeafShardPeerTransport.createLoopback(
+            "node-a",
+            Set.of("node-b"),
+            (target, bytes) -> {
+                if ("node-b".equals(target) && nodeBRef.get() != null) {
+                    nodeBRef.get().onInboundFrame("node-a", bytes);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportB = GoldLeafShardPeerTransport.createLoopback(
+            "node-b",
+            Set.of("node-a", "node-c"),
+            (target, bytes) -> {
+                if ("node-a".equals(target) && nodeARef.get() != null) {
+                    nodeARef.get().onInboundFrame("node-b", bytes);
+                } else if ("node-c".equals(target) && nodeCRef.get() != null) {
+                    nodeCRef.get().onInboundFrame("node-b", bytes);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportC = GoldLeafShardPeerTransport.createLoopback(
+            "node-c",
+            Set.of("node-b"),
+            (target, bytes) -> {
+                if ("node-b".equals(target) && nodeBRef.get() != null) {
+                    nodeBRef.get().onInboundFrame("node-c", bytes);
+                }
+            }
+        );
+
+        try (
+            GoldLeafShardEngine nodeA = new GoldLeafShardEngine(
+                shardingConfig("node-a"),
+                new GoldLeafShardLeaseTable("node-a", clock::get),
+                transportA,
+                new LcaResidencyManager(64),
+                clock::get
+            );
+            GoldLeafShardEngine nodeB = new GoldLeafShardEngine(
+                shardingConfig("node-b"),
+                new GoldLeafShardLeaseTable("node-b", clock::get),
+                transportB,
+                new LcaResidencyManager(64),
+                clock::get
+            );
+            GoldLeafShardEngine nodeC = new GoldLeafShardEngine(
+                shardingConfig("node-c"),
+                new GoldLeafShardLeaseTable("node-c", clock::get),
+                transportC,
+                new LcaResidencyManager(64),
+                clock::get
+            )
+        ) {
+            nodeARef.set(nodeA);
+            nodeBRef.set(nodeB);
+            nodeCRef.set(nodeC);
+
+            final List<GoldLeafShardPeerTransport.HaloVoxelBatch> reconcileA = new ArrayList<>();
+            final List<GoldLeafShardPeerTransport.HaloVoxelBatch> reconcileC = new ArrayList<>();
+            nodeA.setHaloBatchListener(reconcileA::add);
+            nodeC.setHaloBatchListener(reconcileC::add);
+
+            // node-b owns section (1, 0) (chunk X=16..31, block X=256..511 -> region (0, 0))
+            assertNotNull(nodeB.claimLocalSectionLease(LcaResidencyManager.DEFAULT_WORLD_ID, 1, 0));
+            assertTrue(nodeC.subscribeToRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0, "node-b", 30_000L));
+
+            // Authoritative executor on node-b: allow break at x=260 (-> state 0 air), reject at x=261 (-> rollback state 77)
+            nodeB.setBlockActionExecutor(intent -> intent.x() == 260 ? 0 : 77);
+
+            final UUID playerId = UUID.randomUUID();
+            // Local-owned section (0, 0) returns false (no 0x17 sent)
+            assertFalse(nodeA.onOptimisticBlockAction(null, playerId, new BlockPos(16, 64, 5), 1, false, "minecraft:stone"));
+            assertEquals(0L, nodeA.blockActionIntentsForwarded());
+
+            // 1. Accept path: optimistic break on node-a forwards 0x17 -> node-b emits 0x10 (state 0) to node-a & node-c
+            assertTrue(nodeA.onOptimisticBlockAction(null, playerId, new BlockPos(260, 64, 5), 1, false, "minecraft:stone"));
+            assertEquals(1L, nodeA.blockActionIntentsForwarded());
+            assertEquals(1L, nodeB.blockActionIntentsExecuted());
+            assertEquals(1, reconcileA.size());
+            assertEquals(1, reconcileC.size());
+            assertEquals(0, DirtyVoxelHaloSink.unpackRuntimeStateId(reconcileA.get(0).packedCells()[0]));
+            assertEquals(0, DirtyVoxelHaloSink.unpackRuntimeStateId(reconcileC.get(0).packedCells()[0]));
+
+            // 2. Reject/rollback path: protected block at x=261 -> node-b emits 0x10 rollback (state 77) to node-a & node-c
+            assertTrue(nodeA.onOptimisticBlockAction(null, playerId, new BlockPos(261, 64, 5), 1, false, "minecraft:bedrock"));
+            assertEquals(2L, nodeA.blockActionIntentsForwarded());
+            assertEquals(2L, nodeB.blockActionIntentsExecuted());
+            assertEquals(2, reconcileA.size());
+            assertEquals(2, reconcileC.size());
+            assertEquals(77, DirtyVoxelHaloSink.unpackRuntimeStateId(reconcileA.get(1).packedCells()[0]));
+            assertEquals(77, DirtyVoxelHaloSink.unpackRuntimeStateId(reconcileC.get(1).packedCells()[0]));
         }
     }
 }

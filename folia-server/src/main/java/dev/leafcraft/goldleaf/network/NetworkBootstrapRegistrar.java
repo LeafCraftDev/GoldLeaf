@@ -183,6 +183,9 @@ public final class NetworkBootstrapRegistrar {
                     && streamInterceptor.trySendChunk(connection, level, chunk, shouldModify)) {
                     return true;
                 }
+                if (QuicksilverChunkRefSender.global().trySendChunk(connection, level, chunk, shouldModify)) {
+                    return true;
+                }
                 final OffTickChunkPacketController offTickController = OffTickChunkPacketController.get();
                 final GoldLeafConfig.Network netCfg = GoldLeafConfig.get().network;
                 return offTickController != null
@@ -212,6 +215,9 @@ public final class NetworkBootstrapRegistrar {
             ) {
                 if (connection == null || connection.player == null || channel == null || data == null) {
                     return false;
+                }
+                if (QuicksilverChunkRefSender.CHANNEL.equals(channel)) {
+                    return QuicksilverChunkRefSender.global().handleCustomPayload(connection, data);
                 }
                 final ChunkStreamInterceptor interceptor = ChunkStreamInterceptor.get();
                 if (!(interceptor instanceof LcaNetWireEngine engine)) {
@@ -275,6 +281,7 @@ public final class NetworkBootstrapRegistrar {
                 if (interceptor instanceof LcaNetWireEngine engine) {
                     engine.unregisterConnection(playerId);
                 }
+                QuicksilverChunkRefSender.global().onPlayerQuit(playerId);
                 TechnicalProtocolRegistry.global().onPlayerQuit(playerId);
                 ChunkLoadBackpressurePolicy.get().onPlayerQuit(playerId);
                 DecodeTimePacketGuard.global().onPlayerQuit(playerId);

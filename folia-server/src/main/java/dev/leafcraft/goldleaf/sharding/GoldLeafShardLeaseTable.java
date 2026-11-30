@@ -29,6 +29,7 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
     private final String localNodeId;
     private final LongSupplier clockMs;
     private final ConcurrentHashMap<SectionKey, RegionLeaseRecord> leases = new ConcurrentHashMap<>();
+    private volatile int handoffHysteresisBlocks = 0;
 
     public GoldLeafShardLeaseTable(final String localNodeId) {
         this(localNodeId, System::currentTimeMillis);
@@ -45,6 +46,14 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
 
     public String localNodeId() {
         return this.localNodeId;
+    }
+
+    public int handoffHysteresisBlocks() {
+        return this.handoffHysteresisBlocks;
+    }
+
+    public void setHandoffHysteresisBlocks(final int blocks) {
+        this.handoffHysteresisBlocks = Math.max(0, Math.min(128, blocks));
     }
 
     /**
@@ -190,6 +199,73 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
         final int sectionZ
     ) {
         return this.resolveRemoteShardIdForWorld(resolveWorldId(world), sectionX, sectionZ);
+    }
+
+    @Override
+    public boolean shouldTriggerHandoff(
+        final @Nullable ServerLevel world,
+        final int sectionX,
+        final int sectionZ,
+        final double blockX,
+        final double blockZ,
+        final int regionShift
+    ) {
+        return this.shouldTriggerHandoffForWorld(
+            resolveWorldId(world),
+            sectionX,
+            sectionZ,
+            blockX,
+            blockZ,
+            regionShift
+        );
+    }
+
+    /**
+     * World-ID variant of {@link #shouldTriggerHandoff} for unit tests and non-NMS callers.
+     * Holds handoff while {@code (blockX, blockZ)} remains within {@link #handoffHysteresisBlocks()}
+     * blocks of any cardinal seam edge bordering a section not owned by the same remote shard.
+     */
+    public boolean shouldTriggerHandoffForWorld(
+        final @Nullable String worldId,
+        final int sectionX,
+        final int sectionZ,
+        final double blockX,
+        final double blockZ,
+        final int regionShift
+    ) {
+        final String targetShard = this.resolveRemoteShardIdForWorld(worldId, sectionX, sectionZ);
+        if (targetShard == null) {
+            return false;
+        }
+        final int configuredHysteresis = this.handoffHysteresisBlocks;
+        if (configuredHysteresis <= 0) {
+            return true;
+        }
+        final int safeShift = Math.max(0, Math.min(8, regionShift));
+        final double sectionBlocks = (double) (16 << safeShift);
+        final double hysteresis = Math.min((double) configuredHysteresis, sectionBlocks * 0.5D);
+        final double minX = sectionX * sectionBlocks;
+        final double maxX = minX + sectionBlocks;
+        final double minZ = sectionZ * sectionBlocks;
+        final double maxZ = minZ + sectionBlocks;
+
+        if (!targetShard.equals(this.resolveRemoteShardIdForWorld(worldId, sectionX - 1, sectionZ))
+            && (blockX - minX) < hysteresis) {
+            return false;
+        }
+        if (!targetShard.equals(this.resolveRemoteShardIdForWorld(worldId, sectionX + 1, sectionZ))
+            && (maxX - blockX) < hysteresis) {
+            return false;
+        }
+        if (!targetShard.equals(this.resolveRemoteShardIdForWorld(worldId, sectionX, sectionZ - 1))
+            && (blockZ - minZ) < hysteresis) {
+            return false;
+        }
+        if (!targetShard.equals(this.resolveRemoteShardIdForWorld(worldId, sectionX, sectionZ + 1))
+            && (maxZ - blockZ) < hysteresis) {
+            return false;
+        }
+        return true;
     }
 
     private String effectiveOwner(final String worldId, final int sectionX, final int sectionZ) {

@@ -79,6 +79,30 @@ public interface RegionShardArbitrator {
         return true;
     }
 
+    /**
+     * Called when a player breaks or places a block optimistically on a shard that may not own
+     * the target region lease. Implementations forward a compact intent frame to the lease owner
+     * for authoritative execution and packed-update reconciliation.
+     *
+     * @param world         server level containing the target block
+     * @param playerId      acting player UUID
+     * @param pos           target block position
+     * @param faceOrdinal   clicked block face ordinal ({@code 0..5})
+     * @param isPlace       {@code true} for block placement/use, {@code false} for block break
+     * @param itemOrBlockId namespaced item or block identifier
+     * @return {@code true} if the target position is remotely leased and an intent was forwarded
+     */
+    default boolean onOptimisticBlockAction(
+        final @Nullable ServerLevel world,
+        final UUID playerId,
+        final BlockPos pos,
+        final int faceOrdinal,
+        final boolean isPlace,
+        final String itemOrBlockId
+    ) {
+        return false;
+    }
+
     static @Nullable RegionShardArbitrator get() {
         return Holder.current;
     }

@@ -6,7 +6,9 @@ import dev.leafcraft.goldleaf.compute.GoldLeafComputeServiceImpl;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot;
 import dev.leafcraft.goldleaf.scheduler.GoldLeafPredictPacer;
+import dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService;
 import io.papermc.paper.compute.ComputeService;
+import io.papermc.paper.sharding.ShardStateService;
 import io.papermc.paper.spi.PaperTelemetrySpi;
 import io.papermc.paper.telemetry.ChunkTelemetryService;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
@@ -125,6 +127,7 @@ public final class TelemetryAndServicesBootstrapRegistrar {
         });
         ChunkTelemetryService.register(GoldLeafChunkTelemetryService.instance());
         ComputeService.register(GoldLeafComputeServiceImpl.global());
+        ShardStateService.register(GoldLeafShardStateService.global());
 
         // Synthetic players / bots Folia region & lifecycle bridge (ADR-015)
         FoliaSyntheticPlayerBridge.install(SyntheticPlayerService.global());

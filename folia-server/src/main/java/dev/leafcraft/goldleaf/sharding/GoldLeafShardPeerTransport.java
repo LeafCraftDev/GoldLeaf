@@ -12,8 +12,10 @@ import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.DatagramChannel;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -56,13 +58,34 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_PLAYER_STATE_SNAPSHOT = 0x15;
     /** Frame {@code 0x16}: Reliable-UDP ACK confirming reassembly of a {@code 0x15} transfer ({@code goldleaf-ADR-034}). */
     public static final byte FRAME_PLAYER_STATE_ACK = 0x16;
+    /** Frame {@code 0x17}: Optimistic cross-shard block break/place intent forwarded to the lease owner. */
+    public static final byte FRAME_BLOCK_ACTION_INTENT = 0x17;
+    /** Frame {@code 0x18}: Generic region packed-update subscription/unsubscription with TTL heartbeat. */
+    public static final byte FRAME_REGION_SUBSCRIPTION = 0x18;
+    /** Frame {@code 0x19}: Compact {@code (chunkIndex, contentHash)} region manifest for peer-first delta sync. */
+    public static final byte FRAME_LCA_MANIFEST_SYNC = 0x19;
+    /** Frame {@code 0x1A}: Deduplicated changed-chunk {@code .lca} payload with CRC-32C integrity check. */
+    public static final byte FRAME_LCA_CHUNK_DELTA = 0x1A;
+    /** Frame {@code 0x1B}: Replicated shared-server state LWW update with CRC-32C integrity check. */
+    public static final byte FRAME_SHARED_STATE_SYNC = 0x1B;
+    /** Frame {@code 0x1C}: Batched cross-shard player kinematics & replica state sync with CRC-32C. */
+    public static final byte FRAME_PLAYER_KINEMATICS = 0x1C;
 
     public static final int MAX_UDP_DATAGRAM_BYTES = 65_507;
     public static final int MAX_HALO_BATCH_ENTRIES = 16_384;
+    public static final int MAX_LCA_MANIFEST_ENTRIES = 1_024;
+    public static final int MAX_LCA_CHUNK_DELTA_BYTES = 60_000;
+    public static final int MAX_SHARED_STATE_PAYLOAD_BYTES = 32_768;
+    public static final int MAX_KINEMATIC_BATCH_ENTRIES = 128;
+
+    public static final byte KINEMATIC_FLAG_ON_GROUND = 1 << 0;
+    public static final byte KINEMATIC_FLAG_SNEAKING = 1 << 1;
+    public static final byte KINEMATIC_FLAG_SPRINTING = 1 << 2;
+    public static final byte KINEMATIC_FLAG_REMOVED = 1 << 3;
     /** MTU-safe per-fragment payload size for {@code 0x15} UDP datagrams to avoid IP fragmentation. */
     public static final int PLAYER_STATE_FRAGMENT_MTU_BYTES = 1_200;
-    /** Maximum fragments per {@code 0x15} transfer (128 * 1,200B = 153,600B max reassembled state). */
-    public static final int MAX_PLAYER_STATE_FRAGMENTS = 128;
+    /** Maximum fragments per {@code 0x15} transfer (512 * 1,200B = 614,400B max compressed reassembled state). */
+    public static final int MAX_PLAYER_STATE_FRAGMENTS = 512;
     /** Maximum total reassembled player-state payload bytes ({@code S-004}). */
     public static final int MAX_PLAYER_STATE_SNAPSHOT_BYTES = PLAYER_STATE_FRAGMENT_MTU_BYTES * MAX_PLAYER_STATE_FRAGMENTS;
 
@@ -112,6 +135,51 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     ) {
     }
 
+    public record BlockActionIntent(
+        String worldId,
+        UUID playerId,
+        int x,
+        int y,
+        int z,
+        int faceOrdinal,
+        boolean isPlace,
+        String itemOrBlockId
+    ) {
+    }
+
+    public record RegionSubscription(
+        String worldId,
+        int regionX,
+        int regionZ,
+        String subscriberShardId,
+        boolean subscribe,
+        long ttlMs
+    ) {
+    }
+
+    public record LcaManifestSync(
+        String worldId,
+        String storageCategory,
+        int regionX,
+        int regionZ,
+        String requesterShardId,
+        int[] chunkIndices,
+        long[] contentHashes
+    ) {
+    }
+
+    public record LcaChunkDelta(
+        String worldId,
+        String storageCategory,
+        int regionX,
+        int regionZ,
+        int chunkIndex,
+        long contentHash,
+        int crc32c,
+        byte[] chunkPayload
+    ) {
+    }
+
     public record PlayerStateSnapshotFragment(
         String worldId,
         UUID playerId,
@@ -129,6 +197,18 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         UUID playerId,
         String ackingShardId,
         long transferId
+    ) {
+    }
+
+    public record SharedStateSync(
+        String namespace,
+        String key,
+        int formatOrdinal,
+        long version,
+        long timestampMs,
+        String originShardId,
+        int crc32c,
+        byte[] payload
     ) {
     }
 
@@ -644,10 +724,439 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         }
     }
 
+    public static byte[] encodeBlockActionIntent(final BlockActionIntent intent) {
+        Objects.requireNonNull(intent, "intent");
+        if (intent.worldId() == null || intent.worldId().isBlank()) {
+            throw new IllegalArgumentException("BlockActionIntent worldId must not be blank");
+        }
+        if (intent.playerId() == null) {
+            throw new IllegalArgumentException("BlockActionIntent playerId must not be null");
+        }
+        if (intent.faceOrdinal() < 0 || intent.faceOrdinal() > 5) {
+            throw new IllegalArgumentException("BlockActionIntent faceOrdinal out of range [0, 5]: " + intent.faceOrdinal());
+        }
+        final String itemOrBlockId = intent.itemOrBlockId() == null ? "" : intent.itemOrBlockId();
+        if (itemOrBlockId.length() > 256) {
+            throw new IllegalArgumentException("BlockActionIntent itemOrBlockId exceeds 256 chars");
+        }
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(96);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_BLOCK_ACTION_INTENT);
+            out.writeUTF(intent.worldId());
+            out.writeLong(intent.playerId().getMostSignificantBits());
+            out.writeLong(intent.playerId().getLeastSignificantBits());
+            out.writeInt(intent.x());
+            out.writeInt(intent.y());
+            out.writeInt(intent.z());
+            out.writeByte(intent.faceOrdinal());
+            out.writeBoolean(intent.isPlace());
+            out.writeUTF(itemOrBlockId);
+        } catch (final IOException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        return baos.toByteArray();
+    }
+
+    public static BlockActionIntent decodeBlockActionIntent(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_BLOCK_ACTION_INTENT)) {
+            final String worldId = in.readUTF();
+            final UUID playerId = new UUID(in.readLong(), in.readLong());
+            final int x = in.readInt();
+            final int y = in.readInt();
+            final int z = in.readInt();
+            final int faceOrdinal = in.readUnsignedByte();
+            final boolean isPlace = in.readBoolean();
+            final String itemOrBlockId = in.readUTF();
+            if (worldId.isBlank() || faceOrdinal > 5 || itemOrBlockId.length() > 256) {
+                throw new IOException(
+                    "Invalid 0x17 block action intent: worldId='" + worldId + "', face=" + faceOrdinal
+                );
+            }
+            return new BlockActionIntent(worldId, playerId, x, y, z, faceOrdinal, isPlace, itemOrBlockId);
+        }
+    }
+
+    public static byte[] encodeRegionSubscription(final RegionSubscription subscription) {
+        Objects.requireNonNull(subscription, "subscription");
+        if (subscription.worldId() == null || subscription.worldId().isBlank()) {
+            throw new IllegalArgumentException("RegionSubscription worldId must not be blank");
+        }
+        if (subscription.subscriberShardId() == null || subscription.subscriberShardId().isBlank()) {
+            throw new IllegalArgumentException("RegionSubscription subscriberShardId must not be blank");
+        }
+        if (subscription.ttlMs() < 0L) {
+            throw new IllegalArgumentException("RegionSubscription ttlMs must be >= 0: " + subscription.ttlMs());
+        }
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_REGION_SUBSCRIPTION);
+            out.writeUTF(subscription.worldId());
+            out.writeInt(subscription.regionX());
+            out.writeInt(subscription.regionZ());
+            out.writeUTF(subscription.subscriberShardId());
+            out.writeBoolean(subscription.subscribe());
+            out.writeLong(subscription.ttlMs());
+        } catch (final IOException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        return baos.toByteArray();
+    }
+
+    public static RegionSubscription decodeRegionSubscription(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_REGION_SUBSCRIPTION)) {
+            final String worldId = in.readUTF();
+            final int regionX = in.readInt();
+            final int regionZ = in.readInt();
+            final String subscriberShardId = in.readUTF();
+            final boolean subscribe = in.readBoolean();
+            final long ttlMs = in.readLong();
+            if (worldId.isBlank() || subscriberShardId.isBlank() || ttlMs < 0L) {
+                throw new IOException(
+                    "Invalid 0x18 region subscription payload: worldId='" + worldId
+                        + "', subscriber='" + subscriberShardId + "', ttlMs=" + ttlMs
+                );
+            }
+            return new RegionSubscription(worldId, regionX, regionZ, subscriberShardId, subscribe, ttlMs);
+        }
+    }
+
     public static int computeCrc32c(final byte[] bytes) {
         final java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
         crc.update(bytes, 0, bytes.length);
         return (int) crc.getValue();
+    }
+
+    /**
+     * Computes a deterministic 64-bit content hash over chunk payload bytes for {@code 0x19}/{@code 0x1A}
+     * manifest deduplication (zero external dependencies, identical across JVMs).
+     */
+    public static long computeContentHash64(final byte[] bytes) {
+        Objects.requireNonNull(bytes, "bytes");
+        long h = 0xcbf29ce484222325L;
+        for (final byte b : bytes) {
+            h ^= (b & 0xFFL);
+            h *= 0x100000001b3L;
+        }
+        h ^= (h >>> 33);
+        h *= 0xff51afd7ed558ccdL;
+        h ^= (h >>> 33);
+        h *= 0xc4ceb9fe1a85ec53L;
+        h ^= (h >>> 33);
+        return h;
+    }
+
+    public static byte[] encodeLcaManifestSync(final LcaManifestSync manifest) throws IOException {
+        Objects.requireNonNull(manifest, "manifest");
+        if (manifest.worldId() == null || manifest.worldId().isBlank()
+            || manifest.storageCategory() == null || manifest.storageCategory().isBlank()
+            || manifest.requesterShardId() == null || manifest.requesterShardId().isBlank()) {
+            throw new IOException("LcaManifestSync worldId, storageCategory, and requesterShardId must not be blank");
+        }
+        final int[] indices = manifest.chunkIndices() != null ? manifest.chunkIndices() : new int[0];
+        final long[] hashes = manifest.contentHashes() != null ? manifest.contentHashes() : new long[0];
+        if (indices.length != hashes.length || indices.length > MAX_LCA_MANIFEST_ENTRIES) {
+            throw new IOException("Invalid 0x19 manifest entry count: " + indices.length + " vs " + hashes.length);
+        }
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(64 + indices.length * 10);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_LCA_MANIFEST_SYNC);
+            out.writeUTF(manifest.worldId());
+            out.writeUTF(manifest.storageCategory());
+            out.writeInt(manifest.regionX());
+            out.writeInt(manifest.regionZ());
+            out.writeUTF(manifest.requesterShardId());
+            out.writeShort(indices.length);
+            for (int i = 0; i < indices.length; i++) {
+                final int idx = indices[i];
+                if (idx < 0 || idx >= MAX_LCA_MANIFEST_ENTRIES) {
+                    throw new IOException("0x19 chunkIndex out of range [0, 1023]: " + idx);
+                }
+                out.writeShort(idx);
+                out.writeLong(hashes[i]);
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    public static LcaManifestSync decodeLcaManifestSync(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_LCA_MANIFEST_SYNC)) {
+            final String worldId = in.readUTF();
+            final String storageCategory = in.readUTF();
+            final int regionX = in.readInt();
+            final int regionZ = in.readInt();
+            final String requesterShardId = in.readUTF();
+            final int count = in.readUnsignedShort();
+            if (worldId.isBlank() || storageCategory.isBlank() || requesterShardId.isBlank()
+                || count > MAX_LCA_MANIFEST_ENTRIES) {
+                throw new IOException("Invalid 0x19 manifest header: count=" + count);
+            }
+            final int[] indices = new int[count];
+            final long[] hashes = new long[count];
+            for (int i = 0; i < count; i++) {
+                final int idx = in.readUnsignedShort();
+                if (idx >= MAX_LCA_MANIFEST_ENTRIES) {
+                    throw new IOException("0x19 chunkIndex out of range [0, 1023]: " + idx);
+                }
+                indices[i] = idx;
+                hashes[i] = in.readLong();
+            }
+            return new LcaManifestSync(worldId, storageCategory, regionX, regionZ, requesterShardId, indices, hashes);
+        }
+    }
+
+    public static byte[] encodeLcaChunkDelta(final LcaChunkDelta delta) throws IOException {
+        Objects.requireNonNull(delta, "delta");
+        final byte[] payload = Objects.requireNonNull(delta.chunkPayload(), "chunkPayload");
+        if (delta.worldId() == null || delta.worldId().isBlank()
+            || delta.storageCategory() == null || delta.storageCategory().isBlank()) {
+            throw new IOException("LcaChunkDelta worldId and storageCategory must not be blank");
+        }
+        if (delta.chunkIndex() < 0 || delta.chunkIndex() >= MAX_LCA_MANIFEST_ENTRIES) {
+            throw new IOException("0x1A chunkIndex out of range [0, 1023]: " + delta.chunkIndex());
+        }
+        if (payload.length == 0 || payload.length > MAX_LCA_CHUNK_DELTA_BYTES) {
+            throw new IOException("0x1A chunkPayload size out of bounds (1.." + MAX_LCA_CHUNK_DELTA_BYTES + "): " + payload.length);
+        }
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(64 + payload.length);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_LCA_CHUNK_DELTA);
+            out.writeUTF(delta.worldId());
+            out.writeUTF(delta.storageCategory());
+            out.writeInt(delta.regionX());
+            out.writeInt(delta.regionZ());
+            out.writeShort(delta.chunkIndex());
+            out.writeLong(delta.contentHash());
+            out.writeInt(delta.crc32c());
+            out.writeInt(payload.length);
+            out.write(payload);
+        }
+        return baos.toByteArray();
+    }
+
+    public static LcaChunkDelta decodeLcaChunkDelta(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_LCA_CHUNK_DELTA)) {
+            final String worldId = in.readUTF();
+            final String storageCategory = in.readUTF();
+            final int regionX = in.readInt();
+            final int regionZ = in.readInt();
+            final int chunkIndex = in.readUnsignedShort();
+            final long expectedHash = in.readLong();
+            final int expectedCrc = in.readInt();
+            final int len = in.readInt();
+            if (worldId.isBlank() || storageCategory.isBlank()
+                || chunkIndex >= MAX_LCA_MANIFEST_ENTRIES
+                || len <= 0 || len > MAX_LCA_CHUNK_DELTA_BYTES) {
+                throw new IOException("Invalid 0x1A chunk delta header: chunkIndex=" + chunkIndex + ", len=" + len);
+            }
+            final byte[] payload = in.readNBytes(len);
+            if (payload.length != len) {
+                throw new IOException("Truncated 0x1A chunk delta: expected " + len + ", got " + payload.length);
+            }
+            final int actualCrc = computeCrc32c(payload);
+            if (actualCrc != expectedCrc) {
+                throw new IOException(
+                    "CRC-32C mismatch on 0x1A chunk delta: expected=0x" + Integer.toHexString(expectedCrc)
+                        + ", actual=0x" + Integer.toHexString(actualCrc)
+                );
+            }
+            final long actualHash = computeContentHash64(payload);
+            if (actualHash != expectedHash) {
+                throw new IOException(
+                    "Content hash mismatch on 0x1A chunk delta: expected=0x" + Long.toHexString(expectedHash)
+                        + ", actual=0x" + Long.toHexString(actualHash)
+                );
+            }
+            return new LcaChunkDelta(worldId, storageCategory, regionX, regionZ, chunkIndex, expectedHash, expectedCrc, payload);
+        }
+    }
+
+    public static byte[] encodeSharedStateSync(final SharedStateSync sync) throws IOException {
+        Objects.requireNonNull(sync, "sync");
+        final byte[] payload = Objects.requireNonNull(sync.payload(), "payload");
+        if (sync.namespace() == null || sync.namespace().isBlank()
+            || sync.key() == null || sync.key().isBlank()
+            || sync.originShardId() == null || sync.originShardId().isBlank()) {
+            throw new IOException("0x1B SharedStateSync namespace, key, and originShardId must not be blank");
+        }
+        if (sync.formatOrdinal() < 0 || sync.formatOrdinal() > 255) {
+            throw new IOException("0x1B formatOrdinal out of range [0, 255]: " + sync.formatOrdinal());
+        }
+        if (payload.length > MAX_SHARED_STATE_PAYLOAD_BYTES) {
+            throw new IOException(
+                "0x1B shared state payload exceeds " + MAX_SHARED_STATE_PAYLOAD_BYTES + " bytes: " + payload.length
+            );
+        }
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(96 + payload.length);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_SHARED_STATE_SYNC);
+            out.writeUTF(sync.namespace());
+            out.writeUTF(sync.key());
+            out.writeByte(sync.formatOrdinal());
+            out.writeLong(sync.version());
+            out.writeLong(sync.timestampMs());
+            out.writeUTF(sync.originShardId());
+            out.writeInt(sync.crc32c());
+            out.writeInt(payload.length);
+            out.write(payload);
+        }
+        return baos.toByteArray();
+    }
+
+    public static SharedStateSync decodeSharedStateSync(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_SHARED_STATE_SYNC)) {
+            final String namespace = in.readUTF();
+            final String key = in.readUTF();
+            final int formatOrdinal = in.readUnsignedByte();
+            final long version = in.readLong();
+            final long timestampMs = in.readLong();
+            final String originShardId = in.readUTF();
+            final int expectedCrc = in.readInt();
+            final int len = in.readInt();
+            if (namespace.isBlank() || key.isBlank() || originShardId.isBlank()
+                || len < 0 || len > MAX_SHARED_STATE_PAYLOAD_BYTES) {
+                throw new IOException(
+                    "Invalid 0x1B shared state header: namespace=" + namespace + ", key=" + key + ", len=" + len
+                );
+            }
+            final byte[] payload = len == 0 ? new byte[0] : in.readNBytes(len);
+            if (payload.length != len) {
+                throw new IOException("Truncated 0x1B shared state payload: expected " + len + ", got " + payload.length);
+            }
+            final int actualCrc = computeCrc32c(payload);
+            if (actualCrc != expectedCrc) {
+                throw new IOException(
+                    "CRC-32C mismatch on 0x1B shared state sync: expected=0x" + Integer.toHexString(expectedCrc)
+                        + ", actual=0x" + Integer.toHexString(actualCrc)
+                );
+            }
+            return new SharedStateSync(namespace, key, formatOrdinal, version, timestampMs, originShardId, expectedCrc, payload);
+        }
+    }
+
+    public record PlayerKinematicEntry(
+        UUID playerId,
+        String playerName,
+        double x,
+        double y,
+        double z,
+        float yRot,
+        float xRot,
+        float yHeadRot,
+        byte flags
+    ) {
+        public boolean onGround() {
+            return (this.flags & KINEMATIC_FLAG_ON_GROUND) != 0;
+        }
+
+        public boolean sneaking() {
+            return (this.flags & KINEMATIC_FLAG_SNEAKING) != 0;
+        }
+
+        public boolean sprinting() {
+            return (this.flags & KINEMATIC_FLAG_SPRINTING) != 0;
+        }
+
+        public boolean removed() {
+            return (this.flags & KINEMATIC_FLAG_REMOVED) != 0;
+        }
+    }
+
+    public record PlayerKinematicBatch(
+        String originShardId,
+        String worldId,
+        List<PlayerKinematicEntry> entries
+    ) {
+    }
+
+    public static byte[] encodePlayerKinematicBatch(final PlayerKinematicBatch batch) throws IOException {
+        Objects.requireNonNull(batch, "batch");
+        final List<PlayerKinematicEntry> entries = Objects.requireNonNull(batch.entries(), "entries");
+        if (batch.originShardId() == null || batch.originShardId().isBlank()
+            || batch.worldId() == null || batch.worldId().isBlank()) {
+            throw new IOException("0x1C PlayerKinematicBatch originShardId and worldId must not be blank");
+        }
+        if (entries.isEmpty() || entries.size() > MAX_KINEMATIC_BATCH_ENTRIES) {
+            throw new IOException(
+                "0x1C kinematic batch count out of range [1, " + MAX_KINEMATIC_BATCH_ENTRIES + "]: " + entries.size()
+            );
+        }
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(64 + entries.size() * 72);
+        try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+            body.writeUTF(batch.originShardId());
+            body.writeUTF(batch.worldId());
+            body.writeShort(entries.size());
+            for (final PlayerKinematicEntry entry : entries) {
+                Objects.requireNonNull(entry, "entry");
+                Objects.requireNonNull(entry.playerId(), "entry.playerId");
+                final String name = entry.playerName() != null ? entry.playerName() : "";
+                body.writeLong(entry.playerId().getMostSignificantBits());
+                body.writeLong(entry.playerId().getLeastSignificantBits());
+                body.writeUTF(name.length() > 32 ? name.substring(0, 32) : name);
+                body.writeDouble(entry.x());
+                body.writeDouble(entry.y());
+                body.writeDouble(entry.z());
+                body.writeFloat(entry.yRot());
+                body.writeFloat(entry.xRot());
+                body.writeFloat(entry.yHeadRot());
+                body.writeByte(entry.flags());
+            }
+        }
+        final byte[] bodyBytes = bodyBuf.toByteArray();
+        final int crc = computeCrc32c(bodyBytes);
+        final ByteArrayOutputStream frameBuf = new ByteArrayOutputStream(14 + bodyBytes.length);
+        try (DataOutputStream out = new DataOutputStream(frameBuf)) {
+            writeHeader(out, FRAME_PLAYER_KINEMATICS);
+            out.writeInt(crc);
+            out.writeInt(bodyBytes.length);
+            out.write(bodyBytes);
+        }
+        return frameBuf.toByteArray();
+    }
+
+    public static PlayerKinematicBatch decodePlayerKinematicBatch(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_PLAYER_KINEMATICS)) {
+            final int expectedCrc = in.readInt();
+            final int bodyLen = in.readInt();
+            if (bodyLen <= 0 || bodyLen > MAX_UDP_DATAGRAM_BYTES - 16) {
+                throw new IOException("Invalid 0x1C kinematic batch length: " + bodyLen);
+            }
+            final byte[] bodyBytes = in.readNBytes(bodyLen);
+            if (bodyBytes.length != bodyLen) {
+                throw new IOException("Truncated 0x1C kinematic batch: expected " + bodyLen + ", got " + bodyBytes.length);
+            }
+            final int actualCrc = computeCrc32c(bodyBytes);
+            if (actualCrc != expectedCrc) {
+                throw new IOException(
+                    "CRC-32C mismatch on 0x1C kinematic batch: expected=0x" + Integer.toHexString(expectedCrc)
+                        + ", actual=0x" + Integer.toHexString(actualCrc)
+                );
+            }
+            try (DataInputStream body = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+                final String originShardId = body.readUTF();
+                final String worldId = body.readUTF();
+                final int count = body.readUnsignedShort();
+                if (originShardId.isBlank() || worldId.isBlank()
+                    || count <= 0 || count > MAX_KINEMATIC_BATCH_ENTRIES) {
+                    throw new IOException(
+                        "Invalid 0x1C kinematic batch header: origin=" + originShardId + ", world=" + worldId + ", count=" + count
+                    );
+                }
+                final List<PlayerKinematicEntry> entries = new ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    final UUID playerId = new UUID(body.readLong(), body.readLong());
+                    final String playerName = body.readUTF();
+                    final double x = body.readDouble();
+                    final double y = body.readDouble();
+                    final double z = body.readDouble();
+                    final float yRot = body.readFloat();
+                    final float xRot = body.readFloat();
+                    final float yHeadRot = body.readFloat();
+                    final byte flags = body.readByte();
+                    entries.add(new PlayerKinematicEntry(playerId, playerName, x, y, z, yRot, xRot, yHeadRot, flags));
+                }
+                return new PlayerKinematicBatch(originShardId, worldId, List.copyOf(entries));
+            }
+        }
     }
 
     private static void writeHeader(final DataOutputStream out, final byte frameType) throws IOException {

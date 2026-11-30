@@ -1,0 +1,661 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 11:56:33 -0600
+Subject: [PATCH] GoldLeaf write-through DMA entity compute slab, overflow
+ governor, and K4 pathing hooks
+
+Co-authored-by: Junie <junie@jetbrains.com>
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 2a5f4242684cbafbfe94ad491438877339ca2a03..63a4e22d84b61deec7dd0731195aacab71989e05 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -98,6 +98,13 @@ public final class RegionizedWorldData {
+             for (final Iterator<Entity> iterator = from.entityTickList.unsafeIterator(); iterator.hasNext();) {
+                 into.entityTickList.add(iterator.next());
+             }
++            if (from.goldleafSlabState != null) {
++                from.goldleafSlabState.detachAll();
++                from.goldleafSlabState = null;
++            }
++            if (into.goldleafSlabState != null) {
++                into.goldleafSlabState.markNeedsFullSync();
++            }
+             for (final Iterator<Mob> iterator = from.navigatingMobs.unsafeIterator(); iterator.hasNext();) {
+                 into.navigatingMobs.add(iterator.next());
+             }
+@@ -205,6 +212,10 @@ public final class RegionizedWorldData {
+                 }
+                 entity.getBukkitEntity().taskScheduler.registerTo(into.entitySchedulerTickList);
+             }
++            if (from.goldleafSlabState != null) {
++                from.goldleafSlabState.detachAll();
++                from.goldleafSlabState = null;
++            }
+             // block ticking
+             for (final BlockEventData blockEventData : from.blockEvents) {
+                 final BlockPos pos = blockEventData.pos();
+@@ -425,6 +436,9 @@ public final class RegionizedWorldData {
+     // GoldLeaf start - lazy RegionizedWorldData heavy subsystems (ADR-003)
+     private @Nullable Map<ServerExplosion.CacheKey, Float> explosionDensityCache;
+     private @Nullable PathTypeCache pathTypesByPosCache;
++    @Nullable
++    public dev.leafcraft.goldleaf.compute.RegionEntitySlabState goldleafSlabState; // GoldLeaf - write-through DMA entity slab (ADR-027)
++    public final dev.leafcraft.goldleaf.compute.EntityOverflowGovernor goldleafOverflowGovernor = new dev.leafcraft.goldleaf.compute.EntityOverflowGovernor(); // GoldLeaf - per-region Tier 3 overflow governor (ADR-035)
+     // GoldLeaf end - lazy RegionizedWorldData heavy subsystems (ADR-003)
+     public final List<LevelChunk> temporaryChunkTickList = new java.util.ArrayList<>();
+     public final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceLinkedOpenHashSet<>();
+@@ -746,6 +760,9 @@ public final class RegionizedWorldData {
+             throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
+         }
+         this.entityTickList.add(entity);
++        if (this.goldleafSlabState != null) {
++            this.goldleafSlabState.registerEntity(entity);
++        }
+         TickRegions.RegionStats.updateCurrentRegion();
+     }
+ 
+@@ -758,6 +775,9 @@ public final class RegionizedWorldData {
+             throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
+         }
+         this.entityTickList.remove(entity);
++        if (this.goldleafSlabState != null) {
++            this.goldleafSlabState.unregisterEntity(entity);
++        }
+         TickRegions.RegionStats.updateCurrentRegion();
+     }
+ 
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index cfcb3c313d0d915e75a6e9cf4ce9bc41ed27133f..334f3ed626724da7fd32915e085f41b949f9179e 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -858,6 +858,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             this.tickTime();
+         }
+ 
++        dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.beginRegionTick(this, regionizedWorldData); // GoldLeaf - EntityComputeSlab overlapped async K1+K2+K3 dispatch
++
+         profiler.push("tickPending");
+         if (!this.isDebug() && runs) {
+             final long paperSchedStart = paperTelemetry ? System.nanoTime() : 0L;
+@@ -942,6 +944,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             } finally { foliaProfiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.ACTIVATE_ENTITIES); } // Folia - profiler
+             final long paperEntityStart = paperTelemetry ? System.nanoTime() : 0L;
+             foliaProfiler.startTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.ENTITY_TICK); try { // Folia - profiler
++            dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.pollBeforeEntityTick(this); // GoldLeaf - non-blocking K1+K2+K3 completion poll
+             dev.leafcraft.goldleaf.compute.GoldLeafExplosionTickBatcher.beginEntityTick(this); // GoldLeaf - ADR-027 disjoint mass explosions
+             try {
+             regionizedWorldData // Folia - regionised ticking
+@@ -973,6 +976,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                 );
+             } finally {
+                 dev.leafcraft.goldleaf.compute.GoldLeafExplosionTickBatcher.flushEntityTick(this); // GoldLeaf - ADR-027 disjoint mass explosions
++                dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.endEntityTick(this); // GoldLeaf - release EntityComputeSlab buffer
+             }
+             } finally { foliaProfiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.ENTITY_TICK); } // Folia - profiler
+             if (paperTelemetry) {
+@@ -1014,6 +1018,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         this.debugSynchronizers.tick(this.server.debugSubscribers());
+         profiler.pop();
++        dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.endRegionTick(this, regionizedWorldData); // GoldLeaf - per-region Tier 3 overflow EWMA feedback (ADR-035)
+         //this.chunkSource.randomState().garbageCollect(); // Folia - region threading - moved to global tick
+     }
+ 
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index aeebbdeb8530b572871eb211d06e262b0dc901e1..3bb781ed2bf85cc6245ba45362303ba98aa4e2dd 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -267,6 +267,8 @@ public abstract class Entity
+     private final EntityType<?> type;
+     private boolean requiresPrecisePosition;
+     private int id = 0;
++    public dev.leafcraft.goldleaf.compute.@Nullable RegionEntitySlabState goldleafSlabState; // GoldLeaf - persistent write-through DMA slab owner (F-001)
++    public int goldleafSlabSlot = -1; // GoldLeaf - EntityComputeSlab O(1) dense slot (zero HashMap lookups)
+     public boolean blocksBuilding;
+     public ImmutableList<Entity> passengers = ImmutableList.of();
+     protected int boardingCooldown;
+@@ -376,7 +378,7 @@ public abstract class Entity
+     // Main use case currently is for SPIGOT-7487, preventing dropping of leash when leash is removed
+     public boolean pluginRemoved = false;
+     public org.bukkit.event.entity.EntityRemoveEvent.@Nullable Cause removeEventCause;
+-    protected int numCollisions = 0; // Paper - Cap entity collisions
++    public int numCollisions = 0; // Paper - Cap entity collisions // GoldLeaf - accessible to EntitySlabTickCoordinator
+     public boolean fromNetherPortal; // Paper - Add option to nerf pigmen from nether portals
+     public boolean spawnedViaMobSpawner; // Paper - Yes this name is similar to above, upstream took the better one
+     // Paper start
+@@ -5643,6 +5645,10 @@ public abstract class Entity
+         if (len > 64) maxZ = minZ + 64.0;
+         this.bb = new AABB(minX, minY, minZ, maxX, maxY, maxZ);
+         // CraftBukkit end
++        final dev.leafcraft.goldleaf.compute.RegionEntitySlabState slabState = this.goldleafSlabState;
++        if (slabState != null) {
++            slabState.writeBounds(this.goldleafSlabSlot, minX, minY, minZ, maxX, maxY, maxZ);
++        }
+     }
+ 
+     public final float getEyeHeight(final Pose pose) {
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 63390cb82b61bc288e5a0ba6ab47d946ae3122c6..e33952eef4b0f1e82ea21e0ccbd41065ed4fe041 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3932,6 +3932,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return;
+         }
+         // Paper end - don't run getEntities if we're not going to use its result
++        if (dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.tryApplyGpuPush(this, (ServerLevel) this.level(), maxCramming, team)) { // GoldLeaf - K2 GPU push repulsion + cramming fast-path
++            return;
++        }
+         List<Entity> pushableEntities = this.level().getPushableEntities(this, this.getBoundingBox());
+         if (!pushableEntities.isEmpty()) {
+             if (this.level() instanceof ServerLevel serverLevel) {
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index dd5078c5d11e602588606eb3715e3a7d6a4f5487..b7f86b42d7207261b0954ed6561dc867172df53c 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -801,6 +801,11 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             this.discard(EntityRemoveEvent.Cause.DESPAWN); // CraftBukkit - add Bukkit remove cause
+         } else {
+             boolean isPersistent = this.isPersistenceRequired() || this.requiresCustomPersistence();
++            final float goldleafDist2 = dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.lookupNearestPlayerDist2(this);
++            if (goldleafDist2 >= 0.0F && goldleafDist2 < 900.0F) {
++                this.noActionTime = 0;
++                return;
++            }
+             Entity player = this.level().findNearbyPlayer(this, -1.0, EntitySelector.PLAYER_AFFECTS_SPAWNING); // Paper - Affects Spawning API
+             if (player != null) {
+                 // Paper start - Configurable despawn distances
+@@ -843,6 +848,15 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             return;
+         }
+         // Paper end - Allow nerfed mobs to jump and float
++        // GoldLeaf start - per-region Tier 3 farm-safe DAB overflow fed by GPU K3a (ADR-035 §2.6)
++        if (dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.shouldSkipMobAiStep(this)) {
++            if (this.goalFloat != null) {
++                if (this.goalFloat.canUse()) this.goalFloat.tick();
++                this.getJumpControl().tick();
++            }
++            return;
++        }
++        // GoldLeaf end - per-region Tier 3 farm-safe DAB overflow fed by GPU K3a (ADR-035 §2.6)
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("sensing");
+         this.sensing.tick();
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index e097bc1268b4050e3948413c52dea69950858458..2f197a655209ef747af9c6cbdd21307cc5e35aa2 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -47,6 +47,81 @@ public class Brain<E extends LivingEntity> {
+     private final Set<Activity> activeActivities = Sets.newHashSet();
+     private Activity defaultActivity = Activity.IDLE;
+     private long lastScheduleUpdate = -9999L;
++    // GoldLeaf start - EntityComputeSlab K1 exact Brain precondition bitmask state (goldleaf-ADR-008, ADR-131)
++    private long goldleafPresent0;
++    private long goldleafPresent1;
++    private long goldleafDirty0;
++    private long goldleafDirty1;
++    private dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.@Nullable CompiledBrainLayout<E> goldleafCompiledLayout;
++
++    private void goldleafMarkMemoryPresent(final MemoryModuleType<?> type, final boolean present) {
++        final int bit = dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.bitIndexFor(type);
++        if (bit < 0) {
++            this.goldleafDirty0 = -1L;
++            return;
++        }
++        if (bit < 64) {
++            final long mask = 1L << bit;
++            if (present) {
++                if ((this.goldleafPresent0 & mask) == 0L) {
++                    this.goldleafPresent0 |= mask;
++                    this.goldleafDirty0 |= mask;
++                }
++            } else if ((this.goldleafPresent0 & mask) != 0L) {
++                this.goldleafPresent0 &= ~mask;
++                this.goldleafDirty0 |= mask;
++            }
++        } else {
++            final long mask = 1L << (bit - 64);
++            if (present) {
++                if ((this.goldleafPresent1 & mask) == 0L) {
++                    this.goldleafPresent1 |= mask;
++                    this.goldleafDirty1 |= mask;
++                }
++            } else if ((this.goldleafPresent1 & mask) != 0L) {
++                this.goldleafPresent1 &= ~mask;
++                this.goldleafDirty1 |= mask;
++            }
++        }
++    }
++
++    public long goldleafPresent0() {
++        return this.goldleafPresent0;
++    }
++
++    public long goldleafPresent1() {
++        return this.goldleafPresent1;
++    }
++
++    public void goldleafClearDirty() {
++        this.goldleafDirty0 = 0L;
++        this.goldleafDirty1 = 0L;
++    }
++
++    public dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.CompiledBrainLayout<E> goldleafCompiledLayout() {
++        dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.CompiledBrainLayout<E> layout = this.goldleafCompiledLayout;
++        if (layout == null) {
++            layout = dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.compile(
++                this.availableBehaviorsByPriority,
++                Behavior::goldleafEntryCondition
++            );
++            this.goldleafCompiledLayout = layout;
++        }
++        return layout;
++    }
++
++    public long goldleafCandidateBehaviorMask() {
++        final dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.CompiledBrainLayout<E> layout = this.goldleafCompiledLayout();
++        long cand = 0L;
++        for (int i = 0; i < layout.count; i++) {
++            if (this.activeActivities.contains(layout.activities[i])
++                && layout.behaviors[i].getStatus() == Behavior.Status.STOPPED) {
++                cand |= (1L << i);
++            }
++        }
++        return cand;
++    }
++    // GoldLeaf end - EntityComputeSlab K1 exact Brain precondition bitmask state
+ 
+     public static <E extends LivingEntity> Brain.Provider<E> provider(final Collection<? extends SensorType<? extends Sensor<? super E>>> sensorTypes) {
+         return new Brain.Provider<>(ImmutableList.of(), sensorTypes, var0 -> List.of());
+@@ -153,12 +228,17 @@ public class Brain<E extends LivingEntity> {
+ 
+     public void clearMemories() {
+         this.memories.values().forEach(MemorySlot::clear);
++        this.goldleafPresent0 = 0L;
++        this.goldleafPresent1 = 0L;
++        this.goldleafDirty0 = -1L;
++        this.goldleafDirty1 = -1L;
+     }
+ 
+     public <U> void eraseMemory(final MemoryModuleType<U> type) {
+         MemorySlot<U> slot = this.getMemorySlotIfPresent(type);
+         if (slot != null) {
+             slot.clear();
++            this.goldleafMarkMemoryPresent(type, false);
+         }
+     }
+ 
+@@ -192,8 +272,10 @@ public class Brain<E extends LivingEntity> {
+ 
+             if (value == null) {
+                 slot.clear();
++                this.goldleafMarkMemoryPresent(type, false);
+             } else {
+                 slot.set(value, tileToLive);
++                this.goldleafMarkMemoryPresent(type, true);
+             }
+         }
+     }
+@@ -207,8 +289,10 @@ public class Brain<E extends LivingEntity> {
+ 
+             if (value == null) {
+                 slot.clear();
++                this.goldleafMarkMemoryPresent(type, false);
+             } else {
+                 slot.set(value);
++                this.goldleafMarkMemoryPresent(type, true);
+             }
+         }
+     }
+@@ -371,11 +455,13 @@ public class Brain<E extends LivingEntity> {
+                 .computeIfAbsent(activity, key -> Sets.newLinkedHashSet())
+                 .add(behavior);
+         }
++        this.goldleafCompiledLayout = null;
+     }
+ 
+     @VisibleForTesting
+     public void removeAllBehaviors() {
+         this.availableBehaviorsByPriority.clear();
++        this.goldleafCompiledLayout = null;
+     }
+ 
+     public boolean isActive(final Activity activity) {
+@@ -396,7 +482,14 @@ public class Brain<E extends LivingEntity> {
+     }
+ 
+     private void forgetOutdatedMemories() {
+-        this.memories.values().forEach(MemorySlot::tick);
++        for (Entry<MemoryModuleType<?>, MemorySlot<?>> entry : this.memories.entrySet()) {
++            MemorySlot<?> slot = entry.getValue();
++            boolean hadValue = slot.hasValue();
++            slot.tick();
++            if (hadValue && !slot.hasValue()) {
++                this.goldleafMarkMemoryPresent(entry.getKey(), false);
++            }
++        }
+     }
+ 
+     public void stopAll(final ServerLevel level, final E body) {
+@@ -417,6 +510,30 @@ public class Brain<E extends LivingEntity> {
+ 
+     private void startEachNonRunningBehavior(final ServerLevel level, final E body) {
+         long time = level.getGameTime();
++        if (dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.isEnabled()) {
++            final dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.CompiledBrainLayout<E> layout = this.goldleafCompiledLayout();
++            final BehaviorControl<? super E>[] behaviors = layout.behaviors;
++            final Activity[] activities = layout.activities;
++            final Set<Activity> active = this.activeActivities;
++            for (int i = 0, len = layout.count; i < len; i++) {
++                if (active.contains(activities[i])) {
++                    final BehaviorControl<? super E> behavior = behaviors[i];
++                    if (behavior.getStatus() == Behavior.Status.STOPPED
++                        && layout.passesLiveMasks(i, this.goldleafPresent0, this.goldleafPresent1)) {
++                        behavior.tryStart(level, body, time);
++                    }
++                }
++            }
++            for (int i = 0, len = layout.overflowBehaviors.size(); i < len; i++) {
++                if (active.contains(layout.overflowActivities.get(i))) {
++                    final BehaviorControl<? super E> behavior = layout.overflowBehaviors.get(i);
++                    if (behavior.getStatus() == Behavior.Status.STOPPED) {
++                        behavior.tryStart(level, body, time);
++                    }
++                }
++            }
++            return;
++        }
+ 
+         for (Map<Activity, Set<BehaviorControl<? super E>>> behavioursByActivities : this.availableBehaviorsByPriority.values()) {
+             for (Entry<Activity, Set<BehaviorControl<? super E>>> behavioursForActivity : behavioursByActivities.entrySet()) {
+diff --git a/net/minecraft/world/entity/ai/behavior/Behavior.java b/net/minecraft/world/entity/ai/behavior/Behavior.java
+index f78464bcbf82fdc7cbf43c2ee586586b2cdfa552..2142b390a8bf83a54371cfbfcc23b1993d972b66 100644
+--- a/net/minecraft/world/entity/ai/behavior/Behavior.java
++++ b/net/minecraft/world/entity/ai/behavior/Behavior.java
+@@ -49,6 +49,10 @@ public abstract class Behavior<E extends LivingEntity> implements BehaviorContro
+         return this.entryCondition.keySet();
+     }
+ 
++    public Map<MemoryModuleType<?>, MemoryStatus> goldleafEntryCondition() {
++        return this.entryCondition;
++    }
++
+     @Override
+     public final boolean tryStart(final ServerLevel level, final E body, final long timestamp) {
+         // Paper start - configurable behavior tick rate and timings
+diff --git a/net/minecraft/world/entity/ai/navigation/PathNavigation.java b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+index 34b71f5276a00dbbc375728246ae544953a54146..1ef5b1049bb30f3b9cb1cc2d35cdb161f5810bf9 100644
+--- a/net/minecraft/world/entity/ai/navigation/PathNavigation.java
++++ b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
+@@ -191,10 +191,27 @@ public abstract class PathNavigation {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("pathfind");
+         BlockPos fromPos = above ? this.mob.blockPosition().above() : this.mob.blockPosition();
++        // GoldLeaf start - Tier 2 Hybrid K4 INT8 MLP + A* stuck-fallback (goldleaf-ADR-035 §2.4, §2.6)
++        Path k4Path = dev.leafcraft.goldleaf.compute.K4PathPlanner.tryCreatePath(
++            this, this.level, this.mob, fromPos, targets, target, reachRange, this.tick
++        );
++        if (k4Path != null) {
++            profiler.pop();
++            if (k4Path.getTarget() != null) {
++                this.targetPos = k4Path.getTarget();
++                this.reachRange = reachRange;
++                this.resetStuckTimeout();
++            }
++            return k4Path;
++        }
++        // GoldLeaf end - Tier 2 Hybrid K4 INT8 MLP + A* stuck-fallback
+         int radius = (int)(maxPathLength + radiusOffset);
+         PathNavigationRegion region = new PathNavigationRegion(this.level, fromPos.offset(-radius, -radius, -radius), fromPos.offset(radius, radius, radius));
+         Path path = this.pathFinder.findPath(region, this.mob, targets, maxPathLength, reachRange, this.maxVisitedNodesMultiplier);
+         profiler.pop();
++        if (GOLDLEAF_K4_TRACE_ENABLED) {
++            recordGoldLeafK4Trace(this.level, this.mob, this.tick, fromPos, targets, target, above, reachRange, path);
++        }
+         if (path != null && path.getTarget() != null) {
+             this.targetPos = path.getTarget();
+             this.reachRange = reachRange;
+@@ -208,6 +225,12 @@ public abstract class PathNavigation {
+     private int lastFailure = 0;
+     private int pathfindFailures = 0;
+     // Paper end - Perf: Optimise pathfinding
++    // GoldLeaf start - per-navigation Hybrid K4 stuck-fallback state (F-001 region-thread confined)
++    public long goldleafK4LastGoalLong = Long.MIN_VALUE;
++    public int goldleafK4LastDistSq = Integer.MAX_VALUE;
++    public int goldleafK4StuckCount = 0;
++    public int goldleafK4FallbackUntilTick = 0;
++    // GoldLeaf end - per-navigation Hybrid K4 stuck-fallback state
+ 
+     public boolean moveTo(final double x, final double y, final double z, final double speedModifier) {
+         return this.moveTo(this.createPath(x, y, z, 1), speedModifier);
+@@ -487,4 +510,230 @@ public abstract class PathNavigation {
+     public void setCanOpenDoors(final boolean canOpenDoors) {
+         this.nodeEvaluator.setCanOpenDoors(canOpenDoors);
+     }
++
++    // GoldLeaf K4 opt-in PathFinder trace recorder (zero overhead when -Dgoldleaf.k4.trace.file is unset)
++    private static final @Nullable String GOLDLEAF_K4_TRACE_FILE = System.getProperty("goldleaf.k4.trace.file");
++    private static final int GOLDLEAF_K4_TRACE_MAX = Integer.getInteger("goldleaf.k4.trace.max", 200000);
++    private static final boolean GOLDLEAF_K4_TRACE_ENABLED =
++        GOLDLEAF_K4_TRACE_FILE != null && !GOLDLEAF_K4_TRACE_FILE.isEmpty() && GOLDLEAF_K4_TRACE_MAX > 0;
++    private static final Object GOLDLEAF_K4_TRACE_LOCK = new Object();
++    private static volatile boolean goldleafK4TraceDone = false;
++    private static boolean goldleafK4TerrainDumped = false;
++    private static int goldleafK4TraceCount = 0;
++    private static java.io.@Nullable BufferedOutputStream goldleafK4TraceOut = null;
++
++    private static byte classifyGoldLeafK4Block(final Level level, final BlockPos.MutableBlockPos pos) {
++        BlockState state = level.getBlockState(pos);
++        if (state.isAir()) {
++            return 0;
++        }
++        if (!state.getFluidState().isEmpty()) {
++            return 3;
++        }
++        if (state.is(BlockTags.FENCES) || state.is(BlockTags.WALLS) || state.is(BlockTags.FENCE_GATES)
++            || state.is(BlockTags.DOORS) || state.is(BlockTags.TRAPDOORS)) {
++            return 2;
++        }
++        net.minecraft.world.phys.shapes.VoxelShape shape = state.getCollisionShape(level, pos);
++        if (shape.isEmpty()) {
++            return 0;
++        }
++        double maxY = shape.max(net.minecraft.core.Direction.Axis.Y);
++        return maxY <= 0.75 ? (byte) 4 : (byte) 1;
++    }
++
++    private static byte goldLeafK4Archetype(final Mob mob) {
++        String key = mob.getType().toShortString();
++        return switch (key) {
++            case "villager" -> 0;
++            case "zombie" -> 1;
++            case "skeleton" -> 2;
++            case "creeper" -> 3;
++            case "cow" -> 4;
++            case "sheep" -> 5;
++            case "pig" -> 6;
++            default -> 7;
++        };
++    }
++
++    private static byte clampI8(final int v) {
++        return (byte) Math.max(-127, Math.min(127, v));
++    }
++
++    private static void recordGoldLeafK4Trace(
++        final Level level,
++        final Mob mob,
++        final int navTick,
++        final BlockPos fromPos,
++        final Set<BlockPos> targets,
++        final @Nullable Entity targetEntity,
++        final boolean above,
++        final int reachRange,
++        final @Nullable Path path
++    ) {
++        if (goldleafK4TraceDone || GOLDLEAF_K4_TRACE_FILE == null) {
++            return;
++        }
++        int bx = fromPos.getX();
++        int by = fromPos.getY();
++        int bz = fromPos.getZ();
++        if (by < 99 || by > 106 || bx < -48 || bx > 48 || bz < -48 || bz > 48) {
++            return;
++        }
++        BlockPos goal = (path != null && path.getTarget() != null)
++            ? path.getTarget()
++            : (targets.isEmpty() ? fromPos : targets.iterator().next());
++
++        byte[] rec = new byte[128];
++        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(rec).order(java.nio.ByteOrder.LITTLE_ENDIAN);
++        bb.putInt(navTick);
++        bb.putInt(mob.getId());
++        bb.put(goldLeafK4Archetype(mob));
++        int flags = (mob.onGround() ? 1 : 0)
++            | (mob.isInWater() ? 2 : 0)
++            | (mob.horizontalCollision ? 4 : 0)
++            | (above ? 8 : 0)
++            | ((path != null && path.getNodeCount() > 0) ? 16 : 0)
++            | ((path != null && path.canReach()) ? 32 : 0)
++            | (targetEntity != null ? 64 : 0);
++        bb.put((byte) flags);
++        bb.put((byte) Math.min(255, Math.max(0, reachRange)));
++        int nodeCount = path != null ? path.getNodeCount() : 0;
++        bb.put((byte) Math.min(255, nodeCount));
++        bb.putInt(bx);
++        bb.putInt(by);
++        bb.putInt(bz);
++        bb.putInt(goal.getX());
++        bb.putInt(goal.getY());
++        bb.putInt(goal.getZ());
++        bb.putFloat((float) mob.getX());
++        bb.putFloat((float) mob.getY());
++        bb.putFloat((float) mob.getZ());
++        Vec3 vel = mob.getDeltaMovement();
++        bb.putFloat((float) vel.x);
++        bb.putFloat((float) vel.y);
++        bb.putFloat((float) vel.z);
++        bb.putFloat((float) Math.toRadians(mob.getYRot()));
++
++        int startIdx = 0;
++        if (path != null && nodeCount > 0) {
++            Node n0 = path.getNode(0);
++            if (n0.x == bx && n0.y == by && n0.z == bz) {
++                startIdx = 1;
++            }
++        }
++        for (int k = 0; k < 3; k++) {
++            int idx = startIdx + k;
++            if (path != null && idx < nodeCount) {
++                Node nk = path.getNode(idx);
++                bb.put(clampI8(nk.x - bx));
++                bb.put(clampI8(nk.y - by));
++                bb.put(clampI8(nk.z - bz));
++            } else {
++                bb.put((byte) 0);
++                bb.put((byte) 0);
++                bb.put((byte) 0);
++            }
++        }
++        bb.put((byte) 0);
++        bb.put((byte) 0);
++        bb.put((byte) 0);
++
++        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
++        byte[] patchFloor = new byte[25];
++        byte[] patchType = new byte[25];
++        final int[] scanDy = {0, 1, -1, 2, -2};
++        int pIdx = 0;
++        for (int dz = -2; dz <= 2; dz++) {
++            for (int dx = -2; dx <= 2; dx++) {
++                int cx = bx + dx;
++                int cz = bz + dz;
++                mpos.set(cx, by, cz);
++                patchType[pIdx] = classifyGoldLeafK4Block(level, mpos);
++                byte foundDy = (byte) -128;
++                for (int dy : scanDy) {
++                    int fy = by + dy;
++                    mpos.set(cx, fy - 1, cz);
++                    byte below = classifyGoldLeafK4Block(level, mpos);
++                    if (below != 1 && below != 4) {
++                        continue;
++                    }
++                    mpos.set(cx, fy, cz);
++                    byte feet = classifyGoldLeafK4Block(level, mpos);
++                    mpos.set(cx, fy + 1, cz);
++                    byte head = classifyGoldLeafK4Block(level, mpos);
++                    if (feet == 0 && head == 0) {
++                        foundDy = (byte) dy;
++                        break;
++                    }
++                }
++                patchFloor[pIdx] = foundDy;
++                pIdx++;
++            }
++        }
++        bb.put(patchFloor);
++        bb.put(patchType);
++        bb.put((byte) 0);
++        bb.put((byte) 0);
++
++        synchronized (GOLDLEAF_K4_TRACE_LOCK) {
++            if (goldleafK4TraceDone) {
++                return;
++            }
++            try {
++                if (goldleafK4TraceOut == null) {
++                    java.nio.file.Path outPath = java.nio.file.Path.of(GOLDLEAF_K4_TRACE_FILE);
++                    if (outPath.getParent() != null) {
++                        java.nio.file.Files.createDirectories(outPath.getParent());
++                    }
++                    goldleafK4TraceOut = new java.io.BufferedOutputStream(
++                        java.nio.file.Files.newOutputStream(outPath),
++                        1 << 16
++                    );
++                    goldleafK4TraceOut.write("GLK4TR01".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
++                    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
++                        synchronized (GOLDLEAF_K4_TRACE_LOCK) {
++                            if (goldleafK4TraceOut != null) {
++                                try {
++                                    goldleafK4TraceOut.flush();
++                                    goldleafK4TraceOut.close();
++                                } catch (java.io.IOException e) {
++                                    org.slf4j.LoggerFactory.getLogger(PathNavigation.class)
++                                        .warn("GoldLeaf K4 trace flush failed on shutdown", e);
++                                }
++                                goldleafK4TraceOut = null;
++                                goldleafK4TraceDone = true;
++                            }
++                        }
++                    }, "GoldLeaf-K4TraceFlush"));
++                }
++                if (!goldleafK4TerrainDumped) {
++                    goldleafK4TerrainDumped = true;
++                    byte[] terrain = new byte[97 * 8 * 97];
++                    int tIdx = 0;
++                    for (int ty = 99; ty <= 106; ty++) {
++                        for (int tz = -48; tz <= 48; tz++) {
++                            for (int tx = -48; tx <= 48; tx++) {
++                                mpos.set(tx, ty, tz);
++                                terrain[tIdx++] = classifyGoldLeafK4Block(level, mpos);
++                            }
++                        }
++                    }
++                    java.nio.file.Files.write(java.nio.file.Path.of(GOLDLEAF_K4_TRACE_FILE + ".terrain.bin"), terrain);
++                }
++                goldleafK4TraceOut.write(rec);
++                goldleafK4TraceCount++;
++                if (goldleafK4TraceCount >= GOLDLEAF_K4_TRACE_MAX) {
++                    goldleafK4TraceOut.flush();
++                    goldleafK4TraceOut.close();
++                    goldleafK4TraceOut = null;
++                    goldleafK4TraceDone = true;
++                }
++            } catch (java.io.IOException e) {
++                org.slf4j.LoggerFactory.getLogger(PathNavigation.class)
++                    .warn("GoldLeaf K4 trace write failed; disabling trace recorder", e);
++                goldleafK4TraceDone = true;
++            }
++        }
++    }
+ }

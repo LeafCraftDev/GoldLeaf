@@ -67,6 +67,8 @@ typedef void* cl_event;
 #define CL_QUEUE_PROFILING_ENABLE (1ULL << 1)
 #define CL_PROFILING_COMMAND_START 0x1282
 #define CL_PROFILING_COMMAND_END 0x1283
+#define CL_EVENT_COMMAND_EXECUTION_STATUS 0x11D3
+#define CL_COMPLETE 0x0
 
 #define MAX_OPENCL_PLATFORMS 8
 #define MAX_OPENCL_DEVICES 8
@@ -94,6 +96,8 @@ typedef cl_int (*pfn_clEnqueueFillBuffer)(cl_command_queue, cl_mem, const void*,
 typedef void* (*pfn_clEnqueueMapBuffer)(cl_command_queue, cl_mem, cl_uint, cl_bitfield, size_t, size_t, cl_uint, const cl_event*, cl_event*, cl_int*);
 typedef cl_int (*pfn_clEnqueueUnmapMemObject)(cl_command_queue, cl_mem, void*, cl_uint, const cl_event*, cl_event*);
 typedef cl_int (*pfn_clFinish)(cl_command_queue);
+typedef cl_int (*pfn_clFlush)(cl_command_queue);
+typedef cl_int (*pfn_clGetEventInfo)(cl_event, cl_uint, size_t, void*, size_t*);
 typedef cl_int (*pfn_clWaitForEvents)(cl_uint, const cl_event*);
 typedef cl_int (*pfn_clGetEventProfilingInfo)(cl_event, cl_uint, size_t, void*, size_t*);
 typedef cl_int (*pfn_clReleaseEvent)(cl_event);
@@ -339,6 +343,8 @@ static pfn_clEnqueueFillBuffer fn_clEnqueueFillBuffer = NULL;
 static pfn_clEnqueueMapBuffer fn_clEnqueueMapBuffer = NULL;
 static pfn_clEnqueueUnmapMemObject fn_clEnqueueUnmapMemObject = NULL;
 static pfn_clFinish fn_clFinish = NULL;
+static pfn_clFlush fn_clFlush = NULL;
+static pfn_clGetEventInfo fn_clGetEventInfo = NULL;
 static pfn_clWaitForEvents fn_clWaitForEvents = NULL;
 static pfn_clGetEventProfilingInfo fn_clGetEventProfilingInfo = NULL;
 static pfn_clReleaseEvent fn_clReleaseEvent = NULL;
@@ -967,6 +973,8 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     LOAD_SYM(clEnqueueMapBuffer);
     LOAD_SYM(clEnqueueUnmapMemObject);
     LOAD_SYM(clFinish);
+    LOAD_SYM(clFlush);
+    LOAD_SYM(clGetEventInfo);
     LOAD_SYM(clWaitForEvents);
     LOAD_SYM(clGetEventProfilingInfo);
     LOAD_SYM(clReleaseEvent);
@@ -4890,4 +4898,285 @@ JNIEXPORT void JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     handle->mapped_ptr = NULL;
     free(handle);
+}
+
+typedef struct {
+    int device_index;
+    cl_command_queue queue;
+    cl_mem d_in[2];
+    cl_mem d_cells[2];
+    cl_mem d_out[2];
+    cl_event done_ev[2];
+    size_t max_in_bytes;
+    size_t max_cells_bytes;
+    size_t max_out_bytes;
+    pthread_mutex_t queue_mutex;
+} GoldLeafEntitySlabQueueHandle;
+
+JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeCreateEntitySlabQueue(
+    JNIEnv* env,
+    jclass cls,
+    jint deviceIndex,
+    jint maxInBytes,
+    jint maxCellsBytes,
+    jint maxOutBytes
+) {
+    (void)env;
+    (void)cls;
+    if (!g_initialized || deviceIndex < 0 || deviceIndex >= g_device_count
+        || maxInBytes <= 0 || maxCellsBytes <= 0 || maxOutBytes <= 0) {
+        return 0L;
+    }
+    GoldLeafDeviceState* dev = &g_devices[deviceIndex];
+    if (!dev->context || !dev->device) {
+        return 0L;
+    }
+    GoldLeafEntitySlabQueueHandle* q = (GoldLeafEntitySlabQueueHandle*)calloc(1, sizeof(GoldLeafEntitySlabQueueHandle));
+    if (!q) {
+        return 0L;
+    }
+    q->device_index = (int)deviceIndex;
+    q->max_in_bytes = (size_t)maxInBytes;
+    q->max_cells_bytes = (size_t)maxCellsBytes;
+    q->max_out_bytes = (size_t)maxOutBytes;
+    pthread_mutex_init(&q->queue_mutex, NULL);
+
+    cl_int err = CL_SUCCESS;
+    q->queue = fn_clCreateCommandQueue(dev->context, dev->device, 0, &err);
+    if (!q->queue || err != CL_SUCCESS) {
+        fprintf(stderr, "[GoldLeaf-OpenCL S-004] createEntitySlabQueue clCreateCommandQueue failed: %s (%d)\n",
+            goldleaf_cl_err_name(err), (int)err);
+        pthread_mutex_destroy(&q->queue_mutex);
+        free(q);
+        return 0L;
+    }
+    for (int b = 0; b < 2; b++) {
+        q->d_in[b] = fn_clCreateBuffer(dev->context, CL_MEM_READ_ONLY, (size_t)maxInBytes, NULL, &err);
+        if (!q->d_in[b] || err != CL_SUCCESS) {
+            goto fail;
+        }
+        q->d_cells[b] = fn_clCreateBuffer(dev->context, CL_MEM_READ_WRITE, (size_t)maxCellsBytes, NULL, &err);
+        if (!q->d_cells[b] || err != CL_SUCCESS) {
+            goto fail;
+        }
+        q->d_out[b] = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, (size_t)maxOutBytes, NULL, &err);
+        if (!q->d_out[b] || err != CL_SUCCESS) {
+            goto fail;
+        }
+    }
+    return (jlong)(uintptr_t)q;
+
+fail:
+    fprintf(stderr, "[GoldLeaf-OpenCL S-004] createEntitySlabQueue buffer alloc failed: %s (%d)\n",
+        goldleaf_cl_err_name(err), (int)err);
+    for (int b = 0; b < 2; b++) {
+        if (q->d_in[b]) fn_clReleaseMemObject(q->d_in[b]);
+        if (q->d_cells[b]) fn_clReleaseMemObject(q->d_cells[b]);
+        if (q->d_out[b]) fn_clReleaseMemObject(q->d_out[b]);
+    }
+    if (q->queue) fn_clReleaseCommandQueue(q->queue);
+    pthread_mutex_destroy(&q->queue_mutex);
+    free(q);
+    return 0L;
+}
+
+JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeSubmitEntitySlabAsync(
+    JNIEnv* env,
+    jclass cls,
+    jlong jQueueHandle,
+    jint bufIdx,
+    jlong jClearKernelHandle,
+    jlong jBuildKernelHandle,
+    jlong jEvalKernelHandle,
+    jobject pinnedInDirectBuf,
+    jint inBytes,
+    jobject pinnedOutDirectBuf,
+    jint outBytes,
+    jint cap,
+    jint nEntities,
+    jint nPlayers,
+    jint nArchetypes,
+    jint modeFlags
+) {
+    (void)cls;
+    GoldLeafEntitySlabQueueHandle* q = (GoldLeafEntitySlabQueueHandle*)(uintptr_t)jQueueHandle;
+    GoldLeafProgramHandle* clearProg = (GoldLeafProgramHandle*)(uintptr_t)jClearKernelHandle;
+    GoldLeafProgramHandle* buildProg = (GoldLeafProgramHandle*)(uintptr_t)jBuildKernelHandle;
+    GoldLeafProgramHandle* evalProg = (GoldLeafProgramHandle*)(uintptr_t)jEvalKernelHandle;
+    if (!q || !evalProg || !evalProg->kernel || !pinnedInDirectBuf || !pinnedOutDirectBuf
+        || (bufIdx != 0 && bufIdx != 1) || inBytes <= 0 || outBytes <= 0 || nEntities <= 0
+        || (size_t)inBytes > q->max_in_bytes || (size_t)outBytes > q->max_out_bytes) {
+        return CL_INVALID_VALUE;
+    }
+    void* host_in = (*env)->GetDirectBufferAddress(env, pinnedInDirectBuf);
+    void* host_out = (*env)->GetDirectBufferAddress(env, pinnedOutDirectBuf);
+    if (!host_in || !host_out) {
+        return CL_INVALID_VALUE;
+    }
+
+    pthread_mutex_lock(&q->queue_mutex);
+    if (q->done_ev[bufIdx]) {
+        fn_clReleaseEvent(q->done_ev[bufIdx]);
+        q->done_ev[bufIdx] = NULL;
+    }
+    cl_int err = fn_clEnqueueWriteBuffer(
+        q->queue, q->d_in[bufIdx], 0, 0, (size_t)inBytes, host_in, 0, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        pthread_mutex_unlock(&q->queue_mutex);
+        return (jint)err;
+    }
+
+    size_t local_sz = 128;
+    if (q->device_index >= 0 && q->device_index < g_device_count) {
+        size_t pref = g_devices[q->device_index].preferred_local_size;
+        if (pref > 0 && pref <= 256) {
+            local_sz = pref;
+        }
+    }
+    size_t global_sz = (((size_t)nEntities + local_sz - 1u) / local_sz) * local_sz;
+    cl_int c_cap = (cl_int)cap;
+    cl_int c_ne = (cl_int)nEntities;
+    cl_int c_np = (cl_int)nPlayers;
+    cl_int c_na = (cl_int)nArchetypes;
+    cl_int c_mf = (cl_int)modeFlags;
+
+    /* GPU-side spatial hash build (zero CPU spatial hashing, zero cell H2D DMA). */
+    const int need_cells = ((modeFlags & 2) != 0) && ((modeFlags & 8) == 0);
+    if (need_cells && clearProg && clearProg->kernel && buildProg && buildProg->kernel) {
+        size_t clear_global = 4096u;
+        pthread_mutex_lock(&clearProg->kernel_arg_mutex);
+        err = fn_clSetKernelArg(clearProg->kernel, 0, sizeof(cl_mem), &q->d_cells[bufIdx]);
+        if (err == CL_SUCCESS) {
+            err = fn_clEnqueueNDRangeKernel(q->queue, clearProg->kernel, 1, NULL, &clear_global, &local_sz, 0, NULL, NULL);
+        }
+        pthread_mutex_unlock(&clearProg->kernel_arg_mutex);
+        if (err != CL_SUCCESS) {
+            pthread_mutex_unlock(&q->queue_mutex);
+            return (jint)err;
+        }
+
+        pthread_mutex_lock(&buildProg->kernel_arg_mutex);
+        err = fn_clSetKernelArg(buildProg->kernel, 0, sizeof(cl_mem), &q->d_in[bufIdx]);
+        if (err == CL_SUCCESS) err = fn_clSetKernelArg(buildProg->kernel, 1, sizeof(cl_mem), &q->d_cells[bufIdx]);
+        if (err == CL_SUCCESS) err = fn_clSetKernelArg(buildProg->kernel, 2, sizeof(cl_int), &c_ne);
+        if (err == CL_SUCCESS) {
+            err = fn_clEnqueueNDRangeKernel(q->queue, buildProg->kernel, 1, NULL, &global_sz, &local_sz, 0, NULL, NULL);
+        }
+        pthread_mutex_unlock(&buildProg->kernel_arg_mutex);
+        if (err != CL_SUCCESS) {
+            pthread_mutex_unlock(&q->queue_mutex);
+            return (jint)err;
+        }
+    }
+
+    /* Lock order: Level 2 (q->queue_mutex) -> Level 3 (evalProg->kernel_arg_mutex) */
+    pthread_mutex_lock(&evalProg->kernel_arg_mutex);
+    err = fn_clSetKernelArg(evalProg->kernel, 0, sizeof(cl_mem), &q->d_in[bufIdx]);
+    if (err == CL_SUCCESS) err = fn_clSetKernelArg(evalProg->kernel, 1, sizeof(cl_mem), &q->d_cells[bufIdx]);
+    if (err == CL_SUCCESS) err = fn_clSetKernelArg(evalProg->kernel, 2, sizeof(cl_mem), &q->d_out[bufIdx]);
+    if (err == CL_SUCCESS) err = fn_clSetKernelArg(evalProg->kernel, 3, sizeof(cl_int), &c_cap);
+    if (err == CL_SUCCESS) err = fn_clSetKernelArg(evalProg->kernel, 4, sizeof(cl_int), &c_ne);
+    if (err == CL_SUCCESS) err = fn_clSetKernelArg(evalProg->kernel, 5, sizeof(cl_int), &c_np);
+    if (err == CL_SUCCESS) err = fn_clSetKernelArg(evalProg->kernel, 6, sizeof(cl_int), &c_na);
+    if (err == CL_SUCCESS) err = fn_clSetKernelArg(evalProg->kernel, 7, sizeof(cl_int), &c_mf);
+    if (err == CL_SUCCESS) {
+        err = fn_clEnqueueNDRangeKernel(q->queue, evalProg->kernel, 1, NULL, &global_sz, &local_sz, 0, NULL, NULL);
+    }
+    pthread_mutex_unlock(&evalProg->kernel_arg_mutex);
+    if (err != CL_SUCCESS) {
+        pthread_mutex_unlock(&q->queue_mutex);
+        return (jint)err;
+    }
+
+    err = fn_clEnqueueReadBuffer(
+        q->queue, q->d_out[bufIdx], 0, 0, (size_t)outBytes, host_out, 0, NULL, &q->done_ev[bufIdx]);
+    if (err == CL_SUCCESS) {
+        err = fn_clFlush(q->queue);
+    }
+    pthread_mutex_unlock(&q->queue_mutex);
+    return (jint)err;
+}
+
+JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativePollEntitySlabComplete(
+    JNIEnv* env,
+    jclass cls,
+    jlong jQueueHandle,
+    jint bufIdx
+) {
+    (void)env;
+    (void)cls;
+    GoldLeafEntitySlabQueueHandle* q = (GoldLeafEntitySlabQueueHandle*)(uintptr_t)jQueueHandle;
+    if (!q || (bufIdx != 0 && bufIdx != 1)) {
+        return CL_INVALID_VALUE;
+    }
+    pthread_mutex_lock(&q->queue_mutex);
+    cl_event ev = q->done_ev[bufIdx];
+    if (!ev) {
+        pthread_mutex_unlock(&q->queue_mutex);
+        return 1;
+    }
+    cl_int status = 0;
+    cl_int err = fn_clGetEventInfo(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(cl_int), &status, NULL);
+    if (err != CL_SUCCESS) {
+        fn_clReleaseEvent(ev);
+        q->done_ev[bufIdx] = NULL;
+        pthread_mutex_unlock(&q->queue_mutex);
+        return (jint)err;
+    }
+    if (status == CL_COMPLETE) {
+        fn_clReleaseEvent(ev);
+        q->done_ev[bufIdx] = NULL;
+        pthread_mutex_unlock(&q->queue_mutex);
+        return 1;
+    }
+    if (status < 0) {
+        fn_clReleaseEvent(ev);
+        q->done_ev[bufIdx] = NULL;
+        pthread_mutex_unlock(&q->queue_mutex);
+        return (jint)status;
+    }
+    pthread_mutex_unlock(&q->queue_mutex);
+    return 0;
+}
+
+JNIEXPORT void JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeDestroyEntitySlabQueue(
+    JNIEnv* env,
+    jclass cls,
+    jlong jQueueHandle
+) {
+    (void)env;
+    (void)cls;
+    GoldLeafEntitySlabQueueHandle* q = (GoldLeafEntitySlabQueueHandle*)(uintptr_t)jQueueHandle;
+    if (!q) {
+        return;
+    }
+    pthread_mutex_lock(&q->queue_mutex);
+    if (q->queue) {
+        finish_queue_checked(q->queue, "entity_slab_queue_destroy");
+    }
+    for (int b = 0; b < 2; b++) {
+        if (q->done_ev[b]) {
+            fn_clReleaseEvent(q->done_ev[b]);
+            q->done_ev[b] = NULL;
+        }
+        if (q->d_in[b]) {
+            fn_clReleaseMemObject(q->d_in[b]);
+            q->d_in[b] = NULL;
+        }
+        if (q->d_cells[b]) {
+            fn_clReleaseMemObject(q->d_cells[b]);
+            q->d_cells[b] = NULL;
+        }
+        if (q->d_out[b]) {
+            fn_clReleaseMemObject(q->d_out[b]);
+            q->d_out[b] = NULL;
+        }
+    }
+    if (q->queue) {
+        fn_clReleaseCommandQueue(q->queue);
+        q->queue = NULL;
+    }
+    pthread_mutex_unlock(&q->queue_mutex);
+    pthread_mutex_destroy(&q->queue_mutex);
+    free(q);
 }

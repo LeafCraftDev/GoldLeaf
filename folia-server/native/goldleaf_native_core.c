@@ -1404,3 +1404,352 @@ GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
 
     return GL_OK;
 }
+
+static inline float gl_fabsf_inline(const float v) {
+    return v < 0.0f ? -v : v;
+}
+
+static inline int32_t gl_floor_i32_inline(const float v) {
+    const int32_t iv = (int32_t)v;
+    return v < (float)iv ? (iv - 1) : iv;
+}
+
+typedef struct {
+    float pos_x;
+    float pos_y;
+    float pos_z;
+    float half_w;
+    float half_y;
+    float half_z;
+    float track_d2;
+    uint32_t flags;
+} GlEntityIn32;
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+    float pad;
+} GlPlayerIn16;
+
+typedef struct {
+    float push_dx;
+    float push_dz;
+    int32_t cram_count;
+    int32_t np_idx;
+    float np_d2;
+    uint32_t pad;
+    uint64_t beh_mask;
+} GlEntityOut32;
+
+#if defined(_MSC_VER)
+static __declspec(thread) int32_t g_entity_cell_next[65536];
+#else
+static _Thread_local int32_t g_entity_cell_next[65536];
+#endif
+
+GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
+    const uint8_t* in_buf,
+    uint8_t* out_buf,
+    int32_t cap,
+    int32_t n_entities,
+    int32_t n_players,
+    int32_t n_archetypes,
+    int32_t mode_flags
+) {
+    if (in_buf == NULL || out_buf == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (cap <= 0 || cap > 65536 || (cap & 63) != 0 || n_entities < 0 || n_entities > cap
+        || n_players < 0 || n_players > GL_ENTITY_SLAB_MAX_PLAYERS
+        || n_archetypes < 0 || n_archetypes > GL_ENTITY_SLAB_MAX_ARCHETYPES) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    const GlEntityIn32* in_ent = (const GlEntityIn32*)in_buf;
+    const size_t off_pl = (((size_t)n_entities * sizeof(GlEntityIn32)) + 63u) & ~63u;
+    const GlPlayerIn16* pl = (const GlPlayerIn16*)(in_buf + off_pl);
+
+    const int do_k1 = (mode_flags & GL_ENTITY_MODE_K1) != 0;
+    const int do_k2 = (mode_flags & GL_ENTITY_MODE_K2) != 0;
+    const int do_k3 = (mode_flags & GL_ENTITY_MODE_K3) != 0;
+    const int region_has_oversized = (mode_flags & GL_ENTITY_MODE_REGION_HAS_OVERSIZED) != 0;
+    int32_t max_collisions = (mode_flags >> 16) & 0xFF;
+    if (max_collisions <= 0) {
+        max_collisions = 8;
+    }
+
+    const uint64_t* mem_p0 = NULL;
+    const uint64_t* mem_p1 = NULL;
+    const uint64_t* beh_cand = NULL;
+    const uint64_t* req_p0 = NULL;
+    const uint64_t* req_p1 = NULL;
+    const uint64_t* req_a0 = NULL;
+    const uint64_t* req_a1 = NULL;
+    if (do_k1 && n_archetypes > 0) {
+        const size_t off_k1 = (off_pl + (size_t)GL_ENTITY_SLAB_MAX_PLAYERS * sizeof(GlPlayerIn16) + 63u) & ~63u;
+        const size_t off_m0 = off_k1;
+        const size_t off_m1 = off_m0 + (size_t)n_entities * 8u;
+        const size_t off_bc = off_m1 + (size_t)n_entities * 8u;
+        const size_t off_rp0 = (off_bc + (size_t)n_entities * 8u + 63u) & ~63u;
+        const size_t rules_bytes = (size_t)n_archetypes * (size_t)GL_ENTITY_SLAB_MAX_BEHAVIORS * 8u;
+        mem_p0 = (const uint64_t*)(in_buf + off_m0);
+        mem_p1 = (const uint64_t*)(in_buf + off_m1);
+        beh_cand = (const uint64_t*)(in_buf + off_bc);
+        req_p0 = (const uint64_t*)(in_buf + off_rp0);
+        req_p1 = (const uint64_t*)(in_buf + off_rp0 + rules_bytes);
+        req_a0 = (const uint64_t*)(in_buf + off_rp0 + rules_bytes * 2u);
+        req_a1 = (const uint64_t*)(in_buf + off_rp0 + rules_bytes * 3u);
+    }
+
+    GlEntityOut32* out_ent = (GlEntityOut32*)out_buf;
+
+    int32_t cell_head[GL_ENTITY_SLAB_CELL_BUCKETS];
+    int32_t* cell_next = NULL;
+    if (do_k2 && !region_has_oversized && n_entities > 0) {
+        for (int32_t h = 0; h < GL_ENTITY_SLAB_CELL_BUCKETS; h++) {
+            cell_head[h] = -1;
+        }
+        cell_next = g_entity_cell_next;
+        for (int32_t i = 0; i < n_entities; i++) {
+            const uint32_t f = in_ent[i].flags;
+            if ((f & GL_ENTITY_FLAG_PUSHABLE) != 0u && (f & GL_ENTITY_FLAG_OVERSIZED) == 0u) {
+                const int32_t cx = gl_floor_i32_inline(in_ent[i].pos_x * 0.25f);
+                const int32_t cz = gl_floor_i32_inline(in_ent[i].pos_z * 0.25f);
+                const uint32_t h = (((uint32_t)cx * 73856093u) ^ ((uint32_t)cz * 19349663u))
+                    & (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
+                cell_next[i] = cell_head[h];
+                cell_head[h] = i;
+            } else {
+                cell_next[i] = -1;
+            }
+        }
+    }
+
+    for (int32_t i = 0; i < n_entities; i++) {
+        const GlEntityIn32 ei = in_ent[i];
+        const uint32_t f = ei.flags;
+        GlEntityOut32 o;
+        o.push_dx = 0.0f;
+        o.push_dz = 0.0f;
+        o.cram_count = -1;
+        o.np_idx = -1;
+        o.np_d2 = 3.402823466e+38f;
+        o.pad = 0u;
+        o.beh_mask = 0ULL;
+
+        /* K1: Exact Brain 128-bit precondition gate */
+        if (do_k1 && n_archetypes > 0 && (f & GL_ENTITY_FLAG_HAS_BRAIN) != 0u) {
+            const uint32_t arch = (f >> 8u) & 63u;
+            uint64_t cand = beh_cand[i];
+            if (arch < (uint32_t)n_archetypes && cand != 0ULL) {
+                const uint64_t p0 = mem_p0[i];
+                const uint64_t p1 = mem_p1[i];
+                const size_t base = (size_t)arch * (size_t)GL_ENTITY_SLAB_MAX_BEHAVIORS;
+                uint64_t active = 0ULL;
+                while (cand != 0ULL) {
+                    const int32_t b = gl_ctz64(cand);
+                    cand &= (cand - 1ULL);
+                    const size_t idx = base + (size_t)b;
+                    const uint64_t rp0 = req_p0[idx];
+                    const uint64_t rp1 = req_p1[idx];
+                    const uint64_t ra0 = req_a0[idx];
+                    const uint64_t ra1 = req_a1[idx];
+                    if (((p0 & rp0) == rp0) && ((p1 & rp1) == rp1)
+                        && ((p0 & ra0) == 0ULL) && ((p1 & ra1) == 0ULL)) {
+                        active |= (1ULL << (uint32_t)b);
+                    }
+                }
+                o.beh_mask = active;
+            }
+        }
+
+        /* K2: Exact vanilla 3D AABB push repulsion + cramming count */
+        if (do_k2 && (f & GL_ENTITY_FLAG_SIMPLE_PUSHABLE) != 0u) {
+            if (!region_has_oversized && (f & GL_ENTITY_FLAG_OVERSIZED) == 0u && cell_next != NULL) {
+                int32_t cram = 0;
+                int32_t pushed = 0;
+                float pdx = 0.0f;
+                float pdz = 0.0f;
+                int fallback = 0;
+                const int32_t cx = gl_floor_i32_inline(ei.pos_x * 0.25f);
+                const int32_t cz = gl_floor_i32_inline(ei.pos_z * 0.25f);
+                for (int32_t dz = -1; dz <= 1 && !fallback; dz++) {
+                    for (int32_t dx = -1; dx <= 1 && !fallback; dx++) {
+                        const uint32_t h = (((uint32_t)(cx + dx) * 73856093u)
+                            ^ ((uint32_t)(cz + dz) * 19349663u)) & (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
+                        int32_t j = cell_head[h];
+                        int32_t guard = 0;
+                        while (j >= 0 && guard < 256) {
+                            if (j != i) {
+                                const GlEntityIn32 ej = in_ent[j];
+                                if ((ej.flags & GL_ENTITY_FLAG_PUSHABLE) != 0u) {
+                                    if (gl_fabsf_inline(ei.pos_x - ej.pos_x) < (ei.half_w + ej.half_w)
+                                        && gl_fabsf_inline(ei.pos_z - ej.pos_z) < (ei.half_z + ej.half_z)
+                                        && gl_fabsf_inline(ei.pos_y - ej.pos_y) < (ei.half_y + ej.half_y)) {
+                                        if ((ej.flags & GL_ENTITY_FLAG_SIMPLE_PUSHABLE) == 0u) {
+                                            fallback = 1;
+                                            break;
+                                        }
+                                        cram++;
+                                        if (pushed < max_collisions) {
+                                            float xa = ei.pos_x - ej.pos_x;
+                                            float za = ei.pos_z - ej.pos_z;
+                                            const float ax = gl_fabsf_inline(xa);
+                                            const float az = gl_fabsf_inline(za);
+                                            float dd = ax > az ? ax : az;
+                                            if (dd >= 0.01f) {
+                                                dd = sqrtf(dd);
+                                                xa /= dd;
+                                                za /= dd;
+                                                float pw = 1.0f / dd;
+                                                if (pw > 1.0f) {
+                                                    pw = 1.0f;
+                                                }
+                                                xa *= pw * 0.10f;
+                                                za *= pw * 0.10f;
+                                                pdx += xa;
+                                                pdz += za;
+                                            }
+                                            pushed++;
+                                        }
+                                    }
+                                }
+                            }
+                            j = cell_next[j];
+                            guard++;
+                        }
+                        if (j >= 0) {
+                            fallback = 1;
+                        }
+                    }
+                }
+                if (!fallback) {
+                    o.push_dx = pdx;
+                    o.push_dz = pdz;
+                    o.cram_count = cram;
+                }
+            }
+        }
+
+        /* K3: Exact N x P nearest-player 3D squared distance */
+        if (do_k3) {
+            int32_t best_p = -1;
+            float best_d2 = 3.402823466e+38f;
+            for (int32_t p = 0; p < n_players; p++) {
+                const float dx = ei.pos_x - pl[p].x;
+                const float dy = ei.pos_y - pl[p].y;
+                const float dz = ei.pos_z - pl[p].z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_p = p;
+                }
+            }
+            o.np_idx = best_p;
+            o.np_d2 = best_d2;
+        }
+
+        out_ent[i] = o;
+    }
+
+    return GL_OK;
+}
+
+GL_EXPORT int32_t gl_entity_k4_mlp_eval_batch(
+    const int8_t* x_in,
+    const int8_t* w1,
+    const int32_t* b1,
+    const int8_t* w2,
+    const int32_t* b2,
+    const int8_t* w3,
+    const int32_t* b3,
+    int32_t* out_logits,
+    int32_t* out_packed,
+    int32_t n,
+    int32_t d_in,
+    int32_t h1,
+    int32_t h2,
+    int32_t d_out,
+    int32_t m1,
+    int32_t sh1,
+    int32_t m2,
+    int32_t sh2
+) {
+    if (n == 0) {
+        return GL_OK;
+    }
+    if (x_in == NULL || w1 == NULL || b1 == NULL || w2 == NULL || b2 == NULL || w3 == NULL || b3 == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (out_logits == NULL && out_packed == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (n < 0 || d_in <= 0 || d_in > 128 || h1 <= 0 || h1 > 128 || h2 <= 0 || h2 > 128
+        || d_out < 11 || d_out > 64 || sh1 < 0 || sh1 > 31 || sh2 < 0 || sh2 > 31 || m1 < 0 || m2 < 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    int32_t a1[128];
+    int32_t a2[128];
+    int32_t logits[64];
+
+    for (int32_t i = 0; i < n; i++) {
+        const int8_t* xi = x_in + (size_t)i * (size_t)d_in;
+        for (int32_t o = 0; o < h1; o++) {
+            int32_t acc = b1[o];
+            const int8_t* wo = w1 + (size_t)o * (size_t)d_in;
+            for (int32_t k = 0; k < d_in; k++) {
+                acc += (int32_t)xi[k] * (int32_t)wo[k];
+            }
+            if (acc < 0) {
+                acc = 0;
+            }
+            const int64_t sc = ((int64_t)acc * (int64_t)m1) >> (uint32_t)sh1;
+            a1[o] = sc > 127 ? 127 : (int32_t)sc;
+        }
+        for (int32_t o = 0; o < h2; o++) {
+            int32_t acc = b2[o];
+            const int8_t* wo = w2 + (size_t)o * (size_t)h1;
+            for (int32_t k = 0; k < h1; k++) {
+                acc += a1[k] * (int32_t)wo[k];
+            }
+            if (acc < 0) {
+                acc = 0;
+            }
+            const int64_t sc = ((int64_t)acc * (int64_t)m2) >> (uint32_t)sh2;
+            a2[o] = sc > 127 ? 127 : (int32_t)sc;
+        }
+        int32_t* dst = (out_logits != NULL) ? (out_logits + (size_t)i * (size_t)d_out) : logits;
+        for (int32_t o = 0; o < d_out; o++) {
+            int32_t acc = b3[o];
+            const int8_t* wo = w3 + (size_t)o * (size_t)h2;
+            for (int32_t k = 0; k < h2; k++) {
+                acc += a2[k] * (int32_t)wo[k];
+            }
+            dst[o] = acc;
+        }
+        if (out_packed != NULL) {
+            int32_t best_a = 0;
+            int32_t second_a = 4;
+            int32_t best_v = dst[0];
+            int32_t second_v = INT32_MIN;
+            for (int32_t a = 1; a < 9; a++) {
+                const int32_t v = dst[a];
+                if (v > best_v) {
+                    second_v = best_v;
+                    second_a = best_a;
+                    best_v = v;
+                    best_a = a;
+                } else if (v > second_v) {
+                    second_v = v;
+                    second_a = a;
+                }
+            }
+            const int32_t jump_bit = dst[9] > 0 ? 1 : 0;
+            const int32_t reach_bit = dst[10] > 0 ? 1 : 0;
+            out_packed[i] = (best_a & 0xF) | (jump_bit << 4) | (reach_bit << 5) | ((second_a & 0xF) << 8);
+        }
+    }
+    return GL_OK;
+}
