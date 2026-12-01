@@ -1147,8 +1147,7 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
      */
     public static byte[] wrapProxySafeStoredZlib(final byte[] payload) {
         Objects.requireNonNull(payload, "payload");
-        final Deflater deflater = new Deflater(Deflater.NO_COMPRESSION);
-        try {
+        try (final Deflater deflater = new Deflater(Deflater.NO_COMPRESSION)) {
             deflater.setInput(payload);
             deflater.finish();
             final ByteArrayOutputStream out = new ByteArrayOutputStream(payload.length + 32);
@@ -1160,8 +1159,6 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
                 }
             }
             return out.toByteArray();
-        } finally {
-            deflater.end();
         }
     }
 
@@ -1174,8 +1171,7 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
         if (maxBytes < 1) {
             throw new IllegalArgumentException("maxBytes must be >= 1, got " + maxBytes);
         }
-        final Inflater inflater = new Inflater();
-        try {
+        try (final Inflater inflater = new Inflater()) {
             inflater.setInput(wrapped);
             final ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(wrapped.length, maxBytes));
             final byte[] buf = new byte[4096];
@@ -1197,8 +1193,6 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
             return out.toByteArray();
         } catch (final DataFormatException ex) {
             throw new IOException("Corrupt proxy-safe Zlib frame", ex);
-        } finally {
-            inflater.end();
         }
     }
 

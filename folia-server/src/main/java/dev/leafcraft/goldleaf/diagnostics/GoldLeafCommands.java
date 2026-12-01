@@ -3,6 +3,9 @@ package dev.leafcraft.goldleaf.diagnostics;
 import dev.leafcraft.goldleaf.bot.SyntheticPlayerHandle;
 import dev.leafcraft.goldleaf.bot.SyntheticPlayerService;
 import dev.leafcraft.goldleaf.security.DecodeTimePacketGuard;
+import dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine;
+import dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar;
+import dev.leafcraft.goldleaf.storage.ShardedColdStorageCoordinator;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
@@ -64,7 +67,7 @@ public final class GoldLeafCommands {
                 return true;
             }
             if (args.length == 0) {
-                sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]>");
+                sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>>");
                 return true;
             }
             final String sub = args[0].toLowerCase(Locale.ROOT);
@@ -72,8 +75,9 @@ public final class GoldLeafCommands {
                 case "hud" -> handleHud(sender);
                 case "status" -> handleStatus(sender);
                 case "tp" -> handleAsyncTeleport(sender, args);
+                case "shard" -> handleShard(sender, args);
                 default -> {
-                    sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]>");
+                    sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>>");
                     yield true;
                 }
             };
@@ -156,6 +160,61 @@ public final class GoldLeafCommands {
                 }
             });
             return true;
+        }
+
+        private static boolean handleShard(final CommandSender sender, final String[] args) {
+            final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+            if (engine == null) {
+                sender.sendMessage("GoldLeaf native sharding is not enabled on this server.");
+                return true;
+            }
+            if (args.length < 2) {
+                sender.sendMessage("Usage: /goldleaf shard <drain [targetShardId]|status>");
+                return true;
+            }
+            final String action = args[1].toLowerCase(Locale.ROOT);
+            switch (action) {
+                case "status" -> {
+                    sender.sendMessage(
+                        "GoldLeaf Shard '" + engine.localNodeId()
+                            + "' | draining=" + engine.isDraining()
+                            + " | localLeases=" + engine.leaseTable().listLocalLeases().size()
+                            + " | transfersCompleted=" + engine.leaseTransfersCompleted()
+                            + " | transfersAborted=" + engine.leaseTransfersAborted()
+                    );
+                    return true;
+                }
+                case "drain" -> {
+                    final String preferredTarget = args.length >= 3 ? args[2] : null;
+                    final GoldLeafShardEngine.WarmRebootDrainReport report =
+                        engine.drainShardForWarmReboot(preferredTarget, null);
+                    final ShardedColdStorageCoordinator cold = ShardedColdStorageCoordinator.getActive();
+                    if (cold != null) {
+                        cold.requestAsyncFlush();
+                    }
+                    if (report.failureReason() != null) {
+                        sender.sendMessage(
+                            "GoldLeaf warm-reboot drain warning: " + report.failureReason()
+                                + " (owned=" + report.totalOwnedLeases()
+                                + ", transferred=" + report.transferredLeases()
+                                + ", failed=" + report.failedLeases() + ")"
+                        );
+                    } else {
+                        sender.sendMessage(
+                            "GoldLeaf warm-reboot drain initiated -> target='"
+                                + (report.targetShardId() != null ? report.targetShardId() : "none")
+                                + "' (owned=" + report.totalOwnedLeases()
+                                + ", transferred=" + report.transferredLeases()
+                                + ", players=" + report.playersHandoffEmitted() + ")"
+                        );
+                    }
+                    return true;
+                }
+                default -> {
+                    sender.sendMessage("Usage: /goldleaf shard <drain [targetShardId]|status>");
+                    return true;
+                }
+            }
         }
     }
 

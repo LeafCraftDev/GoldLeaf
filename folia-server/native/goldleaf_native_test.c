@@ -28,6 +28,27 @@
     } \
 } while (0)
 
+#define ASSERT_EQ_I32_CLEANUP(expected, actual, msg) do { \
+    int32_t _e = (expected); \
+    int32_t _a = (actual); \
+    if (_e != _a) { \
+        fprintf(stderr, "FAIL [%s]: expected=%d actual=%d\n", (msg), _e, _a); \
+        rc = 1; \
+        goto cleanup; \
+    } \
+} while (0)
+
+#define ASSERT_EQ_U64_CLEANUP(expected, actual, msg) do { \
+    uint64_t _e = (expected); \
+    uint64_t _a = (actual); \
+    if (_e != _a) { \
+        fprintf(stderr, "FAIL [%s]: expected=0x%llx actual=0x%llx\n", \
+            (msg), (unsigned long long)_e, (unsigned long long)_a); \
+        rc = 1; \
+        goto cleanup; \
+    } \
+} while (0)
+
 static uint32_t next_u32(uint32_t* state) {
     uint32_t x = *state;
     x ^= x << 13;
@@ -73,13 +94,14 @@ static int test_abi_and_bounds(void) {
 }
 
 static int test_octree_and_unpack_parity(void) {
+    int rc = 0;
     int32_t* blocks = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     int32_t* out_scalar = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     int32_t* out_active = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     uint8_t* payload = (uint8_t*)calloc(6144, sizeof(uint8_t));
     if (!blocks || !out_scalar || !out_active || !payload) {
-        free(blocks); free(out_scalar); free(out_active); free(payload);
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     uint32_t rng = 0x12345678u;
@@ -88,9 +110,9 @@ static int test_octree_and_unpack_parity(void) {
             blocks[i] = (next_u32(&rng) % 10 == 0) ? (int32_t)(next_u32(&rng) & 31u) : 0;
         }
         uint64_t m_scalar = 0, m_active = 0;
-        ASSERT_EQ_I32(GL_OK, gl_antixray_octree_mask64_scalar(blocks, GOLDLEAF_SECTION_VOXELS, 0, &m_scalar), "oct_s");
-        ASSERT_EQ_I32(GL_OK, gl_antixray_octree_mask64(blocks, GOLDLEAF_SECTION_VOXELS, 0, &m_active), "oct_a");
-        ASSERT_EQ_U64(m_scalar, m_active, "octree_parity");
+        ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_octree_mask64_scalar(blocks, GOLDLEAF_SECTION_VOXELS, 0, &m_scalar), "oct_s");
+        ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_octree_mask64(blocks, GOLDLEAF_SECTION_VOXELS, 0, &m_active), "oct_a");
+        ASSERT_EQ_U64_CLEANUP(m_scalar, m_active, "octree_parity");
     }
 
     const int32_t bit_widths[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12};
@@ -101,30 +123,32 @@ static int test_octree_and_unpack_parity(void) {
             payload[i] = (uint8_t)(next_u32(&rng) & 0xFFu);
         }
         const int32_t pal_len = (1 << (bits > 4 ? 4 : bits)) - 1;
-        ASSERT_EQ_I32(GL_OK, gl_lca_unpack_flat_ordinals_scalar(payload, bytes, bits, pal_len, out_scalar, GOLDLEAF_SECTION_VOXELS), "upk_s");
-        ASSERT_EQ_I32(GL_OK, gl_lca_unpack_flat_ordinals(payload, bytes, bits, pal_len, out_active, GOLDLEAF_SECTION_VOXELS), "upk_a");
+        ASSERT_EQ_I32_CLEANUP(GL_OK, gl_lca_unpack_flat_ordinals_scalar(payload, bytes, bits, pal_len, out_scalar, GOLDLEAF_SECTION_VOXELS), "upk_s");
+        ASSERT_EQ_I32_CLEANUP(GL_OK, gl_lca_unpack_flat_ordinals(payload, bytes, bits, pal_len, out_active, GOLDLEAF_SECTION_VOXELS), "upk_a");
         if (memcmp(out_scalar, out_active, GOLDLEAF_SECTION_VOXELS * sizeof(int32_t)) != 0) {
             fprintf(stderr, "FAIL: unpack parity mismatch for bits=%d\n", bits);
-            free(blocks); free(out_scalar); free(out_active); free(payload);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
     }
 
+cleanup:
     free(blocks);
     free(out_scalar);
     free(out_active);
     free(payload);
-    return 0;
+    return rc;
 }
 
 static int test_lca_encode_roundtrip(void) {
+    int rc = 0;
     int32_t* lut = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     int32_t* unpacked = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     int64_t* raw = (int64_t*)calloc(512, sizeof(int64_t));
     uint8_t* out = (uint8_t*)calloc(4128, sizeof(uint8_t));
     if (!lut || !unpacked || !raw || !out) {
-        free(lut); free(unpacked); free(raw); free(out);
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
         lut[i] = (i >> 6) & 63;
@@ -142,24 +166,25 @@ static int test_lca_encode_roundtrip(void) {
 
     uint64_t octree_mask = 0;
     const int32_t off = 16;
-    ASSERT_EQ_I32(GL_OK, gl_lca_encode_flat_bitpack(
+    ASSERT_EQ_I32_CLEANUP(GL_OK, gl_lca_encode_flat_bitpack(
         raw, 256, storage_bits, flat_bits, pal_len, lut, GOLDLEAF_SECTION_VOXELS, out, off, 4128, &octree_mask), "lca_enc_rt");
-    ASSERT_EQ_I32(GL_OK, gl_lca_unpack_flat_ordinals(
+    ASSERT_EQ_I32_CLEANUP(GL_OK, gl_lca_unpack_flat_ordinals(
         out + off, (GOLDLEAF_SECTION_VOXELS * flat_bits) >> 3, flat_bits, pal_len, unpacked, GOLDLEAF_SECTION_VOXELS), "lca_upk_rt");
     for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
-        ASSERT_EQ_I32((i * 5 + 1) % pal_len, unpacked[i], "lca_rt_voxel");
+        ASSERT_EQ_I32_CLEANUP((i * 5 + 1) % pal_len, unpacked[i], "lca_rt_voxel");
     }
 
     /* Inject out-of-range ordinal -> must return GL_ERR_BOUNDS. */
     raw[0] |= ((int64_t)pal_len);
-    ASSERT_EQ_I32(GL_ERR_BOUNDS, gl_lca_encode_flat_bitpack(
+    ASSERT_EQ_I32_CLEANUP(GL_ERR_BOUNDS, gl_lca_encode_flat_bitpack(
         raw, 256, storage_bits, flat_bits, pal_len, lut, GOLDLEAF_SECTION_VOXELS, out, off, 4128, &octree_mask), "lca_enc_oob");
 
+cleanup:
     free(lut);
     free(unpacked);
     free(raw);
     free(out);
-    return 0;
+    return rc;
 }
 
 static int test_ore_rasterize_batch(void) {
@@ -200,15 +225,16 @@ static int test_ore_rasterize_batch(void) {
 }
 
 static int test_light_compute_chunk(void) {
+    int rc = 0;
     const int32_t secs = 2;
-    uint8_t* voxels = (uint8_t*)calloc((size_t)(secs * 4096), 1);
-    uint8_t* scratch = (uint8_t*)calloc((size_t)(secs * 4096), 1);
-    uint8_t* sky_out = (uint8_t*)calloc((size_t)(secs * 2048), 1);
-    uint8_t* blk_out = (uint8_t*)calloc((size_t)(secs * 2048), 1);
+    uint8_t* voxels = (uint8_t*)calloc((size_t)secs * 4096u, 1);
+    uint8_t* scratch = (uint8_t*)calloc((size_t)secs * 4096u, 1);
+    uint8_t* sky_out = (uint8_t*)calloc((size_t)secs * 2048u, 1);
+    uint8_t* blk_out = (uint8_t*)calloc((size_t)secs * 2048u, 1);
     uint8_t flags[2] = {0, 0};
     if (!voxels || !scratch || !sky_out || !blk_out) {
-        free(voxels); free(scratch); free(sky_out); free(blk_out);
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     /* Solid opaque floor at y=0..15 (section 0), open air in section 1, torch at (8,16,8). */
@@ -217,30 +243,32 @@ static int test_light_compute_chunk(void) {
     }
     voxels[(16 << 8) | (8 << 4) | 8] = (uint8_t)(14u << 4u);
 
-    ASSERT_EQ_I32(GL_ERR_NULL, gl_light_compute_chunk(
+    ASSERT_EQ_I32_CLEANUP(GL_ERR_NULL, gl_light_compute_chunk(
         NULL, secs, 1, scratch, secs * 4096, sky_out, blk_out, flags), "light_null");
-    ASSERT_EQ_I32(GL_ERR_OUTPUT_TOO_SMALL, gl_light_compute_chunk(
+    ASSERT_EQ_I32_CLEANUP(GL_ERR_OUTPUT_TOO_SMALL, gl_light_compute_chunk(
         voxels, secs, 1, scratch, 100, sky_out, blk_out, flags), "light_small");
-    ASSERT_EQ_I32(GL_OK, gl_light_compute_chunk(
+    ASSERT_EQ_I32_CLEANUP(GL_OK, gl_light_compute_chunk(
         voxels, secs, 1, scratch, secs * 4096, sky_out, blk_out, flags), "light_ok");
 
     /* Section 0 is completely opaque -> SKY_ALL_ZERO (1) | BLK_ALL_ZERO (4) == 5, no bottom leak. */
-    ASSERT_EQ_I32(5, (int32_t)flags[0], "light_sec0_flags");
+    ASSERT_EQ_I32_CLEANUP(5, (int32_t)flags[0], "light_sec0_flags");
     /* Section 1 is completely open sky -> SKY_ALL_15 (2), has block light -> not BLK_ALL_ZERO. */
-    ASSERT_EQ_I32(2, (int32_t)flags[1], "light_sec1_flags");
+    ASSERT_EQ_I32_CLEANUP(2, (int32_t)flags[1], "light_sec1_flags");
     /* Torch at (8,16,8) -> section 1, ly=0, pair=(8<<3)|(8>>1)=68, low nibble=14, neighbor (9,16,8)=13. */
-    ASSERT_EQ_I32(0xDE, (int32_t)blk_out[2048 + 68], "light_torch_pair");
+    ASSERT_EQ_I32_CLEANUP(0xDE, (int32_t)blk_out[2048 + 68], "light_torch_pair");
 
+cleanup:
     free(voxels); free(scratch); free(sky_out); free(blk_out);
-    return 0;
+    return rc;
 }
 
 static int test_lca_unpack_delta_roaring(void) {
+    int rc = 0;
     int32_t* lut = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     int32_t* out = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     if (!lut || !out) {
-        free(lut); free(out);
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
         lut[i] = i;
@@ -250,24 +278,26 @@ static int test_lca_unpack_delta_roaring(void) {
     const uint8_t payload[7] = { 0x00, 0x2A, 0x80, 0x02, 10, 5, 0 };
     const int16_t offsets[2] = { 0, 2 };
 
-    ASSERT_EQ_I32(GL_ERR_NULL, gl_lca_unpack_delta_roaring(
+    ASSERT_EQ_I32_CLEANUP(GL_ERR_NULL, gl_lca_unpack_delta_roaring(
         NULL, 7, offsets, 2, 0, ~0ULL, lut, 4096, out, 4096), "dr_null");
-    ASSERT_EQ_I32(GL_OK, gl_lca_unpack_delta_roaring(
+    ASSERT_EQ_I32_CLEANUP(GL_OK, gl_lca_unpack_delta_roaring(
         payload, 7, offsets, 2, 0, ~0ULL, lut, 4096, out, 4096), "dr_ok");
-    ASSERT_EQ_I32(1, out[42], "dr_ord1");
-    ASSERT_EQ_I32(2, out[10], "dr_ord2_a");
-    ASSERT_EQ_I32(2, out[17], "dr_ord2_b");
-    ASSERT_EQ_I32(0, out[0], "dr_bg");
+    ASSERT_EQ_I32_CLEANUP(1, out[42], "dr_ord1");
+    ASSERT_EQ_I32_CLEANUP(2, out[10], "dr_ord2_a");
+    ASSERT_EQ_I32_CLEANUP(2, out[17], "dr_ord2_b");
+    ASSERT_EQ_I32_CLEANUP(0, out[0], "dr_bg");
 
     /* Truncated payload must fail closed with GL_ERR_BOUNDS. */
-    ASSERT_EQ_I32(GL_ERR_BOUNDS, gl_lca_unpack_delta_roaring(
+    ASSERT_EQ_I32_CLEANUP(GL_ERR_BOUNDS, gl_lca_unpack_delta_roaring(
         payload, 4, offsets, 2, 0, ~0ULL, lut, 4096, out, 4096), "dr_trunc");
 
+cleanup:
     free(lut); free(out);
-    return 0;
+    return rc;
 }
 
 static int test_antixray_and_encode_avx2_parity(void) {
+    int rc = 0;
     int32_t* src = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     int32_t* dst_s = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
     int32_t* dst_a = (int32_t*)calloc(GOLDLEAF_SECTION_VOXELS, sizeof(int32_t));
@@ -278,9 +308,8 @@ static int test_antixray_and_encode_avx2_parity(void) {
     uint8_t* enc_a = (uint8_t*)calloc(4096, sizeof(uint8_t));
     int64_t* raw = (int64_t*)calloc(512, sizeof(int64_t));
     if (!src || !dst_s || !dst_a || !opaque || !hidden || !lut || !enc_s || !enc_a || !raw) {
-        free(src); free(dst_s); free(dst_a); free(opaque); free(hidden);
-        free(lut); free(enc_s); free(enc_a); free(raw);
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     opaque[1] = 1; opaque[2] = 1; opaque[17] = 1; opaque[18] = 1; /* includes mask_len-1 tail index */
@@ -299,7 +328,7 @@ static int test_antixray_and_encode_avx2_parity(void) {
     }
 
     uint64_t octree = 0ULL;
-    ASSERT_EQ_I32(GL_OK, gl_antixray_octree_mask64(src, GOLDLEAF_SECTION_VOXELS, 0, &octree), "ax_oct");
+    ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_octree_mask64(src, GOLDLEAF_SECTION_VOXELS, 0, &octree), "ax_oct");
     const uint64_t masks[2] = { octree, octree & 0x0F0F0F0F0F0F0F0FULL };
     const int32_t repl_pow2[4] = { 1, 2, 17, 18 };
     const int32_t repl_nonpow2[3] = { 1, 17, 18 };
@@ -307,36 +336,39 @@ static int test_antixray_and_encode_avx2_parity(void) {
     for (int m = 0; m < 2; m++) {
         for (int bound = 0; bound <= 1; bound++) {
             int32_t st_s[3] = {0}, st_a[3] = {0};
-            ASSERT_EQ_I32(GL_OK, gl_antixray_obfuscate_mode1_scalar(
+            ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_obfuscate_mode1_scalar(
                 src, dst_s, GOLDLEAF_SECTION_VOXELS, masks[m], hidden, 19, opaque, 19, 1, bound, st_s), "m1_s");
-            ASSERT_EQ_I32(GL_OK, gl_antixray_obfuscate_mode1(
+            ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_obfuscate_mode1(
                 src, dst_a, GOLDLEAF_SECTION_VOXELS, masks[m], hidden, 19, opaque, 19, 1, bound, st_a), "m1_a");
             if (memcmp(dst_s, dst_a, GOLDLEAF_SECTION_VOXELS * sizeof(int32_t)) != 0
                 || memcmp(st_s, st_a, sizeof(st_s)) != 0) {
                 fprintf(stderr, "FAIL: mode1 scalar vs active mismatch (m=%d bound=%d)\n", m, bound);
-                return 1;
+                rc = 1;
+                goto cleanup;
             }
 
-            ASSERT_EQ_I32(GL_OK, gl_antixray_obfuscate_mode2_scalar(
+            ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_obfuscate_mode2_scalar(
                 src, dst_s, GOLDLEAF_SECTION_VOXELS, masks[m], opaque, 19, repl_pow2, 4, bound, st_s), "m2p_s");
-            ASSERT_EQ_I32(GL_OK, gl_antixray_obfuscate_mode2(
+            ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_obfuscate_mode2(
                 src, dst_a, GOLDLEAF_SECTION_VOXELS, masks[m], opaque, 19, repl_pow2, 4, bound, st_a), "m2p_a");
             if (memcmp(dst_s, dst_a, GOLDLEAF_SECTION_VOXELS * sizeof(int32_t)) != 0
                 || memcmp(st_s, st_a, sizeof(st_s)) != 0) {
                 fprintf(stderr, "FAIL: mode2 pow2 scalar vs active mismatch (m=%d bound=%d)\n", m, bound);
-                return 1;
+                rc = 1;
+                goto cleanup;
             }
 
             /* In-place Mode 2 with non-pow2 replacement_len */
             memcpy(dst_a, src, GOLDLEAF_SECTION_VOXELS * sizeof(int32_t));
-            ASSERT_EQ_I32(GL_OK, gl_antixray_obfuscate_mode2_scalar(
+            ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_obfuscate_mode2_scalar(
                 src, dst_s, GOLDLEAF_SECTION_VOXELS, masks[m], opaque, 19, repl_nonpow2, 3, bound, st_s), "m2n_s");
-            ASSERT_EQ_I32(GL_OK, gl_antixray_obfuscate_mode2(
+            ASSERT_EQ_I32_CLEANUP(GL_OK, gl_antixray_obfuscate_mode2(
                 dst_a, dst_a, GOLDLEAF_SECTION_VOXELS, masks[m], opaque, 19, repl_nonpow2, 3, bound, st_a), "m2n_a");
             if (memcmp(dst_s, dst_a, GOLDLEAF_SECTION_VOXELS * sizeof(int32_t)) != 0
                 || memcmp(st_s, st_a, sizeof(st_s)) != 0) {
                 fprintf(stderr, "FAIL: mode2 non-pow2 inplace mismatch (m=%d bound=%d)\n", m, bound);
-                return 1;
+                rc = 1;
+                goto cleanup;
             }
         }
     }
@@ -360,24 +392,26 @@ static int test_antixray_and_encode_avx2_parity(void) {
         uint64_t ms = 0ULL, ma = 0ULL;
         memset(enc_s, 0xAA, 4096);
         memset(enc_a, 0x55, 4096);
-        ASSERT_EQ_I32(GL_OK, gl_lca_encode_flat_bitpack_scalar(
+        ASSERT_EQ_I32_CLEANUP(GL_OK, gl_lca_encode_flat_bitpack_scalar(
             raw, longs, bits, bits, pal, lut, GOLDLEAF_SECTION_VOXELS, enc_s, 0, out_bytes, &ms), "enc_s");
-        ASSERT_EQ_I32(GL_OK, gl_lca_encode_flat_bitpack(
+        ASSERT_EQ_I32_CLEANUP(GL_OK, gl_lca_encode_flat_bitpack(
             raw, longs, bits, bits, pal, lut, GOLDLEAF_SECTION_VOXELS, enc_a, 0, out_bytes, &ma), "enc_a");
-        ASSERT_EQ_U64(ms, ma, "enc_octree_parity");
+        ASSERT_EQ_U64_CLEANUP(ms, ma, "enc_octree_parity");
         if (memcmp(enc_s, enc_a, (size_t)out_bytes) != 0) {
             fprintf(stderr, "FAIL: encode flat bitpack mismatch for bits=%d\n", bits);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
         /* Out-of-bounds ordinal must return GL_ERR_BOUNDS */
         raw[0] = (int64_t)(((uint64_t)raw[0] & ~((1ULL << (uint32_t)bits) - 1ULL)) | (uint64_t)pal);
-        ASSERT_EQ_I32(GL_ERR_BOUNDS, gl_lca_encode_flat_bitpack(
+        ASSERT_EQ_I32_CLEANUP(GL_ERR_BOUNDS, gl_lca_encode_flat_bitpack(
             raw, longs, bits, bits, pal, lut, GOLDLEAF_SECTION_VOXELS, enc_a, 0, out_bytes, &ma), "enc_oob");
     }
 
+cleanup:
     free(src); free(dst_s); free(dst_a); free(opaque); free(hidden);
     free(lut); free(enc_s); free(enc_a); free(raw);
-    return 0;
+    return rc;
 }
 
 int main(void) {

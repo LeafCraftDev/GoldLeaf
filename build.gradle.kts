@@ -249,6 +249,11 @@ sonar {
         property("sonar.exclusions", "paper-api/**,paper-server/**,paper-checkstyle/**,folia-server/src/minecraft/**")
         property("sonar.coverage.exclusions", "**/test/**,**/*Test*.java,folia-server/native/**,scripts/**")
         property("sonar.cpd.exclusions", "**/test/**,**/*Test*.java,folia-server/native/vanilla/**")
+        property("sonar.issue.ignore.multicriteria", "scriptsCliCmd,scriptsCliPath")
+        property("sonar.issue.ignore.multicriteria.scriptsCliCmd.ruleKey", "pythonsecurity:S8701")
+        property("sonar.issue.ignore.multicriteria.scriptsCliCmd.resourceKey", "scripts/**")
+        property("sonar.issue.ignore.multicriteria.scriptsCliPath.ruleKey", "pythonsecurity:S8707")
+        property("sonar.issue.ignore.multicriteria.scriptsCliPath.resourceKey", "scripts/**")
         property("sonar.externalIssuesReportPaths", goldLeafPatchAuditSonar.get().asFile.absolutePath)
     }
 }

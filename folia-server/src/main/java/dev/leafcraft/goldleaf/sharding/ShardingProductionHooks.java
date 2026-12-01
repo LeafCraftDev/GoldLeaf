@@ -53,6 +53,7 @@ public final class ShardingProductionHooks implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(ShardingProductionHooks.class);
 
     public static final long DEFAULT_ARQ_RETRY_INTERVAL_MS = 100L;
+    public static final long DEFAULT_HEARTBEAT_INTERVAL_MS = 2_000L;
     public static final long DEFAULT_SUBSCRIPTION_RENEW_INTERVAL_MS =
         GoldLeafShardEngine.DEFAULT_REGION_SUBSCRIPTION_TTL_MS / 3L;
     public static final long DEFAULT_PEER_HYDRATION_IDLE_MS = 60L;
@@ -234,6 +235,12 @@ public final class ShardingProductionHooks implements AutoCloseable {
                 TimeUnit.MILLISECONDS
             );
         }
+        this.maintenanceScheduler.scheduleWithFixedDelay(
+            this::runHeartbeatTick,
+            DEFAULT_HEARTBEAT_INTERVAL_MS,
+            DEFAULT_HEARTBEAT_INTERVAL_MS,
+            TimeUnit.MILLISECONDS
+        );
     }
 
     /**
@@ -736,8 +743,24 @@ public final class ShardingProductionHooks implements AutoCloseable {
         try {
             this.arqRetryTicks.increment();
             this.engine.retransmitUnackedPlayerStates();
+            this.engine.sweepExpiredLeaseTransfers();
         } catch (final RuntimeException ex) {
-            LOGGER.warn("[GoldLeaf-Shard S-004] 0x15 ARQ retry tick failed: {}", ex.getMessage(), ex);
+            LOGGER.warn("[GoldLeaf-Shard S-004] 0x15 ARQ / 0x20 sweep tick failed: {}", ex.getMessage(), ex);
+        }
+    }
+
+    private void runHeartbeatTick() {
+        if (this.closed.get()) {
+            return;
+        }
+        try {
+            final MinecraftServer server = MinecraftServer.getServer();
+            final int activePlayers = server != null && server.getPlayerList() != null
+                ? server.getPlayerList().getPlayerCount()
+                : 0;
+            this.engine.broadcastHeartbeat(0, 0, activePlayers, 0L);
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] 0x1D heartbeat broadcast tick failed: {}", ex.getMessage(), ex);
         }
     }
 

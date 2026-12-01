@@ -2,6 +2,8 @@ package dev.leafcraft.goldleaf.sharding;
 
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
 import io.papermc.paper.threadedregions.spi.RegionShardFence;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -277,6 +279,22 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
         final long now = this.clockMs.getAsLong();
         this.leases.values().removeIf(r -> r.isExpiredAt(now));
         return this.leases.size();
+    }
+
+    /**
+     * Returns an immutable non-blocking snapshot of all unexpired leases currently owned by
+     * {@link #localNodeId()} for warm-reboot drain choreography ({@code goldleaf-ADR-036} §3.2,
+     * {@code S-005}).
+     */
+    public List<RegionLeaseRecord> listLocalLeases() {
+        final long now = this.clockMs.getAsLong();
+        final List<RegionLeaseRecord> owned = new ArrayList<>();
+        for (final RegionLeaseRecord record : this.leases.values()) {
+            if (!record.isExpiredAt(now) && this.localNodeId.equals(record.ownerShardId())) {
+                owned.add(record);
+            }
+        }
+        return List.copyOf(owned);
     }
 
     public void clear() {

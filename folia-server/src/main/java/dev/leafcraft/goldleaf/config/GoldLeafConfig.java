@@ -98,6 +98,34 @@ public final class GoldLeafConfig {
         @Comment("Unique identifier for this GoldLeaf shard node within the cluster (must be non-blank).")
         public String nodeId = "goldleaf-node-0";
 
+        @Setting("locale-group")
+        @Comment("Normalized lowercase geographic PoP identifier for affinity routing (default 'global'; goldleaf-ADR-036).")
+        public String localeGroup = "global";
+
+        @Setting("cluster-secret")
+        @Comment("Shared secret authenticating LSHD 0x1D/0x20 control frames via HMAC-SHA256 (empty permitted only for static loopback clusters; S-004).")
+        public String clusterSecret = "";
+
+        @Setting("clock-skew-max-ms")
+        @Comment("Maximum tolerated wall-clock skew in milliseconds for authenticated 0x1D/0x20 anti-replay verification (must be > 0, default 30000; S-004).")
+        public long clockSkewMaxMs = 30_000L;
+
+        @Setting("mc-advertise-host")
+        @Comment("Optional Minecraft TCP host advertised in 0x1D heartbeats (empty defaults to bind-host).")
+        public String mcAdvertiseHost = "";
+
+        @Setting("mc-advertise-port")
+        @Comment("Optional Minecraft TCP port advertised in 0x1D heartbeats (0 defaults to 25565).")
+        public int mcAdvertisePort = 0;
+
+        @Setting("lshd-advertise-host")
+        @Comment("Optional LSHD UDP host advertised in 0x1D heartbeats (empty defaults to bind-host).")
+        public String lshdAdvertiseHost = "";
+
+        @Setting("lshd-advertise-port")
+        @Comment("Optional LSHD UDP port advertised in 0x1D heartbeats (0 defaults to bound LSHD UDP port).")
+        public int lshdAdvertisePort = 0;
+
         @Setting("bind-host")
         @Comment("Local bind address for the non-blocking LSHD UDP peer mesh transport.")
         public String bindHost = "127.0.0.1";
@@ -141,6 +169,38 @@ public final class GoldLeafConfig {
         @Setting("visibility")
         @Comment("Cross-shard resident replica ServerPlayer visibility, tab-list sync, and promote/demote-in-place settings.")
         public Visibility visibility = new Visibility();
+
+        @Setting("placement")
+        @Comment("Spatial placement, 0x1D heartbeat telemetry, and 0x20 Pre-Warm Atomic Cutover warm-reboot settings (goldleaf-ADR-036).")
+        public Placement placement = new Placement();
+
+        @ConfigSerializable
+        public static final class Placement {
+
+            @Setting("heartbeat-interval-ms")
+            @Comment("Off-tick LSHD 0x1D heartbeat/load broadcast interval in milliseconds (must be >= 250, default 2000; S-005).")
+            public long heartbeatIntervalMs = 2_000L;
+
+            @Setting("heartbeat-miss-threshold")
+            @Comment("Number of missed 0x1D heartbeat intervals before a peer shard is marked suspect (must be >= 1, default 3).")
+            public int heartbeatMissThreshold = 3;
+
+            @Setting("soft-player-cap")
+            @Comment("Active player count triggering +100.0 saturation penalty in composite load score (must be > 0, default 100).")
+            public int softPlayerCap = 100;
+
+            @Setting("mspt-soft-ceiling")
+            @Comment("Mean MSPT ceiling in milliseconds triggering +100.0 saturation penalty (must be > 0.0, default 40.0).")
+            public double msptSoftCeiling = 40.0D;
+
+            @Setting("lease-transfer-prewarm-timeout-ms")
+            @Comment("Maximum PRE_WARM window in milliseconds for 0x20 Pre-Warm Atomic Cutover before fail-closed abort (must be >= 200, default 10000).")
+            public long leaseTransferPrewarmTimeoutMs = 10_000L;
+
+            @Setting("lease-transfer-quiesce-timeout-ms")
+            @Comment("Maximum QUIESCE mutation-freeze window in milliseconds for 0x20 Pre-Warm Atomic Cutover before rollback (must be >= 100, default 1500).")
+            public long leaseTransferQuiesceTimeoutMs = 1_500L;
+        }
 
         @ConfigSerializable
         public static final class Visibility {
@@ -2025,6 +2085,77 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml sharding.visibility.broadcast-interval-ms must be in [50, 1000], got "
                     + this.sharding.visibility.broadcastIntervalMs
+            );
+        }
+        if (this.sharding.localeGroup == null || this.sharding.localeGroup.isBlank()) {
+            this.sharding.localeGroup = "global";
+        } else {
+            this.sharding.localeGroup = this.sharding.localeGroup.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        if (this.sharding.clusterSecret == null) {
+            this.sharding.clusterSecret = "";
+        }
+        if (this.sharding.clockSkewMaxMs <= 0L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.clock-skew-max-ms must be > 0, got " + this.sharding.clockSkewMaxMs
+            );
+        }
+        if (this.sharding.mcAdvertiseHost == null) {
+            this.sharding.mcAdvertiseHost = "";
+        }
+        if (this.sharding.mcAdvertisePort < 0 || this.sharding.mcAdvertisePort > 65_535) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.mc-advertise-port must be in [0, 65535], got "
+                    + this.sharding.mcAdvertisePort
+            );
+        }
+        if (this.sharding.lshdAdvertiseHost == null) {
+            this.sharding.lshdAdvertiseHost = "";
+        }
+        if (this.sharding.lshdAdvertisePort < 0 || this.sharding.lshdAdvertisePort > 65_535) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.lshd-advertise-port must be in [0, 65535], got "
+                    + this.sharding.lshdAdvertisePort
+            );
+        }
+        if (this.sharding.placement == null) {
+            this.sharding.placement = new Sharding.Placement();
+        }
+        if (this.sharding.placement.heartbeatIntervalMs < 250L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.heartbeat-interval-ms must be >= 250, got "
+                    + this.sharding.placement.heartbeatIntervalMs
+            );
+        }
+        if (this.sharding.placement.heartbeatMissThreshold < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.heartbeat-miss-threshold must be >= 1, got "
+                    + this.sharding.placement.heartbeatMissThreshold
+            );
+        }
+        if (this.sharding.placement.softPlayerCap <= 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.soft-player-cap must be > 0, got "
+                    + this.sharding.placement.softPlayerCap
+            );
+        }
+        if (!Double.isFinite(this.sharding.placement.msptSoftCeiling)
+            || this.sharding.placement.msptSoftCeiling <= 0.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.mspt-soft-ceiling must be finite and > 0, got "
+                    + this.sharding.placement.msptSoftCeiling
+            );
+        }
+        if (this.sharding.placement.leaseTransferPrewarmTimeoutMs < 200L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.lease-transfer-prewarm-timeout-ms must be >= 200, got "
+                    + this.sharding.placement.leaseTransferPrewarmTimeoutMs
+            );
+        }
+        if (this.sharding.placement.leaseTransferQuiesceTimeoutMs < 100L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.lease-transfer-quiesce-timeout-ms must be >= 100, got "
+                    + this.sharding.placement.leaseTransferQuiesceTimeoutMs
             );
         }
         this.configVersion = CURRENT_VERSION;

@@ -1,6 +1,6 @@
 package dev.leafcraft.goldleaf.protocol;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -179,17 +179,18 @@ final class TechnicalProtocolRegistryTest {
     @Test
     void fuzzProtocolDecodersFailClosedWithZeroExceptions() {
         final Random rng = new Random(0xA010_F022L);
-        for (int i = 0; i < 500; i++) {
-            final byte[] buf = new byte[rng.nextInt(128)];
-            rng.nextBytes(buf);
-            // Must never throw on arbitrary truncated/malformed input
-            TechnicalProtocolCodecs.decodeFloat(buf);
-            TechnicalProtocolCodecs.decodeXaeroWorldId(buf);
-            TechnicalProtocolCodecs.decodeServuxStructureQuery(buf, 128);
-            TechnicalProtocolCodecs.decodeJadeInspectRequest(buf);
-            TechnicalProtocolCodecs.decodeSyncmaticaHeader(buf, 65536);
-        }
-        assertArrayEquals(new byte[0], new byte[0]);
+        assertDoesNotThrow(() -> {
+            for (int i = 0; i < 500; i++) {
+                final byte[] buf = new byte[rng.nextInt(128)];
+                rng.nextBytes(buf);
+                // Must never throw on arbitrary truncated/malformed input
+                TechnicalProtocolCodecs.decodeFloat(buf);
+                TechnicalProtocolCodecs.decodeXaeroWorldId(buf);
+                TechnicalProtocolCodecs.decodeServuxStructureQuery(buf, 128);
+                TechnicalProtocolCodecs.decodeJadeInspectRequest(buf);
+                TechnicalProtocolCodecs.decodeSyncmaticaHeader(buf, 65536);
+            }
+        });
     }
 
     @Test

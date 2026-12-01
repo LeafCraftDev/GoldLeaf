@@ -10,13 +10,17 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.DatagramChannel;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -24,6 +28,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -71,6 +77,20 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_SHARED_STATE_SYNC = 0x1B;
     /** Frame {@code 0x1C}: Batched cross-shard player kinematics & replica state sync with CRC-32C. */
     public static final byte FRAME_PLAYER_KINEMATICS = 0x1C;
+    /** Frame {@code 0x1D}: Authenticated peer liveness, geo-locale, load telemetry, and draining status ({@code goldleaf-ADR-036} A.1.2). */
+    public static final byte FRAME_SHARD_HEARTBEAT_LOAD = 0x1D;
+    /** Frame {@code 0x20}: Authenticated 4-state Pre-Warm Atomic Cutover lease-transfer control handshake ({@code goldleaf-ADR-036} A.1.5). */
+    public static final byte FRAME_LEASE_TRANSFER_CTRL = 0x20;
+
+    public static final int AUTH_HMAC_TAG_BYTES = 16;
+    public static final int NODE_FLAG_DRAINING = 1 << 0;
+    public static final int NODE_FLAG_EMPTY_DISK_BOOTSTRAP = 1 << 1;
+
+    public static final int TRANSFER_OP_PRE_WARM_REQ = 0x01;
+    public static final int TRANSFER_OP_PRE_WARM_READY = 0x02;
+    public static final int TRANSFER_OP_QUIESCE_FLUSH_DONE = 0x03;
+    public static final int TRANSFER_OP_QUIESCE_ACK = 0x04;
+    public static final int TRANSFER_OP_TRANSFER_ABORT = 0x05;
 
     public static final int MAX_UDP_DATAGRAM_BYTES = 65_507;
     public static final int MAX_HALO_BATCH_ENTRIES = 16_384;
@@ -464,60 +484,64 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             ch.setOption(java.net.StandardSocketOptions.SO_REUSEADDR, true);
             ch.configureBlocking(true);
             ch.bind(new InetSocketAddress(bindHost, bindPort));
-        } catch (final IOException ex) {
-            ch.close();
-            throw ex;
-        }
 
-        final GoldLeafShardPeerTransport[] holder = new GoldLeafShardPeerTransport[1];
-        final Thread reader = new Thread(() -> {
-            final ByteBuffer buf = ByteBuffer.allocate(MAX_UDP_DATAGRAM_BYTES);
-            while (!Thread.currentThread().isInterrupted()) {
-                final GoldLeafShardPeerTransport self = holder[0];
-                if (self != null && self.closed.get()) {
-                    break;
-                }
-                try {
-                    buf.clear();
-                    final SocketAddress remote = ch.receive(buf);
-                    if (remote == null) {
-                        continue;
-                    }
-                    buf.flip();
-                    final byte[] packet = new byte[buf.remaining()];
-                    buf.get(packet);
-                    final String fromId = (self != null && remote instanceof InetSocketAddress isa)
-                        ? self.addressToPeerId.getOrDefault(isa, isa.toString())
-                        : String.valueOf(remote);
-                    final BiConsumer<String, byte[]> handler = self != null ? self.inboundHandler : inboundHandler;
-                    if (handler != null) {
-                        handler.accept(fromId, packet);
-                    }
-                } catch (final AsynchronousCloseException expected) {
-                    break;
-                } catch (final IOException ex) {
-                    if (holder[0] != null && holder[0].closed.get()) {
+            final GoldLeafShardPeerTransport[] holder = new GoldLeafShardPeerTransport[1];
+            final Thread reader = new Thread(() -> {
+                final ByteBuffer buf = ByteBuffer.allocate(MAX_UDP_DATAGRAM_BYTES);
+                while (!Thread.currentThread().isInterrupted()) {
+                    final GoldLeafShardPeerTransport self = holder[0];
+                    if (self != null && self.closed.get()) {
                         break;
                     }
-                    LOGGER.warn("[GoldLeaf-Shard S-004] UDP peer receive fault on node {}: {}", localNodeId, ex.getMessage(), ex);
-                } catch (final Throwable t) {
-                    LOGGER.warn("[GoldLeaf-Shard S-004] Unhandled exception dispatching inbound peer frame on node {}", localNodeId, t);
+                    try {
+                        buf.clear();
+                        final SocketAddress remote = ch.receive(buf);
+                        if (remote == null) {
+                            continue;
+                        }
+                        buf.flip();
+                        final byte[] packet = new byte[buf.remaining()];
+                        buf.get(packet);
+                        final String fromId = (self != null && remote instanceof InetSocketAddress isa)
+                            ? self.addressToPeerId.getOrDefault(isa, isa.toString())
+                            : String.valueOf(remote);
+                        final BiConsumer<String, byte[]> handler = self != null ? self.inboundHandler : inboundHandler;
+                        if (handler != null) {
+                            handler.accept(fromId, packet);
+                        }
+                    } catch (final AsynchronousCloseException expected) {
+                        break;
+                    } catch (final IOException ex) {
+                        if (holder[0] != null && holder[0].closed.get()) {
+                            break;
+                        }
+                        LOGGER.warn("[GoldLeaf-Shard S-004] UDP peer receive fault on node {}: {}", localNodeId, ex.getMessage(), ex);
+                    } catch (final Throwable t) {
+                        LOGGER.warn("[GoldLeaf-Shard S-004] Unhandled exception dispatching inbound peer frame on node {}", localNodeId, t);
+                    }
                 }
-            }
-        }, "GoldLeaf-Shard-UDP-IO-" + localNodeId);
-        reader.setDaemon(true);
+            }, "GoldLeaf-Shard-UDP-IO-" + localNodeId);
+            reader.setDaemon(true);
 
-        final GoldLeafShardPeerTransport transport = new GoldLeafShardPeerTransport(
-            localNodeId,
-            resolvedPeers,
-            null,
-            ch,
-            reader
-        );
-        transport.inboundHandler = inboundHandler;
-        holder[0] = transport;
-        reader.start();
-        return transport;
+            final GoldLeafShardPeerTransport transport = new GoldLeafShardPeerTransport(
+                localNodeId,
+                resolvedPeers,
+                null,
+                ch,
+                reader
+            );
+            transport.inboundHandler = inboundHandler;
+            holder[0] = transport;
+            reader.start();
+            return transport;
+        } catch (final Throwable ex) {
+            try {
+                ch.close();
+            } catch (final IOException closeEx) {
+                ex.addSuppressed(closeEx);
+            }
+            throw ex;
+        }
     }
 
     public void setInboundHandler(final @Nullable BiConsumer<String, byte[]> handler) {
@@ -1331,6 +1355,386 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
                 }
                 return new PlayerKinematicBatch(originShardId, worldId, List.copyOf(entries));
             }
+        }
+    }
+
+    /**
+     * Decoded {@code 0x1D} ({@link #FRAME_SHARD_HEARTBEAT_LOAD}) payload ({@code goldleaf-ADR-036} A.1.2).
+     */
+    public record ShardHeartbeatLoad(
+        String nodeId,
+        String localeGroup,
+        String mcHost,
+        int mcPort,
+        String lshdHost,
+        int lshdPort,
+        long membershipEpoch,
+        long frameSeq,
+        int msptMeanMicros,
+        int msptP95Micros,
+        int activePlayers,
+        int localRegionsOwned,
+        long nvmeFreeMb,
+        int capacityWeightMilli,
+        int softPlayerCap,
+        int msptSoftCeilingMicros,
+        int nodeFlags,
+        long timestampMillis
+    ) {
+        public boolean isDraining() {
+            return (this.nodeFlags & NODE_FLAG_DRAINING) != 0;
+        }
+
+        public boolean isEmptyDiskBootstrap() {
+            return (this.nodeFlags & NODE_FLAG_EMPTY_DISK_BOOTSTRAP) != 0;
+        }
+
+        /**
+         * Composite load score per {@code goldleaf-ADR-036} §3.1.3 / {@code leafshard-ADR-005}:
+         * {@code msptMean + 0.35 * msptP95 + 0.25 * activePlayers}, plus {@code +100.0} when
+         * saturated ({@code activePlayers >= softPlayerCap || msptMean >= msptSoftCeiling}).
+         */
+        public double computeLoadScore() {
+            final double msptMean = this.msptMeanMicros / 1_000.0D;
+            final double msptP95 = this.msptP95Micros / 1_000.0D;
+            final double msptCeiling = this.msptSoftCeilingMicros / 1_000.0D;
+            double score = msptMean + 0.35D * msptP95 + 0.25D * this.activePlayers;
+            if (this.activePlayers >= this.softPlayerCap || msptMean >= msptCeiling) {
+                score += 100.0D;
+            }
+            return score;
+        }
+    }
+
+    /**
+     * Decoded {@code 0x20} ({@link #FRAME_LEASE_TRANSFER_CTRL}) handshake payload
+     * ({@code goldleaf-ADR-036} A.1.5).
+     */
+    public record LeaseTransferCtrl(
+        UUID transferId,
+        String worldId,
+        int sectionX,
+        int sectionZ,
+        String sourceShardId,
+        String targetShardId,
+        long currentLeaseEpoch,
+        int phaseOp,
+        long finalVoxelSeq,
+        int expectedPlayerCount,
+        String reason,
+        long timestampMillis
+    ) {
+    }
+
+    public static byte[] encodeShardHeartbeatLoad(
+        final ShardHeartbeatLoad heartbeat,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        Objects.requireNonNull(heartbeat, "heartbeat");
+        validateHeartbeatFields(heartbeat);
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(160);
+        try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+            body.writeUTF(heartbeat.nodeId());
+            body.writeUTF(heartbeat.localeGroup().toLowerCase(Locale.ROOT));
+            body.writeUTF(heartbeat.mcHost());
+            body.writeShort(heartbeat.mcPort());
+            body.writeUTF(heartbeat.lshdHost());
+            body.writeShort(heartbeat.lshdPort());
+            body.writeLong(heartbeat.membershipEpoch());
+            body.writeLong(heartbeat.frameSeq());
+            body.writeInt(heartbeat.msptMeanMicros());
+            body.writeInt(heartbeat.msptP95Micros());
+            body.writeInt(heartbeat.activePlayers());
+            body.writeInt(heartbeat.localRegionsOwned());
+            body.writeLong(heartbeat.nvmeFreeMb());
+            body.writeInt(heartbeat.capacityWeightMilli());
+            body.writeInt(heartbeat.softPlayerCap());
+            body.writeInt(heartbeat.msptSoftCeilingMicros());
+            body.writeByte(heartbeat.nodeFlags() & 0xFF);
+            body.writeLong(heartbeat.timestampMillis());
+        }
+        return wrapAuthenticatedEnvelope(FRAME_SHARD_HEARTBEAT_LOAD, bodyBuf.toByteArray(), clusterSecret);
+    }
+
+    public static ShardHeartbeatLoad decodeShardHeartbeatLoad(
+        final byte[] frameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] bodyBytes = unwrapAuthenticatedEnvelope(frameBytes, FRAME_SHARD_HEARTBEAT_LOAD, clusterSecret);
+        final ByteArrayInputStream bais = new ByteArrayInputStream(bodyBytes);
+        try (DataInputStream body = new DataInputStream(bais)) {
+            final String nodeId = body.readUTF();
+            final String localeGroup = body.readUTF();
+            final String mcHost = body.readUTF();
+            final int mcPort = body.readUnsignedShort();
+            final String lshdHost = body.readUTF();
+            final int lshdPort = body.readUnsignedShort();
+            final long membershipEpoch = body.readLong();
+            final long frameSeq = body.readLong();
+            final int msptMeanMicros = body.readInt();
+            final int msptP95Micros = body.readInt();
+            final int activePlayers = body.readInt();
+            final int localRegionsOwned = body.readInt();
+            final long nvmeFreeMb = body.readLong();
+            final int capacityWeightMilli = body.readInt();
+            final int softPlayerCap = body.readInt();
+            final int msptSoftCeilingMicros = body.readInt();
+            final int nodeFlags = body.readUnsignedByte();
+            final long timestampMillis = body.readLong();
+            if (bais.available() != 0) {
+                throw new IOException("Unexpected trailing bytes in 0x1D heartbeat: " + bais.available());
+            }
+            final ShardHeartbeatLoad decoded = new ShardHeartbeatLoad(
+                nodeId,
+                localeGroup,
+                mcHost,
+                mcPort,
+                lshdHost,
+                lshdPort,
+                membershipEpoch,
+                frameSeq,
+                msptMeanMicros,
+                msptP95Micros,
+                activePlayers,
+                localRegionsOwned,
+                nvmeFreeMb,
+                capacityWeightMilli,
+                softPlayerCap,
+                msptSoftCeilingMicros,
+                nodeFlags,
+                timestampMillis
+            );
+            validateHeartbeatFields(decoded);
+            return decoded;
+        }
+    }
+
+    public static byte[] encodeLeaseTransferCtrl(
+        final LeaseTransferCtrl ctrl,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        Objects.requireNonNull(ctrl, "ctrl");
+        validateLeaseTransferCtrl(ctrl);
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(128);
+        try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+            body.writeLong(ctrl.transferId().getMostSignificantBits());
+            body.writeLong(ctrl.transferId().getLeastSignificantBits());
+            body.writeUTF(ctrl.worldId());
+            body.writeInt(ctrl.sectionX());
+            body.writeInt(ctrl.sectionZ());
+            body.writeUTF(ctrl.sourceShardId());
+            body.writeUTF(ctrl.targetShardId());
+            body.writeLong(ctrl.currentLeaseEpoch());
+            body.writeByte(ctrl.phaseOp() & 0xFF);
+            body.writeLong(ctrl.finalVoxelSeq());
+            body.writeInt(ctrl.expectedPlayerCount());
+            body.writeUTF(ctrl.reason() != null ? ctrl.reason() : "");
+            body.writeLong(ctrl.timestampMillis());
+        }
+        return wrapAuthenticatedEnvelope(FRAME_LEASE_TRANSFER_CTRL, bodyBuf.toByteArray(), clusterSecret);
+    }
+
+    public static LeaseTransferCtrl decodeLeaseTransferCtrl(
+        final byte[] frameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] bodyBytes = unwrapAuthenticatedEnvelope(frameBytes, FRAME_LEASE_TRANSFER_CTRL, clusterSecret);
+        final ByteArrayInputStream bais = new ByteArrayInputStream(bodyBytes);
+        try (DataInputStream body = new DataInputStream(bais)) {
+            final UUID transferId = new UUID(body.readLong(), body.readLong());
+            final String worldId = body.readUTF();
+            final int sectionX = body.readInt();
+            final int sectionZ = body.readInt();
+            final String sourceShardId = body.readUTF();
+            final String targetShardId = body.readUTF();
+            final long currentLeaseEpoch = body.readLong();
+            final int phaseOp = body.readUnsignedByte();
+            final long finalVoxelSeq = body.readLong();
+            final int expectedPlayerCount = body.readInt();
+            final String reason = body.readUTF();
+            final long timestampMillis = body.readLong();
+            if (bais.available() != 0) {
+                throw new IOException("Unexpected trailing bytes in 0x20 lease transfer ctrl: " + bais.available());
+            }
+            final LeaseTransferCtrl decoded = new LeaseTransferCtrl(
+                transferId,
+                worldId,
+                sectionX,
+                sectionZ,
+                sourceShardId,
+                targetShardId,
+                currentLeaseEpoch,
+                phaseOp,
+                finalVoxelSeq,
+                expectedPlayerCount,
+                reason,
+                timestampMillis
+            );
+            validateLeaseTransferCtrl(decoded);
+            return decoded;
+        }
+    }
+
+    private static void validateHeartbeatFields(final ShardHeartbeatLoad hb) throws IOException {
+        if (hb.nodeId() == null || hb.nodeId().isBlank() || hb.nodeId().length() > 64) {
+            throw new IOException("Invalid 0x1D nodeId: " + hb.nodeId());
+        }
+        if (hb.localeGroup() == null || hb.localeGroup().isBlank() || hb.localeGroup().length() > 32) {
+            throw new IOException("Invalid 0x1D localeGroup: " + hb.localeGroup());
+        }
+        if (hb.mcHost() == null || hb.lshdHost() == null) {
+            throw new IOException("0x1D host fields must not be null");
+        }
+        if (hb.mcPort() < 1 || hb.mcPort() > 65_535) {
+            throw new IOException("Invalid 0x1D mcPort: " + hb.mcPort());
+        }
+        if (hb.lshdPort() < 1 || hb.lshdPort() > 65_535) {
+            throw new IOException("Invalid 0x1D lshdPort: " + hb.lshdPort());
+        }
+        if (hb.membershipEpoch() < 0L || hb.frameSeq() <= 0L) {
+            throw new IOException("Invalid 0x1D epoch/seq: epoch=" + hb.membershipEpoch() + ", seq=" + hb.frameSeq());
+        }
+        if (hb.msptMeanMicros() < 0 || hb.msptP95Micros() < 0 || hb.activePlayers() < 0
+            || hb.localRegionsOwned() < 0 || hb.nvmeFreeMb() < 0L) {
+            throw new IOException("Invalid 0x1D negative load metric");
+        }
+        if (hb.capacityWeightMilli() < 250 || hb.capacityWeightMilli() > 16_000) {
+            throw new IOException("Invalid 0x1D capacityWeightMilli: " + hb.capacityWeightMilli());
+        }
+        if (hb.softPlayerCap() <= 0 || hb.msptSoftCeilingMicros() <= 0) {
+            throw new IOException("Invalid 0x1D saturation caps");
+        }
+    }
+
+    private static void validateLeaseTransferCtrl(final LeaseTransferCtrl ctrl) throws IOException {
+        if (ctrl.transferId() == null) {
+            throw new IOException("0x20 transferId must not be null");
+        }
+        if (ctrl.worldId() == null || ctrl.worldId().isBlank()) {
+            throw new IOException("0x20 worldId must not be blank");
+        }
+        if (ctrl.sourceShardId() == null || ctrl.sourceShardId().isBlank()
+            || ctrl.targetShardId() == null || ctrl.targetShardId().isBlank()) {
+            throw new IOException("0x20 sourceShardId and targetShardId must not be blank");
+        }
+        if (ctrl.sourceShardId().equals(ctrl.targetShardId())) {
+            throw new IOException("0x20 sourceShardId and targetShardId must differ");
+        }
+        if (ctrl.currentLeaseEpoch() < 0L) {
+            throw new IOException("0x20 currentLeaseEpoch must be >= 0: " + ctrl.currentLeaseEpoch());
+        }
+        if (ctrl.phaseOp() < TRANSFER_OP_PRE_WARM_REQ || ctrl.phaseOp() > TRANSFER_OP_TRANSFER_ABORT) {
+            throw new IOException("0x20 unknown phaseOp: " + ctrl.phaseOp());
+        }
+        if (ctrl.expectedPlayerCount() < 0) {
+            throw new IOException("0x20 expectedPlayerCount must be >= 0: " + ctrl.expectedPlayerCount());
+        }
+        if (ctrl.phaseOp() == TRANSFER_OP_TRANSFER_ABORT
+            && (ctrl.reason() == null || ctrl.reason().isBlank())) {
+            throw new IOException("0x20 TRANSFER_ABORT requires a non-blank diagnostic reason");
+        }
+    }
+
+    /**
+     * Wraps {@code bodyBytes} in the {@code goldleaf-ADR-036} A.1.1 authenticated envelope:
+     * {@code [6B LSHD header] [int32 crc32c] [byte[16] hmacTag] [int32 bodyLen] [bodyBytes]}.
+     */
+    static byte[] wrapAuthenticatedEnvelope(
+        final byte frameType,
+        final byte[] bodyBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        if (bodyBytes.length > MAX_UDP_DATAGRAM_BYTES - 30) {
+            throw new IOException("Authenticated LSHD body exceeds UDP datagram limit: " + bodyBytes.length);
+        }
+        final byte[] header = buildHeaderBytes(frameType);
+        final int crc = computeCrc32c(bodyBytes);
+        final byte[] hmacTag = computeTruncatedHmac(header, bodyBytes, clusterSecret);
+        final ByteArrayOutputStream frameBuf = new ByteArrayOutputStream(30 + bodyBytes.length);
+        try (DataOutputStream out = new DataOutputStream(frameBuf)) {
+            out.write(header);
+            out.writeInt(crc);
+            out.write(hmacTag);
+            out.writeInt(bodyBytes.length);
+            out.write(bodyBytes);
+        }
+        return frameBuf.toByteArray();
+    }
+
+    /**
+     * Verifies header, length, CRC-32C, and constant-time HMAC-SHA256 tag (fail-closed per
+     * {@code S-004}) and returns the authenticated body bytes.
+     */
+    static byte[] unwrapAuthenticatedEnvelope(
+        final byte[] frameBytes,
+        final byte expectedType,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, expectedType)) {
+            final int expectedCrc = in.readInt();
+            final byte[] receivedTag = in.readNBytes(AUTH_HMAC_TAG_BYTES);
+            if (receivedTag.length != AUTH_HMAC_TAG_BYTES) {
+                throw new IOException("Truncated LSHD A.1.1 HMAC tag");
+            }
+            final int bodyLen = in.readInt();
+            if (bodyLen <= 0 || bodyLen > MAX_UDP_DATAGRAM_BYTES - 30) {
+                throw new IOException("Invalid LSHD A.1.1 body length: " + bodyLen);
+            }
+            final byte[] bodyBytes = in.readNBytes(bodyLen);
+            if (bodyBytes.length != bodyLen) {
+                throw new IOException("Truncated LSHD A.1.1 body: expected " + bodyLen + ", got " + bodyBytes.length);
+            }
+            if (in.available() != 0) {
+                throw new IOException("Unexpected trailing bytes after LSHD A.1.1 body: " + in.available());
+            }
+            final int actualCrc = computeCrc32c(bodyBytes);
+            if (actualCrc != expectedCrc) {
+                throw new IOException(
+                    "CRC-32C mismatch on LSHD frame 0x" + Integer.toHexString(expectedType & 0xFF)
+                        + ": expected=0x" + Integer.toHexString(expectedCrc)
+                        + ", actual=0x" + Integer.toHexString(actualCrc)
+                );
+            }
+            final byte[] header = buildHeaderBytes(expectedType);
+            final byte[] expectedTag = computeTruncatedHmac(header, bodyBytes, clusterSecret);
+            if (!MessageDigest.isEqual(expectedTag, receivedTag)) {
+                throw new IOException(
+                    "HMAC-SHA256 authentication failed on LSHD frame 0x"
+                        + Integer.toHexString(expectedType & 0xFF)
+                );
+            }
+            return bodyBytes;
+        }
+    }
+
+    private static byte[] buildHeaderBytes(final byte frameType) {
+        final byte[] header = new byte[6];
+        header[0] = (byte) ((PEER_FRAME_MAGIC >>> 24) & 0xFF);
+        header[1] = (byte) ((PEER_FRAME_MAGIC >>> 16) & 0xFF);
+        header[2] = (byte) ((PEER_FRAME_MAGIC >>> 8) & 0xFF);
+        header[3] = (byte) (PEER_FRAME_MAGIC & 0xFF);
+        header[4] = PEER_FRAME_VERSION;
+        header[5] = frameType;
+        return header;
+    }
+
+    private static byte[] computeTruncatedHmac(
+        final byte[] header,
+        final byte[] bodyBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        if (clusterSecret == null || clusterSecret.isEmpty()) {
+            return new byte[AUTH_HMAC_TAG_BYTES];
+        }
+        try {
+            final Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(clusterSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            mac.update(header);
+            mac.update(bodyBytes);
+            final byte[] full = mac.doFinal();
+            return Arrays.copyOf(full, AUTH_HMAC_TAG_BYTES);
+        } catch (final GeneralSecurityException ex) {
+            throw new IOException("Failed to compute LSHD HMAC-SHA256 tag", ex);
         }
     }
 

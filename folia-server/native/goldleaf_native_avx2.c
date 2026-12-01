@@ -647,7 +647,7 @@ int32_t gl_lca_unpack_flat_ordinals_avx2(
             const int32_t sh = bit & 7;
             shift_arr[k] = sh;
             shuf_bytes[k * 4 + 0] = (int8_t)lo_b;
-            shuf_bytes[k * 4 + 1] = (sh + flat_bits > 8) ? (int8_t)(lo_b + 1) : (int8_t)0x80;
+            shuf_bytes[k * 4 + 1] = (int8_t)((sh + flat_bits > 8) ? (lo_b + 1) : 0x80);
             shuf_bytes[k * 4 + 2] = (int8_t)0x80;
             shuf_bytes[k * 4 + 3] = (int8_t)0x80;
         }
