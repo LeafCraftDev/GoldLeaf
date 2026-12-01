@@ -146,7 +146,7 @@ public final class OpenClKernelCache implements AutoCloseable {
     public GoldLeafOpenClBridge.@Nullable CompiledKernel getOrCompile(
         final int deviceIndex,
         final OpenClBackendEmitter.DensityVolumeProgram program,
-        final String buildOpts
+        final @Nullable String buildOpts
     ) {
         Objects.requireNonNull(program, "program");
         final String normOpts = buildOpts != null ? buildOpts.trim() : "";
@@ -231,7 +231,7 @@ public final class OpenClKernelCache implements AutoCloseable {
         evictInMemoryKernels();
     }
 
-    public Path binaryCachePath(final String deviceSignature, final String buildOpts, final String kernelDigestSha256) {
+    public Path binaryCachePath(final String deviceSignature, final @Nullable String buildOpts, final String kernelDigestSha256) {
         return this.cacheDir.resolve(buildBinaryCacheKey(deviceSignature, buildOpts != null ? buildOpts.trim() : "", kernelDigestSha256) + ".clbin");
     }
 

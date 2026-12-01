@@ -120,6 +120,8 @@ public final class FoliaSyntheticPlayerBridge implements SyntheticPlayerService.
         return ((int) Math.floor(coord)) >> 4;
     }
 
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
     private static void updateChunkForceLoad(
         final SyntheticPlayerHandle.PositionSnapshot pos,
         final boolean forceLoaded

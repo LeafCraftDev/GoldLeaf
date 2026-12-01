@@ -201,6 +201,7 @@ public final class GoldLeafExplosionTickBatcher {
      */
     public static void shutdown() {
         final ComputeService.ComputeKernelHandle handle = CACHED_KERNEL_HANDLE.getAndSet(null);
+        CURRENT_BATCH.remove();
         if (handle != null && !handle.isClosed()) {
             try {
                 handle.close();

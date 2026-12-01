@@ -537,6 +537,8 @@ public final class ShardingProductionHooks implements AutoCloseable {
         this.combatHandler.handle(combat);
     }
 
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
     private void handleCombatArbitrationLive(final GoldLeafShardPeerTransport.CombatArbitration combat) {
         if (combat.victimId() == null || combat.damage() <= 0.0F) {
             return;
@@ -759,8 +761,9 @@ public final class ShardingProductionHooks implements AutoCloseable {
                 ? server.getPlayerList().getPlayerCount()
                 : 0;
             this.engine.broadcastHeartbeat(0, 0, activePlayers, 0L);
+            this.engine.evaluateAllLocalLocaleMigrations(null);
         } catch (final RuntimeException ex) {
-            LOGGER.warn("[GoldLeaf-Shard S-004] 0x1D heartbeat broadcast tick failed: {}", ex.getMessage(), ex);
+            LOGGER.warn("[GoldLeaf-Shard S-004] 0x1D heartbeat / locale-migration tick failed: {}", ex.getMessage(), ex);
         }
     }
 

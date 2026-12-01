@@ -111,6 +111,8 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
     }
 
     @Override
+    // Sonar java:S3065 false positive: Math.min(heapMaxGens, queuePacedMaxGens) compares two independent bounds.
+    @SuppressWarnings("java:S3065")
     public PacingDecision evaluate(
         final UUID playerId,
         final int pendingGlobalGenQueue,

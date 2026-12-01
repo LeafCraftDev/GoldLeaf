@@ -952,6 +952,8 @@ public final class GpuBiomeRTree {
         }
     }
 
+    // flattenPruned6D returns int @Nullable [] when node limits are exceeded.
+    @SuppressWarnings("java:S2583")
     static @Nullable DepthGroupedRTree buildDepthGroupedRTree(final FlattenedRTree rtree) {
         final int[] nodes = rtree.flatNodes();
         final int count = rtree.nodeCount();

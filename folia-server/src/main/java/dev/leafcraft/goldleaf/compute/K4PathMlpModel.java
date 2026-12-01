@@ -353,7 +353,7 @@ public final class K4PathMlpModel implements AutoCloseable {
      * load via {@link CompletableFuture#runAsync(Runnable)} and returns {@code null} immediately so
      * the calling Folia region thread never performs disk or classpath I/O.</p>
      */
-    public static @Nullable K4PathMlpModel getLoadedOrScheduleAsync(final String customPath) {
+    public static @Nullable K4PathMlpModel getLoadedOrScheduleAsync(final @Nullable String customPath) {
         final String key = customPath == null ? "" : customPath.trim();
         final K4PathMlpModel existing = globalModel;
         if (existing != null && !existing.isClosed() && key.equals(globalModelPathKey)) {
@@ -375,7 +375,7 @@ public final class K4PathMlpModel implements AutoCloseable {
      * (empty = bundled {@link #BUNDLED_RESOURCE}) off the tick thread, failing closed with
      * {@code WARN} on error ({@code S-004}).
      */
-    public static @Nullable K4PathMlpModel getOrLoadGlobal(final String customPath) {
+    public static @Nullable K4PathMlpModel getOrLoadGlobal(final @Nullable String customPath) {
         final String key = customPath == null ? "" : customPath.trim();
         final K4PathMlpModel existing = globalModel;
         if (existing != null && !existing.isClosed() && key.equals(globalModelPathKey)) {

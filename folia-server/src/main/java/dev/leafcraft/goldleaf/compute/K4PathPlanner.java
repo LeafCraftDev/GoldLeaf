@@ -137,6 +137,7 @@ public final class K4PathPlanner {
             }
         }
         ALL_SCRATCH.clear();
+        SCRATCH.remove();
         K4PathMlpModel.shutdownGlobal();
     }
 

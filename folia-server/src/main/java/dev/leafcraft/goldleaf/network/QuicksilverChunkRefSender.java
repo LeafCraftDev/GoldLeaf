@@ -369,6 +369,8 @@ public final class QuicksilverChunkRefSender {
         );
     }
 
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
     private void scheduleRegionThreadChunkResend(
         final ServerGamePacketListenerImpl connection,
         final ChunkRefFrame frame

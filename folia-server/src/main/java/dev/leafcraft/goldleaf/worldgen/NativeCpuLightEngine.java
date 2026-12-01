@@ -161,4 +161,8 @@ public final class NativeCpuLightEngine {
             activeSections, hasBlockEmission, outFlags, 0, outSky, 0, outBlk, 0
         );
     }
+
+    public static void clearThreadLocalScratch() {
+        SCRATCH.remove();
+    }
 }

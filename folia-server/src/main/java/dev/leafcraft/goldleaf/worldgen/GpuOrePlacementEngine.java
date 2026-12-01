@@ -1717,6 +1717,8 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             LOGGER.warn("Error closing GoldLeaf ore wave coalescer: {}", t.getMessage());
         }
         this.oreWaveDispatchExecutor.shutdownNow();
+        TL_WAVE_SCRATCH.remove();
+        TL_SCRATCH.remove();
         // CompiledKernel lifecycle is owned by OpenClKernelCache#close()
         this.compiledKernel = null;
     }
@@ -1766,7 +1768,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         return safe;
     }
 
-    private static boolean isStaticRuleTestSafe(final RuleTest test) {
+    private static boolean isStaticRuleTestSafe(final @Nullable RuleTest test) {
         if (test == null) {
             return false;
         }

@@ -171,6 +171,7 @@ public final class EntitySlabTickCoordinator {
             ctx.close();
         }
         ALL_CONTEXTS.clear();
+        THREAD_CONTEXT.remove();
         RegionEntitySlabState.shutdownAll();
         RegionEntityTrackerSlab.shutdownAll();
         K4PathPlanner.shutdownAll();

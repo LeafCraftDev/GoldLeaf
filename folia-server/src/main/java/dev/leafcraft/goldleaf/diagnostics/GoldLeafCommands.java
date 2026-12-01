@@ -71,29 +71,26 @@ public final class GoldLeafCommands {
                 return true;
             }
             final String sub = args[0].toLowerCase(Locale.ROOT);
-            return switch (sub) {
+            switch (sub) {
                 case "hud" -> handleHud(sender);
                 case "status" -> handleStatus(sender);
                 case "tp" -> handleAsyncTeleport(sender, args);
                 case "shard" -> handleShard(sender, args);
-                default -> {
-                    sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>>");
-                    yield true;
-                }
-            };
-        }
-
-        private static boolean handleHud(final CommandSender sender) {
-            if (!(sender instanceof Player player)) {
-                sender.sendMessage("Only players can toggle the live region HUD.");
-                return true;
+                default -> sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>>");
             }
-            final boolean enabled = RegionHealthSnapshot.global().toggleHud(player.getUniqueId());
-            sender.sendMessage("GoldLeaf live region HUD " + (enabled ? "enabled." : "disabled."));
             return true;
         }
 
-        private static boolean handleStatus(final CommandSender sender) {
+        private static void handleHud(final CommandSender sender) {
+            if (!(sender instanceof Player player)) {
+                sender.sendMessage("Only players can toggle the live region HUD.");
+                return;
+            }
+            final boolean enabled = RegionHealthSnapshot.global().toggleHud(player.getUniqueId());
+            sender.sendMessage("GoldLeaf live region HUD " + (enabled ? "enabled." : "disabled."));
+        }
+
+        private static void handleStatus(final CommandSender sender) {
             final int hudSubscribers = RegionHealthSnapshot.global().hasActiveHudSubscribers() ? 1 : 0;
             final int activeBots = SyntheticPlayerService.global().activeCount();
             final long packetRejects = DecodeTimePacketGuard.global().totalRejected();
@@ -103,17 +100,18 @@ public final class GoldLeafCommands {
                     + " | activeBots=" + activeBots
                     + " | packetGuardRejects=" + packetRejects
             );
-            return true;
         }
 
-        private static boolean handleAsyncTeleport(final CommandSender sender, final String[] args) {
+        // Bukkit.getServer() can be null in headless unit tests.
+        @SuppressWarnings("java:S2583")
+        private static void handleAsyncTeleport(final CommandSender sender, final String[] args) {
             if (!(sender instanceof Player player)) {
                 sender.sendMessage("Only players can run /goldleaf tp.");
-                return true;
+                return;
             }
             if (args.length < 4) {
                 sender.sendMessage("Usage: /goldleaf tp <x> <y> <z> [world]");
-                return true;
+                return;
             }
             final double x;
             final double y;
@@ -124,18 +122,18 @@ public final class GoldLeafCommands {
                 z = Double.parseDouble(args[3]);
             } catch (final NumberFormatException ex) {
                 sender.sendMessage("Invalid coordinates for /goldleaf tp: expected finite numbers.");
-                return true;
+                return;
             }
             if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
                 sender.sendMessage("Invalid coordinates for /goldleaf tp: non-finite value rejected.");
-                return true;
+                return;
             }
             final World targetWorld;
             if (args.length >= 5) {
                 targetWorld = Bukkit.getServer() != null ? Bukkit.getWorld(args[4]) : null;
                 if (targetWorld == null) {
                     sender.sendMessage("Unknown world '" + args[4] + "' for /goldleaf tp.");
-                    return true;
+                    return;
                 }
             } else {
                 targetWorld = player.getWorld();
@@ -159,31 +157,27 @@ public final class GoldLeafCommands {
                     sender.sendMessage("Teleported asynchronously to (" + x + ", " + y + ", " + z + ").");
                 }
             });
-            return true;
         }
 
-        private static boolean handleShard(final CommandSender sender, final String[] args) {
+        private static void handleShard(final CommandSender sender, final String[] args) {
             final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
             if (engine == null) {
                 sender.sendMessage("GoldLeaf native sharding is not enabled on this server.");
-                return true;
+                return;
             }
             if (args.length < 2) {
                 sender.sendMessage("Usage: /goldleaf shard <drain [targetShardId]|status>");
-                return true;
+                return;
             }
             final String action = args[1].toLowerCase(Locale.ROOT);
             switch (action) {
-                case "status" -> {
-                    sender.sendMessage(
-                        "GoldLeaf Shard '" + engine.localNodeId()
-                            + "' | draining=" + engine.isDraining()
-                            + " | localLeases=" + engine.leaseTable().listLocalLeases().size()
-                            + " | transfersCompleted=" + engine.leaseTransfersCompleted()
-                            + " | transfersAborted=" + engine.leaseTransfersAborted()
-                    );
-                    return true;
-                }
+                case "status" -> sender.sendMessage(
+                    "GoldLeaf Shard '" + engine.localNodeId()
+                        + "' | draining=" + engine.isDraining()
+                        + " | localLeases=" + engine.leaseTable().listLocalLeases().size()
+                        + " | transfersCompleted=" + engine.leaseTransfersCompleted()
+                        + " | transfersAborted=" + engine.leaseTransfersAborted()
+                );
                 case "drain" -> {
                     final String preferredTarget = args.length >= 3 ? args[2] : null;
                     final GoldLeafShardEngine.WarmRebootDrainReport report =
@@ -208,12 +202,8 @@ public final class GoldLeafCommands {
                                 + ", players=" + report.playersHandoffEmitted() + ")"
                         );
                     }
-                    return true;
                 }
-                default -> {
-                    sender.sendMessage("Usage: /goldleaf shard <drain [targetShardId]|status>");
-                    return true;
-                }
+                default -> sender.sendMessage("Usage: /goldleaf shard <drain [targetShardId]|status>");
             }
         }
     }

@@ -2677,4 +2677,8 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
         return d;
     }
+
+    public static void clearThreadLocalScratch() {
+        WIRE_SCRATCH.remove();
+    }
 }

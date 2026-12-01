@@ -121,8 +121,8 @@ public final class GoldLeafOpenClBridge {
         final int deviceIndex,
         final String sourceCode,
         final String kernelName,
-        final String buildOpts,
-        final int[] spilledLutWords
+        final @Nullable String buildOpts,
+        final int @Nullable [] spilledLutWords
     ) {
         Objects.requireNonNull(sourceCode, "sourceCode");
         Objects.requireNonNull(kernelName, "kernelName");
@@ -151,8 +151,8 @@ public final class GoldLeafOpenClBridge {
         final int deviceIndex,
         final byte[] binary,
         final String kernelName,
-        final String buildOpts,
-        final int[] spilledLutWords
+        final @Nullable String buildOpts,
+        final int @Nullable [] spilledLutWords
     ) {
         Objects.requireNonNull(binary, "binary");
         Objects.requireNonNull(kernelName, "kernelName");

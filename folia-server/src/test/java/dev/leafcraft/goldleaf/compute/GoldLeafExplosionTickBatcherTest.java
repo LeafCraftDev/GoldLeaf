@@ -4,6 +4,7 @@ import java.util.List;
 import net.minecraft.core.BlockPos;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -73,7 +74,9 @@ class GoldLeafExplosionTickBatcherTest {
 
     @Test
     void testShutdownIsIdempotent() {
-        GoldLeafExplosionTickBatcher.shutdown();
-        GoldLeafExplosionTickBatcher.shutdown();
+        assertDoesNotThrow(() -> {
+            GoldLeafExplosionTickBatcher.shutdown();
+            GoldLeafExplosionTickBatcher.shutdown();
+        });
     }
 }

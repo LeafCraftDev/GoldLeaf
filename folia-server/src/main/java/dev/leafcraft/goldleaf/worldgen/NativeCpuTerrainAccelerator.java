@@ -12,6 +12,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -76,6 +77,43 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         @Nullable MemorySegment perlinOrigins,
         net.minecraft.core.Holder<Biome>[] biomePalette
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof CompiledBiomeRTree other)) {
+                return false;
+            }
+            return this.vanillaDimId == other.vanillaDimId
+                && Objects.equals(this.lib, other.lib)
+                && Objects.equals(this.seedArena, other.seedArena)
+                && Objects.equals(this.perlinPAdj, other.perlinPAdj)
+                && Objects.equals(this.perlinOrigins, other.perlinOrigins)
+                && Arrays.equals(this.biomePalette, other.biomePalette);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.vanillaDimId,
+                this.lib,
+                this.seedArena,
+                this.perlinPAdj,
+                this.perlinOrigins
+            );
+            return 31 * result + Arrays.hashCode(this.biomePalette);
+        }
+
+        @Override
+        public String toString() {
+            return "CompiledBiomeRTree[vanillaDimId=" + this.vanillaDimId
+                + ", lib=" + this.lib
+                + ", seedArena=" + this.seedArena
+                + ", perlinPAdj=" + this.perlinPAdj
+                + ", perlinOrigins=" + this.perlinOrigins
+                + ", biomePalette=" + Arrays.toString(this.biomePalette) + "]";
+        }
     }
 
     private record CompiledTerrainSurface(
@@ -880,6 +918,8 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         this.terrainSurfaceKernels.clear();
         this.prelimCornerCache.clear();
         this.surfaceAppliedChunks.clear();
+        THREAD_BIOME_SCRATCH.remove();
+        THREAD_SURFACE_SCRATCH.remove();
         this.aotCompiler.close();
     }
 }

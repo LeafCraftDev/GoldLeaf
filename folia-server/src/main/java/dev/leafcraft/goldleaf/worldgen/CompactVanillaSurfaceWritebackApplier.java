@@ -686,4 +686,8 @@ public final class CompactVanillaSurfaceWritebackApplier {
             || "archival".equalsIgnoreCase(cfg.storage.lcaMode)
             || cfg.storage.lcaModeBLcd2);
     }
+
+    public static void clearThreadLocalScratch() {
+        APPLY_SCRATCH.remove();
+    }
 }

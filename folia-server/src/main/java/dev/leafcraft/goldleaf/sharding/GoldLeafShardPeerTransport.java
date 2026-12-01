@@ -79,12 +79,21 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_PLAYER_KINEMATICS = 0x1C;
     /** Frame {@code 0x1D}: Authenticated peer liveness, geo-locale, load telemetry, and draining status ({@code goldleaf-ADR-036} A.1.2). */
     public static final byte FRAME_SHARD_HEARTBEAT_LOAD = 0x1D;
+    /** Frame {@code 0x1F}: Authenticated cluster membership gossip ({@code goldleaf-ADR-036} A.1.4). */
+    public static final byte FRAME_CLUSTER_MEMBERSHIP_SYNC = 0x1F;
     /** Frame {@code 0x20}: Authenticated 4-state Pre-Warm Atomic Cutover lease-transfer control handshake ({@code goldleaf-ADR-036} A.1.5). */
     public static final byte FRAME_LEASE_TRANSFER_CTRL = 0x20;
 
     public static final int AUTH_HMAC_TAG_BYTES = 16;
     public static final int NODE_FLAG_DRAINING = 1 << 0;
     public static final int NODE_FLAG_EMPTY_DISK_BOOTSTRAP = 1 << 1;
+
+    public static final int MEMBER_STATE_ACTIVE = 0;
+    public static final int MEMBER_STATE_DRAINING = 1;
+    public static final int MEMBER_STATE_SUSPECT = 2;
+    public static final int MAX_SHARD_MEMBERS = 512;
+    public static final int MAX_PROXY_MEMBERS = 64;
+    public static final int MAX_DUPLICATE_KICKS = 128;
 
     public static final int TRANSFER_OP_PRE_WARM_REQ = 0x01;
     public static final int TRANSFER_OP_PRE_WARM_READY = 0x02;
@@ -550,6 +559,73 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
 
     public Set<String> peerIds() {
         return Collections.unmodifiableSet(this.peerAddresses.keySet());
+    }
+
+    /**
+     * Dynamically registers or updates a peer or proxy UDP endpoint discovered via {@code 0x1F}
+     * cluster membership gossip ({@code goldleaf-ADR-036} §3.8, thread-safe).
+     */
+    public boolean upsertPeer(final String peerId, final InetSocketAddress address) {
+        Objects.requireNonNull(peerId, "peerId");
+        Objects.requireNonNull(address, "address");
+        if (peerId.isBlank() || peerId.equals(this.localNodeId)) {
+            return false;
+        }
+        final InetSocketAddress prev = this.peerAddresses.put(peerId, address);
+        if (prev != null && !prev.equals(address)) {
+            this.addressToPeerId.remove(prev, peerId);
+        }
+        this.addressToPeerId.put(address, peerId);
+        return !address.equals(prev);
+    }
+
+    /**
+     * Removes a dynamically registered peer or proxy endpoint from the transport routing map.
+     */
+    public boolean removePeer(final String peerId) {
+        if (peerId == null || peerId.isBlank()) {
+            return false;
+        }
+        final InetSocketAddress prev = this.peerAddresses.remove(peerId);
+        if (prev != null) {
+            this.addressToPeerId.remove(prev, peerId);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Sends a raw {@code LSHD} frame directly to a UDP {@link InetSocketAddress} (e.g. a
+     * {@code sharding.join} seed proxy before {@code 0x1F} assigns a peer ID; {@code S-004}).
+     */
+    public boolean sendFrameToAddress(final InetSocketAddress target, final byte[] frameBytes) {
+        Objects.requireNonNull(target, "target");
+        Objects.requireNonNull(frameBytes, "frameBytes");
+        if (this.closed.get()) {
+            return false;
+        }
+        if (this.customSender != null) {
+            final String mappedPeer = this.addressToPeerId.getOrDefault(target, target.toString());
+            this.customSender.accept(mappedPeer, frameBytes);
+            return true;
+        }
+        if (this.channel == null) {
+            return false;
+        }
+        try {
+            this.channel.send(ByteBuffer.wrap(frameBytes), target);
+            return true;
+        } catch (final IOException ex) {
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Failed sending {} byte LSHD frame from '{}' to {}: {}",
+                frameBytes.length,
+                this.localNodeId,
+                target,
+                ex.getMessage(),
+                ex
+            );
+            return false;
+        }
     }
 
     public int boundPort() throws IOException {
@@ -1659,6 +1735,267 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             out.write(bodyBytes);
         }
         return frameBuf.toByteArray();
+    }
+
+    /**
+     * Shard member record carried in {@code 0x1F} ({@code goldleaf-ADR-036} A.1.4).
+     */
+    public record ShardMemberRecord(
+        String nodeId,
+        String localeGroup,
+        String mcHost,
+        int mcPort,
+        String lshdHost,
+        int lshdPort,
+        int capacityWeightMilli,
+        int state,
+        long lastHeartbeatMillis
+    ) {
+    }
+
+    /**
+     * Proxy member record carried in {@code 0x1F} ({@code goldleaf-ADR-036} A.1.4).
+     */
+    public record ProxyMemberRecord(
+        String proxyId,
+        String localeGroup,
+        String lshdHost,
+        int lshdPort,
+        String publicHost,
+        int publicPort,
+        int activePlayers,
+        int state,
+        long lastHeartbeatMillis
+    ) {
+    }
+
+    /**
+     * Duplicate login kick notice carried in {@code 0x1F} ({@code goldleaf-ADR-036} A.1.4).
+     */
+    public record DuplicateKickNotice(
+        UUID playerId,
+        String winningProxyId,
+        long loginEpochMs
+    ) {
+    }
+
+    /**
+     * Decoded {@code 0x1F} ({@link #FRAME_CLUSTER_MEMBERSHIP_SYNC}) payload
+     * ({@code goldleaf-ADR-036} A.1.4).
+     */
+    public record ClusterMembershipSync(
+        String originProxyId,
+        long membershipEpoch,
+        long frameSeq,
+        int globalPlayerCount,
+        long timestampMillis,
+        List<ShardMemberRecord> activeShards,
+        List<ProxyMemberRecord> activeProxies,
+        List<DuplicateKickNotice> duplicateKicks
+    ) {
+        public ClusterMembershipSync {
+            activeShards = activeShards == null ? List.of() : List.copyOf(activeShards);
+            activeProxies = activeProxies == null ? List.of() : List.copyOf(activeProxies);
+            duplicateKicks = duplicateKicks == null ? List.of() : List.copyOf(duplicateKicks);
+        }
+    }
+
+    public static byte[] encodeClusterMembershipSync(
+        final ClusterMembershipSync sync,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        Objects.requireNonNull(sync, "sync");
+        validateClusterMembershipSync(sync);
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(256);
+        try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+            body.writeUTF(sync.originProxyId());
+            body.writeLong(sync.membershipEpoch());
+            body.writeLong(sync.frameSeq());
+            body.writeInt(sync.globalPlayerCount());
+            body.writeLong(sync.timestampMillis());
+            body.writeShort(sync.activeShards().size());
+            for (final ShardMemberRecord shard : sync.activeShards()) {
+                body.writeUTF(shard.nodeId());
+                body.writeUTF(shard.localeGroup().toLowerCase(Locale.ROOT));
+                body.writeUTF(shard.mcHost());
+                body.writeShort(shard.mcPort());
+                body.writeUTF(shard.lshdHost());
+                body.writeShort(shard.lshdPort());
+                body.writeInt(shard.capacityWeightMilli());
+                body.writeByte(shard.state() & 0xFF);
+                body.writeLong(shard.lastHeartbeatMillis());
+            }
+            body.writeShort(sync.activeProxies().size());
+            for (final ProxyMemberRecord proxy : sync.activeProxies()) {
+                body.writeUTF(proxy.proxyId());
+                body.writeUTF(proxy.localeGroup().toLowerCase(Locale.ROOT));
+                body.writeUTF(proxy.lshdHost());
+                body.writeShort(proxy.lshdPort());
+                body.writeUTF(proxy.publicHost());
+                body.writeShort(proxy.publicPort());
+                body.writeInt(proxy.activePlayers());
+                body.writeByte(proxy.state() & 0xFF);
+                body.writeLong(proxy.lastHeartbeatMillis());
+            }
+            body.writeShort(sync.duplicateKicks().size());
+            for (final DuplicateKickNotice kick : sync.duplicateKicks()) {
+                body.writeLong(kick.playerId().getMostSignificantBits());
+                body.writeLong(kick.playerId().getLeastSignificantBits());
+                body.writeUTF(kick.winningProxyId());
+                body.writeLong(kick.loginEpochMs());
+            }
+        }
+        return wrapAuthenticatedEnvelope(FRAME_CLUSTER_MEMBERSHIP_SYNC, bodyBuf.toByteArray(), clusterSecret);
+    }
+
+    public static ClusterMembershipSync decodeClusterMembershipSync(
+        final byte[] frameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] bodyBytes = unwrapAuthenticatedEnvelope(
+            frameBytes, FRAME_CLUSTER_MEMBERSHIP_SYNC, clusterSecret
+        );
+        final ByteArrayInputStream bais = new ByteArrayInputStream(bodyBytes);
+        try (DataInputStream body = new DataInputStream(bais)) {
+            final String originProxyId = body.readUTF();
+            final long membershipEpoch = body.readLong();
+            final long frameSeq = body.readLong();
+            final int globalPlayerCount = body.readInt();
+            final long timestampMillis = body.readLong();
+
+            final int shardCount = body.readUnsignedShort();
+            if (shardCount > MAX_SHARD_MEMBERS) {
+                throw new IOException("0x1F shardCount exceeds max: " + shardCount);
+            }
+            final List<ShardMemberRecord> shards = new ArrayList<>(shardCount);
+            for (int i = 0; i < shardCount; i++) {
+                shards.add(new ShardMemberRecord(
+                    body.readUTF(),
+                    body.readUTF(),
+                    body.readUTF(),
+                    body.readUnsignedShort(),
+                    body.readUTF(),
+                    body.readUnsignedShort(),
+                    body.readInt(),
+                    body.readUnsignedByte(),
+                    body.readLong()
+                ));
+            }
+
+            final int proxyCount = body.readUnsignedShort();
+            if (proxyCount > MAX_PROXY_MEMBERS) {
+                throw new IOException("0x1F proxyCount exceeds max: " + proxyCount);
+            }
+            final List<ProxyMemberRecord> proxies = new ArrayList<>(proxyCount);
+            for (int i = 0; i < proxyCount; i++) {
+                proxies.add(new ProxyMemberRecord(
+                    body.readUTF(),
+                    body.readUTF(),
+                    body.readUTF(),
+                    body.readUnsignedShort(),
+                    body.readUTF(),
+                    body.readUnsignedShort(),
+                    body.readInt(),
+                    body.readUnsignedByte(),
+                    body.readLong()
+                ));
+            }
+
+            final int kickCount = body.readUnsignedShort();
+            if (kickCount > MAX_DUPLICATE_KICKS) {
+                throw new IOException("0x1F kickCount exceeds max: " + kickCount);
+            }
+            final List<DuplicateKickNotice> kicks = new ArrayList<>(kickCount);
+            for (int i = 0; i < kickCount; i++) {
+                kicks.add(new DuplicateKickNotice(
+                    new UUID(body.readLong(), body.readLong()),
+                    body.readUTF(),
+                    body.readLong()
+                ));
+            }
+
+            if (bais.available() != 0) {
+                throw new IOException("Unexpected trailing bytes in 0x1F membership sync: " + bais.available());
+            }
+            final ClusterMembershipSync decoded = new ClusterMembershipSync(
+                originProxyId,
+                membershipEpoch,
+                frameSeq,
+                globalPlayerCount,
+                timestampMillis,
+                shards,
+                proxies,
+                kicks
+            );
+            validateClusterMembershipSync(decoded);
+            return decoded;
+        }
+    }
+
+    private static void validateClusterMembershipSync(final ClusterMembershipSync sync) throws IOException {
+        if (sync.originProxyId() == null || sync.originProxyId().isBlank() || sync.originProxyId().length() > 64) {
+            throw new IOException("Invalid 0x1F originProxyId: " + sync.originProxyId());
+        }
+        if (sync.membershipEpoch() < 1L || sync.frameSeq() <= 0L) {
+            throw new IOException("Invalid 0x1F epoch/seq: epoch=" + sync.membershipEpoch() + ", seq=" + sync.frameSeq());
+        }
+        if (sync.globalPlayerCount() < 0) {
+            throw new IOException("Invalid 0x1F globalPlayerCount: " + sync.globalPlayerCount());
+        }
+        if (sync.activeShards().size() > MAX_SHARD_MEMBERS) {
+            throw new IOException("0x1F shardCount exceeds max: " + sync.activeShards().size());
+        }
+        if (sync.activeProxies().size() > MAX_PROXY_MEMBERS) {
+            throw new IOException("0x1F proxyCount exceeds max: " + sync.activeProxies().size());
+        }
+        if (sync.duplicateKicks().size() > MAX_DUPLICATE_KICKS) {
+            throw new IOException("0x1F kickCount exceeds max: " + sync.duplicateKicks().size());
+        }
+        for (final ShardMemberRecord shard : sync.activeShards()) {
+            if (shard.nodeId() == null || shard.nodeId().isBlank() || shard.nodeId().length() > 64) {
+                throw new IOException("Invalid 0x1F shard nodeId: " + shard.nodeId());
+            }
+            if (shard.localeGroup() == null || shard.localeGroup().isBlank() || shard.localeGroup().length() > 32) {
+                throw new IOException("Invalid 0x1F shard localeGroup: " + shard.localeGroup());
+            }
+            if (shard.mcHost() == null || shard.lshdHost() == null) {
+                throw new IOException("0x1F shard host fields must not be null");
+            }
+            if (shard.mcPort() < 1 || shard.mcPort() > 65_535 || shard.lshdPort() < 1 || shard.lshdPort() > 65_535) {
+                throw new IOException("Invalid 0x1F shard port");
+            }
+            if (shard.capacityWeightMilli() < 250 || shard.capacityWeightMilli() > 16_000) {
+                throw new IOException("Invalid 0x1F shard capacityWeightMilli: " + shard.capacityWeightMilli());
+            }
+            if (shard.state() < MEMBER_STATE_ACTIVE || shard.state() > MEMBER_STATE_SUSPECT) {
+                throw new IOException("Invalid 0x1F shard state: " + shard.state());
+            }
+        }
+        for (final ProxyMemberRecord proxy : sync.activeProxies()) {
+            if (proxy.proxyId() == null || proxy.proxyId().isBlank() || proxy.proxyId().length() > 64) {
+                throw new IOException("Invalid 0x1F proxyId: " + proxy.proxyId());
+            }
+            if (proxy.localeGroup() == null || proxy.localeGroup().isBlank() || proxy.localeGroup().length() > 32) {
+                throw new IOException("Invalid 0x1F proxy localeGroup: " + proxy.localeGroup());
+            }
+            if (proxy.lshdHost() == null || proxy.publicHost() == null) {
+                throw new IOException("0x1F proxy host fields must not be null");
+            }
+            if (proxy.lshdPort() < 1 || proxy.lshdPort() > 65_535 || proxy.publicPort() < 0 || proxy.publicPort() > 65_535) {
+                throw new IOException("Invalid 0x1F proxy port");
+            }
+            if (proxy.activePlayers() < 0) {
+                throw new IOException("Invalid 0x1F proxy activePlayers: " + proxy.activePlayers());
+            }
+            if (proxy.state() < MEMBER_STATE_ACTIVE || proxy.state() > MEMBER_STATE_SUSPECT) {
+                throw new IOException("Invalid 0x1F proxy state: " + proxy.state());
+            }
+        }
+        for (final DuplicateKickNotice kick : sync.duplicateKicks()) {
+            if (kick.playerId() == null || kick.winningProxyId() == null || kick.winningProxyId().isBlank()) {
+                throw new IOException("Invalid 0x1F duplicate kick notice");
+            }
+        }
     }
 
     /**

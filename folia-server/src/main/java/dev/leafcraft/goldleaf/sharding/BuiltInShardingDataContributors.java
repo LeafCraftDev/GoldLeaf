@@ -244,6 +244,8 @@ public final class BuiltInShardingDataContributors {
         }
 
         @Override
+        // Defensive null guards for headless/test ServerPlayer stubs.
+        @SuppressWarnings("java:S2583")
         public @Nullable StateContribution capturePlayerState(final PlayerStateContext context) {
             final ServerPlayer player = GoldLeafShardStateService.currentHandoffPlayer();
             if (player == null) {
@@ -358,6 +360,8 @@ public final class BuiltInShardingDataContributors {
             return StateContribution.ofCompanions(1L, records);
         }
 
+        // level.getCurrentWorldData() can be null off-region-thread or in headless tests.
+        @SuppressWarnings("java:S2583")
         private static List<Entity> collectCompanionCandidates(final ServerPlayer player, final ServerLevel level) {
             final io.papermc.paper.threadedregions.RegionizedWorldData worldData = level.getCurrentWorldData();
             if (worldData == null) {

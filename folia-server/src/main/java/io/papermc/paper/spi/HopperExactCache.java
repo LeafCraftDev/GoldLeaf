@@ -1,6 +1,7 @@
 package io.papermc.paper.spi;
 
 import java.lang.ref.WeakReference;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Vanilla-exact container mutation epoch and {@code LevelChunkSection#paper$getSectionEpoch()}
@@ -47,7 +48,7 @@ public final class HopperExactCache {
         final int hopperChangeCount,
         final int destChangeCount,
         final int destSectionEpoch,
-        final Object destContainer
+        final @Nullable Object destContainer
     ) {
         if (!this.pushNoOpValid || destContainer == null || this.pushDestRef == null) {
             return false;
@@ -71,7 +72,7 @@ public final class HopperExactCache {
         final int hopperChangeCount,
         final int destChangeCount,
         final int destSectionEpoch,
-        final Object destContainer
+        final @Nullable Object destContainer
     ) {
         if (destContainer == null) {
             this.invalidatePush();
@@ -100,7 +101,7 @@ public final class HopperExactCache {
         final int hopperChangeCount,
         final int sourceChangeCount,
         final int sourceSectionEpoch,
-        final Object sourceContainer
+        final @Nullable Object sourceContainer
     ) {
         if (!this.pullNoOpValid || sourceContainer == null || this.pullSourceRef == null) {
             return false;
@@ -124,7 +125,7 @@ public final class HopperExactCache {
         final int hopperChangeCount,
         final int sourceChangeCount,
         final int sourceSectionEpoch,
-        final Object sourceContainer
+        final @Nullable Object sourceContainer
     ) {
         if (sourceContainer == null) {
             this.invalidatePull();

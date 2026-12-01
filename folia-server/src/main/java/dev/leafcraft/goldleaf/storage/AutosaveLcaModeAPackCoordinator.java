@@ -235,6 +235,8 @@ public final class AutosaveLcaModeAPackCoordinator {
          * this slab slice (retaining a {@link java.lang.ref.Cleaner}-managed SMR lease on
          * {@link #slab()}).
          */
+        // Defensive null guard for unmapped Block.stateById runtime IDs.
+        @SuppressWarnings("java:S2583")
         public @Nullable GoldLeafOffHeapModeABlockSectionBacking tryActivateOffHeap(final @Nullable String worldId) {
             if (!hasOffHeapSlice() || this.paletteRuntimeIds.length < 2) {
                 return null;

@@ -951,6 +951,8 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             || storage.lcaModeBLcd2);
     }
 
+    // Defensive fallback when Block.stateById encounters an unmapped runtime state ID.
+    @SuppressWarnings("java:S2583")
     private static BlockState resolveUniformFallback(final int runtimeStateId) {
         final BlockState state = Block.stateById(runtimeStateId);
         return state != null ? state : Block.stateById(0);

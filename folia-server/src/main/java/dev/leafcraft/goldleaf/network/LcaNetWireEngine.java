@@ -1258,5 +1258,6 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
                 removed.clear();
             }
         }
+        LIVE_SECTION_VOXELS_SCRATCH.remove();
     }
 }

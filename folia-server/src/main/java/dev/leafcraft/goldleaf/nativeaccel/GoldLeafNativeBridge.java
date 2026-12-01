@@ -818,4 +818,8 @@ public final class GoldLeafNativeBridge {
             }
         }
     }
+
+    public static void clearThreadLocalScratch() {
+        MASK_SCRATCH.remove();
+    }
 }

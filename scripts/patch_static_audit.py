@@ -50,11 +50,11 @@ RE_CATCH_OPEN = re.compile(r"\bcatch\s*\(([^)]+)\)\s*\{\s*$")
 
 # External tool diagnostic regexes
 JAVAC_DIAG_RE = re.compile(
-    r"^(?P<file>.+?\.java):(?P<line>\d+):\s*(?P<sev>error|warning):\s*(?P<msg>.+)$"
+    r"^(?P<file>(?:[A-Za-z]:)?[^:\r\n]+\.java):(?P<line>\d+):[ \t]*(?P<sev>error|warning):[ \t]*(?P<msg>\S[^\r\n]*)$"
 )
-JAVAC_LINT_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.-]+)\]\s*(.+)$")
+JAVAC_LINT_TAG_RE = re.compile(r"^\[([A-Za-z0-9_.-]+)\][ \t]*(\S[^\r\n]*)$")
 CLANG_TIDY_RE = re.compile(
-    r"^(?P<file>.+?\.(?:c|h)):(?P<line>\d+):(?P<col>\d+):\s*(?P<sev>error|warning):\s*(?P<msg>.+?)\s*\[(?P<check>[^\]]+)\]\s*$"
+    r"^(?P<file>(?:[A-Za-z]:)?[^:\r\n]+\.(?:c|h)):(?P<line>\d+):(?P<col>\d+):[ \t]*(?P<sev>error|warning):[ \t]*(?P<msg>\S[^\r\n]*)$"
 )
 
 
@@ -638,8 +638,16 @@ def parse_clang_tidy_log(log_path: Path, repo_root: Path) -> list[Finding]:
             continue
         line_no = int(m.group("line"))
         sev = m.group("sev")
-        check = m.group("check").strip()
-        msg = m.group("msg").strip()
+        raw_msg = m.group("msg").strip()
+        if not raw_msg.endswith("]"):
+            continue
+        lb = raw_msg.rfind("[")
+        if lb <= 0:
+            continue
+        check = raw_msg[lb + 1 : -1].strip()
+        msg = raw_msg[:lb].strip()
+        if not check or not msg:
+            continue
         key = (rel, line_no, check, msg)
         if key in seen:
             continue

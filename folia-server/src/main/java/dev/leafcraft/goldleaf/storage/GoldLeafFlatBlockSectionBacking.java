@@ -215,6 +215,8 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
         return fromExtracted(extracted, null);
     }
 
+    // Defensive null guard for unmapped Block.stateById runtime IDs.
+    @SuppressWarnings("java:S2583")
     public static @Nullable GoldLeafFlatBlockSectionBacking fromExtracted(
         final RawChunkFrameSnapshot.FlatBitPackSection extracted,
         final @Nullable String worldId

@@ -267,7 +267,7 @@ public interface TerrainGenerationAccelerator {
      * {@code chunk} during {@code TERRAIN}, allowing {@code NoiseBasedChunkGenerator} to skip
      * duplicate CPU {@code buildSurface}. Consumes the per-chunk marker on read.
      */
-    default boolean isSurfaceAlreadyApplied(final ChunkAccess chunk) {
+    default boolean isSurfaceAlreadyApplied(final @Nullable ChunkAccess chunk) {
         return false;
     }
 
@@ -356,13 +356,13 @@ public interface TerrainGenerationAccelerator {
             telemetry.recordBiomeWave(1, 0, 0L, 0L, 0L);
             return false;
         }
-        final boolean handled = result != null && result.isHandled(0);
+        final boolean handled = result.isHandled(0);
         telemetry.recordBiomeWave(
             1,
             handled ? 1 : 0,
-            result != null ? result.gpuDispatchNanos() : 0L,
-            result != null ? result.readbackNanos() : 0L,
-            result != null ? result.hostCpuNanos() : 0L
+            result.gpuDispatchNanos(),
+            result.readbackNanos(),
+            result.hostCpuNanos()
         );
         if (!handled && requireAccelerator) {
             throw new IllegalStateException(
@@ -409,13 +409,13 @@ public interface TerrainGenerationAccelerator {
             telemetry.recordTerrainWave(1, 0, 0L, 0L, 0L);
             return false;
         }
-        final boolean handled = result != null && result.isHandled(0);
+        final boolean handled = result.isHandled(0);
         telemetry.recordTerrainWave(
             1,
             handled ? 1 : 0,
-            result != null ? result.gpuDispatchNanos() : 0L,
-            result != null ? result.readbackNanos() : 0L,
-            result != null ? result.hostCpuNanos() : 0L
+            result.gpuDispatchNanos(),
+            result.readbackNanos(),
+            result.hostCpuNanos()
         );
         if (!handled && requireAccelerator) {
             throw new IllegalStateException(

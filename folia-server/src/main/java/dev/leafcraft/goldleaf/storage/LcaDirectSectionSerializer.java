@@ -2923,6 +2923,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         return fallbackFullNbtDeserialize(level, containerFactory, payload.storage(), payload.chunkX(), payload.chunkZ());
     }
 
+    // Defensive fail-closed guard if SerializableChunkData.parse returns null on corrupt NBT.
+    @SuppressWarnings("java:S2583")
     private SerializableChunkData fallbackFullNbtDeserialize(
         final ServerLevel level,
         final PalettedContainerFactory containerFactory,

@@ -482,6 +482,10 @@ public final class GoldLeafSecureSeed {
             | (buf[off + 7] & 0xFFL);
     }
 
+    public static void clearThreadLocalScratch() {
+        THREAD_DIGEST.remove();
+    }
+
     private static final class DigestState {
         final byte[] input = new byte[SCRATCH_BYTES];
         final byte[] output = new byte[DIGEST_BYTES];

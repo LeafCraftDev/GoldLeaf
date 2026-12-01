@@ -103,8 +103,12 @@ public final class GoldLeafConfig {
         public String localeGroup = "global";
 
         @Setting("cluster-secret")
-        @Comment("Shared secret authenticating LSHD 0x1D/0x20 control frames via HMAC-SHA256 (empty permitted only for static loopback clusters; S-004).")
+        @Comment("Shared secret authenticating LSHD 0x1D/0x1F/0x20 control frames via HMAC-SHA256 (required when join is non-empty; empty permitted only for static loopback clusters; S-004).")
         public String clusterSecret = "";
+
+        @Setting("join")
+        @Comment("Optional Quicksilver LSHD seed endpoints (host:port) for zero-touch dynamic join (goldleaf-ADR-036 §3.8; requires non-empty cluster-secret).")
+        public java.util.List<String> join = new java.util.ArrayList<>();
 
         @Setting("clock-skew-max-ms")
         @Comment("Maximum tolerated wall-clock skew in milliseconds for authenticated 0x1D/0x20 anti-replay verification (must be > 0, default 30000; S-004).")
@@ -200,6 +204,22 @@ public final class GoldLeafConfig {
             @Setting("lease-transfer-quiesce-timeout-ms")
             @Comment("Maximum QUIESCE mutation-freeze window in milliseconds for 0x20 Pre-Warm Atomic Cutover before rollback (must be >= 100, default 1500).")
             public long leaseTransferQuiesceTimeoutMs = 1_500L;
+
+            @Setting("locale-migration-enabled")
+            @Comment("Enables cooldown-gated, combat-frozen majority-locale lease migration via 0x20 cutover (goldleaf-ADR-036 §3.9.5, leafshard-ADR-005).")
+            public boolean localeMigrationEnabled = true;
+
+            @Setting("locale-migration-majority-ratio")
+            @Comment("Minimum dominant-locale player share in [0.50, 1.00] required to trigger majority-locale lease migration (default 0.75).")
+            public double localeMigrationMajorityRatio = 0.75D;
+
+            @Setting("locale-migration-cooldown-sec")
+            @Comment("Continuous dominance window in seconds before migrating a region lease to a dominant locale (must be >= 1, default 60).")
+            public int localeMigrationCooldownSec = 60;
+
+            @Setting("locale-migration-combat-freeze-ms")
+            @Comment("Freeze window in milliseconds after cross-shard 0x12 combat during which locale lease migration is suppressed (must be >= 0, default 10000).")
+            public long localeMigrationCombatFreezeMs = 10_000L;
         }
 
         @ConfigSerializable
@@ -2095,6 +2115,16 @@ public final class GoldLeafConfig {
         if (this.sharding.clusterSecret == null) {
             this.sharding.clusterSecret = "";
         }
+        if (this.sharding.join == null) {
+            this.sharding.join = new java.util.ArrayList<>();
+        } else {
+            this.sharding.join.removeIf(s -> s == null || s.isBlank());
+        }
+        if (!this.sharding.join.isEmpty() && this.sharding.clusterSecret.isBlank()) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.cluster-secret must not be blank when sharding.join is non-empty (S-004)"
+            );
+        }
         if (this.sharding.clockSkewMaxMs <= 0L) {
             throw new ConfigurateException(
                 "goldleaf.yml sharding.clock-skew-max-ms must be > 0, got " + this.sharding.clockSkewMaxMs
@@ -2156,6 +2186,26 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml sharding.placement.lease-transfer-quiesce-timeout-ms must be >= 100, got "
                     + this.sharding.placement.leaseTransferQuiesceTimeoutMs
+            );
+        }
+        if (!Double.isFinite(this.sharding.placement.localeMigrationMajorityRatio)
+            || this.sharding.placement.localeMigrationMajorityRatio < 0.50D
+            || this.sharding.placement.localeMigrationMajorityRatio > 1.00D) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.locale-migration-majority-ratio must be in [0.50, 1.00], got "
+                    + this.sharding.placement.localeMigrationMajorityRatio
+            );
+        }
+        if (this.sharding.placement.localeMigrationCooldownSec < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.locale-migration-cooldown-sec must be >= 1, got "
+                    + this.sharding.placement.localeMigrationCooldownSec
+            );
+        }
+        if (this.sharding.placement.localeMigrationCombatFreezeMs < 0L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.locale-migration-combat-freeze-ms must be >= 0, got "
+                    + this.sharding.placement.localeMigrationCombatFreezeMs
             );
         }
         this.configVersion = CURRENT_VERSION;

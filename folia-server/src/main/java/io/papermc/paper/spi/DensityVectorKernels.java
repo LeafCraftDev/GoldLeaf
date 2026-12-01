@@ -449,4 +449,8 @@ public final class DensityVectorKernels {
             return runCount;
         }
     }
+
+    public static void clearThreadLocalScratch() {
+        SCRATCH.remove();
+    }
 }

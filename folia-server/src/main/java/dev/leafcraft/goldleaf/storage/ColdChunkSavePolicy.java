@@ -213,4 +213,8 @@ public final class ColdChunkSavePolicy {
         z = z ^ (z >>> 31);
         return (int) (z & SKETCH_MASK);
     }
+
+    public static void resetNaturalTickDepth() {
+        NATURAL_TICK_DEPTH.remove();
+    }
 }

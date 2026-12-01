@@ -333,6 +333,8 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         }
     }
 
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
     private void dispatchReplicaUpdateIfLiveServer(
         final String originShardId,
         final String worldId,
@@ -694,6 +696,8 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         return null;
     }
 
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
     private static void broadcastTabListAdd(final UUID playerId, final String name) {
         final MinecraftServer server = MinecraftServer.getServer();
         if (server == null) {
@@ -707,6 +711,8 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         }
     }
 
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
     private static void broadcastTabListRemove(final UUID playerId) {
         final MinecraftServer server = MinecraftServer.getServer();
         if (server == null) {

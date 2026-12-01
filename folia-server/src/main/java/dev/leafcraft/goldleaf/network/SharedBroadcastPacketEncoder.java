@@ -104,6 +104,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         );
     }
 
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
     private static @Nullable ByteBuf serializePlayPacket(
         final java.util.concurrent.atomic.AtomicReference<net.minecraft.network.ProtocolInfo<ClientGamePacketListener>> cachedProtocol,
         final Packet<? super ClientGamePacketListener> packet

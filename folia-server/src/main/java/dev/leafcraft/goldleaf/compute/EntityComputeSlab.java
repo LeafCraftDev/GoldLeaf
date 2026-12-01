@@ -444,7 +444,6 @@ public final class EntityComputeSlab implements AutoCloseable {
             }
             if (clearK != null) clearK.close();
             if (buildK != null) buildK.close();
-            if (evalK != null) evalK.close();
             LOGGER.warn("[GoldLeaf-EntitySlab S-004] Failed to compile OpenCL entity slab kernels: {}",
                 GoldLeafOpenClBridge.lastBuildLog());
             kernelCompileAttempted = true;

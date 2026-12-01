@@ -62,7 +62,7 @@ public final class NativeCpuWorldgenBridge {
     private static final AtomicBoolean WARNED_FAILURE = new AtomicBoolean();
 
     private static volatile boolean initialized;
-    private static volatile Handles handles;
+    private static volatile @Nullable Handles handles;
     private static volatile NativeOffHeapSlabPool defaultSlabPool;
 
     private NativeCpuWorldgenBridge() {
@@ -457,7 +457,7 @@ public final class NativeCpuWorldgenBridge {
     // Once-only ReentrantLock-guarded non-critical FFM loader
     // -------------------------------------------------------------------------
 
-    private static Handles ensureInitialized() {
+    private static @Nullable Handles ensureInitialized() {
         if (initialized) {
             return handles;
         }
@@ -474,7 +474,7 @@ public final class NativeCpuWorldgenBridge {
         }
     }
 
-    private static Handles loadHandlesLocked() {
+    private static @Nullable Handles loadHandlesLocked() {
         try {
             final Path libPath = resolveLibraryPath();
             if (libPath == null) {
@@ -732,7 +732,7 @@ public final class NativeCpuWorldgenBridge {
         return NativeLibraryFallbackCompiler.resolveBundledResourcePath("goldleaf_worldgen_vanilla", osName, osArch);
     }
 
-    private static Path resolveLibraryPath() throws IOException {
+    private static @Nullable Path resolveLibraryPath() throws IOException {
         final String explicit = System.getProperty("goldleaf.worldgen.native.lib");
         if (explicit != null && !explicit.isBlank()) {
             final Path p = Path.of(explicit);
@@ -748,7 +748,7 @@ public final class NativeCpuWorldgenBridge {
         );
     }
 
-    private static void warnOnce(final String message, final Throwable t) {
+    private static void warnOnce(final String message, final @Nullable Throwable t) {
         if (WARNED_FAILURE.compareAndSet(false, true)) {
             if (t != null) {
                 LOGGER.warn("[GoldLeaf-NativeWorldgen S-004] {}: {}", message, t.getMessage(), t);

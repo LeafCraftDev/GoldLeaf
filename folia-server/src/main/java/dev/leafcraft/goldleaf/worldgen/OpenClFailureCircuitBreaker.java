@@ -203,7 +203,7 @@ public final class OpenClFailureCircuitBreaker {
      *
      * @return {@code true} if this failure tripped or re-opened the circuit breaker
      */
-    public boolean recordFailure(final String context, final Throwable cause) {
+    public boolean recordFailure(final String context, final @Nullable Throwable cause) {
         final int extracted = extractErrorCodeFromMessage(cause != null ? cause.getMessage() : null);
         return recordFailure(extracted, context, cause);
     }

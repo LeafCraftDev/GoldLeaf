@@ -1193,6 +1193,7 @@ public final class GpuLightEngine implements AutoCloseable {
             LOGGER.warn("[GoldLeaf-OpenCL S-002] Failed to close light wave coalescer", ex);
         }
         this.dispatchExecutor.shutdown();
+        UNPACK_SCRATCH.remove();
         try {
             if (!this.dispatchExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
                 this.dispatchExecutor.shutdownNow();

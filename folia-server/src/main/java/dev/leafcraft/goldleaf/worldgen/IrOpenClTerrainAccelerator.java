@@ -618,7 +618,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     }
 
     @Override
-    public boolean isSurfaceAlreadyApplied(final ChunkAccess chunk) {
+    public boolean isSurfaceAlreadyApplied(final @Nullable ChunkAccess chunk) {
         if (chunk == null) {
             return false;
         }
@@ -2819,6 +2819,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     @Override
     public void close() {
         if (this.closed.compareAndSet(false, true)) {
+            VANILLA_WAVE_SCRATCH.remove();
             this.terrainWaveCoalescer.close();
             this.biomeWaveCoalescer.close();
             this.fusedPrimeWaveCoalescer.close();
@@ -4306,6 +4307,59 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
         public boolean hasLiveVramStageProgram() {
             return this.vramStageProgram != null && !this.vramStageProgram.isClosed();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof CompiledVanillaSurfaceKernel other)) {
+                return false;
+            }
+            return Objects.equals(this.biomeHaloKernel, other.biomeHaloKernel)
+                && Arrays.equals(this.rtreeBiomePalette, other.rtreeBiomePalette)
+                && Objects.equals(this.terrainKernel, other.terrainKernel)
+                && Objects.equals(this.surfaceKernel, other.surfaceKernel)
+                && Objects.equals(this.packKernel, other.packKernel)
+                && Objects.equals(this.carverMaskKernel, other.carverMaskKernel)
+                && Objects.equals(this.carverKernel, other.carverKernel)
+                && Objects.equals(this.featureKernel, other.featureKernel)
+                && Objects.equals(this.vramLightKernel, other.vramLightKernel)
+                && Objects.equals(this.vramStageProgram, other.vramStageProgram)
+                && Objects.equals(this.surfaceProgram, other.surfaceProgram);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.biomeHaloKernel,
+                this.terrainKernel,
+                this.surfaceKernel,
+                this.packKernel,
+                this.carverMaskKernel,
+                this.carverKernel,
+                this.featureKernel,
+                this.vramLightKernel,
+                this.vramStageProgram,
+                this.surfaceProgram
+            );
+            return 31 * result + Arrays.hashCode(this.rtreeBiomePalette);
+        }
+
+        @Override
+        public String toString() {
+            return "CompiledVanillaSurfaceKernel[biomeHaloKernel=" + this.biomeHaloKernel
+                + ", rtreeBiomePalette=" + Arrays.toString(this.rtreeBiomePalette)
+                + ", terrainKernel=" + this.terrainKernel
+                + ", surfaceKernel=" + this.surfaceKernel
+                + ", packKernel=" + this.packKernel
+                + ", carverMaskKernel=" + this.carverMaskKernel
+                + ", carverKernel=" + this.carverKernel
+                + ", featureKernel=" + this.featureKernel
+                + ", vramLightKernel=" + this.vramLightKernel
+                + ", vramStageProgram=" + this.vramStageProgram
+                + ", surfaceProgram=" + this.surfaceProgram + "]";
         }
     }
 

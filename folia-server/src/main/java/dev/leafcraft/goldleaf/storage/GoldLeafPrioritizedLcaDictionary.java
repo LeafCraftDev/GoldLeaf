@@ -144,6 +144,8 @@ public final class GoldLeafPrioritizedLcaDictionary {
      * Returns {@code -1} if the prioritized block cap has been reached (caller falls back to
      * canonical strings so on-disk {@code dictSegments} still extend losslessly).
      */
+    // Defensive null guard for unmapped Block.stateById runtime IDs.
+    @SuppressWarnings("java:S2583")
     public int getOrRegisterBlockDictId(final int runtimeStateId, final @Nullable BlockState state) {
         if (runtimeStateId < 0) {
             return -1;
@@ -274,6 +276,8 @@ public final class GoldLeafPrioritizedLcaDictionary {
      * Resolves (and dynamically registers on first sight) a biome {@link PalettedContainer.Data}'s
      * palette into prioritized biome dictionary IDs. Works uniformly for vanilla and datapack biomes.
      */
+    // Defensive null guard for sparse/uninitialized biome palette entries.
+    @SuppressWarnings("java:S2583")
     public int @Nullable [] tryResolveBiomePaletteDictIds(final PalettedContainer.Data<Holder<Biome>> biomeData) {
         final int palSize = biomeData.palette().getSize();
         if (palSize <= 0) {

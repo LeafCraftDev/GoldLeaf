@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 
 /**
@@ -403,7 +404,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
             final int sectionCount,
             final int minBlockY,
             final long biomeZoomSeed,
-            final MemorySegment outHeightmaps
+            final @Nullable MemorySegment outHeightmaps
         ) {
             if (outVoxels == null || outMeta == null || outChunkFlag == null || chunkBiomesHalo == null || prelimCorners4 == null || sectionCount <= 0) {
                 return false;
@@ -795,7 +796,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
         );
     }
 
-    private static String resolveCompiler(final String explicit) {
+    private static @Nullable String resolveCompiler(final @Nullable String explicit) {
         if (explicit != null && !explicit.isBlank()) {
             final Path p = Path.of(explicit);
             return Files.isExecutable(p) ? p.toString() : null;
