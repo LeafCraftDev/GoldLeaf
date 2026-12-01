@@ -61,7 +61,7 @@ static inline void gl_build_bitplane_avx2(
     uint16_t out_plane[16][16]
 ) {
     if (mask_len <= 0) {
-        memset(out_plane, 0, 16 * 16 * sizeof(uint16_t));
+        memset(out_plane, 0, (size_t)16 * 16 * sizeof(uint16_t));
         return;
     }
     const __m256i v_zero = _mm256_setzero_si256();

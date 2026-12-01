@@ -263,7 +263,7 @@ project(":folia-api") {
     sonar {
         properties {
             property("sonar.sources", "src/main/java")
-            property("sonar.tests", "src/test/java")
+            property("sonar.tests", if (file("src/test/java").isDirectory) "src/test/java" else "")
             property(
                 "sonar.coverage.jacoco.xmlReportPaths",
                 layout.buildDirectory.file("reports/jacoco/test/jacocoTestReport.xml").get().asFile.absolutePath

@@ -1254,7 +1254,6 @@ GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
                 } else {
                     if (pos + 2 > payload_len) return GL_ERR_BOUNDS;
                     run_len = (((int32_t)payload[pos] << 8) | (int32_t)payload[pos + 1]) + 2;
-                    pos += 2;
                 }
                 const int32_t rc = gl_lca_emit_run(
                     idx12, idx12 + run_len, ord, curve_to_yzx,

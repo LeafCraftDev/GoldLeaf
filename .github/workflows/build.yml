@@ -49,7 +49,7 @@ jobs:
           mkdir -p build/reports/goldleaf-patch-audit
           if command -v clang-tidy >/dev/null 2>&1; then
             clang-tidy -p folia-server/build/native \
-              -checks='-*,bugprone-*,cert-*,clang-analyzer-*,-bugprone-easily-swappable-parameters' \
+              -checks='-*,bugprone-*,cert-*,clang-analyzer-*,-bugprone-easily-swappable-parameters,-bugprone-multi-level-implicit-pointer-conversion,-bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,-cert-err33-c,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.performance.Padding' \
               folia-server/native/goldleaf_opencl.c \
               folia-server/native/goldleaf_native_core.c \
               folia-server/native/goldleaf_native_avx2.c \

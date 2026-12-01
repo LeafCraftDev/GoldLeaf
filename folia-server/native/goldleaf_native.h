@@ -12,13 +12,13 @@ extern "C" {
 
 /* Structured error codes (goldleaf-ADR-028 §3.2, S-004). */
 #define GL_OK 0
-#define GL_ERR_NULL -1
-#define GL_ERR_INVALID_ARG -2
-#define GL_ERR_BOUNDS -3
-#define GL_ERR_OUTPUT_TOO_SMALL -4
+#define GL_ERR_NULL (-1)
+#define GL_ERR_INVALID_ARG (-2)
+#define GL_ERR_BOUNDS (-3)
+#define GL_ERR_OUTPUT_TOO_SMALL (-4)
 
 /* ISA tiers for runtime dispatch and diagnostic override (-Dgoldleaf.native.isa). */
-#define GL_ISA_AUTO -1
+#define GL_ISA_AUTO (-1)
 #define GL_ISA_SCALAR 0
 #define GL_ISA_AVX2 1
 

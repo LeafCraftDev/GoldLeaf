@@ -39,16 +39,16 @@ typedef void* cl_mem;
 typedef void* cl_event;
 
 #define CL_SUCCESS 0
-#define CL_DEVICE_NOT_FOUND -1
-#define CL_DEVICE_NOT_AVAILABLE -2
-#define CL_COMPILER_NOT_AVAILABLE -3
-#define CL_MEM_OBJECT_ALLOCATION_FAILURE -4
-#define CL_OUT_OF_RESOURCES -5
-#define CL_OUT_OF_HOST_MEMORY -6
-#define CL_INVALID_VALUE -30
-#define CL_INVALID_DEVICE -33
-#define CL_INVALID_CONTEXT -34
-#define CL_INVALID_COMMAND_QUEUE -36
+#define CL_DEVICE_NOT_FOUND (-1)
+#define CL_DEVICE_NOT_AVAILABLE (-2)
+#define CL_COMPILER_NOT_AVAILABLE (-3)
+#define CL_MEM_OBJECT_ALLOCATION_FAILURE (-4)
+#define CL_OUT_OF_RESOURCES (-5)
+#define CL_OUT_OF_HOST_MEMORY (-6)
+#define CL_INVALID_VALUE (-30)
+#define CL_INVALID_DEVICE (-33)
+#define CL_INVALID_CONTEXT (-34)
+#define CL_INVALID_COMMAND_QUEUE (-36)
 #define CL_DEVICE_TYPE_GPU (1ULL << 2)
 #define CL_DEVICE_MAX_WORK_GROUP_SIZE 0x1004
 #define CL_DEVICE_NAME 0x102B
@@ -2719,7 +2719,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
 
     // Pass 1B (when aquifers enabled): apply_terrain_aquifer_u8 resolves Pass 1 sentinels via vanilla NoiseBasedAquifer
     // and caches the chunk's 3D Voronoi aquifer cells into slot->aquifer_cells_buf for Pass 3B reuse.
-    if (arg_use_aquifer != 0) {
+    if (arg_use_aquifer != 0 && c_handle != NULL) {
         cl_mem c_spill = c_handle->spill_buf ? c_handle->spill_buf : dev->dummy_spill_buf;
         size_t aq_global_ws = (size_t)batchCount * local_ws;
         pthread_mutex_lock(&c_handle->kernel_arg_mutex);
@@ -3903,7 +3903,7 @@ static cl_int ensure_slot_vram_light_locked(
             slot->vram_light_grid_buf = NULL;
             slot->vram_light_grid_cap_bytes = 0;
         }
-        size_t alloc = grid_bytes < (768U * 4096U) ? (768U * 4096U) : grid_bytes;
+        size_t alloc = grid_bytes < ((size_t)768U * 4096U) ? ((size_t)768U * 4096U) : grid_bytes;
         slot->vram_light_grid_buf = fn_clCreateBuffer(dev->context, CL_MEM_READ_WRITE, alloc, NULL, &err);
         if (!slot->vram_light_grid_buf || err != CL_SUCCESS) {
             return err != CL_SUCCESS ? err : -6;
@@ -3916,7 +3916,7 @@ static cl_int ensure_slot_vram_light_locked(
             slot->vram_sky_nibbles_buf = NULL;
             slot->vram_sky_nibbles_cap_bytes = 0;
         }
-        size_t alloc = nibbles_bytes < (768U * 2048U) ? (768U * 2048U) : nibbles_bytes;
+        size_t alloc = nibbles_bytes < ((size_t)768U * 2048U) ? ((size_t)768U * 2048U) : nibbles_bytes;
         slot->vram_sky_nibbles_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, alloc, NULL, &err);
         if (!slot->vram_sky_nibbles_buf || err != CL_SUCCESS) {
             return err != CL_SUCCESS ? err : -6;
@@ -3929,7 +3929,7 @@ static cl_int ensure_slot_vram_light_locked(
             slot->vram_blk_nibbles_buf = NULL;
             slot->vram_blk_nibbles_cap_bytes = 0;
         }
-        size_t alloc = nibbles_bytes < (768U * 2048U) ? (768U * 2048U) : nibbles_bytes;
+        size_t alloc = nibbles_bytes < ((size_t)768U * 2048U) ? ((size_t)768U * 2048U) : nibbles_bytes;
         slot->vram_blk_nibbles_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, alloc, NULL, &err);
         if (!slot->vram_blk_nibbles_buf || err != CL_SUCCESS) {
             return err != CL_SUCCESS ? err : -6;
@@ -3955,7 +3955,7 @@ static cl_int ensure_slot_vram_light_locked(
             slot->vram_light_active_buf = NULL;
             slot->vram_light_active_cap_bytes = 0;
         }
-        size_t alloc = active_bytes < (64U * 2U * sizeof(int32_t)) ? (64U * 2U * sizeof(int32_t)) : active_bytes;
+        size_t alloc = active_bytes < ((size_t)64U * 2U * sizeof(int32_t)) ? ((size_t)64U * 2U * sizeof(int32_t)) : active_bytes;
         slot->vram_light_active_buf = fn_clCreateBuffer(dev->context, CL_MEM_WRITE_ONLY, alloc, NULL, &err);
         if (!slot->vram_light_active_buf || err != CL_SUCCESS) {
             return err != CL_SUCCESS ? err : -6;
