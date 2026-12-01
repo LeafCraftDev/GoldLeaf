@@ -80,12 +80,12 @@ The data plane shall remain identical across all modes; only three control-plane
      - Respecting per-region `rebalance-cooldown-sec`;
      - Deferring sections with active cross-seam combat (`0x12`) or active player-handoff bursts (`0x14`).
 3. **Peer Liveness, Geo-Locale & Load Telemetry (`LSHD` `0x1D` — `FRAME_SHARD_HEARTBEAT_LOAD`):**
-   - Adds `FRAME_SHARD_HEARTBEAT_LOAD` (`0x1D`) to `GoldLeafShardPeerTransport` carrying `(nodeId, localeGroup, membershipEpoch, msptMeanMicros, msptP95Micros, activePlayers, localRegionsOwned, nvmeFreeMb, capacityWeight, timestampMillis)` with CRC-32C validation (`S-004`).
+   - Adds `FRAME_SHARD_HEARTBEAT_LOAD` (`0x1D`) to `GoldLeafShardPeerTransport` carrying `(nodeId, localeGroup, mcEndpoint, lshdEndpoint, membershipEpoch, msptMeanMicros, msptP95Micros, activePlayers, localRegionsOwned, nvmeFreeMb, capacityWeight, timestampMillis)` with CRC-32C and `cluster-secret` HMAC-SHA256 validation (`S-004`; exact binary layout in `Appendix A.1.2`).
    - Each shard computes a composite load score adapted from `leafshard-ADR-005` (`msptMean + 0.35 * msptP95 + 0.25 * activePlayers`, plus a `+100.0` saturation penalty once `activePlayers >= softPlayerCap` or `msptMean >= msptSoftCeiling`) and broadcasts `0x1D` off-tick on the peer transport scheduler (`S-005`) at `heartbeat-interval-ms` (default `2,000 ms`) to all peers and all active `Quicksilver` proxies in `0x1F`.
 
 ### 3.2 Live Lease-Transfer Choreography (Pre-Warm Atomic Cutover)
 
-When perimeter-penalized rebalancing (`§3.1`) or an operator initiates a live lease transfer of a region (or constituent `16x16` Folia sections) from `sourceShard` to `targetShard`, both peers and `QuicksilverShardRouter` shall execute a deterministic 4-state **Pre-Warm Atomic Cutover** protocol over existing `LSHD` v1 frames without displaying a client loading screen (`startConfigCount == 0`):
+When perimeter-penalized rebalancing (`§3.1`) or an operator initiates a live lease transfer of a region (or constituent `16x16` Folia sections) from `sourceShard` to `targetShard`, both peers and `QuicksilverShardRouter` shall execute a deterministic 4-state **Pre-Warm Atomic Cutover** protocol over `LSHD` v1 frames (`0x18`/`0x19`/`0x1A`/`0x15`/`0x13`/`0x14` coordinated by the `0x20` control handshake in `Appendix A.1.5`) without displaying a client loading screen (`startConfigCount == 0`):
 
 1. **`PRE_WARM` (Off-Tick Hydration & Replica Priming):**
    - `sourceShard` continues ticking the region authoritatively while `targetShard` registers an active `0x18` region subscription (`FRAME_REGION_SUBSCRIPTION`) and pulls the latest `.lca` chunk manifest and changed-chunk deltas via `0x19`/`0x1A` strictly off-tick (`S-005`).
@@ -139,9 +139,9 @@ graph LR
      - Event-driven, compact frames (`~60–100 B`), never continuously streamed over WAN.
      - *Attacker-Shard Clamped Hitbox Rewind (Pre-Filter):* Each shard shall maintain a bounded per-player ring buffer (`16` samples / `combat-history-window-ms`, default `350 ms`) of remote positions, purged immediately on any authoritative kinematic setback so attackers cannot hit pre-setback ghost positions. On an attack, the attacker's shard rewinds the target's interpolated hitbox by $\Delta t = \min(\lfloor \text{RTT}/2 \rfloor + \text{interpDelay},\, \text{combat-rewind-max-ms})$ (capped at `200 ms`), validates reach, ray-AABB intersection, and causal `regionMutationSeq` line-of-sight locally, and **shall emit `0x12` only for pre-verified hits**.
      - *Victim/Primary-Shard Deterministic Ordering with Defense-Cancel:* The authoritative shard sorts concurrent `0x12` hit intents by `(fireEpochMs ASC, attackerOneWayLatencyMs ASC, attackerUuid ASC)` and cancels hits invalidated by the victim's live defensive state (raised shield, totem pop, newly placed occluding block via `regionMutationSeq`, death, or `500 ms` hurt-time invulnerability).
-   - **World-State Plane (`0x10` Dirty Voxels, `0x11` Scheduled Ticks) — Coalesced & Dictionary-Compressed:**
+   - **World-State Plane (`0x10` Dirty Voxels, `0x11` Scheduled Ticks) — Coalesced & LCA-Encoded:**
      - Bulk world mutations (explosions, fluid flow, redstone) shall be coalesced over `world-delta-coalesce-ticks` (`1–2` ticks / `50–100 ms`) into one-way `Primary -> Offload` `0x10` chunk-section deltas; interactive or supporting block edits attach an immediate `4-byte` causal micro-delta to preserve movement/combat causality.
-     - `0x10` payloads shall be compressed off-tick (`S-005`) using a pre-trained shared `Deflate` dictionary (`32–64 KiB`, versioned by `dictEpoch`) and `VarInt` registry IDs (`55–75%` smaller than per-packet Zlib on small frames).
+     - `0x10` payloads shall be encoded off-tick (`S-005`) using the existing `.lca` wire dictionary stack — `LcaOrderlessDictWireTable` (`ODCT`, `4,096` content-addressed slots with per-peer `512 B` `KnownSlotBitSet`), `LcaRemoteStreamCodec` (`LCAS` / `SectionWireSlice`), `LcaNetWireEngine` (`LCD2`), and `GoldLeafPrioritizedLcaDictionary` — with **zero Zlib/`Deflate` and zero static or offline-trained chunk dictionaries** (`anvil-api-ADR-006`).
    - **Cosmetic Kinematics Plane (`0x1C`) — 3-Ring LOD, Byte Cap & Star/Aggregator Batching:**
      - All `0x1C` packing, CRC-32C, and serialization shall run off-tick (`S-005`) using fixed `24-byte` quantized structs (`1/4096` block fixed-point coordinates + `int8` angles).
      - *3-Ring Interest LOD + Hard Per-Observer Byte Budget (`per-observer-max-bytes-per-sec`, default `32,768 B/s`):*
@@ -154,7 +154,7 @@ graph LR
    |---|---|---|---|
    | **Computers (CPU / GC)** | Tick-thread entity tracker & invalid combat spam ($O(P^2)$) | Stage-1 attacker-side rewind pre-filter + Ring 1 replica cap (`<= 40`) + `1–2 tick` `0x10` coalescing + off-tick `24-byte` structs | $O(P)$ per shard |
    | **Switches (LAN PPS)** | All-to-all $K \times K$ small UDP packets + tick-boundary microbursts | MTU-packed (`1,200 B`) `STAR_AGGREGATOR` (or `LAN_MULTICAST`) + staggered tick-phase pacing + `0x18` subscription filtering | $O(K)$ packets/tick |
-   | **WAN (Client & Inter-DC)** | Crowd broadcast storm ($O(P^2)$) + poor small-frame compression | 3-ring LOD (`20 Hz` / `2–4 Hz` / culled) + `32 KiB/s` per-observer cap + same-PoP spillover + shared-dictionary `Deflate` | $O(P)$ capped bytes/s |
+   | **WAN (Client & Inter-DC)** | Crowd broadcast storm ($O(P^2)$) + poor small-frame compression | 3-ring LOD (`20 Hz` / `2–4 Hz` / culled) + `32 KiB/s` per-observer cap + same-PoP spillover + `.lca` `ODCT`/`LCD2` wire encoding | $O(P)$ capped bytes/s |
 
 ### 3.4 Neighbor-Scoped Overlap Pinning, Overlap-as-Replica & Offload-as-Replica
 
@@ -175,9 +175,9 @@ graph LR
 ### 3.5 Declustered RAID-1 Mirroring for Interior Regions
 
 1. **Weighted Rendezvous Hashing (HRW) for Interior Backups:**
-   - For **interior regions** (regions with no foreign shard within `overlap-ring-regions`), `ShardPlacementPolicy` selects `replication-factor - 1` designated backup shards (default `replication-factor = 2`, i.e., `1` primary + `1` backup) from the remaining healthy shards $S \setminus \{\text{primary}\}$ by maximizing:
-     $$\text{score}(s, \text{worldId}, rx, rz) = w_s \cdot \text{HRWHash}(\text{worldId}, rx, rz, s)$$
-     where $w_s > 0$ reflects shard $s$'s spare CPU and NVMe capacity weight.
+   - For **interior regions** (regions with no foreign shard within `overlap-ring-regions`), `ShardPlacementPolicy` selects `replication-factor - 1` designated backup shards (default `replication-factor = 2`, i.e., `1` primary + `1` backup) from the remaining healthy shards $S \setminus \{\text{primary}\}$ using Exponential Weighted Rendezvous Hashing (E-HRW; exact hash encoding and tie-breaker in `Appendix A.3.1`):
+     $$\text{score}(s, \text{worldId}, rx, rz) = \frac{-w_s}{\ln(u(s, \text{worldId}, rx, rz))}$$
+     where $w_s > 0$ reflects shard $s$'s spare CPU and NVMe capacity weight and $u \in (0, 1]$ is derived uniformly from `SHA-256`.
    - Changing cluster membership (node join/leave) remaps only $O(1/N)$ of interior backup assignments, minimizing background copy churn.
 2. **Off-Tick Chunk-Hash Delta Replication (`0x19` / `0x1A`):**
    - Designated interior backups periodically pull `(chunkIndex, contentHash64)` manifests (`0x19`) and changed-chunk deltas (`0x1A`, CRC-32C verified per `S-004`) strictly from the region's primary on off-tick background threads (`S-005`).
@@ -313,7 +313,7 @@ sharding:
     world-delta-coalesce-ticks: 2       # 1-2 tick coalescing window for bulk 0x10 world deltas
     combat-rewind-max-ms: 200           # Hard clamp on Stage-1 attacker-shard hitbox rewind (0x12)
     combat-history-window-ms: 350       # Per-player remote hitbox ring-buffer retention window
-    shared-dict-compression-enabled: true # Pre-trained 32-64 KiB Deflate dictionary + VarInt IDs
+    lca-wire-dict-enabled: true         # Dynamic .lca ODCT/LCD2 wire dictionary encoding (no static Deflate assets)
 ```
 
 ---
@@ -366,12 +366,12 @@ sharding:
 - **Unified Data-Plane Invariant (Single System per Capability):** GoldLeaf and Quicksilver shall not introduce parallel engines, duplicate `LSHD` codecs, or forked visibility/world-sync/combat/handoff pipelines for cross-region border seams versus same-region crowd offload, live lease transfers, or RAID-1 mirrors. Every non-owning observer (`Overlap-as-Replica`, `Offload-as-Replica`, `PRE_WARM` target, or HRW interior mirror) shall share the exact same `0x18`/`0x19`/`0x1A`/`0x10` world-sync pipeline, `LcaRegionStorageProvider` single-writer write fence, `0x17`/`0x12` block-intent and `Rewind with Defense-Cancel` combat pipeline, `CrossShardPlayerReplicaManager` + `0x1C` 3-ring LOD visibility pipeline, and `0x14`/`0x15` + `ConnectedPlayer#connectSeamless` handoff path; mode-specific behavior shall remain strictly limited to control-plane policy (`0x13`/`0x1E` routing lookup, `0x1C` fanout topology selection, and `0x14` handoff trigger condition).
 - **`S-002` (Resource Teardown):** All heartbeat (`0x1D`), crowd-offload (`0x1E`), live lease-transfer, and re-replication background tasks shall register under `ShardingBootstrapRegistrar` and terminate idempotently on shutdown; aborted live transfers shall release all temporary `0x18` subscriptions and player-handoff buffers.
 - **`S-004` (Fail-Closed Validation & Fencing):** Invalid `sharding.placement` or `sharding.crowd-offload` bounds (including `release-threshold >= player-threshold`, `combat-rewind-max-ms > 200`, `ring1-max-live-replicas > ring2-max-decimated-players`, `locale-migration-majority-ratio <= 0.50 || > 1.00`, negative `capacity-weight`, non-empty `join` without a non-empty `cluster-secret`, or non-positive timeouts/byte caps) shall fail startup closed; backup and offload shards shall never write to `ColdRegionBlobStore`; stale `0x13` lease epochs, stale `0x1F` `membershipEpoch` updates, unauthenticated `0x1D`/`0x1F` join frames, and epoch-mismatched `0x1E` crowd-offload frames shall be rejected fail-closed; malformed `0x1D`/`0x1E`/`0x1F` frames shall fail CRC-32C validation with `WARNING` logs.
-- **`S-005` (Zero Tick-Thread Blocking I/O):** Heartbeat emission, placement evaluation, `PRE_WARM` `.lca` hydration, `0x19`/`0x1A` mirror delta sync, `0x10` shared-dictionary `Deflate` compression, `0x1C` `24-byte` struct packing/aggregation, and failover hydration shall execute strictly off-tick.
+- **`S-005` (Zero Tick-Thread Blocking I/O):** Heartbeat emission, placement evaluation, `PRE_WARM` `.lca` hydration, `0x19`/`0x1A` mirror delta sync, `0x10` `.lca` `ODCT`/`LCD2` wire encoding, `0x1C` `24-byte` struct packing/aggregation, and failover hydration shall execute strictly off-tick.
 - **Verification Gates (when implemented):**
   - **Gate 1 Unit Tests:**
     - `ShardPlacementPolicyTest`: determinism, perimeter-penalty preference over checkerboard splits, Overlap-as-Replica neighbor selection, Offload-as-Replica mirror designation, same-PoP (`localeGroup`) preference and two-regime co-location/spillover, combat-frozen 75%-majority locale lease migration (`leafshard-ADR-005`), Weighted Rendezvous declustering uniformity across $N = 4, 8$ shards, and $O(1/N)$ churn on node loss.
     - `GoldLeafShardedStorageTest`: neighbor-scoped `isPinnedOverlapRegion` (verifying non-adjacent shards do *not* pin foreign seams, while adjacent neighbors, active `0x1E` crowd-offload shards, and designated interior backups *do*), plus Pre-Warm Atomic Cutover abort/rollback and post-cutover stale-epoch write rejection.
-    - `GoldLeafShardEngineTest` / `CrossShardPlayerReplicaTest`: Stage-1 clamped hitbox rewind (`<= 200 ms`, setback ring purge) and Stage-2 deterministic `0x12` Defense-Cancel ordering (shield, totem, occluding `regionMutationSeq`, hurt-time), 3-ring LOD + `32 KiB/s` per-observer byte cap enforcement, `1–2 tick` `0x10` coalescing + dictionary compression, `STAR_AGGREGATOR` `0x1C` MTU batching with staggered flush offsets, and unified-pipeline parity verifying cross-region seam observers and same-region crowd-offload observers execute the identical `CrossShardPlayerReplicaManager`, `0x1C`, `0x17`, `0x12`, and `0x10` paths.
+    - `GoldLeafShardEngineTest` / `CrossShardPlayerReplicaTest`: Stage-1 clamped hitbox rewind (`<= 200 ms`, setback ring purge) and Stage-2 deterministic `0x12` Defense-Cancel ordering (shield, totem, occluding `regionMutationSeq`, hurt-time), 3-ring LOD + `32 KiB/s` per-observer byte cap enforcement, `1–2 tick` `0x10` coalescing + `.lca` `ODCT`/`LCD2` wire encoding, `STAR_AGGREGATOR` `0x1C` MTU batching with staggered flush offsets, and unified-pipeline parity verifying cross-region seam observers and same-region crowd-offload observers execute the identical `CrossShardPlayerReplicaManager`, `0x1C`, `0x17`, `0x12`, and `0x10` paths.
     - `QuicksilverShardRouterTest`: `0x1D` load-heartbeat ingestion and authenticated dynamic node join, `0x1F` multi-proxy membership convergence and stale-`membershipEpoch` / bad-`cluster-secret` rejection, owner-proxy `0x14` unicast delivery and all-proxy fanout fallback, `0x1E` crowd-offload overflow routing (same-`localeGroup` first) and epoch-mismatch rejection, scale-down drain routing, and seamless `0x13`/`0x14` live lease-transfer handoff.
   - **Live Multi-Node E2E Harnesses (`devstack/`):**
     - **Live Lease Transfer E2E:** Active hot region migrates `shard-a -> shard-b` via Pre-Warm Atomic Cutover under live player movement and block edits with `startConfigCount == 0`, zero dropped edits, and zero duplicate entity ticks.
@@ -388,6 +388,10 @@ sharding:
 - `Quicksilver/docs/adr/quicksilver-ADR-001-seamless-in-play-velocity-fork.md`
 - `resource/LeafShard/docs/adr/leafshard-ADR-004-brokerless-lshd-control-ring-proxy-direct-kinematics-and-dictionary-lcas-sync.md`
 - `resource/LeafShard/docs/adr/leafshard-ADR-005-geo-locale-lease-affinity-and-fps-rewind-combat-arbitration.md`
+- `api/anvil-api/docs/adr/anvil-api-ADR-006-factored-layer2-pure-id-palettes-and-local-gray-bitplanes.md`
+- `api/anvil-api/src/main/java/io/github/dailystruggle/anvil/stream/LcaOrderlessDictWireTable.java`
+- `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/LcaNetWireEngine.java`
+- `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/GoldLeafPrioritizedLcaDictionary.java`
 - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/ShardedColdStorageCoordinator.java`
 - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/LcaRegionStorageProvider.java`
 - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/GoldLeafShardLeaseTable.java`
@@ -396,3 +400,278 @@ sharding:
 - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/BuiltInShardingDataContributors.java`
 - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/BuiltInScoreboardSyncBridge.java`
 - `Quicksilver/proxy/src/main/java/dev/leafcraft/quicksilver/QuicksilverShardRouter.java`
+
+---
+
+## Appendix A: Wire Protocol, Configuration & Algorithm Addendum
+
+This addendum supplies the normative wire layouts, configuration keys, and deterministic algorithms required to derive an interoperable implementation across `GoldLeaf` (`GoldLeafShardPeerTransport`, `GoldLeafShardEngine`, `ShardedColdStorageCoordinator`, `CrossShardPlayerReplicaManager`) and `Quicksilver` (`QuicksilverConfig`, `QuicksilverLshdCodec`, `QuicksilverShardRouter`).
+
+### A.1 `LSHD` v1 Binary Wire Specifications & Authentication
+
+All `LSHD` v1 frames begin with the existing 6-byte big-endian header (`DataOutputStream` encoding, `MAX_UDP_DATAGRAM_BYTES = 65_507`):
+
+| Offset | Type | Field | Value |
+|---|---|---|---|
+| `0` | `int32` | `magic` | `0x4C534844` (`"LSHD"`) |
+| `4` | `uint8` | `version` | `1` (`PEER_FRAME_VERSION`) |
+| `5` | `uint8` | `frameType` | Opcode (`0x10`..`0x20`) |
+
+Strings use Java modified UTF-8 (`DataOutputStream#writeUTF`) and integers are big-endian.
+
+#### A.1.1 Authenticated Control-Plane Envelope & Anti-Replay (`S-004`)
+
+Control-plane frames `0x1D`, `0x1E`, `0x1F`, and `0x20` shall wrap their serialized `bodyBytes` in a uniform authenticated envelope:
+
+```text
+[6B LSHD header] [int32 crc32c] [byte[16] hmacTag] [int32 bodyLen] [byte[bodyLen] bodyBytes]
+```
+
+- **Integrity (`crc32c`):** IEEE Castagnoli CRC-32C computed over `bodyBytes` (`GoldLeafShardPeerTransport#computeCrc32c`).
+- **Authentication (`hmacTag`):** First `16 bytes` (128-bit truncated) of `HMAC-SHA256(key = UTF8(clusterSecret), data = header[0..5] || bodyBytes)`.
+  - When `cluster-secret` is non-empty, receivers shall verify `hmacTag` in constant time (`MessageDigest.isEqual`) before parsing `bodyBytes`, rejecting mismatches fail-closed with a `WARNING` log (`S-004`).
+  - When `cluster-secret` is empty (permitted only in static-peer / loopback deployments where `join` is empty), senders shall write `16` zero bytes and receivers with an empty `cluster-secret` shall accept zero tags; a receiver with a non-empty `cluster-secret` shall reject zero tags fail-closed.
+- **Anti-Replay:** Every authenticated frame carries `long timestampMillis` and (for `0x1D`/`0x1F`) a monotonic per-origin `long frameSeq`. Receivers shall reject any frame where `|System.currentTimeMillis() - timestampMillis| > clockSkewMaxMs` (default `30,000 ms`) or where `frameSeq <= lastAcceptedSeq[originId]` for the same `(originId, frameType)` (`S-004`).
+
+#### A.1.2 `0x1D` — `FRAME_SHARD_HEARTBEAT_LOAD`
+
+Sent off-tick (`S-005`) by each `GoldLeaf` shard every `heartbeat-interval-ms` to all active peers and `Quicksilver` proxies (and to `sharding.join[]` seeds during bootstrap). Uses the `A.1.1` envelope.
+
+| Order | Type | Field | Constraints / Semantics |
+|---|---|---|---|
+| 1 | `UTF` | `nodeId` | Non-blank stable shard identifier (`<= 64` chars) |
+| 2 | `UTF` | `localeGroup` | Normalized lowercase PoP tag (`<= 32` chars, default `"global"`) |
+| 3 | `UTF` | `mcHost` | Advertised Minecraft TCP host for dynamic `Quicksilver` registration |
+| 4 | `uint16` | `mcPort` | Advertised Minecraft TCP port (`1..65535`) |
+| 5 | `UTF` | `lshdHost` | Advertised LSHD UDP host for peer mesh transport |
+| 6 | `uint16` | `lshdPort` | Advertised LSHD UDP port (`1..65535`) |
+| 7 | `int64` | `membershipEpoch` | Sender's latest known `0x1F` epoch (`>= 0`) |
+| 8 | `int64` | `frameSeq` | Strictly monotonic per-sender sequence (`> 0`) |
+| 9 | `int32` | `msptMeanMicros` | Rolling mean MSPT in microseconds (`>= 0`) |
+| 10 | `int32` | `msptP95Micros` | Rolling p95 MSPT in microseconds (`>= 0`) |
+| 11 | `int32` | `activePlayers` | Current local non-replica player count (`>= 0`) |
+| 12 | `int32` | `localRegionsOwned` | Active primary `.lca` regions owned by this shard (`>= 0`) |
+| 13 | `int64` | `nvmeFreeMb` | Free local NVMe capacity in MiB (`>= 0`) |
+| 14 | `int32` | `capacityWeightMilli` | Fixed-point `round(capacityWeight * 1000)` (`250..16000`) |
+| 15 | `int32` | `softPlayerCap` | Configured `sharding.placement.soft-player-cap` (`> 0`) |
+| 16 | `int32` | `msptSoftCeilingMicros` | Configured `mspt-soft-ceiling * 1000` (`> 0`) |
+| 17 | `uint8` | `nodeFlags` | `bit0 = DRAINING`, `bit1 = EMPTY_DISK_BOOTSTRAP` |
+| 18 | `int64` | `timestampMillis` | Sender UTC wall-clock milliseconds |
+
+#### A.1.3 `0x1E` — `FRAME_CROWD_OFFLOAD_SYNC`
+
+Broadcast by a section's primary shard to all peers and `Quicksilver` proxies when crowd offload scales up, refreshes, or drains. Uses the `A.1.1` envelope.
+
+| Order | Type | Field | Constraints / Semantics |
+|---|---|---|---|
+| 1 | `UTF` | `worldId` | Non-blank world identifier |
+| 2 | `int32` | `sectionX` | Folia `16x16` section X coordinate |
+| 3 | `int32` | `sectionZ` | Folia `16x16` section Z coordinate |
+| 4 | `UTF` | `primaryShardId` | Authoritative primary shard ID |
+| 5 | `int64` | `leaseEpoch` | Must match active `0x13` lease epoch; mismatch rejected fail-closed (`S-004`) |
+| 6 | `int32` | `maxPlayersPerOffload` | Overflow player cap per offload shard (`> 0`) |
+| 7 | `int64` | `expiresAtMillis` | Roster lease expiration UTC milliseconds |
+| 8 | `uint8` | `offloadCount` | `0..max-offload-shards-per-section` (`0` clears active offload roster) |
+| 9 | `UTF[offloadCount]` | `offloadShardIds` | Ordered list of active offload shard IDs |
+| 10 | `uint8` | `topologyMode` | `0 = STAR_AGGREGATOR`, `1 = LAN_MULTICAST` |
+| 11 | `UTF` | `multicastGroup` | IPv4/IPv6 multicast address when `topologyMode == 1`, else `""` |
+| 12 | `uint16` | `multicastPort` | Multicast UDP port when `topologyMode == 1`, else `0` |
+| 13 | `int64` | `timestampMillis` | Sender UTC wall-clock milliseconds |
+
+#### A.1.4 `0x1F` — `FRAME_CLUSTER_MEMBERSHIP_SYNC`
+
+Broadcast by `Quicksilver` proxies to all shards and peer proxies on membership change and every `membership-gossip-interval-ms`. Uses the `A.1.1` envelope.
+
+| Order | Type | Field | Constraints / Semantics |
+|---|---|---|---|
+| 1 | `UTF` | `originProxyId` | Sender proxy ID (`<= 64` chars) |
+| 2 | `int64` | `membershipEpoch` | Monotonic cluster membership epoch (`>= 1`) |
+| 3 | `int64` | `frameSeq` | Strictly monotonic per-proxy gossip sequence (`> 0`) |
+| 4 | `int32` | `globalPlayerCount` | Sum of active players across known proxies (`>= 0`) |
+| 5 | `int64` | `timestampMillis` | Sender UTC wall-clock milliseconds |
+| 6 | `uint16` | `shardCount` | Number of `ShardMemberRecord` entries (`0..512`) |
+| 7 | `ShardMemberRecord[]` | `activeShards` | Each: `(UTF nodeId, UTF localeGroup, UTF mcHost, uint16 mcPort, UTF lshdHost, uint16 lshdPort, int32 capacityWeightMilli, uint8 state [0=ACTIVE, 1=DRAINING, 2=SUSPECT], int64 lastHeartbeatMillis)` |
+| 8 | `uint16` | `proxyCount` | Number of `ProxyMemberRecord` entries (`0..64`) |
+| 9 | `ProxyMemberRecord[]` | `activeProxies` | Each: `(UTF proxyId, UTF localeGroup, UTF lshdHost, uint16 lshdPort, UTF publicHost, uint16 publicPort, int32 activePlayers, uint8 state [0=ACTIVE, 1=DRAINING, 2=SUSPECT], int64 lastHeartbeatMillis)` |
+| 10 | `uint16` | `kickCount` | Number of `DuplicateKickNotice` entries (`0..128`) |
+| 11 | `DuplicateKickNotice[]` | `duplicateKicks` | Each: `(int64 uuidMsb, int64 uuidLsb, UTF winningProxyId, int64 loginEpochMs)` |
+
+#### A.1.5 `0x20` — `FRAME_LEASE_TRANSFER_CTRL` (Live Lease-Transfer Handshake)
+
+Coordinates the 4-state `Pre-Warm Atomic Cutover` (`§3.2`) between `sourceShard` and `targetShard`. Uses the `A.1.1` envelope.
+
+| Order | Type | Field | Constraints / Semantics |
+|---|---|---|---|
+| 1 | `int64, int64` | `transferId` | `UUID` (`msb`, `lsb`) uniquely identifying the live-transfer attempt |
+| 2 | `UTF` | `worldId` | Non-blank world identifier |
+| 3 | `int32` | `sectionX` | Folia `16x16` section X coordinate |
+| 4 | `int32` | `sectionZ` | Folia `16x16` section Z coordinate |
+| 5 | `UTF` | `sourceShardId` | Current primary shard ID |
+| 6 | `UTF` | `targetShardId` | Candidate receiving shard ID |
+| 7 | `int64` | `currentLeaseEpoch` | Active `0x13` epoch being transferred |
+| 8 | `uint8` | `phaseOp` | `0x01 = PRE_WARM_REQ`, `0x02 = PRE_WARM_READY`, `0x03 = QUIESCE_FLUSH_DONE`, `0x04 = QUIESCE_ACK`, `0x05 = TRANSFER_ABORT` |
+| 9 | `int64` | `finalVoxelSeq` | Highest `0x10` mutation sequence flushed during `QUIESCE` (`0` for non-quiesce ops) |
+| 10 | `int32` | `expectedPlayerCount` | Number of `0x15` final player snapshots expected (`>= 0`) |
+| 11 | `UTF` | `reason` | Non-empty diagnostic reason on `TRANSFER_ABORT`, else `""` |
+| 12 | `int64` | `timestampMillis` | Sender UTC wall-clock milliseconds |
+
+**Handshake Sequence & `QUIESCE` Mutation Policy:**
+1. `sourceShard` sends `0x20 (PRE_WARM_REQ)` -> `targetShard` subscribes (`0x18`), hydrates `.lca` deltas (`0x19`/`0x1A`), primes replicas (`0x1C`/`0x15`), and replies `0x20 (PRE_WARM_READY)`.
+2. `sourceShard` enters `QUIESCE` (`<= lease-transfer-quiesce-timeout-ms`). While quiesced, inbound player block/entity mutation packets on `sourceShard` shall be **buffered in a bounded per-section queue (`<= 256` events)**; overflow rejects the action cleanly with user feedback (never silent drop, `S-004`). Once all `0x10` voxels, `0x11` ticks, and `0x15` snapshots are flushed, `sourceShard` sends `0x20 (QUIESCE_FLUSH_DONE)`.
+3. `targetShard` verifies `finalVoxelSeq` and all `expectedPlayerCount` `0x15` ACKs (`0x16`), then replies `0x20 (QUIESCE_ACK)`.
+4. Upon `QUIESCE_ACK`, `targetShard` and `sourceShard` broadcast `0x13` (`leaseEpoch = currentLeaseEpoch + 1`). `sourceShard` discards buffered `QUIESCE` actions (clients re-interact after seamless handoff, guaranteeing zero duplicate execution) and drains players via `0x14`.
+5. On timeout or `0x20 (TRANSFER_ABORT)` prior to `0x13 (epoch + 1)`, `sourceShard` unquiesces immediately, replays buffered `QUIESCE` actions in FIFO order, and releases temporary transfer state (`S-002`).
+
+#### A.1.6 Backward-Compatible Extensions to Existing `0x10`, `0x12`, and `0x1C` Frames
+
+To preserve full wire compatibility with existing `LSHD` v1 frames (`GoldLeafShardPeerTransport`), extensions use sentinel fields or trailing versioned blocks:
+
+- **`0x10` (`FRAME_HALO_VOXEL_BATCH` v1.1 Envelope):**
+  - Existing v1 writes `(UTF worldId, int64 regionId, int32 count >= 0, ...)`.
+  - When `count == -1` (`0xFFFFFFFF`), the remainder of the frame carries the v1.1 extended payload:
+    `[uint8 flags (bit0=LCA_WIRE_ENCODED, bit1=HAS_CAUSAL_MICRO_DELTAS)] [int64 regionMutationSeq] [int32 crc32c] [int32 payloadLen] [byte[payloadLen] payload] [uint16 microDeltaCount] [uint32[microDeltaCount] causalMicroDeltas]`.
+  - When `bit0 (LCA_WIRE_ENCODED)` is set, `payload` carries an `LcaOrderlessDictWireTable` (`ODCT`) / `LcaNetWireEngine` (`LCD2`) encoded `SectionWireSlice` batch keyed by `GoldLeafPrioritizedLcaDictionary` (no Zlib/`Deflate` and no static dictionary asset); when `bit0` is clear, `payload` carries raw uncompressed v1 voxel entries as a fallback.
+  - Each `4-byte` `causalMicroDelta` packs `(chunkOffsetX:4, chunkOffsetZ:4, localX:4, localZ:4, localY:10, solidFlag:1, reserved:5)` to preserve immediate movement/combat line-of-sight causality alongside `1–2 tick` coalesced bulk `payload`.
+- **`0x12` (`FRAME_COMBAT_ARBITRATION` v1.1 Trailer):**
+  - Existing v1 ends after `boolean approved`.
+  - When `in.available() >= 22`, a trailing v1.1 rewind block follows:
+    `[uint8 extVersion (= 1)] [int64 fireEpochMs] [int32 attackerOneWayLatencyMs] [int64 regionMutationSeq] [uint8 combatFlags (bit0=PRE_VERIFIED_REWIND, bit1=DEFENSE_CANCELLED)]`.
+  - Frames without the trailer decode with `extVersion = 0` and fall back to legacy non-rewound arbitration.
+- **`0x1C` (`FRAME_PLAYER_KINEMATICS` v1.1 Quantized & Aggregated Envelope):**
+  - Existing v1 `bodyBytes` starts with `(UTF originShardId, UTF worldId, int16 entryCount >= 1, ...)`.
+  - When `entryCount == -1` (`0xFFFF`), the body carries the v1.1 quantized layout:
+    `[uint8 subMode (0=DIRECT_QUANTIZED, 1=STAR_AGGREGATED, 2=LAN_MULTICAST)] [int64 tickSeq] [int32 regionOriginX] [int32 regionOriginZ] [uint16 identityCount] [IdentityEntry[identityCount]: (int32 playerSlotId, int64 uuidMsb, int64 uuidLsb, UTF playerName)] [uint16 sampleCount] [QuantizedKinematic24B[sampleCount]]`.
+  - Each `QuantizedKinematic24B` entry is **exactly `24` bytes**:
+    - `int32 playerSlotId` (`4 B`, mapped via `IdentityEntry`)
+    - `int32 qx` (`4 B`, `round((x - (regionOriginX << 9)) * 4096.0)`)
+    - `int32 qy` (`4 B`, `round(y * 4096.0)`)
+    - `int32 qz` (`4 B`, `round((z - (regionOriginZ << 9)) * 4096.0)`)
+    - `int8 yRot` (`1 B`, `floor(yRot * 256 / 360)`)
+    - `int8 xRot` (`1 B`, `floor(xRot * 256 / 360)`)
+    - `int8 yHeadRot` (`1 B`, `floor(yHeadRot * 256 / 360)`)
+    - `uint8 flags` (`1 B`: `bit0=ON_GROUND`, `bit1=SNEAKING`, `bit2=SPRINTING`, `bit3=REMOVED`, `bit4=PROMOTE_IN_PLACE`, `bit5=DEMOTE_IN_PLACE`, `bit6=RING2_DECIMATED`, `bit7=SETBACK_PURGE`)
+    - `int16 qvx`, `int16 qvz` (`4 B`, horizontal velocity in `1/4096` blocks/tick clamped to `[-8, +8)` for Ring 2 interpolation).
+
+### A.2 Configuration Surface Additions (`goldleaf.yml` & `quicksilver.toml`)
+
+#### A.2.1 Additional `config/goldleaf.yml` Keys
+
+Add the following keys to `§4.2` under `sharding`, `sharding.placement`, and `sharding.crowd-offload`:
+
+```yaml
+sharding:
+  mc-advertise-host: ""                 # Optional override for 0x1D mcHost (defaults to local non-loopback IP)
+  mc-advertise-port: 0                  # 0 = use server.properties server-port
+  lshd-advertise-host: ""               # Optional override for 0x1D lshdHost
+  lshd-advertise-port: 0                # 0 = use bound LSHD UDP port
+  clock-skew-max-ms: 30000              # Max tolerated timestamp skew on authenticated 0x1D/0x1E/0x1F/0x20 frames
+  placement:
+    soft-player-cap: 100                # Active player count triggering +100.0 saturation penalty (leafshard-ADR-005)
+    mspt-soft-ceiling: 40.0             # Mean MSPT (ms) triggering +100.0 saturation penalty
+    static-territories: []              # Optional [{ world, min-region-x, max-region-x, min-region-z, max-region-z, primary-shard }]
+  crowd-offload:
+    multicast-group: "239.255.76.83"    # Used only when kinematics-topology == "LAN_MULTICAST"
+    multicast-port: 25586               # Used only when kinematics-topology == "LAN_MULTICAST"
+```
+
+#### A.2.2 `quicksilver.toml` Configuration Surface (`QuicksilverConfig`)
+
+Extend `QuicksilverConfig` with the following keys (defaulting cleanly when `enabled = false`):
+
+```toml
+[quicksilver]
+enabled = false
+proxy-id = "auto"                       # "auto" generates & persists a stable proxy ID on first boot
+locale-group = "global"                 # Normalized lowercase PoP tag (e.g. "na-east", "eu-central")
+bind-host = "0.0.0.0"
+bind-port = 25585
+public-address = ""                     # Optional "host:port" advertised for Minecraft 1.20.5+ TransferPacket drain
+cluster-secret = ""                     # Required when dynamic shard join or peer-proxies is used (S-004)
+peer-proxies = []                       # Optional list of peer Quicksilver LSHD UDP endpoints ("host:port")
+soft-player-cap = 100                   # Must be > 0; aligns with GoldLeaf saturation penalty
+mspt-soft-ceiling = 40.0                # Must be > 0.0; aligns with GoldLeaf saturation penalty
+clock-skew-max-ms = 30000               # Anti-replay wall-clock tolerance for 0x1D/0x1E/0x1F (must be > 0)
+membership-gossip-interval-ms = 2000    # 0x1F periodic gossip cadence (must be > 0)
+shard-evict-timeout-ms = 10000          # Timeout before a silent shard is marked SUSPECT/evicted (must be > gossip interval)
+```
+
+Fail-closed validation (`S-004`): `QuicksilverConfig` shall reject non-positive `soft-player-cap`, `mspt-soft-ceiling`, `clock-skew-max-ms`, `membership-gossip-interval-ms`, or `shard-evict-timeout-ms <= membership-gossip-interval-ms`, and shall fail startup closed if `peer-proxies` is non-empty while `cluster-secret` is blank.
+
+### A.3 Deterministic Placement, E-HRW & Auto-Weight Algorithms
+
+All GoldLeaf shards and Quicksilver proxies shall execute the exact algorithms below so independent computations converge identically without external consensus.
+
+#### A.3.1 Exponential Weighted Rendezvous Hashing (E-HRW)
+
+Given `(worldId, rx, rz)` and candidate shard `s` with positive weight `w_s = capacityWeightMilli / 1000.0`:
+
+1. Compute `digest = SHA-256(UTF8("GL-HRW-v1\0") || UTF8(worldId) || 0x00 || int32be(rx) || int32be(rz) || 0x00 || UTF8(s))`.
+2. Extract the first 8 bytes of `digest` as big-endian unsigned 64-bit integer `h64`.
+3. Map `h64` to strictly positive uniform `u in (0, 1]` using IEEE-754 exact 53-bit precision:
+   $$u = \frac{(\text{h64} \ggg 11) + 1.0}{2^{53}}$$
+4. Compute score:
+   $$\text{score}(s) = \frac{-w_s}{\ln(u)}$$
+5. Rank candidates by `score(s)` descending; break exact ties by `Long.compareUnsigned(h64A, h64B)` descending, then `shardId` UTF-16 lexicographical order ascending.
+
+Because `score(s)` follows an exponential distribution with rate $1/w_s$, selection probability is strictly proportional to $w_s / \sum_j w_j$ regardless of weight heterogeneity.
+
+#### A.3.2 Initial Spatial Partitioner (Unleased Regions)
+
+When resolving primary ownership for `(worldId, rx, rz)`:
+1. **Static Territory Match:** If `static-territories` contains a matching bounding box for `(worldId, rx, rz)` and the named shard is `ACTIVE`, assign that shard.
+2. **Existing Lease:** If an unexpired `0x13` lease exists, keep its current `ownerShardId`.
+3. **Coarse-Grid Super-Region E-HRW (`4x4` `.lca` regions = `128x128` chunks):**
+   - Compute `superX = Math.floorDiv(rx, 4)` and `superZ = Math.floorDiv(rz, 4)`.
+   - Filter candidate `ACTIVE` shards to those matching the requesting proxy's `localeGroup` that are unsaturated (`activePlayers < softPlayerCap && msptMean < msptSoftCeiling`); if none exist, fall back to all unsaturated `ACTIVE` shards globally, then all `ACTIVE` shards globally.
+   - Select the winning shard via `E-HRW(worldId, superX, superZ, shardId)` from `A.3.1`. Grouping `4x4` regions guarantees compact contiguous territories ($O(\sqrt{K})$ seam perimeter) with zero manual seed-point configuration.
+
+#### A.3.3 Automatic `capacityWeight` Formula (`capacity-weight: 0`)
+
+Evaluated on boot and refreshed every `60 s` off-tick (`S-005`):
+
+```text
+cpuFactor  = max(1, availableProcessors) / 4.0
+heapFactor = max(1.0, maxHeapBytes / 1073741824.0) / 8.0
+nvmeFactor = clamp(nvmeFreeMb / 51200.0, 0.25, 4.0)
+capacityWeight = clamp(0.55 * cpuFactor + 0.35 * heapFactor + 0.10 * nvmeFactor, 0.25, 16.0)
+capacityWeightMilli = round(capacityWeight * 1000.0)   // range [250, 16000]
+```
+
+### A.4 Multi-Proxy `0x1F` Equal-Epoch Conflict Resolution
+
+When `M >= 2` active-active `Quicksilver` proxies concurrently accept shard joins or evictions and emit divergent `0x1F` frames with the same `membershipEpoch`:
+
+1. **Stale Rejection:** Any `0x1F` with `incoming.membershipEpoch < localMembershipEpoch` is rejected fail-closed (`S-004`).
+2. **Strict Advance (`incoming.membershipEpoch > localMembershipEpoch`):** Adopt `incoming.membershipEpoch` and merge `activeShards[]` and `activeProxies[]` by retaining the entry with the greater `lastHeartbeatMillis` per `nodeId`/`proxyId` (dropping entries absent from the newer epoch only once their `lastHeartbeatMillis` is older than `shard-evict-timeout-ms`).
+3. **Equal-Epoch LWW-Element-Set Merge (`incoming.membershipEpoch == localMembershipEpoch`):**
+   - Union `activeShards[]` and `activeProxies[]` keyed by `nodeId`/`proxyId`.
+   - For conflicting records of the same member, choose the winner by `(lastHeartbeatMillis DESC, stateOrdinal DESC [SUSPECT > DRAINING > ACTIVE], originProxyId ASC)`.
+   - If the merged set differs from the proxy's pre-merge roster, the proxy schedules a convergence broadcast after a deterministic jitter (`50 ms` for the lexicographically smallest `proxyId`, `250 ms` for others) that increments `membershipEpoch = localMembershipEpoch + 1` and broadcasts the converged `0x1F`.
+
+### A.5 Owner-Proxy Tagging Wire Channel (`goldleaf:proxy_tag`)
+
+During the Minecraft `Login` phase — immediately after Velocity Modern Forwarding succeeds and before `LoginSuccess` — `Quicksilver` shall send a login plugin message on channel `goldleaf:proxy_tag` (and `GoldLeaf` shall acknowledge it with an empty response):
+
+| Order | Type | Field | Notes |
+|---|---|---|---|
+| 1 | `uint8` | `version` | `1` |
+| 2 | `UTF` | `proxyId` | Owning `Quicksilver` proxy ID (`<= 64` chars) |
+| 3 | `UTF` | `localeGroup` | Normalized lowercase PoP tag (`<= 32` chars) |
+| 4 | `int64` | `timestampMillis` | Proxy UTC wall-clock milliseconds |
+| 5 | `byte[16]` | `hmacTag` | First 16 bytes of `HMAC-SHA256(UTF8(clusterSecret), version \|\| UTF8(proxyId) \|\| UTF8(localeGroup) \|\| uuidMsb \|\| uuidLsb \|\| int64be(timestampMillis))` |
+
+- `GoldLeafShardEngine` shall verify `hmacTag` and `|now - timestampMillis| <= clockSkewMaxMs` fail-closed when `cluster-secret` is configured (`S-004`), binding `playerUuid -> (proxyId, localeGroup)` for $O(1)$ `0x14` unicast delivery and `§3.9.5` majority-locale occupancy tracking.
+- If a legacy proxy does not send `goldleaf:proxy_tag`, `GoldLeafShardEngine` binds `proxyId = null, localeGroup = "global"` and uses the `§3.9.2` all-proxy `0x14` fanout fallback.
+
+### A.6 Ring 2 Virtual Replicas & `.lca` Wire Encoding (`0x10` v1.1)
+
+- **Ring 2 Decimated Players (`CrossShardPlayerReplicaManager`):** Ring 2 players (`40..120`) shall be rendered as **packet-only lightweight virtual entities** (emitting `ClientboundPlayerInfoUpdatePacket`, `ClientboundAddEntityPacket`, `ClientboundMoveEntityPacket` / `ClientboundTeleportEntityPacket`, and `ClientboundRemoveEntitiesPacket` directly to observing clients at `ring2-update-hz`, using `qvx`/`qvz` from `0x1C` for smooth client interpolation) without spawning a `ServerPlayer` in `ServerLevel` or running server-side entity ticks. Promoting `Ring 2 -> Ring 1` upgrades the replica in place reusing the exact same client `entityId` (zero flicker); demoting `Ring 1 -> Ring 2` detaches the `ServerPlayer` from `ServerLevel` tick lists while keeping the client `entityId` alive.
+- **`.lca` Wire Encoding (`LcaOrderlessDictWireTable` / `LcaNetWireEngine`):** `0x10` v1.1 bulk world-delta payloads (`bit0 = LCA_WIRE_ENCODED`) shall reuse `.lca`'s existing dynamic dictionary encoding (`LcaOrderlessDictWireTable` `ODCT` `4,096`-slot content-addressed table with per-peer `512 B` `KnownSlotBitSet`, `LcaNetWireEngine` `LCD2`, and `GoldLeafPrioritizedLcaDictionary`). In accordance with `anvil-api-ADR-006`, `0x10` shall **never** use Zlib/`Deflate` or bundle static/offline-trained chunk dictionary blobs. If a peer receives an `ODCT` `refWord16` for a slot missing from its local table or fails `CRC-32C` / slice decoding, it shall reject the frame fail-closed with a `WARNING` log, reset its `KnownSlotBitSet` for that peer, and issue a `0x18` re-sync rather than silently corrupting chunk data (`S-004`).
+
+### A.7 Incremental Implementation Order
+
+1. **Milestone 1 (Core Placement & Telemetry):** Implement `ShardPlacementPolicy` (E-HRW `A.3.1`, coarse-grid Voronoi `A.3.2`, auto-weight `A.3.3`), neighbor-scoped `ShardedColdStorageCoordinator#isPinnedOverlapRegion` (`§3.4.1`), and `0x1D` codec/heartbeat scheduler (`A.1.2`).
+2. **Milestone 2 (Dynamic Join & Multi-Proxy):** Implement `QuicksilverConfig` extensions (`A.2.2`), authenticated `0x1F` membership gossip with equal-epoch merge (`A.1.4`, `A.4`), dynamic backend registration, and `goldleaf:proxy_tag` login tagging (`A.5`).
+3. **Milestone 3 (Live Lease Transfers):** Implement `0x20` control handshake (`A.1.5`), 4-state `Pre-Warm Atomic Cutover` (`§3.2`), bounded `QUIESCE` mutation queue, and fail-closed abort/rollback.
+4. **Milestone 4 (Crowd Offload & 3-Plane Netcode):** Implement `0x1E` routing (`A.1.3`), `0x10`/`0x12`/`0x1C` v1.1 extensions (`A.1.6`), packet-only Ring 2 replicas + `.lca` `ODCT`/`LCD2` wire encoding (`A.6`), and `STAR_AGGREGATOR` / `LAN_MULTICAST` fanout.
+5. **Milestone 5 (Optional NAS-Less Cold Archive):** Implement `ErasureCodedPeerBlobStore` (`§3.7`) behind the existing `ColdRegionBlobStore` SPI.
