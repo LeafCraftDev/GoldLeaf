@@ -260,8 +260,7 @@ public final class ShardingProductionHooks implements AutoCloseable {
         );
     }
 
-    private static final ThreadLocal<Boolean> APPLYING_INBOUND_WORLD_CLOCK_SYNC =
-        ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> APPLYING_INBOUND_WORLD_CLOCK_SYNC = new ThreadLocal<>();
     private static volatile @Nullable ShardingProductionHooks activeLiveInstance;
 
     /**
@@ -1025,7 +1024,7 @@ public final class ShardingProductionHooks implements AutoCloseable {
                     new ObservedWorldClockState(sync.dayTicks(), System.currentTimeMillis(), level.isRaining(), level.isThundering())
                 );
             } finally {
-                APPLYING_INBOUND_WORLD_CLOCK_SYNC.set(Boolean.FALSE);
+                APPLYING_INBOUND_WORLD_CLOCK_SYNC.remove();
             }
         });
     }
