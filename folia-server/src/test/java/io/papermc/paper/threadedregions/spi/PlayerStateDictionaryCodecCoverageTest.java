@@ -39,9 +39,9 @@ class PlayerStateDictionaryCodecCoverageTest {
         root.put("WorldUUIDMost", LongTag.valueOf(0x1122334455667788L));
         root.put("Dimension", StringTag.valueOf("minecraft:overworld"));
         root.put("custom_string_key", StringTag.valueOf("custom_non_dict_value"));
-        root.put("raw_bytes", new ByteArrayTag(new byte[]{1, 2, 3, 4, 5}));
-        root.put("int_arr", new IntArrayTag(new int[]{10, -20, 300_000}));
-        root.put("long_arr", new LongArrayTag(new long[]{1L, -2L, Long.MAX_VALUE}));
+        root.put("raw_bytes", new ByteArrayTag(new byte[] {1, 2, 3, 4, 5}));
+        root.put("int_arr", new IntArrayTag(new int[] {10, -20, 300_000}));
+        root.put("long_arr", new LongArrayTag(new long[] {1L, -2L, Long.MAX_VALUE}));
 
         final ListTag list = new ListTag();
         list.add(StringTag.valueOf("minecraft:diamond_sword"));
@@ -50,9 +50,9 @@ class PlayerStateDictionaryCodecCoverageTest {
 
         final CompoundTag nested = new CompoundTag();
         nested.put("foodLevel", IntTag.valueOf(20));
-        nested.put("nested_bytes", new ByteArrayTag(new byte[]{9, 8}));
-        nested.put("nested_ints", new IntArrayTag(new int[]{7, 6}));
-        nested.put("nested_longs", new LongArrayTag(new long[]{5L, 4L}));
+        nested.put("nested_bytes", new ByteArrayTag(new byte[] {9, 8}));
+        nested.put("nested_ints", new IntArrayTag(new int[] {7, 6}));
+        nested.put("nested_longs", new LongArrayTag(new long[] {5L, 4L}));
         root.put("abilities", nested);
 
         final byte[] encoded = PlayerStateDictionaryCodec.encode(root);
@@ -67,9 +67,9 @@ class PlayerStateDictionaryCodecCoverageTest {
         assertEquals(0x1122334455667788L, decoded.getLong("WorldUUIDMost").orElseThrow());
         assertEquals("minecraft:overworld", decoded.getString("Dimension").orElseThrow());
         assertEquals("custom_non_dict_value", decoded.getString("custom_string_key").orElseThrow());
-        assertArrayEquals(new byte[]{1, 2, 3, 4, 5}, decoded.getByteArray("raw_bytes").orElseThrow());
-        assertArrayEquals(new int[]{10, -20, 300_000}, decoded.getIntArray("int_arr").orElseThrow());
-        assertArrayEquals(new long[]{1L, -2L, Long.MAX_VALUE}, decoded.getLongArray("long_arr").orElseThrow());
+        assertArrayEquals(new byte[] {1, 2, 3, 4, 5}, decoded.getByteArray("raw_bytes").orElseThrow());
+        assertArrayEquals(new int[] {10, -20, 300_000}, decoded.getIntArray("int_arr").orElseThrow());
+        assertArrayEquals(new long[] {1L, -2L, Long.MAX_VALUE}, decoded.getLongArray("long_arr").orElseThrow());
         assertEquals(2, decoded.getList("Inventory").orElseThrow().size());
         assertEquals(20, decoded.getCompound("abilities").orElseThrow().getInt("foodLevel").orElseThrow());
 
@@ -110,7 +110,7 @@ class PlayerStateDictionaryCodecCoverageTest {
     void rejectsMalformedPayloadsBoundsDepthAndUnsupportedTags() throws Exception {
         assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(new byte[0]));
         assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.readTopLevelField(new byte[0], "Pos"));
-        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(new byte[]{0x7F, 0x00}));
+        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(new byte[] {0x7F, 0x00}));
 
         // Out-of-bounds fieldCount in V1 decode & readTopLevelField
         final byte[] badFieldCount = buildBytes(out -> {
@@ -145,7 +145,7 @@ class PlayerStateDictionaryCodecCoverageTest {
         assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(badDict));
 
         // Malformed VarInt (6 continuation bytes)
-        final byte[] badVarInt = new byte[]{
+        final byte[] badVarInt = new byte[] {
             PlayerStateDictionaryCodec.CODEC_SHARED_DICT_V1,
             (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80
         };
@@ -168,7 +168,7 @@ class PlayerStateDictionaryCodecCoverageTest {
 
         final byte[] truncByteArr = buildSingleField(Tag.TAG_BYTE_ARRAY, out -> {
             writeVarInt(out, 10);
-            out.write(new byte[]{1, 2});
+            out.write(new byte[] {1, 2});
         });
         assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(truncByteArr));
 
