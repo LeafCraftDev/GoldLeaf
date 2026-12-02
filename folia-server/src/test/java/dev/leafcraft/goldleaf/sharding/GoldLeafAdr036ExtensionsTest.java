@@ -606,4 +606,63 @@ class GoldLeafAdr036ExtensionsTest {
         assertFalse(decoded.getBooleanOr("GoldLeafSwimming", false));
         assertTrue(decoded.getBooleanOr("GoldLeafFallFlying", false));
     }
+
+    @Test
+    void transientPlayerStateSnapshotRoundTripsCooldownsInputAndCombatCounters() throws Exception {
+        final Map<String, Integer> cooldowns = new java.util.LinkedHashMap<>();
+        cooldowns.put("minecraft:ender_pearl", 18);
+        cooldowns.put("minecraft:shield", 75);
+        final byte inputFlags = (byte) (1 | 16 | 64); // forward + jump + sprint
+        final var original = new BuiltInShardingDataContributors.TransientPlayerStateSnapshot(
+            inputFlags,
+            0.42D,
+            -0.05D,
+            0.11D,
+            14,
+            9,
+            120,
+            7,
+            3,
+            1,
+            45,
+            cooldowns
+        );
+        final byte[] encoded = BuiltInShardingDataContributors.encodeTransientPlayerState(original);
+        final var decoded = BuiltInShardingDataContributors.decodeTransientPlayerState(encoded);
+        assertNotNull(decoded);
+        assertEquals(inputFlags, decoded.inputFlags());
+        assertEquals(0.42D, decoded.knownMoveX(), 1.0E-9);
+        assertEquals(-0.05D, decoded.knownMoveY(), 1.0E-9);
+        assertEquals(0.11D, decoded.knownMoveZ(), 1.0E-9);
+        assertEquals(14, decoded.attackStrengthTicker());
+        assertEquals(9, decoded.invulnerableTime());
+        assertEquals(120, decoded.fallFlyTicks());
+        assertEquals(7, decoded.autoSpinAttackTicks());
+        assertEquals(3, decoded.arrowCount());
+        assertEquals(1, decoded.stingerCount());
+        assertEquals(45, decoded.ticksFrozen());
+        assertEquals(Map.of("minecraft:ender_pearl", 18, "minecraft:shield", 75), decoded.cooldowns());
+
+        // Fail-closed on unsupported version or truncated payload (S-004)
+        final byte[] badVersion = encoded.clone();
+        badVersion[0] = 99;
+        assertNull(BuiltInShardingDataContributors.decodeTransientPlayerState(badVersion));
+        assertNull(BuiltInShardingDataContributors.decodeTransientPlayerState(new byte[]{1}));
+    }
+
+    @Test
+    void itemCooldownsSnapshotReturnsOnlyActiveRemainingCooldowns() {
+        final net.minecraft.world.item.ItemCooldowns cooldowns = new net.minecraft.world.item.ItemCooldowns();
+        final net.minecraft.resources.Identifier pearl = net.minecraft.resources.Identifier.parse("minecraft:ender_pearl");
+        final net.minecraft.resources.Identifier shield = net.minecraft.resources.Identifier.parse("minecraft:shield");
+        cooldowns.addCooldown(pearl, 3, false);
+        cooldowns.addCooldown(shield, 10, false);
+
+        for (int i = 0; i < 3; i++) {
+            cooldowns.tick();
+        }
+        final Map<net.minecraft.resources.Identifier, Integer> snap = cooldowns.goldleaf$snapshotRemainingCooldowns();
+        assertFalse(snap.containsKey(pearl), "Expired cooldown must not be included in 0x15 snapshot");
+        assertEquals(7, snap.get(shield));
+    }
 }

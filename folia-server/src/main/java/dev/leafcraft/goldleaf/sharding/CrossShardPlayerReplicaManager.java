@@ -630,6 +630,20 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         final ServerLevel targetLevel,
         final UUID playerId
     ) {
+        return claimResidentReplicaForPromotion(targetLevel, playerId, -1);
+    }
+
+    /**
+     * Claims an existing resident replica {@link ServerPlayer} for in-place promotion only when its
+     * entity ID matches {@code desiredClientEntityId} (or {@code desiredClientEntityId <= 0}),
+     * ensuring seamless transfers never silently change the client's {@code LocalPlayer} entity ID
+     * ({@code goldleaf-ADR-036}, {@code S-002}).
+     */
+    public @Nullable ServerPlayer claimResidentReplicaForPromotion(
+        final ServerLevel targetLevel,
+        final UUID playerId,
+        final int desiredClientEntityId
+    ) {
         if (playerId == null) {
             return null;
         }
@@ -638,7 +652,9 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         if (replica == null) {
             return null;
         }
-        if (replica.level() == targetLevel
+        final boolean entityIdMatches = desiredClientEntityId <= 0 || replica.getId() == desiredClientEntityId;
+        if (entityIdMatches
+            && replica.level() == targetLevel
             && !replica.isRemoved()
             && replica.isShardReplica
             && TickThread.isTickThreadFor(replica)) {

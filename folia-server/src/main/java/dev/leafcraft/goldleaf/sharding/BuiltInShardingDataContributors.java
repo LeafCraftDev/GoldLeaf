@@ -55,6 +55,7 @@ public final class BuiltInShardingDataContributors {
     public static final String ADVANCEMENTS_STATS_ID = "goldleaf:advancements-stats";
     public static final String VANILLA_COMPANIONS_ID = "goldleaf:vanilla-companions";
     public static final String HUD_SUBSCRIPTION_ID = "goldleaf:hud";
+    public static final String TRANSIENT_PLAYER_STATE_ID = "goldleaf:transient-state";
 
     private static final byte PAYLOAD_CODEC_RAW = 0;
     private static final byte PAYLOAD_CODEC_GZIP = 1;
@@ -77,10 +78,11 @@ public final class BuiltInShardingDataContributors {
      */
     public static List<ShardStateService.RegistrationHandle> registerAll(final ShardStateService service) {
         Objects.requireNonNull(service, "service");
-        final List<ShardStateService.RegistrationHandle> handles = new ArrayList<>(3);
+        final List<ShardStateService.RegistrationHandle> handles = new ArrayList<>(4);
         handles.add(service.registerContributor(new AdvancementsStatsContributor()));
         handles.add(service.registerContributor(new VanillaCompanionsContributor()));
         handles.add(service.registerContributor(new HudSubscriptionContributor()));
+        handles.add(service.registerContributor(new TransientPlayerStateContributor()));
         return handles;
     }
 
@@ -538,6 +540,268 @@ public final class BuiltInShardingDataContributors {
             if (contribution.payload().length > 0 && contribution.payload()[0] == 1) {
                 dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot.global()
                     .setHudEnabled(context.playerId(), true);
+            }
+        }
+    }
+
+    /**
+     * Value snapshot for transient live {@link ServerPlayer} state not persisted by vanilla
+     * {@code Entity#saveWithoutId} ({@code goldleaf-ADR-036}).
+     */
+    public record TransientPlayerStateSnapshot(
+        byte inputFlags,
+        double knownMoveX,
+        double knownMoveY,
+        double knownMoveZ,
+        int attackStrengthTicker,
+        int invulnerableTime,
+        int fallFlyTicks,
+        int autoSpinAttackTicks,
+        int arrowCount,
+        int stingerCount,
+        int ticksFrozen,
+        java.util.Map<String, Integer> cooldowns
+    ) {
+    }
+
+    private static final int TRANSIENT_STATE_VERSION = 1;
+    private static final int MAX_TRANSIENT_COOLDOWNS = 64;
+
+    public static byte[] encodeTransientPlayerState(final TransientPlayerStateSnapshot state) throws IOException {
+        Objects.requireNonNull(state, "state");
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            out.writeByte(TRANSIENT_STATE_VERSION);
+            out.writeByte(state.inputFlags());
+            out.writeDouble(state.knownMoveX());
+            out.writeDouble(state.knownMoveY());
+            out.writeDouble(state.knownMoveZ());
+            out.writeInt(Math.max(0, state.attackStrengthTicker()));
+            out.writeInt(Math.max(0, state.invulnerableTime()));
+            out.writeInt(Math.max(0, state.fallFlyTicks()));
+            out.writeInt(Math.max(0, state.autoSpinAttackTicks()));
+            out.writeInt(Math.max(0, state.arrowCount()));
+            out.writeInt(Math.max(0, state.stingerCount()));
+            out.writeInt(Math.max(0, state.ticksFrozen()));
+            final java.util.Map<String, Integer> cooldowns = state.cooldowns();
+            final int count = cooldowns == null ? 0 : Math.min(cooldowns.size(), MAX_TRANSIENT_COOLDOWNS);
+            out.writeInt(count);
+            if (count > 0) {
+                int written = 0;
+                for (final java.util.Map.Entry<String, Integer> entry : cooldowns.entrySet()) {
+                    if (written >= count) {
+                        break;
+                    }
+                    final String key = entry.getKey();
+                    final Integer ticks = entry.getValue();
+                    if (key == null || key.isBlank() || ticks == null || ticks <= 0) {
+                        out.writeUTF("");
+                        out.writeInt(0);
+                    } else {
+                        out.writeUTF(key);
+                        out.writeInt(ticks);
+                    }
+                    written++;
+                }
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    public static @Nullable TransientPlayerStateSnapshot decodeTransientPlayerState(final byte[] payload) {
+        if (payload == null || payload.length < 2) {
+            return null;
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
+            final int version = in.readUnsignedByte();
+            if (version != TRANSIENT_STATE_VERSION) {
+                return null;
+            }
+            final byte inputFlags = in.readByte();
+            final double knownMoveX = in.readDouble();
+            final double knownMoveY = in.readDouble();
+            final double knownMoveZ = in.readDouble();
+            final int attackStrengthTicker = Math.max(0, in.readInt());
+            final int invulnerableTime = Math.max(0, in.readInt());
+            final int fallFlyTicks = Math.max(0, in.readInt());
+            final int autoSpinAttackTicks = Math.max(0, in.readInt());
+            final int arrowCount = Math.max(0, in.readInt());
+            final int stingerCount = Math.max(0, in.readInt());
+            final int ticksFrozen = Math.max(0, in.readInt());
+            final int cooldownCount = in.readInt();
+            if (cooldownCount < 0 || cooldownCount > MAX_TRANSIENT_COOLDOWNS) {
+                return null;
+            }
+            final java.util.Map<String, Integer> cooldowns = cooldownCount == 0
+                ? java.util.Map.of()
+                : new java.util.LinkedHashMap<>(cooldownCount);
+            for (int i = 0; i < cooldownCount; i++) {
+                final String key = in.readUTF();
+                final int remaining = in.readInt();
+                if (!key.isBlank() && remaining > 0) {
+                    cooldowns.put(key, remaining);
+                }
+            }
+            return new TransientPlayerStateSnapshot(
+                inputFlags,
+                knownMoveX,
+                knownMoveY,
+                knownMoveZ,
+                attackStrengthTicker,
+                invulnerableTime,
+                fallFlyTicks,
+                autoSpinAttackTicks,
+                arrowCount,
+                stingerCount,
+                ticksFrozen,
+                cooldowns
+            );
+        } catch (final IOException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] Failed to decode transient player state payload: {}", ex.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Carries transient in-play {@link ServerPlayer} state (last client input, known velocity,
+     * active item cooldowns, melee attack charge, i-frames, elytra/riptide ticks, stuck arrows/stingers,
+     * and powder-snow freeze ticks) across seamless {@code 0x15} shard handoffs ({@code goldleaf-ADR-036},
+     * {@code S-005}).
+     */
+    private static final class TransientPlayerStateContributor implements ShardStateContributor {
+
+        @Override
+        public String contributorId() {
+            return TRANSIENT_PLAYER_STATE_ID;
+        }
+
+        @Override
+        public String ownerId() {
+            return OWNER_ID;
+        }
+
+        @Override
+        public @Nullable StateContribution capturePlayerState(final PlayerStateContext context) {
+            final ServerPlayer player = GoldLeafShardStateService.currentHandoffPlayer();
+            if (player == null) {
+                return null;
+            }
+            final net.minecraft.world.entity.player.Input input = player.getLastClientInput();
+            byte flags = 0;
+            if (input.forward()) {
+                flags |= 1;
+            }
+            if (input.backward()) {
+                flags |= 2;
+            }
+            if (input.left()) {
+                flags |= 4;
+            }
+            if (input.right()) {
+                flags |= 8;
+            }
+            if (input.jump()) {
+                flags |= 16;
+            }
+            if (input.shift()) {
+                flags |= 32;
+            }
+            if (input.sprint()) {
+                flags |= 64;
+            }
+            final net.minecraft.world.phys.Vec3 knownMove = player.getKnownMovement();
+            final java.util.Map<net.minecraft.resources.Identifier, Integer> rawCooldowns =
+                player.getCooldowns().goldleaf$snapshotRemainingCooldowns();
+            final java.util.Map<String, Integer> cooldowns = rawCooldowns.isEmpty()
+                ? java.util.Map.of()
+                : new java.util.LinkedHashMap<>(rawCooldowns.size());
+            for (final java.util.Map.Entry<net.minecraft.resources.Identifier, Integer> entry : rawCooldowns.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null && entry.getValue() > 0) {
+                    cooldowns.put(entry.getKey().toString(), entry.getValue());
+                }
+            }
+            final TransientPlayerStateSnapshot snapshot = new TransientPlayerStateSnapshot(
+                flags,
+                knownMove.x,
+                knownMove.y,
+                knownMove.z,
+                player.goldleaf$getAttackStrengthTicker(),
+                player.getInvulnerableTime(),
+                player.getFallFlyingTicks(),
+                player.goldleaf$getAutoSpinAttackTicks(),
+                player.getArrowCount(),
+                player.getStingerCount(),
+                player.getTicksFrozen(),
+                cooldowns
+            );
+            try {
+                return StateContribution.ofPayload(
+                    PayloadFormat.FIELD_DELTA,
+                    TRANSIENT_STATE_VERSION,
+                    encodeTransientPlayerState(snapshot)
+                );
+            } catch (final IOException ex) {
+                LOGGER.warn(
+                    "[GoldLeaf-Shard S-004] Failed to encode transient player state for {}: {}",
+                    player.getPlainTextName(),
+                    ex.getMessage()
+                );
+                return null;
+            }
+        }
+
+        @Override
+        public void applyPlayerState(final PlayerStateContext context, final StateContribution contribution) {
+            final ServerPlayer player = GoldLeafShardStateService.currentHandoffPlayer();
+            if (player == null || contribution.payload().length == 0) {
+                return;
+            }
+            final TransientPlayerStateSnapshot state = decodeTransientPlayerState(contribution.payload());
+            if (state == null) {
+                return;
+            }
+            final byte f = state.inputFlags();
+            player.setLastClientInput(new net.minecraft.world.entity.player.Input(
+                (f & 1) != 0,
+                (f & 2) != 0,
+                (f & 4) != 0,
+                (f & 8) != 0,
+                (f & 16) != 0,
+                (f & 32) != 0,
+                (f & 64) != 0
+            ));
+            if (Double.isFinite(state.knownMoveX()) && Double.isFinite(state.knownMoveY()) && Double.isFinite(state.knownMoveZ())) {
+                player.setKnownMovement(new net.minecraft.world.phys.Vec3(
+                    state.knownMoveX(),
+                    state.knownMoveY(),
+                    state.knownMoveZ()
+                ));
+            }
+            player.goldleaf$setAttackStrengthTicker(state.attackStrengthTicker());
+            if (state.invulnerableTime() > 0) {
+                player.setInvulnerableTime(state.invulnerableTime());
+            }
+            if (state.fallFlyTicks() > 0) {
+                player.goldleaf$setFallFlyTicks(state.fallFlyTicks());
+            }
+            if (state.autoSpinAttackTicks() > 0) {
+                player.goldleaf$setAutoSpinAttackTicks(state.autoSpinAttackTicks());
+            }
+            if (state.arrowCount() > 0) {
+                player.setArrowCount(state.arrowCount(), true);
+            }
+            if (state.stingerCount() > 0) {
+                player.setStingerCount(state.stingerCount());
+            }
+            if (state.ticksFrozen() > 0) {
+                player.setTicksFrozen(state.ticksFrozen());
+            }
+            for (final java.util.Map.Entry<String, Integer> entry : state.cooldowns().entrySet()) {
+                final net.minecraft.resources.Identifier id = net.minecraft.resources.Identifier.tryParse(entry.getKey());
+                final int remaining = entry.getValue() == null ? 0 : entry.getValue();
+                if (id != null && remaining > 0) {
+                    player.getCooldowns().addCooldown(id, remaining, false);
+                }
             }
         }
     }

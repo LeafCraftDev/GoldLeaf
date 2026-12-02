@@ -127,10 +127,11 @@ final class BuiltInShardingDataTest {
             serviceB.attachEngine(engineB);
 
             final List<ShardStateService.RegistrationHandle> builtIns = BuiltInShardingDataContributors.registerAll(serviceA);
-            assertEquals(3, builtIns.size());
+            assertEquals(4, builtIns.size());
             assertTrue(serviceA.registeredContributorIds().contains(BuiltInShardingDataContributors.ADVANCEMENTS_STATS_ID));
             assertTrue(serviceA.registeredContributorIds().contains(BuiltInShardingDataContributors.VANILLA_COMPANIONS_ID));
             assertTrue(serviceA.registeredContributorIds().contains(BuiltInShardingDataContributors.HUD_SUBSCRIPTION_ID));
+            assertTrue(serviceA.registeredContributorIds().contains(BuiltInShardingDataContributors.TRANSIENT_PLAYER_STATE_ID));
 
             final List<Runnable> dispatchedTasks = new CopyOnWriteArrayList<>();
             try (BuiltInScoreboardSyncBridge bridgeA = new BuiltInScoreboardSyncBridge(serviceA, () -> null, Runnable::run);
@@ -156,7 +157,7 @@ final class BuiltInShardingDataTest {
             }
 
             final int removed = serviceA.unregisterAllForOwner(BuiltInShardingDataContributors.OWNER_ID);
-            assertEquals(3, removed);
+            assertEquals(4, removed);
             assertTrue(serviceA.registeredContributorIds().isEmpty());
         }
     }
