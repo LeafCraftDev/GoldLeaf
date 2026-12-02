@@ -54,6 +54,7 @@ public final class BuiltInShardingDataContributors {
     public static final String OWNER_ID = "goldleaf:builtin";
     public static final String ADVANCEMENTS_STATS_ID = "goldleaf:advancements-stats";
     public static final String VANILLA_COMPANIONS_ID = "goldleaf:vanilla-companions";
+    public static final String HUD_SUBSCRIPTION_ID = "goldleaf:hud";
 
     private static final byte PAYLOAD_CODEC_RAW = 0;
     private static final byte PAYLOAD_CODEC_GZIP = 1;
@@ -76,9 +77,10 @@ public final class BuiltInShardingDataContributors {
      */
     public static List<ShardStateService.RegistrationHandle> registerAll(final ShardStateService service) {
         Objects.requireNonNull(service, "service");
-        final List<ShardStateService.RegistrationHandle> handles = new ArrayList<>(2);
+        final List<ShardStateService.RegistrationHandle> handles = new ArrayList<>(3);
         handles.add(service.registerContributor(new AdvancementsStatsContributor()));
         handles.add(service.registerContributor(new VanillaCompanionsContributor()));
+        handles.add(service.registerContributor(new HudSubscriptionContributor()));
         return handles;
     }
 
@@ -501,6 +503,41 @@ public final class BuiltInShardingDataContributors {
                         ex
                     );
                 }
+            }
+        }
+    }
+
+    /**
+     * Carries the player's {@code /goldleaf hud} opt-in subscription across seamless shard
+     * handoffs ({@code goldleaf-ADR-034}, {@code goldleaf-ADR-011}, {@code S-005}).
+     */
+    private static final class HudSubscriptionContributor implements ShardStateContributor {
+
+        private static final byte[] ENABLED_MARKER = new byte[]{1};
+
+        @Override
+        public String contributorId() {
+            return HUD_SUBSCRIPTION_ID;
+        }
+
+        @Override
+        public String ownerId() {
+            return OWNER_ID;
+        }
+
+        @Override
+        public @Nullable StateContribution capturePlayerState(final PlayerStateContext context) {
+            if (!dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot.global().isHudSubscribed(context.playerId())) {
+                return null;
+            }
+            return StateContribution.ofPayload(PayloadFormat.FIELD_DELTA, 1L, ENABLED_MARKER);
+        }
+
+        @Override
+        public void applyPlayerState(final PlayerStateContext context, final StateContribution contribution) {
+            if (contribution.payload().length > 0 && contribution.payload()[0] == 1) {
+                dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot.global()
+                    .setHudEnabled(context.playerId(), true);
             }
         }
     }

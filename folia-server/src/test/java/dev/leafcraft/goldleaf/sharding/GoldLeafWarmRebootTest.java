@@ -392,4 +392,212 @@ class GoldLeafWarmRebootTest {
             assertEquals("node-a", nodeA.leaseTable().getActiveLease("minecraft:overworld", 1, 1).ownerShardId());
         }
     }
+
+    @Test
+    void staticTerritoryFailbackReturnsLeaseHomeWhenPrimaryRecovers() {
+        final AtomicLong clock = new AtomicLong(60_000L);
+        final AtomicReference<GoldLeafShardEngine> nodeARef = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> nodeBRef = new AtomicReference<>();
+
+        final GoldLeafShardPeerTransport transportA = GoldLeafShardPeerTransport.createLoopback(
+            "node-a", Set.of("node-b"), (t, b) -> {
+                if ("node-b".equals(t) && nodeBRef.get() != null) {
+                    nodeBRef.get().onInboundFrame("node-a", b);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportB = GoldLeafShardPeerTransport.createLoopback(
+            "node-b", Set.of("node-a"), (t, b) -> {
+                if ("node-a".equals(t) && nodeARef.get() != null) {
+                    nodeARef.get().onInboundFrame("node-b", b);
+                }
+            }
+        );
+
+        final GoldLeafConfig.Sharding cfgA = shardingConfig("node-a", "sec");
+        final GoldLeafConfig.Sharding.Placement.StaticTerritory bHome =
+            new GoldLeafConfig.Sharding.Placement.StaticTerritory();
+        bHome.world = "minecraft:overworld";
+        bHome.minRegionX = 1;
+        bHome.maxRegionX = 2;
+        bHome.minRegionZ = -1;
+        bHome.maxRegionZ = 1;
+        bHome.primaryShard = "node-b";
+        cfgA.placement.staticTerritories = List.of(bHome);
+
+        final GoldLeafConfig.Sharding cfgB = shardingConfig("node-b", "sec");
+        cfgB.placement.staticTerritories = List.of(bHome);
+
+        try (
+            GoldLeafShardEngine nodeA = new GoldLeafShardEngine(
+                cfgA,
+                new GoldLeafShardLeaseTable("node-a", clock::get),
+                transportA,
+                new LcaResidencyManager(16),
+                clock::get
+            );
+            GoldLeafShardEngine nodeB = new GoldLeafShardEngine(
+                cfgB,
+                new GoldLeafShardLeaseTable("node-b", clock::get),
+                transportB,
+                new LcaResidencyManager(16),
+                clock::get
+            )
+        ) {
+            nodeARef.set(nodeA);
+            nodeBRef.set(nodeB);
+            // Simulate node-a holding node-b's static-territory section (2, 0) -> region (1, 0) after failover.
+            nodeA.claimLocalSectionLease("minecraft:overworld", 2, 0);
+            assertEquals(0, nodeA.evaluateStaticTerritoryFailback(null), "No fail-back before node-b heartbeats");
+
+            // node-b recovers and broadcasts a healthy 0x1D heartbeat.
+            nodeB.broadcastHeartbeat(0, 0, 0, 0L);
+            assertEquals(1, nodeA.evaluateStaticTerritoryFailback(null), "Should fail back static territory to recovered node-b");
+            assertEquals("node-b", nodeA.leaseTable().getActiveLease("minecraft:overworld", 2, 0).ownerShardId());
+            assertEquals("node-b", nodeB.leaseTable().getActiveLease("minecraft:overworld", 2, 0).ownerShardId());
+            assertEquals(2L, nodeB.leaseTable().getActiveLease("minecraft:overworld", 2, 0).leaseEpoch());
+        }
+    }
+
+    @Test
+    void periodicFailoverCheckpointOverwritesAndRestoresWithoutPendingHandoff() {
+        final AtomicLong clock = new AtomicLong(70_000L);
+        final AtomicReference<GoldLeafShardEngine> nodeARef = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> nodeBRef = new AtomicReference<>();
+
+        final GoldLeafShardPeerTransport transportA = GoldLeafShardPeerTransport.createLoopback(
+            "node-a", Set.of("node-b"), (t, b) -> {
+                if ("node-b".equals(t) && nodeBRef.get() != null) {
+                    nodeBRef.get().onInboundFrame("node-a", b);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportB = GoldLeafShardPeerTransport.createLoopback(
+            "node-b", Set.of("node-a"), (t, b) -> {
+                if ("node-a".equals(t) && nodeARef.get() != null) {
+                    nodeARef.get().onInboundFrame("node-b", b);
+                }
+            }
+        );
+
+        try (
+            GoldLeafShardEngine nodeA = new GoldLeafShardEngine(
+                shardingConfig("node-a", "sec"),
+                new GoldLeafShardLeaseTable("node-a", clock::get),
+                transportA,
+                new LcaResidencyManager(16),
+                clock::get
+            );
+            GoldLeafShardEngine nodeB = new GoldLeafShardEngine(
+                shardingConfig("node-b", "sec"),
+                new GoldLeafShardLeaseTable("node-b", clock::get),
+                transportB,
+                new LcaResidencyManager(16),
+                clock::get
+            )
+        ) {
+            nodeARef.set(nodeA);
+            nodeBRef.set(nodeB);
+            final UUID playerId = UUID.randomUUID();
+            final byte[] checkpoint1 = "pos-v1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            final byte[] checkpoint2 = "pos-v2-latest".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+            // Simulate two periodic 0x15 checkpoints before node-a crashes (no 0x14 handoff sent).
+            nodeA.onPlayerStateSnapshotReady(null, playerId, "node-b", checkpoint1);
+            clock.addAndGet(3_000L);
+            nodeA.onPlayerStateSnapshotReady(null, playerId, "node-b", checkpoint2);
+
+            assertNull(nodeB.consumePendingPlayerHandoff(playerId), "No 0x14 handoff expected on hard crash");
+            final byte[] restored = nodeB.consumePendingPlayerState(playerId);
+            assertNotNull(restored, "Latest 0x15 failover checkpoint must be available on backup shard");
+            assertArrayEquals(checkpoint2, restored, "Backup shard must retain latest checkpoint payload");
+        }
+    }
+
+    @Test
+    void loadRebalancingEnforcesHoldCooldownCombatGuardsAndExecutesCutover() {
+        final AtomicLong clock = new AtomicLong(90_000L);
+        final AtomicReference<GoldLeafShardEngine> nodeARef = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> nodeBRef = new AtomicReference<>();
+
+        final GoldLeafShardPeerTransport transportA = GoldLeafShardPeerTransport.createLoopback(
+            "node-a", Set.of("node-b"), (t, b) -> {
+                if ("node-b".equals(t) && nodeBRef.get() != null) {
+                    nodeBRef.get().onInboundFrame("node-a", b);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportB = GoldLeafShardPeerTransport.createLoopback(
+            "node-b", Set.of("node-a"), (t, b) -> {
+                if ("node-a".equals(t) && nodeARef.get() != null) {
+                    nodeARef.get().onInboundFrame("node-b", b);
+                }
+            }
+        );
+
+        final GoldLeafConfig.Sharding cfgA = shardingConfig("node-a", "sec");
+        cfgA.leaseTtlMs = 60_000L;
+        cfgA.placement.rebalanceEnabled = true;
+        cfgA.placement.rebalanceMsptDelta = 12.0D;
+        cfgA.placement.rebalanceHoldSec = 10;
+        cfgA.placement.rebalanceCooldownSec = 60;
+        cfgA.placement.seamPerimeterWeight = 1.5D;
+        cfgA.placement.localeMigrationCombatFreezeMs = 10_000L;
+
+        final GoldLeafConfig.Sharding cfgB = shardingConfig("node-b", "sec");
+        cfgB.leaseTtlMs = 60_000L;
+        cfgB.placement.rebalanceEnabled = true;
+
+        try (
+            GoldLeafShardEngine nodeA = new GoldLeafShardEngine(
+                cfgA,
+                new GoldLeafShardLeaseTable("node-a", clock::get),
+                transportA,
+                new LcaResidencyManager(16),
+                clock::get
+            );
+            GoldLeafShardEngine nodeB = new GoldLeafShardEngine(
+                cfgB,
+                new GoldLeafShardLeaseTable("node-b", clock::get),
+                transportB,
+                new LcaResidencyManager(16),
+                clock::get
+            )
+        ) {
+            nodeARef.set(nodeA);
+            nodeBRef.set(nodeB);
+
+            // node-a owns (0, 0) and (1, 0); node-b is idle with 0 leases and 4.0ms MSPT.
+            nodeA.claimLocalSectionLease("minecraft:overworld", 0, 0);
+            nodeA.claimLocalSectionLease("minecraft:overworld", 1, 0);
+            nodeB.broadcastHeartbeat(4_000, 5_000, 0, 10_000L);
+
+            // First evaluation starts the 10s hold window -> must NOT migrate yet.
+            assertNull(nodeA.evaluateLoadRebalancing(30.0D, 10, null), "Must wait for rebalance-hold-sec");
+
+            // Advance 5s (< 10s hold) -> still blocked.
+            clock.addAndGet(5_000L);
+            nodeB.broadcastHeartbeat(4_000, 5_000, 0, 10_000L);
+            assertNull(nodeA.evaluateLoadRebalancing(30.0D, 10, null), "Still within hold window");
+
+            // Record 0x12 combat on both sections right before hold completes -> combat freeze defers migration.
+            nodeA.recordSectionCombatActivity("minecraft:overworld", 0, 0);
+            nodeA.recordSectionCombatActivity("minecraft:overworld", 1, 0);
+            clock.addAndGet(6_000L);
+            nodeB.broadcastHeartbeat(4_000, 5_000, 0, 10_000L);
+            assertNull(nodeA.evaluateLoadRebalancing(30.0D, 10, null), "0x12 combat freeze must defer rebalancing");
+
+            // Advance past 10s combat freeze -> 0x20 Pre-Warm Atomic Cutover executes cleanly!
+            clock.addAndGet(11_000L);
+            nodeB.broadcastHeartbeat(4_000, 5_000, 0, 10_000L);
+            final UUID transferId = nodeA.evaluateLoadRebalancing(30.0D, 10, null);
+            assertNotNull(transferId, "Sustained imbalance after hold & combat freeze must initiate 0x20 cutover");
+            assertEquals(1L, nodeA.loadRebalancesInitiated());
+            assertEquals(1, nodeB.leaseTable().listLocalLeases().size(), "node-b must now own 1 rebalanced section");
+            assertEquals(2L, nodeB.leaseTable().listLocalLeases().get(0).leaseEpoch(), "Epoch must bump to 2");
+
+            // Immediately re-evaluating resets hold window -> must not oscillate.
+            assertNull(nodeA.evaluateLoadRebalancing(30.0D, 10, null), "Immediate re-eval must wait for fresh hold window");
+        }
+    }
 }

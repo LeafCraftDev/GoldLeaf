@@ -31,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
@@ -127,6 +128,37 @@ public final class GoldLeafShardEngine implements
         public ResidentPlayerDrainSnapshot {
             Objects.requireNonNull(playerId, "playerId");
             Objects.requireNonNull(worldId, "worldId");
+        }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof final ResidentPlayerDrainSnapshot that)) {
+                return false;
+            }
+            return this.chunkX == that.chunkX
+                && this.chunkZ == that.chunkZ
+                && this.playerId.equals(that.playerId)
+                && this.worldId.equals(that.worldId)
+                && Arrays.equals(this.compressedNbt, that.compressedNbt);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.playerId, this.worldId, this.chunkX, this.chunkZ);
+            return 31 * result + Arrays.hashCode(this.compressedNbt);
+        }
+
+        @Override
+        public String toString() {
+            return "ResidentPlayerDrainSnapshot[playerId=" + this.playerId
+                + ", worldId=" + this.worldId
+                + ", chunkX=" + this.chunkX
+                + ", chunkZ=" + this.chunkZ
+                + ", compressedNbt=" + Arrays.toString(this.compressedNbt)
+                + "]";
         }
     }
 
@@ -328,7 +360,7 @@ public final class GoldLeafShardEngine implements
         volatile boolean quiesceFlushReceived;
         volatile long finalVoxelSeq;
         volatile int expectedPlayerCount;
-        volatile int observedPlayerSnapshots;
+        final AtomicInteger observedPlayerSnapshots = new AtomicInteger();
         volatile boolean quiesceAckSent;
 
         ActiveInboundTransfer(
@@ -389,6 +421,14 @@ public final class GoldLeafShardEngine implements
     private final ConcurrentHashMap<GoldLeafShardLeaseTable.SectionKey, DominantLocaleWindow> sectionDominantLocaleWindows =
         new ConcurrentHashMap<>();
     private final Set<GoldLeafShardLeaseTable.SectionKey> staticallyPinnedSections = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, Long> rebalanceImbalanceSinceMs = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<GoldLeafShardLeaseTable.SectionKey, Long> sectionLastRebalanceMs =
+        new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<GoldLeafShardLeaseTable.SectionKey, Long> sectionLastHandoffMs =
+        new ConcurrentHashMap<>();
+    private final LongAdder loadRebalancesInitiated = new LongAdder();
+    private volatile double lastLocalMsptMean = 0.0D;
+    private volatile int lastLocalActivePlayers = 0;
     private final LongAdder membershipSyncsReceived = new LongAdder();
     private final ConcurrentHashMap<UUID, ActiveOutboundTransfer> outboundTransfers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, LeaseTransferStatus> completedTransferStatuses = new ConcurrentHashMap<>();
@@ -409,7 +449,15 @@ public final class GoldLeafShardEngine implements
     private volatile @Nullable Consumer<GoldLeafShardPeerTransport.LcaChunkDelta> lcaChunkDeltaListener;
     private volatile @Nullable Consumer<GoldLeafShardPeerTransport.SharedStateSync> sharedStateListener;
     private volatile @Nullable Consumer<GoldLeafShardPeerTransport.PlayerKinematicBatch> playerKinematicsListener;
+    private volatile @Nullable Consumer<GoldLeafShardPeerTransport.HaloVoxelBatchV11> haloBatchV11Listener;
+    private volatile @Nullable Consumer<GoldLeafShardPeerTransport.QuantizedKinematicBatchV11> quantizedKinematicsListener;
+    private volatile @Nullable Consumer<GoldLeafShardPeerTransport.CrowdOffloadSync> crowdOffloadListener;
+    private volatile @Nullable Consumer<GoldLeafShardPeerTransport.EcBlobOp> ecBlobOpListener;
     private volatile @Nullable Executor offTickExecutor;
+    private final CrowdOffloadCoordinator crowdOffloadCoordinator = new CrowdOffloadCoordinator();
+    private final LongAdder crowdOffloadSyncsReceived = new LongAdder();
+    private final LongAdder crowdOffloadSyncsRejected = new LongAdder();
+    private final LongAdder starAggregatedKinematicsRelayed = new LongAdder();
 
     private final AtomicLong inboundFramesProcessed = new AtomicLong();
     private final AtomicLong malformedFramesRejected = new AtomicLong();
@@ -432,6 +480,10 @@ public final class GoldLeafShardEngine implements
     private final LongAdder heartbeatsReceived = new LongAdder();
     private final LongAdder leaseTransfersCompleted = new LongAdder();
     private final LongAdder leaseTransfersAborted = new LongAdder();
+    private final LongAdder backupRegionsSynced = new LongAdder();
+    private final LongAdder crashFailoverPromotions = new LongAdder();
+    private volatile int cachedAutoCapacityWeightMilli = ShardPlacementPolicy.DEFAULT_CAPACITY_WEIGHT_MILLI;
+    private volatile long lastAutoWeightComputeMs = Long.MIN_VALUE;
 
     public GoldLeafShardEngine(
         final GoldLeafConfig.Sharding config,
@@ -564,6 +616,28 @@ public final class GoldLeafShardEngine implements
         this.playerKinematicsListener = listener;
     }
 
+    public CrowdOffloadCoordinator crowdOffloadCoordinator() {
+        return this.crowdOffloadCoordinator;
+    }
+
+    public void setHaloBatchV11Listener(
+        final @Nullable Consumer<GoldLeafShardPeerTransport.HaloVoxelBatchV11> listener
+    ) {
+        this.haloBatchV11Listener = listener;
+    }
+
+    public void setQuantizedKinematicsListener(
+        final @Nullable Consumer<GoldLeafShardPeerTransport.QuantizedKinematicBatchV11> listener
+    ) {
+        this.quantizedKinematicsListener = listener;
+    }
+
+    public void setCrowdOffloadListener(
+        final @Nullable Consumer<GoldLeafShardPeerTransport.CrowdOffloadSync> listener
+    ) {
+        this.crowdOffloadListener = listener;
+    }
+
     /**
      * Broadcasts a batched {@code 0x1C} player kinematic frame to all configured peer shards.
      */
@@ -599,6 +673,32 @@ public final class GoldLeafShardEngine implements
      */
     public void setOffTickExecutor(final @Nullable Executor executor) {
         this.offTickExecutor = executor;
+    }
+
+    /**
+     * Registers the inbound {@code 0x21} ({@link GoldLeafShardPeerTransport#FRAME_EC_BLOB_OP})
+     * handler used by {@code ErasureCodedPeerBlobStore} ({@code goldleaf-ADR-036} §3.7).
+     */
+    public void setEcBlobOpListener(final @Nullable Consumer<GoldLeafShardPeerTransport.EcBlobOp> listener) {
+        this.ecBlobOpListener = listener;
+    }
+
+    public long currentTimeMillis() {
+        return this.clockMs.getAsLong();
+    }
+
+    /**
+     * Encodes and transmits an authenticated {@code 0x21} erasure-coded cold-blob RPC frame
+     * to {@code targetShardId} ({@code S-004}, {@code S-005}).
+     */
+    public boolean sendEcBlobOp(
+        final String targetShardId,
+        final GoldLeafShardPeerTransport.EcBlobOp op
+    ) throws IOException {
+        Objects.requireNonNull(targetShardId, "targetShardId");
+        Objects.requireNonNull(op, "op");
+        final byte[] encoded = GoldLeafShardPeerTransport.encodeEcBlobOp(op, this.config.clusterSecret);
+        return this.transport.sendFrame(targetShardId, encoded);
     }
 
     /**
@@ -644,7 +744,7 @@ public final class GoldLeafShardEngine implements
 
     /**
      * Acquires a local section lease and broadcasts the epoch-fenced {@code 0x13} lease sync frame
-     * to all configured peers.
+     * to all configured peers and join-seed proxies.
      */
     public RegionShardFence.@Nullable RegionLeaseRecord claimLocalSectionLease(
         final String worldId,
@@ -660,9 +760,131 @@ public final class GoldLeafShardEngine implements
             this.config.leaseTtlMs
         );
         if (lease != null) {
-            this.transport.broadcastFrame(GoldLeafShardPeerTransport.encodeLeaseSync(lease));
+            final byte[] frame = GoldLeafShardPeerTransport.encodeLeaseSync(lease);
+            this.transport.broadcastFrame(frame);
+            if (this.config.join != null && !this.config.join.isEmpty()) {
+                final java.util.Set<java.net.InetSocketAddress> sentSeeds = new java.util.HashSet<>();
+                for (final String seed : this.config.join) {
+                    final java.net.InetSocketAddress seedAddr = parseHostPortSilent(seed);
+                    if (seedAddr != null
+                        && !this.transport.hasPeerAddress(seedAddr)
+                        && sentSeeds.add(seedAddr)) {
+                        this.transport.sendFrameToAddress(seedAddr, frame);
+                    }
+                }
+            }
         }
         return lease;
+    }
+
+    /**
+     * Returns a sorted, non-blocking snapshot of known remote peer shard IDs (excluding this
+     * shard and proxy endpoints) for diagnostics and command tab-completion ({@code S-005}).
+     */
+    public List<String> knownPeerShardIds() {
+        final String localId = this.leaseTable.localNodeId();
+        final java.util.TreeSet<String> peers = new java.util.TreeSet<>();
+        for (final String id : this.peerHeartbeats.keySet()) {
+            if (id != null && !id.isBlank() && !localId.equals(id)) {
+                peers.add(id);
+            }
+        }
+        for (final String id : this.knownShardMembers.keySet()) {
+            if (id != null && !id.isBlank() && !localId.equals(id)) {
+                peers.add(id);
+            }
+        }
+        for (final String id : this.transport.peerIds()) {
+            if (id != null && !id.isBlank() && !localId.equals(id)
+                && !id.startsWith("proxy:")
+                && !this.knownProxyMembers.containsKey(id)) {
+                peers.add(id);
+            }
+        }
+        return List.copyOf(peers);
+    }
+
+    /**
+     * Automatically claims unleased sections and renews expiring local leases for active resident
+     * player sections, locally assigned {@code static-territories}, and already-owned local
+     * leases ({@code goldleaf-ADR-036} §3.2/§3.6, {@code S-004}, {@code S-005}).
+     *
+     * <p>Never claims or renews while {@link #isDraining()} is {@code true}, and never steals a
+     * section that currently has an active remote lease.</p>
+     *
+     * @param residentSections currently occupied local player sections (may be null or empty)
+     * @return number of leases newly claimed or renewed
+     */
+    public int ensureAndRenewLocalLeases(
+        final java.util.@Nullable Collection<GoldLeafShardLeaseTable.SectionKey> residentSections
+    ) {
+        if (this.closed.get() || this.draining.get()) {
+            return 0;
+        }
+        final String localId = this.leaseTable.localNodeId();
+        final long now = this.clockMs.getAsLong();
+        final long renewThresholdMs = Math.max(1_000L, this.config.leaseTtlMs / 2L);
+        final java.util.LinkedHashSet<GoldLeafShardLeaseTable.SectionKey> targets = new java.util.LinkedHashSet<>();
+
+        if (residentSections != null) {
+            for (final GoldLeafShardLeaseTable.SectionKey key : residentSections) {
+                if (key != null && !key.worldId().isBlank()) {
+                    targets.add(key);
+                }
+            }
+        }
+
+        // Expand locally assigned static-territories (32x32 regions -> 2x2 16-chunk sections).
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        if (placement.staticTerritories != null) {
+            for (final GoldLeafConfig.Sharding.Placement.StaticTerritory territory : placement.staticTerritories) {
+                if (territory == null || !localId.equals(territory.primaryShard)
+                    || territory.world == null || territory.world.isBlank()) {
+                    continue;
+                }
+                final int minRx = Math.min(territory.minRegionX, territory.maxRegionX);
+                final int maxRx = Math.max(territory.minRegionX, territory.maxRegionX);
+                final int minRz = Math.min(territory.minRegionZ, territory.maxRegionZ);
+                final int maxRz = Math.max(territory.minRegionZ, territory.maxRegionZ);
+                // Guard against accidentally huge ranges on off-tick sweep (max 64 regions per territory).
+                final long area = (long) (maxRx - minRx + 1) * (long) (maxRz - minRz + 1);
+                if (area <= 0L || area > 64L) {
+                    continue;
+                }
+                for (int rx = minRx; rx <= maxRx; rx++) {
+                    for (int rz = minRz; rz <= maxRz; rz++) {
+                        final int baseSx = rx << 1;
+                        final int baseSz = rz << 1;
+                        targets.add(new GoldLeafShardLeaseTable.SectionKey(territory.world, baseSx, baseSz));
+                        targets.add(new GoldLeafShardLeaseTable.SectionKey(territory.world, baseSx + 1, baseSz));
+                        targets.add(new GoldLeafShardLeaseTable.SectionKey(territory.world, baseSx, baseSz + 1));
+                        targets.add(new GoldLeafShardLeaseTable.SectionKey(territory.world, baseSx + 1, baseSz + 1));
+                    }
+                }
+            }
+        }
+
+        // Also keep already-owned local leases (e.g. received via 0x20 cutover or failover) renewed.
+        for (final RegionShardFence.RegionLeaseRecord owned : this.leaseTable.listLocalLeases()) {
+            targets.add(new GoldLeafShardLeaseTable.SectionKey(owned.worldName(), owned.sectionX(), owned.sectionZ()));
+        }
+
+        int claimedOrRenewed = 0;
+        for (final GoldLeafShardLeaseTable.SectionKey target : targets) {
+            final RegionShardFence.RegionLeaseRecord active = this.leaseTable.getActiveLease(
+                target.worldId(), target.sectionX(), target.sectionZ()
+            );
+            if (active != null && !localId.equals(active.ownerShardId())) {
+                // Active remote lease: never steal (S-004).
+                continue;
+            }
+            if (active == null || (active.expiresAtMillis() > 0L && (active.expiresAtMillis() - now) <= renewThresholdMs)) {
+                if (claimLocalSectionLease(target.worldId(), target.sectionX(), target.sectionZ()) != null) {
+                    claimedOrRenewed++;
+                }
+            }
+        }
+        return claimedOrRenewed;
     }
 
     public boolean isPlayerInHandoff(final UUID playerId) {
@@ -951,6 +1173,11 @@ public final class GoldLeafShardEngine implements
         this.inFlightHandoffUntilMs.put(playerId, now + this.config.handoffCooldownMs);
         this.disconnectSaveSuppressUntilMs.put(playerId, now + DISCONNECT_SAVE_SUPPRESSION_TTL_MS);
         final String worldId = GoldLeafShardLeaseTable.resolveWorldId(world);
+        final int shift = effectiveRegionChunkShift();
+        this.sectionLastHandoffMs.put(
+            new GoldLeafShardLeaseTable.SectionKey(worldId, targetChunkX >> shift, targetChunkZ >> shift),
+            now
+        );
         final GoldLeafShardPeerTransport.PlayerHandoff handoff = new GoldLeafShardPeerTransport.PlayerHandoff(
             worldId,
             playerId,
@@ -1307,10 +1534,18 @@ public final class GoldLeafShardEngine implements
                     }
                 }
                 case GoldLeafShardPeerTransport.FRAME_HALO_VOXEL_BATCH -> {
-                    final var batch = GoldLeafShardPeerTransport.decodeHaloVoxelBatch(frameBytes);
-                    final var listener = this.haloBatchListener;
-                    if (listener != null) {
-                        listener.accept(batch);
+                    if (GoldLeafShardPeerTransport.isHaloVoxelBatchV11(frameBytes)) {
+                        final var batchV11 = GoldLeafShardPeerTransport.decodeHaloVoxelBatchV11(frameBytes);
+                        final var listenerV11 = this.haloBatchV11Listener;
+                        if (listenerV11 != null) {
+                            listenerV11.accept(batchV11);
+                        }
+                    } else {
+                        final var batch = GoldLeafShardPeerTransport.decodeHaloVoxelBatch(frameBytes);
+                        final var listener = this.haloBatchListener;
+                        if (listener != null) {
+                            listener.accept(batch);
+                        }
                     }
                 }
                 case GoldLeafShardPeerTransport.FRAME_SEAM_SCHEDULED_TICK -> {
@@ -1492,11 +1727,18 @@ public final class GoldLeafShardEngine implements
                     }
                 }
                 case GoldLeafShardPeerTransport.FRAME_PLAYER_KINEMATICS -> {
-                    final var batch = GoldLeafShardPeerTransport.decodePlayerKinematicBatch(frameBytes);
-                    if (!this.leaseTable.localNodeId().equals(batch.originShardId())) {
-                        final var listener = this.playerKinematicsListener;
-                        if (listener != null) {
-                            listener.accept(batch);
+                    if (GoldLeafShardPeerTransport.isPlayerKinematicBatchV11(frameBytes)) {
+                        final var batchV11 = GoldLeafShardPeerTransport.decodeQuantizedKinematicBatchV11(frameBytes);
+                        if (!this.leaseTable.localNodeId().equals(batchV11.originShardId())) {
+                            handleInboundQuantizedKinematicsV11(batchV11);
+                        }
+                    } else {
+                        final var batch = GoldLeafShardPeerTransport.decodePlayerKinematicBatch(frameBytes);
+                        if (!this.leaseTable.localNodeId().equals(batch.originShardId())) {
+                            final var listener = this.playerKinematicsListener;
+                            if (listener != null) {
+                                listener.accept(batch);
+                            }
                         }
                     }
                 }
@@ -1506,6 +1748,13 @@ public final class GoldLeafShardEngine implements
                         this.config.clusterSecret
                     );
                     handleInboundShardHeartbeat(hb);
+                }
+                case GoldLeafShardPeerTransport.FRAME_CROWD_OFFLOAD_SYNC -> {
+                    final var sync = GoldLeafShardPeerTransport.decodeCrowdOffloadSync(
+                        frameBytes,
+                        this.config.clusterSecret
+                    );
+                    handleInboundCrowdOffloadSync(sync);
                 }
                 case GoldLeafShardPeerTransport.FRAME_CLUSTER_MEMBERSHIP_SYNC -> {
                     final var sync = GoldLeafShardPeerTransport.decodeClusterMembershipSync(
@@ -1520,6 +1769,31 @@ public final class GoldLeafShardEngine implements
                         this.config.clusterSecret
                     );
                     handleInboundLeaseTransferCtrl(ctrl);
+                }
+                case GoldLeafShardPeerTransport.FRAME_EC_BLOB_OP -> {
+                    final var ecOp = GoldLeafShardPeerTransport.decodeEcBlobOp(
+                        frameBytes,
+                        this.config.clusterSecret
+                    );
+                    final long skewMs = Math.abs(this.clockMs.getAsLong() - ecOp.timestampMillis());
+                    if (skewMs > Math.max(1_000L, this.config.clockSkewMaxMs)) {
+                        this.malformedFramesRejected.incrementAndGet();
+                        LOGGER.warn(
+                            "[GoldLeaf-Shard S-004] Rejected 0x21 EC blob op from '{}' due to clock skew {} ms",
+                            ecOp.originShardId(),
+                            skewMs
+                        );
+                        return;
+                    }
+                    final var listener = this.ecBlobOpListener;
+                    if (listener != null) {
+                        final Executor offTick = this.offTickExecutor;
+                        if (offTick != null) {
+                            offTick.execute(() -> listener.accept(ecOp));
+                        } else {
+                            listener.accept(ecOp);
+                        }
+                    }
                 }
                 default -> {
                     this.malformedFramesRejected.incrementAndGet();
@@ -1771,10 +2045,26 @@ public final class GoldLeafShardEngine implements
             return 0;
         }
         final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        this.lastLocalMsptMean = Math.max(0, msptMeanMicros) / 1_000.0D;
+        this.lastLocalActivePlayers = Math.max(0, activePlayers);
         final String mcHost = (this.config.mcAdvertiseHost != null && !this.config.mcAdvertiseHost.isBlank())
             ? this.config.mcAdvertiseHost
             : this.config.bindHost;
-        final int mcPort = this.config.mcAdvertisePort > 0 ? this.config.mcAdvertisePort : 25_565;
+        final int mcPort;
+        if (this.config.mcAdvertisePort > 0) {
+            mcPort = this.config.mcAdvertisePort;
+        } else {
+            final net.minecraft.server.MinecraftServer liveServer = net.minecraft.server.MinecraftServer.getServer();
+            if (liveServer != null) {
+                final int livePort = liveServer.getPort();
+                if (livePort <= 0) {
+                    return 0;
+                }
+                mcPort = livePort;
+            } else {
+                mcPort = 25_565;
+            }
+        }
         final String lshdHost = (this.config.lshdAdvertiseHost != null && !this.config.lshdAdvertiseHost.isBlank())
             ? this.config.lshdAdvertiseHost
             : this.config.bindHost;
@@ -1784,6 +2074,8 @@ public final class GoldLeafShardEngine implements
                 ? this.config.lshdAdvertisePort
                 : (boundPort > 0 ? boundPort : Math.max(1, this.config.bindPort));
             final int nodeFlags = this.draining.get() ? GoldLeafShardPeerTransport.NODE_FLAG_DRAINING : 0;
+            final long nowMs = this.clockMs.getAsLong();
+            final long frameSeq = this.heartbeatFrameSeq.updateAndGet(prev -> Math.max(prev + 1L, nowMs));
             final var hb = new GoldLeafShardPeerTransport.ShardHeartbeatLoad(
                 this.leaseTable.localNodeId(),
                 this.config.localeGroup != null && !this.config.localeGroup.isBlank()
@@ -1794,24 +2086,28 @@ public final class GoldLeafShardEngine implements
                 lshdHost,
                 lshdPort,
                 this.membershipEpoch.get(),
-                this.heartbeatFrameSeq.getAndIncrement(),
+                frameSeq,
                 Math.max(0, msptMeanMicros),
                 Math.max(0, msptP95Micros),
                 Math.max(0, activePlayers),
                 this.leaseTable.listLocalLeases().size(),
                 Math.max(0L, nvmeFreeMb),
-                1_000,
+                this.resolveLocalCapacityWeightMilli(Math.max(0L, nvmeFreeMb)),
                 Math.max(1, placement.softPlayerCap),
                 Math.max(1, (int) Math.round(placement.msptSoftCeiling * 1_000.0D)),
                 nodeFlags,
-                this.clockMs.getAsLong()
+                nowMs
             );
             final byte[] frame = GoldLeafShardPeerTransport.encodeShardHeartbeatLoad(hb, this.config.clusterSecret);
             int sent = this.transport.broadcastFrame(frame);
             if (this.config.join != null && !this.config.join.isEmpty()) {
+                final java.util.Set<java.net.InetSocketAddress> sentSeeds = new java.util.HashSet<>();
                 for (final String seed : this.config.join) {
                     final java.net.InetSocketAddress seedAddr = parseHostPortSilent(seed);
-                    if (seedAddr != null && this.transport.sendFrameToAddress(seedAddr, frame)) {
+                    if (seedAddr != null
+                        && !this.transport.hasPeerAddress(seedAddr)
+                        && sentSeeds.add(seedAddr)
+                        && this.transport.sendFrameToAddress(seedAddr, frame)) {
                         sent++;
                     }
                 }
@@ -2395,7 +2691,7 @@ public final class GoldLeafShardEngine implements
         final long now = this.clockMs.getAsLong();
         for (final ActiveInboundTransfer inbound : this.inboundTransfers.values()) {
             if (inbound.sourceShardId.equals(sourceShardId) && !inbound.quiesceAckSent) {
-                inbound.observedPlayerSnapshots++;
+                inbound.observedPlayerSnapshots.incrementAndGet();
                 if (inbound.quiesceFlushReceived) {
                     maybeCompleteInboundQuiesceAck(inbound, now);
                 }
@@ -2404,7 +2700,7 @@ public final class GoldLeafShardEngine implements
     }
 
     private void maybeCompleteInboundQuiesceAck(final ActiveInboundTransfer inbound, final long now) {
-        if (inbound.quiesceAckSent || inbound.observedPlayerSnapshots < inbound.expectedPlayerCount) {
+        if (inbound.quiesceAckSent || inbound.observedPlayerSnapshots.get() < inbound.expectedPlayerCount) {
             return;
         }
         inbound.quiesceAckSent = true;
@@ -3007,6 +3303,245 @@ public final class GoldLeafShardEngine implements
         return initiated;
     }
 
+    /**
+     * Returns any locally held leases that belong to another shard's configured
+     * {@code static-territories} once that primary shard has recovered and is healthy/non-draining,
+     * using {@code 0x20} Pre-Warm Atomic Cutover ({@code goldleaf-ADR-036} §3.2/§3.6, {@code S-005}).
+     */
+    public int evaluateStaticTerritoryFailback(final @Nullable ResidentPlayersProvider playersProvider) {
+        if (this.closed.get() || this.draining.get()) {
+            return 0;
+        }
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        if (placement.staticTerritories == null || placement.staticTerritories.isEmpty()) {
+            return 0;
+        }
+        final String localId = this.leaseTable.localNodeId();
+        final long now = this.clockMs.getAsLong();
+        final int shift = effectiveRegionChunkShift();
+        final long heartbeatTimeoutMs = Math.max(
+            2_000L,
+            (long) Math.max(1, placement.heartbeatMissThreshold) * Math.max(200L, placement.heartbeatIntervalMs)
+        );
+        int initiated = 0;
+        for (final GoldLeafShardLeaseTable.RegionLeaseRecord lease : this.leaseTable.listLocalLeases()) {
+            final int rx = (lease.sectionX() << shift) >> 5;
+            final int rz = (lease.sectionZ() << shift) >> 5;
+            String homePrimary = null;
+            for (final GoldLeafConfig.Sharding.Placement.StaticTerritory territory : placement.staticTerritories) {
+                if (territory != null
+                    && territory.world != null
+                    && territory.world.equals(lease.worldName())
+                    && territory.primaryShard != null
+                    && !territory.primaryShard.isBlank()
+                    && rx >= Math.min(territory.minRegionX, territory.maxRegionX)
+                    && rx <= Math.max(territory.minRegionX, territory.maxRegionX)
+                    && rz >= Math.min(territory.minRegionZ, territory.maxRegionZ)
+                    && rz <= Math.max(territory.minRegionZ, territory.maxRegionZ)) {
+                    homePrimary = territory.primaryShard;
+                    break;
+                }
+            }
+            if (homePrimary == null || localId.equals(homePrimary)) {
+                continue;
+            }
+            final PeerShardHealth hb = this.peerHeartbeats.get(homePrimary);
+            if (hb == null || (now - hb.receivedAtMs()) > heartbeatTimeoutMs || hb.heartbeat().isDraining()) {
+                continue;
+            }
+            final GoldLeafShardPeerTransport.ShardMemberRecord member = this.knownShardMembers.get(homePrimary);
+            if (member != null && member.state() == GoldLeafShardPeerTransport.MEMBER_STATE_SUSPECT) {
+                continue;
+            }
+            if (this.startPreWarmLeaseTransfer(
+                lease.worldName(),
+                lease.sectionX(),
+                lease.sectionZ(),
+                homePrimary,
+                playersProvider
+            ) != null) {
+                initiated++;
+            }
+        }
+        return initiated;
+    }
+
+    /**
+     * Evaluates perimeter-penalized dynamic load rebalancing ({@code goldleaf-ADR-036} §3.1.2)
+     * using the most recently broadcast local MSPT and player count ({@code S-005}).
+     */
+    public @Nullable UUID evaluateLoadRebalancing(final @Nullable ResidentPlayersProvider playersProvider) {
+        return this.evaluateLoadRebalancing(this.lastLocalMsptMean, this.lastLocalActivePlayers, playersProvider);
+    }
+
+    /**
+     * Evaluates {@code Cost = alpha * LoadImbalance + beta * SeamPerimeter} over locally owned
+     * boundary sections and initiates a {@code 0x20} Pre-Warm Atomic Cutover (including
+     * {@code 0x19}/{@code 0x1A} {@code .lca} delta sync) when all {@code goldleaf-ADR-036} §3.1.2
+     * anti-thrash guards pass ({@code S-004}, {@code S-005}).
+     */
+    public @Nullable UUID evaluateLoadRebalancing(
+        final double localMsptMean,
+        final int localActivePlayers,
+        final @Nullable ResidentPlayersProvider playersProvider
+    ) {
+        if (this.closed.get() || this.draining.get()) {
+            return null;
+        }
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        if (!placement.rebalanceEnabled) {
+            return null;
+        }
+        if (!Double.isFinite(localMsptMean) || localMsptMean < 0.0D) {
+            return null;
+        }
+        final long now = this.clockMs.getAsLong();
+        final String localId = this.leaseTable.localNodeId();
+        final long heartbeatTimeoutMs = Math.max(
+            2_000L,
+            (long) Math.max(1, placement.heartbeatMissThreshold) * Math.max(200L, placement.heartbeatIntervalMs)
+        );
+        final long holdWindowMs = Math.max(1L, placement.rebalanceHoldSec) * 1_000L;
+        final long cooldownWindowMs = Math.max(1L, placement.rebalanceCooldownSec) * 1_000L;
+        final long handoffDeferMs = Math.max(5_000L, this.config.handoffCooldownMs);
+
+        final Map<String, ShardPlacementPolicy.ShardLoadSnapshot> eligiblePeerLoads = new java.util.LinkedHashMap<>();
+        final Set<String> activePeerIds = new java.util.HashSet<>();
+        for (final var entry : this.peerHeartbeats.entrySet()) {
+            final String peerId = entry.getKey();
+            final PeerShardHealth health = entry.getValue();
+            if (localId.equals(peerId) || health == null) {
+                continue;
+            }
+            if ((now - health.receivedAtMs()) > heartbeatTimeoutMs || health.heartbeat().isDraining()) {
+                this.rebalanceImbalanceSinceMs.remove(peerId);
+                continue;
+            }
+            final GoldLeafShardPeerTransport.ShardMemberRecord member = this.knownShardMembers.get(peerId);
+            if (member != null && member.state() == GoldLeafShardPeerTransport.MEMBER_STATE_SUSPECT) {
+                this.rebalanceImbalanceSinceMs.remove(peerId);
+                continue;
+            }
+            activePeerIds.add(peerId);
+            final double peerMspt = health.heartbeat().msptMeanMicros() / 1_000.0D;
+            final double msptDelta = localMsptMean - peerMspt;
+            if (msptDelta >= placement.rebalanceMsptDelta) {
+                final long since = this.rebalanceImbalanceSinceMs.computeIfAbsent(peerId, ignored -> now);
+                if ((now - since) >= holdWindowMs) {
+                    eligiblePeerLoads.put(
+                        peerId,
+                        new ShardPlacementPolicy.ShardLoadSnapshot(
+                            peerId, peerMspt, health.heartbeat().activePlayers(), true
+                        )
+                    );
+                }
+            } else {
+                this.rebalanceImbalanceSinceMs.remove(peerId);
+            }
+        }
+        this.rebalanceImbalanceSinceMs.keySet().removeIf(id -> !activePeerIds.contains(id));
+        if (eligiblePeerLoads.isEmpty()) {
+            return null;
+        }
+
+        final Set<GoldLeafShardLeaseTable.SectionKey> blocked = new java.util.HashSet<>(this.staticallyPinnedSections);
+        final int shift = effectiveRegionChunkShift();
+        final List<RegionShardFence.RegionLeaseRecord> localLeases = this.leaseTable.listLocalLeases();
+        for (final RegionShardFence.RegionLeaseRecord lease : localLeases) {
+            final GoldLeafShardLeaseTable.SectionKey key =
+                new GoldLeafShardLeaseTable.SectionKey(lease.worldName(), lease.sectionX(), lease.sectionZ());
+            if (isSectionInStaticTerritories(placement, lease.worldName(), lease.sectionX(), lease.sectionZ(), shift)) {
+                blocked.add(key);
+                continue;
+            }
+            final Long lastRebalance = this.sectionLastRebalanceMs.get(key);
+            if (lastRebalance != null && (now - lastRebalance) < cooldownWindowMs) {
+                blocked.add(key);
+                continue;
+            }
+            final Long lastCombat = this.sectionLastCombatMs.get(key);
+            if (lastCombat != null && (now - lastCombat) < placement.localeMigrationCombatFreezeMs) {
+                blocked.add(key);
+                continue;
+            }
+            final Long lastHandoff = this.sectionLastHandoffMs.get(key);
+            if (lastHandoff != null && (now - lastHandoff) < handoffDeferMs) {
+                blocked.add(key);
+            }
+        }
+        for (final ActiveOutboundTransfer transfer : this.outboundTransfers.values()) {
+            blocked.add(new GoldLeafShardLeaseTable.SectionKey(
+                transfer.worldId, transfer.sectionX, transfer.sectionZ
+            ));
+        }
+
+        final java.util.Optional<ShardPlacementPolicy.RebalanceCandidate> candidateOpt =
+            ShardPlacementPolicy.selectRebalanceCandidate(
+                localId,
+                localMsptMean,
+                Math.max(0, localActivePlayers),
+                this.leaseTable.listActiveLeases(),
+                eligiblePeerLoads,
+                placement.rebalanceMsptDelta,
+                placement.seamPerimeterWeight,
+                blocked
+            );
+        if (candidateOpt.isEmpty()) {
+            return null;
+        }
+        final ShardPlacementPolicy.RebalanceCandidate candidate = candidateOpt.get();
+        final @Nullable UUID transferId = this.startPreWarmLeaseTransfer(
+            candidate.worldId(),
+            candidate.sectionX(),
+            candidate.sectionZ(),
+            candidate.targetShardId(),
+            playersProvider
+        );
+        if (transferId != null) {
+            this.sectionLastRebalanceMs.put(
+                new GoldLeafShardLeaseTable.SectionKey(candidate.worldId(), candidate.sectionX(), candidate.sectionZ()),
+                now
+            );
+            this.rebalanceImbalanceSinceMs.remove(candidate.targetShardId());
+            this.loadRebalancesInitiated.increment();
+        }
+        return transferId;
+    }
+
+    private static boolean isSectionInStaticTerritories(
+        final GoldLeafConfig.Sharding.Placement placement,
+        final String worldId,
+        final int sectionX,
+        final int sectionZ,
+        final int shift
+    ) {
+        if (placement.staticTerritories == null || placement.staticTerritories.isEmpty()) {
+            return false;
+        }
+        final int rx = (sectionX << shift) >> 5;
+        final int rz = (sectionZ << shift) >> 5;
+        for (final GoldLeafConfig.Sharding.Placement.StaticTerritory territory : placement.staticTerritories) {
+            if (territory != null
+                && territory.world != null
+                && territory.world.equals(worldId)
+                && rx >= Math.min(territory.minRegionX, territory.maxRegionX)
+                && rx <= Math.max(territory.minRegionX, territory.maxRegionX)
+                && rz >= Math.min(territory.minRegionZ, territory.maxRegionZ)
+                && rz <= Math.max(territory.minRegionZ, territory.maxRegionZ)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public long loadRebalancesInitiated() {
+        return this.loadRebalancesInitiated.sum();
+    }
+
+    public boolean isRebalanceEnabled() {
+        return effectivePlacement().rebalanceEnabled;
+    }
+
     private @Nullable String selectHealthyPeerForLocale(final String requiredLocale) {
         final String localId = this.leaseTable.localNodeId();
         String bestShard = null;
@@ -3038,6 +3573,856 @@ public final class GoldLeafShardEngine implements
             }
         }
         return bestShard;
+    }
+
+    // =========================================================================
+    // Native .lca ShardPlacementPolicy, RAID-1 Mirroring & Crash Failover (ADR-036 §3.4-§3.6)
+    // =========================================================================
+
+    public int localCapacityWeightMilli() {
+        return this.resolveLocalCapacityWeightMilli(0L);
+    }
+
+    public long backupRegionsSynced() {
+        return this.backupRegionsSynced.sum();
+    }
+
+    public long crashFailoverPromotions() {
+        return this.crashFailoverPromotions.sum();
+    }
+
+    /**
+     * Returns {@code true} iff this shard is an active {@code 0x1E} crowd-offload member for any
+     * section in {@code (worldId, regionX, regionZ)} ({@code goldleaf-ADR-036} §3.4.1 condition 3).
+     */
+    public boolean isActiveOffloadMemberForRegion(
+        final String worldId,
+        final int regionX,
+        final int regionZ
+    ) {
+        return this.crowdOffloadCoordinator.isActiveOffloadMemberForRegion(
+            worldId,
+            regionX,
+            regionZ,
+            this.leaseTable.localNodeId(),
+            effectiveRegionChunkShift(),
+            this.clockMs.getAsLong()
+        );
+    }
+
+    public long crowdOffloadSyncsReceived() {
+        return this.crowdOffloadSyncsReceived.sum();
+    }
+
+    public long crowdOffloadSyncsRejected() {
+        return this.crowdOffloadSyncsRejected.sum();
+    }
+
+    public long starAggregatedKinematicsRelayed() {
+        return this.starAggregatedKinematicsRelayed.sum();
+    }
+
+    private GoldLeafConfig.Sharding.CrowdOffload effectiveCrowdOffload() {
+        return this.config.crowdOffload != null ? this.config.crowdOffload : new GoldLeafConfig.Sharding.CrowdOffload();
+    }
+
+    private void handleInboundCrowdOffloadSync(final GoldLeafShardPeerTransport.CrowdOffloadSync sync) {
+        final long now = this.clockMs.getAsLong();
+        final long skew = Math.abs(now - sync.timestampMillis());
+        if (this.config.clockSkewMaxMs > 0L && skew > this.config.clockSkewMaxMs) {
+            this.crowdOffloadSyncsRejected.increment();
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Rejected 0x1E crowd-offload sync for {}({},{}) due to clock skew {} ms",
+                sync.worldId(), sync.sectionX(), sync.sectionZ(), skew
+            );
+            return;
+        }
+        final GoldLeafShardLeaseTable.RegionLeaseRecord activeLease =
+            this.leaseTable.getActiveLease(sync.worldId(), sync.sectionX(), sync.sectionZ());
+        if (activeLease == null
+            || !activeLease.ownerShardId().equals(sync.primaryShardId())
+            || activeLease.leaseEpoch() != sync.leaseEpoch()) {
+            this.crowdOffloadSyncsRejected.increment();
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Rejected 0x1E crowd-offload sync for {}({},{}): primary/epoch mismatch (got {}@{})",
+                sync.worldId(), sync.sectionX(), sync.sectionZ(), sync.primaryShardId(), sync.leaseEpoch()
+            );
+            return;
+        }
+        if (!this.crowdOffloadCoordinator.applyRoster(sync, activeLease.leaseEpoch(), now)) {
+            this.crowdOffloadSyncsRejected.increment();
+            return;
+        }
+        this.crowdOffloadSyncsReceived.increment();
+        final String localId = this.leaseTable.localNodeId();
+        if (sync.offloadShardIds().contains(localId) && !localId.equals(sync.primaryShardId())) {
+            final int shift = effectiveRegionChunkShift();
+            final int rx = (sync.sectionX() << shift) >> 5;
+            final int rz = (sync.sectionZ() << shift) >> 5;
+            if (!this.isSubscribedToRegion(sync.worldId(), rx, rz)) {
+                this.subscribeToRegion(
+                    sync.worldId(),
+                    rx,
+                    rz,
+                    sync.primaryShardId(),
+                    DEFAULT_REGION_SUBSCRIPTION_TTL_MS
+                );
+            }
+        }
+        final var listener = this.crowdOffloadListener;
+        if (listener != null) {
+            listener.accept(sync);
+        }
+    }
+
+    private void handleInboundQuantizedKinematicsV11(
+        final GoldLeafShardPeerTransport.QuantizedKinematicBatchV11 batch
+    ) {
+        final long now = this.clockMs.getAsLong();
+        final Map<Integer, UUID> slotToUuid = new HashMap<>(batch.identities().size() * 2 + 1);
+        for (final GoldLeafShardPeerTransport.KinematicIdentityEntry id : batch.identities()) {
+            slotToUuid.put(id.playerSlotId(), id.playerId());
+        }
+        for (final GoldLeafShardPeerTransport.QuantizedKinematic24B sample : batch.samples()) {
+            final UUID playerId = slotToUuid.get(sample.playerSlotId());
+            if (playerId == null) {
+                continue;
+            }
+            if (sample.isSetbackPurge()) {
+                this.crowdOffloadCoordinator.purgeHitboxHistory(playerId);
+            } else {
+                this.crowdOffloadCoordinator.recordRemoteHitboxSample(
+                    playerId,
+                    batch.worldId(),
+                    sample.toWorldX(batch.regionOriginX()),
+                    sample.toWorldY(),
+                    sample.toWorldZ(batch.regionOriginZ()),
+                    now
+                );
+            }
+        }
+        final var listener = this.quantizedKinematicsListener;
+        if (listener != null) {
+            listener.accept(batch);
+        }
+        // STAR_AGGREGATOR relay: if this shard is the primary for an active crowd-offload roster
+        // in this region and the batch arrived DIRECT_QUANTIZED from an offload shard, fan out
+        // a single STAR_AGGREGATED frame to the other offload shards (§3.3.3).
+        if (batch.subMode() == GoldLeafShardPeerTransport.KINEMATIC_SUBMODE_DIRECT_QUANTIZED) {
+            relayStarAggregatedKinematicsIfPrimary(batch, now);
+        }
+    }
+
+    private void relayStarAggregatedKinematicsIfPrimary(
+        final GoldLeafShardPeerTransport.QuantizedKinematicBatchV11 inbound,
+        final long nowMs
+    ) {
+        final String localId = this.leaseTable.localNodeId();
+        final int shift = effectiveRegionChunkShift();
+        final Set<String> relayTargets = new java.util.LinkedHashSet<>();
+        for (final GoldLeafShardPeerTransport.CrowdOffloadSync roster : this.crowdOffloadCoordinator.listActiveRosters(nowMs)) {
+            if (!inbound.worldId().equals(roster.worldId())
+                || !localId.equals(roster.primaryShardId())
+                || roster.topologyMode() != GoldLeafShardPeerTransport.TOPOLOGY_STAR_AGGREGATOR) {
+                continue;
+            }
+            final int rx = (roster.sectionX() << shift) >> 5;
+            final int rz = (roster.sectionZ() << shift) >> 5;
+            if (rx != inbound.regionOriginX() || rz != inbound.regionOriginZ()) {
+                continue;
+            }
+            if (!roster.offloadShardIds().contains(inbound.originShardId())) {
+                continue;
+            }
+            for (final String offloadId : roster.offloadShardIds()) {
+                if (!offloadId.equals(inbound.originShardId()) && !offloadId.equals(localId)) {
+                    relayTargets.add(offloadId);
+                }
+            }
+        }
+        if (relayTargets.isEmpty()) {
+            return;
+        }
+        final var aggregated = new GoldLeafShardPeerTransport.QuantizedKinematicBatchV11(
+            localId,
+            inbound.worldId(),
+            GoldLeafShardPeerTransport.KINEMATIC_SUBMODE_STAR_AGGREGATED,
+            inbound.tickSeq(),
+            inbound.regionOriginX(),
+            inbound.regionOriginZ(),
+            inbound.identities(),
+            inbound.samples()
+        );
+        try {
+            final byte[] encoded = GoldLeafShardPeerTransport.encodeQuantizedKinematicBatchV11(aggregated);
+            for (final String target : relayTargets) {
+                if (this.transport.sendFrame(target, encoded)) {
+                    this.starAggregatedKinematicsRelayed.increment();
+                }
+            }
+        } catch (final IOException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] Failed to relay STAR_AGGREGATED 0x1C v1.1 batch: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * Evaluates sustained-pressure scale-up and cooldown scale-down hysteresis for a locally owned
+     * section and broadcasts an authenticated {@code 0x1E} {@code FRAME_CROWD_OFFLOAD_SYNC} frame
+     * on roster changes ({@code goldleaf-ADR-036} §3.3.2, {@code S-004}, {@code S-005}).
+     *
+     * @return the updated {@code 0x1E} roster if broadcast, or {@code null} if no change
+     */
+    public GoldLeafShardPeerTransport.@Nullable CrowdOffloadSync evaluateCrowdOffloadForSection(
+        final String worldId,
+        final int sectionX,
+        final int sectionZ,
+        final int combinedPlayers,
+        final double primaryMspt
+    ) {
+        if (this.closed.get() || this.draining.get()) {
+            return null;
+        }
+        final GoldLeafConfig.Sharding.CrowdOffload co = effectiveCrowdOffload();
+        if (!co.enabled) {
+            return null;
+        }
+        final GoldLeafShardLeaseTable.RegionLeaseRecord lease =
+            this.leaseTable.getActiveLease(worldId, sectionX, sectionZ);
+        final String localId = this.leaseTable.localNodeId();
+        if (lease == null || !localId.equals(lease.ownerShardId())) {
+            return null;
+        }
+        final long now = this.clockMs.getAsLong();
+        final GoldLeafShardPeerTransport.CrowdOffloadSync current =
+            this.crowdOffloadCoordinator.getActiveRoster(worldId, sectionX, sectionZ, now);
+        final List<String> currentOffloads = current != null ? current.offloadShardIds() : List.of();
+        final CrowdOffloadCoordinator.HysteresisAction action = this.crowdOffloadCoordinator.evaluateSectionHysteresis(
+            new CrowdOffloadCoordinator.SectionCoordKey(worldId, sectionX, sectionZ),
+            combinedPlayers,
+            primaryMspt,
+            currentOffloads.size(),
+            co.maxOffloadShardsPerSection,
+            co.playerThreshold,
+            co.releaseThreshold,
+            co.msptThreshold,
+            co.holdSec * 1_000L,
+            co.cooldownSec * 1_000L,
+            now
+        );
+        if (action == CrowdOffloadCoordinator.HysteresisAction.NONE) {
+            return null;
+        }
+
+        final List<String> updatedOffloads = new ArrayList<>(currentOffloads);
+        if (action == CrowdOffloadCoordinator.HysteresisAction.SCALE_UP) {
+            final int shift = effectiveRegionChunkShift();
+            final int rx = (sectionX << shift) >> 5;
+            final int rz = (sectionZ << shift) >> 5;
+            final Set<String> adjacentNeighbors = collectAdjacentNeighborShardsForRegion(worldId, rx, rz, localId);
+            final List<String> designatedBackups = selectBackupShardsForRegion(worldId, rx, rz);
+            final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+            final List<CrowdOffloadCoordinator.OffloadCandidate> candidates = new ArrayList<>();
+            for (final ShardPlacementPolicy.ShardCandidate sc : collectHealthyPlacementCandidates()) {
+                if (localId.equals(sc.shardId()) || updatedOffloads.contains(sc.shardId())) {
+                    continue;
+                }
+                final boolean unsat = sc.isUnsaturated(
+                    Math.max(1, placement.softPlayerCap),
+                    placement.msptSoftCeiling > 0.0D ? placement.msptSoftCeiling : 40.0D
+                );
+                final double loadScore = sc.msptMean() * 2.0D + sc.activePlayers() + (unsat ? 0.0D : 100.0D);
+                candidates.add(new CrowdOffloadCoordinator.OffloadCandidate(
+                    sc.shardId(),
+                    sc.localeGroup(),
+                    adjacentNeighbors.contains(sc.shardId()),
+                    designatedBackups.contains(sc.shardId()),
+                    unsat,
+                    loadScore,
+                    sc.capacityWeightMilli()
+                ));
+            }
+            final List<String> picked = CrowdOffloadCoordinator.selectOffloadCandidates(
+                normalizeLocaleGroup(this.config.localeGroup),
+                candidates,
+                co.samePopPreferred,
+                1
+            );
+            if (picked.isEmpty()) {
+                return null;
+            }
+            updatedOffloads.add(picked.get(0));
+        } else {
+            if (updatedOffloads.isEmpty()) {
+                return null;
+            }
+            updatedOffloads.remove(updatedOffloads.size() - 1);
+        }
+
+        final int topologyMode = "LAN_MULTICAST".equalsIgnoreCase(co.kinematicsTopology)
+            ? GoldLeafShardPeerTransport.TOPOLOGY_LAN_MULTICAST
+            : GoldLeafShardPeerTransport.TOPOLOGY_STAR_AGGREGATOR;
+        final long expiresAt = lease.expiresAtMillis() > now ? lease.expiresAtMillis() : (now + Math.max(10_000L, this.config.leaseTtlMs));
+        final var sync = new GoldLeafShardPeerTransport.CrowdOffloadSync(
+            worldId,
+            sectionX,
+            sectionZ,
+            localId,
+            lease.leaseEpoch(),
+            Math.max(1, co.playerThreshold),
+            expiresAt,
+            updatedOffloads,
+            topologyMode,
+            topologyMode == GoldLeafShardPeerTransport.TOPOLOGY_LAN_MULTICAST ? co.multicastGroup : "",
+            topologyMode == GoldLeafShardPeerTransport.TOPOLOGY_LAN_MULTICAST ? co.multicastPort : 0,
+            now
+        );
+        this.crowdOffloadCoordinator.applyRoster(sync, lease.leaseEpoch(), now);
+        broadcastCrowdOffloadSync(sync);
+        return sync;
+    }
+
+    public int broadcastCrowdOffloadSync(final GoldLeafShardPeerTransport.CrowdOffloadSync sync) {
+        if (this.closed.get() || sync == null) {
+            return 0;
+        }
+        try {
+            final byte[] encoded = GoldLeafShardPeerTransport.encodeCrowdOffloadSync(sync, this.config.clusterSecret);
+            int sent = this.transport.broadcastFrame(encoded);
+            for (final GoldLeafShardPeerTransport.ProxyMemberRecord proxy : this.knownProxyMembers.values()) {
+                if (proxy.state() != GoldLeafShardPeerTransport.MEMBER_STATE_SUSPECT) {
+                    if (this.transport.sendFrameToAddress(
+                        new java.net.InetSocketAddress(proxy.lshdHost(), proxy.lshdPort()),
+                        encoded
+                    )) {
+                        sent++;
+                    }
+                }
+            }
+            return sent;
+        } catch (final IOException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] Failed to broadcast 0x1E crowd-offload sync: {}", ex.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * Drains ready {@code 0x10} v1.1 coalesced world-delta batches (including immediate 4-byte
+     * causal micro-deltas) and broadcasts them to active region subscribers and offload shards
+     * ({@code goldleaf-ADR-036} §3.3.3, A.1.6).
+     */
+    public int flushCoalescedWorldDeltas(final long currentTick) {
+        if (this.closed.get()) {
+            return 0;
+        }
+        final GoldLeafConfig.Sharding.CrowdOffload co = effectiveCrowdOffload();
+        final List<GoldLeafShardPeerTransport.HaloVoxelBatchV11> ready =
+            this.crowdOffloadCoordinator.drainReadyCoalescedBatches(
+                currentTick,
+                co.worldDeltaCoalesceTicks,
+                co.lcaWireDictEnabled
+            );
+        int sentFrames = 0;
+        final long now = this.clockMs.getAsLong();
+        final int shift = effectiveRegionChunkShift();
+        for (final GoldLeafShardPeerTransport.HaloVoxelBatchV11 batch : ready) {
+            final int rx = CoordinateUtils.getChunkX(batch.regionId());
+            final int rz = CoordinateUtils.getChunkZ(batch.regionId());
+            final Set<String> targets = new java.util.LinkedHashSet<>(activeSubscribersForRegion(batch.worldId(), rx, rz));
+            targets.addAll(this.crowdOffloadCoordinator.collectActiveOffloadShardsForRegion(
+                batch.worldId(), rx, rz, shift, now
+            ));
+            targets.remove(this.leaseTable.localNodeId());
+            if (targets.isEmpty()) {
+                continue;
+            }
+            try {
+                final byte[] encoded = GoldLeafShardPeerTransport.encodeHaloVoxelBatchV11(batch);
+                for (final String target : targets) {
+                    if (this.transport.sendFrame(target, encoded)) {
+                        sentFrames++;
+                    }
+                }
+            } catch (final IOException ex) {
+                LOGGER.warn("[GoldLeaf-Shard S-004] Failed to encode/send 0x10 v1.1 coalesced batch: {}", ex.getMessage());
+            }
+        }
+        return sentFrames;
+    }
+
+    public int broadcastQuantizedKinematicsV11(
+        final GoldLeafShardPeerTransport.QuantizedKinematicBatchV11 batch,
+        final java.util.Collection<String> targetShardIds
+    ) {
+        if (this.closed.get() || batch == null || targetShardIds == null || targetShardIds.isEmpty()) {
+            return 0;
+        }
+        try {
+            final byte[] encoded = GoldLeafShardPeerTransport.encodeQuantizedKinematicBatchV11(batch);
+            int sent = 0;
+            for (final String target : targetShardIds) {
+                if (target != null && !target.equals(this.leaseTable.localNodeId()) && this.transport.sendFrame(target, encoded)) {
+                    sent++;
+                }
+            }
+            return sent;
+        } catch (final IOException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] Failed to encode/send 0x1C v1.1 quantized kinematics: {}", ex.getMessage());
+            return 0;
+        }
+    }
+
+    private int resolveLocalCapacityWeightMilli(final long nvmeFreeMb) {
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        if (placement.capacityWeight > 0.0D) {
+            return ShardPlacementPolicy.clampWeightMilli((int) Math.round(placement.capacityWeight * 1_000.0D));
+        }
+        final long now = this.clockMs.getAsLong();
+        if (this.lastAutoWeightComputeMs == Long.MIN_VALUE || (now - this.lastAutoWeightComputeMs) >= 60_000L) {
+            final int computed = ShardPlacementPolicy.computeAutoCapacityWeightMilli(
+                Runtime.getRuntime().availableProcessors(),
+                Runtime.getRuntime().maxMemory(),
+                nvmeFreeMb
+            );
+            this.cachedAutoCapacityWeightMilli = computed;
+            this.lastAutoWeightComputeMs = now;
+        }
+        return this.cachedAutoCapacityWeightMilli;
+    }
+
+    /**
+     * Collects all currently healthy (non-draining, non-suspect, fresh-heartbeat) shard candidates
+     * including the local shard for deterministic {@link ShardPlacementPolicy} evaluation.
+     */
+    public List<ShardPlacementPolicy.ShardCandidate> collectHealthyPlacementCandidates() {
+        final long now = this.clockMs.getAsLong();
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        final long maxAgeMs = Math.max(1L, placement.heartbeatIntervalMs) * Math.max(1, placement.heartbeatMissThreshold);
+        final String localId = this.leaseTable.localNodeId();
+        final Map<String, ShardPlacementPolicy.ShardCandidate> byId = new java.util.LinkedHashMap<>();
+
+        if (!this.draining.get()) {
+            byId.put(
+                localId,
+                new ShardPlacementPolicy.ShardCandidate(
+                    localId,
+                    normalizeLocaleGroup(this.config.localeGroup),
+                    this.resolveLocalCapacityWeightMilli(0L),
+                    0,
+                    0.0D,
+                    true
+                )
+            );
+        }
+
+        for (final var entry : this.peerHeartbeats.entrySet()) {
+            final String peerId = entry.getKey();
+            if (localId.equals(peerId)) {
+                continue;
+            }
+            final PeerShardHealth health = entry.getValue();
+            if (health.heartbeat().isDraining() || (now - health.receivedAtMs()) > maxAgeMs) {
+                continue;
+            }
+            final GoldLeafShardPeerTransport.ShardMemberRecord member = this.knownShardMembers.get(peerId);
+            if (member != null && member.state() == GoldLeafShardPeerTransport.MEMBER_STATE_SUSPECT) {
+                continue;
+            }
+            final GoldLeafShardPeerTransport.ShardHeartbeatLoad hb = health.heartbeat();
+            byId.put(
+                peerId,
+                new ShardPlacementPolicy.ShardCandidate(
+                    peerId,
+                    hb.localeGroup(),
+                    hb.capacityWeightMilli(),
+                    hb.activePlayers(),
+                    hb.msptMeanMicros() / 1_000.0D,
+                    true
+                )
+            );
+        }
+
+        for (final var entry : this.knownShardMembers.entrySet()) {
+            final String peerId = entry.getKey();
+            if (localId.equals(peerId) || byId.containsKey(peerId)) {
+                continue;
+            }
+            final GoldLeafShardPeerTransport.ShardMemberRecord member = entry.getValue();
+            if (member.state() != GoldLeafShardPeerTransport.MEMBER_STATE_ACTIVE) {
+                continue;
+            }
+            final PeerShardHealth health = this.peerHeartbeats.get(peerId);
+            if (health != null && (health.heartbeat().isDraining() || (now - health.receivedAtMs()) > maxAgeMs)) {
+                continue;
+            }
+            byId.put(
+                peerId,
+                new ShardPlacementPolicy.ShardCandidate(
+                    peerId,
+                    member.localeGroup(),
+                    member.capacityWeightMilli(),
+                    0,
+                    0.0D,
+                    true
+                )
+            );
+        }
+
+        for (final String peerId : this.transport.peerIds()) {
+            if (localId.equals(peerId) || byId.containsKey(peerId)) {
+                continue;
+            }
+            if (this.knownProxyMembers.containsKey(peerId)) {
+                continue;
+            }
+            final GoldLeafShardPeerTransport.ShardMemberRecord member = this.knownShardMembers.get(peerId);
+            if (member != null && member.state() != GoldLeafShardPeerTransport.MEMBER_STATE_ACTIVE) {
+                continue;
+            }
+            final PeerShardHealth health = this.peerHeartbeats.get(peerId);
+            if (health != null && (health.heartbeat().isDraining() || (now - health.receivedAtMs()) > maxAgeMs)) {
+                continue;
+            }
+            byId.put(
+                peerId,
+                new ShardPlacementPolicy.ShardCandidate(
+                    peerId,
+                    "global",
+                    ShardPlacementPolicy.DEFAULT_CAPACITY_WEIGHT_MILLI,
+                    0,
+                    0.0D,
+                    true
+                )
+            );
+        }
+
+        return List.copyOf(byId.values());
+    }
+
+    /**
+     * Resolves primary ownership for an unleased region using {@link ShardPlacementPolicy}
+     * {@code A.3.2} (static territory -> existing lease -> coarse-grid {@code 4x4} super-region E-HRW).
+     */
+    public @Nullable String selectPrimaryForUnleasedRegion(
+        final String worldId,
+        final int regionX,
+        final int regionZ,
+        final @Nullable String requestingLocaleGroup
+    ) {
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        final String existingOwner = resolveActivePrimaryOwnerForRegion(worldId, regionX, regionZ);
+        final List<ShardPlacementPolicy.StaticTerritory> territories = toPolicyStaticTerritories(placement);
+        return ShardPlacementPolicy.selectPrimaryForRegion(
+            worldId,
+            regionX,
+            regionZ,
+            requestingLocaleGroup,
+            existingOwner,
+            this.collectHealthyPlacementCandidates(),
+            territories,
+            Math.max(1, placement.softPlayerCap),
+            placement.msptSoftCeiling > 0.0D ? placement.msptSoftCeiling : 40.0D
+        );
+    }
+
+    /**
+     * Selects the designated RAID-1 backup shards for {@code (worldId, regionX, regionZ)} using
+     * live leases and healthy cluster candidates ({@code goldleaf-ADR-036} §3.4–§3.5).
+     */
+    public List<String> selectBackupShardsForRegion(
+        final String worldId,
+        final int regionX,
+        final int regionZ
+    ) {
+        if (worldId == null || worldId.isBlank()) {
+            return List.of();
+        }
+        final String primaryShardId = resolveActivePrimaryOwnerForRegion(worldId, regionX, regionZ);
+        if (primaryShardId == null) {
+            return List.of();
+        }
+        return selectBackupShardsForRegionWithPrimary(
+            worldId, regionX, regionZ, primaryShardId, this.collectHealthyPlacementCandidates()
+        );
+    }
+
+    /**
+     * Returns {@code true} iff {@code candidateShardId} is a designated RAID-1 backup mirror for
+     * {@code (worldId, regionX, regionZ)} ({@code goldleaf-ADR-036} §3.4.1 condition 4).
+     */
+    public boolean isDesignatedBackupForRegion(
+        final String worldId,
+        final int regionX,
+        final int regionZ,
+        final String candidateShardId
+    ) {
+        if (candidateShardId == null || candidateShardId.isBlank()) {
+            return false;
+        }
+        return this.selectBackupShardsForRegion(worldId, regionX, regionZ).contains(candidateShardId);
+    }
+
+    private List<String> selectBackupShardsForRegionWithPrimary(
+        final String worldId,
+        final int regionX,
+        final int regionZ,
+        final String primaryShardId,
+        final List<ShardPlacementPolicy.ShardCandidate> healthyCandidates
+    ) {
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        final Set<String> adjacentNeighbors = collectAdjacentNeighborShardsForRegion(
+            worldId, regionX, regionZ, primaryShardId
+        );
+        final Set<String> activeOffloads = this.crowdOffloadCoordinator.collectActiveOffloadShardsForRegion(
+            worldId, regionX, regionZ, effectiveRegionChunkShift(), this.clockMs.getAsLong()
+        );
+        return ShardPlacementPolicy.selectBackupShards(
+            worldId,
+            regionX,
+            regionZ,
+            primaryShardId,
+            adjacentNeighbors,
+            activeOffloads,
+            healthyCandidates,
+            placement.replicationFactor,
+            placement.overlapAsReplica,
+            placement.offloadAsReplica,
+            ShardPlacementPolicy.PolicyMode.parse(placement.policy)
+        );
+    }
+
+    /**
+     * Off-tick RAID-1 mirror delta-sync sweep ({@code goldleaf-ADR-036} §3.5.2, {@code S-005}).
+     * For every remotely leased region where this shard is a designated RAID-1 backup, ensures an
+     * active {@code 0x18} subscription and issues a {@code 0x19} chunk-hash manifest sync request
+     * to the primary shard (never writing to {@code ColdRegionBlobStore}, {@code S-004}).
+     */
+    public int syncDesignatedBackupRegions(
+        final java.util.function.@Nullable Function<RegionCoordKey, Map<Integer, Long>> localHashesProvider
+    ) {
+        if (this.closed.get() || this.draining.get()) {
+            return 0;
+        }
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        if (placement.replicationFactor <= 1
+            || ShardPlacementPolicy.PolicyMode.parse(placement.policy) == ShardPlacementPolicy.PolicyMode.NONE) {
+            return 0;
+        }
+        final String localId = this.leaseTable.localNodeId();
+        final int sectionShift = effectiveRegionChunkShift();
+        final List<ShardPlacementPolicy.ShardCandidate> healthyCandidates = this.collectHealthyPlacementCandidates();
+        final Map<RegionCoordKey, String> remoteRegions = new java.util.LinkedHashMap<>();
+        for (final GoldLeafShardLeaseTable.RegionLeaseRecord lease : this.leaseTable.listActiveLeases()) {
+            if (localId.equals(lease.ownerShardId())) {
+                continue;
+            }
+            final int rx = (lease.sectionX() << sectionShift) >> 5;
+            final int rz = (lease.sectionZ() << sectionShift) >> 5;
+            remoteRegions.putIfAbsent(new RegionCoordKey(lease.worldName(), rx, rz), lease.ownerShardId());
+        }
+        int synced = 0;
+        for (final var entry : remoteRegions.entrySet()) {
+            final RegionCoordKey region = entry.getKey();
+            final String primaryShardId = entry.getValue();
+            final List<String> backups = selectBackupShardsForRegionWithPrimary(
+                region.worldId(), region.regionX(), region.regionZ(), primaryShardId, healthyCandidates
+            );
+            if (!backups.contains(localId)) {
+                continue;
+            }
+            if (!this.isSubscribedToRegion(region.worldId(), region.regionX(), region.regionZ())) {
+                this.subscribeToRegion(
+                    region.worldId(),
+                    region.regionX(),
+                    region.regionZ(),
+                    primaryShardId,
+                    DEFAULT_REGION_SUBSCRIPTION_TTL_MS
+                );
+            }
+            final Map<Integer, Long> hashes = localHashesProvider != null
+                ? localHashesProvider.apply(region)
+                : Map.of();
+            try {
+                if (this.requestRegionManifestDeltaSync(
+                    primaryShardId,
+                    region.worldId(),
+                    "region",
+                    region.regionX(),
+                    region.regionZ(),
+                    hashes != null ? hashes : Map.of()
+                )) {
+                    synced++;
+                    this.backupRegionsSynced.increment();
+                }
+            } catch (final IOException ex) {
+                LOGGER.warn(
+                    "[GoldLeaf-Shard S-004] Off-tick RAID-1 mirror 0x19 sync failed for {}({},{}) from {}: {}",
+                    region.worldId(),
+                    region.regionX(),
+                    region.regionZ(),
+                    primaryShardId,
+                    ex.getMessage()
+                );
+            }
+        }
+        return synced;
+    }
+
+    /**
+     * Evaluates expired leases of silent or {@code SUSPECT} peers and performs declustered
+     * {@code epoch + 1} crash takeover ({@code goldleaf-ADR-036} §3.6, {@code S-004}, {@code S-005}).
+     * Promotes <b>only</b> sections belonging to regions where this shard is the designated RAID-1
+     * backup so recovery load spreads {@code ~1/(N-1)} across survivors.
+     *
+     * @return number of expired sections promoted to this shard
+     */
+    public int evaluateCrashFailoverTakeovers() {
+        if (this.closed.get() || this.draining.get()) {
+            return 0;
+        }
+        final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
+        if (!placement.autoFailoverEnabled) {
+            return 0;
+        }
+        final long now = this.clockMs.getAsLong();
+        final long maxAgeMs = Math.max(1L, placement.heartbeatIntervalMs) * Math.max(1, placement.heartbeatMissThreshold);
+        final String localId = this.leaseTable.localNodeId();
+
+        final Set<String> failedPeers = new java.util.LinkedHashSet<>();
+        for (final var entry : this.peerHeartbeats.entrySet()) {
+            final String peerId = entry.getKey();
+            if (!localId.equals(peerId) && (now - entry.getValue().receivedAtMs()) > maxAgeMs) {
+                failedPeers.add(peerId);
+            }
+        }
+        for (final var entry : this.knownShardMembers.entrySet()) {
+            final String peerId = entry.getKey();
+            if (!localId.equals(peerId)
+                && entry.getValue().state() == GoldLeafShardPeerTransport.MEMBER_STATE_SUSPECT) {
+                failedPeers.add(peerId);
+            }
+        }
+        if (failedPeers.isEmpty()) {
+            return 0;
+        }
+
+        final List<ShardPlacementPolicy.ShardCandidate> healthySurvivors = this.collectHealthyPlacementCandidates();
+        if (healthySurvivors.isEmpty()) {
+            return 0;
+        }
+        final int sectionShift = effectiveRegionChunkShift();
+        int promoted = 0;
+
+        for (final String failedPeer : failedPeers) {
+            final List<GoldLeafShardLeaseTable.RegionLeaseRecord> expired =
+                this.leaseTable.listExpiredLeasesForOwner(failedPeer);
+            if (expired.isEmpty()) {
+                continue;
+            }
+            final Map<RegionCoordKey, List<GoldLeafShardLeaseTable.RegionLeaseRecord>> byRegion =
+                new java.util.LinkedHashMap<>();
+            for (final GoldLeafShardLeaseTable.RegionLeaseRecord lease : expired) {
+                final int rx = (lease.sectionX() << sectionShift) >> 5;
+                final int rz = (lease.sectionZ() << sectionShift) >> 5;
+                byRegion.computeIfAbsent(new RegionCoordKey(lease.worldName(), rx, rz), ignored -> new ArrayList<>())
+                    .add(lease);
+            }
+            for (final var entry : byRegion.entrySet()) {
+                final RegionCoordKey region = entry.getKey();
+                final List<String> backups = selectBackupShardsForRegionWithPrimary(
+                    region.worldId(), region.regionX(), region.regionZ(), failedPeer, healthySurvivors
+                );
+                if (!backups.contains(localId)) {
+                    continue;
+                }
+                for (final GoldLeafShardLeaseTable.RegionLeaseRecord expiredLease : entry.getValue()) {
+                    final RegionShardFence.RegionLeaseRecord nextLease = this.claimLocalSectionLease(
+                        expiredLease.worldName(),
+                        expiredLease.sectionX(),
+                        expiredLease.sectionZ()
+                    );
+                    if (nextLease != null && localId.equals(nextLease.ownerShardId())) {
+                        promoted++;
+                        this.crashFailoverPromotions.increment();
+                    }
+                }
+            }
+        }
+        return promoted;
+    }
+
+    private @Nullable String resolveActivePrimaryOwnerForRegion(
+        final String worldId,
+        final int regionX,
+        final int regionZ
+    ) {
+        final int sectionShift = effectiveRegionChunkShift();
+        final int minChunkX = regionX << 5;
+        final int minChunkZ = regionZ << 5;
+        final int minSecX = minChunkX >> sectionShift;
+        final int maxSecX = (minChunkX + 31) >> sectionShift;
+        final int minSecZ = minChunkZ >> sectionShift;
+        final int maxSecZ = (minChunkZ + 31) >> sectionShift;
+        for (int sx = minSecX; sx <= maxSecX; sx++) {
+            for (int sz = minSecZ; sz <= maxSecZ; sz++) {
+                final GoldLeafShardLeaseTable.RegionLeaseRecord lease =
+                    this.leaseTable.getActiveLease(worldId, sx, sz);
+                if (lease != null) {
+                    return lease.ownerShardId();
+                }
+            }
+        }
+        return null;
+    }
+
+    private Set<String> collectAdjacentNeighborShardsForRegion(
+        final String worldId,
+        final int regionX,
+        final int regionZ,
+        final String primaryShardId
+    ) {
+        final int ring = this.config.storage != null ? Math.max(0, this.config.storage.overlapRingRegions) : 1;
+        if (ring <= 0) {
+            return Set.of();
+        }
+        final Set<String> neighbors = new java.util.LinkedHashSet<>();
+        for (int dx = -ring; dx <= ring; dx++) {
+            for (int dz = -ring; dz <= ring; dz++) {
+                if (dx == 0 && dz == 0) {
+                    continue;
+                }
+                final String neighborOwner = resolveActivePrimaryOwnerForRegion(worldId, regionX + dx, regionZ + dz);
+                if (neighborOwner != null && !primaryShardId.equals(neighborOwner)) {
+                    neighbors.add(neighborOwner);
+                }
+            }
+        }
+        return neighbors;
+    }
+
+    private static List<ShardPlacementPolicy.StaticTerritory> toPolicyStaticTerritories(
+        final GoldLeafConfig.Sharding.Placement placement
+    ) {
+        if (placement.staticTerritories == null || placement.staticTerritories.isEmpty()) {
+            return List.of();
+        }
+        final List<ShardPlacementPolicy.StaticTerritory> out = new ArrayList<>(placement.staticTerritories.size());
+        for (final GoldLeafConfig.Sharding.Placement.StaticTerritory t : placement.staticTerritories) {
+            if (t != null
+                && t.world != null && !t.world.isBlank()
+                && t.primaryShard != null && !t.primaryShard.isBlank()
+                && t.minRegionX <= t.maxRegionX
+                && t.minRegionZ <= t.maxRegionZ) {
+                out.add(new ShardPlacementPolicy.StaticTerritory(
+                    t.world, t.minRegionX, t.maxRegionX, t.minRegionZ, t.maxRegionZ, t.primaryShard
+                ));
+            }
+        }
+        return out;
+    }
+
+    private static int effectiveRegionChunkShift() {
+        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
+        return rawShift >= 31 ? 4 : rawShift;
     }
 
     private static String normalizeLocaleGroup(final @Nullable String raw) {
@@ -3094,6 +4479,10 @@ public final class GoldLeafShardEngine implements
         this.sectionLastCombatMs.clear();
         this.sectionDominantLocaleWindows.clear();
         this.staticallyPinnedSections.clear();
+        this.rebalanceImbalanceSinceMs.clear();
+        this.sectionLastRebalanceMs.clear();
+        this.sectionLastHandoffMs.clear();
+        this.crowdOffloadCoordinator.clear();
         this.transport.close();
     }
 }

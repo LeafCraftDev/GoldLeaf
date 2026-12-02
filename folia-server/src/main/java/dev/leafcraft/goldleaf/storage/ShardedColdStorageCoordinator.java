@@ -440,23 +440,44 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
     }
 
     /**
-     * Returns {@code true} if {@code (worldId, regionX, regionZ)} is pinned against local NVMe LRU
-     * eviction because it is actively subscribed or lies within {@code overlapRingRegions} of an
-     * active remote lease.
+     * Returns {@code true} iff {@code (worldId, regionX, regionZ)} is pinned against local NVMe LRU
+     * eviction per {@code goldleaf-ADR-036} §3.4.1 (neighbor-scoped pinning):
+     * <ol>
+     *   <li>Active {@code 0x18} subscription via {@link GoldLeafShardEngine#isSubscribedToRegion};</li>
+     *   <li>Remotely leased AND within {@code overlapRingRegions} (Chebyshev distance) of at least
+     *       one locally leased region for {@code localNodeId};</li>
+     *   <li>Active {@code 0x1E} crowd-offload member via
+     *       {@link GoldLeafShardEngine#isActiveOffloadMemberForRegion}; or</li>
+     *   <li>Designated RAID-1 backup mirror via
+     *       {@link GoldLeafShardEngine#isDesignatedBackupForRegion}.</li>
+     * </ol>
      */
     public boolean isPinnedOverlapRegion(final String worldId, final int regionX, final int regionZ) {
-        if (this.overlapRingRegions <= 0) {
+        if (this.shardEngine != null) {
+            if (this.shardEngine.isSubscribedToRegion(worldId, regionX, regionZ)) {
+                return true;
+            }
+            if (this.shardEngine.isActiveOffloadMemberForRegion(worldId, regionX, regionZ)) {
+                return true;
+            }
+            if (this.leaseTable != null
+                && this.shardEngine.isDesignatedBackupForRegion(
+                    worldId, regionX, regionZ, this.leaseTable.localNodeId())) {
+                return true;
+            }
+        }
+        if (this.overlapRingRegions <= 0 || this.leaseTable == null) {
             return false;
         }
-        if (this.shardEngine != null && this.shardEngine.isSubscribedToRegion(worldId, regionX, regionZ)) {
-            return true;
-        }
-        if (this.leaseTable == null) {
+        if (!hasActiveRemoteLeaseForRegion(worldId, regionX, regionZ)) {
             return false;
         }
         for (int dx = -this.overlapRingRegions; dx <= this.overlapRingRegions; dx++) {
             for (int dz = -this.overlapRingRegions; dz <= this.overlapRingRegions; dz++) {
-                if (hasActiveRemoteLeaseForRegion(worldId, regionX + dx, regionZ + dz)) {
+                if (dx == 0 && dz == 0) {
+                    continue;
+                }
+                if (hasActiveLocalLeaseForRegion(worldId, regionX + dx, regionZ + dz)) {
                     return true;
                 }
             }

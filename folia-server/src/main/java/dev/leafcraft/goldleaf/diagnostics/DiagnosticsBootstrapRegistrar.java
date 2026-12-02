@@ -123,6 +123,7 @@ public final class DiagnosticsBootstrapRegistrar {
 
             @Override
             public void logBootSummary() {
+                registerLiveCommands();
                 BootShutdownTelemetry.global().logBootSummary();
                 emitStartupSummaryWithAdvisories();
             }
@@ -168,6 +169,27 @@ public final class DiagnosticsBootstrapRegistrar {
                 PluginPreflightDiscoveryHook.runPreflight(archives);
             }
         });
+    }
+
+    private static void registerLiveCommands() {
+        try {
+            final org.bukkit.Server bukkitServer = org.bukkit.Bukkit.getServer();
+            if (bukkitServer == null) {
+                return;
+            }
+            final org.bukkit.command.CommandMap commandMap = bukkitServer.getCommandMap();
+            if (commandMap == null) {
+                return;
+            }
+            if (commandMap.getCommand("goldleaf") == null) {
+                commandMap.register("goldleaf", GoldLeafCommands.createGoldLeafCommand());
+            }
+            if (commandMap.getCommand("bot") == null) {
+                commandMap.register("goldleaf", GoldLeafCommands.createBotCommand());
+            }
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-Commands S-004] Failed to register built-in /goldleaf and /bot commands: {}", ex.getMessage(), ex);
+        }
     }
 
     private static void emitStartupSummaryWithAdvisories() {

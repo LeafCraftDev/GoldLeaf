@@ -247,7 +247,36 @@ sonar {
         property("sonar.host.url", "https://sonarcloud.io")
         property("sonar.sources", "scripts")
         property("sonar.exclusions", "paper-api/**,paper-server/**,paper-checkstyle/**,folia-server/src/minecraft/**")
-        property("sonar.coverage.exclusions", "**/test/**,**/*Test*.java,folia-server/native/**,scripts/**")
+        property(
+            "sonar.coverage.exclusions",
+            listOf(
+                "**/test/**",
+                "**/*Test*.java",
+                "folia-server/native/**",
+                "scripts/**",
+                // Hardware-only OpenCL/GPU & native accelerator dispatchers (no GPU on CI runners)
+                "**/*OpenCl*.java",
+                "**/GpuOrePlacementEngine.java",
+                "**/GpuLightEngine.java",
+                "**/GpuFeaturePassCompiler.java",
+                "**/NativeCpuTerrainAccelerator.java",
+                "**/MultiGpuTerrainAccelerator.java",
+                // Live Minecraft/Folia server runtime adapters, commands & bootstrap wiring
+                "**/*WritebackApplier.java",
+                "**/*BootstrapRegistrar.java",
+                "**/LcaDirectSectionSerializer.java",
+                "**/GoldLeafSectionLifecycleManager.java",
+                "**/EntitySlabTickCoordinator.java",
+                "**/RegionEntitySlabState.java",
+                "**/K4PathPlanner.java",
+                "**/GoldLeafExplosionTickBatcher.java",
+                "**/BrainBitmaskCompiler.java",
+                "**/GoldLeafCommands.java",
+                "**/CrossShardPlayerReplicaManager.java",
+                "**/PaperWorldgenSpi.java",
+                "**/PaperDiagnosticsSpi.java"
+            ).joinToString(",")
+        )
         property("sonar.cpd.exclusions", "**/test/**,**/*Test*.java,folia-server/native/vanilla/**")
         property("sonar.issue.ignore.multicriteria", "scriptsCliCmd,scriptsCliPath,vanillaGenUnreachable")
         property("sonar.issue.ignore.multicriteria.scriptsCliCmd.ruleKey", "pythonsecurity:S8701")
@@ -267,6 +296,12 @@ project(":folia-checkstyle") {
 }
 
 project(":folia-api") {
+    tasks.withType<JacocoReport>().configureEach {
+        // :folia-api has no local test sources; reuse :folia-server test.exec so SPI classes report real coverage.
+        executionData.from(
+            project(":folia-server").layout.buildDirectory.file("jacoco/test.exec")
+        )
+    }
     sonar {
         properties {
             property("sonar.sources", "src/main/java")

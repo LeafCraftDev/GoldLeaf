@@ -368,8 +368,12 @@ class GoldLeafShardedStorageTest {
         cfg.sharding.nodeId = "shard-a";
 
         final GoldLeafShardLeaseTable leaseTable = new GoldLeafShardLeaseTable("shard-a");
-        // Region (2, 0) covers sections x=[4..5], z=[0..1] -> remotely leased to shard-b
-        leaseTable.tryAcquireLease(LcaResidencyManager.DEFAULT_WORLD_ID, 4, 0, "shard-b", 0L, 60_000L);
+        // shard-a owns local region (0, 0) (section 0, 0);
+        // shard-b owns adjacent remote region (1, 0) (section 2, 0) -> distance 1 from shard-a -> pinned!
+        // shard-c owns far remote region (5, 0) (section 10, 0) -> distance 5 from shard-a -> NOT pinned (ADR-036 §3.4.1)!
+        leaseTable.tryAcquireLease(LcaResidencyManager.DEFAULT_WORLD_ID, 0, 0, "shard-a", 0L, 60_000L);
+        leaseTable.tryAcquireLease(LcaResidencyManager.DEFAULT_WORLD_ID, 2, 0, "shard-b", 0L, 60_000L);
+        leaseTable.tryAcquireLease(LcaResidencyManager.DEFAULT_WORLD_ID, 10, 0, "shard-c", 0L, 60_000L);
         RegionShardFence.register(leaseTable);
 
         final Path coldDir = tempDir.resolve("cold");
@@ -394,34 +398,39 @@ class GoldLeafShardedStorageTest {
         ) {
             ShardedColdStorageCoordinator.setActive(coordinator);
 
-            // Region (1, 0) is adjacent (distance 1) to remote-leased region (2, 0) -> pinned!
-            // Region (-5, 0) is far from any remote lease -> eligible for eviction once closed & uploaded
+            // Region (1, 0) is remotely leased by shard-b AND adjacent (distance 1) to shard-a's local (0, 0) -> pinned!
+            // Region (5, 0) is remotely leased by shard-c but far from shard-a -> NOT pinned (neighbor-scoped §3.4.1)!
+            // Region (-5, 0) is unleased and far -> eligible for eviction once closed & uploaded
             assertTrue(coordinator.isPinnedOverlapRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 1, 0));
+            assertFalse(coordinator.isPinnedOverlapRegion(LcaResidencyManager.DEFAULT_WORLD_ID, 5, 0));
             assertFalse(coordinator.isPinnedOverlapRegion(LcaResidencyManager.DEFAULT_WORLD_ID, -5, 0));
 
             final Path pinnedPath = regionDir.resolve("r.1.0.lca");
             final Path coldEvictPath = regionDir.resolve("r.-5.0.lca");
+            final LcaRegionStorageProvider closedProvider;
             try (LcaRegionStorageProvider provider = LcaRegionStorageProvider.open(
                 regionDir,
                 cfg.storage,
                 LcaResidencyManager.DEFAULT_WORLD_ID
             )) {
-                provider.write(32, 0, minimalChunkTag(32, 0)); // region (1, 0)
+                closedProvider = provider;
                 provider.write(-160, 0, minimalChunkTag(-160, 0)); // region (-5, 0)
 
                 // Overlap delta apply writes locally without marking dirty for cold-store upload (S-004)
-                provider.applyInboundOverlapChunkDelta(64, 0, minimalChunkTag(64, 0)); // region (2, 0)
+                provider.applyInboundOverlapChunkDelta(32, 0, minimalChunkTag(32, 0)); // region (1, 0)
                 assertEquals(1L, provider.overlapDeltasApplied());
             }
 
-            // First flush uploads both small regions (well within 125KB burst)
-            assertEquals(2, coordinator.flushDirtyRegions());
-            assertFalse(coldStore.hasRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 2, 0),
+            // First flush uploads unleased region (-5, 0); remotely leased (1, 0) must never upload to cold store
+            assertEquals(1, coordinator.flushDirtyRegions());
+            assertFalse(coldStore.hasRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 1, 0),
                 "Overlap delta apply must never upload remotely leased region to cold store");
 
-            // Eviction must evict far region (-5, 0) while keeping pinned overlap region (1, 0)
+            // Track pinned overlap region (1, 0) as closed & clean to verify LRU skips it while evicting (-5, 0)
+            coordinator.markDirtyRegion(LcaResidencyManager.DEFAULT_WORLD_ID, "region", 1, 0, pinnedPath, closedProvider);
+            assertEquals(1, coordinator.flushDirtyRegions());
             assertEquals(1, coordinator.evictColdLocalRegionsIfNeeded());
-            assertTrue(Files.isRegularFile(pinnedPath), "1-region overlap ring .lca must be pinned against LRU eviction");
+            assertTrue(Files.isRegularFile(pinnedPath), "Neighbor-scoped 1-region overlap .lca must be pinned against LRU eviction");
             assertFalse(Files.exists(coldEvictPath), "Non-adjacent cold region must be evicted");
             assertTrue(coordinator.overlapPinEvictionsSkipped() >= 1L);
 

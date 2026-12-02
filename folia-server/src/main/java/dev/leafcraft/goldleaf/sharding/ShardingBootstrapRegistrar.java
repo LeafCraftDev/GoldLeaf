@@ -2,6 +2,8 @@ package dev.leafcraft.goldleaf.sharding;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient;
+import dev.leafcraft.goldleaf.storage.ColdRegionBlobStore;
+import dev.leafcraft.goldleaf.storage.ErasureCodedPeerBlobStore;
 import dev.leafcraft.goldleaf.storage.FileSystemColdRegionBlobStore;
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
 import dev.leafcraft.goldleaf.storage.ShardedColdStorageCoordinator;
@@ -58,17 +60,17 @@ public final class ShardingBootstrapRegistrar {
             previousHooks.close();
             activeHooks = null;
         }
+        final ShardedColdStorageCoordinator previousCold = activeColdStorage;
+        if (previousCold != null) {
+            previousCold.close();
+            activeColdStorage = null;
+        }
         final GoldLeafShardEngine previous = activeEngine;
         if (previous != null) {
             GoldLeafShardStateService.global().attachEngine(null);
             unregisterIfOwned(previous);
             previous.close();
             activeEngine = null;
-        }
-        final ShardedColdStorageCoordinator previousCold = activeColdStorage;
-        if (previousCold != null) {
-            previousCold.close();
-            activeColdStorage = null;
         }
         PlayerDataStorage.setSharedPlayerDirOverride(null);
         if (config == null || config.sharding == null || !config.sharding.enabled) {
@@ -102,10 +104,26 @@ public final class ShardingBootstrapRegistrar {
                 engine.attachRpcClient(rpcClient);
             }
             if (config.sharding.storage != null) {
-                if (config.sharding.storage.coldStoreDir != null && !config.sharding.storage.coldStoreDir.isBlank()) {
-                    final FileSystemColdRegionBlobStore coldStore = new FileSystemColdRegionBlobStore(
+                ColdRegionBlobStore coldStore = null;
+                if ("ERASURE_CODED_PEER".equalsIgnoreCase(config.sharding.storage.coldStoreMode)) {
+                    final Path shardDir = config.sharding.storage.erasureShardDir != null
+                        && !config.sharding.storage.erasureShardDir.isBlank()
+                        ? Path.of(config.sharding.storage.erasureShardDir)
+                        : Path.of("goldleaf-cold-ec");
+                    coldStore = new ErasureCodedPeerBlobStore(
+                        engine,
+                        shardDir,
+                        config.sharding.storage.erasureDataShards,
+                        config.sharding.storage.erasureParityShards,
+                        config.sharding.storage.erasureRpcTimeoutMs
+                    );
+                } else if (config.sharding.storage.coldStoreDir != null
+                    && !config.sharding.storage.coldStoreDir.isBlank()) {
+                    coldStore = new FileSystemColdRegionBlobStore(
                         Path.of(config.sharding.storage.coldStoreDir)
                     );
+                }
+                if (coldStore != null) {
                     final long maxBytes = config.sharding.storage.localNvmeCacheMaxMb > 0L
                         ? config.sharding.storage.localNvmeCacheMaxMb * 1024L * 1024L
                         : 0L;
@@ -172,17 +190,17 @@ public final class ShardingBootstrapRegistrar {
             previousHooks.close();
             activeHooks = null;
         }
+        final ShardedColdStorageCoordinator previousCold = activeColdStorage;
+        if (previousCold != null) {
+            previousCold.close();
+            activeColdStorage = null;
+        }
         final GoldLeafShardEngine previous = activeEngine;
         if (previous != null) {
             GoldLeafShardStateService.global().attachEngine(null);
             unregisterIfOwned(previous);
             previous.close();
             activeEngine = null;
-        }
-        final ShardedColdStorageCoordinator previousCold = activeColdStorage;
-        if (previousCold != null) {
-            previousCold.close();
-            activeColdStorage = null;
         }
         PlayerDataStorage.setSharedPlayerDirOverride(null);
     }

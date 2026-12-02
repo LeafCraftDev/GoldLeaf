@@ -1,7 +1,7 @@
 # goldleaf-ADR-036: Spatially-Aware Load-Balanced Placement, Live Lease Transfers, Crowd Offload & Declustered RAID Redundancy
 
-- **Status:** Proposed
-- **Date:** 2026-11-30
+- **Status:** Accepted (Core Implemented)
+- **Date:** 2026-11-30 (Updated 2026-12-01)
 - **Context:** GoldLeaf (`LeafCraftDev/GoldLeaf`), Quicksilver (`LeafCraftDev/Quicksilver`), `goldleaf-ADR-001` (Stage 4 Native Sharding), `goldleaf-ADR-034` (Disaggregated Sharded World Storage), `quicksilver-ADR-001` (Zero-Loading-Screen Seamless Proxy Routing), `leafshard-ADR-004`, `leafshard-ADR-005`, `S-002`, `S-004`, `S-005`.
 
 ---
@@ -68,17 +68,18 @@ The data plane shall remain identical across all modes; only three control-plane
 
 ### 3.1 Compact Spatial Primary Placement & Perimeter-Penalized Load Balancing
 
-1. **Deterministic Placement Policy (`ShardPlacementPolicy`):**
+1. **Deterministic Placement Policy (`ShardPlacementPolicy`) & Low-Load Consolidation:**
    - Primary ownership maps `(worldId, regionX, regionZ)` (and its constituent Folia sections) to compact contiguous territories across the active shard membership set $S$.
-   - Initial placement uses deterministic spatial partitioning (weighted Voronoi / recursive coordinate bisection over configured seed points or static territory rules), ensuring `QuicksilverShardRouter` and all GoldLeaf peers converge on identical assignments without an external consensus service.
+   - Under low load (e.g., a single player or small group when `static-territories` is empty and no shard exceeds rebalancing thresholds), `QuicksilverShardRouter#selectConsolidatedLowLoadShard` and `GoldLeafShardEngine#ensureAndRenewLocalLeases` consolidate explored sections onto one unsaturated same-`localeGroup` primary shard so gameplay stays on 1 JVM with zero unnecessary cross-shard seams or handoffs, while idle healthy peers stay warm as RAID-1 `.lca` (`0x19`/`0x1A`) and `0x15` failover/warm-reboot replicas.
+   - When multiple shards are active under load or configured with `static-territories`, initial placement uses deterministic `4x4` super-region E-HRW (`Appendix A.3.2`) or static territory rules, ensuring `QuicksilverShardRouter` and all GoldLeaf peers converge on identical assignments without an external consensus service.
 2. **Perimeter-Penalized Dynamic Rebalancing:**
-   - When dynamic rebalancing is enabled, candidate boundary-region migrations evaluate a joint cost objective:
-     $$\text{Cost} = \alpha \cdot \text{LoadImbalance}(\text{MSPT}_{p95}, \text{players}) + \beta \cdot \text{SeamPerimeter}$$
-   - Migrations shall only transfer **boundary regions** adjacent to the receiving shard's existing territory (preserving contiguity and keeping seam length $O(\sqrt{K})$), except when splitting an isolated hotspot island.
+   - When dynamic rebalancing is enabled (`rebalance-enabled: true`), `ShardPlacementPolicy#selectRebalanceCandidate` evaluates a joint cost objective across locally owned boundary sections:
+     $$\text{Cost} = \alpha \cdot \text{LoadImbalance}(\text{MSPT}, \text{players}) + \beta \cdot \text{SeamPerimeter}$$
+   - Migrations shall only transfer **boundary sections** adjacent to the receiving shard's existing territory (preserving contiguity and keeping seam length $O(\sqrt{K})$), except when seeding an underloaded peer that currently owns `0` sections (selecting a peripheral edge section with minimal added perimeter) or splitting an isolated hotspot island.
    - **Anti-Thrash & Combat Guards:** A primary migration shall require:
      - Sustained load delta exceeding `rebalance-mspt-delta` for at least `rebalance-hold-sec`;
-     - Respecting per-region `rebalance-cooldown-sec`;
-     - Deferring sections with active cross-seam combat (`0x12`) or active player-handoff bursts (`0x14`).
+     - Respecting per-section `rebalance-cooldown-sec` and skipping `static-territories` pins;
+     - Deferring sections with active cross-seam combat (`0x12`) or active player-handoff bursts (`0x14`), and executing the ownership + `.lca` delta transfer via `0x20` Pre-Warm Atomic Cutover (`§3.2`).
 3. **Peer Liveness, Geo-Locale & Load Telemetry (`LSHD` `0x1D` — `FRAME_SHARD_HEARTBEAT_LOAD`):**
    - Adds `FRAME_SHARD_HEARTBEAT_LOAD` (`0x1D`) to `GoldLeafShardPeerTransport` carrying `(nodeId, localeGroup, mcEndpoint, lshdEndpoint, membershipEpoch, msptMeanMicros, msptP95Micros, activePlayers, localRegionsOwned, nvmeFreeMb, capacityWeight, timestampMillis)` with CRC-32C and `cluster-secret` HMAC-SHA256 validation (`S-004`; exact binary layout in `Appendix A.1.2`).
    - Each shard computes a composite load score adapted from `leafshard-ADR-005` (`msptMean + 0.35 * msptP95 + 0.25 * activePlayers`, plus a `+100.0` saturation penalty once `activePlayers >= softPlayerCap` or `msptMean >= msptSoftCeiling`) and broadcasts `0x1D` off-tick on the peer transport scheduler (`S-005`) at `heartbeat-interval-ms` (default `2,000 ms`) to all peers and all active `Quicksilver` proxies in `0x1F`.
@@ -105,6 +106,15 @@ When perimeter-penalized rebalancing (`§3.1`) or an operator initiates a live l
 
 - **Abort Before `EPOCH_CUTOVER`:** If `PRE_WARM` or `QUIESCE` exceeds its timeout, or if `targetShard` drops `0x1D` heartbeats before `0x13` (`epoch + 1`) is committed, `sourceShard` shall immediately unquiesce the section at its original `leaseEpoch`, discard pending handoff buffers, release temporary `0x18` transfer state (`S-002`), and resume normal ticking with zero lost mutations and zero duplicate entity ticks.
 - **Crash After `EPOCH_CUTOVER`:** Once `0x13` (`epoch + 1`) is broadcast, `targetShard` is the sole authoritative owner. Any stale `0x13` frame or write attempt from `sourceShard` carrying `leaseEpoch <= previousEpoch` shall be rejected fail-closed by `GoldLeafShardLeaseTable`, `LcaRegionStorageProvider`, and `QuicksilverShardRouter`. If `sourceShard` crashes mid-`HANDOFF_DRAIN`, `QuicksilverShardRouter` routes remaining players directly to `targetShard` via the already-committed `0x13` lease table.
+
+#### Read-Only Halo Continuous Movement & Seamless Transfer UX
+
+To ensure the read-only regionfile halo supports **view, continuous movement, and transfer** end-to-end across fenced Folia regions without invisible walls, stalls, or loading-screen flashes:
+
+- **Non-Blocking Halo Chunk Queues (`RegionizedPlayerChunkLoader`):** `loadingQueue` and `generatingQueue` defer still-hydrating chunks in fenced remote-leased halo sections so local chunks directly ahead of a moving player never head-of-line stall.
+- **Halo-Aware Movement & `F-001`-Safe Region Entry (`CollisionUtil`, `ServerLevel`, `ServerGamePacketListenerImpl`, `Entity`):** `CollisionUtil#getCollisionsForBlocksOrWorldBorder` and `ServerLevel#areChunksLoadedForMove` permit walking or flying across a fenced shard seam into loaded read-only halo chunks while keeping genuinely unloaded chunks and non-seam async `TickThread` violations fail-closed (`S-004`). Crossing from a local Folia region into a loaded halo section transfers the player onto the halo section's local Folia region thread using `Entity.TELEPORT_FLAG_SILENT_HALO_TRANSFER` (`F-001`, zero client setback) and pre-warms the target shard until `ServerPlayer#tick` triggers `0x15` + `0x14` seamless handoff once `handoffHysteresisBlocks` (`32` blocks) is crossed.
+- **Read-Only Halo Simulation Fence (`CollectingNeighborUpdater`, `Level`, `ServerLevel`, `ServerChunkCache`):** Cross-seam neighbor updates, `Level#setBlock` mutations targeting remote-leased halo sections, `Level#getEntities` cross-seam AABB queries, `ServerLevel#tickFluid`/`tickBlock`, and `NaturalSpawner` ticks are fenced against read-only halo chunks so normal-world fluids and mobs near a border cannot trigger Folia `TickThread` crashes.
+- **Zero-Flash Seamless UX (`PlayerList`, `BackendPlaySessionHandler`, `BuiltInShardingDataContributors`):** Same-dimension cross-shard handoffs and `/goldleaf shard drain` suppress `LEVEL_CHUNKS_LOAD_START` (`0x27` event `13`) in both `GoldLeaf` and `Quicksilver` (`0` loading-screen flashes), suppress spurious vanilla `"joined/left the game"` chat messages on handoffs, and carry `/goldleaf hud` state automatically via the built-in `goldleaf:hud` `ShardStateContributor`.
 
 ### 3.3 Same-Area High-Player-Count Scaling (Shared-World Crowd Offload)
 
@@ -196,6 +206,15 @@ graph LR
    - **Split-Brain Fencing (`S-004`):** Any delayed or rebooted `0x13` lease announcement from the failed shard carrying `leaseEpoch <= activeEpoch` is rejected fail-closed by `GoldLeafShardLeaseTable` and `QuicksilverShardRouter`.
 3. **Post-Failover Re-Replication:**
    - Once the failed shard is evicted from active membership $S$, `ShardPlacementPolicy` deterministically selects a new backup shard for each promoted region, which warms its local copy off-tick via `0x19`/`0x1A` delta sync to restore `RF = 2`.
+4. **Continuous Online Player-State Checkpointing (`0x15`):**
+   - `ShardingProductionHooks` checkpoints every online player's live NBT (position, rotation, inventory, health, XP) and `GoldLeafShardStateService` contributions (including `goldleaf:hud`) every `3 s` (`F-001` region-thread capture, `S-005` off-tick `0x15` send) to the player's region designated RAID-1 backup shard(s) (with healthy-peer fallback).
+   - On unexpected crash or `SIGKILL`, `QuicksilverShardRouter#onBackendDisconnected` evacuates leases (`epoch + 1`) and redirects players to the surviving shard, where `PrepareSpawnTask` restores the fresh `0x15` checkpoint without racing UDP `0x13` evacuation (`RPO <= 3 s` for online sessions). Long-term offline playerdata (`playerdata/<uuid>.dat` after `0x15` TTL expiry) continues to rely on `shared-playerdata-dir` until a peer-replicated cold playerdata store is added.
+5. **Automatic Static-Territory Fail-Back:**
+   - When `static-territories` is configured, `GoldLeafShardEngine#evaluateStaticTerritoryFailback` automatically returns temporarily promoted leases to their configured `primaryShard` via `0x20` Pre-Warm Atomic Cutover once that shard recovers, reports `ACTIVE` (`!draining`), and maintains fresh `0x1D` heartbeats.
+6. **Partition & Long-GC Dual-Writer Fencing (`S-004`, Multi-PoP / `M >= 2` Automatic Failover):**
+   - **Hazard:** Because `GoldLeaf` is intentionally consensus-free (no external Raft/etcd/ZooKeeper), `0x13` epoch fencing alone protects crash-stop (`SIGKILL`) failover and manual/warm drain (`auto-failover-enabled: false`), but leaves a dual-writer window under `auto-failover-enabled: true` if a primary suffers a JVM GC pause exceeding `lease-ttl-ms` or an asymmetric network partition (still reachable by one proxy or `ColdRegionBlobStore`, but unable to exchange `0x1D`/`0x13` with its backup). In that window, the backup can legitimately promote `epoch + 1` while the partitioned primary has not yet observed `epoch + 1`, risking stale `.lca` overwrites in `ColdRegionBlobStore` or split-served item duplication across `M >= 2` proxies.
+   - **Storage-Boundary Epoch Fence (`ColdRegionBlobStore` + `ShardedColdStorageCoordinator`):** `ColdRegionBlobStore#uploadRegionAtomic` shall enforce a monotonic `leaseEpoch` fence (e.g., an atomic `.epoch` sidecar lock in `FileSystemColdRegionBlobStore`, or conditional write/ETag on object stores), and `ShardedColdStorageCoordinator#flushDirtyRegions()` shall verify active local lease ownership and `leaseEpoch` before uploading, aborting fail-closed if `leaseEpoch < storedEpoch` so a zombie JVM waking after a long GC pause can never clobber a newer `epoch + 1` `.lca` blob.
+   - **Primary Self-Fencing (`GoldLeafShardEngine` + `ShardingProductionHooks`):** When `auto-failover-enabled: true` and the cluster has `>= 3` active voters (counting active `0x1F` `Quicksilver` proxies plus `GoldLeaf` shards — e.g., a 2-shard + 1-proxy cluster already provides `3` voters so losing `1` shard preserves `2/3` quorum), a primary shall require fresh inbound `0x1D`/`0x1F` traffic from a strict majority (`> N / 2`) within `selfFenceTimeoutMs < lease-ttl-ms` (default `0.75 * lease-ttl-ms`). If quorum is lost or a GC pause stalls the heartbeat loop past `selfFenceTimeoutMs`, the shard shall transition to `SELF_FENCED` (read-only), stop renewing local leases in `ensureAndRenewLocalLeases`, halt cold-store uploads, and pause local gameplay mutations until quorum and `0x13`/`0x1F` epoch reconciliation recover.
 
 ### 3.7 Optional NAS-Less Cold Archive Tier: Reed-Solomon Erasure Coding (RAID-5 / RAID-6)
 
@@ -246,6 +265,18 @@ Because every `Quicksilver` proxy holds only soft-state in-memory mirrors of `0x
      2. No cross-shard combat (`0x12`) has occurred in the region within `locale-migration-combat-freeze-ms` (default `10,000 ms`).
      3. Either zero players from $L_{\text{cur}}$ remain (`ownerLocaleCount == 0 && dominantCount > 0`), or $L_{\text{dom}}$ holds at least `locale-migration-majority-ratio` (default `0.75`) of active players in the region.
      4. Dominance of $L_{\text{dom}}$ has persisted continuously for at least `locale-migration-cooldown-sec` (default `60 s`).
+
+### 3.10 Deployment Scaling Tiers & Multi-Realm Server Groups
+
+GoldLeaf separates **hot replicated serving** from **cold erasure-coded archiving** and **activity-driven load balancing**, scaling smoothly from a single host to multi-machine clusters:
+
+| Cluster Size | Hot / Playable World & Online Players | Cold / Evicted `.lca` Archive | Activity Balancing |
+|---|---|---|---|
+| **1 machine** | Standalone (`1x`, no remote failover) | Local NVMe `.lca` | Folia multithreaded regions |
+| **2 machines** | **RAID-1** (`RF = 2`, active primary + warm `.lca` & `3 s` `0x15` backup) | `RF = 2` local NVMe (or optional `cold-store-dir`) | Low-load consolidates on 1 host; `§3.1.2` `0x20` rebalances when MSPT or player load rises |
+| **3+ machines** | **Hot Declustered RAID-1** (`RF = 2` on NVMe via Overlap/Offload/E-HRW for instant crash promotion with zero parity-reconstruction lag) | **Optional Cold RAID-5 / RAID-6** (`§3.7` Reed-Solomon `(k, m)`, e.g. `(2, 1)` on 3 hosts or `(4, 2)` on 6+ hosts, `1.5x` overhead, NAS-less) | `§3.1.2` perimeter-penalized spatial rebalancing + `§3.3` `0x1E` crowd offload for dense hubs |
+
+- **Multi-Realm Server Groups (e.g., `survival` vs. `factions` vs. `skyblock`):** Independent game modes shall run as isolated sharding pools rather than sharing one lease table. Each realm scopes its own `(join seeds, cluster-secret)` (or a future explicit `realm` / `server-group` namespace in `QuicksilverShardRouter`), ensuring `.lca` RAID-1 mirrors, `0x13` region leases, and `0x20` load rebalancing stay strictly isolated per game mode while players move between realms via `/server` or portals.
 
 ---
 
@@ -357,7 +388,7 @@ sharding:
   - Authoritative block/redstone/fluid simulation for a single `16x16` section remains bounded to its `1` Primary shard even when players are offloaded across multiple hosts, and third-party plugins with local-RAM-only player state must implement `ShardStateContributor` / `ShardStateService` to migrate cleanly.
   - Bulk `0x10` world mutations in crowd-offload mode incur a `1–2 tick` (`50–100 ms`) coalescing delay on offload shards (excluding immediate `4-byte` causal micro-deltas), and Ring 2 mid-range players (`40–120`) render at `2–4 Hz` interpolated motion while Ring 3 distant players are culled under the `32 KiB/s` budget.
   - Interior backup regions incur periodic off-tick `0x19`/`0x1A` delta-sync network traffic (mitigated by content-hash deduplication — `0 B` for unchanged chunks — and `cold-upload-max-mbps` pacing).
-  - Distributed automatic failover (`auto-failover-enabled: true`) requires synchronized clocks or bounded lease-TTL skew (`lease-ttl-ms` > `heartbeat-miss-threshold * heartbeat-interval-ms`) to avoid premature takeover during transient GC pauses.
+  - Distributed automatic failover (`auto-failover-enabled: true`) requires synchronized clocks or bounded lease-TTL skew (`lease-ttl-ms` > `heartbeat-miss-threshold * heartbeat-interval-ms`) to avoid premature takeover during transient GC pauses. Under `M >= 2` proxies or multi-PoP asymmetric partitions, `0x13` epoch fencing alone is insufficient against a partitioned/GC-paused primary writing stale data; production deployments enabling `auto-failover-enabled: true` at that scale require the `§3.6.6` storage-boundary `leaseEpoch` fence and primary self-fencing.
 
 ---
 
@@ -668,10 +699,13 @@ During the Minecraft `Login` phase — immediately after Velocity Modern Forward
 - **Ring 2 Decimated Players (`CrossShardPlayerReplicaManager`):** Ring 2 players (`40..120`) shall be rendered as **packet-only lightweight virtual entities** (emitting `ClientboundPlayerInfoUpdatePacket`, `ClientboundAddEntityPacket`, `ClientboundMoveEntityPacket` / `ClientboundTeleportEntityPacket`, and `ClientboundRemoveEntitiesPacket` directly to observing clients at `ring2-update-hz`, using `qvx`/`qvz` from `0x1C` for smooth client interpolation) without spawning a `ServerPlayer` in `ServerLevel` or running server-side entity ticks. Promoting `Ring 2 -> Ring 1` upgrades the replica in place reusing the exact same client `entityId` (zero flicker); demoting `Ring 1 -> Ring 2` detaches the `ServerPlayer` from `ServerLevel` tick lists while keeping the client `entityId` alive.
 - **`.lca` Wire Encoding (`LcaOrderlessDictWireTable` / `LcaNetWireEngine`):** `0x10` v1.1 bulk world-delta payloads (`bit0 = LCA_WIRE_ENCODED`) shall reuse `.lca`'s existing dynamic dictionary encoding (`LcaOrderlessDictWireTable` `ODCT` `4,096`-slot content-addressed table with per-peer `512 B` `KnownSlotBitSet`, `LcaNetWireEngine` `LCD2`, and `GoldLeafPrioritizedLcaDictionary`). In accordance with `anvil-api-ADR-006`, `0x10` shall **never** use Zlib/`Deflate` or bundle static/offline-trained chunk dictionary blobs. If a peer receives an `ODCT` `refWord16` for a slot missing from its local table or fails `CRC-32C` / slice decoding, it shall reject the frame fail-closed with a `WARNING` log, reset its `KnownSlotBitSet` for that peer, and issue a `0x18` re-sync rather than silently corrupting chunk data (`S-004`).
 
-### A.7 Incremental Implementation Order
+### A.7 Incremental Implementation Order & Status Matrix
 
-1. **Milestone 1 (Core Placement & Telemetry):** Implement `ShardPlacementPolicy` (E-HRW `A.3.1`, coarse-grid Voronoi `A.3.2`, auto-weight `A.3.3`), neighbor-scoped `ShardedColdStorageCoordinator#isPinnedOverlapRegion` (`§3.4.1`), and `0x1D` codec/heartbeat scheduler (`A.1.2`).
-2. **Milestone 2 (Dynamic Join & Multi-Proxy):** Implement `QuicksilverConfig` extensions (`A.2.2`), authenticated `0x1F` membership gossip with equal-epoch merge (`A.1.4`, `A.4`), dynamic backend registration, and `goldleaf:proxy_tag` login tagging (`A.5`).
-3. **Milestone 3 (Live Lease Transfers):** Implement `0x20` control handshake (`A.1.5`), 4-state `Pre-Warm Atomic Cutover` (`§3.2`), bounded `QUIESCE` mutation queue, and fail-closed abort/rollback.
-4. **Milestone 4 (Crowd Offload & 3-Plane Netcode):** Implement `0x1E` routing (`A.1.3`), `0x10`/`0x12`/`0x1C` v1.1 extensions (`A.1.6`), packet-only Ring 2 replicas + `.lca` `ODCT`/`LCD2` wire encoding (`A.6`), and `STAR_AGGREGATOR` / `LAN_MULTICAST` fanout.
-5. **Milestone 5 (Optional NAS-Less Cold Archive):** Implement `ErasureCodedPeerBlobStore` (`§3.7`) behind the existing `ColdRegionBlobStore` SPI.
+| Milestone / Capability | Status | Verification Evidence |
+|---|---|---|
+| **Milestone 1 (Core Placement, Telemetry & Declustered RAID-1):** `ShardPlacementPolicy` (`A.3.1`–`A.3.3`, Overlap/Offload-as-Replica, declustered RAID-1), neighbor-scoped `isPinnedOverlapRegion` (`§3.4.1`), `0x1D` heartbeats (`A.1.2`), off-tick `0x19`/`0x1A` mirror sync, `epoch + 1` crash failover (`§3.6`), `3 s` `0x15` online player checkpointing | **Implemented & Live-Verified** | `ShardPlacementPolicyTest`, `GoldLeafShardedStorageTest`, `GoldLeafWarmRebootTest`, live `fedora` + `bamboo` `SIGKILL` failover (`delta = (0.0, 0.0, 0.0)`) |
+| **Milestone 2 (Zero-Touch Join, Multi-Proxy Gossip & Geo-Locale):** `QuicksilverConfig` (`A.2.2`), authenticated `0x1F` membership gossip + `A.4` LWW equal-epoch merge, dynamic `0x1D -> 0x1F` registration, Two-Regime geo-locale routing & combat-frozen 75%-majority migration (`§3.9.4`–`§3.9.5`) | **Implemented & Live-Verified** | `GoldLeafMembershipAndLocaleTest`, `QuicksilverShardRouterTest`, `devstack/test-quicksilver-goldleaf-adr036-e2e.sh` |
+| **Milestone 3 (Live Lease Transfers, Halo Movement & Dynamic Rebalancing):** `0x20` Pre-Warm Atomic Cutover (`§3.2`, `/goldleaf shard drain`), low-load single-shard consolidation, `§3.1.2` perimeter-penalized load rebalancing, automatic `static-territories` fail-back, halo-aware Folia continuous movement (`TELEPORT_FLAG_SILENT_HALO_TRANSFER`), zero-flash seamless UX (`LEVEL_CHUNKS_LOAD_START` suppression + `goldleaf:hud`) | **Implemented & Live-Verified** | `GoldLeafWarmRebootTest`, `ShardPlacementPolicyTest`, `BuiltInShardingDataTest`, `devstack/test-cross-machine-bots.py` (`--split-seam` 7/7 continuous tick-by-tick flight + `--dynamic` 2/2) |
+| **Milestone 4 (Crowd Offload & 3-Plane Netcode):** `0x1E` roster sync & hysteresis (`A.1.3`), `0x10`/`0x12`/`0x1C` v1.1 codecs (`A.1.6`), `Rewind with Defense-Cancel`, 3-ring LOD (`32 KiB/s` cap), `STAR_AGGREGATOR` relay, `Offload-as-Replica` (`§3.4.3`), `Quicksilver` overflow routing | **Implemented (Gate 1 Unit-Tested)** | `GoldLeafCrowdOffloadTest`, `QuicksilverLshdCodecTest`, `QuicksilverShardRouterTest` (live multi-bot E2E and packet-only Ring 2 NMS entity rendering deferred) |
+| **Milestone 5a (NAS-Less RAID-5/6 Cold Archive):** `ReedSolomonCodec` ($\text{GF}(2^8)$ systematic Cauchy), `ErasureCodedPeerBlobStore` (`§3.7`), authenticated `0x21` (`FRAME_EC_BLOB_OP`) chunked peer RPC, `sharding.storage.cold-store-mode: ERASURE_CODED_PEER` | **Implemented (Gate 1 Unit-Tested)** | `ReedSolomonCodecTest`, `ErasureCodedPeerBlobStoreTest`, `GoldLeafTestSuite` (RAID-5 `(2,1)` single-node loss, RAID-6 `(4,2)` dual-node loss + corrupt-fragment CRC-32C rejection, `ShardedColdStorageCoordinator` eviction/hydration) |
+| **Milestone 5b & Deferred Extensions:** `ColdRegionBlobStore` monotonic `leaseEpoch` fence & primary self-fencing (`§3.6.6`), `goldleaf:proxy_tag` login plugin channel (`A.5`), proxy-owned global tab list, offline `playerdata/<uuid>.dat` peer replication, explicit multi-realm `server-group` namespace in `QuicksilverShardRouter` | **Deferred (Specified, Not Yet Implemented)** | Tracked as follow-on work behind existing `ColdRegionBlobStore`, `GoldLeafShardEngine`, and `Quicksilver` seams |

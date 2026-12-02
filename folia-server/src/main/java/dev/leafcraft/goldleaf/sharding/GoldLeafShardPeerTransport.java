@@ -79,14 +79,50 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_PLAYER_KINEMATICS = 0x1C;
     /** Frame {@code 0x1D}: Authenticated peer liveness, geo-locale, load telemetry, and draining status ({@code goldleaf-ADR-036} A.1.2). */
     public static final byte FRAME_SHARD_HEARTBEAT_LOAD = 0x1D;
+    /** Frame {@code 0x1E}: Authenticated same-section Shared-World Crowd Offload roster sync ({@code goldleaf-ADR-036} A.1.3). */
+    public static final byte FRAME_CROWD_OFFLOAD_SYNC = 0x1E;
     /** Frame {@code 0x1F}: Authenticated cluster membership gossip ({@code goldleaf-ADR-036} A.1.4). */
     public static final byte FRAME_CLUSTER_MEMBERSHIP_SYNC = 0x1F;
     /** Frame {@code 0x20}: Authenticated 4-state Pre-Warm Atomic Cutover lease-transfer control handshake ({@code goldleaf-ADR-036} A.1.5). */
     public static final byte FRAME_LEASE_TRANSFER_CTRL = 0x20;
+    /** Frame {@code 0x21}: Authenticated NAS-less RAID-5/6 erasure-coded cold-blob fragment RPC ({@code goldleaf-ADR-036} §3.7). */
+    public static final byte FRAME_EC_BLOB_OP = 0x21;
+
+    public static final int EC_OP_PUT_CHUNK = 0x01;
+    public static final int EC_OP_PUT_ACK = 0x02;
+    public static final int EC_OP_GET_REQ = 0x03;
+    public static final int EC_OP_GET_CHUNK = 0x04;
+    public static final int EC_OP_PROBE_REQ = 0x05;
+    public static final int EC_OP_PROBE_RESP = 0x06;
+
+    public static final int EC_STATUS_OK = 0;
+    public static final int EC_STATUS_NOT_FOUND = 1;
+    public static final int EC_STATUS_ERROR = 2;
+    public static final int MAX_EC_CHUNK_PAYLOAD_BYTES = 48_000;
+    public static final int MAX_EC_CHUNK_COUNT = 8_192;
 
     public static final int AUTH_HMAC_TAG_BYTES = 16;
     public static final int NODE_FLAG_DRAINING = 1 << 0;
     public static final int NODE_FLAG_EMPTY_DISK_BOOTSTRAP = 1 << 1;
+
+    public static final int TOPOLOGY_STAR_AGGREGATOR = 0;
+    public static final int TOPOLOGY_LAN_MULTICAST = 1;
+    public static final int MAX_CROWD_OFFLOAD_SHARDS = 16;
+
+    public static final int HALO_V11_FLAG_LCA_WIRE_ENCODED = 1 << 0;
+    public static final int HALO_V11_FLAG_HAS_CAUSAL_MICRO_DELTAS = 1 << 1;
+    public static final int MAX_CAUSAL_MICRO_DELTAS = 4_096;
+    public static final int MAX_HALO_V11_PAYLOAD_BYTES = 60_000;
+
+    public static final int COMBAT_EXT_VERSION_V11 = 1;
+    public static final int COMBAT_FLAG_PRE_VERIFIED_REWIND = 1 << 0;
+    public static final int COMBAT_FLAG_DEFENSE_CANCELLED = 1 << 1;
+
+    public static final int KINEMATIC_SUBMODE_DIRECT_QUANTIZED = 0;
+    public static final int KINEMATIC_SUBMODE_STAR_AGGREGATED = 1;
+    public static final int KINEMATIC_SUBMODE_LAN_MULTICAST = 2;
+    public static final int QUANTIZED_KINEMATIC_ENTRY_BYTES = 24;
+    public static final int MAX_QUANTIZED_KINEMATIC_ENTRIES = 512;
 
     public static final int MEMBER_STATE_ACTIVE = 0;
     public static final int MEMBER_STATE_DRAINING = 1;
@@ -112,6 +148,10 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte KINEMATIC_FLAG_SNEAKING = 1 << 1;
     public static final byte KINEMATIC_FLAG_SPRINTING = 1 << 2;
     public static final byte KINEMATIC_FLAG_REMOVED = 1 << 3;
+    public static final byte KINEMATIC_FLAG_PROMOTE_IN_PLACE = 1 << 4;
+    public static final byte KINEMATIC_FLAG_DEMOTE_IN_PLACE = 1 << 5;
+    public static final byte KINEMATIC_FLAG_RING2_DECIMATED = 1 << 6;
+    public static final byte KINEMATIC_FLAG_SETBACK_PURGE = (byte) (1 << 7);
     /** MTU-safe per-fragment payload size for {@code 0x15} UDP datagrams to avoid IP fragmentation. */
     public static final int PLAYER_STATE_FRAGMENT_MTU_BYTES = 1_200;
     /** Maximum fragments per {@code 0x15} transfer (512 * 1,200B = 614,400B max compressed reassembled state). */
@@ -181,8 +221,196 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         float damage,
         String damageType,
         boolean resolution,
-        boolean approved
+        boolean approved,
+        int extVersion,
+        long fireEpochMs,
+        int attackerOneWayLatencyMs,
+        long regionMutationSeq,
+        int combatFlags
     ) {
+        public CombatArbitration(
+            final String worldId,
+            final UUID victimId,
+            final @Nullable UUID attackerId,
+            final float damage,
+            final String damageType,
+            final boolean resolution,
+            final boolean approved
+        ) {
+            this(worldId, victimId, attackerId, damage, damageType, resolution, approved, 0, 0L, 0, 0L, 0);
+        }
+
+        public boolean isPreVerifiedRewind() {
+            return (this.combatFlags & COMBAT_FLAG_PRE_VERIFIED_REWIND) != 0;
+        }
+
+        public boolean isDefenseCancelled() {
+            return (this.combatFlags & COMBAT_FLAG_DEFENSE_CANCELLED) != 0;
+        }
+    }
+
+    /**
+     * Extended {@code 0x10} v1.1 halo voxel batch carrying coalesced bulk payloads (optional
+     * {@code .lca} {@code ODCT}/{@code LCD2} wire-dictionary encoded) and immediate 4-byte causal
+     * micro-deltas ({@code goldleaf-ADR-036} A.1.6).
+     */
+    public record HaloVoxelBatchV11(
+        String worldId,
+        long regionId,
+        int flags,
+        long regionMutationSeq,
+        int crc32c,
+        byte[] payload,
+        int[] causalMicroDeltas
+    ) {
+        public boolean isLcaWireEncoded() {
+            return (this.flags & HALO_V11_FLAG_LCA_WIRE_ENCODED) != 0;
+        }
+
+        public boolean hasCausalMicroDeltas() {
+            return (this.flags & HALO_V11_FLAG_HAS_CAUSAL_MICRO_DELTAS) != 0
+                && this.causalMicroDeltas != null
+                && this.causalMicroDeltas.length > 0;
+        }
+    }
+
+    /**
+     * Unpacked 4-byte causal micro-delta ({@code goldleaf-ADR-036} A.1.6):
+     * {@code (chunkOffsetX:4, chunkOffsetZ:4, localX:4, localZ:4, localY:10, solidFlag:1, reserved:5)}.
+     */
+    public record CausalMicroDelta(
+        int chunkOffsetX,
+        int chunkOffsetZ,
+        int localX,
+        int localZ,
+        int localY,
+        boolean solid
+    ) {
+    }
+
+    /**
+     * Authenticated {@code 0x1E} same-section Shared-World Crowd Offload roster sync
+     * ({@code goldleaf-ADR-036} A.1.3).
+     */
+    public record CrowdOffloadSync(
+        String worldId,
+        int sectionX,
+        int sectionZ,
+        String primaryShardId,
+        long leaseEpoch,
+        int maxPlayersPerOffload,
+        long expiresAtMillis,
+        List<String> offloadShardIds,
+        int topologyMode,
+        String multicastGroup,
+        int multicastPort,
+        long timestampMillis
+    ) {
+        public CrowdOffloadSync {
+            offloadShardIds = offloadShardIds == null ? List.of() : List.copyOf(offloadShardIds);
+            multicastGroup = multicastGroup == null ? "" : multicastGroup;
+        }
+    }
+
+    public record KinematicIdentityEntry(
+        int playerSlotId,
+        UUID playerId,
+        String playerName
+    ) {
+    }
+
+    /**
+     * Exact 24-byte quantized kinematic struct ({@code goldleaf-ADR-036} A.1.6).
+     */
+    public record QuantizedKinematic24B(
+        int playerSlotId,
+        int qx,
+        int qy,
+        int qz,
+        byte yRot,
+        byte xRot,
+        byte yHeadRot,
+        byte flags,
+        short qvx,
+        short qvz
+    ) {
+        public static QuantizedKinematic24B fromWorldCoords(
+            final int playerSlotId,
+            final int regionOriginX,
+            final int regionOriginZ,
+            final double x,
+            final double y,
+            final double z,
+            final float yRotDeg,
+            final float xRotDeg,
+            final float yHeadRotDeg,
+            final byte flags,
+            final double vxBlocksPerTick,
+            final double vzBlocksPerTick
+        ) {
+            final int qx = (int) Math.round((x - (regionOriginX << 9)) * 4096.0D);
+            final int qy = (int) Math.round(y * 4096.0D);
+            final int qz = (int) Math.round((z - (regionOriginZ << 9)) * 4096.0D);
+            final byte qYRot = (byte) Math.floor(yRotDeg * 256.0F / 360.0F);
+            final byte qXRot = (byte) Math.floor(xRotDeg * 256.0F / 360.0F);
+            final byte qYHeadRot = (byte) Math.floor(yHeadRotDeg * 256.0F / 360.0F);
+            final short qvx = clampQuantizedVelocity(vxBlocksPerTick);
+            final short qvz = clampQuantizedVelocity(vzBlocksPerTick);
+            return new QuantizedKinematic24B(playerSlotId, qx, qy, qz, qYRot, qXRot, qYHeadRot, flags, qvx, qvz);
+        }
+
+        public double toWorldX(final int regionOriginX) {
+            return (regionOriginX << 9) + (this.qx / 4096.0D);
+        }
+
+        public double toWorldY() {
+            return this.qy / 4096.0D;
+        }
+
+        public double toWorldZ(final int regionOriginZ) {
+            return (regionOriginZ << 9) + (this.qz / 4096.0D);
+        }
+
+        public double toVx() {
+            return this.qvx / 4096.0D;
+        }
+
+        public double toVz() {
+            return this.qvz / 4096.0D;
+        }
+
+        public boolean isRing2Decimated() {
+            return (this.flags & KINEMATIC_FLAG_RING2_DECIMATED) != 0;
+        }
+
+        public boolean isSetbackPurge() {
+            return (this.flags & KINEMATIC_FLAG_SETBACK_PURGE) != 0;
+        }
+
+        private static short clampQuantizedVelocity(final double blocksPerTick) {
+            if (!Double.isFinite(blocksPerTick)) {
+                return 0;
+            }
+            final double clamped = Math.max(-8.0D, Math.min(7.999755859375D, blocksPerTick));
+            final long q = Math.round(clamped * 4096.0D);
+            return (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, q));
+        }
+    }
+
+    public record QuantizedKinematicBatchV11(
+        String originShardId,
+        String worldId,
+        int subMode,
+        long tickSeq,
+        int regionOriginX,
+        int regionOriginZ,
+        List<KinematicIdentityEntry> identities,
+        List<QuantizedKinematic24B> samples
+    ) {
+        public QuantizedKinematicBatchV11 {
+            identities = identities == null ? List.of() : List.copyOf(identities);
+            samples = samples == null ? List.of() : List.copyOf(samples);
+        }
     }
 
     public record LeaseSync(RegionShardFence.RegionLeaseRecord lease) {
@@ -468,6 +696,8 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
      * Opens a live UDP {@link DatagramChannel} bound to {@code bindHost:bindPort} and spawns a
      * single daemon I/O reader thread ({@code S-005}).
      */
+    // Ownership of DatagramChannel transfers to the returned AutoCloseable transport; catch closes on failure.
+    @SuppressWarnings("java:S2095")
     public static GoldLeafShardPeerTransport openUdp(
         final String localNodeId,
         final String bindHost,
@@ -677,10 +907,22 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         }
     }
 
+    public boolean hasPeerAddress(final InetSocketAddress address) {
+        if (address == null) {
+            return false;
+        }
+        return this.peerAddresses.containsValue(address);
+    }
+
     public int broadcastFrame(final byte[] frameBytes) {
         int sent = 0;
-        for (final String peerId : this.peerAddresses.keySet()) {
-            if (this.sendFrame(peerId, frameBytes)) {
+        final java.util.Set<InetSocketAddress> sentAddresses = new java.util.HashSet<>();
+        for (final Map.Entry<String, InetSocketAddress> entry : this.peerAddresses.entrySet()) {
+            final InetSocketAddress target = entry.getValue();
+            if (target == null || !sentAddresses.add(target)) {
+                continue;
+            }
+            if (this.sendFrame(entry.getKey(), frameBytes)) {
                 sent++;
             }
         }
@@ -805,7 +1047,7 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     }
 
     public static byte[] encodeCombatArbitration(final CombatArbitration msg) {
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream(72);
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(msg.extVersion() > 0 ? 96 : 72);
         try (DataOutputStream out = new DataOutputStream(baos)) {
             writeHeader(out, FRAME_COMBAT_ARBITRATION);
             out.writeUTF(msg.worldId());
@@ -820,6 +1062,13 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             out.writeUTF(msg.damageType());
             out.writeBoolean(msg.resolution());
             out.writeBoolean(msg.approved());
+            if (msg.extVersion() >= COMBAT_EXT_VERSION_V11) {
+                out.writeByte(COMBAT_EXT_VERSION_V11);
+                out.writeLong(msg.fireEpochMs());
+                out.writeInt(msg.attackerOneWayLatencyMs());
+                out.writeLong(msg.regionMutationSeq());
+                out.writeByte(msg.combatFlags() & 0xFF);
+            }
         } catch (final IOException impossible) {
             throw new IllegalStateException(impossible);
         }
@@ -835,6 +1084,30 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             final String damageType = in.readUTF();
             final boolean resolution = in.readBoolean();
             final boolean approved = in.readBoolean();
+            if (in.available() >= 22) {
+                final int extVersion = in.readUnsignedByte();
+                if (extVersion != COMBAT_EXT_VERSION_V11) {
+                    throw new IOException("Unsupported 0x12 v1.1 extVersion: " + extVersion);
+                }
+                final long fireEpochMs = in.readLong();
+                final int attackerOneWayLatencyMs = in.readInt();
+                final long regionMutationSeq = in.readLong();
+                final int combatFlags = in.readUnsignedByte();
+                return new CombatArbitration(
+                    worldId,
+                    victimId,
+                    attackerId,
+                    damage,
+                    damageType,
+                    resolution,
+                    approved,
+                    extVersion,
+                    fireEpochMs,
+                    attackerOneWayLatencyMs,
+                    regionMutationSeq,
+                    combatFlags
+                );
+            }
             return new CombatArbitration(worldId, victimId, attackerId, damage, damageType, resolution, approved);
         }
     }
@@ -1712,6 +1985,166 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     }
 
     /**
+     * Decoded {@code 0x21} ({@link #FRAME_EC_BLOB_OP}) payload for NAS-less RAID-5/6 cold
+     * {@code .lca} fragment RPC ({@code goldleaf-ADR-036} §3.7, {@code S-004}, {@code S-005}).
+     */
+    public record EcBlobOp(
+        int op,
+        UUID requestId,
+        String originShardId,
+        String worldId,
+        String storageCategory,
+        int regionX,
+        int regionZ,
+        int shardIndex,
+        int dataShards,
+        int parityShards,
+        long generation,
+        int originalLength,
+        int originalCrc32c,
+        int shardCrc32c,
+        int chunkIndex,
+        int chunkCount,
+        int status,
+        long timestampMillis,
+        byte[] payload
+    ) {
+        public EcBlobOp {
+            Objects.requireNonNull(requestId, "requestId");
+            Objects.requireNonNull(originShardId, "originShardId");
+            Objects.requireNonNull(worldId, "worldId");
+            Objects.requireNonNull(storageCategory, "storageCategory");
+            payload = payload == null ? new byte[0] : payload.clone();
+        }
+    }
+
+    public static byte[] encodeEcBlobOp(
+        final EcBlobOp op,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        Objects.requireNonNull(op, "op");
+        validateEcBlobOp(op);
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(128 + op.payload().length);
+        try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+            body.writeByte(op.op());
+            body.writeLong(op.requestId().getMostSignificantBits());
+            body.writeLong(op.requestId().getLeastSignificantBits());
+            body.writeUTF(op.originShardId());
+            body.writeUTF(op.worldId());
+            body.writeUTF(op.storageCategory());
+            body.writeInt(op.regionX());
+            body.writeInt(op.regionZ());
+            body.writeShort(op.shardIndex());
+            body.writeByte(op.dataShards());
+            body.writeByte(op.parityShards());
+            body.writeLong(op.generation());
+            body.writeInt(op.originalLength());
+            body.writeInt(op.originalCrc32c());
+            body.writeInt(op.shardCrc32c());
+            body.writeInt(op.chunkIndex());
+            body.writeInt(op.chunkCount());
+            body.writeByte(op.status());
+            body.writeLong(op.timestampMillis());
+            body.writeInt(op.payload().length);
+            if (op.payload().length > 0) {
+                body.write(op.payload());
+            }
+        }
+        return wrapAuthenticatedEnvelope(FRAME_EC_BLOB_OP, bodyBuf.toByteArray(), clusterSecret);
+    }
+
+    public static EcBlobOp decodeEcBlobOp(
+        final byte[] frameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] bodyBytes = unwrapAuthenticatedEnvelope(frameBytes, FRAME_EC_BLOB_OP, clusterSecret);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+            final int opCode = in.readUnsignedByte();
+            final UUID requestId = new UUID(in.readLong(), in.readLong());
+            final String originShardId = in.readUTF();
+            final String worldId = in.readUTF();
+            final String storageCategory = in.readUTF();
+            final int regionX = in.readInt();
+            final int regionZ = in.readInt();
+            final int shardIndex = in.readShort();
+            final int dataShards = in.readUnsignedByte();
+            final int parityShards = in.readUnsignedByte();
+            final long generation = in.readLong();
+            final int originalLength = in.readInt();
+            final int originalCrc32c = in.readInt();
+            final int shardCrc32c = in.readInt();
+            final int chunkIndex = in.readInt();
+            final int chunkCount = in.readInt();
+            final int status = in.readUnsignedByte();
+            final long timestampMillis = in.readLong();
+            final int payloadLen = in.readInt();
+            if (payloadLen < 0 || payloadLen > MAX_EC_CHUNK_PAYLOAD_BYTES) {
+                throw new IOException("0x21 payloadLen out of bounds: " + payloadLen);
+            }
+            final byte[] payload = payloadLen == 0 ? new byte[0] : in.readNBytes(payloadLen);
+            if (payload.length != payloadLen) {
+                throw new IOException("Truncated 0x21 payload: expected " + payloadLen + ", got " + payload.length);
+            }
+            if (in.available() != 0) {
+                throw new IOException("Unexpected trailing bytes in 0x21 body: " + in.available());
+            }
+            final EcBlobOp decoded = new EcBlobOp(
+                opCode,
+                requestId,
+                originShardId,
+                worldId,
+                storageCategory,
+                regionX,
+                regionZ,
+                shardIndex,
+                dataShards,
+                parityShards,
+                generation,
+                originalLength,
+                originalCrc32c,
+                shardCrc32c,
+                chunkIndex,
+                chunkCount,
+                status,
+                timestampMillis,
+                payload
+            );
+            validateEcBlobOp(decoded);
+            return decoded;
+        }
+    }
+
+    private static void validateEcBlobOp(final EcBlobOp op) throws IOException {
+        if (op.op() < EC_OP_PUT_CHUNK || op.op() > EC_OP_PROBE_RESP) {
+            throw new IOException("0x21 unknown op: " + op.op());
+        }
+        if (op.originShardId().isBlank() || op.originShardId().length() > 64) {
+            throw new IOException("0x21 invalid originShardId");
+        }
+        if (op.worldId().isBlank() || op.storageCategory().isBlank()) {
+            throw new IOException("0x21 worldId and storageCategory must not be blank");
+        }
+        if (op.shardIndex() < -1 || op.shardIndex() > 255) {
+            throw new IOException("0x21 shardIndex out of range [-1, 255]: " + op.shardIndex());
+        }
+        if (op.originalLength() < 0) {
+            throw new IOException("0x21 originalLength must be >= 0: " + op.originalLength());
+        }
+        if (op.chunkIndex() < 0 || op.chunkCount() < 0 || op.chunkCount() > MAX_EC_CHUNK_COUNT) {
+            throw new IOException("0x21 invalid chunk bounds: index=" + op.chunkIndex() + ", count=" + op.chunkCount());
+        }
+        if (op.chunkCount() > 0 && op.chunkIndex() >= op.chunkCount()) {
+            throw new IOException("0x21 chunkIndex >= chunkCount: " + op.chunkIndex() + " >= " + op.chunkCount());
+        }
+        if (op.status() < EC_STATUS_OK || op.status() > EC_STATUS_ERROR) {
+            throw new IOException("0x21 invalid status: " + op.status());
+        }
+        if (op.payload().length > MAX_EC_CHUNK_PAYLOAD_BYTES) {
+            throw new IOException("0x21 payload exceeds MAX_EC_CHUNK_PAYLOAD_BYTES: " + op.payload().length);
+        }
+    }
+
+    /**
      * Wraps {@code bodyBytes} in the {@code goldleaf-ADR-036} A.1.1 authenticated envelope:
      * {@code [6B LSHD header] [int32 crc32c] [byte[16] hmacTag] [int32 bodyLen] [bodyBytes]}.
      */
@@ -1995,6 +2428,374 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             if (kick.playerId() == null || kick.winningProxyId() == null || kick.winningProxyId().isBlank()) {
                 throw new IOException("Invalid 0x1F duplicate kick notice");
             }
+        }
+    }
+
+    // =========================================================================
+    // LSHD v1.1 Extensions (0x10 v1.1, 0x1C v1.1) & 0x1E Crowd Offload Codec
+    // =========================================================================
+
+    public static int packCausalMicroDelta(
+        final int chunkOffsetX,
+        final int chunkOffsetZ,
+        final int localX,
+        final int localZ,
+        final int localY,
+        final boolean solid
+    ) {
+        return ((chunkOffsetX & 0xF) << 28)
+            | ((chunkOffsetZ & 0xF) << 24)
+            | ((localX & 0xF) << 20)
+            | ((localZ & 0xF) << 16)
+            | ((localY & 0x3FF) << 6)
+            | (solid ? (1 << 5) : 0);
+    }
+
+    public static CausalMicroDelta unpackCausalMicroDelta(final int packed) {
+        return new CausalMicroDelta(
+            (packed >>> 28) & 0xF,
+            (packed >>> 24) & 0xF,
+            (packed >>> 20) & 0xF,
+            (packed >>> 16) & 0xF,
+            (packed >>> 6) & 0x3FF,
+            ((packed >>> 5) & 0x1) != 0
+        );
+    }
+
+    public static boolean isHaloVoxelBatchV11(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_HALO_VOXEL_BATCH)) {
+            in.readUTF();
+            in.readLong();
+            return in.readInt() == -1;
+        }
+    }
+
+    public static byte[] encodeHaloVoxelBatchV11(final HaloVoxelBatchV11 batch) throws IOException {
+        Objects.requireNonNull(batch, "batch");
+        if (batch.worldId() == null || batch.worldId().isBlank()) {
+            throw new IOException("0x10 v1.1 worldId must not be blank");
+        }
+        final byte[] payload = batch.payload() != null ? batch.payload() : new byte[0];
+        if (payload.length > MAX_HALO_V11_PAYLOAD_BYTES) {
+            throw new IOException("0x10 v1.1 payload exceeds max bytes: " + payload.length);
+        }
+        final int[] microDeltas = batch.causalMicroDeltas() != null ? batch.causalMicroDeltas() : new int[0];
+        if (microDeltas.length > MAX_CAUSAL_MICRO_DELTAS) {
+            throw new IOException("0x10 v1.1 causalMicroDeltas exceeds max count: " + microDeltas.length);
+        }
+        final int effectiveFlags = microDeltas.length > 0
+            ? (batch.flags() | HALO_V11_FLAG_HAS_CAUSAL_MICRO_DELTAS)
+            : (batch.flags() & ~HALO_V11_FLAG_HAS_CAUSAL_MICRO_DELTAS);
+        final int crc = computeCrc32c(payload);
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(48 + payload.length + microDeltas.length * 4);
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            writeHeader(out, FRAME_HALO_VOXEL_BATCH);
+            out.writeUTF(batch.worldId());
+            out.writeLong(batch.regionId());
+            out.writeInt(-1); // v1.1 sentinel
+            out.writeByte(effectiveFlags & 0xFF);
+            out.writeLong(batch.regionMutationSeq());
+            out.writeInt(crc);
+            out.writeInt(payload.length);
+            out.write(payload);
+            out.writeShort(microDeltas.length);
+            for (final int delta : microDeltas) {
+                out.writeInt(delta);
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    public static HaloVoxelBatchV11 decodeHaloVoxelBatchV11(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_HALO_VOXEL_BATCH)) {
+            final String worldId = in.readUTF();
+            final long regionId = in.readLong();
+            final int sentinel = in.readInt();
+            if (sentinel != -1) {
+                throw new IOException("Expected 0x10 v1.1 sentinel -1, got " + sentinel);
+            }
+            if (worldId.isBlank()) {
+                throw new IOException("0x10 v1.1 worldId must not be blank");
+            }
+            final int flags = in.readUnsignedByte();
+            final long regionMutationSeq = in.readLong();
+            final int expectedCrc = in.readInt();
+            final int payloadLen = in.readInt();
+            if (payloadLen < 0 || payloadLen > MAX_HALO_V11_PAYLOAD_BYTES) {
+                throw new IOException("Invalid 0x10 v1.1 payloadLen: " + payloadLen);
+            }
+            final byte[] payload = payloadLen == 0 ? new byte[0] : in.readNBytes(payloadLen);
+            if (payload.length != payloadLen) {
+                throw new IOException("Truncated 0x10 v1.1 payload: expected " + payloadLen + ", got " + payload.length);
+            }
+            final int actualCrc = computeCrc32c(payload);
+            if (actualCrc != expectedCrc) {
+                throw new IOException(
+                    "CRC-32C mismatch on 0x10 v1.1 halo batch: expected=0x" + Integer.toHexString(expectedCrc)
+                        + ", actual=0x" + Integer.toHexString(actualCrc)
+                );
+            }
+            final int microDeltaCount = in.readUnsignedShort();
+            if (microDeltaCount > MAX_CAUSAL_MICRO_DELTAS) {
+                throw new IOException("Invalid 0x10 v1.1 microDeltaCount: " + microDeltaCount);
+            }
+            final int[] microDeltas = new int[microDeltaCount];
+            for (int i = 0; i < microDeltaCount; i++) {
+                microDeltas[i] = in.readInt();
+            }
+            return new HaloVoxelBatchV11(worldId, regionId, flags, regionMutationSeq, expectedCrc, payload, microDeltas);
+        }
+    }
+
+    public static boolean isPlayerKinematicBatchV11(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_PLAYER_KINEMATICS)) {
+            final int expectedCrc = in.readInt();
+            final int bodyLen = in.readInt();
+            if (bodyLen <= 0 || bodyLen > MAX_UDP_DATAGRAM_BYTES - 16) {
+                throw new IOException("Invalid 0x1C kinematic batch length: " + bodyLen);
+            }
+            final byte[] bodyBytes = in.readNBytes(bodyLen);
+            if (bodyBytes.length != bodyLen || computeCrc32c(bodyBytes) != expectedCrc) {
+                throw new IOException("Invalid or corrupt 0x1C kinematic batch");
+            }
+            try (DataInputStream body = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+                body.readUTF();
+                body.readUTF();
+                return body.readShort() == (short) -1;
+            }
+        }
+    }
+
+    public static byte[] encodeQuantizedKinematicBatchV11(final QuantizedKinematicBatchV11 batch) throws IOException {
+        Objects.requireNonNull(batch, "batch");
+        if (batch.originShardId() == null || batch.originShardId().isBlank()
+            || batch.worldId() == null || batch.worldId().isBlank()) {
+            throw new IOException("0x1C v1.1 originShardId and worldId must not be blank");
+        }
+        if (batch.subMode() < KINEMATIC_SUBMODE_DIRECT_QUANTIZED || batch.subMode() > KINEMATIC_SUBMODE_LAN_MULTICAST) {
+            throw new IOException("Invalid 0x1C v1.1 subMode: " + batch.subMode());
+        }
+        if (batch.identities().size() > MAX_QUANTIZED_KINEMATIC_ENTRIES
+            || batch.samples().size() > MAX_QUANTIZED_KINEMATIC_ENTRIES) {
+            throw new IOException("0x1C v1.1 entry count exceeds max " + MAX_QUANTIZED_KINEMATIC_ENTRIES);
+        }
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(
+            64 + batch.identities().size() * 36 + batch.samples().size() * QUANTIZED_KINEMATIC_ENTRY_BYTES
+        );
+        try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+            body.writeUTF(batch.originShardId());
+            body.writeUTF(batch.worldId());
+            body.writeShort((short) -1); // 0xFFFF v1.1 sentinel
+            body.writeByte(batch.subMode() & 0xFF);
+            body.writeLong(batch.tickSeq());
+            body.writeInt(batch.regionOriginX());
+            body.writeInt(batch.regionOriginZ());
+            body.writeShort(batch.identities().size());
+            for (final KinematicIdentityEntry id : batch.identities()) {
+                Objects.requireNonNull(id, "identity");
+                Objects.requireNonNull(id.playerId(), "identity.playerId");
+                final String name = id.playerName() != null ? id.playerName() : "";
+                body.writeInt(id.playerSlotId());
+                body.writeLong(id.playerId().getMostSignificantBits());
+                body.writeLong(id.playerId().getLeastSignificantBits());
+                body.writeUTF(name.length() > 32 ? name.substring(0, 32) : name);
+            }
+            body.writeShort(batch.samples().size());
+            for (final QuantizedKinematic24B sample : batch.samples()) {
+                Objects.requireNonNull(sample, "sample");
+                body.writeInt(sample.playerSlotId());
+                body.writeInt(sample.qx());
+                body.writeInt(sample.qy());
+                body.writeInt(sample.qz());
+                body.writeByte(sample.yRot());
+                body.writeByte(sample.xRot());
+                body.writeByte(sample.yHeadRot());
+                body.writeByte(sample.flags());
+                body.writeShort(sample.qvx());
+                body.writeShort(sample.qvz());
+            }
+        }
+        final byte[] bodyBytes = bodyBuf.toByteArray();
+        final int crc = computeCrc32c(bodyBytes);
+        final ByteArrayOutputStream frameBuf = new ByteArrayOutputStream(14 + bodyBytes.length);
+        try (DataOutputStream out = new DataOutputStream(frameBuf)) {
+            writeHeader(out, FRAME_PLAYER_KINEMATICS);
+            out.writeInt(crc);
+            out.writeInt(bodyBytes.length);
+            out.write(bodyBytes);
+        }
+        return frameBuf.toByteArray();
+    }
+
+    public static QuantizedKinematicBatchV11 decodeQuantizedKinematicBatchV11(final byte[] frameBytes) throws IOException {
+        try (DataInputStream in = openValidatedStream(frameBytes, FRAME_PLAYER_KINEMATICS)) {
+            final int expectedCrc = in.readInt();
+            final int bodyLen = in.readInt();
+            if (bodyLen <= 0 || bodyLen > MAX_UDP_DATAGRAM_BYTES - 16) {
+                throw new IOException("Invalid 0x1C v1.1 kinematic batch length: " + bodyLen);
+            }
+            final byte[] bodyBytes = in.readNBytes(bodyLen);
+            if (bodyBytes.length != bodyLen) {
+                throw new IOException("Truncated 0x1C v1.1 kinematic batch");
+            }
+            final int actualCrc = computeCrc32c(bodyBytes);
+            if (actualCrc != expectedCrc) {
+                throw new IOException("CRC-32C mismatch on 0x1C v1.1 kinematic batch");
+            }
+            try (DataInputStream body = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+                final String originShardId = body.readUTF();
+                final String worldId = body.readUTF();
+                final short sentinel = body.readShort();
+                if (originShardId.isBlank() || worldId.isBlank() || sentinel != (short) -1) {
+                    throw new IOException("Invalid 0x1C v1.1 header or sentinel: " + sentinel);
+                }
+                final int subMode = body.readUnsignedByte();
+                if (subMode > KINEMATIC_SUBMODE_LAN_MULTICAST) {
+                    throw new IOException("Invalid 0x1C v1.1 subMode: " + subMode);
+                }
+                final long tickSeq = body.readLong();
+                final int regionOriginX = body.readInt();
+                final int regionOriginZ = body.readInt();
+                final int identityCount = body.readUnsignedShort();
+                if (identityCount > MAX_QUANTIZED_KINEMATIC_ENTRIES) {
+                    throw new IOException("Invalid 0x1C v1.1 identityCount: " + identityCount);
+                }
+                final List<KinematicIdentityEntry> identities = new ArrayList<>(identityCount);
+                for (int i = 0; i < identityCount; i++) {
+                    final int slotId = body.readInt();
+                    final UUID uuid = new UUID(body.readLong(), body.readLong());
+                    final String name = body.readUTF();
+                    identities.add(new KinematicIdentityEntry(slotId, uuid, name));
+                }
+                final int sampleCount = body.readUnsignedShort();
+                if (sampleCount > MAX_QUANTIZED_KINEMATIC_ENTRIES) {
+                    throw new IOException("Invalid 0x1C v1.1 sampleCount: " + sampleCount);
+                }
+                final List<QuantizedKinematic24B> samples = new ArrayList<>(sampleCount);
+                for (int i = 0; i < sampleCount; i++) {
+                    samples.add(new QuantizedKinematic24B(
+                        body.readInt(),
+                        body.readInt(),
+                        body.readInt(),
+                        body.readInt(),
+                        body.readByte(),
+                        body.readByte(),
+                        body.readByte(),
+                        body.readByte(),
+                        body.readShort(),
+                        body.readShort()
+                    ));
+                }
+                return new QuantizedKinematicBatchV11(
+                    originShardId,
+                    worldId,
+                    subMode,
+                    tickSeq,
+                    regionOriginX,
+                    regionOriginZ,
+                    identities,
+                    samples
+                );
+            }
+        }
+    }
+
+    public static byte[] encodeCrowdOffloadSync(
+        final CrowdOffloadSync sync,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        Objects.requireNonNull(sync, "sync");
+        validateCrowdOffloadSync(sync);
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(96 + sync.offloadShardIds().size() * 24);
+        try (DataOutputStream out = new DataOutputStream(bodyBuf)) {
+            out.writeUTF(sync.worldId());
+            out.writeInt(sync.sectionX());
+            out.writeInt(sync.sectionZ());
+            out.writeUTF(sync.primaryShardId());
+            out.writeLong(sync.leaseEpoch());
+            out.writeInt(sync.maxPlayersPerOffload());
+            out.writeLong(sync.expiresAtMillis());
+            out.writeByte(sync.offloadShardIds().size());
+            for (final String offloadId : sync.offloadShardIds()) {
+                out.writeUTF(offloadId);
+            }
+            out.writeByte(sync.topologyMode());
+            out.writeUTF(sync.topologyMode() == TOPOLOGY_LAN_MULTICAST ? sync.multicastGroup() : "");
+            out.writeShort(sync.topologyMode() == TOPOLOGY_LAN_MULTICAST ? sync.multicastPort() : 0);
+            out.writeLong(sync.timestampMillis());
+        }
+        return wrapAuthenticatedEnvelope(FRAME_CROWD_OFFLOAD_SYNC, bodyBuf.toByteArray(), clusterSecret);
+    }
+
+    public static CrowdOffloadSync decodeCrowdOffloadSync(
+        final byte[] frameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] bodyBytes = unwrapAuthenticatedEnvelope(frameBytes, FRAME_CROWD_OFFLOAD_SYNC, clusterSecret);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+            final String worldId = in.readUTF();
+            final int sectionX = in.readInt();
+            final int sectionZ = in.readInt();
+            final String primaryShardId = in.readUTF();
+            final long leaseEpoch = in.readLong();
+            final int maxPlayersPerOffload = in.readInt();
+            final long expiresAtMillis = in.readLong();
+            final int offloadCount = in.readUnsignedByte();
+            if (offloadCount > MAX_CROWD_OFFLOAD_SHARDS) {
+                throw new IOException("Invalid 0x1E offloadCount: " + offloadCount);
+            }
+            final List<String> offloadShardIds = new ArrayList<>(offloadCount);
+            for (int i = 0; i < offloadCount; i++) {
+                offloadShardIds.add(in.readUTF());
+            }
+            final int topologyMode = in.readUnsignedByte();
+            final String multicastGroup = in.readUTF();
+            final int multicastPort = in.readUnsignedShort();
+            final long timestampMillis = in.readLong();
+            final CrowdOffloadSync sync = new CrowdOffloadSync(
+                worldId,
+                sectionX,
+                sectionZ,
+                primaryShardId,
+                leaseEpoch,
+                maxPlayersPerOffload,
+                expiresAtMillis,
+                offloadShardIds,
+                topologyMode,
+                multicastGroup,
+                multicastPort,
+                timestampMillis
+            );
+            validateCrowdOffloadSync(sync);
+            return sync;
+        }
+    }
+
+    private static void validateCrowdOffloadSync(final CrowdOffloadSync sync) throws IOException {
+        if (sync.worldId() == null || sync.worldId().isBlank()
+            || sync.primaryShardId() == null || sync.primaryShardId().isBlank()) {
+            throw new IOException("0x1E worldId and primaryShardId must not be blank");
+        }
+        if (sync.leaseEpoch() <= 0L) {
+            throw new IOException("0x1E leaseEpoch must be > 0, got " + sync.leaseEpoch());
+        }
+        if (sync.maxPlayersPerOffload() <= 0) {
+            throw new IOException("0x1E maxPlayersPerOffload must be > 0, got " + sync.maxPlayersPerOffload());
+        }
+        if (sync.offloadShardIds().size() > MAX_CROWD_OFFLOAD_SHARDS) {
+            throw new IOException("0x1E offloadShardIds exceeds max " + MAX_CROWD_OFFLOAD_SHARDS);
+        }
+        for (final String offloadId : sync.offloadShardIds()) {
+            if (offloadId == null || offloadId.isBlank() || offloadId.equals(sync.primaryShardId())) {
+                throw new IOException("0x1E invalid offloadShardId: " + offloadId);
+            }
+        }
+        if (sync.topologyMode() != TOPOLOGY_STAR_AGGREGATOR && sync.topologyMode() != TOPOLOGY_LAN_MULTICAST) {
+            throw new IOException("0x1E invalid topologyMode: " + sync.topologyMode());
+        }
+        if (sync.topologyMode() == TOPOLOGY_LAN_MULTICAST
+            && (sync.multicastGroup().isBlank() || sync.multicastPort() < 1 || sync.multicastPort() > 65_535)) {
+            throw new IOException("0x1E LAN_MULTICAST requires valid multicastGroup and multicastPort");
         }
     }
 

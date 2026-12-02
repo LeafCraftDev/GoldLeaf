@@ -297,6 +297,41 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
         return List.copyOf(owned);
     }
 
+    /**
+     * Returns an immutable non-blocking snapshot of all unexpired leases across all owners for
+     * {@link ShardPlacementPolicy} neighbor discovery and RAID-1 mirror sync ({@code goldleaf-ADR-036}
+     * §3.4–§3.5, {@code S-005}).
+     */
+    public List<RegionLeaseRecord> listActiveLeases() {
+        final long now = this.clockMs.getAsLong();
+        final List<RegionLeaseRecord> active = new ArrayList<>();
+        for (final RegionLeaseRecord record : this.leases.values()) {
+            if (!record.isExpiredAt(now)) {
+                active.add(record);
+            }
+        }
+        return List.copyOf(active);
+    }
+
+    /**
+     * Returns an immutable non-blocking snapshot of expired leases previously owned by
+     * {@code ownerShardId} so designated RAID-1 backups can perform {@code epoch + 1} crash
+     * takeover ({@code goldleaf-ADR-036} §3.6, {@code S-005}).
+     */
+    public List<RegionLeaseRecord> listExpiredLeasesForOwner(final String ownerShardId) {
+        if (ownerShardId == null || ownerShardId.isBlank()) {
+            return List.of();
+        }
+        final long now = this.clockMs.getAsLong();
+        final List<RegionLeaseRecord> expired = new ArrayList<>();
+        for (final RegionLeaseRecord record : this.leases.values()) {
+            if (ownerShardId.equals(record.ownerShardId()) && record.isExpiredAt(now)) {
+                expired.add(record);
+            }
+        }
+        return List.copyOf(expired);
+    }
+
     public void clear() {
         this.leases.clear();
     }

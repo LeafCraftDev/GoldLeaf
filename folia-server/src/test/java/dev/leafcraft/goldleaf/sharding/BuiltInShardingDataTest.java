@@ -127,9 +127,10 @@ final class BuiltInShardingDataTest {
             serviceB.attachEngine(engineB);
 
             final List<ShardStateService.RegistrationHandle> builtIns = BuiltInShardingDataContributors.registerAll(serviceA);
-            assertEquals(2, builtIns.size());
+            assertEquals(3, builtIns.size());
             assertTrue(serviceA.registeredContributorIds().contains(BuiltInShardingDataContributors.ADVANCEMENTS_STATS_ID));
             assertTrue(serviceA.registeredContributorIds().contains(BuiltInShardingDataContributors.VANILLA_COMPANIONS_ID));
+            assertTrue(serviceA.registeredContributorIds().contains(BuiltInShardingDataContributors.HUD_SUBSCRIPTION_ID));
 
             final List<Runnable> dispatchedTasks = new CopyOnWriteArrayList<>();
             try (BuiltInScoreboardSyncBridge bridgeA = new BuiltInScoreboardSyncBridge(serviceA, () -> null, Runnable::run);
@@ -155,7 +156,7 @@ final class BuiltInShardingDataTest {
             }
 
             final int removed = serviceA.unregisterAllForOwner(BuiltInShardingDataContributors.OWNER_ID);
-            assertEquals(2, removed);
+            assertEquals(3, removed);
             assertTrue(serviceA.registeredContributorIds().isEmpty());
         }
     }
@@ -266,5 +267,31 @@ final class BuiltInShardingDataTest {
         assertEquals(1, BuiltInShardingDataContributors.pendingCompanionDiscardCount());
         assertEquals(0, BuiltInShardingDataContributors.discardPendingCompanionsOnHandoffDisconnect(playerId));
         assertEquals(0, BuiltInShardingDataContributors.pendingCompanionDiscardCount());
+    }
+
+    @Test
+    void hudSubscriptionRoundTripsAcrossHandoff() {
+        final GoldLeafShardStateService service = new GoldLeafShardStateService(System::currentTimeMillis);
+        BuiltInShardingDataContributors.registerAll(service);
+        final UUID playerId = UUID.randomUUID();
+        final dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot snapshot =
+            dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot.global();
+        try {
+            snapshot.setHudEnabled(playerId, true);
+            assertTrue(snapshot.isHudSubscribed(playerId));
+            final CompoundTag snapshotTag = new CompoundTag();
+            final int captured = service.capturePlayerContributions(playerId, "minecraft:overworld", "shard-b", snapshotTag);
+            assertEquals(1, captured, "HUD subscription contributor should serialize into 0x15 snapshot");
+
+            snapshot.setHudEnabled(playerId, false);
+            assertFalse(snapshot.isHudSubscribed(playerId));
+
+            final int applied = service.applyPlayerContributions(playerId, "minecraft:overworld", snapshotTag);
+            assertEquals(1, applied);
+            assertTrue(snapshot.isHudSubscribed(playerId), "HUD opt-in should be restored on arrival shard");
+        } finally {
+            snapshot.setHudEnabled(playerId, false);
+            service.unregisterAllForOwner(BuiltInShardingDataContributors.OWNER_ID);
+        }
     }
 }

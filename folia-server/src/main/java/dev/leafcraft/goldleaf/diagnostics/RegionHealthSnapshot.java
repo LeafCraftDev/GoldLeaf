@@ -31,8 +31,14 @@ public final class RegionHealthSnapshot {
         int playerCount
     ) {
         public String formatHudLine() {
+            final dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine shardEngine =
+                dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar.getActiveEngine();
+            final String shardPrefix = shardEngine != null
+                ? "Shard '" + shardEngine.localNodeId() + "' | "
+                : "";
             return String.format(
-                "Region (%d,%d) %s | %.2f TPS | %.2fms (p95 %.2fms) | %d chunks, %d ent, %d pl",
+                "%sRegion (%d,%d) %s | %.2f TPS | %.2fms (p95 %.2fms) | %d chunks, %d ent, %d pl",
+                shardPrefix,
                 this.centerChunkX,
                 this.centerChunkZ,
                 this.worldName,
@@ -74,6 +80,16 @@ public final class RegionHealthSnapshot {
 
     public boolean isHudSubscribed(final UUID playerId) {
         return this.anyHudActive && this.hudSubscribers.contains(playerId);
+    }
+
+    public void setHudEnabled(final UUID playerId, final boolean enabled) {
+        Objects.requireNonNull(playerId, "playerId");
+        if (enabled) {
+            this.hudSubscribers.add(playerId);
+        } else {
+            this.hudSubscribers.remove(playerId);
+        }
+        this.anyHudActive = !this.hudSubscribers.isEmpty();
     }
 
     public void onPlayerQuit(final UUID playerId) {

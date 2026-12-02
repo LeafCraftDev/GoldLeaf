@@ -178,8 +178,128 @@ public final class GoldLeafConfig {
         @Comment("Spatial placement, 0x1D heartbeat telemetry, and 0x20 Pre-Warm Atomic Cutover warm-reboot settings (goldleaf-ADR-036).")
         public Placement placement = new Placement();
 
+        @Setting("crowd-offload")
+        @Comment("Same-area Shared-World Crowd Offload spillover (0x1E), 3-plane netcode, and 3-ring kinematic LOD settings (goldleaf-ADR-036 §3.3).")
+        public CrowdOffload crowdOffload = new CrowdOffload();
+
+        @ConfigSerializable
+        public static final class CrowdOffload {
+
+            @Setting("enabled")
+            @Comment("Opt-in same-area Shared-World Crowd Offload spillover via LSHD 0x1E (default false).")
+            public boolean enabled = false;
+
+            @Setting("player-threshold")
+            @Comment("Section player count triggering crowd offload scale-up (must be >= 2, default 80).")
+            public int playerThreshold = 80;
+
+            @Setting("release-threshold")
+            @Comment("Combined section occupancy below which offload shards drain down (must be >= 0 and < player-threshold, default 55).")
+            public int releaseThreshold = 55;
+
+            @Setting("mspt-threshold")
+            @Comment("Sustained primary MSPT threshold in milliseconds triggering crowd offload scale-up (must be > 0.0, default 35.0).")
+            public double msptThreshold = 35.0D;
+
+            @Setting("hold-sec")
+            @Comment("Sustained pressure window in seconds before adding an offload shard (must be >= 1, default 15).")
+            public int holdSec = 15;
+
+            @Setting("cooldown-sec")
+            @Comment("Sustained low-load window in seconds before draining an offload shard back to primary (must be >= 1, default 60).")
+            public int cooldownSec = 60;
+
+            @Setting("max-offload-shards-per-section")
+            @Comment("Upper bound on concurrent offload shards per hot 16x16 section in [1, 16] (default 4).")
+            public int maxOffloadShardsPerSection = 4;
+
+            @Setting("same-pop-preferred")
+            @Comment("Prefer same-PoP offload shards so high-rate 0x10/0x1C traffic stays on local LAN (default true).")
+            public boolean samePopPreferred = true;
+
+            @Setting("kinematics-topology")
+            @Comment("Crowd-offload 0x1C fanout topology: STAR_AGGREGATOR | LAN_MULTICAST (default STAR_AGGREGATOR).")
+            public String kinematicsTopology = "STAR_AGGREGATOR";
+
+            @Setting("multicast-group")
+            @Comment("IPv4/IPv6 multicast group used only when kinematics-topology == LAN_MULTICAST.")
+            public String multicastGroup = "239.255.76.83";
+
+            @Setting("multicast-port")
+            @Comment("Multicast UDP port in [1, 65535] used only when kinematics-topology == LAN_MULTICAST.")
+            public int multicastPort = 25586;
+
+            @Setting("max-proximate-peer-shards")
+            @Comment("Cap on high-rate peer fanout per hot section (must be >= 1, default 4).")
+            public int maxProximatePeerShards = 4;
+
+            @Setting("ring1-max-live-replicas")
+            @Comment("Maximum 20 Hz resident ServerPlayer replicas per observer (tapered by local same-shard players, must be >= 0, default 40).")
+            public int ring1MaxLiveReplicas = 40;
+
+            @Setting("ring2-max-decimated-players")
+            @Comment("Maximum mid-range decimated virtual players before Ring 3 culling (must be >= 0, default 120).")
+            public int ring2MaxDecimatedPlayers = 120;
+
+            @Setting("ring2-update-hz")
+            @Comment("Decimated update rate in Hz for Ring 2 crowd players in [1, 20] (default 4).")
+            public int ring2UpdateHz = 4;
+
+            @Setting("per-observer-max-bytes-per-sec")
+            @Comment("Hard per-observer kinematics/halo bandwidth ceiling in bytes/sec (must be >= 1024, default 32768).")
+            public int perObserverMaxBytesPerSec = 32_768;
+
+            @Setting("world-delta-coalesce-ticks")
+            @Comment("Bulk 0x10 v1.1 world-delta coalescing window in ticks in [1, 20] (default 2).")
+            public int worldDeltaCoalesceTicks = 2;
+
+            @Setting("combat-rewind-max-ms")
+            @Comment("Hard clamp on Stage-1 attacker-shard hitbox rewind in milliseconds in [0, 500] (default 200).")
+            public int combatRewindMaxMs = 200;
+
+            @Setting("combat-history-window-ms")
+            @Comment("Per-player remote hitbox ring-buffer retention window in milliseconds (must be >= combat-rewind-max-ms, default 350).")
+            public int combatHistoryWindowMs = 350;
+
+            @Setting("lca-wire-dict-enabled")
+            @Comment("Enables dynamic .lca ODCT/LCD2 wire dictionary encoding on 0x10 v1.1 payloads (zero Zlib/static dicts, default true).")
+            public boolean lcaWireDictEnabled = true;
+        }
+
         @ConfigSerializable
         public static final class Placement {
+
+            @Setting("policy")
+            @Comment("Spatial placement and declustered RAID-1 policy: NONE | STATIC | SPATIAL_DECLUSTERED_RAID1 (goldleaf-ADR-036 §4.2).")
+            public String policy = "SPATIAL_DECLUSTERED_RAID1";
+
+            @Setting("capacity-weight")
+            @Comment("Shard capacity weight in [0.0, 16.0] (0.0 = auto-derive from CPU cores, heap, and free NVMe per ADR-036 A.3.3).")
+            public double capacityWeight = 0.0D;
+
+            @Setting("replication-factor")
+            @Comment("Hot/warm local .lca replication factor in [1, 4] (1 = primary only, 2 = primary + 1 RAID-1 mirror; default 2).")
+            public int replicationFactor = 2;
+
+            @Setting("overlap-as-replica")
+            @Comment("Reuses adjacent border neighbor safety-ring copies as RAID-1 mirrors with zero extra NVMe duplication (default true).")
+            public boolean overlapAsReplica = true;
+
+            @Setting("offload-as-replica")
+            @Comment("Reuses active crowd-offload shard copies as RAID-1 mirrors with zero extra NVMe duplication (default true).")
+            public boolean offloadAsReplica = true;
+
+            @Setting("auto-failover-enabled")
+            @Comment("Opt-in automatic epoch+1 takeover by designated RAID-1 backups when a primary misses heartbeats and its leases expire (default false).")
+            public boolean autoFailoverEnabled = false;
+
+            @Setting("mirror-sync-interval-sec")
+            @Comment("Off-tick 0x19/0x1A chunk-hash delta sync interval in seconds for designated RAID-1 backup regions (must be >= 5, default 30; S-005).")
+            public int mirrorSyncIntervalSec = 30;
+
+            @Setting("static-territories")
+            @Comment("Optional pinned static territory bounding boxes [{ world, min-region-x, max-region-x, min-region-z, max-region-z, primary-shard }].")
+            public java.util.List<StaticTerritory> staticTerritories = new java.util.ArrayList<>();
 
             @Setting("heartbeat-interval-ms")
             @Comment("Off-tick LSHD 0x1D heartbeat/load broadcast interval in milliseconds (must be >= 250, default 2000; S-005).")
@@ -220,6 +340,48 @@ public final class GoldLeafConfig {
             @Setting("locale-migration-combat-freeze-ms")
             @Comment("Freeze window in milliseconds after cross-shard 0x12 combat during which locale lease migration is suppressed (must be >= 0, default 10000).")
             public long localeMigrationCombatFreezeMs = 10_000L;
+
+            @Setting("rebalance-enabled")
+            @Comment("Opt-in perimeter-penalized dynamic load rebalancing via 0x20 Pre-Warm Atomic Cutover (goldleaf-ADR-036 §3.1.2, default false).")
+            public boolean rebalanceEnabled = false;
+
+            @Setting("rebalance-mspt-delta")
+            @Comment("Minimum MSPT delta (> 0.0) between overloaded local shard and underloaded peer to consider boundary migration (default 12.0).")
+            public double rebalanceMsptDelta = 12.0D;
+
+            @Setting("rebalance-hold-sec")
+            @Comment("Sustained imbalance window in seconds (>= 1) before migrating a boundary section (default 30).")
+            public int rebalanceHoldSec = 30;
+
+            @Setting("rebalance-cooldown-sec")
+            @Comment("Minimum per-section cooldown in seconds (>= 1) between load-driven migrations (default 120).")
+            public int rebalanceCooldownSec = 120;
+
+            @Setting("seam-perimeter-weight")
+            @Comment("Beta penalty weight (>= 0.0) on SeamPerimeter in Cost = alpha * LoadImbalance + beta * SeamPerimeter (default 1.5).")
+            public double seamPerimeterWeight = 1.5D;
+
+            @ConfigSerializable
+            public static final class StaticTerritory {
+
+                @Setting("world")
+                public String world = "minecraft:overworld";
+
+                @Setting("min-region-x")
+                public int minRegionX = 0;
+
+                @Setting("max-region-x")
+                public int maxRegionX = 0;
+
+                @Setting("min-region-z")
+                public int minRegionZ = 0;
+
+                @Setting("max-region-z")
+                public int maxRegionZ = 0;
+
+                @Setting("primary-shard")
+                public String primaryShard = "";
+            }
         }
 
         @ConfigSerializable
@@ -284,6 +446,26 @@ public final class GoldLeafConfig {
             @Setting("peer-delta-sync-enabled")
             @Comment("When true, prefers peer-to-peer chunk-hash manifest delta sync (0x19/0x1A) before falling back to cold-store region fetches (default true).")
             public boolean peerDeltaSyncEnabled = true;
+
+            @Setting("cold-store-mode")
+            @Comment("Cold archive backend mode: FILESYSTEM (shared POSIX/NFS cold-store-dir, default) or ERASURE_CODED_PEER (NAS-less RAID-5/6 Reed-Solomon peer archive, goldleaf-ADR-036 §3.7).")
+            public String coldStoreMode = "FILESYSTEM";
+
+            @Setting("erasure-shard-dir")
+            @Comment("Local NVMe directory storing GLEC erasure-coded cold fragments when cold-store-mode is ERASURE_CODED_PEER (blank defaults to ./goldleaf-cold-ec).")
+            public String erasureShardDir = "";
+
+            @Setting("erasure-data-shards")
+            @Comment("Reed-Solomon data shard count k for ERASURE_CODED_PEER cold archiving ([1, 16], default 2 for 3-node RAID-5).")
+            public int erasureDataShards = 2;
+
+            @Setting("erasure-parity-shards")
+            @Comment("Reed-Solomon parity shard count m for ERASURE_CODED_PEER cold archiving ([1, 8], default 1; use 2 for RAID-6 on 6+ nodes).")
+            public int erasureParityShards = 1;
+
+            @Setting("erasure-rpc-timeout-ms")
+            @Comment("Per-operation timeout in milliseconds for 0x21 erasure-coded fragment peer RPCs (must be > 0, default 5000).")
+            public long erasureRpcTimeoutMs = 5_000L;
         }
     }
 
@@ -2086,6 +2268,39 @@ public final class GoldLeafConfig {
                     + this.sharding.storage.overlapRingRegions
             );
         }
+        if (this.sharding.storage.coldStoreMode == null || this.sharding.storage.coldStoreMode.isBlank()) {
+            this.sharding.storage.coldStoreMode = "FILESYSTEM";
+        } else {
+            this.sharding.storage.coldStoreMode = this.sharding.storage.coldStoreMode.trim().toUpperCase(java.util.Locale.ROOT);
+        }
+        if (!"FILESYSTEM".equals(this.sharding.storage.coldStoreMode)
+            && !"ERASURE_CODED_PEER".equals(this.sharding.storage.coldStoreMode)) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.cold-store-mode must be FILESYSTEM or ERASURE_CODED_PEER, got '"
+                    + this.sharding.storage.coldStoreMode + "'"
+            );
+        }
+        if (this.sharding.storage.erasureShardDir == null) {
+            this.sharding.storage.erasureShardDir = "";
+        }
+        if (this.sharding.storage.erasureDataShards < 1 || this.sharding.storage.erasureDataShards > 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.erasure-data-shards must be in [1, 16], got "
+                    + this.sharding.storage.erasureDataShards
+            );
+        }
+        if (this.sharding.storage.erasureParityShards < 1 || this.sharding.storage.erasureParityShards > 8) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.erasure-parity-shards must be in [1, 8], got "
+                    + this.sharding.storage.erasureParityShards
+            );
+        }
+        if (this.sharding.storage.erasureRpcTimeoutMs <= 0L) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.storage.erasure-rpc-timeout-ms must be > 0, got "
+                    + this.sharding.storage.erasureRpcTimeoutMs
+            );
+        }
         if (this.sharding.visibility == null) {
             this.sharding.visibility = new Sharding.Visibility();
         }
@@ -2151,6 +2366,54 @@ public final class GoldLeafConfig {
         if (this.sharding.placement == null) {
             this.sharding.placement = new Sharding.Placement();
         }
+        if (this.sharding.placement.policy == null || this.sharding.placement.policy.isBlank()) {
+            this.sharding.placement.policy = "SPATIAL_DECLUSTERED_RAID1";
+        } else {
+            this.sharding.placement.policy = this.sharding.placement.policy.trim().toUpperCase(java.util.Locale.ROOT);
+        }
+        if (!"NONE".equals(this.sharding.placement.policy)
+            && !"STATIC".equals(this.sharding.placement.policy)
+            && !"SPATIAL_DECLUSTERED_RAID1".equals(this.sharding.placement.policy)) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.policy must be NONE, STATIC, or SPATIAL_DECLUSTERED_RAID1, got "
+                    + this.sharding.placement.policy
+            );
+        }
+        if (!Double.isFinite(this.sharding.placement.capacityWeight)
+            || this.sharding.placement.capacityWeight < 0.0D
+            || this.sharding.placement.capacityWeight > 16.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.capacity-weight must be in [0.0, 16.0], got "
+                    + this.sharding.placement.capacityWeight
+            );
+        }
+        if (this.sharding.placement.replicationFactor < 1 || this.sharding.placement.replicationFactor > 4) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.replication-factor must be in [1, 4], got "
+                    + this.sharding.placement.replicationFactor
+            );
+        }
+        if (this.sharding.placement.mirrorSyncIntervalSec < 5) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.mirror-sync-interval-sec must be >= 5, got "
+                    + this.sharding.placement.mirrorSyncIntervalSec
+            );
+        }
+        if (this.sharding.placement.staticTerritories == null) {
+            this.sharding.placement.staticTerritories = new java.util.ArrayList<>();
+        } else {
+            for (final Sharding.Placement.StaticTerritory territory : this.sharding.placement.staticTerritories) {
+                if (territory == null
+                    || territory.world == null || territory.world.isBlank()
+                    || territory.primaryShard == null || territory.primaryShard.isBlank()
+                    || territory.minRegionX > territory.maxRegionX
+                    || territory.minRegionZ > territory.maxRegionZ) {
+                    throw new ConfigurateException(
+                        "goldleaf.yml sharding.placement.static-territories entry has invalid bounds or blank world/primary-shard"
+                    );
+                }
+            }
+        }
         if (this.sharding.placement.heartbeatIntervalMs < 250L) {
             throw new ConfigurateException(
                 "goldleaf.yml sharding.placement.heartbeat-interval-ms must be >= 250, got "
@@ -2208,7 +2471,139 @@ public final class GoldLeafConfig {
                     + this.sharding.placement.localeMigrationCombatFreezeMs
             );
         }
+        if (!Double.isFinite(this.sharding.placement.rebalanceMsptDelta)
+            || this.sharding.placement.rebalanceMsptDelta <= 0.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.rebalance-mspt-delta must be finite and > 0, got "
+                    + this.sharding.placement.rebalanceMsptDelta
+            );
+        }
+        if (this.sharding.placement.rebalanceHoldSec < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.rebalance-hold-sec must be >= 1, got "
+                    + this.sharding.placement.rebalanceHoldSec
+            );
+        }
+        if (this.sharding.placement.rebalanceCooldownSec < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.rebalance-cooldown-sec must be >= 1, got "
+                    + this.sharding.placement.rebalanceCooldownSec
+            );
+        }
+        if (!Double.isFinite(this.sharding.placement.seamPerimeterWeight)
+            || this.sharding.placement.seamPerimeterWeight < 0.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.placement.seam-perimeter-weight must be finite and >= 0, got "
+                    + this.sharding.placement.seamPerimeterWeight
+            );
+        }
+        this.validateCrowdOffloadConfig();
         this.configVersion = CURRENT_VERSION;
+    }
+
+    private void validateCrowdOffloadConfig() throws ConfigurateException {
+        if (this.sharding.crowdOffload == null) {
+            this.sharding.crowdOffload = new Sharding.CrowdOffload();
+        }
+        final Sharding.CrowdOffload co = this.sharding.crowdOffload;
+        if (co.playerThreshold < 2) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.player-threshold must be >= 2, got " + co.playerThreshold
+            );
+        }
+        if (co.releaseThreshold < 0 || co.releaseThreshold >= co.playerThreshold) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.release-threshold must be in [0, player-threshold), got "
+                    + co.releaseThreshold + " vs " + co.playerThreshold
+            );
+        }
+        if (!Double.isFinite(co.msptThreshold) || co.msptThreshold <= 0.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.mspt-threshold must be finite and > 0, got " + co.msptThreshold
+            );
+        }
+        if (co.holdSec < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.hold-sec must be >= 1, got " + co.holdSec
+            );
+        }
+        if (co.cooldownSec < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.cooldown-sec must be >= 1, got " + co.cooldownSec
+            );
+        }
+        if (co.maxOffloadShardsPerSection < 1 || co.maxOffloadShardsPerSection > 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.max-offload-shards-per-section must be in [1, 16], got "
+                    + co.maxOffloadShardsPerSection
+            );
+        }
+        if (co.kinematicsTopology == null || co.kinematicsTopology.isBlank()) {
+            co.kinematicsTopology = "STAR_AGGREGATOR";
+        } else {
+            co.kinematicsTopology = co.kinematicsTopology.trim().toUpperCase(java.util.Locale.ROOT);
+        }
+        if (!"STAR_AGGREGATOR".equals(co.kinematicsTopology) && !"LAN_MULTICAST".equals(co.kinematicsTopology)) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.kinematics-topology must be STAR_AGGREGATOR or LAN_MULTICAST, got "
+                    + co.kinematicsTopology
+            );
+        }
+        if (co.multicastGroup == null) {
+            co.multicastGroup = "239.255.76.83";
+        }
+        if (co.multicastPort < 1 || co.multicastPort > 65_535) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.multicast-port must be in [1, 65535], got " + co.multicastPort
+            );
+        }
+        if (co.maxProximatePeerShards < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.max-proximate-peer-shards must be >= 1, got "
+                    + co.maxProximatePeerShards
+            );
+        }
+        if (co.ring1MaxLiveReplicas < 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.ring1-max-live-replicas must be >= 0, got "
+                    + co.ring1MaxLiveReplicas
+            );
+        }
+        if (co.ring2MaxDecimatedPlayers < 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.ring2-max-decimated-players must be >= 0, got "
+                    + co.ring2MaxDecimatedPlayers
+            );
+        }
+        if (co.ring2UpdateHz < 1 || co.ring2UpdateHz > 20) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.ring2-update-hz must be in [1, 20], got " + co.ring2UpdateHz
+            );
+        }
+        if (co.perObserverMaxBytesPerSec < 1_024) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.per-observer-max-bytes-per-sec must be >= 1024, got "
+                    + co.perObserverMaxBytesPerSec
+            );
+        }
+        if (co.worldDeltaCoalesceTicks < 1 || co.worldDeltaCoalesceTicks > 20) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.world-delta-coalesce-ticks must be in [1, 20], got "
+                    + co.worldDeltaCoalesceTicks
+            );
+        }
+        if (co.combatRewindMaxMs < 0 || co.combatRewindMaxMs > 500) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.combat-rewind-max-ms must be in [0, 500], got "
+                    + co.combatRewindMaxMs
+            );
+        }
+        if (co.combatHistoryWindowMs < co.combatRewindMaxMs) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.crowd-offload.combat-history-window-ms (" + co.combatHistoryWindowMs
+                    + ") must be >= combat-rewind-max-ms (" + co.combatRewindMaxMs + ")"
+            );
+        }
     }
 
     private static String normalizeOffAlias(final String raw) {

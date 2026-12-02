@@ -61,6 +61,8 @@ public final class GoldLeafCommands {
             setPermission(PERM_HUD);
         }
 
+        // Bukkit Command#execute returns true when the command handles its own usage messaging.
+        @SuppressWarnings("java:S3516")
         @Override
         public boolean execute(final CommandSender sender, final String commandLabel, final String[] args) {
             if (!testPermission(sender)) {
@@ -79,6 +81,44 @@ public final class GoldLeafCommands {
                 default -> sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>>");
             }
             return true;
+        }
+
+        @Override
+        public List<String> tabComplete(final CommandSender sender, final String alias, final String[] args) {
+            if (!testPermissionSilent(sender)) {
+                return List.of();
+            }
+            if (args.length == 1) {
+                return filterPrefix(List.of("hud", "status", "tp", "shard"), args[0]);
+            }
+            if (args.length == 2 && "shard".equalsIgnoreCase(args[0])) {
+                return filterPrefix(List.of("drain", "status"), args[1]);
+            }
+            if (args.length == 3 && "shard".equalsIgnoreCase(args[0]) && "drain".equalsIgnoreCase(args[1])) {
+                final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+                if (engine != null) {
+                    return filterPrefix(engine.knownPeerShardIds(), args[2]);
+                }
+            }
+            if (args.length == 5 && "tp".equalsIgnoreCase(args[0]) && Bukkit.getServer() != null) {
+                final List<String> worldNames = new java.util.ArrayList<>();
+                for (final World world : Bukkit.getWorlds()) {
+                    worldNames.add(world.getName());
+                }
+                return filterPrefix(worldNames, args[4]);
+            }
+            return List.of();
+        }
+
+        private static List<String> filterPrefix(final List<String> candidates, final String rawPrefix) {
+            final String prefix = rawPrefix == null ? "" : rawPrefix.toLowerCase(Locale.ROOT);
+            final List<String> out = new java.util.ArrayList<>();
+            for (final String candidate : candidates) {
+                if (candidate.toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                    out.add(candidate);
+                }
+            }
+            return out;
         }
 
         private static void handleHud(final CommandSender sender) {
@@ -177,11 +217,38 @@ public final class GoldLeafCommands {
                         + " | localLeases=" + engine.leaseTable().listLocalLeases().size()
                         + " | transfersCompleted=" + engine.leaseTransfersCompleted()
                         + " | transfersAborted=" + engine.leaseTransfersAborted()
+                        + " | rebalanceEnabled=" + engine.isRebalanceEnabled()
+                        + " | rebalancesInitiated=" + engine.loadRebalancesInitiated()
                 );
                 case "drain" -> {
                     final String preferredTarget = args.length >= 3 ? args[2] : null;
+                    final GoldLeafShardEngine.ResidentPlayersProvider livePlayers = (worldId, sectionX, sectionZ) -> {
+                        final net.minecraft.server.MinecraftServer server = net.minecraft.server.MinecraftServer.getServer();
+                        if (server == null || server.getPlayerList() == null) {
+                            return List.of();
+                        }
+                        final String resolvedTarget = preferredTarget != null && !preferredTarget.isBlank()
+                            ? preferredTarget
+                            : "";
+                        final List<GoldLeafShardEngine.ResidentPlayerDrainSnapshot> snapshots = new java.util.ArrayList<>();
+                        for (final net.minecraft.server.level.ServerPlayer player : server.getPlayerList().getPlayers()) {
+                            final String pWorld = dev.leafcraft.goldleaf.sharding.GoldLeafShardLeaseTable.resolveWorldId(player.level());
+                            if (!worldId.equals(pWorld)) {
+                                continue;
+                            }
+                            final int cx = player.chunkPosition().x();
+                            final int cz = player.chunkPosition().z();
+                            if (Math.floorDiv(cx, 16) == sectionX && Math.floorDiv(cz, 16) == sectionZ) {
+                                final byte[] encodedNbt = capturePlayerDrainSnapshot(player, resolvedTarget, cx, cz);
+                                snapshots.add(new GoldLeafShardEngine.ResidentPlayerDrainSnapshot(
+                                    player.getUUID(), worldId, cx, cz, encodedNbt
+                                ));
+                            }
+                        }
+                        return snapshots;
+                    };
                     final GoldLeafShardEngine.WarmRebootDrainReport report =
-                        engine.drainShardForWarmReboot(preferredTarget, null);
+                        engine.drainShardForWarmReboot(preferredTarget, livePlayers);
                     final ShardedColdStorageCoordinator cold = ShardedColdStorageCoordinator.getActive();
                     if (cold != null) {
                         cold.requestAsyncFlush();
@@ -206,6 +273,67 @@ public final class GoldLeafCommands {
                 default -> sender.sendMessage("Usage: /goldleaf shard <drain [targetShardId]|status>");
             }
         }
+
+        private static byte[] capturePlayerDrainSnapshot(
+            final net.minecraft.server.level.ServerPlayer player,
+            final String targetShard,
+            final int chunkX,
+            final int chunkZ
+        ) {
+            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+                return serializePlayerDrainSnapshotOnRegionThread(player, targetShard);
+            }
+            final java.util.concurrent.CompletableFuture<byte[]> future = new java.util.concurrent.CompletableFuture<>();
+            try {
+                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+                    player.level(),
+                    chunkX,
+                    chunkZ,
+                    () -> {
+                        try {
+                            future.complete(serializePlayerDrainSnapshotOnRegionThread(player, targetShard));
+                        } catch (final Throwable t) {
+                            future.completeExceptionally(t);
+                        }
+                    }
+                );
+                return future.get(1_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (final Exception ex) {
+                LOGGER.warn(
+                    "[GoldLeaf-Commands S-004] Failed to capture live 0x15 drain snapshot for {} -> {}: {}",
+                    player.getPlainTextName(),
+                    targetShard,
+                    ex.getMessage(),
+                    ex
+                );
+                return new byte[0];
+            }
+        }
+
+        private static byte[] serializePlayerDrainSnapshotOnRegionThread(
+            final net.minecraft.server.level.ServerPlayer player,
+            final String targetShard
+        ) {
+            try (net.minecraft.util.ProblemReporter.ScopedCollector reporter =
+                new net.minecraft.util.ProblemReporter.ScopedCollector(player.problemPath(), LOGGER)) {
+                final net.minecraft.world.level.storage.TagValueOutput output =
+                    net.minecraft.world.level.storage.TagValueOutput.createWithContext(reporter, player.registryAccess());
+                player.saveWithoutId(output);
+                final net.minecraft.nbt.CompoundTag snapshotTag = output.buildResult();
+                dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService.global()
+                    .capturePlayerContributions(player, targetShard, snapshotTag);
+                return io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.encode(snapshotTag);
+            } catch (final Exception ex) {
+                LOGGER.warn(
+                    "[GoldLeaf-Commands S-004] Failed to serialize 0x15 drain snapshot for {} -> {}: {}",
+                    player.getPlainTextName(),
+                    targetShard,
+                    ex.getMessage(),
+                    ex
+                );
+                return new byte[0];
+            }
+        }
     }
 
     private static final class BotAdminCommand extends Command {
@@ -215,6 +343,8 @@ public final class GoldLeafCommands {
             setPermission(PERM_BOT);
         }
 
+        // Bukkit Command#execute returns true when the command handles its own usage messaging.
+        @SuppressWarnings("java:S3516")
         @Override
         public boolean execute(final CommandSender sender, final String commandLabel, final String[] args) {
             if (!testPermission(sender)) {
@@ -298,6 +428,27 @@ public final class GoldLeafCommands {
                     return true;
                 }
             }
+        }
+
+        @Override
+        public List<String> tabComplete(final CommandSender sender, final String alias, final String[] args) {
+            if (!testPermissionSilent(sender)) {
+                return List.of();
+            }
+            if (args.length == 1) {
+                final String prefix = args[0] == null ? "" : args[0].toLowerCase(Locale.ROOT);
+                return List.of("spawn", "despawn", "list").stream()
+                    .filter(s -> s.startsWith(prefix))
+                    .toList();
+            }
+            if (args.length == 2 && "despawn".equalsIgnoreCase(args[0])) {
+                final String prefix = args[1] == null ? "" : args[1].toLowerCase(Locale.ROOT);
+                return SyntheticPlayerService.global().activeHandles().stream()
+                    .map(SyntheticPlayerHandle::name)
+                    .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(prefix))
+                    .toList();
+            }
+            return List.of();
         }
     }
 }

@@ -12,8 +12,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -54,6 +56,8 @@ public final class ShardingProductionHooks implements AutoCloseable {
 
     public static final long DEFAULT_ARQ_RETRY_INTERVAL_MS = 100L;
     public static final long DEFAULT_HEARTBEAT_INTERVAL_MS = 2_000L;
+    public static final long DEFAULT_PLAYER_CHECKPOINT_INTERVAL_MS = 3_000L;
+    public static final long DEFAULT_BACKUP_MIRROR_SYNC_INTERVAL_MS = 30_000L;
     public static final long DEFAULT_SUBSCRIPTION_RENEW_INTERVAL_MS =
         GoldLeafShardEngine.DEFAULT_REGION_SUBSCRIPTION_TTL_MS / 3L;
     public static final long DEFAULT_PEER_HYDRATION_IDLE_MS = 60L;
@@ -239,6 +243,18 @@ public final class ShardingProductionHooks implements AutoCloseable {
             this::runHeartbeatTick,
             DEFAULT_HEARTBEAT_INTERVAL_MS,
             DEFAULT_HEARTBEAT_INTERVAL_MS,
+            TimeUnit.MILLISECONDS
+        );
+        this.maintenanceScheduler.scheduleWithFixedDelay(
+            this::runBackupMirrorSyncTick,
+            DEFAULT_BACKUP_MIRROR_SYNC_INTERVAL_MS,
+            DEFAULT_BACKUP_MIRROR_SYNC_INTERVAL_MS,
+            TimeUnit.MILLISECONDS
+        );
+        this.maintenanceScheduler.scheduleWithFixedDelay(
+            this::runPlayerFailoverCheckpointTick,
+            DEFAULT_PLAYER_CHECKPOINT_INTERVAL_MS,
+            DEFAULT_PLAYER_CHECKPOINT_INTERVAL_MS,
             TimeUnit.MILLISECONDS
         );
     }
@@ -757,13 +773,125 @@ public final class ShardingProductionHooks implements AutoCloseable {
         }
         try {
             final MinecraftServer server = MinecraftServer.getServer();
-            final int activePlayers = server != null && server.getPlayerList() != null
-                ? server.getPlayerList().getPlayerCount()
-                : 0;
+            final java.util.List<GoldLeafShardLeaseTable.SectionKey> residentSections = new java.util.ArrayList<>();
+            int activePlayers = 0;
+            if (server != null && server.getPlayerList() != null) {
+                final var players = server.getPlayerList().getPlayers();
+                activePlayers = players.size();
+                final int rawShift = TickRegions.getRegionChunkShift();
+                final int regionShift = rawShift >= 31 ? 4 : rawShift;
+                for (final ServerPlayer player : players) {
+                    if (player == null || player.hasDisconnected()) {
+                        continue;
+                    }
+                    final String worldId = GoldLeafShardLeaseTable.resolveWorldId(player.level());
+                    final int sx = player.chunkPosition().x() >> regionShift;
+                    final int sz = player.chunkPosition().z() >> regionShift;
+                    residentSections.add(new GoldLeafShardLeaseTable.SectionKey(worldId, sx, sz));
+                }
+            }
+            this.engine.ensureAndRenewLocalLeases(residentSections);
             this.engine.broadcastHeartbeat(0, 0, activePlayers, 0L);
             this.engine.evaluateAllLocalLocaleMigrations(null);
+            this.engine.evaluateCrashFailoverTakeovers();
+            this.engine.evaluateStaticTerritoryFailback(null);
+            this.engine.evaluateLoadRebalancing(null);
+            this.engine.flushCoalescedWorldDeltas(System.currentTimeMillis() / 50L);
         } catch (final RuntimeException ex) {
-            LOGGER.warn("[GoldLeaf-Shard S-004] 0x1D heartbeat / locale-migration tick failed: {}", ex.getMessage(), ex);
+            LOGGER.warn("[GoldLeaf-Shard S-004] 0x1D heartbeat / failover / locale-migration tick failed: {}", ex.getMessage(), ex);
+        }
+    }
+
+    private void runBackupMirrorSyncTick() {
+        if (this.closed.get()) {
+            return;
+        }
+        try {
+            this.engine.syncDesignatedBackupRegions(null);
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] Off-tick RAID-1 mirror sync tick failed: {}", ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * Periodically checkpoints every online player's live NBT and {@link GoldLeafShardStateService}
+     * contributions over {@code 0x15} to their region's designated RAID-1 backup shard(s) so that
+     * unexpected crashes or {@code SIGKILL} failover preserve player position, inventory, health,
+     * XP, and HUD opt-in ({@code goldleaf-ADR-036} §3.6, {@code F-001}, {@code S-005}).
+     */
+    private void runPlayerFailoverCheckpointTick() {
+        if (this.closed.get() || this.engine.isDraining()) {
+            return;
+        }
+        try {
+            final MinecraftServer server = MinecraftServer.getServer();
+            if (server == null || server.getPlayerList() == null) {
+                return;
+            }
+            final List<net.minecraft.server.level.ServerPlayer> players = server.getPlayerList().getPlayers();
+            if (players.isEmpty()) {
+                return;
+            }
+            final List<String> fallbackPeers = this.engine.knownPeerShardIds();
+            for (final net.minecraft.server.level.ServerPlayer player : players) {
+                if (player == null || player.isRemoved() || player.hasDisconnected()) {
+                    continue;
+                }
+                final ServerLevel level = player.level();
+                final String worldId = GoldLeafShardLeaseTable.resolveWorldId(level);
+                final int cx = player.chunkPosition().x();
+                final int cz = player.chunkPosition().z();
+                final int rx = Math.floorDiv(cx, 32);
+                final int rz = Math.floorDiv(cz, 32);
+                List<String> backupShards = this.engine.selectBackupShardsForRegion(worldId, rx, rz);
+                if (backupShards.isEmpty()) {
+                    backupShards = fallbackPeers;
+                }
+                if (backupShards.isEmpty()) {
+                    continue;
+                }
+                final List<String> targets = List.copyOf(backupShards);
+                final UUID playerId = player.getUUID();
+                this.regionDispatcher.dispatch(level, cx, cz, () -> {
+                    if (this.closed.get()
+                        || player.isRemoved()
+                        || player.hasDisconnected()
+                        || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+                        return;
+                    }
+                    final byte[] encoded;
+                    try (net.minecraft.util.ProblemReporter.ScopedCollector reporter =
+                        new net.minecraft.util.ProblemReporter.ScopedCollector(player.problemPath(), LOGGER)) {
+                        final net.minecraft.world.level.storage.TagValueOutput output =
+                            net.minecraft.world.level.storage.TagValueOutput.createWithContext(reporter, player.registryAccess());
+                        player.saveWithoutId(output);
+                        final net.minecraft.nbt.CompoundTag snapshotTag = output.buildResult();
+                        GoldLeafShardStateService.global().capturePlayerContributions(player, targets.get(0), snapshotTag);
+                        encoded = io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.encode(snapshotTag);
+                    } catch (final Exception ex) {
+                        LOGGER.warn(
+                            "[GoldLeaf-Shard S-004] Failed to serialize periodic 0x15 failover checkpoint for {}: {}",
+                            player.getPlainTextName(),
+                            ex.getMessage(),
+                            ex
+                        );
+                        return;
+                    }
+                    if (encoded.length == 0 || this.closed.get()) {
+                        return;
+                    }
+                    this.offTickIoExecutor.execute(() -> {
+                        if (this.closed.get()) {
+                            return;
+                        }
+                        for (final String targetShard : targets) {
+                            this.engine.onPlayerStateSnapshotReady(level, playerId, targetShard, encoded);
+                        }
+                    });
+                });
+            }
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] Off-tick 0x15 player failover checkpoint tick failed: {}", ex.getMessage(), ex);
         }
     }
 
