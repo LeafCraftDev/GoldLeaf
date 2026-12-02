@@ -173,14 +173,14 @@ class PlayerStateDictionaryCodecCoverageTest {
         assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(truncByteArr));
 
         // ListTag, IntArrayTag, LongArrayTag, CompoundTag out of bounds
-        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(
-            buildSingleField(Tag.TAG_LIST, out -> writeVarInt(out, 20_000))));
-        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(
-            buildSingleField(Tag.TAG_INT_ARRAY, out -> writeVarInt(out, 20_000))));
-        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(
-            buildSingleField(Tag.TAG_LONG_ARRAY, out -> writeVarInt(out, 20_000))));
-        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(
-            buildSingleField(Tag.TAG_COMPOUND, out -> writeVarInt(out, 20_000))));
+        final byte[] badListLen = buildSingleField(Tag.TAG_LIST, out -> writeVarInt(out, 20_000));
+        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(badListLen));
+        final byte[] badIntArrLen = buildSingleField(Tag.TAG_INT_ARRAY, out -> writeVarInt(out, 20_000));
+        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(badIntArrLen));
+        final byte[] badLongArrLen = buildSingleField(Tag.TAG_LONG_ARRAY, out -> writeVarInt(out, 20_000));
+        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(badLongArrLen));
+        final byte[] badCompoundLen = buildSingleField(Tag.TAG_COMPOUND, out -> writeVarInt(out, 20_000));
+        assertThrows(IOException.class, () -> PlayerStateDictionaryCodec.decode(badCompoundLen));
 
         // Max depth exceeded on encode (> 64 nested compounds)
         CompoundTag deep = new CompoundTag();
