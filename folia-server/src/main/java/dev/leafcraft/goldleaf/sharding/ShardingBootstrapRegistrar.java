@@ -73,6 +73,7 @@ public final class ShardingBootstrapRegistrar {
             activeEngine = null;
         }
         PlayerDataStorage.setSharedPlayerDirOverride(null);
+        PlayerDataStorage.setPeerBackupHook(null);
         if (config == null || config.sharding == null || !config.sharding.enabled) {
             ShardStateService.register(GoldLeafShardStateService.global());
             return;
@@ -145,6 +146,20 @@ public final class ShardingBootstrapRegistrar {
                 if (config.sharding.storage.sharedPlayerdataDir != null
                     && !config.sharding.storage.sharedPlayerdataDir.isBlank()) {
                     PlayerDataStorage.setSharedPlayerDirOverride(Path.of(config.sharding.storage.sharedPlayerdataDir));
+                    PlayerDataStorage.setPeerBackupHook(null);
+                } else {
+                    engine.setPlayerDataReplicaDir(Path.of("goldleaf-playerdata-replicas"));
+                    PlayerDataStorage.setPeerBackupHook(new PlayerDataStorage.PeerBackupHook() {
+                        @Override
+                        public void onPlayerDataSaved(final java.util.UUID playerId, final byte[] compressedNbt) {
+                            engine.replicatePlayerDataBackupAsync(playerId, compressedNbt);
+                        }
+
+                        @Override
+                        public byte @Nullable [] fetchPeerBackup(final java.util.UUID playerId) {
+                            return engine.fetchPlayerDataBackupFromPeers(playerId, 1_500L);
+                        }
+                    });
                 }
             }
             activeHooks = ShardingProductionHooks.attachLive(engine, activeColdStorage);
@@ -203,6 +218,7 @@ public final class ShardingBootstrapRegistrar {
             activeEngine = null;
         }
         PlayerDataStorage.setSharedPlayerDirOverride(null);
+        PlayerDataStorage.setPeerBackupHook(null);
     }
 
     public static @Nullable GoldLeafShardEngine getActiveEngine() {

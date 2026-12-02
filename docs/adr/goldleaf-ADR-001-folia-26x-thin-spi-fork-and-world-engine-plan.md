@@ -7,9 +7,7 @@
 
 ### 1. Core Thesis & Target Audience
 
-GoldLeaf is built first for **technical Minecraft players and server operators** running Folia, anchored on a single architectural invariant:
-
-> **Worst case for a technical redstoner is not worst case for everyone else.**
+GoldLeaf is built first for **technical Minecraft players and server operators** running Folia, using regionized execution to isolate heavy contraptions without global gameplay throttling.
 
 Single-tick-loop Paper forks (Paper, Purpur, LeafMC) handle localized load spikes—large storage halls, perimeter farms, quarry districts—either by letting one contraption drag the entire server's TPS down, or by shipping static global degradation toggles (activation ranges, Dynamic Activation of Brain, async hacks on shared state) that silently break vanilla redstone timings and farm mechanics. Clean-room rewrites (Rust/C++ clones) lower idle RAM but lack Bukkit/Paper/Folia plugin ecosystems and years of vanilla technical parity.
 
@@ -103,7 +101,7 @@ All stages must be validated against two concrete hardware targets plus strict v
 
 | Alternative | Why Rejected |
 |-------------|--------------|
-| **Paper-only fork (LeafMC-style)** | Single main tick thread leaves 80%+ of 4–8 core secondhand CPUs idle and cannot isolate a technical redstoner's worst-case load from other players without gameplay-breaking global throttling. |
+| **Paper-only fork (LeafMC-style)** | Single main tick thread leaves 80%+ of 4–8 core secondhand CPUs idle and cannot isolate heavy redstone or farm districts from other players without gameplay-breaking global throttling. |
 | **Dual Paper + Folia patch stacks (`Paper -> GoldLeafPaper -> GoldLeafFolia`)** | Doubles rebase and CI burden across every `26.x` Mojang drop before the core storage and sharding seams are proven on Folia. |
 | **Embedding `LeafAnvil` / `LeafShard` directly inside `folia-server` `.patch` files** | Bloats the fork patch stack (increasing rebase friction) and forces GPLv3 copyleft onto separately licensed engine modules. Keeping the fork patches as thin generic SPIs keeps both maintenance and licensing clean. |
 | **Clean-room Rust server rewrite** | Loses the Bukkit/Paper/Folia plugin ecosystem and years of subtle vanilla redstone/AI/mechanics parity required by technical players. |

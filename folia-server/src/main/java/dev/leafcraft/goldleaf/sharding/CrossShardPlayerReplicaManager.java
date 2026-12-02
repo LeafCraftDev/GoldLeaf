@@ -9,28 +9,37 @@ import io.papermc.paper.threadedregions.spi.RegionMigrationHook;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.storage.TagValueOutput;
+import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -88,6 +97,91 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
     ) {
     }
 
+    /**
+     * Packet-only lightweight Ring 2 virtual entity state ({@code goldleaf-ADR-036} A.6).
+     * Rendered via direct clientbound packets at {@code ring2UpdateHz} without spawning a
+     * {@link ServerPlayer} in {@link ServerLevel} or running server-side entity ticks.
+     */
+    public static final class VirtualReplicaState {
+        private final int entityId;
+        private final UUID playerId;
+        private final String playerName;
+        private final String worldId;
+        private volatile double x;
+        private volatile double y;
+        private volatile double z;
+        private volatile float yRot;
+        private volatile float xRot;
+        private volatile float yHeadRot;
+        private volatile boolean onGround;
+        private volatile long lastPacketSentMs;
+        private final Set<UUID> viewers = ConcurrentHashMap.newKeySet();
+
+        VirtualReplicaState(
+            final int entityId,
+            final UUID playerId,
+            final String playerName,
+            final String worldId,
+            final GoldLeafShardPeerTransport.PlayerKinematicEntry entry,
+            final long createdAtMs
+        ) {
+            this.entityId = entityId;
+            this.playerId = playerId;
+            this.playerName = playerName;
+            this.worldId = worldId;
+            updateFrom(entry);
+            this.lastPacketSentMs = createdAtMs;
+        }
+
+        void updateFrom(final GoldLeafShardPeerTransport.PlayerKinematicEntry entry) {
+            this.x = entry.x();
+            this.y = entry.y();
+            this.z = entry.z();
+            this.yRot = entry.yRot();
+            this.xRot = entry.xRot();
+            this.yHeadRot = entry.yHeadRot();
+            this.onGround = entry.onGround();
+        }
+
+        public int entityId() {
+            return this.entityId;
+        }
+
+        public UUID playerId() {
+            return this.playerId;
+        }
+
+        public String playerName() {
+            return this.playerName;
+        }
+
+        public String worldId() {
+            return this.worldId;
+        }
+
+        public double x() {
+            return this.x;
+        }
+
+        public double y() {
+            return this.y;
+        }
+
+        public double z() {
+            return this.z;
+        }
+
+        public long lastPacketSentMs() {
+            return this.lastPacketSentMs;
+        }
+
+        public int viewerCount() {
+            return this.viewers.size();
+        }
+    }
+
+    private static final AtomicInteger HEADLESS_VIRTUAL_ENTITY_IDS = new AtomicInteger(1_000_000);
+
     private final GoldLeafShardEngine engine;
     private final GoldLeafConfig.Sharding.Visibility config;
     private final LongSupplier clockMs;
@@ -97,6 +191,8 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
     private final ConcurrentHashMap<UUID, LocalPlayerSample> localSamples = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, RemotePlayerSnapshot> remoteSnapshots = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, ServerPlayer> residentReplicas = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, VirtualReplicaState> ring2VirtualReplicas = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, Integer> promotedEntityIds = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> lastPreWarmMs = new ConcurrentHashMap<>();
 
     private final LongAdder kinematicBatchesBroadcast = new LongAdder();
@@ -104,6 +200,10 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
     private final LongAdder replicasPromotedInPlace = new LongAdder();
     private final LongAdder playersDemotedInPlace = new LongAdder();
     private final LongAdder preWarmSnapshotsEmitted = new LongAdder();
+    private final LongAdder ring2VirtualSpawns = new LongAdder();
+    private final LongAdder ring2VirtualUpdates = new LongAdder();
+    private final LongAdder ring2ToRing1Promotions = new LongAdder();
+    private final LongAdder ring1ToRing2Demotions = new LongAdder();
 
     public static CrossShardPlayerReplicaManager attachLive(
         final GoldLeafShardEngine engine,
@@ -248,6 +348,7 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         try {
             broadcastLocalSamples();
             pruneStaleRemoteSnapshots();
+            evaluateCrowdLodAcrossWorlds();
         } catch (final RuntimeException ex) {
             LOGGER.warn("[GoldLeaf-Shard S-004] Visibility maintenance tick failed", ex);
         }
@@ -284,10 +385,39 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
                     if (staleReplica != null) {
                         scheduleRemoveReplica(staleReplica);
                     }
+                    final VirtualReplicaState staleVirtual = this.ring2VirtualReplicas.remove(entry.getKey());
+                    if (staleVirtual != null) {
+                        despawnVirtualReplicaForAllViewers(staleVirtual);
+                    }
+                    this.promotedEntityIds.remove(entry.getKey());
                     if (this.config.syncTabList && !this.localSamples.containsKey(entry.getKey())) {
                         broadcastTabListRemove(entry.getKey());
                     }
                 }
+            }
+        }
+    }
+
+    private void evaluateCrowdLodAcrossWorlds() {
+        final GoldLeafConfig.Sharding shardingCfg = this.engine.shardingConfig();
+        if (shardingCfg == null || shardingCfg.crowdOffload == null || !shardingCfg.crowdOffload.enabled) {
+            return;
+        }
+        if (this.localSamples.isEmpty() || (this.remoteSnapshots.isEmpty() && this.ring2VirtualReplicas.isEmpty())) {
+            return;
+        }
+        final Map<String, double[]> worldCentroids = new HashMap<>();
+        for (final LocalPlayerSample sample : this.localSamples.values()) {
+            final double[] acc = worldCentroids.computeIfAbsent(sample.worldId(), ignored -> new double[3]);
+            acc[0] += sample.entry().x();
+            acc[1] += sample.entry().z();
+            acc[2] += 1.0D;
+        }
+        for (final var worldEntry : worldCentroids.entrySet()) {
+            final double[] acc = worldEntry.getValue();
+            final int localCount = (int) acc[2];
+            if (localCount > 0) {
+                applyCrowdLodForObserver(worldEntry.getKey(), acc[0] / acc[2], acc[1] / acc[2], localCount);
             }
         }
     }
@@ -309,6 +439,11 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
                 if (replica != null) {
                     scheduleRemoveReplica(replica);
                 }
+                final VirtualReplicaState virtual = this.ring2VirtualReplicas.remove(playerId);
+                if (virtual != null) {
+                    despawnVirtualReplicaForAllViewers(virtual);
+                }
+                this.promotedEntityIds.remove(playerId);
                 if (this.config.syncTabList && !this.localSamples.containsKey(playerId)) {
                     broadcastTabListRemove(playerId);
                 }
@@ -327,7 +462,7 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             if (previous == null && this.config.syncTabList) {
                 broadcastTabListAdd(playerId, entry.playerName());
             }
-            if (this.config.maxVisibleShadowPlayers > 0) {
+            if (this.config.maxVisibleShadowPlayers > 0 && !this.ring2VirtualReplicas.containsKey(playerId)) {
                 dispatchReplicaUpdateIfLiveServer(batch.originShardId(), batch.worldId(), entry);
             }
         }
@@ -378,7 +513,9 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         final String originShardId,
         final GoldLeafShardPeerTransport.PlayerKinematicEntry entry
     ) {
-        if (this.closed.get() || this.localSamples.containsKey(entry.playerId())) {
+        if (this.closed.get()
+            || this.localSamples.containsKey(entry.playerId())
+            || this.ring2VirtualReplicas.containsKey(entry.playerId())) {
             return;
         }
         final int chunkX = (int) Math.floor(entry.x()) >> 4;
@@ -407,6 +544,11 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         }
         final GameProfile profile = new GameProfile(entry.playerId(), entry.playerName());
         final ServerPlayer replica = new ServerPlayer(server, level, profile, ClientInformation.createDefault());
+        final Integer preservedEntityId = this.promotedEntityIds.remove(entry.playerId());
+        if (preservedEntityId != null) {
+            // Zero-flicker Ring 2 -> Ring 1 promotion: reuse the exact virtual client entityId (ADR-036 A.6).
+            replica.setId(preservedEntityId);
+        }
         replica.isShardReplica = true;
         replica.shardReplicaOwner = originShardId;
         applyKinematicsToReplica(replica, originShardId, entry);
@@ -745,6 +887,258 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Evaluates 3-ring interest LOD ({@code goldleaf-ADR-036} §3.3.3, A.6) for remote players in
+     * {@code worldId} relative to an observer at {@code (observerX, observerZ)}, managing Ring 2
+     * packet-only virtual entities at {@code ring2UpdateHz} and preserving {@code entityId} across
+     * Ring 1 &lt;-&gt; Ring 2 transitions for zero despawn/respawn flicker.
+     */
+    public CrowdOffloadCoordinator.LodPlan applyCrowdLodForObserver(
+        final String worldId,
+        final double observerX,
+        final double observerZ,
+        final int localSameShardPlayers
+    ) {
+        Objects.requireNonNull(worldId, "worldId");
+        final GoldLeafConfig.Sharding shardingCfg = this.engine.shardingConfig();
+        final GoldLeafConfig.Sharding.CrowdOffload co = shardingCfg != null ? shardingCfg.crowdOffload : null;
+        final int ring1Cap = co != null ? co.ring1MaxLiveReplicas : 40;
+        final int ring2Cap = co != null ? co.ring2MaxDecimatedPlayers : 120;
+        final int ring2Hz = co != null ? Math.max(1, co.ring2UpdateHz) : 4;
+        final int maxBytesPerSec = co != null ? co.perObserverMaxBytesPerSec : 32_768;
+        final double maxDistSq = (double) this.config.viewDistanceBlocks * (double) this.config.viewDistanceBlocks;
+
+        final List<CrowdOffloadCoordinator.ObserverTarget> targets = new ArrayList<>();
+        final Set<UUID> previouslyVisible = new HashSet<>();
+        for (final RemotePlayerSnapshot snap : this.remoteSnapshots.values()) {
+            if (!worldId.equals(snap.worldId())) {
+                continue;
+            }
+            final double dx = snap.entry().x() - observerX;
+            final double dz = snap.entry().z() - observerZ;
+            final double distSq = dx * dx + dz * dz;
+            if (distSq > maxDistSq) {
+                continue;
+            }
+            final UUID id = snap.entry().playerId();
+            targets.add(new CrowdOffloadCoordinator.ObserverTarget(id, snap.entry().x(), snap.entry().z(), false));
+            if (this.residentReplicas.containsKey(id) || this.ring2VirtualReplicas.containsKey(id)) {
+                previouslyVisible.add(id);
+            }
+        }
+
+        final CrowdOffloadCoordinator.LodPlan plan = CrowdOffloadCoordinator.classifyKinematics3RingLod(
+            observerX,
+            observerZ,
+            localSameShardPlayers,
+            targets,
+            ring1Cap,
+            ring2Cap,
+            ring2Hz,
+            maxBytesPerSec,
+            previouslyVisible
+        );
+
+        final long now = this.clockMs.getAsLong();
+        final long minIntervalMs = Math.max(1L, 1_000L / ring2Hz);
+
+        // Ring 2 -> Ring 1 promotion: preserve client entityId so ServerPlayer upgrades in place.
+        for (final UUID ring1Id : plan.ring1Live()) {
+            final VirtualReplicaState promoted = this.ring2VirtualReplicas.remove(ring1Id);
+            if (promoted != null) {
+                this.promotedEntityIds.put(ring1Id, promoted.entityId());
+                this.ring2ToRing1Promotions.increment();
+                final RemotePlayerSnapshot snap = this.remoteSnapshots.get(ring1Id);
+                if (snap != null) {
+                    dispatchReplicaUpdateIfLiveServer(snap.originShardId(), snap.worldId(), snap.entry());
+                }
+            }
+        }
+
+        // Ring 2 decimated packet-only virtual entities (and Ring 1 -> Ring 2 demotion).
+        for (final UUID ring2Id : plan.ring2Decimated()) {
+            final RemotePlayerSnapshot snap = this.remoteSnapshots.get(ring2Id);
+            if (snap == null) {
+                continue;
+            }
+            VirtualReplicaState virtual = this.ring2VirtualReplicas.get(ring2Id);
+            if (virtual == null) {
+                final ServerPlayer demotedRing1 = this.residentReplicas.remove(ring2Id);
+                final int entityId;
+                if (demotedRing1 != null) {
+                    entityId = demotedRing1.getId();
+                    scheduleRemoveReplica(demotedRing1);
+                    this.ring1ToRing2Demotions.increment();
+                } else {
+                    entityId = allocateVirtualEntityId(worldId);
+                }
+                virtual = new VirtualReplicaState(
+                    entityId,
+                    ring2Id,
+                    snap.entry().playerName(),
+                    worldId,
+                    snap.entry(),
+                    now
+                );
+                this.ring2VirtualReplicas.put(ring2Id, virtual);
+                this.ring2VirtualSpawns.increment();
+                broadcastVirtualReplicaSpawnOrMove(virtual, now, minIntervalMs, true);
+            } else {
+                virtual.updateFrom(snap.entry());
+                if ((now - virtual.lastPacketSentMs) >= minIntervalMs) {
+                    virtual.lastPacketSentMs = now;
+                    this.ring2VirtualUpdates.increment();
+                    broadcastVirtualReplicaSpawnOrMove(virtual, now, minIntervalMs, false);
+                }
+            }
+        }
+
+        // Ring 3 culling: remove both virtual entities and resident replicas.
+        for (final UUID culledId : plan.ring3Culled()) {
+            final VirtualReplicaState virtual = this.ring2VirtualReplicas.remove(culledId);
+            if (virtual != null) {
+                despawnVirtualReplicaForAllViewers(virtual);
+            }
+            final ServerPlayer ring1 = this.residentReplicas.remove(culledId);
+            if (ring1 != null) {
+                scheduleRemoveReplica(ring1);
+            }
+            this.promotedEntityIds.remove(culledId);
+        }
+
+        return plan;
+    }
+
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
+    private int allocateVirtualEntityId(final String worldId) {
+        final MinecraftServer server = MinecraftServer.getServer();
+        if (server != null) {
+            final ServerLevel level = resolveLevel(server, worldId);
+            if (level != null) {
+                return level.getNextEntityId();
+            }
+        }
+        return HEADLESS_VIRTUAL_ENTITY_IDS.incrementAndGet();
+    }
+
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
+    private void broadcastVirtualReplicaSpawnOrMove(
+        final VirtualReplicaState virtual,
+        final long now,
+        final long minIntervalMs,
+        final boolean forceSpawn
+    ) {
+        final MinecraftServer server = MinecraftServer.getServer();
+        if (server == null) {
+            return;
+        }
+        final double maxDistSq = (double) this.config.viewDistanceBlocks * (double) this.config.viewDistanceBlocks;
+        ClientboundAddEntityPacket addPkt = null;
+        ClientboundTeleportEntityPacket movePkt = null;
+        ClientboundPlayerInfoUpdatePacket infoPkt = null;
+
+        for (final ServerPlayer viewer : server.getPlayerList().getPlayers()) {
+            if (viewer == null || viewer.isShardReplica || viewer.connection == null
+                || viewer.getUUID().equals(virtual.playerId())) {
+                continue;
+            }
+            if (!virtual.worldId().equals(GoldLeafShardLeaseTable.resolveWorldId(viewer.level()))) {
+                continue;
+            }
+            final double dx = viewer.getX() - virtual.x;
+            final double dz = viewer.getZ() - virtual.z;
+            if ((dx * dx + dz * dz) > maxDistSq) {
+                if (virtual.viewers.remove(viewer.getUUID())) {
+                    viewer.connection.send(new ClientboundRemoveEntitiesPacket(virtual.entityId()));
+                }
+                continue;
+            }
+            if (virtual.viewers.add(viewer.getUUID()) || forceSpawn) {
+                if (infoPkt == null) {
+                    infoPkt = createReplicaInfoPacket(virtual.playerId(), virtual.playerName());
+                }
+                if (addPkt == null) {
+                    addPkt = new ClientboundAddEntityPacket(
+                        virtual.entityId(),
+                        virtual.playerId(),
+                        virtual.x,
+                        virtual.y,
+                        virtual.z,
+                        virtual.xRot,
+                        virtual.yRot,
+                        viewer.getType(),
+                        0,
+                        Vec3.ZERO,
+                        virtual.yHeadRot
+                    );
+                }
+                viewer.connection.send(infoPkt);
+                viewer.connection.send(addPkt);
+            } else {
+                if (movePkt == null) {
+                    movePkt = ClientboundTeleportEntityPacket.teleport(
+                        virtual.entityId(),
+                        new PositionMoveRotation(new Vec3(virtual.x, virtual.y, virtual.z), Vec3.ZERO, virtual.yRot, virtual.xRot),
+                        Set.of(),
+                        virtual.onGround
+                    );
+                }
+                viewer.connection.send(movePkt);
+            }
+        }
+    }
+
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
+    private static void despawnVirtualReplicaForAllViewers(final VirtualReplicaState virtual) {
+        if (virtual.viewers.isEmpty()) {
+            return;
+        }
+        final MinecraftServer server = MinecraftServer.getServer();
+        if (server == null) {
+            virtual.viewers.clear();
+            return;
+        }
+        final ClientboundRemoveEntitiesPacket removePkt = new ClientboundRemoveEntitiesPacket(virtual.entityId());
+        for (final UUID viewerId : virtual.viewers) {
+            final ServerPlayer viewer = server.getPlayerList().getPlayer(viewerId);
+            if (viewer != null && viewer.connection != null) {
+                viewer.connection.send(removePkt);
+            }
+        }
+        virtual.viewers.clear();
+    }
+
+    public @Nullable VirtualReplicaState getRing2VirtualReplica(final UUID playerId) {
+        return playerId != null ? this.ring2VirtualReplicas.get(playerId) : null;
+    }
+
+    public int ring2VirtualReplicaCount() {
+        return this.ring2VirtualReplicas.size();
+    }
+
+    public @Nullable Integer peekPromotedEntityId(final UUID playerId) {
+        return playerId != null ? this.promotedEntityIds.get(playerId) : null;
+    }
+
+    public long ring2VirtualSpawns() {
+        return this.ring2VirtualSpawns.sum();
+    }
+
+    public long ring2VirtualUpdates() {
+        return this.ring2VirtualUpdates.sum();
+    }
+
+    public long ring2ToRing1Promotions() {
+        return this.ring2ToRing1Promotions.sum();
+    }
+
+    public long ring1ToRing2Demotions() {
+        return this.ring1ToRing2Demotions.sum();
+    }
+
     public @Nullable RemotePlayerSnapshot getRemoteSnapshot(final UUID playerId) {
         return this.remoteSnapshots.get(playerId);
     }
@@ -792,6 +1186,11 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         for (final ServerPlayer replica : this.residentReplicas.values()) {
             scheduleRemoveReplica(replica);
         }
+        for (final VirtualReplicaState virtual : this.ring2VirtualReplicas.values()) {
+            despawnVirtualReplicaForAllViewers(virtual);
+        }
+        this.ring2VirtualReplicas.clear();
+        this.promotedEntityIds.clear();
         this.residentReplicas.clear();
         this.remoteSnapshots.clear();
         this.localSamples.clear();

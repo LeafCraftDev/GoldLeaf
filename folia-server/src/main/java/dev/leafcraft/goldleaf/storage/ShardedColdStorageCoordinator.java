@@ -79,6 +79,10 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
     private final ColdRegionBlobStore coldStore;
     private final @Nullable GoldLeafShardLeaseTable leaseTable;
     private final @Nullable GoldLeafShardEngine shardEngine;
+
+    public ColdRegionBlobStore coldStore() {
+        return this.coldStore;
+    }
     private final long localNvmeCacheMaxBytes;
     private final int syncIntervalSec;
     private final int coldUploadMaxMbps;

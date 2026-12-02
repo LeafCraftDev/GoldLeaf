@@ -87,6 +87,15 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_LEASE_TRANSFER_CTRL = 0x20;
     /** Frame {@code 0x21}: Authenticated NAS-less RAID-5/6 erasure-coded cold-blob fragment RPC ({@code goldleaf-ADR-036} §3.7). */
     public static final byte FRAME_EC_BLOB_OP = 0x21;
+    /** Frame {@code 0x22}: Authenticated NAS-less peer playerdata backup PUT/GET/RESP ({@code goldleaf-ADR-036} §3.7). */
+    public static final byte FRAME_PLAYER_DATA_BACKUP = 0x22;
+    /** Frame {@code 0x23}: Authenticated cluster-wide world clock and weather synchronization ({@code goldleaf-ADR-036}). */
+    public static final byte FRAME_WORLD_CLOCK_SYNC = 0x23;
+
+    public static final int PLAYER_DATA_OP_PUT = 0x01;
+    public static final int PLAYER_DATA_OP_GET = 0x02;
+    public static final int PLAYER_DATA_OP_GET_RESP = 0x03;
+    public static final int MAX_PLAYER_DATA_BACKUP_BYTES = 58_000;
 
     public static final int EC_OP_PUT_CHUNK = 0x01;
     public static final int EC_OP_PUT_ACK = 0x02;
@@ -152,9 +161,9 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte KINEMATIC_FLAG_DEMOTE_IN_PLACE = 1 << 5;
     public static final byte KINEMATIC_FLAG_RING2_DECIMATED = 1 << 6;
     public static final byte KINEMATIC_FLAG_SETBACK_PURGE = (byte) (1 << 7);
-    /** MTU-safe per-fragment payload size for {@code 0x15} UDP datagrams to avoid IP fragmentation. */
-    public static final int PLAYER_STATE_FRAGMENT_MTU_BYTES = 1_200;
-    /** Maximum fragments per {@code 0x15} transfer (512 * 1,200B = 614,400B max compressed reassembled state). */
+    /** MTU-safe per-fragment payload size for {@code 0x15} UDP datagrams (stays below 1,280B IPv6/WireGuard/Tailscale MTU with LSHD+IP/UDP headers). */
+    public static final int PLAYER_STATE_FRAGMENT_MTU_BYTES = 1_024;
+    /** Maximum fragments per {@code 0x15} transfer (512 * 1,024B = 524,288B max compressed reassembled state). */
     public static final int MAX_PLAYER_STATE_FRAGMENTS = 512;
     /** Maximum total reassembled player-state payload bytes ({@code S-004}). */
     public static final int MAX_PLAYER_STATE_SNAPSHOT_BYTES = PLAYER_STATE_FRAGMENT_MTU_BYTES * MAX_PLAYER_STATE_FRAGMENTS;
@@ -1728,8 +1737,42 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         int softPlayerCap,
         int msptSoftCeilingMicros,
         int nodeFlags,
-        long timestampMillis
+        long timestampMillis,
+        String serverGroup
     ) {
+        public ShardHeartbeatLoad {
+            serverGroup = (serverGroup == null || serverGroup.isBlank())
+                ? "default"
+                : serverGroup.trim().toLowerCase(Locale.ROOT);
+        }
+
+        public ShardHeartbeatLoad(
+            final String nodeId,
+            final String localeGroup,
+            final String mcHost,
+            final int mcPort,
+            final String lshdHost,
+            final int lshdPort,
+            final long membershipEpoch,
+            final long frameSeq,
+            final int msptMeanMicros,
+            final int msptP95Micros,
+            final int activePlayers,
+            final int localRegionsOwned,
+            final long nvmeFreeMb,
+            final int capacityWeightMilli,
+            final int softPlayerCap,
+            final int msptSoftCeilingMicros,
+            final int nodeFlags,
+            final long timestampMillis
+        ) {
+            this(
+                nodeId, localeGroup, mcHost, mcPort, lshdHost, lshdPort,
+                membershipEpoch, frameSeq, msptMeanMicros, msptP95Micros,
+                activePlayers, localRegionsOwned, nvmeFreeMb, capacityWeightMilli,
+                softPlayerCap, msptSoftCeilingMicros, nodeFlags, timestampMillis, "default"
+            );
+        }
         public boolean isDraining() {
             return (this.nodeFlags & NODE_FLAG_DRAINING) != 0;
         }
@@ -1801,6 +1844,9 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             body.writeInt(heartbeat.msptSoftCeilingMicros());
             body.writeByte(heartbeat.nodeFlags() & 0xFF);
             body.writeLong(heartbeat.timestampMillis());
+            if (!"default".equals(heartbeat.serverGroup())) {
+                body.writeUTF(heartbeat.serverGroup());
+            }
         }
         return wrapAuthenticatedEnvelope(FRAME_SHARD_HEARTBEAT_LOAD, bodyBuf.toByteArray(), clusterSecret);
     }
@@ -1830,6 +1876,7 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             final int msptSoftCeilingMicros = body.readInt();
             final int nodeFlags = body.readUnsignedByte();
             final long timestampMillis = body.readLong();
+            final String serverGroup = bais.available() > 0 ? body.readUTF() : "default";
             if (bais.available() != 0) {
                 throw new IOException("Unexpected trailing bytes in 0x1D heartbeat: " + bais.available());
             }
@@ -1851,7 +1898,8 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
                 softPlayerCap,
                 msptSoftCeilingMicros,
                 nodeFlags,
-                timestampMillis
+                timestampMillis,
+                serverGroup
             );
             validateHeartbeatFields(decoded);
             return decoded;
@@ -2141,6 +2189,97 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         }
         if (op.payload().length > MAX_EC_CHUNK_PAYLOAD_BYTES) {
             throw new IOException("0x21 payload exceeds MAX_EC_CHUNK_PAYLOAD_BYTES: " + op.payload().length);
+        }
+    }
+
+    /**
+     * Authenticated {@code 0x22} ({@link #FRAME_PLAYER_DATA_BACKUP}) record for NAS-less
+     * playerdata replication and failover recovery ({@code goldleaf-ADR-036} §3.7, {@code S-004}).
+     */
+    public record PlayerDataBackupOp(
+        int op,
+        UUID requestId,
+        String originShardId,
+        UUID playerId,
+        long savedAtMillis,
+        boolean found,
+        long timestampMillis,
+        byte[] payload
+    ) {
+        public PlayerDataBackupOp {
+            payload = payload == null ? new byte[0] : payload.clone();
+        }
+    }
+
+    public static byte[] encodePlayerDataBackupOp(
+        final PlayerDataBackupOp op,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        Objects.requireNonNull(op, "op");
+        validatePlayerDataBackupOp(op);
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(96 + op.payload().length);
+        try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+            body.writeByte(op.op());
+            body.writeLong(op.requestId().getMostSignificantBits());
+            body.writeLong(op.requestId().getLeastSignificantBits());
+            body.writeUTF(op.originShardId());
+            body.writeLong(op.playerId().getMostSignificantBits());
+            body.writeLong(op.playerId().getLeastSignificantBits());
+            body.writeLong(op.savedAtMillis());
+            body.writeBoolean(op.found());
+            body.writeLong(op.timestampMillis());
+            body.writeInt(op.payload().length);
+            if (op.payload().length > 0) {
+                body.write(op.payload());
+            }
+        }
+        return wrapAuthenticatedEnvelope(FRAME_PLAYER_DATA_BACKUP, bodyBuf.toByteArray(), clusterSecret);
+    }
+
+    public static PlayerDataBackupOp decodePlayerDataBackupOp(
+        final byte[] frameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] bodyBytes = unwrapAuthenticatedEnvelope(frameBytes, FRAME_PLAYER_DATA_BACKUP, clusterSecret);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+            final int opType = in.readUnsignedByte();
+            final UUID requestId = new UUID(in.readLong(), in.readLong());
+            final String originShardId = in.readUTF();
+            final UUID playerId = new UUID(in.readLong(), in.readLong());
+            final long savedAtMillis = in.readLong();
+            final boolean found = in.readBoolean();
+            final long timestampMillis = in.readLong();
+            final int payloadLen = in.readInt();
+            if (payloadLen < 0 || payloadLen > MAX_PLAYER_DATA_BACKUP_BYTES) {
+                throw new IOException("0x22 payload length out of bounds: " + payloadLen);
+            }
+            final byte[] payload = payloadLen == 0 ? new byte[0] : in.readNBytes(payloadLen);
+            if (payload.length != payloadLen) {
+                throw new IOException("Truncated 0x22 payload: expected " + payloadLen + ", got " + payload.length);
+            }
+            if (in.available() != 0) {
+                throw new IOException("Unexpected trailing bytes in 0x22 frame: " + in.available());
+            }
+            final PlayerDataBackupOp decoded = new PlayerDataBackupOp(
+                opType, requestId, originShardId, playerId, savedAtMillis, found, timestampMillis, payload
+            );
+            validatePlayerDataBackupOp(decoded);
+            return decoded;
+        }
+    }
+
+    private static void validatePlayerDataBackupOp(final PlayerDataBackupOp op) throws IOException {
+        if (op.op() < PLAYER_DATA_OP_PUT || op.op() > PLAYER_DATA_OP_GET_RESP) {
+            throw new IOException("0x22 unknown op: " + op.op());
+        }
+        if (op.requestId() == null || op.playerId() == null) {
+            throw new IOException("0x22 requestId and playerId must be non-null");
+        }
+        if (op.originShardId() == null || op.originShardId().isBlank()) {
+            throw new IOException("0x22 originShardId must not be blank");
+        }
+        if (op.payload().length > MAX_PLAYER_DATA_BACKUP_BYTES) {
+            throw new IOException("0x22 payload exceeds MAX_PLAYER_DATA_BACKUP_BYTES: " + op.payload().length);
         }
     }
 
@@ -2796,6 +2935,93 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         if (sync.topologyMode() == TOPOLOGY_LAN_MULTICAST
             && (sync.multicastGroup().isBlank() || sync.multicastPort() < 1 || sync.multicastPort() > 65_535)) {
             throw new IOException("0x1E LAN_MULTICAST requires valid multicastGroup and multicastPort");
+        }
+    }
+
+    /**
+     * Decoded {@code 0x23} ({@link #FRAME_WORLD_CLOCK_SYNC}) payload carrying authoritative
+     * world clock and weather state from the cluster clock leader.
+     */
+    public record WorldClockSync(
+        String leaderNodeId,
+        String serverGroup,
+        String worldId,
+        long dayTicks,
+        long gameTime,
+        float rainLevel,
+        float thunderLevel,
+        boolean raining,
+        boolean thundering,
+        long timestampMillis
+    ) {
+        public WorldClockSync {
+            serverGroup = (serverGroup == null || serverGroup.isBlank())
+                ? "default"
+                : serverGroup.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+    }
+
+    public static byte[] encodeWorldClockSync(
+        final WorldClockSync sync,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        Objects.requireNonNull(sync, "sync");
+        if (sync.leaderNodeId() == null || sync.leaderNodeId().isBlank() || sync.leaderNodeId().length() > 64) {
+            throw new IOException("0x23 invalid leaderNodeId: " + sync.leaderNodeId());
+        }
+        if (sync.worldId() == null || sync.worldId().isBlank() || sync.worldId().length() > 128) {
+            throw new IOException("0x23 invalid worldId: " + sync.worldId());
+        }
+        final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(128);
+        try (DataOutputStream out = new DataOutputStream(bodyBuf)) {
+            out.writeUTF(sync.leaderNodeId());
+            out.writeUTF(sync.serverGroup());
+            out.writeUTF(sync.worldId());
+            out.writeLong(sync.dayTicks());
+            out.writeLong(sync.gameTime());
+            out.writeFloat(sync.rainLevel());
+            out.writeFloat(sync.thunderLevel());
+            out.writeBoolean(sync.raining());
+            out.writeBoolean(sync.thundering());
+            out.writeLong(sync.timestampMillis());
+        }
+        return wrapAuthenticatedEnvelope(FRAME_WORLD_CLOCK_SYNC, bodyBuf.toByteArray(), clusterSecret);
+    }
+
+    public static WorldClockSync decodeWorldClockSync(
+        final byte[] frameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] bodyBytes = unwrapAuthenticatedEnvelope(frameBytes, FRAME_WORLD_CLOCK_SYNC, clusterSecret);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+            final String leaderNodeId = in.readUTF();
+            final String serverGroup = in.readUTF();
+            final String worldId = in.readUTF();
+            final long dayTicks = in.readLong();
+            final long gameTime = in.readLong();
+            final float rainLevel = in.readFloat();
+            final float thunderLevel = in.readFloat();
+            final boolean raining = in.readBoolean();
+            final boolean thundering = in.readBoolean();
+            final long timestampMillis = in.readLong();
+            if (leaderNodeId.isBlank() || leaderNodeId.length() > 64 || worldId.isBlank() || worldId.length() > 128) {
+                throw new IOException("0x23 invalid leaderNodeId or worldId");
+            }
+            if (!Float.isFinite(rainLevel) || !Float.isFinite(thunderLevel)) {
+                throw new IOException("0x23 non-finite weather level");
+            }
+            return new WorldClockSync(
+                leaderNodeId,
+                serverGroup,
+                worldId,
+                dayTicks,
+                gameTime,
+                Math.max(0.0F, Math.min(1.0F, rainLevel)),
+                Math.max(0.0F, Math.min(1.0F, thunderLevel)),
+                raining,
+                thundering,
+                timestampMillis
+            );
         }
     }
 

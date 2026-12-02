@@ -218,6 +218,7 @@ public final class ShardingProductionHooks implements AutoCloseable {
         this.engine.setAsyncBlockActionExecutor(this::onBlockActionIntent);
         this.engine.setLcaRegionChunkSource(this::readRegionChunkPayloads);
         this.engine.setLcaChunkDeltaListener(this::onInboundLcaChunkDelta);
+        this.engine.setWorldClockSyncListener(this::onInboundWorldClockSync);
 
         if (this.coldStorage != null) {
             this.coldStorage.setPeerRegionHydrator(this::tryHydrateRegionFromPeer);
@@ -774,6 +775,7 @@ public final class ShardingProductionHooks implements AutoCloseable {
         try {
             final MinecraftServer server = MinecraftServer.getServer();
             final java.util.List<GoldLeafShardLeaseTable.SectionKey> residentSections = new java.util.ArrayList<>();
+            final java.util.Map<GoldLeafShardLeaseTable.SectionKey, Integer> sectionPlayerCounts = new java.util.LinkedHashMap<>();
             int activePlayers = 0;
             if (server != null && server.getPlayerList() != null) {
                 final var players = server.getPlayerList().getPlayers();
@@ -787,11 +789,38 @@ public final class ShardingProductionHooks implements AutoCloseable {
                     final String worldId = GoldLeafShardLeaseTable.resolveWorldId(player.level());
                     final int sx = player.chunkPosition().x() >> regionShift;
                     final int sz = player.chunkPosition().z() >> regionShift;
-                    residentSections.add(new GoldLeafShardLeaseTable.SectionKey(worldId, sx, sz));
+                    final GoldLeafShardLeaseTable.SectionKey key = new GoldLeafShardLeaseTable.SectionKey(worldId, sx, sz);
+                    residentSections.add(key);
+                    sectionPlayerCounts.merge(key, 1, Integer::sum);
                 }
             }
             this.engine.ensureAndRenewLocalLeases(residentSections);
             this.engine.broadcastHeartbeat(0, 0, activePlayers, 0L);
+            if (server != null && this.engine.isClockLeader()) {
+                publishWorldClockSync(server);
+            }
+            for (final io.papermc.paper.threadedregions.spi.RegionShardFence.RegionLeaseRecord lease : this.engine.leaseTable().listLocalLeases()) {
+                sectionPlayerCounts.putIfAbsent(
+                    new GoldLeafShardLeaseTable.SectionKey(lease.worldName(), lease.sectionX(), lease.sectionZ()),
+                    0
+                );
+            }
+            for (final var entry : sectionPlayerCounts.entrySet()) {
+                final GoldLeafShardLeaseTable.SectionKey key = entry.getKey();
+                final var sync = this.engine.evaluateCrowdOffloadForSection(
+                    key.worldId(),
+                    key.sectionX(),
+                    key.sectionZ(),
+                    entry.getValue(),
+                    0.0D
+                );
+                if (sync != null) {
+                    LOGGER.info(
+                        "[GoldLeaf-Shard] Crowd offload 0x1E updated for {}({},{}) (players={}): offloads={}",
+                        sync.worldId(), sync.sectionX(), sync.sectionZ(), entry.getValue(), sync.offloadShardIds()
+                    );
+                }
+            }
             this.engine.evaluateAllLocalLocaleMigrations(null);
             this.engine.evaluateCrashFailoverTakeovers();
             this.engine.evaluateStaticTerritoryFailback(null);
@@ -802,14 +831,96 @@ public final class ShardingProductionHooks implements AutoCloseable {
         }
     }
 
+    private void publishWorldClockSync(final MinecraftServer server) {
+        final RegionizedServer regionized = RegionizedServer.getInstance();
+        if (regionized == null) {
+            return;
+        }
+        regionized.addTask(() -> {
+            if (this.closed.get()) {
+                return;
+            }
+            for (final ServerLevel level : server.getAllLevels()) {
+                if (level == null) {
+                    continue;
+                }
+                final var defaultClockOpt = level.dimensionType().defaultClock();
+                if (defaultClockOpt.isEmpty()) {
+                    continue;
+                }
+                final String worldId = GoldLeafShardLeaseTable.resolveWorldId(level);
+                final long dayTicks = level.clockManager().getInstance(defaultClockOpt.get()).totalTicks();
+                final long gameTime = level.getGameTime();
+                final float rainLevel = level.rainLevel;
+                final float thunderLevel = level.thunderLevel;
+                final boolean raining = level.isRaining();
+                final boolean thundering = level.isThundering();
+                this.maintenanceScheduler.execute(() -> this.engine.broadcastWorldClockSync(
+                    worldId,
+                    dayTicks,
+                    gameTime,
+                    rainLevel,
+                    thunderLevel,
+                    raining,
+                    thundering
+                ));
+            }
+        });
+    }
+
+    private void onInboundWorldClockSync(final GoldLeafShardPeerTransport.WorldClockSync sync) {
+        if (this.closed.get() || sync == null) {
+            return;
+        }
+        final RegionizedServer regionized = RegionizedServer.getInstance();
+        if (regionized == null) {
+            return;
+        }
+        regionized.addTask(() -> {
+            if (this.closed.get()) {
+                return;
+            }
+            final ServerLevel level = this.worldResolver.resolve(sync.worldId());
+            if (level == null) {
+                return;
+            }
+            final var defaultClockOpt = level.dimensionType().defaultClock();
+            if (defaultClockOpt.isPresent()) {
+                final var clock = defaultClockOpt.get();
+                final long localDayTicks = level.clockManager().getInstance(clock).totalTicks();
+                if (Math.abs(localDayTicks - sync.dayTicks()) > 20L) {
+                    level.clockManager().setTotalTicks(clock, sync.dayTicks());
+                }
+            }
+            final var weatherData = level.getWeatherData();
+            if (weatherData.isRaining() != sync.raining()) {
+                weatherData.setRaining(sync.raining());
+            }
+            if (weatherData.isThundering() != sync.thundering()) {
+                weatherData.setThundering(sync.thundering());
+            }
+            if (Math.abs(level.rainLevel - sync.rainLevel()) > 0.05F) {
+                level.rainLevel = sync.rainLevel();
+            }
+            if (Math.abs(level.thunderLevel - sync.thunderLevel()) > 0.05F) {
+                level.thunderLevel = sync.thunderLevel();
+            }
+        });
+    }
+
     private void runBackupMirrorSyncTick() {
         if (this.closed.get()) {
             return;
         }
         try {
             this.engine.syncDesignatedBackupRegions(null);
+            this.engine.healPlayerDataReplicas();
+            if (this.coldStorage != null
+                && this.coldStorage.coldStore() instanceof dev.leafcraft.goldleaf.storage.ErasureCodedPeerBlobStore ecStore) {
+                ecStore.healDegradedBlobs();
+            }
         } catch (final RuntimeException ex) {
-            LOGGER.warn("[GoldLeaf-Shard S-004] Off-tick RAID-1 mirror sync tick failed: {}", ex.getMessage(), ex);
+            LOGGER.warn("[GoldLeaf-Shard S-004] Off-tick RAID-1 mirror sync / heal tick failed: {}", ex.getMessage(), ex);
         }
     }
 

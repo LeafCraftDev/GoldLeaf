@@ -102,6 +102,10 @@ public final class GoldLeafConfig {
         @Comment("Normalized lowercase geographic PoP identifier for affinity routing (default 'global'; goldleaf-ADR-036).")
         public String localeGroup = "global";
 
+        @Setting("server-group")
+        @Comment("Normalized lowercase multi-realm server group / pool identifier isolating leases and routing (default 'default'; goldleaf-ADR-036 §3.10).")
+        public String serverGroup = "default";
+
         @Setting("cluster-secret")
         @Comment("Shared secret authenticating LSHD 0x1D/0x1F/0x20 control frames via HMAC-SHA256 (required when join is non-empty; empty permitted only for static loopback clusters; S-004).")
         public String clusterSecret = "";
@@ -2326,6 +2330,17 @@ public final class GoldLeafConfig {
             this.sharding.localeGroup = "global";
         } else {
             this.sharding.localeGroup = this.sharding.localeGroup.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        if (this.sharding.serverGroup == null || this.sharding.serverGroup.isBlank()) {
+            this.sharding.serverGroup = "default";
+        } else {
+            this.sharding.serverGroup = this.sharding.serverGroup.trim().toLowerCase(java.util.Locale.ROOT);
+            if (this.sharding.serverGroup.length() > 32) {
+                throw new ConfigurateException(
+                    "goldleaf.yml sharding.server-group must be <= 32 characters (S-004): "
+                        + this.sharding.serverGroup
+                );
+            }
         }
         if (this.sharding.clusterSecret == null) {
             this.sharding.clusterSecret = "";

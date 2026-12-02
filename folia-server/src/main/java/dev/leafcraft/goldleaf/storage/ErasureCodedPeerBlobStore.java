@@ -174,6 +174,10 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
     private final ConcurrentHashMap<UUID, CompletableFuture<ProbeResult>> pendingProbes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, ChunkAssembly> inboundPutAssemblies = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, ChunkAssembly> inboundGetAssemblies = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<BlobKey, Boolean> knownLocalBlobs = new ConcurrentHashMap<>();
+
+    private record BlobKey(String worldId, String storageCategory, int regionX, int regionZ) {
+    }
 
     public ErasureCodedPeerBlobStore(
         final GoldLeafShardEngine engine,
@@ -342,7 +346,7 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         Objects.requireNonNull(localDestination, "localDestination");
         final String safeWorld = normalizeWorld(worldId);
         final String safeCategory = normalizeCategory(storageCategory);
-        final List<String> targets = selectTargets(safeWorld, regionX, regionZ, totalShards());
+        final List<String> targets = selectTargets(safeWorld, regionX, regionZ, Math.max(totalShards() * 2, 32));
         if (targets.isEmpty()) {
             return false;
         }
@@ -508,6 +512,131 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             }
         }
         return false;
+    }
+
+    /**
+     * Checks whether a single cold region blob's current E-HRW stripe is degraded (fewer than
+     * {@code k + m} valid fragments on the current target peers, but at least {@code k} recoverable
+     * fragments across healthy cluster peers) and, if {@code k + m} healthy peers are available,
+     * reconstructs and re-uploads a fresh healed stripe off-tick ({@code goldleaf-ADR-036} §3.7).
+     *
+     * @return {@code true} if the blob was degraded and successfully healed to a full {@code k + m} stripe
+     */
+    public boolean healBlobIfDegraded(
+        final String worldId,
+        final String storageCategory,
+        final int regionX,
+        final int regionZ
+    ) throws IOException {
+        ensureOpen();
+        final String safeWorld = normalizeWorld(worldId);
+        final String safeCategory = normalizeCategory(storageCategory);
+        final int total = totalShards();
+        final List<String> targets = selectTargets(safeWorld, regionX, regionZ, total);
+        if (targets.size() < total) {
+            return false;
+        }
+
+        final Map<String, CompletableFuture<ProbeResult>> futures = new HashMap<>(targets.size() * 2);
+        final List<ProbeResult> foundProbes = new ArrayList<>(targets.size());
+        for (final String target : targets) {
+            if (this.localNodeId.equals(target)) {
+                final StoredFragment local = readLocalFragment(safeWorld, safeCategory, regionX, regionZ);
+                if (local != null) {
+                    foundProbes.add(new ProbeResult(
+                        true,
+                        false,
+                        local.dataShards(),
+                        local.parityShards(),
+                        local.shardIndex(),
+                        local.generation(),
+                        local.originalLength(),
+                        local.originalCrc32c(),
+                        local.shardCrc32c()
+                    ));
+                }
+            } else {
+                futures.put(target, probePeer(target, safeWorld, safeCategory, regionX, regionZ));
+            }
+        }
+        final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(this.rpcTimeoutMs);
+        for (final var entry : futures.entrySet()) {
+            final long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            try {
+                final ProbeResult result = entry.getValue().get(remainingMs, TimeUnit.MILLISECONDS);
+                if (result.found()) {
+                    foundProbes.add(result);
+                }
+            } catch (final Exception ignored) {
+                // Unreachable or missing fragment -> counts toward degraded stripe.
+            }
+        }
+
+        long maxGen = -1L;
+        final Map<Long, Map<Integer, ProbeResult>> byGen = new HashMap<>();
+        for (final ProbeResult probe : foundProbes) {
+            if (probe.generation() > maxGen) {
+                maxGen = probe.generation();
+            }
+            byGen.computeIfAbsent(probe.generation(), ignored -> new HashMap<>())
+                .putIfAbsent(probe.shardIndex(), probe);
+        }
+        final int healthyAtLatest = maxGen >= 0L ? byGen.getOrDefault(maxGen, Map.of()).size() : 0;
+        if (healthyAtLatest >= total) {
+            return false;
+        }
+
+        final Path tempRebuilt = Files.createTempFile(this.shardStorageDir, "ec-heal-", ".lca");
+        try {
+            if (!fetchRegionIfPresent(safeWorld, safeCategory, regionX, regionZ, tempRebuilt)) {
+                return false;
+            }
+            uploadRegionAtomic(safeWorld, safeCategory, regionX, regionZ, tempRebuilt);
+            LOGGER.info(
+                "[GoldLeaf-EC-Store] Healed degraded RAID-{}/{} stripe for {}:{} ({},{}) (was {}/{} fragments)",
+                this.dataShards,
+                this.parityShards,
+                safeWorld,
+                safeCategory,
+                regionX,
+                regionZ,
+                healthyAtLatest,
+                total
+            );
+            return true;
+        } finally {
+            Files.deleteIfExists(tempRebuilt);
+        }
+    }
+
+    /**
+     * Scans all locally tracked EC blobs off-tick and heals any degraded stripes onto current
+     * healthy E-HRW peers ({@code goldleaf-ADR-036} §3.7, {@code S-004}, {@code S-005}).
+     *
+     * @return number of degraded blobs healed in this sweep
+     */
+    public int healDegradedBlobs() {
+        if (this.closed.get()) {
+            return 0;
+        }
+        int healed = 0;
+        for (final BlobKey key : this.knownLocalBlobs.keySet()) {
+            try {
+                if (healBlobIfDegraded(key.worldId(), key.storageCategory(), key.regionX(), key.regionZ())) {
+                    healed++;
+                }
+            } catch (final IOException ex) {
+                LOGGER.warn(
+                    "[GoldLeaf-EC-Store S-004] Could not heal {}:{} ({},{}): {}",
+                    key.worldId(),
+                    key.storageCategory(),
+                    key.regionX(),
+                    key.regionZ(),
+                    ex.getMessage()
+                );
+            }
+        }
+        return healed;
     }
 
     /**
@@ -1040,6 +1169,10 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             out.write(fragment.payload());
         }
         writeFileAtomic(target, baos.toByteArray());
+        this.knownLocalBlobs.put(
+            new BlobKey(normalizeWorld(worldId), normalizeCategory(storageCategory), regionX, regionZ),
+            Boolean.TRUE
+        );
     }
 
     public @Nullable StoredFragment readLocalFragment(

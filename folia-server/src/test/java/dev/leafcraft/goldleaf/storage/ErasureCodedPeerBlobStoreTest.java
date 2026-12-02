@@ -358,6 +358,69 @@ class ErasureCodedPeerBlobStoreTest {
         assertThrows(ConfigurateException.class, badTimeout::validate);
     }
 
+    @Test
+    void raid5StripeHealsOntoReplacementPeerAndSurvivesSecondFailure(@TempDir final Path tempDir) throws Exception {
+        final List<String> allNodeIds = List.of("n0", "n1", "n2", "n3", "n4");
+        final AtomicLong clock = new AtomicLong(1_700_000_000_000L);
+        final Set<String> offline = ConcurrentHashMap.newKeySet();
+        offline.add("n4"); // Replacement node n4 has not joined yet
+        final Map<String, ErasureCodedPeerBlobStore> stores = new LinkedHashMap<>();
+        final ExecutorService pool = Executors.newFixedThreadPool(5);
+
+        final List<ShardPlacementPolicy.ShardCandidate> allCandidates = allNodeIds.stream()
+            .map(id -> new ShardPlacementPolicy.ShardCandidate(id, "global", 1_000, 0, 5.0D, true))
+            .toList();
+
+        try {
+            for (final String id : allNodeIds) {
+                stores.put(id, new ErasureCodedPeerBlobStore(
+                    id,
+                    tempDir.resolve("ec-" + id),
+                    3,
+                    1,
+                    3_000L,
+                    () -> allCandidates.stream().filter(c -> !offline.contains(c.shardId())).toList(),
+                    (target, op) -> {
+                        if (offline.contains(target) || offline.contains(id)) {
+                            return false;
+                        }
+                        final ErasureCodedPeerBlobStore dest = stores.get(target);
+                        if (dest == null) {
+                            return false;
+                        }
+                        pool.execute(() -> dest.handleInboundOp(op));
+                        return true;
+                    },
+                    clock::get
+                ));
+            }
+
+            final Path src = tempDir.resolve("region-source.lca");
+            final byte[] original = randomBytes(40_960, 777L);
+            Files.write(src, original);
+            stores.get("n0").uploadRegionAtomic("minecraft:overworld", "region", 5, -3, src);
+
+            // Prolonged outage: n3 dies permanently and replacement node n4 joins
+            offline.add("n3");
+            offline.remove("n4");
+
+            // Background heal rebuilds the degraded RAID-5 stripe onto (n0, n1, n2, n4)
+            assertEquals(1, stores.get("n0").healDegradedBlobs());
+            org.junit.jupiter.api.Assertions.assertNotNull(
+                stores.get("n4").readLocalFragment("minecraft:overworld", "region", 5, -3),
+                "Replacement peer n4 must receive a healed fragment");
+
+            // Second node (n2) also dies permanently — blob must STILL reconstruct intact!
+            offline.add("n2");
+            final Path recovered = tempDir.resolve("region-recovered.lca");
+            assertTrue(stores.get("n0").fetchRegionIfPresent("minecraft:overworld", "region", 5, -3, recovered));
+            assertArrayEquals(original, Files.readAllBytes(recovered));
+        } finally {
+            stores.values().forEach(ErasureCodedPeerBlobStore::close);
+            pool.shutdownNow();
+        }
+    }
+
     private static byte[] randomBytes(final int length, final long seed) {
         final byte[] bytes = new byte[length];
         new Random(seed).nextBytes(bytes);
