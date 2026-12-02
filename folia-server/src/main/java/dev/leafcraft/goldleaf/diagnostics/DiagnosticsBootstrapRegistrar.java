@@ -174,13 +174,7 @@ public final class DiagnosticsBootstrapRegistrar {
     private static void registerLiveCommands() {
         try {
             final org.bukkit.Server bukkitServer = org.bukkit.Bukkit.getServer();
-            if (bukkitServer == null) {
-                return;
-            }
             final org.bukkit.command.CommandMap commandMap = bukkitServer.getCommandMap();
-            if (commandMap == null) {
-                return;
-            }
             if (commandMap.getCommand("goldleaf") == null) {
                 commandMap.register("goldleaf", GoldLeafCommands.createGoldLeafCommand());
             }

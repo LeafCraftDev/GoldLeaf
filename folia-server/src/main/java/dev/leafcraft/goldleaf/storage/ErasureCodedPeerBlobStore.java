@@ -70,6 +70,45 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         public StoredFragment {
             payload = payload == null ? new byte[0] : payload.clone();
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof StoredFragment that)) {
+                return false;
+            }
+            return this.dataShards == that.dataShards
+                && this.parityShards == that.parityShards
+                && this.shardIndex == that.shardIndex
+                && this.generation == that.generation
+                && this.originalLength == that.originalLength
+                && this.originalCrc32c == that.originalCrc32c
+                && this.shardCrc32c == that.shardCrc32c
+                && Arrays.equals(this.payload, that.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.dataShards, this.parityShards, this.shardIndex, this.generation,
+                this.originalLength, this.originalCrc32c, this.shardCrc32c
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "StoredFragment[dataShards=" + this.dataShards
+                + ", parityShards=" + this.parityShards
+                + ", shardIndex=" + this.shardIndex
+                + ", generation=" + this.generation
+                + ", originalLength=" + this.originalLength
+                + ", originalCrc32c=" + this.originalCrc32c
+                + ", shardCrc32c=" + this.shardCrc32c
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     private record ProbeResult(
@@ -376,6 +415,10 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
                 } else if (result.error()) {
                     errorResponses++;
                 }
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                errorResponses++;
+                break;
             } catch (final Exception ex) {
                 errorResponses++;
             }
@@ -492,6 +535,9 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
                 if (result.found()) {
                     foundProbes.add(result);
                 }
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (final Exception ignored) {
                 // Fail-closed: unreachable peers simply do not contribute to quorum.
             }
@@ -567,6 +613,9 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
                 if (result.found()) {
                     foundProbes.add(result);
                 }
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (final Exception ignored) {
                 // Unreachable or missing fragment -> counts toward degraded stripe.
             }
@@ -981,6 +1030,10 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
                 if (status != null && status == GoldLeafShardPeerTransport.EC_STATUS_OK) {
                     return true;
                 }
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                this.pendingPutAcks.remove(requestId, ackFuture);
+                return false;
             } catch (final Exception ignored) {
                 this.pendingPutAcks.remove(requestId, ackFuture);
             }

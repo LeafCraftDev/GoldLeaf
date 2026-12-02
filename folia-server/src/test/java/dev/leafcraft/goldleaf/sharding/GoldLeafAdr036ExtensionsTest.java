@@ -564,7 +564,46 @@ class GoldLeafAdr036ExtensionsTest {
                 assertEquals(18_000L, receivedOnB.get().dayTicks());
                 assertTrue(receivedOnB.get().raining());
                 assertTrue(receivedOnB.get().thundering());
+
+                // Rotating weather/clock ownership: shard-b claims authority on a local weather/sleep event
+                final java.util.concurrent.atomic.AtomicReference<GoldLeafShardPeerTransport.WorldClockSync> receivedOnA =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+                engA.setWorldClockSyncListener(syncOnA -> {
+                    if (engA.acceptWorldClockAuthority(syncOnA.leaderNodeId(), syncOnA.timestampMillis())) {
+                        receivedOnA.set(syncOnA);
+                    }
+                });
+                assertTrue(engB.acceptWorldClockAuthority(receivedOnB.get().leaderNodeId(), receivedOnB.get().timestampMillis()));
+                clock.addAndGet(500L);
+                assertTrue(engB.broadcastWorldClockSync("minecraft:overworld", 1_000L, 51_000L, 0.0F, 0.0F, false, false) >= 1);
+                final long rotDeadline = System.currentTimeMillis() + 2_000L;
+                while (receivedOnA.get() == null && System.currentTimeMillis() < rotDeadline) {
+                    Thread.sleep(5L);
+                }
+                assertNotNull(receivedOnA.get(), "shard-a must accept rotating weather/clock update from shard-b");
+                assertEquals("shard-b", engA.activeClockAuthorityNodeId());
+                assertTrue(engB.isClockLeader(), "shard-b must hold rotating clock authority after claiming it");
+                assertFalse(engA.isClockLeader(), "shard-a must defer to rotating authority shard-b");
             }
         }
+    }
+
+    @Test
+    void playerStateSnapshotRoundTripsTransientSprintPoseAndEntityIdTags() throws Exception {
+        final net.minecraft.nbt.CompoundTag tag = new net.minecraft.nbt.CompoundTag();
+        tag.putInt("GoldLeafClientEntityId", 1_454_329_861);
+        tag.putBoolean("GoldLeafSprinting", true);
+        tag.putBoolean("GoldLeafShiftKeyDown", true);
+        tag.putBoolean("GoldLeafSwimming", false);
+        tag.putBoolean("GoldLeafFallFlying", true);
+
+        final byte[] wire = io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.encode(tag);
+        final net.minecraft.nbt.CompoundTag decoded =
+            io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.decode(wire);
+        assertEquals(1_454_329_861, decoded.getIntOr("GoldLeafClientEntityId", -1));
+        assertTrue(decoded.getBooleanOr("GoldLeafSprinting", false));
+        assertTrue(decoded.getBooleanOr("GoldLeafShiftKeyDown", false));
+        assertFalse(decoded.getBooleanOr("GoldLeafSwimming", false));
+        assertTrue(decoded.getBooleanOr("GoldLeafFallFlying", false));
     }
 }

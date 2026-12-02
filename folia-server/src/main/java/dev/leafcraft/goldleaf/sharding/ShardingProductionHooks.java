@@ -260,6 +260,10 @@ public final class ShardingProductionHooks implements AutoCloseable {
         );
     }
 
+    private static final ThreadLocal<Boolean> APPLYING_INBOUND_WORLD_CLOCK_SYNC =
+        ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static volatile @Nullable ShardingProductionHooks activeLiveInstance;
+
     /**
      * Attaches all production sharding hooks to {@code engine} and optional {@code coldStorage}.
      */
@@ -267,7 +271,7 @@ public final class ShardingProductionHooks implements AutoCloseable {
         final GoldLeafShardEngine engine,
         final @Nullable ShardedColdStorageCoordinator coldStorage
     ) {
-        return new ShardingProductionHooks(
+        final ShardingProductionHooks hooks = new ShardingProductionHooks(
             engine,
             coldStorage,
             ShardingProductionHooks::resolveLiveWorld,
@@ -282,6 +286,53 @@ public final class ShardingProductionHooks implements AutoCloseable {
             DEFAULT_PEER_HYDRATION_IDLE_MS,
             DEFAULT_PEER_HYDRATION_MAX_MS
         );
+        activeLiveInstance = hooks;
+        return hooks;
+    }
+
+    /**
+     * Immediately propagates a local weather or world-clock mutation (e.g. {@code /weather},
+     * {@code /time}, sleep night-skip, or natural weather change) from any shard to all peers
+     * sharing the world, rotating clock/weather authority to this shard ({@code goldleaf-ADR-036}).
+     */
+    public static void notifyLocalWorldClockOrWeatherChanged(final @Nullable ServerLevel level) {
+        if (level == null || Boolean.TRUE.equals(APPLYING_INBOUND_WORLD_CLOCK_SYNC.get())) {
+            return;
+        }
+        final ShardingProductionHooks active = activeLiveInstance;
+        if (active == null || active.closed.get()) {
+            return;
+        }
+        final var defaultClockOpt = level.dimensionType().defaultClock();
+        if (defaultClockOpt.isEmpty()) {
+            return;
+        }
+        final String worldId = GoldLeafShardLeaseTable.resolveWorldId(level);
+        final long dayTicks = level.clockManager().getInstance(defaultClockOpt.get()).totalTicks();
+        final long gameTime = level.getGameTime();
+        final boolean raining = level.isRaining();
+        final boolean thundering = level.isThundering();
+        final float rainLevel = raining ? Math.max(level.rainLevel, 0.25F) : 0.0F;
+        final float thunderLevel = thundering ? Math.max(level.thunderLevel, 0.25F) : 0.0F;
+        final long authorityTs = active.engine.claimWorldClockAuthority();
+        active.lastObservedWorldClock.put(
+            worldId,
+            new ObservedWorldClockState(dayTicks, System.currentTimeMillis(), raining, thundering)
+        );
+        active.maintenanceScheduler.execute(() -> {
+            if (!active.closed.get()) {
+                active.engine.broadcastWorldClockSync(
+                    worldId,
+                    dayTicks,
+                    gameTime,
+                    rainLevel,
+                    thunderLevel,
+                    raining,
+                    thundering,
+                    authorityTs
+                );
+            }
+        });
     }
 
     /**
@@ -796,7 +847,7 @@ public final class ShardingProductionHooks implements AutoCloseable {
             }
             this.engine.ensureAndRenewLocalLeases(residentSections);
             this.engine.broadcastHeartbeat(0, 0, activePlayers, 0L);
-            if (server != null && this.engine.isClockLeader()) {
+            if (server != null) {
                 publishWorldClockSync(server);
             }
             for (final io.papermc.paper.threadedregions.spi.RegionShardFence.RegionLeaseRecord lease : this.engine.leaseTable().listLocalLeases()) {
@@ -831,15 +882,24 @@ public final class ShardingProductionHooks implements AutoCloseable {
         }
     }
 
+    private record ObservedWorldClockState(
+        long dayTicks,
+        long observedAtMs,
+        boolean raining,
+        boolean thundering
+    ) {}
+
+    private final java.util.concurrent.ConcurrentHashMap<String, ObservedWorldClockState> lastObservedWorldClock =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
     private void publishWorldClockSync(final MinecraftServer server) {
         final RegionizedServer regionized = RegionizedServer.getInstance();
-        if (regionized == null) {
-            return;
-        }
         regionized.addTask(() -> {
             if (this.closed.get()) {
                 return;
             }
+            final boolean isAuthority = this.engine.isClockLeader();
+            final long nowMs = System.currentTimeMillis();
             for (final ServerLevel level : server.getAllLevels()) {
                 if (level == null) {
                     continue;
@@ -855,15 +915,34 @@ public final class ShardingProductionHooks implements AutoCloseable {
                 final float thunderLevel = level.thunderLevel;
                 final boolean raining = level.isRaining();
                 final boolean thundering = level.isThundering();
-                this.maintenanceScheduler.execute(() -> this.engine.broadcastWorldClockSync(
+
+                final ObservedWorldClockState prev = this.lastObservedWorldClock.get(worldId);
+                boolean localEventTriggered = false;
+                if (prev != null) {
+                    final long elapsedTicks = Math.max(0L, (nowMs - prev.observedAtMs()) / 50L);
+                    final long expectedDayTicks = prev.dayTicks() + elapsedTicks;
+                    final boolean timeJumped = Math.abs(dayTicks - expectedDayTicks) > 100L;
+                    final boolean weatherChanged = (prev.raining() != raining) || (prev.thundering() != thundering);
+                    localEventTriggered = timeJumped || weatherChanged;
+                }
+                this.lastObservedWorldClock.put(
                     worldId,
-                    dayTicks,
-                    gameTime,
-                    rainLevel,
-                    thunderLevel,
-                    raining,
-                    thundering
-                ));
+                    new ObservedWorldClockState(dayTicks, nowMs, raining, thundering)
+                );
+
+                if (isAuthority || localEventTriggered) {
+                    final long authorityTs = this.engine.claimWorldClockAuthority();
+                    this.maintenanceScheduler.execute(() -> this.engine.broadcastWorldClockSync(
+                        worldId,
+                        dayTicks,
+                        gameTime,
+                        rainLevel,
+                        thunderLevel,
+                        raining,
+                        thundering,
+                        authorityTs
+                    ));
+                }
             }
         });
     }
@@ -872,10 +951,10 @@ public final class ShardingProductionHooks implements AutoCloseable {
         if (this.closed.get() || sync == null) {
             return;
         }
-        final RegionizedServer regionized = RegionizedServer.getInstance();
-        if (regionized == null) {
+        if (!this.engine.acceptWorldClockAuthority(sync.leaderNodeId(), sync.timestampMillis())) {
             return;
         }
+        final RegionizedServer regionized = RegionizedServer.getInstance();
         regionized.addTask(() -> {
             if (this.closed.get()) {
                 return;
@@ -884,26 +963,69 @@ public final class ShardingProductionHooks implements AutoCloseable {
             if (level == null) {
                 return;
             }
-            final var defaultClockOpt = level.dimensionType().defaultClock();
-            if (defaultClockOpt.isPresent()) {
-                final var clock = defaultClockOpt.get();
-                final long localDayTicks = level.clockManager().getInstance(clock).totalTicks();
-                if (Math.abs(localDayTicks - sync.dayTicks()) > 20L) {
-                    level.clockManager().setTotalTicks(clock, sync.dayTicks());
+            APPLYING_INBOUND_WORLD_CLOCK_SYNC.set(Boolean.TRUE);
+            try {
+                final var defaultClockOpt = level.dimensionType().defaultClock();
+                long previousDayTicks = -1L;
+                if (defaultClockOpt.isPresent()) {
+                    final var clock = defaultClockOpt.get();
+                    previousDayTicks = level.clockManager().getInstance(clock).totalTicks();
+                    if (Math.abs(previousDayTicks - sync.dayTicks()) > 20L) {
+                        level.clockManager().setTotalTicks(clock, sync.dayTicks());
+                    }
                 }
-            }
-            final var weatherData = level.getWeatherData();
-            if (weatherData.isRaining() != sync.raining()) {
-                weatherData.setRaining(sync.raining());
-            }
-            if (weatherData.isThundering() != sync.thundering()) {
-                weatherData.setThundering(sync.thundering());
-            }
-            if (Math.abs(level.rainLevel - sync.rainLevel()) > 0.05F) {
-                level.rainLevel = sync.rainLevel();
-            }
-            if (Math.abs(level.thunderLevel - sync.thunderLevel()) > 0.05F) {
-                level.thunderLevel = sync.thunderLevel();
+                final boolean wasRaining = level.isRaining();
+                final float oldRain = level.rainLevel;
+                final float oldThunder = level.thunderLevel;
+                final var weatherData = level.getWeatherData();
+                if (weatherData.isRaining() != sync.raining()) {
+                    weatherData.setRaining(sync.raining());
+                }
+                if (weatherData.isThundering() != sync.thundering()) {
+                    weatherData.setThundering(sync.thundering());
+                }
+                final float targetRain = sync.raining() ? Math.max(sync.rainLevel(), 0.25F) : sync.rainLevel();
+                final float targetThunder = sync.thundering() ? Math.max(sync.thunderLevel(), 0.25F) : sync.thunderLevel();
+                level.setRainLevel(targetRain);
+                level.setThunderLevel(targetThunder);
+
+                // Broadcast weather transitions & level deltas to all online players on this follower shard
+                final boolean rainingFlipped = wasRaining != level.isRaining();
+                final boolean levelChanged = Math.abs(oldRain - level.rainLevel) > 0.01F
+                    || Math.abs(oldThunder - level.thunderLevel) > 0.01F;
+                final boolean skippedToDay = previousDayTicks >= 0L
+                    && (previousDayTicks % 24_000L) >= 12_000L
+                    && (sync.dayTicks() % 24_000L) < 12_000L;
+                if (rainingFlipped || levelChanged || skippedToDay) {
+                    final ServerPlayer[] players = level.players().toArray(new ServerPlayer[0]);
+                    for (final ServerPlayer player : players) {
+                        if (player == null || player.level() != level) {
+                            continue;
+                        }
+                        if (rainingFlipped) {
+                            player.setPlayerWeather(
+                                level.isRaining() ? org.bukkit.WeatherType.DOWNFALL : org.bukkit.WeatherType.CLEAR,
+                                false
+                            );
+                        }
+                        if (rainingFlipped || levelChanged) {
+                            player.updateWeather(oldRain, level.rainLevel, oldThunder, level.thunderLevel);
+                        }
+                        if (skippedToDay && player.isSleeping()) {
+                            player.getBukkitEntity().taskScheduler.schedule((ServerPlayer sleepingPlayer) -> {
+                                if (sleepingPlayer.level() == level && sleepingPlayer.isSleeping()) {
+                                    sleepingPlayer.stopSleepInBed(false, false);
+                                }
+                            }, null, 1L);
+                        }
+                    }
+                }
+                this.lastObservedWorldClock.put(
+                    sync.worldId(),
+                    new ObservedWorldClockState(sync.dayTicks(), System.currentTimeMillis(), level.isRaining(), level.isThundering())
+                );
+            } finally {
+                APPLYING_INBOUND_WORLD_CLOCK_SYNC.set(Boolean.FALSE);
             }
         });
     }
@@ -1095,6 +1217,9 @@ public final class ShardingProductionHooks implements AutoCloseable {
     public void close() {
         if (!this.closed.compareAndSet(false, true)) {
             return;
+        }
+        if (activeLiveInstance == this) {
+            activeLiveInstance = null;
         }
         this.engine.setHaloBatchListener(null);
         this.engine.setSeamTickListener(null);

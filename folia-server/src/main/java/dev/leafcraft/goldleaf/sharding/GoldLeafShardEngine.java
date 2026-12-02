@@ -269,6 +269,33 @@ public final class GoldLeafShardEngine implements
         byte[] frame,
         long deadlineMs
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof DeferredPlayerHandoff that)) {
+                return false;
+            }
+            return this.deadlineMs == that.deadlineMs
+                && Objects.equals(this.playerId, that.playerId)
+                && Objects.equals(this.targetShardId, that.targetShardId)
+                && Arrays.equals(this.frame, that.frame);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.playerId, this.targetShardId, this.deadlineMs);
+            return 31 * result + Arrays.hashCode(this.frame);
+        }
+
+        @Override
+        public String toString() {
+            return "DeferredPlayerHandoff[playerId=" + this.playerId
+                + ", targetShardId=" + this.targetShardId
+                + ", frame=" + Arrays.toString(this.frame)
+                + ", deadlineMs=" + this.deadlineMs + "]";
+        }
     }
 
     private static final class FragmentAssembly {
@@ -424,6 +451,8 @@ public final class GoldLeafShardEngine implements
     private final ConcurrentHashMap<UUID, OutboundTransferRef> latestOutboundTransferByPlayer = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, DeferredPlayerHandoff> deferredHandoffsByTransferId = new ConcurrentHashMap<>();
     private volatile java.util.function.@Nullable Consumer<GoldLeafShardPeerTransport.WorldClockSync> worldClockSyncListener;
+    private volatile @Nullable String activeClockAuthorityNodeId;
+    private volatile long lastClockAuthorityTimestampMs;
     private final ConcurrentHashMap<RegionCoordKey, ConcurrentHashMap<String, Long>> regionSubscribers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<RegionCoordKey, String> activeOutboundSubscriptions = new ConcurrentHashMap<>();
     private final AtomicLong transferIdSeq = new AtomicLong(1L);
@@ -490,6 +519,32 @@ public final class GoldLeafShardEngine implements
     public record ReplicatedPlayerDataRecord(UUID playerId, long savedAtMillis, byte[] compressedNbt) {
         public ReplicatedPlayerDataRecord {
             compressedNbt = compressedNbt == null ? new byte[0] : compressedNbt.clone();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ReplicatedPlayerDataRecord that)) {
+                return false;
+            }
+            return this.savedAtMillis == that.savedAtMillis
+                && Objects.equals(this.playerId, that.playerId)
+                && Arrays.equals(this.compressedNbt, that.compressedNbt);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.playerId, this.savedAtMillis);
+            return 31 * result + Arrays.hashCode(this.compressedNbt);
+        }
+
+        @Override
+        public String toString() {
+            return "ReplicatedPlayerDataRecord[playerId=" + this.playerId
+                + ", savedAtMillis=" + this.savedAtMillis
+                + ", compressedNbt=" + Arrays.toString(this.compressedNbt) + "]";
         }
     }
 
@@ -860,6 +915,9 @@ public final class GoldLeafShardEngine implements
                     && (best == null || candidate.savedAtMillis() > best.savedAtMillis())) {
                     best = candidate;
                 }
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (final Exception ignored) {
                 // Peer unreachable or timed out; continue checking remaining peers.
             }
@@ -3291,8 +3349,52 @@ public final class GoldLeafShardEngine implements
     }
 
     /**
-     * Returns {@code true} when this shard is the deterministic world-clock leader for its
-     * {@code server-group} (lexicographically lowest active non-draining {@code nodeId}).
+     * Claims rotating world-clock/weather authority for this shard (e.g., on local weather
+     * transition, {@code /weather}, {@code /time}, or sleep night-skip) and returns the monotonic
+     * authority timestamp to stamp on the outgoing {@code 0x23} frame.
+     */
+    public synchronized long claimWorldClockAuthority() {
+        final long ts = Math.max(this.clockMs.getAsLong(), this.lastClockAuthorityTimestampMs + 1L);
+        this.activeClockAuthorityNodeId = this.leaseTable.localNodeId();
+        this.lastClockAuthorityTimestampMs = ts;
+        return ts;
+    }
+
+    /**
+     * Evaluates an inbound {@code 0x23} {@link GoldLeafShardPeerTransport.WorldClockSync} under
+     * rotating weather/clock ownership. Accepts newer timestamps (or lexicographically lower
+     * {@code leaderNodeId} on exact tie) and updates the tracked authority.
+     */
+    public synchronized boolean acceptWorldClockAuthority(
+        final String leaderNodeId,
+        final long timestampMillis
+    ) {
+        if (leaderNodeId == null || leaderNodeId.isBlank()) {
+            return false;
+        }
+        final String currentOwner = this.activeClockAuthorityNodeId;
+        if (timestampMillis < this.lastClockAuthorityTimestampMs) {
+            return false;
+        }
+        if (timestampMillis == this.lastClockAuthorityTimestampMs
+            && currentOwner != null
+            && leaderNodeId.compareTo(currentOwner) > 0) {
+            return false;
+        }
+        this.activeClockAuthorityNodeId = leaderNodeId;
+        this.lastClockAuthorityTimestampMs = timestampMillis;
+        return true;
+    }
+
+    public @Nullable String activeClockAuthorityNodeId() {
+        return this.activeClockAuthorityNodeId;
+    }
+
+    /**
+     * Returns {@code true} when this shard currently holds world-clock/weather authority for its
+     * {@code server-group}: either it is the active rotating authority (still alive and
+     * non-draining), or the previous authority went offline/draining and this shard is the
+     * deterministic lowest active non-draining {@code nodeId}.
      */
     public boolean isClockLeader() {
         final String localId = this.leaseTable.localNodeId();
@@ -3301,6 +3403,19 @@ public final class GoldLeafShardEngine implements
             : "default";
         final long nowMs = this.clockMs.getAsLong();
         final long staleCutoffMs = Math.max(6_000L, this.config.leaseTtlMs);
+        final String owner = this.activeClockAuthorityNodeId;
+        if (owner != null && !owner.isBlank()) {
+            if (owner.equals(localId)) {
+                return !this.draining.get();
+            }
+            final PeerShardHealth ownerHealth = this.peerHeartbeats.get(owner);
+            if (ownerHealth != null
+                && (nowMs - ownerHealth.receivedAtMs()) <= staleCutoffMs
+                && !ownerHealth.heartbeat().isDraining()
+                && localGroup.equals(ownerHealth.heartbeat().serverGroup())) {
+                return false;
+            }
+        }
         for (final var entry : this.peerHeartbeats.entrySet()) {
             final PeerShardHealth health = entry.getValue();
             if (health == null || (nowMs - health.receivedAtMs()) > staleCutoffMs) {
@@ -3330,6 +3445,28 @@ public final class GoldLeafShardEngine implements
         final boolean raining,
         final boolean thundering
     ) {
+        return broadcastWorldClockSync(
+            worldId,
+            dayTicks,
+            gameTime,
+            rainLevel,
+            thunderLevel,
+            raining,
+            thundering,
+            claimWorldClockAuthority()
+        );
+    }
+
+    public int broadcastWorldClockSync(
+        final String worldId,
+        final long dayTicks,
+        final long gameTime,
+        final float rainLevel,
+        final float thunderLevel,
+        final boolean raining,
+        final boolean thundering,
+        final long authorityTimestampMs
+    ) {
         final String localGroup = (this.config.serverGroup != null && !this.config.serverGroup.isBlank())
             ? this.config.serverGroup.trim().toLowerCase(java.util.Locale.ROOT)
             : "default";
@@ -3344,7 +3481,7 @@ public final class GoldLeafShardEngine implements
                 thunderLevel,
                 raining,
                 thundering,
-                this.clockMs.getAsLong()
+                authorityTimestampMs
             );
             final byte[] frame = GoldLeafShardPeerTransport.encodeWorldClockSync(sync, this.config.clusterSecret);
             return this.transport.broadcastFrame(frame);

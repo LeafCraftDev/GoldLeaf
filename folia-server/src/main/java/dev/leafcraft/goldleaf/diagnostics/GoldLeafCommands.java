@@ -298,6 +298,16 @@ public final class GoldLeafCommands {
                     }
                 );
                 return future.get(1_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                LOGGER.warn(
+                    "[GoldLeaf-Commands S-004] Interrupted while capturing live 0x15 drain snapshot for {} -> {}: {}",
+                    player.getPlainTextName(),
+                    targetShard,
+                    ex.getMessage(),
+                    ex
+                );
+                return new byte[0];
             } catch (final Exception ex) {
                 LOGGER.warn(
                     "[GoldLeaf-Commands S-004] Failed to capture live 0x15 drain snapshot for {} -> {}: {}",
@@ -320,6 +330,19 @@ public final class GoldLeafCommands {
                     net.minecraft.world.level.storage.TagValueOutput.createWithContext(reporter, player.registryAccess());
                 player.saveWithoutId(output);
                 final net.minecraft.nbt.CompoundTag snapshotTag = output.buildResult();
+                snapshotTag.putInt("GoldLeafClientEntityId", player.getId());
+                if (player.isSprinting()) {
+                    snapshotTag.putBoolean("GoldLeafSprinting", true);
+                }
+                if (player.isShiftKeyDown()) {
+                    snapshotTag.putBoolean("GoldLeafShiftKeyDown", true);
+                }
+                if (player.isSwimming()) {
+                    snapshotTag.putBoolean("GoldLeafSwimming", true);
+                }
+                if (player.isFallFlying()) {
+                    snapshotTag.putBoolean("GoldLeafFallFlying", true);
+                }
                 dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService.global()
                     .capturePlayerContributions(player, targetShard, snapshotTag);
                 return io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.encode(snapshotTag);

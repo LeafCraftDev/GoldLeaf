@@ -281,6 +281,41 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
                 && this.causalMicroDeltas != null
                 && this.causalMicroDeltas.length > 0;
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof HaloVoxelBatchV11 that)) {
+                return false;
+            }
+            return this.regionId == that.regionId
+                && this.flags == that.flags
+                && this.regionMutationSeq == that.regionMutationSeq
+                && this.crc32c == that.crc32c
+                && Objects.equals(this.worldId, that.worldId)
+                && Arrays.equals(this.payload, that.payload)
+                && Arrays.equals(this.causalMicroDeltas, that.causalMicroDeltas);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.worldId, this.regionId, this.flags, this.regionMutationSeq, this.crc32c);
+            result = 31 * result + Arrays.hashCode(this.payload);
+            return 31 * result + Arrays.hashCode(this.causalMicroDeltas);
+        }
+
+        @Override
+        public String toString() {
+            return "HaloVoxelBatchV11[worldId=" + this.worldId
+                + ", regionId=" + this.regionId
+                + ", flags=" + this.flags
+                + ", regionMutationSeq=" + this.regionMutationSeq
+                + ", crc32c=" + this.crc32c
+                + ", payload=" + Arrays.toString(this.payload)
+                + ", causalMicroDeltas=" + Arrays.toString(this.causalMicroDeltas) + "]";
+        }
     }
 
     /**
@@ -2064,6 +2099,69 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             Objects.requireNonNull(storageCategory, "storageCategory");
             payload = payload == null ? new byte[0] : payload.clone();
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof EcBlobOp that)) {
+                return false;
+            }
+            return this.op == that.op
+                && this.regionX == that.regionX
+                && this.regionZ == that.regionZ
+                && this.shardIndex == that.shardIndex
+                && this.dataShards == that.dataShards
+                && this.parityShards == that.parityShards
+                && this.generation == that.generation
+                && this.originalLength == that.originalLength
+                && this.originalCrc32c == that.originalCrc32c
+                && this.shardCrc32c == that.shardCrc32c
+                && this.chunkIndex == that.chunkIndex
+                && this.chunkCount == that.chunkCount
+                && this.status == that.status
+                && this.timestampMillis == that.timestampMillis
+                && Objects.equals(this.requestId, that.requestId)
+                && Objects.equals(this.originShardId, that.originShardId)
+                && Objects.equals(this.worldId, that.worldId)
+                && Objects.equals(this.storageCategory, that.storageCategory)
+                && Arrays.equals(this.payload, that.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.op, this.requestId, this.originShardId, this.worldId, this.storageCategory,
+                this.regionX, this.regionZ, this.shardIndex, this.dataShards, this.parityShards,
+                this.generation, this.originalLength, this.originalCrc32c, this.shardCrc32c,
+                this.chunkIndex, this.chunkCount, this.status, this.timestampMillis
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "EcBlobOp[op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originShardId=" + this.originShardId
+                + ", worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", regionX=" + this.regionX
+                + ", regionZ=" + this.regionZ
+                + ", shardIndex=" + this.shardIndex
+                + ", dataShards=" + this.dataShards
+                + ", parityShards=" + this.parityShards
+                + ", generation=" + this.generation
+                + ", originalLength=" + this.originalLength
+                + ", originalCrc32c=" + this.originalCrc32c
+                + ", shardCrc32c=" + this.shardCrc32c
+                + ", chunkIndex=" + this.chunkIndex
+                + ", chunkCount=" + this.chunkCount
+                + ", status=" + this.status
+                + ", timestampMillis=" + this.timestampMillis
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     public static byte[] encodeEcBlobOp(
@@ -2208,6 +2306,45 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     ) {
         public PlayerDataBackupOp {
             payload = payload == null ? new byte[0] : payload.clone();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof PlayerDataBackupOp that)) {
+                return false;
+            }
+            return this.op == that.op
+                && this.savedAtMillis == that.savedAtMillis
+                && this.found == that.found
+                && this.timestampMillis == that.timestampMillis
+                && Objects.equals(this.requestId, that.requestId)
+                && Objects.equals(this.originShardId, that.originShardId)
+                && Objects.equals(this.playerId, that.playerId)
+                && Arrays.equals(this.payload, that.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.op, this.requestId, this.originShardId, this.playerId,
+                this.savedAtMillis, this.found, this.timestampMillis
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "PlayerDataBackupOp[op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originShardId=" + this.originShardId
+                + ", playerId=" + this.playerId
+                + ", savedAtMillis=" + this.savedAtMillis
+                + ", found=" + this.found
+                + ", timestampMillis=" + this.timestampMillis
+                + ", payload=" + Arrays.toString(this.payload) + "]";
         }
     }
 
