@@ -1,0 +1,1457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 01:34:06 -0600
+Subject: [PATCH] GoldLeaf: ADR-036 seamless halo crossing, chunk preservation,
+ transient state, and clock/weather sync
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 39b6344922dae7f339840b1d9a196e515150e90c..00030b031260614f6ad269b9d9b9d43281da93c3 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -449,6 +449,10 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private final ArrayDeque<ChunkHolderManager.TicketOperation<?, ?>> delayedTicketOps = new ArrayDeque<>();
+         private final LongOpenHashSet sentChunks = new LongOpenHashSet();
++        // GoldLeaf start - client chunks preserved across silent halo region transfers (goldleaf-ADR-036)
++        private LongOpenHashSet preservedClientChunks;
++        private final java.util.Set<Long> pendingCrossRegionSends = java.util.concurrent.ConcurrentHashMap.newKeySet();
++        // GoldLeaf end - client chunks preserved across silent halo region transfers
+ 
+         private static final byte CHUNK_TICKET_STAGE_NONE           = 0;
+         private static final byte CHUNK_TICKET_STAGE_LOADING        = 1;
+@@ -548,13 +552,20 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private void sendChunk(final int chunkX, final int chunkZ) {
+-            if (this.sentChunks.add(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
++            final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++            if (this.sentChunks.add(chunkKey)) {
+                 ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                         .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$addReceivedChunk(this.player);
+ 
+                 final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
+ 
+                 PlatformHooks.get().onChunkWatch(this.world, chunk, this.player);
++                if (this.preservedClientChunks != null && this.preservedClientChunks.remove(chunkKey)) {
++                    if (this.preservedClientChunks.isEmpty()) {
++                        this.preservedClientChunks = null;
++                    }
++                    return;
++                }
+                 PlayerChunkSender.sendChunk(this.player.connection, this.world, chunk);
+                 return;
+             }
+@@ -562,7 +573,22 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private void sendUnloadChunk(final int chunkX, final int chunkZ) {
+-            if (!this.sentChunks.remove(CoordinateUtils.getChunkKey(chunkX, chunkZ))) {
++            final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++            if (!this.sentChunks.remove(chunkKey)) {
++                if (this.preservedClientChunks != null && this.preservedClientChunks.remove(chunkKey)) {
++                    if (this.preservedClientChunks.isEmpty()) {
++                        this.preservedClientChunks = null;
++                    }
++                    if (!this.player.silentHaloChunkTransfer) {
++                        dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                            this.player.getUUID(),
++                            this.world.dimension().identifier().toString(),
++                            chunkX,
++                            chunkZ
++                        );
++                        this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++                    }
++                }
+                 return;
+             }
+             this.sendUnloadChunkRaw(chunkX, chunkZ);
+@@ -572,15 +598,36 @@ public final class RegionizedPlayerChunkLoader {
+             PlatformHooks.get().onChunkUnWatch(this.world, new ChunkPos(chunkX, chunkZ), this.player);
+             // Note: Check PlayerChunkSender#dropChunk for other logic
+             // Note: drop isAlive() check so that chunks properly unload client-side when the player dies
+-            ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+-                .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$removeReceivedChunk(this.player);
+-            dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
+-                this.player.getUUID(),
+-                this.world.dimension().identifier().toString(),
+-                chunkX,
+-                chunkZ
+-            );
+-            this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++            if (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null
++                && !TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++                    this.world,
++                    chunkX,
++                    chunkZ,
++                    () -> {
++                        final var holder = ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler()
++                            .chunkHolderManager.getChunkHolder(chunkX, chunkZ);
++                        if (holder != null && holder.vanillaChunkHolder != null) {
++                            final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
++                            if (ch.moonrise$hasChunkBeenSent(this.player)) {
++                                ch.moonrise$removeReceivedChunk(this.player);
++                            }
++                        }
++                    }
++                );
++            } else {
++                ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
++                    .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$removeReceivedChunk(this.player);
++            }
++            if (!this.player.silentHaloChunkTransfer) {
++                dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                    this.player.getUUID(),
++                    this.world.dimension().identifier().toString(),
++                    chunkX,
++                    chunkZ
++                );
++                this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++            }
+             // Paper start - PlayerChunkUnloadEvent
+             if (io.papermc.paper.event.packet.PlayerChunkUnloadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+                 new io.papermc.paper.event.packet.PlayerChunkUnloadEvent(player.getBukkitEntity().getWorld().getChunkAt(new ChunkPos(chunkX, chunkZ).longKey()), player.getBukkitEntity()).callEvent();
+@@ -839,12 +886,26 @@ public final class RegionizedPlayerChunkLoader {
+             this.chunkSendLimiter.tick(time, sendRate, INITIAL_ALLOCATION_FACTOR);
+ 
+             // try to progress chunk loads
++            // GoldLeaf start - prevent fenced remote halo chunks from head-of-line stalling local chunks (ADR-034 / ADR-036)
++            final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++            final int rawRegionShift = shardFence != null ? io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift() : 4;
++            final int regionShift = rawRegionShift >= 31 ? 4 : rawRegionShift;
++            LongArrayList deferredLoads = null;
+             while (!this.loadingQueue.isEmpty()) {
+                 final long pendingLoadChunk = this.loadingQueue.firstLong();
+                 final int pendingChunkX = CoordinateUtils.getChunkX(pendingLoadChunk);
+                 final int pendingChunkZ = CoordinateUtils.getChunkZ(pendingLoadChunk);
+                 final ChunkAccess pending = ((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(pendingChunkX, pendingChunkZ);
+                 if (pending == null) {
++                    if (shardFence != null
++                        && shardFence.isRemoteLeasedSection(this.world, pendingChunkX >> regionShift, pendingChunkZ >> regionShift)) {
++                        if (deferredLoads == null) {
++                            deferredLoads = new LongArrayList();
++                        }
++                        deferredLoads.add(this.loadingQueue.dequeueLong());
++                        continue;
++                    }
+                     // nothing to do here
+                     break;
+                 }
+@@ -861,6 +922,12 @@ public final class RegionizedPlayerChunkLoader {
+                     this.genQueue.enqueue(pendingLoadChunk);
+                 } // else: don't want to generate, so just leave it loaded
+             }
++            if (deferredLoads != null) {
++                for (int i = 0, len = deferredLoads.size(); i < len; ++i) {
++                    this.loadingQueue.enqueue(deferredLoads.getLong(i));
++                }
++            }
++            // GoldLeaf end - prevent fenced remote halo chunks from head-of-line stalling local chunks
+ 
+             // try to push more chunk loads
+             final long maxLoads = Math.max(0L, Math.min(MAX_RATE, Math.min(this.loadQueue.size(), this.getMaxChunkLoads())));
+@@ -909,12 +976,21 @@ public final class RegionizedPlayerChunkLoader {
+             }
+ 
+             // try to progress chunk generations
++            LongArrayList deferredGens = null;
+             while (!this.generatingQueue.isEmpty()) {
+                 final long pendingGenChunk = this.generatingQueue.firstLong();
+                 final int pendingChunkX = CoordinateUtils.getChunkX(pendingGenChunk);
+                 final int pendingChunkZ = CoordinateUtils.getChunkZ(pendingGenChunk);
+                 final LevelChunk pending = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(pendingChunkX, pendingChunkZ);
+                 if (pending == null) {
++                    if (shardFence != null
++                        && shardFence.isRemoteLeasedSection(this.world, pendingChunkX >> regionShift, pendingChunkZ >> regionShift)) {
++                        if (deferredGens == null) {
++                            deferredGens = new LongArrayList();
++                        }
++                        deferredGens.add(this.generatingQueue.dequeueLong());
++                        continue;
++                    }
+                     // nothing to do here
+                     break;
+                 }
+@@ -936,6 +1012,11 @@ public final class RegionizedPlayerChunkLoader {
+                     this.tickingQueue.enqueue(pendingGenChunk);
+                 }
+             }
++            if (deferredGens != null) {
++                for (int i = 0, len = deferredGens.size(); i < len; ++i) {
++                    this.generatingQueue.enqueue(deferredGens.getLong(i));
++                }
++            }
+ 
+             // try to push more chunk generations
+             final long baseMaxGens = Math.max(0L, Math.min(MAX_RATE, Math.min(this.genQueue.size(), this.getMaxChunkGenerates())));
+@@ -1042,7 +1123,57 @@ public final class RegionizedPlayerChunkLoader {
+                 final int pendingSendX = CoordinateUtils.getChunkX(pendingSend);
+                 final int pendingSendZ = CoordinateUtils.getChunkZ(pendingSend);
+                 final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(pendingSendX, pendingSendZ);
+-                if (!this.areNeighboursGenerated(pendingSendX, pendingSendZ, 1) || !TickThread.isTickThreadFor(this.world, pendingSendX, pendingSendZ)) {
++                if (!this.areNeighboursGenerated(pendingSendX, pendingSendZ, 1)) {
++                    break;
++                }
++                if (!TickThread.isTickThreadFor(this.world, pendingSendX, pendingSendZ)) {
++                    if (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null && chunk != null) {
++                        // Cross-seam halo chunk in an adjacent fenced Folia region: dequeue so sendQueue
++                        // never head-of-line stalls and dispatch post-process + send to the chunk's region thread (F-001).
++                        this.sendQueue.dequeueLong();
++                        if (this.sentChunks.add(pendingSend)) {
++                            final int targetX = pendingSendX;
++                            final int targetZ = pendingSendZ;
++                            final boolean alreadyOnClient = this.preservedClientChunks != null
++                                && this.preservedClientChunks.remove(pendingSend);
++                            if (alreadyOnClient && this.preservedClientChunks.isEmpty()) {
++                                this.preservedClientChunks = null;
++                            }
++                            // Send the already-loaded FULL halo chunk immediately on the player's tick thread
++                            // so cross-seam chunks in non-ticking fenced remote sections never stall in
++                            // queueTickTaskQueue (avoiding void gaps and ReceivingLevelScreen stalls).
++                            if (!alreadyOnClient && this.player.connection.isAcceptingMessages()) {
++                                PlayerChunkSender.sendChunk(this.player.connection, this.world, chunk);
++                            }
++                            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++                                this.world,
++                                targetX,
++                                targetZ,
++                                () -> {
++                                    if (this.removed || !this.player.connection.isAcceptingMessages()) {
++                                        return;
++                                    }
++                                    final LevelChunk haloChunk = ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(targetX, targetZ);
++                                    if (haloChunk == null) {
++                                        return;
++                                    }
++                                    if (!((ChunkSystemLevelChunk) haloChunk).moonrise$isPostProcessingDone()) {
++                                        haloChunk.postProcessGeneration(this.world);
++                                    }
++                                    final var holder = ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler()
++                                        .chunkHolderManager.getChunkHolder(targetX, targetZ);
++                                    if (holder != null && holder.vanillaChunkHolder != null) {
++                                        final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
++                                        if (!ch.moonrise$hasChunkBeenSent(this.player)) {
++                                            ch.moonrise$addReceivedChunk(this.player);
++                                        }
++                                    }
++                                    PlatformHooks.get().onChunkWatch(this.world, haloChunk, this.player);
++                                }
++                            );
++                        }
++                        continue;
++                    }
+                     // nothing to do
+                     // the target chunk may not be owned by this region, but this should be resolved in the future
+                     break;
+@@ -1088,15 +1219,49 @@ public final class RegionizedPlayerChunkLoader {
+             final int clientViewDistance = getClientViewDistance(this.player);
+             final int sendViewDistance = getSendViewDistance(loadViewDistance, clientViewDistance, playerDistances.sendViewDistance, worldDistances.sendViewDistance);
+ 
+-            // send view distances
+-            this.player.connection.send(this.updateClientChunkRadius(sendViewDistance));
+-            this.player.connection.send(this.updateClientSimulationDistance(tickViewDistance));
++            final boolean silentHalo = this.player.silentHaloChunkTransfer;
++            final LongOpenHashSet carriedChunks = silentHalo ? this.player.silentHaloPreservedClientChunks : null;
++            this.player.silentHaloPreservedClientChunks = null;
++
++            // send view distances (skip redundant packets during silent halo transfer)
++            if (silentHalo) {
++                this.lastSentChunkRadius = sendViewDistance;
++                this.lastSentSimulationDistance = tickViewDistance;
++            } else {
++                this.player.connection.send(this.updateClientChunkRadius(sendViewDistance));
++                this.player.connection.send(this.updateClientSimulationDistance(tickViewDistance));
++            }
+ 
+             // add to distance maps
+             this.broadcastMap.add(chunkX, chunkZ, sendViewDistance + 1);
+             this.loadTicketCleanup.add(chunkX, chunkZ, loadViewDistance + 1);
+             this.tickMap.add(chunkX, chunkZ, tickViewDistance);
+ 
++            // Preserve client chunks still inside the new view; unload only out-of-range edge chunks
++            if (carriedChunks != null && !carriedChunks.isEmpty()) {
++                final LongOpenHashSet kept = new LongOpenHashSet(carriedChunks.size());
++                final String worldId = this.world.dimension().identifier().toString();
++                final var it = carriedChunks.iterator();
++                while (it.hasNext()) {
++                    final long key = it.nextLong();
++                    final int cx = CoordinateUtils.getChunkX(key);
++                    final int cz = CoordinateUtils.getChunkZ(key);
++                    final int squareDistance = Math.max(Math.abs(cx - chunkX), Math.abs(cz - chunkZ));
++                    if (squareDistance <= (sendViewDistance + 1)
++                        && wantChunkLoaded(chunkX, chunkZ, cx, cz, sendViewDistance)) {
++                        kept.add(key);
++                    } else {
++                        dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                            this.player.getUUID(), worldId, cx, cz
++                        );
++                        this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(cx, cz)));
++                    }
++                }
++                if (!kept.isEmpty()) {
++                    this.preservedClientChunks = kept;
++                }
++            }
++
+             // update chunk center
+             this.player.connection.send(this.updateClientChunkCenter(chunkX, chunkZ));
+ 
+@@ -1293,7 +1458,37 @@ public final class RegionizedPlayerChunkLoader {
+                 throw new IllegalStateException("Removing removed player chunk loader");
+             }
+             this.removed = true;
+-            // sends the chunk unload packets
++            if (this.player.silentHaloChunkTransfer) {
++                final LongOpenHashSet snapshot = new LongOpenHashSet(this.sentChunks);
++                for (final Long unsent : this.pendingCrossRegionSends) {
++                    snapshot.remove(unsent.longValue());
++                }
++                if (this.preservedClientChunks != null && !this.preservedClientChunks.isEmpty()) {
++                    snapshot.addAll(this.preservedClientChunks);
++                }
++                this.player.silentHaloPreservedClientChunks = snapshot;
++                this.preservedClientChunks = null;
++                this.pendingCrossRegionSends.clear();
++            } else {
++                this.pendingCrossRegionSends.clear();
++                if (this.preservedClientChunks != null && !this.preservedClientChunks.isEmpty()) {
++                    final String worldId = this.world.dimension().identifier().toString();
++                    final var it = this.preservedClientChunks.iterator();
++                    while (it.hasNext()) {
++                        final long key = it.nextLong();
++                        if (!this.sentChunks.contains(key)) {
++                            final int cx = CoordinateUtils.getChunkX(key);
++                            final int cz = CoordinateUtils.getChunkZ(key);
++                            dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                                this.player.getUUID(), worldId, cx, cz
++                            );
++                            this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(cx, cz)));
++                        }
++                    }
++                    this.preservedClientChunks = null;
++                }
++            }
++            // sends the chunk unload packets (client Forget packets suppressed when silentHaloChunkTransfer is true)
+             this.broadcastMap.remove();
+             // cleans up loading/generating tickets
+             this.loadTicketCleanup.remove();
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index ca5065d057d039aaaa2334534edae351749cc7a0..43c723c8a66ab6a4d63e80cb1a723f1462c1f3b4 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -1941,7 +1941,31 @@ public final class CollisionUtil {
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+                 // Folia start - region threading
+-                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, currChunkX, currChunkZ, 4)) {
++                final boolean ownedChunkWithBuffer = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, currChunkX, currChunkZ, 4);
++                boolean allowHaloCollisionRead = ownedChunkWithBuffer;
++                if (!ownedChunkWithBuffer) {
++                    // GoldLeaf start - do not synthesize invisible collision walls 4 chunks before a fenced shard seam (ADR-034 / ADR-036)
++                    final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                        io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++                    if (shardFence != null
++                        && world instanceof net.minecraft.server.level.ServerLevel serverLevel
++                        && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++                        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                        final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                        final boolean ownedSelf = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(world, currChunkX, currChunkZ);
++                        final boolean remoteSelf = shardFence.isRemoteLeasedSection(serverLevel, currChunkX >> regionShift, currChunkZ >> regionShift);
++                        final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
++                            io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++                        final net.minecraft.world.level.ChunkPos regionCenter = currentRegion != null ? currentRegion.getCenterChunk() : null;
++                        final boolean currentInRemoteHalo = regionCenter != null
++                            && shardFence.isRemoteLeasedSection(serverLevel, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift);
++                        if (ownedSelf || remoteSelf || currentInRemoteHalo) {
++                            allowHaloCollisionRead = true;
++                        }
++                    }
++                    // GoldLeaf end - do not synthesize invisible collision walls 4 chunks before a fenced shard seam
++                }
++                if (!allowHaloCollisionRead) {
+                     if (checkOnly) {
+                         return true;
+                     } else {
+@@ -1951,7 +1975,7 @@ public final class CollisionUtil {
+                     }
+                 }
+                 // Folia end - region threading
+-                final ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, loadChunks);
++                final ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, loadChunks && ownedChunkWithBuffer);
+ 
+                 if (chunk == null) {
+                     if ((collisionFlags & COLLISION_FLAG_COLLIDE_WITH_UNLOADED_CHUNKS) != 0) {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index f200099fac4a1d8357d08db066dc83c8a96695cf..69c2a94b8e63e349681420279cd4e810bb565134 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -665,6 +665,17 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+     private void tickSpawningChunk(final LevelChunk chunk, final List<MobCategory> spawningCategories, final NaturalSpawner.SpawnState spawnCookie) {
+         ChunkPos chunkPos = chunk.getPos();
++        // GoldLeaf start - read-only remote halo chunks never spawn mobs or thunder (ADR-034 / ADR-036, F-001)
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence != null) {
++            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++            if (shardFence.isRemoteLeasedSection(this.level, chunkPos.x() >> regionShift, chunkPos.z() >> regionShift)) {
++                return;
++            }
++        }
++        // GoldLeaf end - read-only remote halo chunks never spawn mobs or thunder
+         chunk.incrementInhabitedTime();
+         if (true) { // Paper - rewrite chunk system
+             this.level.tickThunder(chunk);
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index e4d8499ccff4e7d898d6d6d9a4f1f37f42afbd3d..b6ecfbee90dbbd331b1f9d646c1f5723960125c6 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -270,7 +270,29 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         // Folia start - region threading
+         // don't let players move into regions not owned
+         if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, minChunkX, minChunkZ, maxChunkX, maxChunkZ)) {
+-            return false;
++            // GoldLeaf start - halo-aware continuous movement across fenced shard seams (ADR-034 / ADR-036, S-004)
++            final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++            if (shardFence == null || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
++                return false;
++            }
++            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++            final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
++                io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++            final net.minecraft.world.level.ChunkPos regionCenter = currentRegion != null ? currentRegion.getCenterChunk() : null;
++            final boolean currentInRemoteHalo = regionCenter != null
++                && shardFence.isRemoteLeasedSection(this, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift);
++            for (int cx = minChunkX; cx <= maxChunkX; ++cx) {
++                for (int cz = minChunkZ; cz <= maxChunkZ; ++cz) {
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, cx, cz)
++                        && !currentInRemoteHalo
++                        && !shardFence.isRemoteLeasedSection(this, cx >> regionShift, cz >> regionShift)) {
++                        return false;
++                    }
++                }
++            }
++            // GoldLeaf end - halo-aware continuous movement across fenced shard seams
+         }
+         // Folia end - region threading
+ 
+@@ -1495,6 +1517,15 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+ 
+     private void tickFluid(final BlockPos pos, final Fluid type) {
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence != null) {
++            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++            if (shardFence.isRemoteLeasedSection(this, (pos.getX() >> 4) >> regionShift, (pos.getZ() >> 4) >> regionShift)) {
++                return;
++            }
++        }
+         BlockState blockState = this.getBlockState(pos);
+         FluidState fluidState = blockState.getFluidState();
+         if (fluidState.is(type)) {
+@@ -1514,6 +1545,15 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+ 
+     private void tickBlock(final BlockPos pos, final Block type) {
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence != null) {
++            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++            if (shardFence.isRemoteLeasedSection(this, (pos.getX() >> 4) >> regionShift, (pos.getZ() >> 4) >> regionShift)) {
++                return;
++            }
++        }
+         BlockState state = this.getBlockState(pos);
+         if (state.is(type)) {
+             io.papermc.paper.spi.PaperWorldgenSpi.enterNaturalTick();
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 5dc669e11ae503a361d8ddc1836f41f6c1266bbd..431a0890444b0f365225778887d807c1055cd709 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -448,6 +448,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public volatile boolean isShardReplica = false;
+     public volatile @Nullable String shardReplicaOwner = null;
+     public boolean wasPromotedFromShardReplica = false;
++    public boolean wasCrossShardHandoff = false;
++    // GoldLeaf start - preserve client chunks across TELEPORT_FLAG_SILENT_HALO_TRANSFER (goldleaf-ADR-036)
++    public volatile boolean silentHaloChunkTransfer = false;
++    public volatile it.unimi.dsi.fastutil.longs.@Nullable LongOpenHashSet silentHaloPreservedClientChunks = null;
++    // GoldLeaf end - preserve client chunks across TELEPORT_FLAG_SILENT_HALO_TRANSFER
+     // GoldLeaf end - Cross-shard resident replica ServerPlayer state
+     // GoldLeaf start - explicit synthetic player tag (ADR-015)
+     private boolean paper$syntheticPlayer;
+@@ -1066,6 +1071,19 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+                                         net.minecraft.world.level.storage.TagValueOutput.createWithContext(reporter, this.registryAccess());
+                                     this.saveWithoutId(output);
+                                     final CompoundTag snapshotTag = output.buildResult();
++                                    snapshotTag.putInt("GoldLeafClientEntityId", this.getId());
++                                    if (this.isSprinting()) {
++                                        snapshotTag.putBoolean("GoldLeafSprinting", true);
++                                    }
++                                    if (this.isShiftKeyDown()) {
++                                        snapshotTag.putBoolean("GoldLeafShiftKeyDown", true);
++                                    }
++                                    if (this.isSwimming()) {
++                                        snapshotTag.putBoolean("GoldLeafSwimming", true);
++                                    }
++                                    if (this.isFallFlying()) {
++                                        snapshotTag.putBoolean("GoldLeafFallFlying", true);
++                                    }
+                                     dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService.global()
+                                         .capturePlayerContributions(this, targetShard, snapshotTag);
+                                     final byte[] encodedState =
+@@ -1988,6 +2006,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         this.level().getCurrentWorldData().removeConnection(this);
+         this.level().removePlayerImmediately(this, Entity.RemovalReason.CHANGED_DIMENSION);
+ 
++        if (this.silentHaloChunkTransfer && this.connection != null) {
++            this.connection.goldleaf$clearAwaitingTeleportForSilentHaloTransfer();
++        }
+         this.setServerLevel(destination);
+         this.transform(pos, yaw, pitch, velocity);
+ 
+@@ -1997,30 +2018,41 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     @Override
+     public void preChangeDimension() {
+         super.preChangeDimension();
+-        this.stopUsingItem();
++        if (!this.silentHaloChunkTransfer) {
++            this.stopUsingItem();
++        }
+     }
+ 
+     @Override
+     protected void placeSingleSync(ServerLevel originWorld, ServerLevel destination, EntityTreeNode treeNode, long teleportFlags) {
+         if (destination == originWorld && (teleportFlags & TELEPORT_FLAGS_PLAYER_RESPAWN) == 0L) {
+-            this.unsetRemoved();
+-            destination.addDuringTeleport(this);
+-
+-            // must be manually added to connections
+-            this.level().getCurrentWorldData().addConnection(this);
+-
+-            // required to set up the pending teleport stuff to the client, and to actually update
+-            // the player's position clientside
+-            this.connection.internalTeleport(
+-                new net.minecraft.world.entity.PositionMoveRotation(
+-                    this.position(), this.getDeltaMovement(), this.getYRot(), this.getXRot()
+-                ),
+-                java.util.Collections.emptySet()
+-            );
+-            this.connection.resetPosition();
++            try {
++                this.unsetRemoved();
++                destination.addDuringTeleport(this);
++
++                // must be manually added to connections
++                this.level().getCurrentWorldData().addConnection(this);
++
++                if ((teleportFlags & TELEPORT_FLAG_SILENT_HALO_TRANSFER) == 0L) {
++                    // required to set up the pending teleport stuff to the client, and to actually update
++                    // the player's position clientside
++                    this.connection.internalTeleport(
++                        new net.minecraft.world.entity.PositionMoveRotation(
++                            this.position(), this.getDeltaMovement(), this.getYRot(), this.getXRot()
++                        ),
++                        java.util.Collections.emptySet()
++                    );
++                }
++                this.connection.resetPosition();
+ 
+-            this.postChangeDimension();
++                this.postChangeDimension();
++            } finally {
++                this.silentHaloChunkTransfer = false;
++                this.silentHaloPreservedClientChunks = null;
++            }
+         } else {
++            this.silentHaloChunkTransfer = false;
++            this.silentHaloPreservedClientChunks = null;
+             // Modelled after PlayerList#respawn
+ 
+             // We avoid checking for disconnection here, which means we do not have to add/remove from
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 7ddc2aea7e9bd6ff6e68c79f1e4ff645c3903545..f76f14e6e05b73cce21027785b3d9abc9a94595d 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -329,6 +329,7 @@ public class ServerGamePacketListenerImpl
+     public volatile boolean waitingForSwitchToConfig; // Folia - rewrite login process - fix bad ordering of this field write + public
+     private boolean waitingForRespawn;
+     private int clientLoadedTimeoutTimer;
++    private long seamlessJoinGraceUntilMs; // GoldLeaf - seamless cross-shard join movement grace window
+     private int lastSupportedBlocksSend;
+     private final ServerCommandSuggestionsProvider commandSuggestionsProvider;
+     private int vehiclePositionLastResetAt;
+@@ -407,6 +408,9 @@ public class ServerGamePacketListenerImpl
+         this.player.yo = this.player.getY();
+         this.player.zo = this.player.getZ();
+         this.player.doTick();
++        if (this.player.isRemoved() || this.player.silentHaloChunkTransfer) {
++            return false; // GoldLeaf - doTick() triggered silent halo transfer; never snap detached player back to firstGoodX/Y/Z (F-001)
++        }
+         this.player.absSnapTo(this.firstGoodX, this.firstGoodY, this.firstGoodZ, this.player.getYRot(), this.player.getXRot());
+         this.tickCount++;
+         io.papermc.paper.spi.PaperNetworkSpi.onPlayerTick(this.player.getUUID(), this.tickCount); // GoldLeaf - ADR-010 technical protocol player-tick hook
+@@ -575,9 +579,23 @@ public class ServerGamePacketListenerImpl
+         return Mth.clamp(value, -2.0E7, 2.0E7);
+     }
+ 
++    // GoldLeaf start - invalidate stale pre-transfer awaitingTeleport on silent halo region transfer (F-001)
++    public void goldleaf$clearAwaitingTeleportForSilentHaloTransfer() {
++        if (this.awaitingPositionFromClient != null) {
++            this.awaitingPositionFromClient = null;
++            if (++this.awaitingTeleport == Integer.MAX_VALUE) {
++                this.awaitingTeleport = 0;
++            }
++        }
++    }
++    // GoldLeaf end
++
+     @Override
+     public void handleMoveVehicle(final ServerboundMoveVehiclePacket packet) {
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
++        if (this.player.isRemoved() || this.player.silentHaloChunkTransfer) {
++            return; // GoldLeaf - ignore vehicle movement while detached for silent halo transfer (F-001)
++        }
+         PositionAndRotation movingTo = packet.movingTo();
+         Vec3 movingToPos = movingTo.position();
+         if (containsInvalidValues(movingToPos.x(), movingToPos.y(), movingToPos.z(), movingTo.yRot(), movingTo.xRot())) {
+@@ -674,7 +692,51 @@ public class ServerGamePacketListenerImpl
+                     livingVehicle.resetFallDistance();
+                 }
+ 
++                // GoldLeaf start - F-001-safe continuous cross-region vehicle entry into fenced read-only halo (ADR-036)
++                final io.papermc.paper.threadedregions.spi.RegionShardFence vehicleShardFence =
++                    io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++                if (vehicleShardFence != null) {
++                    final int targetChunkX = Mth.floor(targetX) >> 4;
++                    final int targetChunkZ = Mth.floor(targetZ) >> 4;
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, targetChunkX, targetChunkZ)) {
++                        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                        final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                        final int targetSectionX = targetChunkX >> regionShift;
++                        final int targetSectionZ = targetChunkZ >> regionShift;
++                        final int currentSectionX = vehicle.chunkPosition().x() >> regionShift;
++                        final int currentSectionZ = vehicle.chunkPosition().z() >> regionShift;
++                        final boolean targetIsRemoteHalo = vehicleShardFence.isRemoteLeasedSection(level, targetSectionX, targetSectionZ);
++                        final boolean currentIsRemoteHalo = vehicleShardFence.isRemoteLeasedSection(level, currentSectionX, currentSectionZ);
++                        if ((targetIsRemoteHalo || currentIsRemoteHalo)
++                            && level.getChunkSource().getChunkAtIfLoadedImmediately(targetChunkX, targetChunkZ) != null) {
++                            if (targetIsRemoteHalo) {
++                                final String targetShard = vehicleShardFence.resolveRemoteShardId(level, targetSectionX, targetSectionZ);
++                                final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaManager =
++                                    dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++                                if (replicaManager != null && targetShard != null) {
++                                    replicaManager.maybePreWarmTargetShard(this.player, targetShard);
++                                }
++                            }
++                            vehicle.teleportAsync(
++                                level,
++                                new Vec3(targetX, targetY, targetZ),
++                                targetYRot,
++                                targetXRot,
++                                new Vec3(xDist, yDist, zDist),
++                                org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN,
++                                Entity.TELEPORT_FLAG_SILENT_HALO_TRANSFER | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
++                                null
++                            );
++                            return;
++                        }
++                    }
++                }
++                // GoldLeaf end
++
+                 vehicle.move(MoverType.PLAYER, new Vec3(xDist, yDist, zDist));
++                if (vehicle.isRemoved() || this.player.isRemoved() || this.player.silentHaloChunkTransfer) {
++                    return; // GoldLeaf - silent halo transfer already detached/requeued vehicle on target region (F-001)
++                }
+                 final boolean didCollide = targetX != vehicle.getX() || targetY != vehicle.getY() || targetZ != vehicle.getZ(); // Paper - needed here as the difference in Y can be reset - also note: this is only a guess at whether collisions took place, floating point errors can make this true when it shouldn't be...
+                 double oyDist = yDist;
+                 xDist = targetX - vehicle.getX();
+@@ -825,6 +887,9 @@ public class ServerGamePacketListenerImpl
+     @Override
+     public void handleAcceptTeleportPacket(final ServerboundAcceptTeleportationPacket packet) {
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
++        if (this.player.isRemoved() || this.player.silentHaloChunkTransfer) {
++            return; // GoldLeaf - ignore stale teleport accept while detached for silent halo transfer (F-001)
++        }
+         if (packet.id() == this.awaitingTeleport) {
+             if (this.awaitingPositionFromClient == null || containsInvalidValues(packet.x(), packet.y(), packet.z(), packet.yRot(), packet.xRot())) {
+                 this.disconnect(Component.translatable("multiplayer.disconnect.invalid_player_movement"), org.bukkit.event.player.PlayerKickEvent.Cause.INVALID_PLAYER_MOVEMENT); // Paper - kick event cause
+@@ -832,12 +897,17 @@ public class ServerGamePacketListenerImpl
+             }
+ 
+             // Folia start - do not allow out of region teleport accept
+-            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
+-                    this.player.level(),
+-                    ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkCoordinate(this.awaitingPositionFromClient.x),
+-                    ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkCoordinate(this.awaitingPositionFromClient.z),
+-                    1)
+-            ) {
++            final int acceptChunkX = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkCoordinate(this.awaitingPositionFromClient.x);
++            final int acceptChunkZ = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkCoordinate(this.awaitingPositionFromClient.z);
++            boolean allowTeleportAccept = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
++                this.player.level(), acceptChunkX, acceptChunkZ, 1
++            );
++            if (!allowTeleportAccept && io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null) {
++                allowTeleportAccept = ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
++                    this.player.level(), acceptChunkX, acceptChunkZ
++                );
++            }
++            if (!allowTeleportAccept) {
+                 LOGGER.warn("Disconnecting '" + this.player.getScoreboardName() + "' for out of region teleport accept");
+                 this.disconnect(Component.translatable("multiplayer.disconnect.invalid_player_movement"), org.bukkit.event.player.PlayerKickEvent.Cause.INVALID_PLAYER_MOVEMENT);
+                 return;
+@@ -1533,6 +1603,9 @@ public class ServerGamePacketListenerImpl
+     @Override
+     public void handleMovePlayer(final ServerboundMovePlayerPacket packet) {
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
++        if (this.player.isRemoved() || this.player.silentHaloChunkTransfer) {
++            return; // GoldLeaf - ignore movement packets while detached for silent halo transfer (F-001)
++        }
+         if (containsInvalidValues(packet.getX(0.0), packet.getY(0.0), packet.getZ(0.0), packet.getYRot(0.0F), packet.getXRot(0.0F))) {
+             this.disconnect(Component.translatable("multiplayer.disconnect.invalid_player_movement"), org.bukkit.event.player.PlayerKickEvent.Cause.INVALID_PLAYER_MOVEMENT); // Paper - kick event cause
+         } else {
+@@ -1658,7 +1731,10 @@ public class ServerGamePacketListenerImpl
+                     }
+                     // Paper end - Prevent moving into unloaded chunks
+ 
+-                    if (this.shouldCheckPlayerMovement(isFallFlying)) {
++                    final boolean withinSeamlessGrace = this.seamlessJoinGraceUntilMs > 0L
++                        && Util.getMillis() < this.seamlessJoinGraceUntilMs
++                        && movedDist <= 4_096.0D;
++                    if (!withinSeamlessGrace && this.shouldCheckPlayerMovement(isFallFlying)) {
+                         float metersPerTick = isFallFlying ? 300.0F : 100.0F;
+                         if (movedDist - expectedDist > Math.max(metersPerTick, Mth.square(org.spigotmc.SpigotConfig.movedTooQuicklyMultiplier * (float) deltaPackets * speed))) { // CraftBukkit - moved to quickly multiplier
+                             // Paper start - Add fail move event
+@@ -1703,7 +1779,51 @@ public class ServerGamePacketListenerImpl
+                     this.forceSendPlayerSupportBlocks();
+                 }
+ 
++                // GoldLeaf start - F-001-safe continuous cross-region entry into fenced read-only halo (ADR-034 / ADR-036)
++                final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                    io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++                if (shardFence != null) {
++                    final int targetChunkX = Mth.floor(targetX) >> 4;
++                    final int targetChunkZ = Mth.floor(targetZ) >> 4;
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, targetChunkX, targetChunkZ)) {
++                        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                        final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                        final int targetSectionX = targetChunkX >> regionShift;
++                        final int targetSectionZ = targetChunkZ >> regionShift;
++                        final int currentSectionX = this.player.chunkPosition().x() >> regionShift;
++                        final int currentSectionZ = this.player.chunkPosition().z() >> regionShift;
++                        final boolean targetIsRemoteHalo = shardFence.isRemoteLeasedSection(level, targetSectionX, targetSectionZ);
++                        final boolean currentIsRemoteHalo = shardFence.isRemoteLeasedSection(level, currentSectionX, currentSectionZ);
++                        if ((targetIsRemoteHalo || currentIsRemoteHalo)
++                            && level.getChunkSource().getChunkAtIfLoadedImmediately(targetChunkX, targetChunkZ) != null) {
++                            if (targetIsRemoteHalo) {
++                                final String targetShard = shardFence.resolveRemoteShardId(level, targetSectionX, targetSectionZ);
++                                final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaManager =
++                                    dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++                                if (replicaManager != null && targetShard != null) {
++                                    replicaManager.maybePreWarmTargetShard(this.player, targetShard);
++                                }
++                            }
++                            this.player.teleportAsync(
++                                level,
++                                new Vec3(targetX, targetY, targetZ),
++                                targetYRot,
++                                targetXRot,
++                                new Vec3(xDist, yDist, zDist),
++                                org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN,
++                                Entity.TELEPORT_FLAG_SILENT_HALO_TRANSFER | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
++                                null
++                            );
++                            return;
++                        }
++                    }
++                }
++                // GoldLeaf end - F-001-safe continuous cross-region entry into fenced read-only halo
++
+                 this.player.move(MoverType.PLAYER, new Vec3(xDist, yDist, zDist));
++                if (this.player.isRemoved() || this.player.silentHaloChunkTransfer) {
++                    return; // GoldLeaf - silent halo transfer already detached/requeued player on target region (F-001)
++                }
+                 this.player.onGround = isOnGround; // CraftBukkit - SPIGOT-5810, SPIGOT-5835, SPIGOT-6828: reset by this.player.move
+                 final boolean didCollide = targetX != this.player.getX() || targetY != this.player.getY() || targetZ != this.player.getZ(); // Paper - needed here as the difference in Y can be reset - also note: this is only a guess at whether collisions took place, floating point errors can make this true when it shouldn't be...
+                 // Paper start - prevent position desync
+@@ -1845,6 +1965,9 @@ public class ServerGamePacketListenerImpl
+                     this.lastGoodX = this.player.getX();
+                     this.lastGoodY = this.player.getY();
+                     this.lastGoodZ = this.player.getZ();
++                    if (this.seamlessJoinGraceUntilMs > 0L) {
++                        this.seamlessJoinGraceUntilMs = 0L;
++                    }
+                 } else {
+                     this.internalTeleport(startX, startY, startZ, targetYRot, targetXRot); // CraftBukkit - SPIGOT-1807: Don't call teleport event, when the client thinks the player is falling, because the chunks are not loaded on the client yet.
+                     this.player.doCheckFallDamage(this.player.getX() - startX, this.player.getY() - startY, this.player.getZ() - startZ, isOnGround);
+@@ -3971,6 +4094,19 @@ public class ServerGamePacketListenerImpl
+         this.clientLoadedTimeoutTimer = 60;
+     }
+ 
++    /**
++     * Marks the client as already in-world after a seamless cross-shard handoff
++     * ({@code goldleaf-ADR-036}): clears the 3-second {@code clientLoadedTimeoutTimer}
++     * blackout, opens a brief movement grace window for in-flight packets, and aligns
++     * good-position anchors without emitting an absolute setback teleport.
++     */
++    public void markSeamlessCrossShardJoin() {
++        this.waitingForRespawn = false;
++        this.clientLoadedTimeoutTimer = 0;
++        this.seamlessJoinGraceUntilMs = Util.getMillis() + 1_000L;
++        this.resetPosition();
++    }
++
+     // Paper start - Add fail move event
+     private io.papermc.paper.event.player.PlayerFailMoveEvent fireFailMove(io.papermc.paper.event.player.PlayerFailMoveEvent.FailReason failReason,
+                                                                            double targetX, double targetY, double targetZ, float targetYRot, float targetXRot, boolean logWarning) {
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index 960b40a03f5bbac3ed71909e6349459f64fc817e..09449b17bcae1dcec529e77fe414cc6b8ab0dad6 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -41,6 +41,7 @@ public class PrepareSpawnTask implements ConfigurationTask {
+     private final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener;
+     private boolean newPlayer;
+     private net.minecraft.nbt.@Nullable CompoundTag inboundPlayerStateTag;
++    private boolean crossShardHandoff;
+ 
+     public PrepareSpawnTask(final MinecraftServer server, final com.mojang.authlib.GameProfile profile, final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener) {
+         this.profile = profile;
+@@ -131,6 +132,7 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 io.papermc.paper.threadedregions.spi.RegionMigrationHook.get();
+             final io.papermc.paper.threadedregions.spi.RegionMigrationHook.PendingPlayerHandoff pendingHandoff =
+                 migrationHook != null ? migrationHook.consumePendingPlayerHandoff(this.profile.id()) : null;
++            this.crossShardHandoff = pendingHandoff != null || this.inboundPlayerStateTag != null;
+             CompletableFuture<Vec3> spawnPosition = new java.util.concurrent.CompletableFuture<>();
+             if (pendingHandoff != null) {
+                 for (final ServerLevel candidateLevel : this.server.getAllLevels()) {
+@@ -151,7 +153,8 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 }
+             } else {
+                 boolean useLoadedPosition = loadedPosition.position().isPresent();
+-                if (useLoadedPosition) {
++                // Honor fresh 0x15 crash-failover checkpoints even if reconnect beats UDP 0x13 lease evacuation.
++                if (useLoadedPosition && this.inboundPlayerStateTag == null) {
+                     final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
+                         io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+                     if (shardFence != null) {
+@@ -409,6 +412,22 @@ public class PrepareSpawnTask implements ConfigurationTask {
+             }
+             // Paper end - configuration api - possibly use legacy saved server player instance
+             PrepareSpawnTask.this.listener.paperConnection.applyPendingEntityId(player); // Paper - internal entity id api - possibly override player network id if plugins used internal API to configure it.
++            // GoldLeaf start - preserve constant LocalPlayer entityId across seamless shard handoffs (goldleaf-ADR-036)
++            if (PrepareSpawnTask.this.inboundPlayerStateTag != null) {
++                final int desiredClientEntityId = PrepareSpawnTask.this.inboundPlayerStateTag.getIntOr("GoldLeafClientEntityId", -1);
++                if (desiredClientEntityId > 0 && this.spawnLevel.moonrise$getEntityLookup().get(desiredClientEntityId) == null) {
++                    player.setId(desiredClientEntityId);
++                }
++            } else if (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null) {
++                for (int attempt = 0; attempt < 8; attempt++) {
++                    final int candidateId = 0x4000_0000 + java.util.concurrent.ThreadLocalRandom.current().nextInt(0x2FFF_FFFF);
++                    if (this.spawnLevel.moonrise$getEntityLookup().get(candidateId) == null) {
++                        player.setId(candidateId);
++                        break;
++                    }
++                }
++            }
++            // GoldLeaf end
+             // Folia start - region threading - split out createPlayer and spawn
+             return player;
+         }
+@@ -416,8 +435,11 @@ public class PrepareSpawnTask implements ConfigurationTask {
+             // Folia end - region threading - split out createPlayer and spawn
+             final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaManager =
+                 dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++            final int desiredClientEntityId = PrepareSpawnTask.this.inboundPlayerStateTag != null
++                ? PrepareSpawnTask.this.inboundPlayerStateTag.getIntOr("GoldLeafClientEntityId", -1)
++                : -1;
+             final ServerPlayer promotedReplica = replicaManager != null
+-                ? replicaManager.claimResidentReplicaForPromotion(this.spawnLevel, incomingPlayer.getUUID())
++                ? replicaManager.claimResidentReplicaForPromotion(this.spawnLevel, incomingPlayer.getUUID(), desiredClientEntityId)
+                 : null;
+             final ServerPlayer player;
+             if (promotedReplica != null) {
+@@ -457,15 +479,32 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 }
+                 // Paper end - Entity#getEntitySpawnReason
+                 player.snapTo(this.spawnPosition, this.spawnAngle.x, this.spawnAngle.y);
++                // GoldLeaf start - restore transient movement/pose flags (including SPEED_MODIFIER_SPRINTING) before placeNewPlayer (goldleaf-ADR-036)
++                if (PrepareSpawnTask.this.inboundPlayerStateTag != null) {
++                    if (PrepareSpawnTask.this.inboundPlayerStateTag.getBooleanOr("GoldLeafSprinting", false)) {
++                        player.setSprinting(true);
++                    }
++                    if (PrepareSpawnTask.this.inboundPlayerStateTag.getBooleanOr("GoldLeafShiftKeyDown", false)) {
++                        player.setShiftKeyDown(true);
++                    }
++                    if (PrepareSpawnTask.this.inboundPlayerStateTag.getBooleanOr("GoldLeafSwimming", false)) {
++                        player.setSwimming(true);
++                    }
++                    if (PrepareSpawnTask.this.inboundPlayerStateTag.getBooleanOr("GoldLeafFallFlying", false)) {
++                        player.startFallFlying();
++                    }
++                }
++                // GoldLeaf end
++                player.wasCrossShardHandoff = PrepareSpawnTask.this.crossShardHandoff || player.wasPromotedFromShardReplica;
+                 PrepareSpawnTask.this.server.getPlayerList().placeNewPlayer(connection, player, cookie);
+                 input.ifPresent(tag -> {
+                     player.loadAndSpawnEnderPearls(tag);
+                     player.loadAndSpawnParentVehicle(tag);
+                 });
+                 if (PrepareSpawnTask.this.inboundPlayerStateTag != null) {
+-                    if (player.getDeltaMovement().lengthSqr() > 1.0E-6D) {
+-                        player.connection.send(new net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket(player));
+-                    }
++                    // Do not send ClientboundSetEntityMotionPacket(player) on seamless handoff:
++                    // vanilla ServerPlayer#getDeltaMovement holds residual server gravity (0, -0.0784, 0),
++                    // which would wipe client horizontal velocity for 1 tick and drop flight-sprint/FOV.
+                     dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService.global()
+                         .applyPlayerContributions(player, PrepareSpawnTask.this.inboundPlayerStateTag);
+                 }
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index dfd57ebcb550422596d7e236d528fc0da6ed2288..01e1f961569521fd538bb61e67b83ca7b7ac6895 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -264,17 +264,22 @@ public abstract class PlayerList {
+                 this.server.enforceSecureProfile()
+             )
+         );
++        final boolean seamlessShardHandoff = player.wasPromotedFromShardReplica || player.wasCrossShardHandoff;
+         player.getBukkitEntity().sendSupportedChannels(); // CraftBukkit
+         playerConnection.send(new ClientboundChangeDifficultyPacket(levelData.getDifficulty(), levelData.isDifficultyLocked()));
+         playerConnection.send(new ClientboundPlayerAbilitiesPacket(player.getAbilities()));
+-        playerConnection.send(new ClientboundSetHeldSlotPacket(player.getInventory().getSelectedSlot()));
+-        RecipeManager recipeManager = this.server.getRecipeManager();
+-        playerConnection.send(
+-            new ClientboundUpdateRecipesPacket(recipeManager.getSynchronizedItemProperties(), recipeManager.getSynchronizedStonecutterRecipes())
+-        );
++        if (!seamlessShardHandoff) {
++            playerConnection.send(new ClientboundSetHeldSlotPacket(player.getInventory().getSelectedSlot()));
++            RecipeManager recipeManager = this.server.getRecipeManager();
++            playerConnection.send(
++                new ClientboundUpdateRecipesPacket(recipeManager.getSynchronizedItemProperties(), recipeManager.getSynchronizedStonecutterRecipes())
++            );
++        }
+         this.sendPlayerPermissionLevel(player);
+         player.getStats().markAllDirty();
+-        player.getRecipeBook().sendInitialRecipeBook(player);
++        if (!seamlessShardHandoff) {
++            player.getRecipeBook().sendInitialRecipeBook(player);
++        }
+         //this.updateEntireScoreboard(level.getScoreboard(), player); // Folia - region threading
+         this.server.invalidateStatus();
+         MutableComponent component;
+@@ -287,7 +292,11 @@ public abstract class PlayerList {
+         // CraftBukkit start
+         component.withStyle(ChatFormatting.YELLOW);
+         Component joinMessage = component; // Paper - Adventure
+-        playerConnection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
++        if (seamlessShardHandoff) {
++            playerConnection.markSeamlessCrossShardJoin();
++        } else {
++            playerConnection.teleport(player.getX(), player.getY(), player.getZ(), player.getYRot(), player.getXRot());
++        }
+         ServerStatus status = this.server.getStatus();
+         if (status != null && !cookie.transferred()) {
+             player.sendServerStatus(status);
+@@ -317,7 +326,10 @@ public abstract class PlayerList {
+         // Ensure that player inventory is populated with its viewer
+         player.containerMenu.transferTo(player.containerMenu, bukkitPlayer);
+ 
+-        org.bukkit.event.player.PlayerJoinEvent playerJoinEvent = new org.bukkit.event.player.PlayerJoinEvent(bukkitPlayer, io.papermc.paper.adventure.PaperAdventure.asAdventure(component)); // Paper - Adventure
++        org.bukkit.event.player.PlayerJoinEvent playerJoinEvent = new org.bukkit.event.player.PlayerJoinEvent(
++            bukkitPlayer,
++            seamlessShardHandoff ? null : io.papermc.paper.adventure.PaperAdventure.asAdventure(component)
++        ); // Paper - Adventure
+         this.cserver.getPluginManager().callEvent(playerJoinEvent);
+ 
+         if (!player.connection.isAcceptingMessages()) {
+@@ -534,7 +546,15 @@ public abstract class PlayerList {
+             player.closeContainer(org.bukkit.event.inventory.InventoryCloseEvent.Reason.DISCONNECT); // Paper - Inventory close reason
+         }
+ 
+-        org.bukkit.event.player.PlayerQuitEvent playerQuitEvent = new org.bukkit.event.player.PlayerQuitEvent(player.getBukkitEntity(), leaveMessage, player.quitReason); // Paper - Adventure & Add API for quit reason
++        final io.papermc.paper.threadedregions.spi.RegionMigrationHook earlyHandoffHook =
++            io.papermc.paper.threadedregions.spi.RegionMigrationHook.get();
++        final boolean handedOffQuit = earlyHandoffHook != null
++            && earlyHandoffHook.shouldSuppressDisconnectSave(player.getUUID());
++        org.bukkit.event.player.PlayerQuitEvent playerQuitEvent = new org.bukkit.event.player.PlayerQuitEvent(
++            player.getBukkitEntity(),
++            handedOffQuit ? null : leaveMessage,
++            player.quitReason
++        ); // Paper - Adventure & Add API for quit reason
+         this.cserver.getPluginManager().callEvent(playerQuitEvent);
+         player.getBukkitEntity().disconnect();
+ 
+@@ -1143,6 +1163,8 @@ public abstract class PlayerList {
+             // CraftBukkit end
+         }
+ 
++        // Always emit LEVEL_CHUNKS_LOAD_START; Quicksilver BackendPlaySessionHandler is the single
++        // gatekeeper that suppresses it on seamless swaps only when the client is not on ReceivingLevelScreen.
+         player.connection.send(new ClientboundGameEventPacket(ClientboundGameEventPacket.LEVEL_CHUNKS_LOAD_START, 0.0F));
+         this.server.tickRateManager().updateJoiningPlayer(player);
+     }
+diff --git a/net/minecraft/world/clock/ServerClockManager.java b/net/minecraft/world/clock/ServerClockManager.java
+index 60adf82ee5b5a71d7d54fe51728dba052eba1e82..83b48c58e0f0622f5244d17fa68520922c63959b 100644
+--- a/net/minecraft/world/clock/ServerClockManager.java
++++ b/net/minecraft/world/clock/ServerClockManager.java
+@@ -147,9 +147,11 @@ public class ServerClockManager extends SavedData implements ClockManager {
+ 
+         if (this.level != null) {
+             this.level.environmentAttributes().invalidateTickCache();
++            dev.leafcraft.goldleaf.sharding.ShardingProductionHooks.notifyLocalWorldClockOrWeatherChanged(this.level);
+         } else {
+         for (ServerLevel level : this.server.getAllLevels()) {
+             level.environmentAttributes().invalidateTickCache();
++            dev.leafcraft.goldleaf.sharding.ShardingProductionHooks.notifyLocalWorldClockOrWeatherChanged(level);
+         }
+         }
+         // Paper end - per-world time
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 41b404d81afe64a34084e6ac621b174ed88249b0..209607e439e425da702871297b684d170f69886d 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1166,6 +1166,86 @@ public abstract class Entity
+         return this.onGround;
+     }
+ 
++    // GoldLeaf start - F-001-safe silent halo transfer for server-driven player/vehicle and non-player entity moves (Elytra, fireworks, items, projectiles, boats)
++    private boolean goldleaf$trySilentHaloTransferOnMove(final Vec3 newPosition, final Vec3 velocity) {
++        if (!(this.level() instanceof ServerLevel serverLevel)) {
++            return false;
++        }
++        final ServerPlayer controllingPlayer;
++        if (this instanceof ServerPlayer sp) {
++            controllingPlayer = sp;
++        } else if (this.getControllingPassenger() instanceof ServerPlayer sp) {
++            controllingPlayer = sp;
++        } else {
++            controllingPlayer = null;
++        }
++        if (controllingPlayer != null && controllingPlayer.silentHaloChunkTransfer) {
++            return true;
++        }
++        if (this.isRemoved() || (controllingPlayer != null && controllingPlayer.isRemoved())) {
++            return false;
++        }
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence == null) {
++            return false;
++        }
++        final int targetChunkX = Mth.floor(newPosition.x) >> 4;
++        final int targetChunkZ = Mth.floor(newPosition.z) >> 4;
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, targetChunkX, targetChunkZ)) {
++            return false;
++        }
++        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++        final int regionShift = rawShift >= 31 ? 4 : rawShift;
++        final int targetSectionX = targetChunkX >> regionShift;
++        final int targetSectionZ = targetChunkZ >> regionShift;
++        final int currentSectionX = this.chunkPosition().x() >> regionShift;
++        final int currentSectionZ = this.chunkPosition().z() >> regionShift;
++        final boolean targetIsRemoteHalo = shardFence.isRemoteLeasedSection(serverLevel, targetSectionX, targetSectionZ);
++        final boolean currentIsRemoteHalo = shardFence.isRemoteLeasedSection(serverLevel, currentSectionX, currentSectionZ);
++        if ((!targetIsRemoteHalo && !currentIsRemoteHalo)
++            || serverLevel.getChunkSource().getChunkAtIfLoadedImmediately(targetChunkX, targetChunkZ) == null) {
++            return false;
++        }
++        final Entity root = this.getRootVehicle();
++        if (root.isRemoved()) {
++            return false;
++        }
++        if (controllingPlayer != null) {
++            if (targetIsRemoteHalo) {
++                final String targetShard = shardFence.resolveRemoteShardId(serverLevel, targetSectionX, targetSectionZ);
++                final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaManager =
++                    dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++                if (replicaManager != null && targetShard != null) {
++                    replicaManager.maybePreWarmTargetShard(controllingPlayer, targetShard);
++                }
++            }
++            root.teleportAsync(
++                serverLevel,
++                newPosition,
++                root.getYRot(),
++                root.getXRot(),
++                velocity,
++                org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN,
++                Entity.TELEPORT_FLAG_SILENT_HALO_TRANSFER | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
++                null
++            );
++            return true;
++        }
++        root.teleportAsync(
++            serverLevel,
++            newPosition,
++            root.getYRot(),
++            root.getXRot(),
++            velocity,
++            org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN,
++            Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
++            null
++        );
++        return true;
++    }
++    // GoldLeaf end
++
+     // Paper start - detailed watchdog information
+     public final Object posLock = new Object(); // Paper - log detailed entity tick information
+ 
+@@ -1195,7 +1275,11 @@ public abstract class Entity
+         try {
+         // Paper end - detailed watchdog information
+         if (this.noPhysics) {
+-            this.setPos(this.getX() + delta.x, this.getY() + delta.y, this.getZ() + delta.z);
++            final Vec3 newNoPhysicsPos = new Vec3(this.getX() + delta.x, this.getY() + delta.y, this.getZ() + delta.z);
++            if (this.goldleaf$trySilentHaloTransferOnMove(newNoPhysicsPos, delta)) {
++                return;
++            }
++            this.setPos(newNoPhysicsPos.x, newNoPhysicsPos.y, newNoPhysicsPos.z);
+             this.recordMovement(moverType, delta);
+             this.horizontalCollision = false;
+             this.verticalCollision = false;
+@@ -1247,6 +1331,10 @@ public abstract class Entity
+ 
+                 Vec3 pos = this.position();
+                 Vec3 newPosition = pos.add(movement);
++                if (this.goldleaf$trySilentHaloTransferOnMove(newPosition, movement)) {
++                    profiler.pop();
++                    return;
++                }
+                 this.addMovementThisTick(new Entity.Movement(pos, newPosition, delta));
+                 this.setPos(newPosition);
+                 this.recordMovement(moverType, movement);
+@@ -4439,6 +4527,11 @@ public abstract class Entity
+      * to teleport if and only if dismounting would result in the teleport being allowed.
+      */
+     public static final long TELEPORT_FLAG_UNMOUNT = 1L << 2;
++    /**
++     * Transfers a player onto an adjacent fenced halo Folia region thread without sending a
++     * client-side position setback packet (GoldLeaf ADR-034 / ADR-036).
++     */
++    public static final long TELEPORT_FLAG_SILENT_HALO_TRANSFER = 1L << 3;
+ 
+     protected void placeSingleSync(ServerLevel originWorld, ServerLevel destination, EntityTreeNode treeNode, long teleportFlags) {
+         destination.addDuringTeleport(this);
+@@ -4686,7 +4779,11 @@ public abstract class Entity
+             node.root.preChangeDimension();
+         }
+ 
++        final boolean silentHalo = (teleportFlags & TELEPORT_FLAG_SILENT_HALO_TRANSFER) != 0L;
+         for (EntityTreeNode node : fullPassengerTree) {
++            if (silentHalo && destination == originWorld && node.root instanceof net.minecraft.server.level.ServerPlayer sp) {
++                sp.silentHaloChunkTransfer = true;
++            }
+             node.root = node.root.transformForAsyncTeleport(destination, pos, yaw, pitch, velocity);
+         }
+ 
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 32bef4b9d6bf1837da5c23fc6da1f9bec9c53739..20283cd5f62b9958141deecfaf2ec5ab0339e5eb 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -4544,6 +4544,29 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         return this.fallFlyTicks;
+     }
+ 
++    // GoldLeaf start - transient state accessors for seamless 0x15 shard handoffs (goldleaf-ADR-036)
++    public void goldleaf$setFallFlyTicks(final int ticks) {
++        this.fallFlyTicks = Math.max(0, ticks);
++    }
++
++    public int goldleaf$getAttackStrengthTicker() {
++        return this.attackStrengthTicker;
++    }
++
++    public void goldleaf$setAttackStrengthTicker(final int ticks) {
++        this.attackStrengthTicker = Math.max(0, ticks);
++    }
++
++    public int goldleaf$getAutoSpinAttackTicks() {
++        return this.autoSpinAttackTicks;
++    }
++
++    public void goldleaf$setAutoSpinAttackTicks(final int ticks) {
++        this.autoSpinAttackTicks = Math.max(0, ticks);
++        this.setLivingEntityFlag(LIVING_ENTITY_FLAG_SPIN_ATTACK, this.autoSpinAttackTicks > 0);
++    }
++    // GoldLeaf end
++
+     public boolean randomTeleport(final double xx, final double yy, final double zz, final boolean showParticles, final TagKey<Block> avoidanceTag) {
+         // Paper start - teleport cause API
+         return this.randomTeleport(xx, yy, zz, showParticles, avoidanceTag, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.UNKNOWN).isSuccess();
+diff --git a/net/minecraft/world/item/ItemCooldowns.java b/net/minecraft/world/item/ItemCooldowns.java
+index 9f1285c172b4c3a19587da287c3336d0f49d0172..eddaeb2803037c391ac08e9b97568b200b78a585 100644
+--- a/net/minecraft/world/item/ItemCooldowns.java
++++ b/net/minecraft/world/item/ItemCooldowns.java
+@@ -90,4 +90,20 @@ public class ItemCooldowns {
+         return Math.max(0, cooldown.endTime() - this.tickCount);
+     }
+     // Paper end
++
++    // GoldLeaf start - snapshot active cooldowns for seamless 0x15 shard handoffs (goldleaf-ADR-036)
++    public Map<Identifier, Integer> goldleaf$snapshotRemainingCooldowns() {
++        if (this.cooldowns.isEmpty()) {
++            return Map.of();
++        }
++        final Map<Identifier, Integer> active = Maps.newHashMapWithExpectedSize(this.cooldowns.size());
++        for (final Entry<Identifier, CooldownInstance> entry : this.cooldowns.entrySet()) {
++            final int remaining = entry.getValue().endTime() - this.tickCount;
++            if (remaining > 0) {
++                active.put(entry.getKey(), remaining);
++            }
++        }
++        return active;
++    }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index a806012568c765807f83aa2513b1909d587229c3..cd577af098295200b26aa56d29aba17a104572ed 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1069,6 +1069,29 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public boolean setBlock(final BlockPos pos, final BlockState blockState, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
++        // GoldLeaf start - cross-seam read-only halo fence (ADR-034 / ADR-036, F-001)
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence != null
++            && this instanceof ServerLevel serverLevel
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, pos)) {
++            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++            if (shardFence.isRemoteLeasedSection(serverLevel, (pos.getX() >> 4) >> regionShift, (pos.getZ() >> 4) >> regionShift)) {
++                return false;
++            }
++            final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
++                io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++            if (currentRegion != null) {
++                final ChunkPos center = currentRegion.getCenterChunk();
++                if (center != null
++                    && shardFence.isRemoteLeasedSection(serverLevel, center.x() >> regionShift, center.z() >> regionShift)) {
++                    return false;
++                }
++            }
++        }
++        // GoldLeaf end - cross-seam read-only halo fence
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, pos, "Updating block asynchronously"); // Folia - region threading
+         final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.getCurrentWorldData(); // Folia - region threading
+         // CraftBukkit start - tree generation
+@@ -1823,16 +1846,89 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         return this.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+     }
+ 
++    private @Nullable AABB clampCrossSeamEntityQueryBox(final AABB bb) {
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence == null
++            || !(this instanceof ServerLevel serverLevel)
++            || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, bb)) {
++            return bb;
++        }
++        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++        final int regionShift = rawShift >= 31 ? 4 : rawShift;
++        final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<?, ?> currentRegion =
++            io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++        if (currentRegion != null) {
++            final ChunkPos regionCenter = currentRegion.getCenterChunk();
++            if (regionCenter != null
++                && shardFence.isRemoteLeasedSection(serverLevel, regionCenter.x() >> regionShift, regionCenter.z() >> regionShift)) {
++                return null;
++            }
++        }
++        final int sectionBlocks = 16 << regionShift;
++        final int minChunkX = Mth.floor(bb.minX) >> 4;
++        final int maxChunkX = Mth.floor(bb.maxX) >> 4;
++        final int minChunkZ = Mth.floor(bb.minZ) >> 4;
++        final int maxChunkZ = Mth.floor(bb.maxZ) >> 4;
++        final int minSx = minChunkX >> regionShift;
++        final int maxSx = maxChunkX >> regionShift;
++        final int minSz = minChunkZ >> regionShift;
++        final int maxSz = maxChunkZ >> regionShift;
++        double minX = bb.minX;
++        double maxX = bb.maxX;
++        double minZ = bb.minZ;
++        double maxZ = bb.maxZ;
++        boolean trimmedRemote = false;
++        for (int sx = minSx; sx <= maxSx; sx++) {
++            for (int sz = minSz; sz <= maxSz; sz++) {
++                if (shardFence.isRemoteLeasedSection(serverLevel, sx, sz)) {
++                    trimmedRemote = true;
++                }
++            }
++        }
++        if (!trimmedRemote) {
++            return bb;
++        }
++        // Clamp away remote-leased border sections along X and Z.
++        final int centerSx = (Mth.floor((bb.minX + bb.maxX) * 0.5D) >> 4) >> regionShift;
++        final int centerSz = (Mth.floor((bb.minZ + bb.maxZ) * 0.5D) >> 4) >> regionShift;
++        if (shardFence.isRemoteLeasedSection(serverLevel, centerSx, centerSz)) {
++            return null;
++        }
++        if (minSx < centerSx && shardFence.isRemoteLeasedSection(serverLevel, minSx, centerSz)) {
++            minX = Math.max(minX, (double) (centerSx * sectionBlocks));
++        }
++        if (maxSx > centerSx && shardFence.isRemoteLeasedSection(serverLevel, maxSx, centerSz)) {
++            maxX = Math.min(maxX, (double) ((centerSx + 1) * sectionBlocks) - 1.0E-4D);
++        }
++        if (minSz < centerSz && shardFence.isRemoteLeasedSection(serverLevel, centerSx, minSz)) {
++            minZ = Math.max(minZ, (double) (centerSz * sectionBlocks));
++        }
++        if (maxSz > centerSz && shardFence.isRemoteLeasedSection(serverLevel, centerSx, maxSz)) {
++            maxZ = Math.min(maxZ, (double) ((centerSz + 1) * sectionBlocks) - 1.0E-4D);
++        }
++        if (minX > maxX || minZ > maxZ) {
++            return null;
++        }
++        final AABB clamped = new AABB(minX, bb.minY, minZ, maxX, bb.maxY, maxZ);
++        return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, clamped) ? clamped : null;
++    }
++
+     @Override
+     public List<Entity> getEntities(final @Nullable Entity except, final AABB bb, final Predicate<? super Entity> selector) {
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, bb, "Cannot getEntities asynchronously"); // Folia - region threading
++        final AABB queryBox = this.clampCrossSeamEntityQueryBox(bb);
++        if (queryBox == null) {
++            return new java.util.ArrayList<>();
++        }
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, queryBox, "Cannot getEntities asynchronously"); // Folia - region threading
+         Profiler.get().incrementCounter("getEntities");
+         // Paper start - rewrite chunk system
+         final List<Entity> ret = new java.util.ArrayList<>();
+ 
+-        ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(except, bb, ret, selector);
++        ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(except, queryBox, ret, selector);
+ 
+-        ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, except, bb, selector, ret);
++        ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, except, queryBox, selector, ret);
+ 
+         return ret;
+         // Paper end - rewrite chunk system
+@@ -1855,29 +1951,33 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     public <T extends Entity> void getEntities(final EntityTypeTest<Entity, T> entityTypeTest,
+                                                final AABB boundingBox, final Predicate<? super T> predicate,
+                                                final List<? super T> into, final int maxCount) {
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, boundingBox, "Cannot getEntities asynchronously"); // Folia - region threading
++        final AABB queryBox = this.clampCrossSeamEntityQueryBox(boundingBox);
++        if (queryBox == null) {
++            return;
++        }
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, queryBox, "Cannot getEntities asynchronously"); // Folia - region threading
+         Profiler.get().incrementCounter("getEntities");
+ 
+         if (entityTypeTest instanceof net.minecraft.world.entity.EntityType<T> byType) {
+             if (maxCount != Integer.MAX_VALUE) {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(byType, boundingBox, into, predicate, maxCount);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(byType, queryBox, into, predicate, maxCount);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             } else {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(byType, boundingBox, into, predicate);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(byType, queryBox, into, predicate);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             }
+         }
+ 
+         if (entityTypeTest == null) {
+             if (maxCount != Integer.MAX_VALUE) {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, boundingBox, (List)into, (Predicate)predicate, maxCount);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, queryBox, (List)into, (Predicate)predicate, maxCount);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             } else {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, boundingBox, (List)into, (Predicate)predicate);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, queryBox, (List)into, (Predicate)predicate);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             }
+         }
+@@ -1902,22 +2002,22 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+         if (base == null || base == Entity.class) {
+             if (maxCount != Integer.MAX_VALUE) {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, boundingBox, (List)into, (Predicate)modifiedPredicate, maxCount);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, queryBox, (List)into, (Predicate)modifiedPredicate, maxCount);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             } else {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, boundingBox, (List)into, (Predicate)modifiedPredicate);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities((Entity)null, queryBox, (List)into, (Predicate)modifiedPredicate);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             }
+         } else {
+             if (maxCount != Integer.MAX_VALUE) {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(base, null, boundingBox, (List)into, (Predicate)modifiedPredicate, maxCount);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(base, null, queryBox, (List)into, (Predicate)modifiedPredicate, maxCount);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             } else {
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(base, null, boundingBox, (List)into, (Predicate)modifiedPredicate);
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, boundingBox, predicate, into, maxCount);
++                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(base, null, queryBox, (List)into, (Predicate)modifiedPredicate);
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, entityTypeTest, queryBox, predicate, into, maxCount);
+                 return;
+             }
+         }
+diff --git a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 16a0a789b930ec4fb92a03bc8f25e98053f0773a..295e5874c0777789a9e2cb51b09577753facecb2 100644
+--- a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -66,6 +66,12 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+     }
+ 
+     private void addAndRun(final BlockPos pos, final CollectingNeighborUpdater.NeighborUpdates update) {
++        if (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, pos)) {
++            // Cross-seam neighbor update across a RegionShardFence boundary; authoritative remote
++            // shard owns the neighbor side (goldleaf-ADR-001/ADR-034, F-001).
++            return;
++        }
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Adding block without owning region"); // Folia - region threading
+         boolean runningAlready = this.count > 0;
+         boolean tooManyUpdates = this.maxChainedNeighborUpdates >= 0 && this.count >= this.maxChainedNeighborUpdates;
+diff --git a/net/minecraft/world/level/saveddata/WeatherData.java b/net/minecraft/world/level/saveddata/WeatherData.java
+index 93adfc0e79dc52c602f5b9f258b4ee1d8b852eb8..07e4434bf97b0c7a5ab1901a786563be74c5eefd 100644
+--- a/net/minecraft/world/level/saveddata/WeatherData.java
++++ b/net/minecraft/world/level/saveddata/WeatherData.java
+@@ -71,6 +71,9 @@ public final class WeatherData extends SavedData {
+         // CraftBukkit end
+         this.thundering = thundering;
+         this.setDirty();
++        if (this.level != null) {
++            dev.leafcraft.goldleaf.sharding.ShardingProductionHooks.notifyLocalWorldClockOrWeatherChanged(this.level);
++        }
+     }
+ 
+     public int getThunderTime() {
+@@ -109,6 +112,9 @@ public final class WeatherData extends SavedData {
+         // CraftBukkit end
+         this.raining = raining;
+         this.setDirty();
++        if (this.level != null) {
++            dev.leafcraft.goldleaf.sharding.ShardingProductionHooks.notifyLocalWorldClockOrWeatherChanged(this.level);
++        }
+     }
+ 
+     public int getRainTime() {
