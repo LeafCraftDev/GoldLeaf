@@ -1,4 +1,4 @@
-package dev.leafcraft.goldleaf.worldgen;
+package io.papermc.paper.spi;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -12,14 +12,12 @@ import org.jspecify.annotations.Nullable;
  * <p>Tracks an outer placement boundary {@link AABB} minus a set of occupied piece {@link AABB}s.
  * A deflated candidate box fits inside the remaining free volume if and only if it lies completely
  * within {@code boundary} and does not strictly intersect any occupied box (matching Minecraft's
- * {@code 1.0E-7} {@code Shapes.EPSILON} tolerance).</p>
- *
- * @governedBy goldleaf-ADR-004, goldleaf-ADR-013, goldleaf-ADR-017
- * @trace S-001, S-004
+ * {@code 1.0e-7} {@code Shapes.EPSILON} tolerance; governed by {@code goldleaf-ADR-004},
+ * {@code goldleaf-ADR-013}, {@code goldleaf-ADR-017}, {@code S-001}, {@code S-004}).</p>
  */
 public final class JigsawBoxOctree {
 
-    private static final double EPSILON = 1.0E-7;
+    private static final double EPSILON = 1.0e-7;
     private static final int SPLIT_THRESHOLD = 8;
     private static final int MAX_DEPTH = 6;
 
@@ -37,6 +35,8 @@ public final class JigsawBoxOctree {
 
     /**
      * Carves an occupied piece box out of the free volume.
+     *
+     * @param box occupied piece bounding box to carve out
      */
     public void addBox(final AABB box) {
         if (!strictlyIntersects(
@@ -53,6 +53,9 @@ public final class JigsawBoxOctree {
     /**
      * Returns {@code true} iff {@code candidate} is completely contained inside the outer boundary
      * and does not strictly intersect any previously added occupied box.
+     *
+     * @param candidate deflated candidate piece bounding box to test
+     * @return {@code true} if the candidate fits within the remaining free volume
      */
     public boolean fitsInside(final AABB candidate) {
         if (candidate.minX >= candidate.maxX - EPSILON

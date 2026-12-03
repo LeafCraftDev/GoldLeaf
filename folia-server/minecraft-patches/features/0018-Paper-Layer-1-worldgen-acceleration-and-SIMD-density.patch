@@ -2109,7 +2109,7 @@ index bc519bd6472959addac4d66a35c1a92a7fadc780..8927df5505e501bfa27fef057cb138c4
                              );
 -                            VoxelShape shape = Shapes.join(Shapes.create(aabb), Shapes.create(AABB.of(box)), BooleanOp.ONLY_FIRST);
 +                            // GoldLeaf start - Wave 4 JigsawBoxOctree replacing VoxelShape boolean ops
-+                            final dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree freeOctree = new dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree(aabb);
++                            final io.papermc.paper.spi.JigsawBoxOctree freeOctree = new io.papermc.paper.spi.JigsawBoxOctree(aabb);
 +                            freeOctree.addBox(AABB.of(box));
                              addPieces(
                                  context.randomState(),
@@ -2132,7 +2132,7 @@ index bc519bd6472959addac4d66a35c1a92a7fadc780..8927df5505e501bfa27fef057cb138c4
          final PoolElementStructurePiece centerPiece,
          final List<PoolElementStructurePiece> pieces,
 -        final VoxelShape shape,
-+        final dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree freeOctree, // GoldLeaf - Wave 4 JigsawBoxOctree
++        final io.papermc.paper.spi.JigsawBoxOctree freeOctree, // GoldLeaf - Wave 4 JigsawBoxOctree
          final PoolAliasLookup poolAliasLookup,
          final LiquidSettings liquidSettings
      ) {
@@ -2147,7 +2147,7 @@ index bc519bd6472959addac4d66a35c1a92a7fadc780..8927df5505e501bfa27fef057cb138c4
      }
  
 -    private record PieceState(PoolElementStructurePiece piece, MutableObject<VoxelShape> free, int depth) {
-+    private record PieceState(PoolElementStructurePiece piece, dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree free, int depth) {
++    private record PieceState(PoolElementStructurePiece piece, io.papermc.paper.spi.JigsawBoxOctree free, int depth) {
      }
  
      private static final class Placer {
@@ -2156,7 +2156,7 @@ index bc519bd6472959addac4d66a35c1a92a7fadc780..8927df5505e501bfa27fef057cb138c4
          private void tryPlacingChildren(
              final PoolElementStructurePiece sourcePiece,
 -            final MutableObject<VoxelShape> contextFree,
-+            final dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree contextFree,
++            final io.papermc.paper.spi.JigsawBoxOctree contextFree,
              final int depth,
              final boolean doExpansionHack,
              final LevelHeightAccessor heightAccessor,
@@ -2165,7 +2165,7 @@ index bc519bd6472959addac4d66a35c1a92a7fadc780..8927df5505e501bfa27fef057cb138c4
              StructureTemplatePool.Projection sourceProjection = sourceElement.getProjection();
              boolean sourceRigid = sourceProjection == StructureTemplatePool.Projection.RIGID;
 -            MutableObject<VoxelShape> sourceFree = new MutableObject<>();
-+            dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree sourceFree = null;
++            io.papermc.paper.spi.JigsawBoxOctree sourceFree = null;
              BoundingBox sourceBB = sourcePiece.getBoundingBox();
              int sourceBoxY = sourceBB.minY();
  
@@ -2174,13 +2174,13 @@ index bc519bd6472959addac4d66a35c1a92a7fadc780..8927df5505e501bfa27fef057cb138c4
                          } else {
                              boolean attachInsideSource = sourceBB.isInside(targetJigsawPos);
 -                            MutableObject<VoxelShape> childrenFree;
-+                            dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree childrenFree;
++                            io.papermc.paper.spi.JigsawBoxOctree childrenFree;
                              if (attachInsideSource) {
 -                                childrenFree = sourceFree;
 -                                if (sourceFree.get() == null) {
 -                                    sourceFree.setValue(Shapes.create(AABB.of(sourceBB)));
 +                                if (sourceFree == null) {
-+                                    sourceFree = new dev.leafcraft.goldleaf.worldgen.JigsawBoxOctree(AABB.of(sourceBB));
++                                    sourceFree = new io.papermc.paper.spi.JigsawBoxOctree(AABB.of(sourceBB));
                                  }
 +                                childrenFree = sourceFree;
                              } else {

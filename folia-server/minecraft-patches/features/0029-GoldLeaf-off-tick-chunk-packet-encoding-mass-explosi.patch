@@ -299,7 +299,7 @@ index 280277bed1d272c5d7cd3b0beb386af1ac27d846..9ea5da7e4ea2fa6d2d1aa968396c532e
          for (int dz = -1; dz <= 1; dz++) {
              for (int dx = -1; dx <= 1; dx++) {
                  if (dx == 0 && dz == 0) {
-@@ -491,17 +541,267 @@ public final class StarLightInterface {
+@@ -491,17 +541,85 @@ public final class StarLightInterface {
                  }
                  final net.minecraft.world.level.chunk.LightChunk neighbor =
                      this.lightAccess.getChunkForLighting(chunkX + dx, chunkZ + dz);
@@ -367,203 +367,21 @@ index 280277bed1d272c5d7cd3b0beb386af1ac27d846..9ea5da7e4ea2fa6d2d1aa968396c532e
 +        }
 +
 +        final net.minecraft.world.level.chunk.LevelChunkSection[] centerSections = center.getSections();
-+        if (east != null && !this.goldleaf$verifyReloadBorderSkirt(centerSections, centerSky, centerBlock, east, 1, 0, lightSections)) {
++        if (east != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, east, 1, 0, lightSections)) {
 +            return false;
 +        }
-+        if (west != null && !this.goldleaf$verifyReloadBorderSkirt(centerSections, centerSky, centerBlock, west, -1, 0, lightSections)) {
++        if (west != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, west, -1, 0, lightSections)) {
 +            return false;
 +        }
-+        if (south != null && !this.goldleaf$verifyReloadBorderSkirt(centerSections, centerSky, centerBlock, south, 0, 1, lightSections)) {
++        if (south != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, south, 0, 1, lightSections)) {
 +            return false;
 +        }
-+        if (north != null && !this.goldleaf$verifyReloadBorderSkirt(centerSections, centerSky, centerBlock, north, 0, -1, lightSections)) {
++        if (north != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, north, 0, -1, lightSections)) {
 +            return false;
 +        }
          return true;
      }
  
-+    private boolean goldleaf$verifyReloadBorderSkirt(
-+        final net.minecraft.world.level.chunk.LevelChunkSection[] centerSections,
-+        final SWMRNibbleArray[] centerSky,
-+        final SWMRNibbleArray[] centerBlock,
-+        final ChunkAccess neighbor,
-+        final int dirX,
-+        final int dirZ,
-+        final int lightSections
-+    ) {
-+        if (!(neighbor instanceof StarlightChunk sc)) {
-+            return false;
-+        }
-+        final net.minecraft.world.level.chunk.LevelChunkSection[] neighSections = neighbor.getSections();
-+        if (this.hasSkyLight) {
-+            final SWMRNibbleArray[] neighSky = sc.starlight$getSkyNibbles();
-+            if (neighSky == null || neighSky.length < lightSections) {
-+                return false;
-+            }
-+            if (!this.goldleaf$verifyReloadLayerSkirt(centerSections, centerSky, neighSections, neighSky, dirX, dirZ, lightSections, true)) {
-+                return false;
-+            }
-+        }
-+        if (this.hasBlockLight) {
-+            final SWMRNibbleArray[] neighBlock = sc.starlight$getBlockNibbles();
-+            if (neighBlock == null || neighBlock.length < lightSections) {
-+                return false;
-+            }
-+            if (!this.goldleaf$verifyReloadLayerSkirt(centerSections, centerBlock, neighSections, neighBlock, dirX, dirZ, lightSections, false)) {
-+                return false;
-+            }
-+        }
-+        return true;
-+    }
-+
-+    private boolean goldleaf$verifyReloadLayerSkirt(
-+        final net.minecraft.world.level.chunk.LevelChunkSection[] centerSections,
-+        final SWMRNibbleArray[] centerNibbles,
-+        final net.minecraft.world.level.chunk.LevelChunkSection[] neighSections,
-+        final SWMRNibbleArray[] neighNibbles,
-+        final int dirX,
-+        final int dirZ,
-+        final int lightSections,
-+        final boolean isSky
-+    ) {
-+        final boolean alongX = dirX != 0;
-+        final int fixedCurr = alongX ? (dirX > 0 ? 15 : 0) : (dirZ > 0 ? 15 : 0);
-+        final int fixedNeigh = alongX ? (dirX > 0 ? 0 : 15) : (dirZ > 0 ? 0 : 15);
-+
-+        for (int sIdx = 0; sIdx < lightSections; sIdx++) {
-+            final SWMRNibbleArray currNibble = centerNibbles[sIdx];
-+            final SWMRNibbleArray neighNibble = neighNibbles[sIdx];
-+            final boolean currInit = currNibble != null && currNibble.isInitialisedUpdating();
-+            final boolean neighInit = neighNibble != null && neighNibble.isInitialisedUpdating();
-+            if (!currInit && !neighInit) {
-+                continue;
-+            }
-+            if (isSky
-+                && currInit
-+                && neighInit
-+                && SWMRNibbleArray.isSharedFullBacking(currNibble)
-+                && !currNibble.isDirty()
-+                && SWMRNibbleArray.isSharedFullBacking(neighNibble)
-+                && !neighNibble.isDirty()) {
-+                continue;
-+            }
-+
-+            final int sectionY = this.minLightSection + sIdx;
-+            final int blockSecIdx = sectionY - this.minSection;
-+            final net.minecraft.world.level.chunk.LevelChunkSection currSection =
-+                (centerSections != null && blockSecIdx >= 0 && blockSecIdx < centerSections.length) ? centerSections[blockSecIdx] : null;
-+            final net.minecraft.world.level.chunk.LevelChunkSection neighSection =
-+                (neighSections != null && blockSecIdx >= 0 && blockSecIdx < neighSections.length) ? neighSections[blockSecIdx] : null;
-+
-+            final boolean currAllOpaque = currSection != null
-+                && !currSection.hasOnlyAir()
-+                && currSection.goldleaf$lightOpacityHint() == net.minecraft.world.level.chunk.LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING;
-+            final boolean neighAllOpaque = neighSection != null
-+                && !neighSection.hasOnlyAir()
-+                && neighSection.goldleaf$lightOpacityHint() == net.minecraft.world.level.chunk.LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING;
-+            final boolean currAllTransparent = currSection == null
-+                || currSection.hasOnlyAir()
-+                || currSection.goldleaf$lightOpacityHint() == net.minecraft.world.level.chunk.LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING;
-+            final boolean neighAllTransparent = neighSection == null
-+                || neighSection.hasOnlyAir()
-+                || neighSection.goldleaf$lightOpacityHint() == net.minecraft.world.level.chunk.LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING;
-+
-+            for (int y = 0; y < 16; y++) {
-+                final int yShift = y << 8;
-+                for (int i = 0; i < 16; i++) {
-+                    final int currX = alongX ? fixedCurr : i;
-+                    final int currZ = alongX ? i : fixedCurr;
-+                    final int neighX = alongX ? fixedNeigh : i;
-+                    final int neighZ = alongX ? i : fixedNeigh;
-+
-+                    final int currIdx = currX | (currZ << 4) | yShift;
-+                    final int neighIdx = neighX | (neighZ << 4) | yShift;
-+                    final int currLevel = currInit ? currNibble.getUpdating(currIdx) : 0;
-+                    final int neighLevel = neighInit ? neighNibble.getUpdating(neighIdx) : 0;
-+                    final int diff = currLevel - neighLevel;
-+
-+                    if (diff > 1) {
-+                        if (!neighAllOpaque) {
-+                            if (neighAllTransparent) {
-+                                return false;
-+                            }
-+                            final net.minecraft.world.level.block.state.BlockState ns =
-+                                neighSection.getBlockState(neighX, y, neighZ);
-+                            final int op = Math.max(1, ns.getLightDampening());
-+                            if (currLevel - op > neighLevel) {
-+                                return false;
-+                            }
-+                        }
-+                    } else if (diff < -1) {
-+                        if (!currAllOpaque) {
-+                            if (currAllTransparent) {
-+                                return false;
-+                            }
-+                            final net.minecraft.world.level.block.state.BlockState cs =
-+                                currSection.getBlockState(currX, y, currZ);
-+                            final int op = Math.max(1, cs.getLightDampening());
-+                            if (neighLevel - op > currLevel) {
-+                                return false;
-+                            }
-+                        }
-+                    } else if (currLevel == 1 && neighLevel == 0) {
-+                        if (!goldleaf$hasInSectionDimSupport(currNibble, currSection, currAllOpaque, currAllTransparent, currX, y, currZ, -dirX, -dirZ, isSky)) {
-+                            return false;
-+                        }
-+                    } else if (neighLevel == 1 && currLevel == 0) {
-+                        if (!goldleaf$hasInSectionDimSupport(neighNibble, neighSection, neighAllOpaque, neighAllTransparent, neighX, y, neighZ, dirX, dirZ, isSky)) {
-+                            return false;
-+                        }
-+                    }
-+                }
-+            }
-+        }
-+        return true;
-+    }
-+
-+    private static boolean goldleaf$hasInSectionDimSupport(
-+        final SWMRNibbleArray nibble,
-+        final net.minecraft.world.level.chunk.LevelChunkSection section,
-+        final boolean allOpaque,
-+        final boolean allTransparent,
-+        final int x,
-+        final int y,
-+        final int z,
-+        final int inwardX,
-+        final int inwardZ,
-+        final boolean isSky
-+    ) {
-+        final int yShift = y << 8;
-+        if (nibble.getUpdating((x + inwardX) | ((z + inwardZ) << 4) | yShift) >= 2) {
-+            return true;
-+        }
-+        if (y > 0 && nibble.getUpdating(x | (z << 4) | ((y - 1) << 8)) >= 2) {
-+            return true;
-+        }
-+        if (y < 15 && nibble.getUpdating(x | (z << 4) | ((y + 1) << 8)) >= 2) {
-+            return true;
-+        }
-+        if (inwardX != 0) {
-+            if (z > 0 && nibble.getUpdating(x | ((z - 1) << 4) | yShift) >= 2) {
-+                return true;
-+            }
-+            if (z < 15 && nibble.getUpdating(x | ((z + 1) << 4) | yShift) >= 2) {
-+                return true;
-+            }
-+        } else {
-+            if (x > 0 && nibble.getUpdating((x - 1) | (z << 4) | yShift) >= 2) {
-+                return true;
-+            }
-+            if (x < 15 && nibble.getUpdating((x + 1) | (z << 4) | yShift) >= 2) {
-+                return true;
-+            }
-+        }
-+        if (!isSky && !allTransparent && !allOpaque && section != null) {
-+            return section.getBlockState(x, y, z).getLightEmission() >= 1;
-+        }
-+        return false;
-+    }
-+
      public void lightChunk(final ChunkAccess chunk, final Boolean[] emptySections) {
          final io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight precomputed =
              this.hasSkyLight ? io.papermc.paper.spi.PaperWorldgenSpi.tryComputeChunkLight(chunk, emptySections, true) : null;
@@ -737,7 +555,7 @@ index 23b49ee61c95884aad9d1457add050513d433bf4..a327ce27a5b61b947b3cfe8a8e1fb385
      private final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData;
      // Paper start - Handle oversized block entities in chunks
      private final java.util.List<net.minecraft.network.protocol.Packet<?>> extraPackets = new java.util.ArrayList<>();
-@@ -71,6 +71,141 @@ public class ClientboundLevelChunkPacketData {
+@@ -71,6 +71,99 @@ public class ClientboundLevelChunkPacketData {
          this.ready = ready;
      }
      // Paper end - Async-Anti-Xray - Ready flag for the connection
@@ -823,57 +641,15 @@ index 23b49ee61c95884aad9d1457add050513d433bf4..a327ce27a5b61b947b3cfe8a8e1fb385
 +    }
 +
 +    public static SectionEncodeSnapshot[] captureSections(final LevelChunk levelChunk) {
-+        final LevelChunkSection[] sections = levelChunk.getSections();
-+        final SectionEncodeSnapshot[] snapshots = new SectionEncodeSnapshot[sections.length];
-+        for (int i = 0; i < sections.length; i++) {
-+            final LevelChunkSection section = sections[i];
-+            final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states = section.getStates();
-+            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<net.minecraft.world.level.block.state.BlockState> cold = states.paper$getColdBacking();
-+            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<net.minecraft.world.level.block.state.BlockState> coldSnap =
-+                cold != null ? cold.snapshotCopy() : null;
-+            final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> hotSnap =
-+                coldSnap == null ? states.copy() : null;
-+            snapshots[i] = new SectionEncodeSnapshot(
-+                section.goldleaf$getNonEmptyBlockCount(),
-+                section.goldleaf$getFluidCount(),
-+                coldSnap,
-+                coldSnap != null ? states.strategy.globalMap() : null,
-+                hotSnap,
-+                section.getBiomes().copy()
-+            );
-+        }
-+        return snapshots;
++        return dev.leafcraft.goldleaf.network.DeferredChunkSectionCodec.captureSections(levelChunk);
 +    }
 +
 +    public static byte[] encodeSections(final SectionEncodeSnapshot[] snapshots) {
-+        int totalSize = 0;
-+        for (final SectionEncodeSnapshot snap : snapshots) {
-+            totalSize += snap.serializedSize();
-+        }
-+        final byte[] encoded = new byte[totalSize];
-+        final ByteBuf rawBuf = Unpooled.wrappedBuffer(encoded);
-+        rawBuf.writerIndex(0);
-+        final FriendlyByteBuf friendly = new FriendlyByteBuf(rawBuf);
-+        for (int i = 0; i < snapshots.length; i++) {
-+            snapshots[i].writeTo(friendly, i);
-+        }
-+        if (friendly.writerIndex() != friendly.capacity()) {
-+            throw new IllegalStateException(
-+                "Didn't fill deferred chunk buffer: expected " + friendly.capacity() + " bytes, got " + friendly.writerIndex()
-+            );
-+        }
-+        return encoded;
++        return dev.leafcraft.goldleaf.network.DeferredChunkSectionCodec.encodeSections(snapshots);
 +    }
 +
 +    public static void releaseAll(final SectionEncodeSnapshot @Nullable [] snapshots) {
-+        if (snapshots == null) {
-+            return;
-+        }
-+        for (final SectionEncodeSnapshot snap : snapshots) {
-+            if (snap != null) {
-+                snap.release();
-+            }
-+        }
++        dev.leafcraft.goldleaf.network.DeferredChunkSectionCodec.releaseAll(snapshots);
 +    }
 +    // GoldLeaf end - goldleaf-ADR-031 deferred off-tick chunk packet encoding
  

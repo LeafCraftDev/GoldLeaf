@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.worldgen;
 
 import io.github.dailystruggle.bytecode.transpile.OpenClBackendEmitter;
+import io.papermc.paper.spi.JigsawBoxOctree;
 import java.nio.file.Path;
 import java.util.Random;
 import net.minecraft.SharedConstants;
