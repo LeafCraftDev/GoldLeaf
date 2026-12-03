@@ -64,7 +64,7 @@ jobs:
 
       - name: Upload Patch Audit SARIF
         if: always() && hashFiles('build/reports/goldleaf-patch-audit/patch-audit.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with:
           sarif_file: build/reports/goldleaf-patch-audit/patch-audit.sarif

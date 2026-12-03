@@ -313,7 +313,12 @@ sonar {
                 "**/PaperWorldgenSpi.java",
                 "**/PaperDiagnosticsSpi.java",
                 "**/PaperNetworkSpi.java",
-                "**/PaperTelemetrySpi.java"
+                "**/PaperTelemetrySpi.java",
+                "**/PaperBootstrapSpi.java",
+                "**/GoldLeafBootstrapProvider.java",
+                "**/K4PathTraceRecorder.java",
+                "**/StarLightReloadVerifier.java",
+                "**/DeferredChunkSectionCodec.java"
             ).joinToString(",")
         )
         property("sonar.cpd.exclusions", "**/test/**,**/*Test*.java,folia-server/native/vanilla/**")

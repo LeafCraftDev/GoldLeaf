@@ -270,7 +270,7 @@ index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..a683c2d10cecd4fa50e0ef8ae15a87ac
              Util.safeReplaceFile(realFile, tmpFile, oldFile);
 +            final PeerBackupHook backupHook = peerBackupHook;
 +            if (sharedPlayerDirOverride == null && backupHook != null && Files.isRegularFile(realFile)) {
-+                backupHook.onPlayerDataSaved(player.getUUID(), Files.readAllBytes(realFile));
++                backupHook.onPlayerDataSaved(player.getUUID(), Files.readAllBytes(realFile)); // goldleaf-audit-ok: GL-PATCH-007 playerdata save disk I/O path
 +            }
          } catch (Exception ignored) {
              LOGGER.warn("Failed to save player data for {}", player.getPlainTextName(), ignored); // Paper - Print exception
@@ -293,7 +293,7 @@ index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..a683c2d10cecd4fa50e0ef8ae15a87ac
 +                        );
 +                        final Path playerDirPath = this.effectivePlayerDir().toPath();
 +                        final Path tmpFile = Files.createTempFile(playerDirPath, nameAndId.id() + "-peer-", ".dat");
-+                        Files.write(tmpFile, peerBytes);
++                        Files.write(tmpFile, peerBytes); // goldleaf-audit-ok: GL-PATCH-007 playerdata load disk I/O path
 +                        final Path realFile = playerDirPath.resolve(nameAndId.id() + ".dat");
 +                        final Path oldFile = playerDirPath.resolve(nameAndId.id() + ".dat_old");
 +                        Util.safeReplaceFile(realFile, tmpFile, oldFile);

@@ -146,7 +146,7 @@ index a6d9b95c42926754acd2e54e7af7ade3f7d2c322..6372b0e94713c88d68e76ac1948d8fcd
              }
  
 +            final java.nio.file.Path paperConfigDir = (options.valueOf("paper-dir") instanceof java.io.File f) ? f.toPath() : java.nio.file.Path.of(io.papermc.paper.configuration.PaperConfigurations.CONFIG_DIR); // GoldLeaf - ADR-007
-+            dev.leafcraft.goldleaf.GoldLeafBootstrap.init(paperConfigDir); // GoldLeaf - ADR-007 early bootstrap before plugin preflight
++            io.papermc.paper.spi.PaperBootstrapSpi.bootstrap(paperConfigDir); // GoldLeaf - ADR-007 early bootstrap before plugin preflight
 +            io.papermc.paper.spi.PaperDiagnosticsSpi.markBootStart(); // GoldLeaf - ADR-016
 +            final java.nio.file.Path paperPluginsDir = (options.valueOf("plugins") instanceof java.io.File f) ? f.toPath() : java.nio.file.Path.of("plugins"); // GoldLeaf - ADR-016
 +            io.papermc.paper.spi.PaperDiagnosticsSpi.startPluginIoPrefetch(paperPluginsDir); // GoldLeaf - ADR-016

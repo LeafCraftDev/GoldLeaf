@@ -1014,7 +1014,7 @@ index 6e9967afbd0d83f3ef46cd7b3a3b5dd779a0d680..92eeca714cdd6003c410d622cf261444
      public void setRawData(final ChunkAccess chunk, final Heightmap.Types type, final long[] data) {
          long[] rawData = this.data.getRaw();
 diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314800f3487 100644
+index 08217bcc5..8e9bf5352 100644
 --- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -69,6 +69,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
@@ -1058,59 +1058,34 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
      private void generateCarvers(
          final ChunkAccess chunk,
          final Blender blender,
-@@ -238,46 +265,172 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -236,48 +263,95 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+         final BiomeManager biomeManager,
+         final @Nullable WorldGenRegion carverBiomeRegion,
          final MaterialRule materialRule
++    ) {
++        this.generateCarversLazy(chunk, blender, () -> noiseChunk, randomState, biomeManager, carverBiomeRegion, materialRule);
++    }
++
++    private void generateCarversLazy(
++        final ChunkAccess chunk,
++        final Blender blender,
++        final java.util.function.Supplier<NoiseChunk> noiseChunkSupplier,
++        final RandomState randomState,
++        final BiomeManager biomeManager,
++        final @Nullable WorldGenRegion carverBiomeRegion,
++        final MaterialRule materialRule
      ) {
          if (!SharedConstants.DEBUG_DISABLE_CARVERS && !SharedConstants.debugVoidTerrain(chunk.getPos())) {
 -            BiomeResolver biomeResolver = this.biomeSource.createUncachedResolver(randomState);
              WorldgenRandom random = new WorldgenRandom(new LegacyRandomSource(RandomSupport.generateUniqueSeed()));
 -            int range = 8;
              ChunkPos pos = chunk.getPos();
-             WorldGenerationContext context = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration(), carverBiomeRegion.getMinecraftWorld());  // Paper - Flat bedrock generator settings
+-            WorldGenerationContext context = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration(), carverBiomeRegion.getMinecraftWorld());  // Paper - Flat bedrock generator settings
++            WorldGenerationContext context = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration(), carverBiomeRegion.getMinecraftWorld());
              int protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7;
              int maxY = context.getMinGenY() + context.getGenDepth() - 1 - protectedBlocksOnTop;
              CarvingMask mask = new CarvingMask(context.getMinGenY() + 1, maxY);
-+            final long carverMaskStart = System.nanoTime();
-+            final java.util.List<WorldCarver> uniformCarvers = this.goldleaf$getUniformCarvers();
-+
-+            if (uniformCarvers != null) {
-+                if (!uniformCarvers.isEmpty()) {
-+                    final long baseSeed = randomState.seed();
-+                    final int carverCount = uniformCarvers.size();
-+                    for (int dx = -8; dx <= 8; dx++) {
-+                        final int sx = pos.x() + dx;
-+                        for (int dz = -8; dz <= 8; dz++) {
-+                            final int sz = pos.z() + dz;
-+                            ChunkPos sourcePos = null;
-+                            for (int index = 0; index < carverCount; index++) {
-+                                final WorldCarver carver = uniformCarvers.get(index);
-+                                random.setLargeFeatureSeed(baseSeed + index, sx, sz);
-+                                if (carver.isStartChunk(random)) {
-+                                    if (sourcePos == null) {
-+                                        sourcePos = new ChunkPos(sx, sz);
-+                                    }
-+                                    carver.carve(context, random, pos, sourcePos, mask);
-+                                }
-+                            }
-+                        }
-+                    }
-+                }
-+            } else {
-+                BiomeResolver biomeResolver = this.biomeSource.createUncachedResolver(randomState);
-+                for (int dx = -8; dx <= 8; dx++) {
-+                    for (int dz = -8; dz <= 8; dz++) {
-+                        ChunkPos sourcePos = new ChunkPos(pos.x() + dx, pos.z() + dz);
-+                        BiomeGenerationSettings sourceBiomeGenerationSettings;
-+                        if (carverBiomeRegion != null) {
-+                            ChunkAccess carverCenterChunk = carverBiomeRegion.getChunk(sourcePos.x(), sourcePos.z());
-+                            sourceBiomeGenerationSettings = carverCenterChunk.carverBiome(() -> this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos));
-+                        } else {
-+                            sourceBiomeGenerationSettings = this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos);
-+                        }
-+
-+                        Iterable<Holder<WorldCarver>> carvers = sourceBiomeGenerationSettings.getCarvers();
-+                        int index = 0;
- 
+-
 -            for (int dx = -8; dx <= 8; dx++) {
 -                for (int dz = -8; dz <= 8; dz++) {
 -                    ChunkPos sourcePos = new ChunkPos(pos.x() + dx, pos.z() + dz);
@@ -1120,63 +1095,6 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
 -                        sourceBiomeGenerationSettings = carverCenterChunk.carverBiome(() -> this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos));
 -                    } else {
 -                        sourceBiomeGenerationSettings = this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos);
-+                        for (Holder<WorldCarver> carverHolder : carvers) {
-+                            WorldCarver carver = carverHolder.value();
-+                            random.setLargeFeatureSeed(randomState.seed() + index, sourcePos.x(), sourcePos.z());
-+                            if (carver.isStartChunk(random)) {
-+                                carver.carve(context, random, pos, sourcePos, mask);
-+                            }
-+
-+                            index++;
-+                        }
-                     }
-+                }
-+            }
- 
--                    Iterable<Holder<WorldCarver>> carvers = sourceBiomeGenerationSettings.getCarvers();
--                    int index = 0;
-+            io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
-+                io.papermc.paper.spi.PaperWorldgenSpi.STAGE_CARVER_MASK, System.nanoTime() - carverMaskStart
-+            );
-+            if (!mask.isEmpty()) {
-+                final long carverApplyStart = System.nanoTime();
-+                try (Zone var27 = Profiler.get().zone("applyCarvingMask")) {
-+                    final BiomeManager effectiveBiomeManager = carverBiomeRegion != null
-+                        ? biomeManager
-+                        : biomeManager.withDifferentSource(this.biomeSource.createUncachedResolver(randomState));
-+                    this.applyCarvingMask(
-+                        chunk, mask, randomState, materialRule, context, noiseChunk, effectiveBiomeManager::getBiome, blender.getCarvingFilter()
-+                    );
-+                } finally {
-+                    io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
-+                        io.papermc.paper.spi.PaperWorldgenSpi.STAGE_CARVER_APPLY, System.nanoTime() - carverApplyStart
-+                    );
-+                }
-+            }
-+        }
-+    }
- 
--                    for (Holder<WorldCarver> carverHolder : carvers) {
--                        WorldCarver carver = carverHolder.value();
--                        random.setLargeFeatureSeed(randomState.seed() + index, sourcePos.x(), sourcePos.z());
--                        if (carver.isStartChunk(random)) {
--                            carver.carve(context, random, chunk.getPos(), sourcePos, mask);
-+    private void generateCarversLazy(
-+        final ChunkAccess chunk,
-+        final Blender blender,
-+        final java.util.function.Supplier<NoiseChunk> noiseChunkSupplier,
-+        final RandomState randomState,
-+        final BiomeManager biomeManager,
-+        final @Nullable WorldGenRegion carverBiomeRegion,
-+        final MaterialRule materialRule
-+    ) {
-+        if (!SharedConstants.DEBUG_DISABLE_CARVERS && !SharedConstants.debugVoidTerrain(chunk.getPos())) {
-+            WorldgenRandom random = new WorldgenRandom(new LegacyRandomSource(RandomSupport.generateUniqueSeed()));
-+            ChunkPos pos = chunk.getPos();
-+            WorldGenerationContext context = new WorldGenerationContext(this, chunk.getHeightAccessorForGeneration(), carverBiomeRegion.getMinecraftWorld());
-+            int protectedBlocksOnTop = chunk.isUpgrading() ? 0 : 7;
-+            int maxY = context.getMinGenY() + context.getGenDepth() - 1 - protectedBlocksOnTop;
-+            CarvingMask mask = new CarvingMask(context.getMinGenY() + 1, maxY);
 +            final long carverMaskStart = System.nanoTime();
 +            final java.util.List<WorldCarver> uniformCarvers = this.goldleaf$getUniformCarvers();
 +
@@ -1200,7 +1118,7 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
 +                                }
 +                            }
 +                        }
-+                    }
+                     }
 +                }
 +            } else {
 +                BiomeResolver biomeResolver = this.biomeSource.createUncachedResolver(randomState);
@@ -1213,19 +1131,27 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
 +                            sourceBiomeGenerationSettings = carverCenterChunk.carverBiome(() -> this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos));
 +                        } else {
 +                            sourceBiomeGenerationSettings = this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos);
-                         }
++                        }
  
--                        index++;
+-                    Iterable<Holder<WorldCarver>> carvers = sourceBiomeGenerationSettings.getCarvers();
+-                    int index = 0;
 +                        Iterable<Holder<WorldCarver>> carvers = sourceBiomeGenerationSettings.getCarvers();
 +                        int index = 0;
-+
+ 
+-                    for (Holder<WorldCarver> carverHolder : carvers) {
+-                        WorldCarver carver = carverHolder.value();
+-                        random.setLargeFeatureSeed(randomState.seed() + index, sourcePos.x(), sourcePos.z());
+-                        if (carver.isStartChunk(random)) {
+-                            carver.carve(context, random, chunk.getPos(), sourcePos, mask);
+-                        }
 +                        for (Holder<WorldCarver> carverHolder : carvers) {
 +                            WorldCarver carver = carverHolder.value();
 +                            random.setLargeFeatureSeed(randomState.seed() + index, sourcePos.x(), sourcePos.z());
 +                            if (carver.isStartChunk(random)) {
 +                                carver.carve(context, random, pos, sourcePos, mask);
 +                            }
-+
+ 
+-                        index++;
 +                            index++;
 +                        }
                      }
@@ -1252,7 +1178,7 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
                      );
                  }
              }
-@@ -298,16 +451,38 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -298,16 +372,38 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
          BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
          BlockPos.MutableBlockPos helperPos = new BlockPos.MutableBlockPos();
          Aquifer aquifer = noiseChunk.aquifer();
@@ -1293,7 +1219,7 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
                          if (!blockState.is(BlockTags.UNCARVABLE)) {
                              if (blockState.is(Blocks.GRASS_BLOCK) || blockState.is(Blocks.MYCELIUM)) {
                                  hasGrass = true;
-@@ -315,13 +490,18 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -315,13 +411,18 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
  
                              BlockState state = aquifer.computeSubstance(worldX, worldY, worldZ, 0.0);
                              if (state != null) {
@@ -1314,7 +1240,7 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
                                      if (chunk.getBlockState(helperPos).is(Blocks.DIRT)) {
                                          randomState.surfaceSystem()
                                              .topMaterial(
-@@ -392,7 +572,169 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -392,7 +493,121 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
              }, io.papermc.paper.FeatureHooks.getWorldgenExecutor());
          }
          // Paper end - Bukkit chunk generator callbacks
@@ -1346,9 +1272,7 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
 +                    chunk
 +                );
 +            } catch (final Throwable t) {
-+                for (LevelChunkSection section : asyncSections) {
-+                    section.release();
-+                }
++                asyncSections.forEach(LevelChunkSection::release);
 +                throw t;
 +            }
 +            if (asyncTerrain != null) {
@@ -1356,74 +1280,30 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
 +                final java.util.concurrent.Executor continuationExec = io.papermc.paper.spi.PaperWorldgenSpi.terrainContinuationExecutor();
 +                final java.util.function.BiFunction<ChunkAccess, Throwable, java.util.concurrent.CompletionStage<ChunkAccess>> postTerrainStage = (acceleratedChunk, error) -> {
 +                    if (error != null) {
-+                        for (LevelChunkSection section : asyncSections) {
-+                            section.release();
-+                        }
++                        asyncSections.forEach(LevelChunkSection::release);
 +                        io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
 +                            io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_DO_FILL, System.nanoTime() - doFillStart
 +                        );
 +                        return CompletableFuture.failedFuture(error);
 +                    }
 +                    if (acceleratedChunk != null) {
-+                        for (LevelChunkSection section : asyncSections) {
-+                            section.release();
-+                        }
++                        asyncSections.forEach(LevelChunkSection::release);
 +                        io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
 +                            io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_DO_FILL, System.nanoTime() - doFillStart
 +                        );
-+                        final long surfStart = System.nanoTime();
-+                        final boolean surfaceAlreadyApplied = io.papermc.paper.spi.PaperWorldgenSpi.isSurfaceAlreadyApplied(chunk);
-+                        final boolean carverAlreadyApplied = io.papermc.paper.spi.PaperWorldgenSpi.isCarverAlreadyApplied(chunk);
-+                        if (surfaceAlreadyApplied && carverAlreadyApplied) {
++                        if (io.papermc.paper.spi.PaperWorldgenSpi.isSurfaceAlreadyApplied(chunk)
++                            && io.papermc.paper.spi.PaperWorldgenSpi.isCarverAlreadyApplied(chunk)) {
 +                            io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
-+                                io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_BUILD_SURFACE, System.nanoTime() - surfStart
++                                io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_BUILD_SURFACE, 0L
 +                            );
 +                            io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
 +                                io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_CARVERS, 0L
 +                            );
 +                            return CompletableFuture.completedFuture(chunk);
 +                        }
-+                        final java.util.function.Supplier<ChunkAccess> remainingCpuPost = () -> {
-+                            final NoiseChunk[] holder = new NoiseChunk[1];
-+                            final java.util.function.Supplier<NoiseChunk> noiseSupplier = () -> {
-+                                if (holder[0] == null) {
-+                                    holder[0] = this.createNoiseChunk(chunk, structureManager, blender, randomState, noiseSettings);
-+                                }
-+                                return holder[0];
-+                            };
-+                            final java.util.function.Supplier<NoiseChunk> carverNoiseSupplier = () -> {
-+                                if (holder[0] == null) {
-+                                    holder[0] = new NoiseChunk(randomState, null, this.settings.value(), this.globalFluidPicker.get(), blender, asyncVolume);
-+                                }
-+                                return holder[0];
-+                            };
-+                            try {
-+                                MaterialRule materialRule = this.settings.value().materialRule().value();
-+                                if (!surfaceAlreadyApplied) {
-+                                    this.buildSurface(chunk, noiseSupplier.get(), randomState, biomeManager, possibleBiomes, materialRule, structureManager.level.getMinecraftWorld());
-+                                }
-+                                io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
-+                                    io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_BUILD_SURFACE, System.nanoTime() - surfStart
-+                                );
-+                                final long carvStart = System.nanoTime();
-+                                if (!carverAlreadyApplied) {
-+                                    this.generateCarversLazy(chunk, blender, carverNoiseSupplier, randomState, biomeManager, carverBiomeRegion, materialRule);
-+                                }
-+                                io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
-+                                    io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_CARVERS, System.nanoTime() - carvStart
-+                                );
-+                                return chunk;
-+                            } finally {
-+                                if (holder[0] != null) {
-+                                    holder[0].close();
-+                                }
-+                            }
-+                        };
-+                        return continuationExec != null
-+                            ? CompletableFuture.supplyAsync(remainingCpuPost, continuationExec)
-+                            : CompletableFuture.completedFuture(remainingCpuPost.get());
 +                    }
-+                    final java.util.function.Supplier<ChunkAccess> cpuFallbackPost = () -> {
++                    final boolean needsCpuFill = acceleratedChunk == null;
++                    final java.util.function.Supplier<ChunkAccess> cpuPost = () -> {
 +                        final NoiseChunk[] holder = new NoiseChunk[1];
 +                        final java.util.function.Supplier<NoiseChunk> noiseSupplier = () -> {
 +                            if (holder[0] == null) {
@@ -1438,15 +1318,15 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
 +                            return holder[0];
 +                        };
 +                        try {
-+                            try {
-+                                this.doFill(noiseSupplier.get(), chunk);
-+                            } finally {
-+                                for (LevelChunkSection section : asyncSections) {
-+                                    section.release();
++                            if (needsCpuFill) {
++                                try {
++                                    this.doFill(noiseSupplier.get(), chunk);
++                                } finally {
++                                    asyncSections.forEach(LevelChunkSection::release);
++                                    io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
++                                        io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_DO_FILL, System.nanoTime() - doFillStart
++                                    );
 +                                }
-+                                io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
-+                                    io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_DO_FILL, System.nanoTime() - doFillStart
-+                                );
 +                            }
 +                            MaterialRule materialRule = this.settings.value().materialRule().value();
 +                            final long surfStart = System.nanoTime();
@@ -1471,21 +1351,19 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
 +                        }
 +                    };
 +                    return continuationExec != null
-+                        ? CompletableFuture.supplyAsync(cpuFallbackPost, continuationExec)
-+                        : CompletableFuture.completedFuture(cpuFallbackPost.get());
++                        ? CompletableFuture.supplyAsync(cpuPost, continuationExec)
++                        : CompletableFuture.completedFuture(cpuPost.get());
 +                };
 +                return asyncTerrain.handle(postTerrainStage).thenCompose(java.util.function.Function.identity());
 +            }
-+            for (LevelChunkSection section : asyncSections) {
-+                section.release();
-+            }
++            asyncSections.forEach(LevelChunkSection::release);
 +        }
 +        // Paper end - async TERRAIN acceleration SPI
 +        return CompletableFuture.supplyAsync(() -> {
              ProfilerFiller profiler = Profiler.get();
  
              try (NoiseChunk noiseChunk = this.createNoiseChunk(chunk, structureManager, blender, randomState, noiseSettings)) {
-@@ -407,6 +749,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -407,6 +622,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                      sections.add(section);
                  }
  
@@ -1493,7 +1371,7 @@ index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..0f32b4549704f8037aa11a8de1ed7314
                  try (Zone var39 = profiler.zone("doFill")) {
                      // Paper start - thin TERRAIN acceleration SPI (zero dual execution)
                      boolean acceleratedTerrain = false;
-@@ -429,26 +772,38 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -429,26 +645,38 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                      for (LevelChunkSection section : sections) {
                          section.release();
                      }

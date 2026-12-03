@@ -513,7 +513,7 @@ index 2d14bacf45a26e1803d4ff447ea76a52fa3ced5a..140f489e404319dcdad85bd834659da4
          Registry<Structure> structuresRegistry = registryAccess.lookupOrThrow(Registries.STRUCTURE);
          CompoundTag referencesTag = tag.getCompoundOrEmpty("References");
 diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 0f32b4549704f8037aa11a8de1ed7314800f3487..c116a1ea36c3325f960127912d6ed42bd9478781 100644
+index 8e9bf5352..27d6a4c5c 100644
 --- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -239,7 +239,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
@@ -528,7 +528,7 @@ index 0f32b4549704f8037aa11a8de1ed7314800f3487..c116a1ea36c3325f960127912d6ed42b
                  cur.add(h.value());
              }
              if (firstList == null) {
-@@ -273,10 +276,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -285,10 +288,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
              CarvingMask mask = new CarvingMask(context.getMinGenY() + 1, maxY);
              final long carverMaskStart = System.nanoTime();
              final java.util.List<WorldCarver> uniformCarvers = this.goldleaf$getUniformCarvers();
@@ -540,7 +540,7 @@ index 0f32b4549704f8037aa11a8de1ed7314800f3487..c116a1ea36c3325f960127912d6ed42b
                      final int carverCount = uniformCarvers.size();
                      for (int dx = -8; dx <= 8; dx++) {
                          final int sx = pos.x() + dx;
-@@ -304,7 +307,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -316,7 +319,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
                          BiomeGenerationSettings sourceBiomeGenerationSettings;
                          if (carverBiomeRegion != null) {
                              ChunkAccess carverCenterChunk = carverBiomeRegion.getChunk(sourcePos.x(), sourcePos.z());
@@ -552,40 +552,7 @@ index 0f32b4549704f8037aa11a8de1ed7314800f3487..c116a1ea36c3325f960127912d6ed42b
                          } else {
                              sourceBiomeGenerationSettings = this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos);
                          }
-@@ -314,7 +320,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
- 
-                         for (Holder<WorldCarver> carverHolder : carvers) {
-                             WorldCarver carver = carverHolder.value();
--                            random.setLargeFeatureSeed(randomState.seed() + index, sourcePos.x(), sourcePos.z());
-+                            random.setLargeFeatureSeed(baseSeed + index, sourcePos.x(), sourcePos.z());
-                             if (carver.isStartChunk(random)) {
-                                 carver.carve(context, random, pos, sourcePos, mask);
-                             }
-@@ -364,10 +370,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
-             CarvingMask mask = new CarvingMask(context.getMinGenY() + 1, maxY);
-             final long carverMaskStart = System.nanoTime();
-             final java.util.List<WorldCarver> uniformCarvers = this.goldleaf$getUniformCarvers();
-+            final long baseSeed = carverBiomeRegion.getSeed();
- 
-             if (uniformCarvers != null) {
-                 if (!uniformCarvers.isEmpty()) {
--                    final long baseSeed = randomState.seed();
-                     final int carverCount = uniformCarvers.size();
-                     for (int dx = -8; dx <= 8; dx++) {
-                         final int sx = pos.x() + dx;
-@@ -395,7 +401,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
-                         BiomeGenerationSettings sourceBiomeGenerationSettings;
-                         if (carverBiomeRegion != null) {
-                             ChunkAccess carverCenterChunk = carverBiomeRegion.getChunk(sourcePos.x(), sourcePos.z());
--                            sourceBiomeGenerationSettings = carverCenterChunk.carverBiome(() -> this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos));
-+                            // MC 26.3: ChunkAccess#carverBiome has no non-deprecated replacement.
-+                            @SuppressWarnings("deprecation")
-+                            final BiomeGenerationSettings cachedBiomeSettings = carverCenterChunk.carverBiome(() -> this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos));
-+                            sourceBiomeGenerationSettings = cachedBiomeSettings;
-                         } else {
-                             sourceBiomeGenerationSettings = this.getBiomeGenerationSettingsForCarver(biomeResolver, sourcePos);
-                         }
-@@ -405,7 +414,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+@@ -326,7 +332,7 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
  
                          for (Holder<WorldCarver> carverHolder : carvers) {
                              WorldCarver carver = carverHolder.value();

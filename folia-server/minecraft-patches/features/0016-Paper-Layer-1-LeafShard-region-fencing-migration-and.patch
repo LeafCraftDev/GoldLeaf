@@ -89,7 +89,7 @@ index b579875434672b16806af27c3389fc1ef7c81371..fde145390d017e9ef352bda2c0937bf3
  
      public RegionizedWorldData(final ServerLevel world, final TickRegions.TickRegionData regionData) {
          this.world = world;
-@@ -447,14 +450,147 @@ public final class RegionizedWorldData {
+@@ -447,14 +450,129 @@ public final class RegionizedWorldData {
          this.fluidLevelTicks = new LevelTicks<>(world::isPositionTickingWithEntitiesLoaded, world, false);
          this.neighborUpdater = new CollectingNeighborUpdater(world, world.neighbourUpdateMax);
          this.nearbyPlayers = new NearbyPlayers(world);
@@ -101,24 +101,6 @@ index b579875434672b16806af27c3389fc1ef7c81371..fde145390d017e9ef352bda2c0937bf3
          this.updateTickData();
      }
  
-+    public alternate.current.wire.WireHandler getWireHandler() {
-+        alternate.current.wire.WireHandler handler = this.wireHandler;
-+        if (handler == null) {
-+            handler = new alternate.current.wire.WireHandler(this.world);
-+            this.wireHandler = handler;
-+        }
-+        return handler;
-+    }
-+
-+    public io.papermc.paper.redstone.RedstoneWireTurbo getTurbo() {
-+        io.papermc.paper.redstone.RedstoneWireTurbo ret = this.turbo;
-+        if (ret == null) {
-+            ret = new io.papermc.paper.redstone.RedstoneWireTurbo((RedstoneWireBlock)Blocks.REDSTONE_WIRE);
-+            this.turbo = ret;
-+        }
-+        return ret;
-+    }
-+
 +    public Map<ServerExplosion.CacheKey, Float> getExplosionDensityCache() {
 +        Map<ServerExplosion.CacheKey, Float> cache = this.explosionDensityCache;
 +        if (cache == null) {
@@ -239,10 +221,28 @@ index b579875434672b16806af27c3389fc1ef7c81371..fde145390d017e9ef352bda2c0937bf3
      public void checkWorld(final Level against) {
          if (this.world != against) {
              throw new IllegalStateException("World mismatch: expected " + this.world.getWorld().getName() + " but got " + (against == null ? "null" : against.getWorld().getName()));
-@@ -784,4 +920,85 @@ public final class RegionizedWorldData {
+@@ -784,4 +902,103 @@ public final class RegionizedWorldData {
      public int getChunkCount() {
          return this.chunks.size();
      }
++
++    public alternate.current.wire.WireHandler getWireHandler() {
++        alternate.current.wire.WireHandler handler = this.wireHandler;
++        if (handler == null) {
++            handler = new alternate.current.wire.WireHandler(this.world);
++            this.wireHandler = handler;
++        }
++        return handler;
++    }
++
++    public io.papermc.paper.redstone.RedstoneWireTurbo getTurbo() {
++        io.papermc.paper.redstone.RedstoneWireTurbo ret = this.turbo;
++        if (ret == null) {
++            ret = new io.papermc.paper.redstone.RedstoneWireTurbo((RedstoneWireBlock)Blocks.REDSTONE_WIRE);
++            this.turbo = ret;
++        }
++        return ret;
++    }
 +
 +    // Paper start - per-region dirty-voxel halo buffer for multi-node sharding SPI
 +    private long[] dirtyVoxelChunkKeys;
