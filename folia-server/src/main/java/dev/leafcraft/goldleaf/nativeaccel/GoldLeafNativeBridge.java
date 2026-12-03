@@ -1,0 +1,825 @@
+package dev.leafcraft.goldleaf.nativeaccel;
+
+import com.mojang.logging.LogUtils;
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
+import org.slf4j.Logger;
+
+/**
+ * Tier 1 native C11/SIMD accelerator bridge over JDK 25 FFM ({@code goldleaf-ADR-028}).
+ *
+ * <p>Uses a once-only {@link ReentrantLock}-guarded initializer to load {@code libgoldleaf_native.so}
+ * into {@link Arena#global()}, validate {@code goldleaf_native_abi_version() == EXPECTED_ABI_VERSION},
+ * and bind {@link Linker.Option#critical(boolean) critical(true)} leaf downcalls bounded to a single
+ * {@code 4,096}-voxel section ({@code <= 50 us}). On any missing library, denied native access, ABI
+ * mismatch, or downcall error, logs a single explicit {@code WARNING} and fails closed to the
+ * bit-exact Java reference path ({@code S-002}, {@code S-004}).</p>
+ */
+public final class GoldLeafNativeBridge {
+
+    public static final int EXPECTED_ABI_VERSION = 1;
+    public static final int GL_OK = 0;
+    public static final int GL_ERR_NULL = -1;
+    public static final int GL_ERR_INVALID_ARG = -2;
+    public static final int GL_ERR_BOUNDS = -3;
+    public static final int GL_ERR_OUTPUT_TOO_SMALL = -4;
+
+    public static final int ISA_AUTO = -1;
+    public static final int ISA_SCALAR = 0;
+    public static final int ISA_AVX2 = 1;
+
+    private static final Logger LOGGER = LogUtils.getClassLogger();
+    private static final ReentrantLock INIT_LOCK = new ReentrantLock();
+    private static final AtomicBoolean WARNED_FAILURE = new AtomicBoolean();
+
+    private static volatile boolean initialized;
+    private static volatile Handles handles;
+
+    private static final ThreadLocal<MaskScratch> MASK_SCRATCH = ThreadLocal.withInitial(MaskScratch::new);
+
+    private GoldLeafNativeBridge() {
+    }
+
+    private record Handles(
+        int abiVersion,
+        MethodHandle activeIsa,
+        MethodHandle setIsaOverride,
+        MethodHandle antixrayOctreeMask64,
+        MethodHandle antixrayObfuscateMode1,
+        MethodHandle antixrayObfuscateMode2,
+        MethodHandle lcaEncodeFlatBitpack,
+        MethodHandle lcaUnpackFlatOrdinals,
+        MethodHandle oreRasterizeVeinsBatch,
+        MethodHandle lightComputeChunk,
+        MethodHandle lcaUnpackDeltaRoaring,
+        MethodHandle entitySlabEvalK1K2K3,
+        MethodHandle entityK4MlpEvalBatch,
+        MethodHandle entityTrackerEvalBatch
+    ) {
+    }
+
+    private static final class MaskScratch {
+        byte[] hiddenBytes = new byte[0];
+        byte[] opaqueBytes = new byte[0];
+        final long[] outLong1 = new long[1];
+        final int[] outStats3 = new int[3];
+
+        byte[] hiddenMaskBytes(final boolean[] mask) {
+            if (this.hiddenBytes.length != mask.length) {
+                this.hiddenBytes = new byte[mask.length];
+            }
+            for (int i = 0; i < mask.length; i++) {
+                this.hiddenBytes[i] = mask[i] ? (byte) 1 : (byte) 0;
+            }
+            return this.hiddenBytes;
+        }
+
+        byte[] opaqueMaskBytes(final boolean[] mask) {
+            if (this.opaqueBytes.length != mask.length) {
+                this.opaqueBytes = new byte[mask.length];
+            }
+            for (int i = 0; i < mask.length; i++) {
+                this.opaqueBytes[i] = mask[i] ? (byte) 1 : (byte) 0;
+            }
+            return this.opaqueBytes;
+        }
+    }
+
+    public static boolean isDisabledByProperty() {
+        return Boolean.getBoolean("goldleaf.native.disable");
+    }
+
+    public static boolean isAvailable() {
+        if (isDisabledByProperty()) {
+            return false;
+        }
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg != null && cfg.nativeAccel != null && !cfg.nativeAccel.enabled) {
+            return false;
+        }
+        return ensureInitialized() != null;
+    }
+
+    public static boolean isAntiXrayEnabled() {
+        if (!isAvailable()) {
+            return false;
+        }
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        return cfg == null || cfg.nativeAccel == null || cfg.nativeAccel.antiXray;
+    }
+
+    public static boolean isLcaCodecEnabled() {
+        if (!isAvailable()) {
+            return false;
+        }
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        return cfg == null || cfg.nativeAccel == null || cfg.nativeAccel.lcaCodec;
+    }
+
+    /**
+     * Computes exact intra-chunk sky+block lighting and Starlight {@code byte[2048]} nibble arrays
+     * via non-critical JDK 25 FFM ({@code goldleaf-ADR-028}, {@code S-002}, {@code S-004}).
+     *
+     * @return {@code true} on {@link #GL_OK}; {@code false} if native is disabled or fails closed
+     */
+    public static boolean lightComputeChunk(
+        final MemorySegment voxelInfo,
+        final int activeSecs,
+        final boolean hasBlk,
+        final MemorySegment scratchLightGrid,
+        final int scratchLen,
+        final MemorySegment outSkyNibbles,
+        final MemorySegment outBlkNibbles,
+        final MemorySegment outSecFlags
+    ) {
+        if (!isAvailable()) {
+            return false;
+        }
+        if (voxelInfo == null || scratchLightGrid == null || outSkyNibbles == null || outSecFlags == null
+            || activeSecs <= 0 || scratchLen < activeSecs * 4096) {
+            return false;
+        }
+        if (hasBlk && (outBlkNibbles == null || outBlkNibbles.equals(MemorySegment.NULL))) {
+            return false;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return false;
+        }
+        try {
+            final MemorySegment blkArg = hasBlk ? outBlkNibbles : MemorySegment.NULL;
+            final int rc = (int) h.lightComputeChunk().invokeExact(
+                voxelInfo,
+                activeSecs,
+                hasBlk ? 1 : 0,
+                scratchLightGrid,
+                scratchLen,
+                outSkyNibbles,
+                blkArg,
+                outSecFlags
+            );
+            return rc == GL_OK;
+        } catch (final Throwable t) {
+            warnOnce("gl_light_compute_chunk FFM invocation failed; falling back to Java Starlight", t);
+            return false;
+        }
+    }
+
+    /**
+     * Unpacks all 4,096 YZX palette ordinals from a {@code BLOCK_MODE_DELTA_ROARING} `.lca` section
+     * payload via {@code Linker.Option.critical(true)} FFM ({@code goldleaf-ADR-028}).
+     */
+    public static int lcaUnpackDeltaRoaring(
+        final byte[] payload,
+        final short[] containerOffsets,
+        final int curveId,
+        final long octreeMask64,
+        final int[] curveToYzx4096,
+        final int[] outYzx4096
+    ) {
+        if (!isLcaCodecEnabled()) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (payload == null || containerOffsets == null || curveToYzx4096 == null || outYzx4096 == null
+            || curveToYzx4096.length < 4096 || outYzx4096.length < 4096) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.lcaUnpackDeltaRoaring().invokeExact(
+                MemorySegment.ofArray(payload),
+                payload.length,
+                MemorySegment.ofArray(containerOffsets),
+                containerOffsets.length,
+                curveId,
+                octreeMask64,
+                MemorySegment.ofArray(curveToYzx4096),
+                curveToYzx4096.length,
+                MemorySegment.ofArray(outYzx4096),
+                outYzx4096.length
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lca_unpack_delta_roaring FFM invocation failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    /**
+     * Rasterizes a batch of vanilla {@code OreFeature} veins via non-critical JDK 25 FFM into
+     * compacted region-relative packed voxels ({@code rx | (rz << 6) | (ry << 12)}).
+     *
+     * @return {@code true} on {@link #GL_OK}; {@code false} if native is disabled or fails closed ({@code S-004})
+     */
+    public static boolean oreRasterizeVeinsBatch(
+        final MemorySegment veinMeta4,
+        final MemorySegment veinRel6,
+        final MemorySegment veinSeeds2,
+        final int veinCount,
+        final int regionMinX,
+        final int regionMinZ,
+        final int minBuildY,
+        final int maxBuildY,
+        final MemorySegment outSlices2,
+        final MemorySegment outVoxels,
+        final int outMaxVoxels,
+        final MemorySegment outTotalVoxels
+    ) {
+        if (!isAvailable()) {
+            return false;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return false;
+        }
+        try {
+            final int rc = (int) h.oreRasterizeVeinsBatch.invokeExact(
+                veinMeta4, veinRel6, veinSeeds2,
+                veinCount, regionMinX, regionMinZ, minBuildY, maxBuildY,
+                outSlices2, outVoxels, outMaxVoxels, outTotalVoxels
+            );
+            return rc == GL_OK;
+        } catch (final Throwable t) {
+            warnOnce("gl_ore_rasterize_veins_batch downcall failed; falling back to pure Java", t);
+            return false;
+        }
+    }
+
+    public static int abiVersion() {
+        final Handles h = ensureInitialized();
+        return h != null ? h.abiVersion() : -1;
+    }
+
+    public static int activeIsa() {
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return -1;
+        }
+        try {
+            return (int) h.activeIsa().invokeExact();
+        } catch (final Throwable t) {
+            warnOnce("goldleaf_native_active_isa failed", t);
+            return -1;
+        }
+    }
+
+    public static int setIsaOverride(final int isa) {
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.setIsaOverride().invokeExact(isa);
+        } catch (final Throwable t) {
+            warnOnce("goldleaf_native_set_isa_override failed", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int antixrayOctreeMask64(final int[] blockIds, final int airId, final long[] outMask1) {
+        final Handles h = isAntiXrayEnabled() ? ensureInitialized() : null;
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.antixrayOctreeMask64().invokeExact(
+                MemorySegment.ofArray(blockIds),
+                blockIds.length,
+                airId,
+                MemorySegment.ofArray(outMask1)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_antixray_octree_mask64 downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int antixrayObfuscateMode1(
+        final int[] srcIds,
+        final int[] dstIds,
+        final long octreeMask64,
+        final boolean[] hiddenOreMask,
+        final boolean[] opaqueMask,
+        final int replacementId,
+        final boolean assumeBoundaryOpaque,
+        final int[] outStats3
+    ) {
+        final Handles h = isAntiXrayEnabled() ? ensureInitialized() : null;
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final MaskScratch scratch = MASK_SCRATCH.get();
+        final byte[] hiddenBytes = scratch.hiddenMaskBytes(hiddenOreMask);
+        final byte[] opaqueBytes = scratch.opaqueMaskBytes(opaqueMask);
+        try {
+            return (int) h.antixrayObfuscateMode1().invokeExact(
+                MemorySegment.ofArray(srcIds),
+                MemorySegment.ofArray(dstIds),
+                srcIds.length,
+                octreeMask64,
+                MemorySegment.ofArray(hiddenBytes),
+                hiddenBytes.length,
+                MemorySegment.ofArray(opaqueBytes),
+                opaqueBytes.length,
+                replacementId,
+                assumeBoundaryOpaque ? 1 : 0,
+                MemorySegment.ofArray(outStats3)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_antixray_obfuscate_mode1 downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int antixrayObfuscateMode2(
+        final int[] srcIds,
+        final int[] dstIds,
+        final long octreeMask64,
+        final boolean[] opaqueMask,
+        final int[] replacementIds,
+        final boolean assumeBoundaryOpaque,
+        final int[] outStats3
+    ) {
+        final Handles h = isAntiXrayEnabled() ? ensureInitialized() : null;
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final MaskScratch scratch = MASK_SCRATCH.get();
+        final byte[] opaqueBytes = scratch.opaqueMaskBytes(opaqueMask);
+        try {
+            return (int) h.antixrayObfuscateMode2().invokeExact(
+                MemorySegment.ofArray(srcIds),
+                MemorySegment.ofArray(dstIds),
+                srcIds.length,
+                octreeMask64,
+                MemorySegment.ofArray(opaqueBytes),
+                opaqueBytes.length,
+                MemorySegment.ofArray(replacementIds),
+                replacementIds.length,
+                assumeBoundaryOpaque ? 1 : 0,
+                MemorySegment.ofArray(outStats3)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_antixray_obfuscate_mode2 downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int lcaEncodeFlatBitpack(
+        final long[] storageRaw,
+        final int storageBits,
+        final int flatBits,
+        final int palLen,
+        final int[] yzxToOctant6,
+        final byte[] outBuf,
+        final int outOffset,
+        final long[] outOctreeMask1
+    ) {
+        final Handles h = isLcaCodecEnabled() ? ensureInitialized() : null;
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.lcaEncodeFlatBitpack().invokeExact(
+                MemorySegment.ofArray(storageRaw),
+                storageRaw.length,
+                storageBits,
+                flatBits,
+                palLen,
+                MemorySegment.ofArray(yzxToOctant6),
+                yzxToOctant6.length,
+                MemorySegment.ofArray(outBuf),
+                outOffset,
+                outBuf.length,
+                MemorySegment.ofArray(outOctreeMask1)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lca_encode_flat_bitpack downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int lcaUnpackFlatOrdinals(
+        final byte[] flatPayload,
+        final int flatBits,
+        final int palLen,
+        final int[] outYzx4096
+    ) {
+        final Handles h = isLcaCodecEnabled() ? ensureInitialized() : null;
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.lcaUnpackFlatOrdinals().invokeExact(
+                MemorySegment.ofArray(flatPayload),
+                flatPayload.length,
+                flatBits,
+                palLen,
+                MemorySegment.ofArray(outYzx4096),
+                outYzx4096.length
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lca_unpack_flat_ordinals downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int entitySlabEvalK1K2K3(
+        final MemorySegment inBuf,
+        final MemorySegment outBuf,
+        final int cap,
+        final int nEntities,
+        final int nPlayers,
+        final int nArchetypes,
+        final int modeFlags
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inBuf == null || outBuf == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.entitySlabEvalK1K2K3().invokeExact(
+                inBuf,
+                outBuf,
+                cap,
+                nEntities,
+                nPlayers,
+                nArchetypes,
+                modeFlags
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_slab_eval_k1k2k3 downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int entityK4MlpEvalBatch(
+        final MemorySegment xIn,
+        final MemorySegment w1,
+        final MemorySegment b1,
+        final MemorySegment w2,
+        final MemorySegment b2,
+        final MemorySegment w3,
+        final MemorySegment b3,
+        final MemorySegment outLogits,
+        final MemorySegment outPacked,
+        final int n,
+        final int dIn,
+        final int h1,
+        final int h2,
+        final int dOut,
+        final int m1,
+        final int sh1,
+        final int m2,
+        final int sh2
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || xIn == null || w1 == null || b1 == null || w2 == null || b2 == null
+            || w3 == null || b3 == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            final MemorySegment outLogitsArg = outLogits != null ? outLogits : MemorySegment.NULL;
+            final MemorySegment outPackedArg = outPacked != null ? outPacked : MemorySegment.NULL;
+            return (int) h.entityK4MlpEvalBatch().invokeExact(
+                xIn,
+                w1,
+                b1,
+                w2,
+                b2,
+                w3,
+                b3,
+                outLogitsArg,
+                outPackedArg,
+                n,
+                dIn,
+                h1,
+                h2,
+                dOut,
+                m1,
+                sh1,
+                m2,
+                sh2
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_k4_mlp_eval_batch downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int entityTrackerEvalBatch(
+        final MemorySegment inRecords64,
+        final MemorySegment outFlags,
+        final int count
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inRecords64 == null || outFlags == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.entityTrackerEvalBatch().invokeExact(
+                inRecords64,
+                outFlags,
+                count
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_tracker_eval_batch downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static long[] threadLocalLong1() {
+        return MASK_SCRATCH.get().outLong1;
+    }
+
+    public static int[] threadLocalStats3() {
+        return MASK_SCRATCH.get().outStats3;
+    }
+
+    private static Handles ensureInitialized() {
+        if (initialized) {
+            return handles;
+        }
+        INIT_LOCK.lock();
+        try {
+            if (initialized) {
+                return handles;
+            }
+            handles = loadAndBindOnce();
+            initialized = true;
+            return handles;
+        } finally {
+            INIT_LOCK.unlock();
+        }
+    }
+
+    private static Handles loadAndBindOnce() {
+        try {
+            final Path libPath = resolveLibraryPath();
+            if (libPath == null || !Files.isRegularFile(libPath)) {
+                warnOnce("Bundled libgoldleaf_native shared library unavailable for this platform; using pure-Java fallback", null);
+                return null;
+            }
+            final SymbolLookup lookup = SymbolLookup.libraryLookup(libPath, Arena.global());
+            final Linker linker = Linker.nativeLinker();
+            final Linker.Option criticalHeap = Linker.Option.critical(true);
+
+            final MethodHandle abiFn = bindRequired(
+                linker, lookup, "goldleaf_native_abi_version",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT), false
+            );
+            final int abi = (int) abiFn.invokeExact();
+            if (abi != EXPECTED_ABI_VERSION) {
+                warnOnce(
+                    "libgoldleaf_native ABI version mismatch: expected " + EXPECTED_ABI_VERSION
+                        + ", got " + abi + " from " + libPath + "; using pure-Java fallback",
+                    null
+                );
+                return null;
+            }
+
+            final MethodHandle activeIsaFn = bindRequired(
+                linker, lookup, "goldleaf_native_active_isa",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT), false
+            );
+            final MethodHandle setIsaFn = bindRequired(
+                linker, lookup, "goldleaf_native_set_isa_override",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), false
+            );
+
+            final String isaProp = System.getProperty("goldleaf.native.isa");
+            if (isaProp != null && !isaProp.isBlank()) {
+                final String norm = isaProp.trim().toLowerCase(Locale.ROOT);
+                final int requested = switch (norm) {
+                    case "auto" -> ISA_AUTO;
+                    case "scalar" -> ISA_SCALAR;
+                    case "avx2" -> ISA_AVX2;
+                    default -> Integer.MIN_VALUE;
+                };
+                if (requested == Integer.MIN_VALUE) {
+                    LOGGER.warn("[GoldLeafNative] Ignoring unknown -Dgoldleaf.native.isa='{}'", isaProp);
+                } else {
+                    final int applied = (int) setIsaFn.invokeExact(requested);
+                    if (applied < 0) {
+                        LOGGER.warn("[GoldLeafNative] Requested ISA '{}' unsupported on host CPU; keeping detected ISA", isaProp);
+                    }
+                }
+            }
+
+            final MethodHandle octreeFn = bindRequired(
+                linker, lookup, "gl_antixray_octree_mask64",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle mode1Fn = bindRequired(
+                linker, lookup, "gl_antixray_obfuscate_mode1",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle mode2Fn = bindRequired(
+                linker, lookup, "gl_antixray_obfuscate_mode2",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcaEncFn = bindRequired(
+                linker, lookup, "gl_lca_encode_flat_bitpack",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcaUnpackFn = bindRequired(
+                linker, lookup, "gl_lca_unpack_flat_ordinals",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                true, criticalHeap
+            );
+            // Non-critical FFM downcall: multi-vein chunk batches (~30-80 us) stay in _thread_in_native with zero GC TTSP risk.
+            final MethodHandle oreRasterFn = bindRequired(
+                linker, lookup, "gl_ore_rasterize_veins_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                false
+            );
+            // Non-critical FFM downcall: chunk-scale light propagation (~50-150 us) stays in _thread_in_native.
+            final MethodHandle lightComputeFn = bindRequired(
+                linker, lookup, "gl_light_compute_chunk",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                ),
+                false
+            );
+            final MethodHandle lcaDeltaRoaringFn = bindRequired(
+                linker, lookup, "gl_lca_unpack_delta_roaring",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                true, criticalHeap
+            );
+            // Non-critical FFM downcall: region entity slab K1+K2+K3 evaluation on off-heap pinned buffers.
+            final MethodHandle entitySlabEvalFn = bindRequired(
+                linker, lookup, "gl_entity_slab_eval_k1k2k3",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
+            // Non-critical FFM downcall: Tier-2 Hybrid K4 INT8 MLP single/batch evaluator.
+            final MethodHandle entityK4MlpFn = bindRequired(
+                linker, lookup, "gl_entity_k4_mlp_eval_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
+
+            final MethodHandle entityTrackerEvalFn = bindRequired(
+                linker, lookup, "gl_entity_tracker_eval_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
+
+            final int detectedIsa = (int) activeIsaFn.invokeExact();
+            LOGGER.info(
+                "[GoldLeafNative] Loaded libgoldleaf_native (abi={}, isa={}, path={})",
+                abi, detectedIsa == ISA_AVX2 ? "AVX2+BMI2" : "SCALAR", libPath
+            );
+            return new Handles(
+                abi, activeIsaFn, setIsaFn, octreeFn, mode1Fn, mode2Fn,
+                lcaEncFn, lcaUnpackFn, oreRasterFn, lightComputeFn, lcaDeltaRoaringFn,
+                entitySlabEvalFn, entityK4MlpFn, entityTrackerEvalFn
+            );
+        } catch (final Throwable t) {
+            warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);
+            return null;
+        }
+    }
+
+    private static MethodHandle bindRequired(
+        final Linker linker,
+        final SymbolLookup lookup,
+        final String symbolName,
+        final FunctionDescriptor descriptor,
+        final boolean critical,
+        final Linker.Option... options
+    ) {
+        final MemorySegment symbol = lookup.find(symbolName)
+            .orElseThrow(() -> new UnsatisfiedLinkError("Missing native symbol: " + symbolName));
+        return critical ? linker.downcallHandle(symbol, descriptor, options)
+            : linker.downcallHandle(symbol, descriptor);
+    }
+
+    /**
+     * Resolves the classpath resource path for the bundled {@code goldleaf_native} shared library
+     * matching the given {@code osName} and {@code osArch}, or {@code null} if unsupported.
+     */
+    public static String resolveBundledResourcePath(final String osName, final String osArch) {
+        return NativeLibraryFallbackCompiler.resolveBundledResourcePath("goldleaf_native", osName, osArch);
+    }
+
+    private static Path resolveLibraryPath() throws IOException {
+        final String override = System.getProperty("goldleaf.native.lib");
+        if (override != null && !override.isBlank()) {
+            final Path p = Path.of(override.trim());
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        return NativeLibraryFallbackCompiler.resolveOrCompile(
+            "goldleaf_native",
+            GoldLeafNativeBridge.class,
+            System.getProperty("os.name", ""),
+            System.getProperty("os.arch", "")
+        );
+    }
+
+    /**
+     * Extracts a bundled native library into a content-addressed cache directory so Windows
+     * servers (which lock loaded {@code .dll} files against {@code deleteOnExit()}) reuse the
+     * same verified file across restarts without leaking temp files.
+     */
+    public static Path extractToDeterministicCache(final byte[] bytes, final String fileName) throws IOException {
+        return NativeLibraryFallbackCompiler.extractToDeterministicCache(bytes, fileName);
+    }
+
+    private static void warnOnce(final String message, final Throwable cause) {
+        if (WARNED_FAILURE.compareAndSet(false, true)) {
+            if (cause != null) {
+                LOGGER.warn("[GoldLeafNative] {}", message, cause);
+            } else {
+                LOGGER.warn("[GoldLeafNative] {}", message);
+            }
+        }
+    }
+
+    public static void clearThreadLocalScratch() {
+        MASK_SCRATCH.remove();
+    }
+}

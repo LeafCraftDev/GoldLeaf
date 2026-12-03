@@ -1,0 +1,1823 @@
+/*
+ * Portable C11 baseline and thread-safe runtime ISA dispatcher for libgoldleaf_native
+ * (goldleaf-ADR-028). Zero dynamic allocation, zero syscalls/I/O, zero NMS coupling.
+ */
+
+#include "goldleaf_native.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
+static INIT_ONCE g_isa_init_once = INIT_ONCE_STATIC_INIT;
+static volatile LONG g_hw_isa = GL_ISA_SCALAR;
+static volatile LONG g_active_isa = GL_ISA_SCALAR;
+
+static int32_t gl_detect_hw_isa_impl(void) {
+    int32_t detected = GL_ISA_SCALAR;
+#if defined(_MSC_VER) && defined(_M_X64)
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 0);
+    if (info[0] >= 7) {
+        __cpuidex(info, 1, 0);
+        const int has_osxsave = (info[2] & (1 << 27)) != 0;
+        const int has_avx = (info[2] & (1 << 28)) != 0;
+        const int has_fma = (info[2] & (1 << 12)) != 0;
+        if (has_osxsave && has_avx && has_fma) {
+            const uint64_t xcr0 = _xgetbv(0);
+            if ((xcr0 & 0x6ULL) == 0x6ULL) {
+                __cpuidex(info, 7, 0);
+                const int has_avx2 = (info[1] & (1 << 5)) != 0;
+                const int has_bmi2 = (info[1] & (1 << 8)) != 0;
+                if (has_avx2 && has_bmi2) {
+                    detected = GL_ISA_AVX2;
+                }
+            }
+        }
+    }
+#elif defined(__x86_64__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, NULL) >= 7) {
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        const int has_osxsave = (ecx & (1u << 27)) != 0;
+        const int has_avx = (ecx & (1u << 28)) != 0;
+        const int has_fma = (ecx & (1u << 12)) != 0;
+        if (has_osxsave && has_avx && has_fma) {
+            unsigned int xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            if ((xcr0_lo & 0x6u) == 0x6u) {
+                __cpuid_count(7, 0, eax, ebx, ecx, edx);
+                const int has_avx2 = (ebx & (1u << 5)) != 0;
+                const int has_bmi2 = (ebx & (1u << 8)) != 0;
+                if (has_avx2 && has_bmi2) {
+                    detected = GL_ISA_AVX2;
+                }
+            }
+        }
+    }
+#endif
+    return detected;
+}
+
+static BOOL CALLBACK gl_detect_hw_isa_win(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    const LONG detected = (LONG)gl_detect_hw_isa_impl();
+    InterlockedExchange(&g_hw_isa, detected);
+    InterlockedExchange(&g_active_isa, detected);
+    return TRUE;
+}
+
+static inline int32_t gl_get_active_isa(void) {
+    InitOnceExecuteOnce(&g_isa_init_once, gl_detect_hw_isa_win, NULL, NULL);
+    return (int32_t)InterlockedCompareExchange(&g_active_isa, 0, 0);
+}
+
+GL_EXPORT int32_t goldleaf_native_set_isa_override(int32_t isa) {
+    InitOnceExecuteOnce(&g_isa_init_once, gl_detect_hw_isa_win, NULL, NULL);
+    const int32_t hw = (int32_t)InterlockedCompareExchange(&g_hw_isa, 0, 0);
+    if (isa == GL_ISA_AUTO) {
+        InterlockedExchange(&g_active_isa, (LONG)hw);
+        return hw;
+    }
+    if (isa == GL_ISA_SCALAR) {
+        InterlockedExchange(&g_active_isa, (LONG)GL_ISA_SCALAR);
+        return GL_ISA_SCALAR;
+    }
+    if (isa == GL_ISA_AVX2) {
+        if (hw < GL_ISA_AVX2) {
+            return GL_ERR_INVALID_ARG;
+        }
+        InterlockedExchange(&g_active_isa, (LONG)GL_ISA_AVX2);
+        return GL_ISA_AVX2;
+    }
+    return GL_ERR_INVALID_ARG;
+}
+#else
+#include <pthread.h>
+#include <stdatomic.h>
+
+static pthread_once_t g_isa_init_once = PTHREAD_ONCE_INIT;
+static _Atomic int32_t g_hw_isa = GL_ISA_SCALAR;
+static _Atomic int32_t g_active_isa = GL_ISA_SCALAR;
+
+static void gl_detect_hw_isa(void) {
+    int32_t detected = GL_ISA_SCALAR;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
+        detected = GL_ISA_AVX2;
+    }
+#endif
+    atomic_store_explicit(&g_hw_isa, detected, memory_order_release);
+    atomic_store_explicit(&g_active_isa, detected, memory_order_release);
+}
+
+static inline int32_t gl_get_active_isa(void) {
+    pthread_once(&g_isa_init_once, gl_detect_hw_isa);
+    return atomic_load_explicit(&g_active_isa, memory_order_acquire);
+}
+
+GL_EXPORT int32_t goldleaf_native_set_isa_override(int32_t isa) {
+    pthread_once(&g_isa_init_once, gl_detect_hw_isa);
+    const int32_t hw = atomic_load_explicit(&g_hw_isa, memory_order_acquire);
+    if (isa == GL_ISA_AUTO) {
+        atomic_store_explicit(&g_active_isa, hw, memory_order_release);
+        return hw;
+    }
+    if (isa == GL_ISA_SCALAR) {
+        atomic_store_explicit(&g_active_isa, GL_ISA_SCALAR, memory_order_release);
+        return GL_ISA_SCALAR;
+    }
+    if (isa == GL_ISA_AVX2) {
+        if (hw < GL_ISA_AVX2) {
+            return GL_ERR_INVALID_ARG;
+        }
+        atomic_store_explicit(&g_active_isa, GL_ISA_AVX2, memory_order_release);
+        return GL_ISA_AVX2;
+    }
+    return GL_ERR_INVALID_ARG;
+}
+#endif
+
+GL_EXPORT uint32_t goldleaf_native_abi_version(void) {
+    return GOLDLEAF_NATIVE_ABI_VERSION;
+}
+
+GL_EXPORT int32_t goldleaf_native_active_isa(void) {
+    return gl_get_active_isa();
+}
+
+static inline int gl_is_opaque_neighbor(
+    const int32_t* block_ids,
+    int32_t x,
+    int32_t y,
+    int32_t z,
+    const uint8_t* opaque_mask,
+    int32_t opaque_mask_len,
+    int32_t assume_boundary_opaque
+) {
+    if (x < 0 || x >= 16 || y < 0 || y >= 16 || z < 0 || z >= 16) {
+        return assume_boundary_opaque != 0;
+    }
+    const int32_t id = block_ids[(y << 8) | (z << 4) | x];
+    return id >= 0 && id < opaque_mask_len && opaque_mask[id] != 0;
+}
+
+static inline int gl_is_fully_occluded(
+    const int32_t* block_ids,
+    int32_t x,
+    int32_t y,
+    int32_t z,
+    const uint8_t* opaque_mask,
+    int32_t opaque_mask_len,
+    int32_t assume_boundary_opaque
+) {
+    return gl_is_opaque_neighbor(block_ids, x - 1, y, z, opaque_mask, opaque_mask_len, assume_boundary_opaque)
+        && gl_is_opaque_neighbor(block_ids, x + 1, y, z, opaque_mask, opaque_mask_len, assume_boundary_opaque)
+        && gl_is_opaque_neighbor(block_ids, x, y - 1, z, opaque_mask, opaque_mask_len, assume_boundary_opaque)
+        && gl_is_opaque_neighbor(block_ids, x, y + 1, z, opaque_mask, opaque_mask_len, assume_boundary_opaque)
+        && gl_is_opaque_neighbor(block_ids, x, y, z - 1, opaque_mask, opaque_mask_len, assume_boundary_opaque)
+        && gl_is_opaque_neighbor(block_ids, x, y, z + 1, opaque_mask, opaque_mask_len, assume_boundary_opaque);
+}
+
+int32_t gl_antixray_octree_mask64_scalar(
+    const int32_t* block_ids,
+    int32_t len,
+    int32_t air_id,
+    uint64_t* out_mask
+) {
+    if (block_ids == NULL || out_mask == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (len != GOLDLEAF_SECTION_VOXELS) {
+        return GL_ERR_INVALID_ARG;
+    }
+    uint64_t mask = 0ULL;
+    for (int32_t idx = 0; idx < GOLDLEAF_SECTION_VOXELS; idx++) {
+        if (block_ids[idx] != air_id) {
+            const uint32_t u = (uint32_t)idx;
+            const uint32_t x = u & 15u;
+            const uint32_t z = (u >> 4) & 15u;
+            const uint32_t y = (u >> 8) & 15u;
+            const uint32_t sub_cube = ((y >> 2) << 4) | ((z >> 2) << 2) | (x >> 2);
+            mask |= (1ULL << sub_cube);
+        }
+    }
+    *out_mask = mask;
+    return GL_OK;
+}
+
+int32_t gl_antixray_obfuscate_mode1_scalar(
+    const int32_t* src_ids,
+    int32_t* dst_ids,
+    int32_t len,
+    uint64_t octree_mask64,
+    const uint8_t* hidden_ore_mask,
+    int32_t hidden_ore_mask_len,
+    const uint8_t* opaque_mask,
+    int32_t opaque_mask_len,
+    int32_t replacement_id,
+    int32_t assume_boundary_opaque,
+    int32_t* out_stats3
+) {
+    if (src_ids == NULL || dst_ids == NULL || hidden_ore_mask == NULL || opaque_mask == NULL || out_stats3 == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (len != GOLDLEAF_SECTION_VOXELS || hidden_ore_mask_len < 0 || opaque_mask_len < 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (dst_ids != src_ids) {
+        memcpy(dst_ids, src_ids, (size_t)GOLDLEAF_SECTION_VOXELS * sizeof(int32_t));
+    }
+
+    int32_t sub_cubes_evaluated = 0;
+    int32_t sub_cubes_skipped = 0;
+    int32_t blocks_obfuscated = 0;
+
+    for (int32_t sub_cube = 0; sub_cube < 64; sub_cube++) {
+        if (((octree_mask64 >> (uint32_t)sub_cube) & 1ULL) == 0ULL) {
+            sub_cubes_skipped++;
+            continue;
+        }
+        sub_cubes_evaluated++;
+        const int32_t base_x = (sub_cube & 3) << 2;
+        const int32_t base_z = ((sub_cube >> 2) & 3) << 2;
+        const int32_t base_y = ((sub_cube >> 4) & 3) << 2;
+
+        for (int32_t dy = 0; dy < 4; dy++) {
+            const int32_t y = base_y + dy;
+            for (int32_t dz = 0; dz < 4; dz++) {
+                const int32_t z = base_z + dz;
+                const int32_t row_offset = (y << 8) | (z << 4);
+                for (int32_t dx = 0; dx < 4; dx++) {
+                    const int32_t x = base_x + dx;
+                    const int32_t idx = row_offset | x;
+                    const int32_t block_id = src_ids[idx];
+                    if (block_id >= 0 && block_id < hidden_ore_mask_len && hidden_ore_mask[block_id] != 0) {
+                        if (gl_is_fully_occluded(src_ids, x, y, z, opaque_mask, opaque_mask_len, assume_boundary_opaque)) {
+                            dst_ids[idx] = replacement_id;
+                            blocks_obfuscated++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out_stats3[0] = sub_cubes_evaluated;
+    out_stats3[1] = sub_cubes_skipped;
+    out_stats3[2] = blocks_obfuscated;
+    return GL_OK;
+}
+
+int32_t gl_antixray_obfuscate_mode2_scalar(
+    const int32_t* src_ids,
+    int32_t* dst_ids,
+    int32_t len,
+    uint64_t octree_mask64,
+    const uint8_t* opaque_mask,
+    int32_t opaque_mask_len,
+    const int32_t* replacement_ids,
+    int32_t replacement_len,
+    int32_t assume_boundary_opaque,
+    int32_t* out_stats3
+) {
+    if (src_ids == NULL || dst_ids == NULL || opaque_mask == NULL || replacement_ids == NULL || out_stats3 == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (len != GOLDLEAF_SECTION_VOXELS || opaque_mask_len < 0 || replacement_len <= 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (dst_ids != src_ids) {
+        memcpy(dst_ids, src_ids, (size_t)GOLDLEAF_SECTION_VOXELS * sizeof(int32_t));
+    }
+
+    int32_t sub_cubes_evaluated = 0;
+    int32_t sub_cubes_skipped = 0;
+    int32_t blocks_obfuscated = 0;
+
+    for (int32_t sub_cube = 0; sub_cube < 64; sub_cube++) {
+        if (((octree_mask64 >> (uint32_t)sub_cube) & 1ULL) == 0ULL) {
+            sub_cubes_skipped++;
+            continue;
+        }
+        sub_cubes_evaluated++;
+        const int32_t base_x = (sub_cube & 3) << 2;
+        const int32_t base_z = ((sub_cube >> 2) & 3) << 2;
+        const int32_t base_y = ((sub_cube >> 4) & 3) << 2;
+
+        for (int32_t dy = 0; dy < 4; dy++) {
+            const int32_t y = base_y + dy;
+            for (int32_t dz = 0; dz < 4; dz++) {
+                const int32_t z = base_z + dz;
+                const int32_t row_offset = (y << 8) | (z << 4);
+                for (int32_t dx = 0; dx < 4; dx++) {
+                    const int32_t x = base_x + dx;
+                    const int32_t idx = row_offset | x;
+                    const int32_t block_id = src_ids[idx];
+                    if (block_id >= 0 && block_id < opaque_mask_len && opaque_mask[block_id] != 0) {
+                        if (gl_is_fully_occluded(src_ids, x, y, z, opaque_mask, opaque_mask_len, assume_boundary_opaque)) {
+                            const uint32_t hash_u = ((uint32_t)idx * 0x9E3779B9u)
+                                ^ (uint32_t)(x * 31 + y * 17 + z * 13);
+                            const int32_t hash = (int32_t)hash_u;
+                            int32_t rem = hash % replacement_len;
+                            if (rem < 0) {
+                                rem += replacement_len;
+                            }
+                            dst_ids[idx] = replacement_ids[rem];
+                            blocks_obfuscated++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out_stats3[0] = sub_cubes_evaluated;
+    out_stats3[1] = sub_cubes_skipped;
+    out_stats3[2] = blocks_obfuscated;
+    return GL_OK;
+}
+
+int32_t gl_lca_encode_flat_bitpack_scalar(
+    const int64_t* storage_raw,
+    int32_t storage_raw_len,
+    int32_t storage_bits,
+    int32_t flat_bits,
+    int32_t pal_len,
+    const int32_t* yzx_to_octant6,
+    int32_t yzx_lut_len,
+    uint8_t* out_buf,
+    int32_t out_offset,
+    int32_t out_buf_len,
+    uint64_t* out_octree_mask64
+) {
+    if (storage_raw == NULL || yzx_to_octant6 == NULL || out_buf == NULL || out_octree_mask64 == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (storage_bits < 4 || storage_bits > 8 || flat_bits < 1 || flat_bits > 8
+        || pal_len < 2 || pal_len > 256 || yzx_lut_len < GOLDLEAF_SECTION_VOXELS) {
+        return GL_ERR_INVALID_ARG;
+    }
+    const int32_t entries_per_long = 64 / storage_bits;
+    const int32_t expected_longs = (GOLDLEAF_SECTION_VOXELS + entries_per_long - 1) / entries_per_long;
+    if (storage_raw_len < expected_longs) {
+        return GL_ERR_BOUNDS;
+    }
+    const int32_t flat_byte_count = (GOLDLEAF_SECTION_VOXELS * flat_bits + 7) >> 3;
+    if (out_offset < 0 || out_buf_len < 0 || out_offset > out_buf_len || flat_byte_count > out_buf_len - out_offset) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+
+    uint8_t* dst_base = out_buf + out_offset;
+    uint64_t octree_mask64 = 0ULL;
+
+    if (storage_bits == 4 && flat_bits == 4) {
+        for (int32_t w = 0; w < 256; w++) {
+            const uint64_t word = (uint64_t)storage_raw[w];
+            if (word != 0ULL) {
+                const int32_t base_idx = w << 4;
+                if ((word & 0xFFFFULL) != 0ULL) {
+                    octree_mask64 |= 1ULL << (uint32_t)(yzx_to_octant6[base_idx] & 63);
+                }
+                if ((word & 0xFFFF0000ULL) != 0ULL) {
+                    octree_mask64 |= 1ULL << (uint32_t)(yzx_to_octant6[base_idx | 4] & 63);
+                }
+                if ((word & 0xFFFF00000000ULL) != 0ULL) {
+                    octree_mask64 |= 1ULL << (uint32_t)(yzx_to_octant6[base_idx | 8] & 63);
+                }
+                if ((word & 0xFFFF000000000000ULL) != 0ULL) {
+                    octree_mask64 |= 1ULL << (uint32_t)(yzx_to_octant6[base_idx | 12] & 63);
+                }
+                if (pal_len < 16) {
+                    for (int32_t k = 0; k < 16; k++) {
+                        if ((int32_t)((word >> (uint32_t)(k << 2)) & 0xFULL) >= pal_len) {
+                            return GL_ERR_BOUNDS;
+                        }
+                    }
+                }
+            }
+            memcpy(dst_base + ((size_t)w << 3), &word, sizeof(uint64_t));
+        }
+    } else if (storage_bits == 8 && flat_bits == 8) {
+        for (int32_t w = 0; w < 512; w++) {
+            const uint64_t word = (uint64_t)storage_raw[w];
+            if (word != 0ULL) {
+                const int32_t base_idx = w << 3;
+                for (int32_t k = 0; k < 8; k++) {
+                    const int32_t val = (int32_t)((word >> (uint32_t)(k << 3)) & 0xFFULL);
+                    if (val >= pal_len) {
+                        return GL_ERR_BOUNDS;
+                    }
+                    if (val != 0) {
+                        octree_mask64 |= 1ULL << (uint32_t)(yzx_to_octant6[base_idx + k] & 63);
+                    }
+                }
+            }
+            memcpy(dst_base + ((size_t)w << 3), &word, sizeof(uint64_t));
+        }
+    } else {
+        memset(dst_base, 0, (size_t)flat_byte_count);
+        const uint64_t mask = (1ULL << (uint32_t)storage_bits) - 1ULL;
+        int32_t vox = 0;
+        int32_t bit_pos = 0;
+        for (int32_t w = 0; w < expected_longs && vox < GOLDLEAF_SECTION_VOXELS; w++) {
+            uint64_t word = (uint64_t)storage_raw[w];
+            int32_t lim = vox + entries_per_long;
+            if (lim > GOLDLEAF_SECTION_VOXELS) {
+                lim = GOLDLEAF_SECTION_VOXELS;
+            }
+            if (word == 0ULL) {
+                bit_pos += (lim - vox) * flat_bits;
+                vox = lim;
+                continue;
+            }
+            while (vox < lim) {
+                const int32_t val = (int32_t)(word & mask);
+                word >>= (uint32_t)storage_bits;
+                if (val >= pal_len) {
+                    return GL_ERR_BOUNDS;
+                }
+                if (val != 0) {
+                    octree_mask64 |= 1ULL << (uint32_t)(yzx_to_octant6[vox] & 63);
+                    const int32_t byte_idx = bit_pos >> 3;
+                    const int32_t bit_off = bit_pos & 7;
+                    const uint32_t shifted = ((uint32_t)val) << (uint32_t)bit_off;
+                    dst_base[byte_idx] |= (uint8_t)(shifted & 0xFFu);
+                    if (bit_off + flat_bits > 8) {
+                        dst_base[byte_idx + 1] |= (uint8_t)((shifted >> 8) & 0xFFu);
+                    }
+                }
+                bit_pos += flat_bits;
+                vox++;
+            }
+        }
+    }
+
+    *out_octree_mask64 = octree_mask64;
+    return GL_OK;
+}
+
+int32_t gl_lca_unpack_flat_ordinals_scalar(
+    const uint8_t* flat_payload,
+    int32_t payload_len,
+    int32_t flat_bits,
+    int32_t pal_len,
+    int32_t* out_yzx,
+    int32_t out_len
+) {
+    if (flat_payload == NULL || out_yzx == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (flat_bits < 1 || flat_bits > 12 || pal_len < 1) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (out_len < GOLDLEAF_SECTION_VOXELS) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    const int32_t required_bytes = (GOLDLEAF_SECTION_VOXELS * flat_bits + 7) >> 3;
+    if (payload_len < required_bytes) {
+        return GL_ERR_BOUNDS;
+    }
+
+    if (flat_bits == 1) {
+        for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+            const int32_t ord = (flat_payload[i >> 3] >> (uint32_t)(i & 7)) & 1;
+            out_yzx[i] = ord < pal_len ? ord : 0;
+        }
+        return GL_OK;
+    }
+    if (flat_bits == 2) {
+        for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+            const int32_t ord = (flat_payload[i >> 2] >> (uint32_t)((i & 3) << 1)) & 3;
+            out_yzx[i] = ord < pal_len ? ord : 0;
+        }
+        return GL_OK;
+    }
+    if (flat_bits == 4) {
+        for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+            const int32_t ord = (flat_payload[i >> 1] >> (uint32_t)((i & 1) << 2)) & 0xF;
+            out_yzx[i] = ord < pal_len ? ord : 0;
+        }
+        return GL_OK;
+    }
+    if (flat_bits == 8) {
+        for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+            const int32_t ord = (int32_t)flat_payload[i];
+            out_yzx[i] = ord < pal_len ? ord : 0;
+        }
+        return GL_OK;
+    }
+
+    const uint32_t mask = (1u << (uint32_t)flat_bits) - 1u;
+    for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+        const int32_t bit_pos = i * flat_bits;
+        const int32_t byte_idx = bit_pos >> 3;
+        const uint32_t bit_off = (uint32_t)(bit_pos & 7);
+        uint32_t word = (uint32_t)flat_payload[byte_idx];
+        if (byte_idx + 1 < payload_len) {
+            word |= ((uint32_t)flat_payload[byte_idx + 1]) << 8;
+        }
+        if (byte_idx + 2 < payload_len) {
+            word |= ((uint32_t)flat_payload[byte_idx + 2]) << 16;
+        }
+        const int32_t ord = (int32_t)((word >> bit_off) & mask);
+        out_yzx[i] = ord < pal_len ? ord : 0;
+    }
+    return GL_OK;
+}
+
+/* Public dispatched entry points. */
+
+GL_EXPORT int32_t gl_antixray_octree_mask64(
+    const int32_t* block_ids,
+    int32_t len,
+    int32_t air_id,
+    uint64_t* out_mask
+) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (gl_get_active_isa() >= GL_ISA_AVX2) {
+        return gl_antixray_octree_mask64_avx2(block_ids, len, air_id, out_mask);
+    }
+#endif
+    return gl_antixray_octree_mask64_scalar(block_ids, len, air_id, out_mask);
+}
+
+GL_EXPORT int32_t gl_antixray_obfuscate_mode1(
+    const int32_t* src_ids,
+    int32_t* dst_ids,
+    int32_t len,
+    uint64_t octree_mask64,
+    const uint8_t* hidden_ore_mask,
+    int32_t hidden_ore_mask_len,
+    const uint8_t* opaque_mask,
+    int32_t opaque_mask_len,
+    int32_t replacement_id,
+    int32_t assume_boundary_opaque,
+    int32_t* out_stats3
+) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (gl_get_active_isa() >= GL_ISA_AVX2) {
+        return gl_antixray_obfuscate_mode1_avx2(
+            src_ids, dst_ids, len, octree_mask64,
+            hidden_ore_mask, hidden_ore_mask_len,
+            opaque_mask, opaque_mask_len,
+            replacement_id, assume_boundary_opaque, out_stats3
+        );
+    }
+#endif
+    return gl_antixray_obfuscate_mode1_scalar(
+        src_ids, dst_ids, len, octree_mask64,
+        hidden_ore_mask, hidden_ore_mask_len,
+        opaque_mask, opaque_mask_len,
+        replacement_id, assume_boundary_opaque, out_stats3
+    );
+}
+
+GL_EXPORT int32_t gl_antixray_obfuscate_mode2(
+    const int32_t* src_ids,
+    int32_t* dst_ids,
+    int32_t len,
+    uint64_t octree_mask64,
+    const uint8_t* opaque_mask,
+    int32_t opaque_mask_len,
+    const int32_t* replacement_ids,
+    int32_t replacement_len,
+    int32_t assume_boundary_opaque,
+    int32_t* out_stats3
+) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (gl_get_active_isa() >= GL_ISA_AVX2) {
+        return gl_antixray_obfuscate_mode2_avx2(
+            src_ids, dst_ids, len, octree_mask64,
+            opaque_mask, opaque_mask_len,
+            replacement_ids, replacement_len,
+            assume_boundary_opaque, out_stats3
+        );
+    }
+#endif
+    return gl_antixray_obfuscate_mode2_scalar(
+        src_ids, dst_ids, len, octree_mask64,
+        opaque_mask, opaque_mask_len,
+        replacement_ids, replacement_len,
+        assume_boundary_opaque, out_stats3
+    );
+}
+
+GL_EXPORT int32_t gl_lca_encode_flat_bitpack(
+    const int64_t* storage_raw,
+    int32_t storage_raw_len,
+    int32_t storage_bits,
+    int32_t flat_bits,
+    int32_t pal_len,
+    const int32_t* yzx_to_octant6,
+    int32_t yzx_lut_len,
+    uint8_t* out_buf,
+    int32_t out_offset,
+    int32_t out_buf_len,
+    uint64_t* out_octree_mask64
+) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (gl_get_active_isa() >= GL_ISA_AVX2) {
+        return gl_lca_encode_flat_bitpack_avx2(
+            storage_raw, storage_raw_len, storage_bits, flat_bits, pal_len,
+            yzx_to_octant6, yzx_lut_len, out_buf, out_offset, out_buf_len, out_octree_mask64
+        );
+    }
+#endif
+    return gl_lca_encode_flat_bitpack_scalar(
+        storage_raw, storage_raw_len, storage_bits, flat_bits, pal_len,
+        yzx_to_octant6, yzx_lut_len, out_buf, out_offset, out_buf_len, out_octree_mask64
+    );
+}
+
+GL_EXPORT int32_t gl_lca_unpack_flat_ordinals(
+    const uint8_t* flat_payload,
+    int32_t payload_len,
+    int32_t flat_bits,
+    int32_t pal_len,
+    int32_t* out_yzx,
+    int32_t out_len
+) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (gl_get_active_isa() >= GL_ISA_AVX2) {
+        return gl_lca_unpack_flat_ordinals_avx2(flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len);
+    }
+#endif
+    return gl_lca_unpack_flat_ordinals_scalar(flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len);
+}
+
+static inline uint64_t gl_rotl64(uint64_t x, unsigned int k) {
+    return (x << k) | (x >> (64u - k));
+}
+
+static inline uint64_t gl_xoro_next_long(uint64_t* s0p, uint64_t* s1p) {
+    const uint64_t s0 = *s0p;
+    uint64_t s1 = *s1p;
+    const uint64_t result = gl_rotl64(s0 + s1, 17u) + s0;
+    s1 ^= s0;
+    *s0p = gl_rotl64(s0, 49u) ^ s1 ^ (s1 << 21u);
+    *s1p = gl_rotl64(s1, 28u);
+    return result;
+}
+
+static inline double gl_xoro_next_double(uint64_t* s0p, uint64_t* s1p) {
+    const uint64_t upper = gl_xoro_next_long(s0p, s1p) >> 38u;
+    const uint64_t lower = gl_xoro_next_long(s0p, s1p) >> 37u;
+    return (double)((upper << 27u) + lower) * 1.1102230246251565e-16;
+}
+
+GL_EXPORT int32_t gl_ore_rasterize_veins_batch(
+    const int32_t* vein_meta4,
+    const float* vein_rel6,
+    const uint64_t* vein_seeds2,
+    int32_t vein_count,
+    int32_t region_min_x,
+    int32_t region_min_z,
+    int32_t min_build_y,
+    int32_t max_build_y,
+    int32_t* out_slices2,
+    uint32_t* out_voxels,
+    int32_t out_max_voxels,
+    int32_t* out_total_voxels
+) {
+    if (vein_meta4 == NULL || vein_rel6 == NULL || vein_seeds2 == NULL
+        || out_slices2 == NULL || out_voxels == NULL || out_total_voxels == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (vein_count < 0 || out_max_voxels < 0 || min_build_y > max_build_y) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (vein_count == 0) {
+        *out_total_voxels = 0;
+        return GL_OK;
+    }
+
+    int32_t total_voxels = 0;
+    uint64_t tested[1024]; /* 65,536 bits on stack; zero malloc (S-002). */
+
+    for (int32_t v = 0; v < vein_count; v++) {
+        const int32_t x_start = vein_meta4[v * 4 + 0];
+        const int32_t y_start = vein_meta4[v * 4 + 1];
+        const int32_t z_start = vein_meta4[v * 4 + 2];
+        const uint32_t packed_meta = (uint32_t)vein_meta4[v * 4 + 3];
+        const int32_t size = (int32_t)(packed_meta & 0xFFu);
+        const int32_t size_xz = (int32_t)((packed_meta >> 8u) & 0xFFu);
+        const int32_t size_y = (int32_t)((packed_meta >> 16u) & 0xFFu);
+
+        if (size <= 0 || size > 64 || size_xz <= 0 || size_y <= 0) {
+            out_slices2[v * 2 + 0] = 0;
+            out_slices2[v * 2 + 1] = -1;
+            continue;
+        }
+        const int64_t total_bits64 = (int64_t)size_xz * (int64_t)size_xz * (int64_t)size_y;
+        if (total_bits64 <= 0 || total_bits64 > 65536) {
+            out_slices2[v * 2 + 0] = 0;
+            out_slices2[v * 2 + 1] = -1;
+            continue;
+        }
+
+        const double x0 = (double)x_start + (double)vein_rel6[v * 6 + 0];
+        const double x1 = (double)x_start + (double)vein_rel6[v * 6 + 1];
+        const double y0 = (double)y_start + (double)vein_rel6[v * 6 + 2];
+        const double y1 = (double)y_start + (double)vein_rel6[v * 6 + 3];
+        const double z0 = (double)z_start + (double)vein_rel6[v * 6 + 4];
+        const double z1 = (double)z_start + (double)vein_rel6[v * 6 + 5];
+        uint64_t s0 = vein_seeds2[v * 2 + 0];
+        uint64_t s1 = vein_seeds2[v * 2 + 1];
+
+        double spheres[64 * 4];
+        const double size_div16 = (double)size * 0.0625;
+        for (int32_t i = 0; i < size; i++) {
+            const float step = (float)i / (float)size;
+            const double dstep = (double)step;
+            const double xx = x0 + dstep * (x1 - x0);
+            const double yy = y0 + dstep * (y1 - y0);
+            const double zz = z0 + dstep * (z1 - z0);
+            const double ss = gl_xoro_next_double(&s0, &s1) * size_div16;
+            const double r = ((double)(sinf(3.141592653589793f * step) + 1.0f) * ss + 1.0) * 0.5;
+            spheres[i * 4 + 0] = xx;
+            spheres[i * 4 + 1] = yy;
+            spheres[i * 4 + 2] = zz;
+            spheres[i * 4 + 3] = r;
+        }
+
+        for (int32_t i1 = 0; i1 < size - 1; i1++) {
+            if (spheres[i1 * 4 + 3] <= 0.0) {
+                continue;
+            }
+            for (int32_t i2 = i1 + 1; i2 < size; i2++) {
+                if (spheres[i2 * 4 + 3] <= 0.0) {
+                    continue;
+                }
+                const double dx = spheres[i1 * 4 + 0] - spheres[i2 * 4 + 0];
+                const double dy = spheres[i1 * 4 + 1] - spheres[i2 * 4 + 1];
+                const double dz = spheres[i1 * 4 + 2] - spheres[i2 * 4 + 2];
+                const double dr = spheres[i1 * 4 + 3] - spheres[i2 * 4 + 3];
+                if (dr * dr > dx * dx + dy * dy + dz * dz) {
+                    if (dr > 0.0) {
+                        spheres[i2 * 4 + 3] = -1.0;
+                    } else {
+                        spheres[i1 * 4 + 3] = -1.0;
+                    }
+                }
+            }
+        }
+
+        const size_t clear_words = (size_t)((total_bits64 + 63) >> 6);
+        memset(tested, 0, clear_words * sizeof(uint64_t));
+
+        const int32_t z_stride = size_xz * size_y;
+        const int32_t slice_base = total_voxels;
+        int32_t count = 0;
+        int overflowed = 0;
+
+        for (int32_t i = 0; i < size && !overflowed; i++) {
+            const double r = spheres[i * 4 + 3];
+            if (r <= 0.0) {
+                continue;
+            }
+            const double xx = spheres[i * 4 + 0];
+            const double yy = spheres[i * 4 + 1];
+            const double zz = spheres[i * 4 + 2];
+            const double inv_r = 1.0 / r;
+
+            int32_t x_min = (int32_t)floor(xx - r);
+            if (x_min < x_start) x_min = x_start;
+            int32_t y_min = (int32_t)floor(yy - r);
+            if (y_min < y_start) y_min = y_start;
+            int32_t z_min = (int32_t)floor(zz - r);
+            if (z_min < z_start) z_min = z_start;
+
+            int32_t x_max = (int32_t)floor(xx + r);
+            if (x_max < x_min) x_max = x_min;
+            int32_t y_max = (int32_t)floor(yy + r);
+            if (y_max < y_min) y_max = y_min;
+            int32_t z_max = (int32_t)floor(zz + r);
+            if (z_max < z_min) z_max = z_min;
+
+            if (x_min < region_min_x) x_min = region_min_x;
+            if (x_max > region_min_x + 47) x_max = region_min_x + 47;
+            if (z_min < region_min_z) z_min = region_min_z;
+            if (z_max > region_min_z + 47) z_max = region_min_z + 47;
+            if (y_min < min_build_y) y_min = min_build_y;
+            if (y_max > max_build_y) y_max = max_build_y;
+
+            for (int32_t x = x_min; x <= x_max && !overflowed; x++) {
+                const double xd = ((double)x + 0.5 - xx) * inv_r;
+                const double xd_sq = xd * xd;
+                if (xd_sq >= 1.0) {
+                    continue;
+                }
+                const int32_t rx = x - region_min_x;
+                const int32_t x_bit_base = x - x_start;
+                for (int32_t z = z_min; z <= z_max && !overflowed; z++) {
+                    const double zd = ((double)z + 0.5 - zz) * inv_r;
+                    const double xzd_sq = xd_sq + zd * zd;
+                    if (xzd_sq >= 1.0) {
+                        continue;
+                    }
+                    const int32_t rz = z - region_min_z;
+                    const int32_t xz_bit_base = x_bit_base + (z - z_start) * z_stride;
+                    const uint32_t xz_packed = (uint32_t)(rx & 63) | ((uint32_t)(rz & 63) << 6u);
+                    for (int32_t y = y_min; y <= y_max; y++) {
+                        const double yd = ((double)y + 0.5 - yy) * inv_r;
+                        if (xzd_sq + yd * yd >= 1.0) {
+                            continue;
+                        }
+                        const int32_t bit_idx = xz_bit_base + (y - y_start) * size_xz;
+                        if (bit_idx >= 0 && (int64_t)bit_idx < total_bits64) {
+                            const uint64_t bit = 1ULL << (uint32_t)(bit_idx & 63);
+                            if ((tested[bit_idx >> 6] & bit) != 0ULL) {
+                                continue;
+                            }
+                            tested[bit_idx >> 6] |= bit;
+                        }
+                        const int32_t ry = y - min_build_y;
+                        if (ry < 0 || ry > 511) {
+                            continue;
+                        }
+                        if (slice_base + count >= out_max_voxels) {
+                            overflowed = 1;
+                            break;
+                        }
+                        out_voxels[slice_base + count] = xz_packed | ((uint32_t)(ry & 511) << 12u);
+                        count++;
+                    }
+                }
+            }
+        }
+
+        if (overflowed) {
+            out_slices2[v * 2 + 0] = 0;
+            out_slices2[v * 2 + 1] = -1;
+        } else {
+            out_slices2[v * 2 + 0] = slice_base;
+            out_slices2[v * 2 + 1] = count;
+            total_voxels += count;
+        }
+    }
+
+    *out_total_voxels = total_voxels;
+    return GL_OK;
+}
+
+GL_EXPORT int32_t gl_light_compute_chunk(
+    const uint8_t* voxel_info,
+    int32_t active_secs,
+    int32_t has_blk,
+    uint8_t* scratch_light_grid,
+    int32_t scratch_len,
+    uint8_t* out_sky_nibbles,
+    uint8_t* out_blk_nibbles,
+    uint8_t* out_sec_flags
+) {
+    if (voxel_info == NULL || scratch_light_grid == NULL
+        || out_sky_nibbles == NULL || out_sec_flags == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (has_blk != 0 && out_blk_nibbles == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (active_secs <= 0 || active_secs > 64) {
+        return GL_ERR_INVALID_ARG;
+    }
+    const int32_t total_voxels = active_secs * GOLDLEAF_SECTION_VOXELS;
+    if (scratch_len < total_voxels) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+
+    const int32_t H = active_secs << 4;
+
+    /* Pass 1: Vertical sky-column drop + block emission seeding. */
+    for (int32_t col = 0; col < 256; col++) {
+        int32_t sky_open = 1;
+        for (int32_t y = H - 1; y >= 0; y--) {
+            const int32_t idx = (y << 8) | col;
+            const uint8_t info = voxel_info[idx];
+            const uint32_t op = (uint32_t)(info & 15u);
+            const uint32_t em = (uint32_t)(info >> 4u);
+            uint32_t sky = 0u;
+            if (sky_open) {
+                if (op == 0u) {
+                    sky = 15u;
+                } else {
+                    sky_open = 0;
+                }
+            }
+            const uint32_t blk = has_blk ? em : 0u;
+            scratch_light_grid[idx] = (uint8_t)((blk << 4u) | sky);
+        }
+    }
+
+    /* Pass 2: Exact 3D monotone fixed-point propagation (max 14 passes, early exit). */
+    for (int32_t iter = 0; iter < 14; iter++) {
+        int32_t changed = 0;
+
+        /* Top-down + 4-horizontal sweep (in-place Gauss-Seidel converges to identical fixed point). */
+        for (int32_t y = H - 1; y >= 0; y--) {
+            const int32_t row_base = y << 8;
+            for (int32_t lz = 0; lz < 16; lz++) {
+                const int32_t z_base = row_base | (lz << 4);
+                for (int32_t lx = 0; lx < 16; lx++) {
+                    const int32_t idx = z_base | lx;
+                    const uint32_t op = (uint32_t)(voxel_info[idx] & 15u);
+                    if (op >= 15u) {
+                        continue;
+                    }
+                    const int32_t atten = op > 1u ? (int32_t)op : 1;
+                    const uint8_t cur = scratch_light_grid[idx];
+                    int32_t cur_sky = (int32_t)(cur & 15u);
+                    int32_t cur_blk = (int32_t)(cur >> 4u);
+
+                    int32_t max_sky = (y == H - 1) ? 15 : (int32_t)(scratch_light_grid[idx + 256] & 15u);
+                    int32_t max_blk = (y == H - 1) ? 0 : (int32_t)(scratch_light_grid[idx + 256] >> 4u);
+
+                    if (y > 0) {
+                        const uint8_t dn = scratch_light_grid[idx - 256];
+                        const int32_t ds = (int32_t)(dn & 15u);
+                        const int32_t db = (int32_t)(dn >> 4u);
+                        if (ds > max_sky) max_sky = ds;
+                        if (db > max_blk) max_blk = db;
+                    }
+                    if (lx > 0) {
+                        const uint8_t nb = scratch_light_grid[idx - 1];
+                        const int32_t ns = (int32_t)(nb & 15u);
+                        const int32_t nbk = (int32_t)(nb >> 4u);
+                        if (ns > max_sky) max_sky = ns;
+                        if (nbk > max_blk) max_blk = nbk;
+                    }
+                    if (lx < 15) {
+                        const uint8_t nb = scratch_light_grid[idx + 1];
+                        const int32_t ns = (int32_t)(nb & 15u);
+                        const int32_t nbk = (int32_t)(nb >> 4u);
+                        if (ns > max_sky) max_sky = ns;
+                        if (nbk > max_blk) max_blk = nbk;
+                    }
+                    if (lz > 0) {
+                        const uint8_t nb = scratch_light_grid[idx - 16];
+                        const int32_t ns = (int32_t)(nb & 15u);
+                        const int32_t nbk = (int32_t)(nb >> 4u);
+                        if (ns > max_sky) max_sky = ns;
+                        if (nbk > max_blk) max_blk = nbk;
+                    }
+                    if (lz < 15) {
+                        const uint8_t nb = scratch_light_grid[idx + 16];
+                        const int32_t ns = (int32_t)(nb & 15u);
+                        const int32_t nbk = (int32_t)(nb >> 4u);
+                        if (ns > max_sky) max_sky = ns;
+                        if (nbk > max_blk) max_blk = nbk;
+                    }
+
+                    const int32_t cand_sky = max_sky - atten;
+                    int32_t updated = 0;
+                    if (cand_sky > cur_sky) {
+                        cur_sky = cand_sky;
+                        updated = 1;
+                    }
+                    if (has_blk) {
+                        const int32_t cand_blk = max_blk - atten;
+                        if (cand_blk > cur_blk) {
+                            cur_blk = cand_blk;
+                            updated = 1;
+                        }
+                    }
+                    if (updated) {
+                        scratch_light_grid[idx] = (uint8_t)((cur_blk << 4) | cur_sky);
+                        changed = 1;
+                    }
+                }
+            }
+        }
+
+        /* Bottom-up + reverse-horizontal sweep (resolves upward & -X/-Z propagation in 1 pass). */
+        for (int32_t y = 0; y < H; y++) {
+            const int32_t row_base = y << 8;
+            for (int32_t lz = 15; lz >= 0; lz--) {
+                const int32_t z_base = row_base | (lz << 4);
+                for (int32_t lx = 15; lx >= 0; lx--) {
+                    const int32_t idx = z_base | lx;
+                    const uint32_t op = (uint32_t)(voxel_info[idx] & 15u);
+                    if (op >= 15u) {
+                        continue;
+                    }
+                    const int32_t atten = op > 1u ? (int32_t)op : 1;
+                    const uint8_t cur = scratch_light_grid[idx];
+                    int32_t cur_sky = (int32_t)(cur & 15u);
+                    int32_t cur_blk = (int32_t)(cur >> 4u);
+
+                    int32_t max_sky = 0;
+                    int32_t max_blk = 0;
+                    if (y > 0) {
+                        const uint8_t dn = scratch_light_grid[idx - 256];
+                        max_sky = (int32_t)(dn & 15u);
+                        max_blk = (int32_t)(dn >> 4u);
+                    }
+                    if (lx < 15) {
+                        const uint8_t nb = scratch_light_grid[idx + 1];
+                        const int32_t ns = (int32_t)(nb & 15u);
+                        const int32_t nbk = (int32_t)(nb >> 4u);
+                        if (ns > max_sky) max_sky = ns;
+                        if (nbk > max_blk) max_blk = nbk;
+                    }
+                    if (lz < 15) {
+                        const uint8_t nb = scratch_light_grid[idx + 16];
+                        const int32_t ns = (int32_t)(nb & 15u);
+                        const int32_t nbk = (int32_t)(nb >> 4u);
+                        if (ns > max_sky) max_sky = ns;
+                        if (nbk > max_blk) max_blk = nbk;
+                    }
+
+                    const int32_t cand_sky = max_sky - atten;
+                    int32_t updated = 0;
+                    if (cand_sky > cur_sky) {
+                        cur_sky = cand_sky;
+                        updated = 1;
+                    }
+                    if (has_blk) {
+                        const int32_t cand_blk = max_blk - atten;
+                        if (cand_blk > cur_blk) {
+                            cur_blk = cand_blk;
+                            updated = 1;
+                        }
+                    }
+                    if (updated) {
+                        scratch_light_grid[idx] = (uint8_t)((cur_blk << 4) | cur_sky);
+                        changed = 1;
+                    }
+                }
+            }
+        }
+
+        if (!changed) {
+            break;
+        }
+    }
+
+    /* Pass 3: Pack Starlight byte[2048] nibbles + per-section summary flags. */
+    for (int32_t s = 0; s < active_secs; s++) {
+        const int32_t y_base = s << 4;
+        const int32_t out_sec_off = s * 2048;
+        int32_t s_sky_or = 0;
+        int32_t s_sky_and = 15;
+        int32_t s_blk_or = 0;
+        int32_t s_leak = 0;
+
+        for (int32_t ly = 0; ly < 16; ly++) {
+            const uint8_t* row = scratch_light_grid + ((y_base + ly) << 8);
+            uint8_t* sky_out = out_sky_nibbles + out_sec_off + (ly << 7);
+            uint8_t* blk_out = has_blk ? (out_blk_nibbles + out_sec_off + (ly << 7)) : NULL;
+            for (int32_t pair = 0; pair < 128; pair++) {
+                const uint8_t v0 = row[pair << 1];
+                const uint8_t v1 = row[(pair << 1) | 1];
+                const int32_t sky0 = (int32_t)(v0 & 15u);
+                const int32_t sky1 = (int32_t)(v1 & 15u);
+                const int32_t blk0 = (int32_t)(v0 >> 4u);
+                const int32_t blk1 = (int32_t)(v1 >> 4u);
+                sky_out[pair] = (uint8_t)((sky1 << 4) | sky0);
+                if (blk_out != NULL) {
+                    blk_out[pair] = (uint8_t)((blk1 << 4) | blk0);
+                }
+                s_sky_or |= sky0 | sky1;
+                s_sky_and &= sky0 & sky1;
+                s_blk_or |= blk0 | blk1;
+                if (s == 0 && ly == 0 && ((sky0 | sky1 | blk0 | blk1) != 0)) {
+                    s_leak = 1;
+                }
+            }
+        }
+        uint8_t f = 0u;
+        if (s_sky_or == 0) f |= 1u;
+        if (s_sky_and == 15) f |= 2u;
+        if (s_blk_or == 0) f |= 4u;
+        if (s_leak != 0) f |= 8u;
+        out_sec_flags[s] = f;
+    }
+
+    return GL_OK;
+}
+
+static inline uint64_t gl_read_u64_be(const uint8_t* p) {
+    return ((uint64_t)p[0] << 56u)
+        | ((uint64_t)p[1] << 48u)
+        | ((uint64_t)p[2] << 40u)
+        | ((uint64_t)p[3] << 32u)
+        | ((uint64_t)p[4] << 24u)
+        | ((uint64_t)p[5] << 16u)
+        | ((uint64_t)p[6] << 8u)
+        | (uint64_t)p[7];
+}
+
+static inline int32_t gl_lca_emit_run(
+    int32_t start,
+    int32_t end,
+    int32_t ord,
+    const int32_t* curve_to_yzx,
+    const int32_t* chunk_base,
+    int32_t chunk_base_len,
+    int32_t chunk_shift,
+    int32_t chunk_mask,
+    int32_t* out_yzx
+) {
+    if (start < 0 || end < start || end > GOLDLEAF_SECTION_VOXELS) {
+        return GL_ERR_BOUNDS;
+    }
+    if (chunk_base_len == 0) {
+        for (int32_t c = start; c < end; c++) {
+            const int32_t yzx = curve_to_yzx[c];
+            if (yzx < 0 || yzx >= GOLDLEAF_SECTION_VOXELS) {
+                return GL_ERR_BOUNDS;
+            }
+            out_yzx[yzx] = ord;
+        }
+        return GL_OK;
+    }
+    int32_t c = start;
+    while (c < end) {
+        const int32_t chunk_idx = c >> chunk_shift;
+        if (chunk_idx < 0 || chunk_idx >= chunk_base_len) {
+            return GL_ERR_BOUNDS;
+        }
+        const int32_t base = chunk_base[chunk_idx];
+        const int32_t next_chunk = (chunk_idx + 1) << chunk_shift;
+        const int32_t seg_end = end < next_chunk ? end : next_chunk;
+        for (; c < seg_end; c++) {
+            const int32_t h = base | (c & chunk_mask);
+            if (h < 0 || h >= GOLDLEAF_SECTION_VOXELS) {
+                return GL_ERR_BOUNDS;
+            }
+            const int32_t yzx = curve_to_yzx[h];
+            if (yzx < 0 || yzx >= GOLDLEAF_SECTION_VOXELS) {
+                return GL_ERR_BOUNDS;
+            }
+            out_yzx[yzx] = ord;
+        }
+    }
+    return GL_OK;
+}
+
+GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
+    const uint8_t* payload,
+    int32_t payload_len,
+    const int16_t* container_offsets,
+    int32_t container_count,
+    int32_t curve_id,
+    uint64_t octree_mask64,
+    const int32_t* curve_to_yzx,
+    int32_t curve_lut_len,
+    int32_t* out_yzx,
+    int32_t out_len
+) {
+    if (payload == NULL || curve_to_yzx == NULL || out_yzx == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (container_count > 0 && container_offsets == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (payload_len < 0 || container_count < 0 || curve_id < 0 || curve_id > 3
+        || curve_lut_len < GOLDLEAF_SECTION_VOXELS || out_len < GOLDLEAF_SECTION_VOXELS) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    memset(out_yzx, 0, (size_t)GOLDLEAF_SECTION_VOXELS * sizeof(int32_t));
+
+    /* Build compact chunkBase on stack matching LcaModeABlockSection#buildChunkBase. */
+    int32_t chunk_base[64];
+    int32_t chunk_base_len = 0;
+    if (octree_mask64 != ~0ULL && octree_mask64 != 0ULL) {
+        if (curve_id == 1) { /* CURVE_H3 */
+            uint64_t m = octree_mask64;
+            while (m != 0ULL) {
+                const int32_t tz = gl_ctz64(m);
+                chunk_base[chunk_base_len++] = tz << 6;
+                m &= (m - 1ULL);
+            }
+        } else if (curve_id == 0 || curve_id == 2) { /* CURVE_YZX or CURVE_Y_H2 */
+            int32_t s_count = 0;
+            for (int32_t oct_y = 0; oct_y < 4; oct_y++) {
+                if (((octree_mask64 >> (uint32_t)(oct_y << 4)) & 0xFFFFULL) != 0ULL) {
+                    s_count++;
+                }
+            }
+            if (s_count < 4) {
+                for (int32_t oct_y = 0; oct_y < 4; oct_y++) {
+                    if (((octree_mask64 >> (uint32_t)(oct_y << 4)) & 0xFFFFULL) != 0ULL) {
+                        chunk_base[chunk_base_len++] = oct_y << 10;
+                    }
+                }
+            }
+        }
+    }
+
+    const int32_t chunk_shift = (curve_id == 1) ? 6 : 10;
+    const int32_t chunk_mask = (1 << chunk_shift) - 1;
+
+    for (int32_t i = 0; i < container_count; i++) {
+        const int32_t ord = i + 1;
+        int32_t pos = (int32_t)((uint16_t)container_offsets[i] & 0x7FFFu);
+        if (pos + 2 > payload_len) {
+            return GL_ERR_BOUNDS;
+        }
+        const int32_t word16 = ((int32_t)payload[pos] << 8) | (int32_t)payload[pos + 1];
+        pos += 2;
+        const int32_t tag = (word16 >> 14) & 3;
+        const int32_t count_or_idx = word16 & 0x3FFF;
+
+        if (tag == 0) { /* TAG_SINGLETON */
+            const int32_t sub_tag = (count_or_idx >> 12) & 3;
+            const int32_t idx12 = count_or_idx & 0x0FFF;
+            if (sub_tag == 0) {
+                int32_t h = idx12;
+                if (chunk_base_len > 0) {
+                    const int32_t ci = idx12 >> chunk_shift;
+                    if (ci < 0 || ci >= chunk_base_len) return GL_ERR_BOUNDS;
+                    h = chunk_base[ci] | (idx12 & chunk_mask);
+                }
+                if (h < 0 || h >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                const int32_t yzx = curve_to_yzx[h];
+                if (yzx < 0 || yzx >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                out_yzx[yzx] = ord;
+            } else if (sub_tag == 1 || sub_tag == 2) {
+                int32_t run_len;
+                if (sub_tag == 1) {
+                    if (pos >= payload_len) return GL_ERR_BOUNDS;
+                    run_len = (int32_t)payload[pos++] + 2;
+                } else {
+                    if (pos + 2 > payload_len) return GL_ERR_BOUNDS;
+                    run_len = (((int32_t)payload[pos] << 8) | (int32_t)payload[pos + 1]) + 2;
+                }
+                const int32_t rc = gl_lca_emit_run(
+                    idx12, idx12 + run_len, ord, curve_to_yzx,
+                    chunk_base, chunk_base_len, chunk_shift, chunk_mask, out_yzx);
+                if (rc != GL_OK) return rc;
+            } else {
+                if (pos + 2 > payload_len) return GL_ERR_BOUNDS;
+                const int32_t lens = (int32_t)payload[pos++];
+                const int32_t run_len0 = (lens >> 4) + 1;
+                const int32_t run_len1 = (lens & 0x0F) + 1;
+                int32_t adj_gap = (int32_t)payload[pos++];
+                if (adj_gap >= 240) {
+                    if (pos >= payload_len) return GL_ERR_BOUNDS;
+                    adj_gap = ((adj_gap & 0x0F) << 8) | (int32_t)payload[pos++];
+                }
+                const int32_t end0 = idx12 + run_len0;
+                int32_t rc = gl_lca_emit_run(
+                    idx12, end0, ord, curve_to_yzx,
+                    chunk_base, chunk_base_len, chunk_shift, chunk_mask, out_yzx);
+                if (rc != GL_OK) return rc;
+                const int32_t start1 = end0 + 1 + adj_gap;
+                rc = gl_lca_emit_run(
+                    start1, start1 + run_len1, ord, curve_to_yzx,
+                    chunk_base, chunk_base_len, chunk_shift, chunk_mask, out_yzx);
+                if (rc != GL_OK) return rc;
+            }
+        } else if (tag == 3) { /* TAG_BITMAP */
+            if (count_or_idx == 512 || (count_or_idx & 0x1000) != 0) {
+                const int32_t byte_len = (count_or_idx == 512) ? 512 : (count_or_idx & 0x0FFF);
+                const int32_t word_count = byte_len >> 3;
+                if (pos + word_count * 8 > payload_len) return GL_ERR_BOUNDS;
+                for (int32_t w = 0; w < word_count; w++) {
+                    uint64_t bits64 = gl_read_u64_be(payload + pos);
+                    pos += 8;
+                    if (bits64 == 0ULL) continue;
+                    const int32_t base_c = w << 6;
+                    int32_t base_h = base_c;
+                    if (chunk_base_len > 0) {
+                        const int32_t ci = base_c >> chunk_shift;
+                        if (ci < 0 || ci >= chunk_base_len) return GL_ERR_BOUNDS;
+                        base_h = chunk_base[ci] | (base_c & chunk_mask);
+                    }
+                    while (bits64 != 0ULL) {
+                        const int32_t bit = gl_ctz64(bits64);
+                        bits64 &= (bits64 - 1ULL);
+                        const int32_t h = base_h + bit;
+                        if (h < 0 || h >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                        const int32_t yzx = curve_to_yzx[h];
+                        if (yzx < 0 || yzx >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                        out_yzx[yzx] = ord;
+                    }
+                }
+            } else {
+                if (pos + 8 > payload_len) return GL_ERR_BOUNDS;
+                uint64_t word_mask64 = gl_read_u64_be(payload + pos);
+                pos += 8;
+                while (word_mask64 != 0ULL) {
+                    const int32_t w = gl_ctz64(word_mask64);
+                    word_mask64 &= (word_mask64 - 1ULL);
+                    if (pos + 8 > payload_len) return GL_ERR_BOUNDS;
+                    uint64_t bits64 = gl_read_u64_be(payload + pos);
+                    pos += 8;
+                    const int32_t base_c = w << 6;
+                    int32_t base_h = base_c;
+                    if (chunk_base_len > 0) {
+                        const int32_t ci = base_c >> chunk_shift;
+                        if (ci < 0 || ci >= chunk_base_len) return GL_ERR_BOUNDS;
+                        base_h = chunk_base[ci] | (base_c & chunk_mask);
+                    }
+                    while (bits64 != 0ULL) {
+                        const int32_t bit = gl_ctz64(bits64);
+                        bits64 &= (bits64 - 1ULL);
+                        const int32_t h = base_h + bit;
+                        if (h < 0 || h >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                        const int32_t yzx = curve_to_yzx[h];
+                        if (yzx < 0 || yzx >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                        out_yzx[yzx] = ord;
+                    }
+                }
+            }
+        } else if (tag == 2) { /* TAG_DELTA_ARRAY */
+            int32_t cursor = 0;
+            for (int32_t r = 0; r < count_or_idx; r++) {
+                if (pos >= payload_len) return GL_ERR_BOUNDS;
+                int32_t adj_gap = (int32_t)payload[pos++];
+                if (adj_gap >= 240) {
+                    if (pos >= payload_len) return GL_ERR_BOUNDS;
+                    adj_gap = ((adj_gap & 0x0F) << 8) | (int32_t)payload[pos++];
+                }
+                cursor += (r == 0) ? adj_gap : (adj_gap + 1);
+                const int32_t c = cursor++;
+                int32_t h = c;
+                if (chunk_base_len > 0) {
+                    const int32_t ci = c >> chunk_shift;
+                    if (ci < 0 || ci >= chunk_base_len) return GL_ERR_BOUNDS;
+                    h = chunk_base[ci] | (c & chunk_mask);
+                }
+                if (h < 0 || h >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                const int32_t yzx = curve_to_yzx[h];
+                if (yzx < 0 || yzx >= GOLDLEAF_SECTION_VOXELS) return GL_ERR_BOUNDS;
+                out_yzx[yzx] = ord;
+            }
+        } else { /* TAG_DELTA_RUN (1) */
+            const int32_t sub_mode = (count_or_idx >> 12) & 3;
+            const int32_t run_count = count_or_idx & 0x0FFF;
+            const int32_t l_bits = 4 - sub_mode;
+            const int32_t g_max = (1 << (4 + sub_mode)) - 1;
+            const int32_t l_max = (1 << l_bits) - 1;
+            int32_t cursor = 0;
+            for (int32_t r = 0; r < run_count; r++) {
+                if (pos >= payload_len) return GL_ERR_BOUNDS;
+                const int32_t tok = (int32_t)payload[pos++];
+                int32_t adj_gap = (tok >> l_bits) & g_max;
+                int32_t len_m1 = tok & l_max;
+                if (adj_gap == g_max) {
+                    if (pos >= payload_len) return GL_ERR_BOUNDS;
+                    const int32_t b0 = (int32_t)payload[pos++];
+                    if (b0 < 240) {
+                        adj_gap += b0;
+                    } else {
+                        if (pos >= payload_len) return GL_ERR_BOUNDS;
+                        adj_gap += ((b0 & 0x0F) << 8) | (int32_t)payload[pos++];
+                    }
+                }
+                if (len_m1 == l_max) {
+                    int32_t extra = 0;
+                    int32_t shift = 0;
+                    for (;;) {
+                        if (pos >= payload_len || shift >= 28) return GL_ERR_BOUNDS;
+                        const uint8_t b = payload[pos++];
+                        extra |= ((int32_t)(b & 0x7Fu)) << shift;
+                        if ((b & 0x80u) == 0u) break;
+                        shift += 7;
+                    }
+                    len_m1 += extra;
+                }
+                cursor += (r == 0) ? adj_gap : (adj_gap + 1);
+                const int32_t run_end = cursor + len_m1 + 1;
+                const int32_t rc = gl_lca_emit_run(
+                    cursor, run_end, ord, curve_to_yzx,
+                    chunk_base, chunk_base_len, chunk_shift, chunk_mask, out_yzx);
+                if (rc != GL_OK) return rc;
+                cursor = run_end;
+            }
+        }
+    }
+
+    return GL_OK;
+}
+
+static inline float gl_fabsf_inline(const float v) {
+    return v < 0.0f ? -v : v;
+}
+
+static inline int32_t gl_floor_i32_inline(const float v) {
+    const int32_t iv = (int32_t)v;
+    return v < (float)iv ? (iv - 1) : iv;
+}
+
+typedef struct {
+    float pos_x;
+    float pos_y;
+    float pos_z;
+    float half_w;
+    float half_y;
+    float half_z;
+    float track_d2;
+    uint32_t flags;
+} GlEntityIn32;
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+    float pad;
+} GlPlayerIn16;
+
+typedef struct {
+    float push_dx;
+    float push_dz;
+    int32_t cram_count;
+    int32_t np_idx;
+    float np_d2;
+    uint32_t pad;
+    uint64_t beh_mask;
+} GlEntityOut32;
+
+#if defined(_MSC_VER)
+static __declspec(thread) int32_t g_entity_cell_next[65536];
+#else
+static _Thread_local int32_t g_entity_cell_next[65536];
+#endif
+
+GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
+    const uint8_t* in_buf,
+    uint8_t* out_buf,
+    int32_t cap,
+    int32_t n_entities,
+    int32_t n_players,
+    int32_t n_archetypes,
+    int32_t mode_flags
+) {
+    if (in_buf == NULL || out_buf == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (cap <= 0 || cap > 65536 || (cap & 63) != 0 || n_entities < 0 || n_entities > cap
+        || n_players < 0 || n_players > GL_ENTITY_SLAB_MAX_PLAYERS
+        || n_archetypes < 0 || n_archetypes > GL_ENTITY_SLAB_MAX_ARCHETYPES) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    const GlEntityIn32* in_ent = (const GlEntityIn32*)in_buf;
+    const size_t off_pl = (((size_t)n_entities * sizeof(GlEntityIn32)) + 63u) & ~63u;
+    const GlPlayerIn16* pl = (const GlPlayerIn16*)(in_buf + off_pl);
+
+    const int do_k1 = (mode_flags & GL_ENTITY_MODE_K1) != 0;
+    const int do_k2 = (mode_flags & GL_ENTITY_MODE_K2) != 0;
+    const int do_k3 = (mode_flags & GL_ENTITY_MODE_K3) != 0;
+    const int region_has_oversized = (mode_flags & GL_ENTITY_MODE_REGION_HAS_OVERSIZED) != 0;
+    int32_t max_collisions = (mode_flags >> 16) & 0xFF;
+    if (max_collisions <= 0) {
+        max_collisions = 8;
+    }
+
+    const uint64_t* mem_p0 = NULL;
+    const uint64_t* mem_p1 = NULL;
+    const uint64_t* beh_cand = NULL;
+    const uint64_t* req_p0 = NULL;
+    const uint64_t* req_p1 = NULL;
+    const uint64_t* req_a0 = NULL;
+    const uint64_t* req_a1 = NULL;
+    if (do_k1 && n_archetypes > 0) {
+        const size_t off_k1 = (off_pl + (size_t)GL_ENTITY_SLAB_MAX_PLAYERS * sizeof(GlPlayerIn16) + 63u) & ~63u;
+        const size_t off_m0 = off_k1;
+        const size_t off_m1 = off_m0 + (size_t)n_entities * 8u;
+        const size_t off_bc = off_m1 + (size_t)n_entities * 8u;
+        const size_t off_rp0 = (off_bc + (size_t)n_entities * 8u + 63u) & ~63u;
+        const size_t rules_bytes = (size_t)n_archetypes * (size_t)GL_ENTITY_SLAB_MAX_BEHAVIORS * 8u;
+        mem_p0 = (const uint64_t*)(in_buf + off_m0);
+        mem_p1 = (const uint64_t*)(in_buf + off_m1);
+        beh_cand = (const uint64_t*)(in_buf + off_bc);
+        req_p0 = (const uint64_t*)(in_buf + off_rp0);
+        req_p1 = (const uint64_t*)(in_buf + off_rp0 + rules_bytes);
+        req_a0 = (const uint64_t*)(in_buf + off_rp0 + rules_bytes * 2u);
+        req_a1 = (const uint64_t*)(in_buf + off_rp0 + rules_bytes * 3u);
+    }
+
+    GlEntityOut32* out_ent = (GlEntityOut32*)out_buf;
+
+    int32_t cell_head[GL_ENTITY_SLAB_CELL_BUCKETS];
+    int32_t* cell_next = NULL;
+    if (do_k2 && !region_has_oversized && n_entities > 0) {
+        for (int32_t h = 0; h < GL_ENTITY_SLAB_CELL_BUCKETS; h++) {
+            cell_head[h] = -1;
+        }
+        cell_next = g_entity_cell_next;
+        for (int32_t i = 0; i < n_entities; i++) {
+            const uint32_t f = in_ent[i].flags;
+            if ((f & GL_ENTITY_FLAG_PUSHABLE) != 0u && (f & GL_ENTITY_FLAG_OVERSIZED) == 0u) {
+                const int32_t cx = gl_floor_i32_inline(in_ent[i].pos_x * 0.25f);
+                const int32_t cz = gl_floor_i32_inline(in_ent[i].pos_z * 0.25f);
+                const uint32_t h = (((uint32_t)cx * 73856093u) ^ ((uint32_t)cz * 19349663u))
+                    & (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
+                cell_next[i] = cell_head[h];
+                cell_head[h] = i;
+            } else {
+                cell_next[i] = -1;
+            }
+        }
+    }
+
+    for (int32_t i = 0; i < n_entities; i++) {
+        const GlEntityIn32 ei = in_ent[i];
+        const uint32_t f = ei.flags;
+        GlEntityOut32 o;
+        o.push_dx = 0.0f;
+        o.push_dz = 0.0f;
+        o.cram_count = -1;
+        o.np_idx = -1;
+        o.np_d2 = 3.402823466e+38f;
+        o.pad = 0u;
+        o.beh_mask = 0ULL;
+
+        /* K1: Exact Brain 128-bit precondition gate */
+        if (do_k1 && n_archetypes > 0 && (f & GL_ENTITY_FLAG_HAS_BRAIN) != 0u) {
+            const uint32_t arch = (f >> 8u) & 63u;
+            uint64_t cand = beh_cand[i];
+            if (arch < (uint32_t)n_archetypes && cand != 0ULL) {
+                const uint64_t p0 = mem_p0[i];
+                const uint64_t p1 = mem_p1[i];
+                const size_t base = (size_t)arch * (size_t)GL_ENTITY_SLAB_MAX_BEHAVIORS;
+                uint64_t active = 0ULL;
+                while (cand != 0ULL) {
+                    const int32_t b = gl_ctz64(cand);
+                    cand &= (cand - 1ULL);
+                    const size_t idx = base + (size_t)b;
+                    const uint64_t rp0 = req_p0[idx];
+                    const uint64_t rp1 = req_p1[idx];
+                    const uint64_t ra0 = req_a0[idx];
+                    const uint64_t ra1 = req_a1[idx];
+                    if (((p0 & rp0) == rp0) && ((p1 & rp1) == rp1)
+                        && ((p0 & ra0) == 0ULL) && ((p1 & ra1) == 0ULL)) {
+                        active |= (1ULL << (uint32_t)b);
+                    }
+                }
+                o.beh_mask = active;
+            }
+        }
+
+        /* K2: Exact vanilla 3D AABB push repulsion + cramming count */
+        if (do_k2 && (f & GL_ENTITY_FLAG_SIMPLE_PUSHABLE) != 0u) {
+            if (!region_has_oversized && (f & GL_ENTITY_FLAG_OVERSIZED) == 0u && cell_next != NULL) {
+                int32_t cram = 0;
+                int32_t pushed = 0;
+                float pdx = 0.0f;
+                float pdz = 0.0f;
+                int fallback = 0;
+                const int32_t cx = gl_floor_i32_inline(ei.pos_x * 0.25f);
+                const int32_t cz = gl_floor_i32_inline(ei.pos_z * 0.25f);
+                for (int32_t dz = -1; dz <= 1 && !fallback; dz++) {
+                    for (int32_t dx = -1; dx <= 1 && !fallback; dx++) {
+                        const uint32_t h = (((uint32_t)(cx + dx) * 73856093u)
+                            ^ ((uint32_t)(cz + dz) * 19349663u)) & (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
+                        int32_t j = cell_head[h];
+                        int32_t guard = 0;
+                        while (j >= 0 && guard < 256) {
+                            if (j != i) {
+                                const GlEntityIn32 ej = in_ent[j];
+                                if ((ej.flags & GL_ENTITY_FLAG_PUSHABLE) != 0u) {
+                                    if (gl_fabsf_inline(ei.pos_x - ej.pos_x) < (ei.half_w + ej.half_w)
+                                        && gl_fabsf_inline(ei.pos_z - ej.pos_z) < (ei.half_z + ej.half_z)
+                                        && gl_fabsf_inline(ei.pos_y - ej.pos_y) < (ei.half_y + ej.half_y)) {
+                                        if ((ej.flags & GL_ENTITY_FLAG_SIMPLE_PUSHABLE) == 0u) {
+                                            fallback = 1;
+                                            break;
+                                        }
+                                        cram++;
+                                        if (pushed < max_collisions) {
+                                            float xa = ei.pos_x - ej.pos_x;
+                                            float za = ei.pos_z - ej.pos_z;
+                                            const float ax = gl_fabsf_inline(xa);
+                                            const float az = gl_fabsf_inline(za);
+                                            float dd = ax > az ? ax : az;
+                                            if (dd >= 0.01f) {
+                                                dd = sqrtf(dd);
+                                                xa /= dd;
+                                                za /= dd;
+                                                float pw = 1.0f / dd;
+                                                if (pw > 1.0f) {
+                                                    pw = 1.0f;
+                                                }
+                                                xa *= pw * 0.10f;
+                                                za *= pw * 0.10f;
+                                                pdx += xa;
+                                                pdz += za;
+                                            }
+                                            pushed++;
+                                        }
+                                    }
+                                }
+                            }
+                            j = cell_next[j];
+                            guard++;
+                        }
+                        if (j >= 0) {
+                            fallback = 1;
+                        }
+                    }
+                }
+                if (!fallback) {
+                    o.push_dx = pdx;
+                    o.push_dz = pdz;
+                    o.cram_count = cram;
+                }
+            }
+        }
+
+        /* K3: Exact N x P nearest-player 3D squared distance */
+        if (do_k3) {
+            int32_t best_p = -1;
+            float best_d2 = 3.402823466e+38f;
+            for (int32_t p = 0; p < n_players; p++) {
+                const float dx = ei.pos_x - pl[p].x;
+                const float dy = ei.pos_y - pl[p].y;
+                const float dz = ei.pos_z - pl[p].z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_p = p;
+                }
+            }
+            o.np_idx = best_p;
+            o.np_d2 = best_d2;
+        }
+
+        out_ent[i] = o;
+    }
+
+    return GL_OK;
+}
+
+GL_EXPORT int32_t gl_entity_k4_mlp_eval_batch(
+    const int8_t* x_in,
+    const int8_t* w1,
+    const int32_t* b1,
+    const int8_t* w2,
+    const int32_t* b2,
+    const int8_t* w3,
+    const int32_t* b3,
+    int32_t* out_logits,
+    int32_t* out_packed,
+    int32_t n,
+    int32_t d_in,
+    int32_t h1,
+    int32_t h2,
+    int32_t d_out,
+    int32_t m1,
+    int32_t sh1,
+    int32_t m2,
+    int32_t sh2
+) {
+    if (n == 0) {
+        return GL_OK;
+    }
+    if (x_in == NULL || w1 == NULL || b1 == NULL || w2 == NULL || b2 == NULL || w3 == NULL || b3 == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (out_logits == NULL && out_packed == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (n < 0 || d_in <= 0 || d_in > 128 || h1 <= 0 || h1 > 128 || h2 <= 0 || h2 > 128
+        || d_out < 11 || d_out > 64 || sh1 < 0 || sh1 > 31 || sh2 < 0 || sh2 > 31 || m1 < 0 || m2 < 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    int32_t a1[128];
+    int32_t a2[128];
+    int32_t logits[64];
+
+    for (int32_t i = 0; i < n; i++) {
+        const int8_t* xi = x_in + (size_t)i * (size_t)d_in;
+        for (int32_t o = 0; o < h1; o++) {
+            int32_t acc = b1[o];
+            const int8_t* wo = w1 + (size_t)o * (size_t)d_in;
+            for (int32_t k = 0; k < d_in; k++) {
+                acc += (int32_t)xi[k] * (int32_t)wo[k];
+            }
+            if (acc < 0) {
+                acc = 0;
+            }
+            const int64_t sc = ((int64_t)acc * (int64_t)m1) >> (uint32_t)sh1;
+            a1[o] = sc > 127 ? 127 : (int32_t)sc;
+        }
+        for (int32_t o = 0; o < h2; o++) {
+            int32_t acc = b2[o];
+            const int8_t* wo = w2 + (size_t)o * (size_t)h1;
+            for (int32_t k = 0; k < h1; k++) {
+                acc += a1[k] * (int32_t)wo[k];
+            }
+            if (acc < 0) {
+                acc = 0;
+            }
+            const int64_t sc = ((int64_t)acc * (int64_t)m2) >> (uint32_t)sh2;
+            a2[o] = sc > 127 ? 127 : (int32_t)sc;
+        }
+        int32_t* dst = (out_logits != NULL) ? (out_logits + (size_t)i * (size_t)d_out) : logits;
+        for (int32_t o = 0; o < d_out; o++) {
+            int32_t acc = b3[o];
+            const int8_t* wo = w3 + (size_t)o * (size_t)h2;
+            for (int32_t k = 0; k < h2; k++) {
+                acc += a2[k] * (int32_t)wo[k];
+            }
+            dst[o] = acc;
+        }
+        if (out_packed != NULL) {
+            int32_t best_a = 0;
+            int32_t second_a = 4;
+            int32_t best_v = dst[0];
+            int32_t second_v = INT32_MIN;
+            for (int32_t a = 1; a < 9; a++) {
+                const int32_t v = dst[a];
+                if (v > best_v) {
+                    second_v = best_v;
+                    second_a = best_a;
+                    best_v = v;
+                    best_a = a;
+                } else if (v > second_v) {
+                    second_v = v;
+                    second_a = a;
+                }
+            }
+            const int32_t jump_bit = dst[9] > 0 ? 1 : 0;
+            const int32_t reach_bit = dst[10] > 0 ? 1 : 0;
+            out_packed[i] = (best_a & 0xF) | (jump_bit << 4) | (reach_bit << 5) | ((second_a & 0xF) << 8);
+        }
+    }
+    return GL_OK;
+}
+
+typedef struct {
+    double cur_x;
+    double cur_y;
+    double cur_z;
+    double base_x;
+    double base_y;
+    double base_z;
+    float y_rot;
+    float x_rot;
+    float y_head_rot;
+    int8_t last_y_rot;
+    int8_t last_x_rot;
+    int8_t last_y_head_rot;
+    uint8_t pad;
+} GlTrackerEntity64;
+
+_Static_assert(sizeof(GlTrackerEntity64) == 64, "GlTrackerEntity64 must be 64 bytes");
+
+static inline int8_t gl_pack_degrees(float angle) {
+    const float scaled = (angle * 256.0f) / 360.0f;
+    const int32_t i = (int32_t)scaled;
+    const int32_t fl = (scaled < (float)i) ? (i - 1) : i;
+    return (int8_t)(fl & 0xFF);
+}
+
+GL_EXPORT int32_t gl_entity_tracker_eval_batch(
+    const uint8_t* in_records64,
+    uint8_t* out_flags,
+    int32_t count
+) {
+    if (count == 0) {
+        return GL_OK;
+    }
+    if (in_records64 == NULL || out_flags == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (count < 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+    const GlTrackerEntity64* recs = (const GlTrackerEntity64*)in_records64;
+    for (int32_t i = 0; i < count; i++) {
+        const GlTrackerEntity64 r = recs[i];
+        const double dx = r.cur_x - r.base_x;
+        const double dy = r.cur_y - r.base_y;
+        const double dz = r.cur_z - r.base_z;
+        uint8_t flags = 0u;
+        if (dx * dx + dy * dy + dz * dz >= 7.62939453125E-6) {
+            flags |= 1u;
+        }
+        const int32_t yr = (int32_t)gl_pack_degrees(r.y_rot);
+        const int32_t xr = (int32_t)gl_pack_degrees(r.x_rot);
+        int32_t dyr = yr - (int32_t)r.last_y_rot;
+        if (dyr < 0) dyr = -dyr;
+        int32_t dxr = xr - (int32_t)r.last_x_rot;
+        if (dxr < 0) dxr = -dxr;
+        if (dyr >= 1 || dxr >= 1) {
+            flags |= 2u;
+        }
+        const int32_t hr = (int32_t)gl_pack_degrees(r.y_head_rot);
+        int32_t dhr = hr - (int32_t)r.last_y_head_rot;
+        if (dhr < 0) dhr = -dhr;
+        if (dhr >= 1) {
+            flags |= 4u;
+        }
+        out_flags[i] = flags;
+    }
+    return GL_OK;
+}

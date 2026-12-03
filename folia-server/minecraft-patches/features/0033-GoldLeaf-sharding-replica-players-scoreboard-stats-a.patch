@@ -1,0 +1,1390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 16:00:55 -0600
+Subject: [PATCH] GoldLeaf: sharding replica players,
+ scoreboard/stats/advancements sync, and Quicksilver chunk ref hooks
+
+Co-authored-by: Junie <junie@jetbrains.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java
+index aa53138b3670a8337b639472a6ab5ce46702ff76..4af2fe752e947e5e5597b646faf362a5888652b7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java
+@@ -70,7 +70,7 @@ public final class ServerEntityLookup extends EntityLookup {
+     protected void entitySectionChangeCallback(final Entity entity,
+                                                final int oldSectionX, final int oldSectionY, final int oldSectionZ,
+                                                final int newSectionX, final int newSectionY, final int newSectionZ) {
+-        if (entity instanceof ServerPlayer player) {
++        if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+             ((ChunkSystemServerLevel)this.serverWorld).moonrise$getNearbyPlayers().tickPlayer(player);
+         }
+         if (entity instanceof ThrownEnderpearl enderpearl && (oldSectionX != newSectionX || oldSectionZ != newSectionZ)) {
+@@ -87,7 +87,7 @@ public final class ServerEntityLookup extends EntityLookup {
+     @Override
+     protected void addEntityCallback(final Entity entity) {
+         this.world.getCurrentWorldData().addEntity(entity); // Folia - region threading
+-        if (entity instanceof ServerPlayer player) {
++        if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+             ((ChunkSystemServerLevel)this.serverWorld).moonrise$getNearbyPlayers().addPlayer(player);
+         }
+         if (entity instanceof ThrownEnderpearl enderpearl) {
+@@ -98,7 +98,7 @@ public final class ServerEntityLookup extends EntityLookup {
+ 
+     @Override
+     protected void removeEntityCallback(final Entity entity) {
+-        if (entity instanceof ServerPlayer player) {
++        if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+             ((ChunkSystemServerLevel)this.serverWorld).moonrise$getNearbyPlayers().removePlayer(player);
+         }
+         if (entity instanceof ThrownEnderpearl enderpearl) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 59939f39ad37d32202a3b8bb782833b622034dfa..39b6344922dae7f339840b1d9a196e515150e90c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -574,6 +574,12 @@ public final class RegionizedPlayerChunkLoader {
+             // Note: drop isAlive() check so that chunks properly unload client-side when the player dies
+             ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                 .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$removeReceivedChunk(this.player);
++            dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                this.player.getUUID(),
++                this.world.dimension().identifier().toString(),
++                chunkX,
++                chunkZ
++            );
+             this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
+             // Paper start - PlayerChunkUnloadEvent
+             if (io.papermc.paper.event.packet.PlayerChunkUnloadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+index 5ab990f6b780e65978c850f69937bca1f5152df4..9cb3e2b5a1b26461af680163e3b640104c541752 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+@@ -350,7 +350,10 @@ public final class ChunkTaskScheduler {
+                                      final Consumer<LevelChunk> onComplete) {
+         final int radius = toStatus.ordinal() - 1; // 0 -> BORDER, 1 -> TICKING, 2 -> ENTITY_TICKING
+ 
+-        if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ, Math.max(0, radius))) {
++        final boolean onTargetTickThread = TickThread.isTickThreadFor(this.world, chunkX, chunkZ, Math.max(0, radius))
++            || (io.papermc.paper.threadedregions.spi.RegionShardFence.get() != null
++                && TickThread.isTickThreadFor(this.world, chunkX, chunkZ));
++        if (!onTargetTickThread) {
+             this.scheduleChunkTask(chunkX, chunkZ, () -> {
+                 ChunkTaskScheduler.this.scheduleTickingState(chunkX, chunkZ, toStatus, addTicket, priority, onComplete);
+             }, priority);
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 84804f398cf8d8f1bbaee3e7a029f03e9c8e285b..49df9374b68f82479f7a45a7ebaa2b5e34c1a2c3 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -165,9 +165,19 @@ public final class RegionizedWorldData {
+             for (final ChunkHolder chunkHolder : from.chunkHoldersToBroadcast) {
+                 into.chunkHoldersToBroadcast.add(chunkHolder);
+             }
+-            // Paper start - migrate pending mid-tick read-only queries on region merge
++            // Paper start - migrate pending mid-tick read-only queries and dirty-voxel halo buffer on region merge
+             from.midTickReadDrain.migrateAllTo(into.midTickReadDrain);
+-            // Paper end - migrate pending mid-tick read-only queries on region merge
++            if (from.dirtyVoxelCount > 0) {
++                for (int i = 0, len = from.dirtyVoxelCount; i < len; i++) {
++                    into.appendDirtyVoxelHaloRaw(
++                        from.dirtyVoxelChunkKeys[i],
++                        from.dirtyVoxelSectionYs[i],
++                        from.dirtyVoxelPackedCells[i]
++                    );
++                }
++                from.dirtyVoxelCount = 0;
++            }
++            // Paper end - migrate pending mid-tick read-only queries and dirty-voxel halo buffer on region merge
+         }
+ 
+         @Override
+@@ -338,7 +348,7 @@ public final class RegionizedWorldData {
+                     into.chunkHoldersToBroadcast.add(chunkHolder);
+                 }
+             }
+-            // Paper start - migrate chunk-pinned mid-tick read-only queries on region split
++            // Paper start - migrate chunk-pinned mid-tick read-only queries and dirty-voxel halo buffer on region split
+             from.midTickReadDrain.migrateSplit(entry -> {
+                 if (!entry.hasChunkCoords()) {
+                     return null;
+@@ -348,7 +358,21 @@ public final class RegionizedWorldData {
+                 );
+                 return into != null ? into.midTickReadDrain : null;
+             });
+-            // Paper end - migrate chunk-pinned mid-tick read-only queries on region split
++            if (from.dirtyVoxelCount > 0) {
++                for (int i = 0, len = from.dirtyVoxelCount; i < len; i++) {
++                    final long chunkKey = from.dirtyVoxelChunkKeys[i];
++                    final int chunkX = CoordinateUtils.getChunkX(chunkKey);
++                    final int chunkZ = CoordinateUtils.getChunkZ(chunkKey);
++                    final RegionizedWorldData into = regionToData.get(
++                        CoordinateUtils.getChunkKey(chunkX >> chunkToRegionShift, chunkZ >> chunkToRegionShift)
++                    );
++                    if (into != null) {
++                        into.appendDirtyVoxelHaloRaw(chunkKey, from.dirtyVoxelSectionYs[i], from.dirtyVoxelPackedCells[i]);
++                    }
++                }
++                from.dirtyVoxelCount = 0;
++            }
++            // Paper end - migrate chunk-pinned mid-tick read-only queries and dirty-voxel halo buffer on region split
+         }
+     };
+ 
+@@ -808,7 +832,7 @@ public final class RegionizedWorldData {
+             throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
+         }
+         if (this.allEntities.add(entity)) {
+-            if (entity instanceof ServerPlayer player) {
++            if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+                 this.localPlayers.add(player);
+                 player.getBukkitEntity().updateRegion(this);
+             }
+@@ -833,6 +857,27 @@ public final class RegionizedWorldData {
+         }
+     }
+ 
++    // GoldLeaf start - Cross-shard resident replica promote/demote in RegionizedWorldData
++    public void promoteReplicaPlayer(final ServerPlayer player) {
++        if (!TickThread.isTickThreadFor(player)) {
++            throw new IllegalArgumentException("Entity " + player + " is not under this region's control");
++        }
++        if (!this.localPlayers.contains(player)) {
++            this.localPlayers.add(player);
++        }
++        player.getBukkitEntity().updateRegion(this);
++        this.nearbyPlayers.addPlayer(player);
++    }
++
++    public void demotePlayerToReplica(final ServerPlayer player) {
++        if (!TickThread.isTickThreadFor(player)) {
++            throw new IllegalArgumentException("Entity " + player + " is not under this region's control");
++        }
++        this.localPlayers.remove(player);
++        this.nearbyPlayers.removePlayer(player);
++    }
++    // GoldLeaf end - Cross-shard resident replica promote/demote in RegionizedWorldData
++
+     public void addNavigatingMob(final Mob mob) {
+         if (!TickThread.isTickThreadFor(mob)) {
+             throw new IllegalArgumentException("Entity " + mob + " is not under this region's control");
+@@ -989,6 +1034,10 @@ public final class RegionizedWorldData {
+         }
+         final int packed = io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink.packDirtyVoxel(localPos12, runtimeStateId);
+         sink.recordDirtyVoxel(this.world, chunkX, chunkZ, sectionY, packed);
++        this.appendDirtyVoxelHaloRaw(CoordinateUtils.getChunkKey(chunkX, chunkZ), sectionY, packed);
++    }
++
++    private void appendDirtyVoxelHaloRaw(final long chunkKey, final int sectionY, final int packedCell) {
+         if (this.dirtyVoxelPackedCells == null) {
+             this.dirtyVoxelChunkKeys = new long[64];
+             this.dirtyVoxelSectionYs = new int[64];
+@@ -1000,9 +1049,9 @@ public final class RegionizedWorldData {
+             this.dirtyVoxelPackedCells = Arrays.copyOf(this.dirtyVoxelPackedCells, nextCap);
+         }
+         final int idx = this.dirtyVoxelCount++;
+-        this.dirtyVoxelChunkKeys[idx] = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        this.dirtyVoxelChunkKeys[idx] = chunkKey;
+         this.dirtyVoxelSectionYs[idx] = sectionY;
+-        this.dirtyVoxelPackedCells[idx] = packed;
++        this.dirtyVoxelPackedCells[idx] = packedCell;
+     }
+ 
+     public void flushDirtyVoxelHalo(final long regionId) {
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 23af90ddb9b0ab20b24b0ae2db34b9f688b37489..77552a1deff259339d1e83cf646b6d8b1faa25d8 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -293,6 +293,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             ThreadedRegionSection<R, S> section = this.sections.get(sectionKey);
+ 
+             List<ThreadedRegionSection<R, S>> newSections = new ArrayList<>();
++            ReferenceOpenHashSet<ThreadedRegion<R, S>> nearbyRegions = null;
+ 
+             if (section == null) {
+                 // no section at all
+@@ -301,13 +302,17 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                 newSections.add(section);
+             } else {
+                 section.addChunk(chunkX, chunkZ);
++                final ThreadedRegion<R, S> existingRegion = section.getRegionPlain();
++                if (existingRegion != null) {
++                    nearbyRegions = new ReferenceOpenHashSet<>(4);
++                    nearbyRegions.add(existingRegion);
++                }
+             }
+             // due to the fast check from above, we know the section is empty whether we needed to create it or not
+ 
+             // enforce the adjacency invariant by creating / updating neighbour sections
+             final int createRadius = this.emptySectionCreateRadius;
+             final int searchRadius = createRadius + this.regionSectionMergeRadius;
+-            ReferenceOpenHashSet<ThreadedRegion<R, S>> nearbyRegions = null;
+             final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence = io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+             for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
+                 for (int dz = -searchRadius; dz <= searchRadius; ++dz) {
+@@ -351,8 +356,8 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                 }
+             }
+ 
+-            if (newSections.isEmpty()) {
+-                // if we didn't add any sections, then we don't need to merge any regions or create a region
++            if (newSections.isEmpty() && (nearbyRegions == null || nearbyRegions.size() <= 1)) {
++                // if we didn't add any sections and only touch at most one region, no merge or create is needed
+                 return;
+             }
+ 
+@@ -426,8 +431,8 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                     }
+                 }
+ 
+-                // need to set alive if we created it and there are no pending merges
+-                regionOfInterestAlive = firstUnlockedRegion == null && regionOfInterest.mergeIntoLater.isEmpty() && regionOfInterest.expectingMergeFrom.isEmpty();
++                // need to set alive if it is transient and has no pending merges
++                regionOfInterestAlive = regionOfInterest.state == ThreadedRegion.STATE_TRANSIENT && regionOfInterest.mergeIntoLater.isEmpty() && regionOfInterest.expectingMergeFrom.isEmpty();
+             }
+ 
+             if (regionOfInterestAlive) {
+@@ -474,6 +479,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             section.removeChunk(chunkX, chunkZ);
+ 
+             final int searchRadius = this.emptySectionCreateRadius;
++            final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence = io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+             for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
+                 for (int dz = -searchRadius; dz <= searchRadius; ++dz) {
+                     if ((dx | dz) == 0) {
+@@ -482,11 +488,16 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+ 
+                     final int neighbourX = dx + sectionX;
+                     final int neighbourZ = dz + sectionZ;
++                    if (shardFence != null && shardFence.isMergeFenced(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
++                        continue;
++                    }
+                     final long neighbourKey = CoordinateUtils.getChunkKey(neighbourX, neighbourZ);
+ 
+                     final ThreadedRegionSection<R, S> neighbourSection = this.sections.get(neighbourKey);
++                    if (neighbourSection == null || !neighbourSection.hasNonEmptyNeighbours()) {
++                        continue;
++                    }
+ 
+-                    // should be non-null here always
+                     neighbourSection.decrementNonEmptyNeighbours();
+                 }
+             }
+@@ -580,6 +591,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+ 
+         // merge radius is max, since recalculateSections includes the dead or empty sections
+         final int mergeRadius = Math.max(this.regionSectionMergeRadius, this.emptySectionCreateRadius);
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence = io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+ 
+         final List<List<ThreadedRegionSection<R, S>>> newRegions = new ArrayList<>();
+         while (!recalculateSections.isEmpty()) {
+@@ -603,7 +615,13 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                             continue;
+                         }
+ 
+-                        final ThreadedRegionSection<R, S> section = recalculateSections.remove(CoordinateUtils.getChunkKey(dx + centerX, dz + centerZ));
++                        final int neighbourX = dx + centerX;
++                        final int neighbourZ = dz + centerZ;
++                        if (shardFence != null && shardFence.isMergeFenced(this.world, centerX, centerZ, neighbourX, neighbourZ)) {
++                            continue;
++                        }
++
++                        final ThreadedRegionSection<R, S> section = recalculateSections.remove(CoordinateUtils.getChunkKey(neighbourX, neighbourZ));
+                         if (section == null) {
+                             continue;
+                         }
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index e9147a7791d6156603012c9a88a76619df9cdfbb..2641e5e210fc02b7c5c99b879e84a7aa5a8303ec 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1879,7 +1879,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // Folia start - region threading - implement flush consolidation
+         final List<ServerPlayer> suspendedFlushes = new java.util.ArrayList<>(regionizedWorldData.getLocalPlayers());
+         for (ServerPlayer player : suspendedFlushes) {
+-            player.connection.suspendFlushing();
++            if (!player.isShardReplica && player.connection != null) {
++                player.connection.suspendFlushing();
++            }
+         }
+         // Folia end - region threading - implement flush consolidation
+         //this.server.getScheduler().mainThreadHeartbeat(); // CraftBukkit // Folia - region threading
+@@ -1981,7 +1983,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+                 continue;
+             }
+-            player.connection.resumeFlushing();
++            if (!player.isShardReplica && player.connection != null) {
++                player.connection.resumeFlushing();
++            }
+         }
+         // Folia end - region threading - implement flush consolidation
+         if (false) for (ServerPlayer player : this.playerList.getPlayers()) { // Folia - region threading
+diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
+index df4f74ccedd50fe50c857128d1cf73b92a64cda1..7164c48f827b1ce97164ad86eb4f63de9e6c2107 100644
+--- a/net/minecraft/server/PlayerAdvancements.java
++++ b/net/minecraft/server/PlayerAdvancements.java
+@@ -142,6 +142,29 @@ public class PlayerAdvancements {
+         }
+     }
+ 
++    // GoldLeaf start - in-memory cross-shard advancement handoff (zero tick-thread disk I/O, S-005)
++    public String exportProgressJson() {
++        final JsonElement json = this.codec.encodeStart(JsonOps.INSTANCE, this.asData()).getOrThrow();
++        return GSON.toJson(json);
++    }
++
++    public boolean importProgressJson(final ServerAdvancementManager manager, final String jsonPayload) {
++        if (jsonPayload == null || jsonPayload.isBlank()) {
++            return false;
++        }
++        try {
++            final JsonElement json = StrictJsonParser.parse(jsonPayload);
++            final PlayerAdvancements.Data data = this.codec.parse(JsonOps.INSTANCE, json).getOrThrow(JsonParseException::new);
++            this.applyFrom(manager, data);
++            this.flushDirty(this.player, false);
++            return true;
++        } catch (final RuntimeException ex) {
++            LOGGER.warn("Failed to import cross-shard player advancements for {}", this.player.getPlainTextName(), ex);
++            return false;
++        }
++    }
++    // GoldLeaf end
++
+     private void applyFrom(final ServerAdvancementManager manager, final PlayerAdvancements.Data data) {
+         data.forEach((id, progress) -> {
+             AdvancementHolder advancement = manager.get(id);
+diff --git a/net/minecraft/server/ServerScoreboard.java b/net/minecraft/server/ServerScoreboard.java
+index 3c1d3c873e857a16ed33dcd77ab937017256776c..a17c3fe969c5921408b8806258aa3c64a4d97850 100644
+--- a/net/minecraft/server/ServerScoreboard.java
++++ b/net/minecraft/server/ServerScoreboard.java
+@@ -25,6 +25,23 @@ import net.minecraft.world.scores.ScoreboardSaveData;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class ServerScoreboard extends Scoreboard {
++    // GoldLeaf start - optional cross-shard scoreboard mutation hook
++    public interface ShardSyncHook {
++        void onScoreChanged(String ownerName, String objectiveName, int value);
++        void onPlayerScoreRemoved(String ownerName, String objectiveName);
++        void onTeamAdded(String teamName);
++        void onTeamRemoved(String teamName);
++        void onPlayerAddedToTeam(String playerName, String teamName);
++        void onPlayerRemovedFromTeam(String playerName, String teamName);
++    }
++
++    private static volatile @Nullable ShardSyncHook shardSyncHook;
++
++    public static void setShardSyncHook(final @Nullable ShardSyncHook hook) {
++        shardSyncHook = hook;
++    }
++    // GoldLeaf end
++
+     private final MinecraftServer server;
+     private final Set<Objective> trackedObjectives = Sets.newHashSet();
+     private boolean dirty;
+@@ -63,6 +80,10 @@ public class ServerScoreboard extends Scoreboard {
+         }
+ 
+         this.setDirty();
++        final ShardSyncHook hook = shardSyncHook;
++        if (hook != null) {
++            hook.onScoreChanged(owner.getScoreboardName(), objective.getName(), score.value());
++        }
+     }
+ 
+     @Override
+@@ -89,6 +110,10 @@ public class ServerScoreboard extends Scoreboard {
+         }
+ 
+         this.setDirty();
++        final ShardSyncHook hook = shardSyncHook;
++        if (hook != null) {
++            hook.onPlayerScoreRemoved(player.getScoreboardName(), objective.getName());
++        }
+     }
+ 
+     @Override
+@@ -120,6 +145,10 @@ public class ServerScoreboard extends Scoreboard {
+             this.broadcastAll(ClientboundSetPlayerTeamPacket.createPlayerPacket(team, player, ClientboundSetPlayerTeamPacket.Action.ADD)); // CraftBukkit
+             this.updatePlayerWaypoint(player);
+             this.setDirty();
++            final ShardSyncHook hook = shardSyncHook;
++            if (hook != null) {
++                hook.onPlayerAddedToTeam(player, team.getName());
++            }
+             return true;
+         } else {
+             return false;
+@@ -151,6 +180,10 @@ public class ServerScoreboard extends Scoreboard {
+         this.broadcastAll(ClientboundSetPlayerTeamPacket.createPlayerPacket(team, player, ClientboundSetPlayerTeamPacket.Action.REMOVE)); // CraftBukkit
+         this.updatePlayerWaypoint(player);
+         this.setDirty();
++        final ShardSyncHook hook = shardSyncHook;
++        if (hook != null) {
++            hook.onPlayerRemovedFromTeam(player, team.getName());
++        }
+     }
+ 
+     // Paper start - Multiple Entries with Scoreboards
+@@ -195,6 +228,10 @@ public class ServerScoreboard extends Scoreboard {
+         super.onTeamAdded(team);
+         this.broadcastAll(ClientboundSetPlayerTeamPacket.createAddOrModifyPacket(team, true)); // CraftBukkit
+         this.setDirty();
++        final ShardSyncHook hook = shardSyncHook;
++        if (hook != null) {
++            hook.onTeamAdded(team.getName());
++        }
+     }
+ 
+     @Override
+@@ -211,6 +248,10 @@ public class ServerScoreboard extends Scoreboard {
+         this.broadcastAll(ClientboundSetPlayerTeamPacket.createRemovePacket(team)); // CraftBukkit
+         this.updateTeamWaypoints(team);
+         this.setDirty();
++        final ShardSyncHook hook = shardSyncHook;
++        if (hook != null) {
++            hook.onTeamRemoved(team.getName());
++        }
+     }
+ 
+     protected void setDirty() {
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 93062fabbbbdb56d06fad7156c882db2ba0f79ad..2f64feb6298d99dde1cb78f11651f6abc1154745 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1002,7 +1002,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 this.level.getCurrentWorldData().trackerEntities.add(entity); // Folia - region threading
+                 // Paper end - optimise entity tracker
+                 trackedEntity.updatePlayers(this.level.getLocalPlayers()); // Folia - region threading
+-                if (entity instanceof ServerPlayer player) {
++                if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+                     this.updatePlayerStatus(player, true);
+ 
+                     // Folia start - region threading
+@@ -1023,7 +1023,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+     protected void removeEntity(final Entity entity) {
+         org.spigotmc.AsyncCatcher.catchOp("entity untrack"); // Spigot
+-        if (entity instanceof ServerPlayer player) {
++        if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+             this.updatePlayerStatus(player, false);
+ 
+             // Folia start - region threading
+@@ -1049,6 +1049,30 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         // Paper end - optimise entity tracker
+     }
+ 
++    // GoldLeaf start - Cross-shard resident replica promote/demote in ChunkMap
++    public void promoteReplicaPlayer(final ServerPlayer player) {
++        org.spigotmc.AsyncCatcher.catchOp("entity track");
++        this.updatePlayerStatus(player, true);
++        for (final Entity possible : this.level.getCurrentWorldData().trackerEntities) {
++            final ChunkMap.TrackedEntity e = possible.moonrise$getTrackedEntity();
++            if (e != null && e.entity != player) {
++                e.updatePlayer(player);
++            }
++        }
++    }
++
++    public void demotePlayerToReplica(final ServerPlayer player) {
++        org.spigotmc.AsyncCatcher.catchOp("entity untrack");
++        this.updatePlayerStatus(player, false);
++        for (final Entity possible : this.level.getCurrentWorldData().getLocalEntities()) {
++            final ChunkMap.TrackedEntity trackedEntity = possible.moonrise$getTrackedEntity();
++            if (trackedEntity != null && trackedEntity.entity != player) {
++                trackedEntity.removePlayer(player);
++            }
++        }
++    }
++    // GoldLeaf end - Cross-shard resident replica promote/demote in ChunkMap
++
+     // Paper start - rewrite chunk system
+     @Override
+     public net.minecraft.world.level.chunk.storage.ChunkScanAccess chunkScanner() {
+@@ -1435,7 +1459,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         @Override
+         public void sendToTrackingPlayersAndSelf(final Packet<? super ClientGamePacketListener> packet) {
+             this.sendToTrackingPlayers(packet);
+-            if (this.entity instanceof ServerPlayer player) {
++            if (this.entity instanceof ServerPlayer player && !player.isShardReplica && player.connection != null) {
+                 player.connection.send(packet);
+             }
+         }
+@@ -1467,7 +1491,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+ 
+         public void updatePlayer(final ServerPlayer player) {
+             org.spigotmc.AsyncCatcher.catchOp("player tracker update"); // Spigot
+-            if (player != this.entity) {
++            if (player != this.entity && !player.isShardReplica && player.connection != null) {
+                 // Paper start - remove allocation of Vec3 here
+                 // Vec3 deltaToPlayer = player.position().subtract(this.entity.position());
+                 double deltaToPlayerX = player.getX() - this.entity.getX();
+@@ -1504,6 +1528,9 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                     if (this.seenBy.add(player.connection)) {
+                         // Paper start - entity tracking events
+                         if (io.papermc.paper.event.player.PlayerTrackEntityEvent.getHandlerList().getRegisteredListeners().length == 0 || new io.papermc.paper.event.player.PlayerTrackEntityEvent(player.getBukkitEntity(), this.entity.getBukkitEntity()).callEvent()) {
++                        if (this.entity instanceof ServerPlayer replica && replica.isShardReplica) {
++                            player.connection.send(dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.createReplicaInfoPacket(replica));
++                        }
+                         this.serverEntity.addPairing(player);
+                         if (this.seenBy.size() == 1) {
+                             ChunkMap.this.level.debugSynchronizers().registerEntity(this.entity);
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index d8f08f3b107dd6468629c2c65a81385ea5ff72c4..f200099fac4a1d8357d08db066dc83c8a96695cf 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -180,13 +180,23 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         // note: we can use the backing array here because:
+         // 1. we do not care about new additions
+-        // 2. _removes_ are impossible at this stage in the tick
+-        final LevelChunk[] raw = entityTickingChunks.getRawDataUnchecked();
+-        final int size = entityTickingChunks.size(); foliaProfiler.addCounter(ca.spottedleaf.leafprofiler.LProfilerRegistry.RANDOM_CHUNK_TICK_COUNT, (long)size); // Folia - profiler
++        // 2. mid-tick tasks may demote/remove chunks, so re-read size and backing array each iteration
++        final int initialSize = entityTickingChunks.size(); foliaProfiler.addCounter(ca.spottedleaf.leafprofiler.LProfilerRegistry.RANDOM_CHUNK_TICK_COUNT, (long)initialSize); // Folia - profiler
+ 
+-        java.util.Objects.checkFromToIndex(0, size, raw.length);
+-        for (int i = 0; i < size; ++i) {
+-            world.tickChunk(raw[i], randomTickSpeed);
++        for (int i = 0; i < initialSize; ++i) {
++            final int currentSize = entityTickingChunks.size();
++            if (i >= currentSize) {
++                break;
++            }
++            final LevelChunk[] raw = entityTickingChunks.getRawDataUnchecked();
++            if (i >= raw.length) {
++                break;
++            }
++            final LevelChunk chunk = raw[i];
++            if (chunk == null) {
++                continue;
++            }
++            world.tickChunk(chunk, randomTickSpeed);
+ 
+             // call mid-tick tasks for chunk system
+             if ((i & 7) == 0) {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 334f3ed626724da7fd32915e085f41b949f9179e..e4d8499ccff4e7d898d6d6d9a4f1f37f42afbd3d 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1821,6 +1821,55 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.addPlayer(player);
+     }
+ 
++    // GoldLeaf start - Cross-shard resident replica ServerPlayer lifecycle
++    public void addReplicaPlayer(final ServerPlayer replica) {
++        replica.isShardReplica = true;
++        replica.suppressTrackerForLogin = false;
++        final Entity existing = this.getEntity(replica.getUUID());
++        if (existing != null) {
++            if (existing instanceof ServerPlayer existingPlayer && existingPlayer.isShardReplica
++                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(existingPlayer)) {
++                this.removeReplicaPlayer(existingPlayer);
++            } else {
++                return;
++            }
++        }
++        this.moonrise$getEntityLookup().addNewEntity(replica);
++    }
++
++    public void promoteReplicaPlayer(final ServerPlayer player) {
++        player.isShardReplica = false;
++        player.shardReplicaOwner = null;
++        if (!this.players.contains(player)) {
++            this.players.add(player);
++        }
++        if (player.isReceivingWaypoints()) {
++            this.getWaypointManager().addPlayer(player);
++        }
++        this.updateSleepingPlayerList();
++        this.getCurrentWorldData().promoteReplicaPlayer(player);
++        this.getCurrentWorldData().addEntityTickingEntity(player);
++    }
++
++    public void demotePlayerToReplica(final ServerPlayer player) {
++        player.isShardReplica = true;
++        this.players.remove(player);
++        this.getWaypointManager().removePlayer(player);
++        this.updateSleepingPlayerList();
++        this.getCurrentWorldData().demotePlayerToReplica(player);
++        this.getCurrentWorldData().removeEntityTickingEntity(player);
++        this.getChunkSource().chunkMap.demotePlayerToReplica(player);
++    }
++
++    public void removeReplicaPlayer(final ServerPlayer replica) {
++        if (!replica.isRemoved()) {
++            this.removePlayerImmediately(replica, Entity.RemovalReason.DISCARDED);
++        }
++        replica.retireScheduler();
++        replica.getBukkitEntity().packetProcessor.close();
++    }
++    // GoldLeaf end - Cross-shard resident replica ServerPlayer lifecycle
++
+     private void addPlayer(final ServerPlayer player) {
+         Entity existing = this.getEntity(player.getUUID());
+         if (existing != null) {
+@@ -3309,6 +3358,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         @Override
+         public void onTickingStart(final Entity entity) {
++            if (entity instanceof ServerPlayer sp && sp.isShardReplica) return; // GoldLeaf - resident shard replica does not tick
+             if (entity instanceof net.minecraft.world.entity.Marker && !paperConfig().entities.markers.tick) return; // Paper - Configurable marker ticking
+             ServerLevel.this.getCurrentWorldData().addEntityTickingEntity(entity); // Folia - region threading
+         }
+@@ -3328,7 +3378,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             org.spigotmc.AsyncCatcher.catchOp("entity register"); // Spigot
+             ServerLevel.this.getCurrentWorldData().addLoadedEntity(entity); // Folia - region threading
+             // ServerLevel.this.getChunkSource().addEntity(entity); // Paper - ignore and warn about illegal addEntity calls instead of crashing server; moved down below valid=true
+-            if (entity instanceof ServerPlayer player) {
++            if (entity instanceof ServerPlayer player && !player.isShardReplica) {
+                 ServerLevel.this.players.add(player);
+                 if (player.isReceivingWaypoints()) {
+                     ServerLevel.this.getWaypointManager().addPlayer(player);
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 19ba585f022ba16dc46b6244856326806007fc5b..5dc669e11ae503a361d8ddc1836f41f6c1266bbd 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -444,6 +444,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public boolean suppressTrackerForLogin = false; // Paper - Fire PlayerJoinEvent when Player is actually ready
+     // CraftBukkit end
+     public boolean isRealPlayer; // Paper
++    // GoldLeaf start - Cross-shard resident replica ServerPlayer state
++    public volatile boolean isShardReplica = false;
++    public volatile @Nullable String shardReplicaOwner = null;
++    public boolean wasPromotedFromShardReplica = false;
++    // GoldLeaf end - Cross-shard resident replica ServerPlayer state
+     // GoldLeaf start - explicit synthetic player tag (ADR-015)
+     private boolean paper$syntheticPlayer;
+ 
+@@ -901,6 +906,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public void tick() {
++        if (this.isShardReplica) {
++            return;
++        }
+         // CraftBukkit start
+         if (this.joining) {
+             this.joining = false;
+@@ -996,6 +1004,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void doTick() {
++        if (this.isShardReplica) {
++            return;
++        }
+         try {
+             if (this.valid && (!this.isSpectator() || !this.touchingUnloadedChunk())) { // Paper - don't tick dead players that are not in the world currently (pending respawn)
+                 super.tick();
+@@ -1024,6 +1035,60 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+             // Paper end - Rework map holder tracking
+             }
+ 
++            // Paper start - cross-seam shard border handoff & container fence SPI
++            final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++            if (shardFence != null && this.valid) {
++                final int chunkX = this.chunkPosition().x();
++                final int chunkZ = this.chunkPosition().z();
++                final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                final int sectionX = chunkX >> regionShift;
++                final int sectionZ = chunkZ >> regionShift;
++                if (shardFence.isRemoteLeasedSection(this.level(), sectionX, sectionZ)) {
++                    if (this.containerMenu != this.inventoryMenu) {
++                        this.closeContainer(org.bukkit.event.inventory.InventoryCloseEvent.Reason.TELEPORT);
++                    }
++                    final String preWarmTarget = shardFence.resolveRemoteShardId(this.level(), sectionX, sectionZ);
++                    final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaManager =
++                        dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++                    if (replicaManager != null && preWarmTarget != null) {
++                        replicaManager.maybePreWarmTargetShard(this, preWarmTarget);
++                    }
++                    if (shardFence.shouldTriggerHandoff(this.level(), sectionX, sectionZ, this.getX(), this.getZ(), regionShift)) {
++                        final io.papermc.paper.threadedregions.spi.RegionMigrationHook migrationHook =
++                            io.papermc.paper.threadedregions.spi.RegionMigrationHook.get();
++                        final String targetShard = shardFence.resolveRemoteShardId(this.level(), sectionX, sectionZ);
++                        if (migrationHook != null && targetShard != null) {
++                            if (migrationHook.wantsInlinePlayerStateSnapshot(this.getUUID())) {
++                                try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(this.problemPath(), LOGGER)) {
++                                    final net.minecraft.world.level.storage.TagValueOutput output =
++                                        net.minecraft.world.level.storage.TagValueOutput.createWithContext(reporter, this.registryAccess());
++                                    this.saveWithoutId(output);
++                                    final CompoundTag snapshotTag = output.buildResult();
++                                    dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService.global()
++                                        .capturePlayerContributions(this, targetShard, snapshotTag);
++                                    final byte[] encodedState =
++                                        io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.encode(snapshotTag);
++                                    migrationHook.onPlayerStateSnapshotReady(this.level(), this.getUUID(), targetShard, encodedState);
++                                } catch (final Exception ex) {
++                                    LOGGER.warn("Failed to capture inline player-state snapshot for {}", this.getPlainTextName(), ex);
++                                }
++                            }
++                            migrationHook.onProxyPlayerSwitchRequest(this.level(), this.getUUID(), targetShard, chunkX, chunkZ);
++                        }
++                    }
++                }
++            }
++            // Paper end - cross-seam shard border handoff & container fence SPI
++            if ((this.tickCount & 1) == 0 && this.valid) {
++                final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaMgr =
++                    dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++                if (replicaMgr != null) {
++                    replicaMgr.recordLocalPlayerSample(this);
++                }
++            }
++
+             for (int i = 0; i < this.getInventory().getContainerSize(); i++) {
+                 ItemStack itemStack = this.getInventory().getItem(i);
+                 if (!itemStack.isEmpty()) {
+@@ -1491,9 +1556,41 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public boolean hurtServer(final ServerLevel level, final DamageSource source, final float damage) {
++        if (this.isShardReplica) {
++            final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaMgr =
++                dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++            if (replicaMgr != null) {
++                final Entity attacker = source.getEntity();
++                replicaMgr.forwardReplicaDamageIntent(
++                    level,
++                    this.getUUID(),
++                    attacker != null ? attacker.getUUID() : null,
++                    this.shardReplicaOwner,
++                    damage,
++                    source.getMsgId()
++                );
++            }
++            return false;
++        }
+         if (this.isInvulnerableTo(level, source)) {
+             return false;
+         }
++        // Paper start - cross-seam shard damage arbitration SPI
++        final io.papermc.paper.threadedregions.spi.RegionShardArbitrator shardArbitrator =
++            io.papermc.paper.threadedregions.spi.RegionShardArbitrator.get();
++        if (shardArbitrator != null) {
++            final Entity attacker = source.getEntity();
++            if (!shardArbitrator.allowDamage(
++                level,
++                this.getUUID(),
++                attacker != null ? attacker.getUUID() : null,
++                damage,
++                source.getMsgId()
++            )) {
++                return false;
++            }
++        }
++        // Paper end - cross-seam shard damage arbitration SPI
+ 
+         Entity entity = source.getEntity();
+         if (!( // Paper - split the if statement. If below statement is false, hurtServer would not have been evaluated. Return false.
+@@ -2378,6 +2475,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         if (provider == null) {
+             return OptionalInt.empty();
+         }
++        // Paper start - single-owner cross-seam container arbitration SPI
++        final io.papermc.paper.threadedregions.spi.RegionShardArbitrator shardArbitrator =
++            io.papermc.paper.threadedregions.spi.RegionShardArbitrator.get();
++        if (shardArbitrator != null) {
++            final BlockPos containerPos = (provider instanceof net.minecraft.world.level.block.entity.BlockEntity blockEntity)
++                ? blockEntity.getBlockPos()
++                : null;
++            if (!shardArbitrator.allowContainerOpen(this.level(), this.getUUID(), containerPos)) {
++                return OptionalInt.empty();
++            }
++        }
++        // Paper end - single-owner cross-seam container arbitration SPI
+ 
+         if (false && this.containerMenu != this.inventoryMenu) { // CraftBukkit - SPIGOT-6552: Handle inventory closing in CraftEventFactory#callInventoryOpenEventWithTitle(...)
+             this.closeContainer();
+@@ -2696,6 +2805,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         return this.disconnected;
+     }
+ 
++    public void resetDisconnectedState() {
++        this.disconnected = false;
++    }
++
+     public void resetSentInfo() {
+         this.lastSentHealth = -1.0E8F;
+         this.lastSentExp = -1; // CraftBukkit - Added to reset
+diff --git a/net/minecraft/server/level/ServerPlayerGameMode.java b/net/minecraft/server/level/ServerPlayerGameMode.java
+index f2b4023b14a7032c6de5827157f2d3c75957cd1c..ec3ed04efcb214f688f6c0809f72678a888e3f5e 100644
+--- a/net/minecraft/server/level/ServerPlayerGameMode.java
++++ b/net/minecraft/server/level/ServerPlayerGameMode.java
+@@ -430,14 +430,24 @@ public class ServerPlayerGameMode {
+             LOGGER.info("server broke {} {} -> {}", pos, adjustedState, this.level.getBlockState(pos));
+         }
+ 
++        boolean forwardedOptimisticBreak = false;
+         if (changed) {
+             block.destroy(this.level, pos, adjustedState);
++            final io.papermc.paper.threadedregions.spi.RegionShardArbitrator shardArbitrator =
++                io.papermc.paper.threadedregions.spi.RegionShardArbitrator.get();
++            if (shardArbitrator != null) {
++                final String blockId = net.minecraft.core.registries.BuiltInRegistries.BLOCK
++                    .getKey(adjustedState.getBlock()).toString();
++                forwardedOptimisticBreak = shardArbitrator.onOptimisticBlockAction(
++                    this.level, this.player.getUUID(), pos, 0, false, blockId
++                );
++            }
+         }
+ 
+         ItemStack destroyedWith = null; // Paper - Trigger bee_nest_destroyed trigger in the correct place
+         boolean canDestroy = false; // Paper - Trigger bee_nest_destroyed trigger in the correct place
+ 
+-        if (!this.player.preventsBlockDrops()) { // CraftBukkit
++        if (!this.player.preventsBlockDrops() && !forwardedOptimisticBreak) { // CraftBukkit & GoldLeaf S-004 no remote-shard drop dupes
+         ItemStack itemStack = this.player.getMainHandItem();
+         destroyedWith = itemStack.copy(); // Paper
+         canDestroy = this.player.hasCorrectToolForDrops(adjustedState); // Paper
+@@ -450,12 +460,12 @@ public class ServerPlayerGameMode {
+         // CraftBukkit start
+         List<net.minecraft.world.entity.item.ItemEntity> itemsToDrop = this.level.getCurrentWorldData().captureDrops; // Paper - capture all item additions to the world // Folia - region threading
+         this.level.getCurrentWorldData().captureDrops = null; // Paper - capture all item additions to the world; Remove this earlier so that we can actually drop stuff // Folia - region threading
+-        if (event.isDropItems()) {
++        if (event.isDropItems() && !forwardedOptimisticBreak) {
+             org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockDropItemEvent(bblock, bState, this.player, itemsToDrop); // Paper - capture all item additions to the world
+         }
+ 
+         // Drop event experience
+-        if (changed) {
++        if (changed && !forwardedOptimisticBreak) {
+             state.getBlock().popExperience(this.level, pos, event.getExpToDrop(), this.player); // Paper
+         }
+         // Paper start - Trigger bee_nest_destroyed trigger in the correct place (check impls of block#playerDestroy)
+@@ -640,6 +650,21 @@ public class ServerPlayerGameMode {
+ 
+                 if (result.consumesAction()) {
+                     CriteriaTriggers.ITEM_USED_ON_BLOCK.trigger(player, pos, usedItemStack);
++                    final io.papermc.paper.threadedregions.spi.RegionShardArbitrator shardArbitrator =
++                        io.papermc.paper.threadedregions.spi.RegionShardArbitrator.get();
++                    if (shardArbitrator != null && level instanceof ServerLevel serverLevel) {
++                        final BlockPos targetPos = pos.relative(hitResult.getDirection());
++                        final String itemId = net.minecraft.core.registries.BuiltInRegistries.ITEM
++                            .getKey(usedItemStack.getItem()).toString();
++                        shardArbitrator.onOptimisticBlockAction(
++                            serverLevel,
++                            player.getUUID(),
++                            targetPos,
++                            hitResult.getDirection().ordinal(),
++                            true,
++                            itemId
++                        );
++                    }
+                 }
+ 
+                 return result;
+diff --git a/net/minecraft/server/network/PlayerChunkSender.java b/net/minecraft/server/network/PlayerChunkSender.java
+index c7341d290b574eb6df2658d6b1d9ed08d882b074..492d2241529a6ad53a37b2f6f5078748dd8b103f 100644
+--- a/net/minecraft/server/network/PlayerChunkSender.java
++++ b/net/minecraft/server/network/PlayerChunkSender.java
+@@ -43,6 +43,12 @@ public class PlayerChunkSender {
+ 
+     public void dropChunk(final ServerPlayer player, final ChunkPos pos) {
+         if (!this.pendingChunks.remove(pos.pack()) && player.isAlive()) {
++            dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                player.getUUID(),
++                player.level().dimension().identifier().toString(),
++                pos.x(),
++                pos.z()
++            );
+             player.connection.send(new ClientboundForgetLevelChunkPacket(pos));
+             // Paper start - PlayerChunkUnloadEvent
+             if (io.papermc.paper.event.packet.PlayerChunkUnloadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+diff --git a/net/minecraft/server/network/config/PrepareSpawnTask.java b/net/minecraft/server/network/config/PrepareSpawnTask.java
+index 9fad06eda81b4c2c1889a9cfa7a6948e7ee01862..960b40a03f5bbac3ed71909e6349459f64fc817e 100644
+--- a/net/minecraft/server/network/config/PrepareSpawnTask.java
++++ b/net/minecraft/server/network/config/PrepareSpawnTask.java
+@@ -40,6 +40,7 @@ public class PrepareSpawnTask implements ConfigurationTask {
+     private final com.mojang.authlib.GameProfile profile;
+     private final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener;
+     private boolean newPlayer;
++    private net.minecraft.nbt.@Nullable CompoundTag inboundPlayerStateTag;
+ 
+     public PrepareSpawnTask(final MinecraftServer server, final com.mojang.authlib.GameProfile profile, final net.minecraft.server.network.ServerConfigurationPacketListenerImpl listener) {
+         this.profile = profile;
+@@ -53,9 +54,30 @@ public class PrepareSpawnTask implements ConfigurationTask {
+     @Override
+     public void start(final Consumer<Packet<?>> connection) {
+         try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
+-            Optional<ValueInput> loadedData = this.server
+-                .getPlayerList()
+-                .loadPlayerData(this.nameAndId)
++            final io.papermc.paper.threadedregions.spi.RegionMigrationHook earlyMigrationHook =
++                io.papermc.paper.threadedregions.spi.RegionMigrationHook.get();
++            Optional<net.minecraft.nbt.CompoundTag> inboundPlayerState = Optional.empty();
++            if (earlyMigrationHook != null) {
++                final byte[] compressedState = earlyMigrationHook.consumePendingPlayerState(this.profile.id());
++                if (compressedState != null && compressedState.length > 0) {
++                    try {
++                        final net.minecraft.nbt.CompoundTag decoded =
++                            io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.decode(compressedState);
++                        this.inboundPlayerStateTag = decoded;
++                        inboundPlayerState = Optional.of(decoded);
++                        LOGGER.info(
++                            "[GoldLeaf-Shard] Consumed inbound 0x15 player-state snapshot for {} ({} wire bytes, {} keys)",
++                            this.profile.name(),
++                            compressedState.length,
++                            decoded.size()
++                        );
++                    } catch (final Exception ex) {
++                        LOGGER.warn("Failed to decode inbound cross-shard player-state snapshot for {}; falling back to playerdata", this.profile.name(), ex);
++                    }
++                }
++            }
++            Optional<ValueInput> loadedData = inboundPlayerState
++                .or(() -> this.server.getPlayerList().loadPlayerData(this.nameAndId))
+                 .map(tag -> TagValueInput.create(reporter, this.server.registryAccess(), tag));
+             // Paper start - move logic in Entity to here, to use bukkit supplied world UUID & reset to main world spawn if no valid world is found
+             this.newPlayer = loadedData.isEmpty(); // New players don't have saved data!
+@@ -105,21 +127,65 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 }
+             }
+             // Folia start - region threading
++            final io.papermc.paper.threadedregions.spi.RegionMigrationHook migrationHook =
++                io.papermc.paper.threadedregions.spi.RegionMigrationHook.get();
++            final io.papermc.paper.threadedregions.spi.RegionMigrationHook.PendingPlayerHandoff pendingHandoff =
++                migrationHook != null ? migrationHook.consumePendingPlayerHandoff(this.profile.id()) : null;
+             CompletableFuture<Vec3> spawnPosition = new java.util.concurrent.CompletableFuture<>();
+-            if (loadedPosition.position().isPresent()) {
+-                spawnPosition.complete(loadedPosition.position().get());
++            if (pendingHandoff != null) {
++                for (final ServerLevel candidateLevel : this.server.getAllLevels()) {
++                    if (candidateLevel.dimension().identifier().toString().equals(pendingHandoff.worldId())) {
++                        spawnLevel = candidateLevel;
++                        break;
++                    }
++                }
++                if (this.inboundPlayerStateTag != null && loadedPosition.position().isPresent()) {
++                    spawnPosition.complete(loadedPosition.position().get());
++                } else {
++                    final double targetY = loadedPosition.position().map(Vec3::y).orElse((double) respawnData.pos().getY());
++                    spawnPosition.complete(new Vec3(
++                        (pendingHandoff.targetChunkX() << 4) + 8.0D,
++                        targetY,
++                        (pendingHandoff.targetChunkZ() << 4) + 8.0D
++                    ));
++                }
+             } else {
+-                ca.spottedleaf.concurrentutil.completable.CallbackCompletable<org.bukkit.Location> spawnComplete = new ca.spottedleaf.concurrentutil.completable.CallbackCompletable<>();
+-                spawnComplete.addWaiter(
+-                        (final org.bukkit.Location loc, final Throwable throwable) -> {
+-                            if (throwable != null) {
+-                                spawnPosition.completeExceptionally(throwable);
+-                            } else {
+-                                spawnPosition.complete(io.papermc.paper.util.MCUtil.toVec3(loc));
+-                            }
++                boolean useLoadedPosition = loadedPosition.position().isPresent();
++                if (useLoadedPosition) {
++                    final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++                        io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++                    if (shardFence != null) {
++                        final Vec3 savedPos = loadedPosition.position().get();
++                        final ChunkPos savedChunk = ChunkPos.containing(BlockPos.containing(savedPos));
++                        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++                        final int regionShift = rawShift >= 31 ? 4 : rawShift;
++                        if (shardFence.isRemoteLeasedSection(spawnLevel, savedChunk.x() >> regionShift, savedChunk.z() >> regionShift)) {
++                            LOGGER.warn(
++                                "[GoldLeaf-Shard] Saved playerdata for {} points into remotely leased section ({},{}) in {}; falling back to local world spawn",
++                                this.profile.name(),
++                                savedChunk.x() >> regionShift,
++                                savedChunk.z() >> regionShift,
++                                spawnLevel.dimension().identifier()
++                            );
++                            useLoadedPosition = false;
+                         }
+-                );
+-                ServerPlayer.fudgeSpawnLocation(spawnLevel, spawnComplete);
++                    }
++                }
++                if (useLoadedPosition) {
++                    spawnPosition.complete(loadedPosition.position().get());
++                } else {
++                    ca.spottedleaf.concurrentutil.completable.CallbackCompletable<org.bukkit.Location> spawnComplete = new ca.spottedleaf.concurrentutil.completable.CallbackCompletable<>();
++                    spawnComplete.addWaiter(
++                            (final org.bukkit.Location loc, final Throwable throwable) -> {
++                                if (throwable != null) {
++                                    spawnPosition.completeExceptionally(throwable);
++                                } else {
++                                    spawnPosition.complete(io.papermc.paper.util.MCUtil.toVec3(loc));
++                                }
++                            }
++                    );
++                    ServerPlayer.fudgeSpawnLocation(spawnLevel, spawnComplete);
++                }
+             }
+             // Folia end - region threading
+             // Paper end - move logic in Entity to here, to use bukkit supplied world UUID & reset to main world spawn if no valid world is found
+@@ -274,7 +340,16 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                 }
+                 // Paper end - PlayerSpawnLocationEvent
+                 ChunkPos spawnChunk = ChunkPos.containing(BlockPos.containing(spawnPosition));
+-                this.chunkLoadFuture = ((ca.spottedleaf.moonrise.patches.chunk_system.MoonriseChunkLoadCounter)this.chunkLoadCounter).trackLoadWithRadius(this.spawnLevel, spawnChunk, 3, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, ca.spottedleaf.concurrentutil.util.Priority.HIGH, () -> { Preparing.this.spawnLevel.getChunkSource().addTicketWithRadius(TicketType.PLAYER_SPAWN, spawnChunk, 3); }); // Paper - rewrite chunk system
++                final CompletableFuture<?> loadFuture = ((ca.spottedleaf.moonrise.patches.chunk_system.MoonriseChunkLoadCounter)this.chunkLoadCounter).trackLoadWithRadius(this.spawnLevel, spawnChunk, 3, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, ca.spottedleaf.concurrentutil.util.Priority.HIGH, () -> { Preparing.this.spawnLevel.getChunkSource().addTicketWithRadius(TicketType.PLAYER_SPAWN, spawnChunk, 3); }); // Paper - rewrite chunk system
++                final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaManager =
++                    dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++                if (replicaManager != null) {
++                    final CompletableFuture<Void> replicaCleanupFuture =
++                        replicaManager.ensureNoCrossRegionReplicaConflict(this.spawnLevel, PrepareSpawnTask.this.profile.id(), spawnChunk);
++                    this.chunkLoadFuture = CompletableFuture.allOf(loadFuture, replicaCleanupFuture);
++                } else {
++                    this.chunkLoadFuture = loadFuture;
++                }
+                 PrepareSpawnTask.this.loadListener.start(LevelLoadListener.Stage.LOAD_PLAYER_CHUNKS, this.chunkLoadCounter.totalChunks());
+                 PrepareSpawnTask.this.loadListener.updateFocus(this.spawnLevel.dimension(), spawnChunk);
+             }
+@@ -337,19 +412,33 @@ public class PrepareSpawnTask implements ConfigurationTask {
+             // Folia start - region threading - split out createPlayer and spawn
+             return player;
+         }
+-        public ServerPlayer spawn(final Connection connection, final CommonListenerCookie cookie, final ServerPlayer player) {
++        public ServerPlayer spawn(final Connection connection, final CommonListenerCookie cookie, final ServerPlayer incomingPlayer) {
+             // Folia end - region threading - split out createPlayer and spawn
++            final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaManager =
++                dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++            final ServerPlayer promotedReplica = replicaManager != null
++                ? replicaManager.claimResidentReplicaForPromotion(this.spawnLevel, incomingPlayer.getUUID())
++                : null;
++            final ServerPlayer player;
++            if (promotedReplica != null) {
++                promotedReplica.gameProfile = cookie.gameProfile();
++                promotedReplica.updateOptionsNoEvents(cookie.clientInformation());
++                player = promotedReplica;
++            } else {
++                player = incomingPlayer;
++            }
+ 
+             try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(player.problemPath(), PrepareSpawnTask.LOGGER)) {
+-                Optional<ValueInput> input = PrepareSpawnTask.this.server
+-                    .getPlayerList()
+-                    .loadPlayerData(PrepareSpawnTask.this.nameAndId)
++                final Optional<net.minecraft.nbt.CompoundTag> baseTag = PrepareSpawnTask.this.inboundPlayerStateTag != null
++                    ? Optional.of(PrepareSpawnTask.this.inboundPlayerStateTag)
++                    : PrepareSpawnTask.this.server.getPlayerList().loadPlayerData(PrepareSpawnTask.this.nameAndId);
++                Optional<ValueInput> input = baseTag
+                     // CraftBukkit start
+                     .map(tag -> {
+                         org.bukkit.craftbukkit.entity.CraftPlayer craftPlayer = player.getBukkitEntity();
+                         // Only update first played if it is older than the one we have
+                         long modified = new java.io.File(PrepareSpawnTask.this.server.getPlayerList().playerIo.getPlayerDir(), player.getStringUUID() + ".dat").lastModified();
+-                        if (modified < craftPlayer.getFirstPlayed()) {
++                        if (modified > 0L && modified < craftPlayer.getFirstPlayed()) {
+                             craftPlayer.setFirstPlayed(modified);
+                         }
+                         return tag;
+@@ -373,6 +462,13 @@ public class PrepareSpawnTask implements ConfigurationTask {
+                     player.loadAndSpawnEnderPearls(tag);
+                     player.loadAndSpawnParentVehicle(tag);
+                 });
++                if (PrepareSpawnTask.this.inboundPlayerStateTag != null) {
++                    if (player.getDeltaMovement().lengthSqr() > 1.0E-6D) {
++                        player.connection.send(new net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket(player));
++                    }
++                    dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService.global()
++                        .applyPlayerContributions(player, PrepareSpawnTask.this.inboundPlayerStateTag);
++                }
+                 return player;
+             }
+         }
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 7aeab1e84c64d7f716c2112a233b16ffb303a1ac..dfd57ebcb550422596d7e236d528fc0da6ed2288 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -299,9 +299,15 @@ public abstract class PlayerList {
+         this.playersByUUID.put(player.getUUID(), player);
+         // this.broadcastAll(ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(List.of(player))); // CraftBukkit - replaced with loop below
+         // Paper start - Fire PlayerJoinEvent when Player is actually ready; correctly register player BEFORE PlayerJoinEvent, so the entity is valid and doesn't require tick delay hacks
+-        player.suppressTrackerForLogin = true;
+-        this.sendLevelInfo(player, level);
+-        level.addNewPlayer(player);
++        final boolean promotedFromReplica = player.wasPromotedFromShardReplica;
++        if (promotedFromReplica) {
++            this.sendLevelInfo(player, level);
++            level.promoteReplicaPlayer(player);
++        } else {
++            player.suppressTrackerForLogin = true;
++            this.sendLevelInfo(player, level);
++            level.addNewPlayer(player);
++        }
+         this.server.getCustomBossEvents().onPlayerConnect(player); // see commented out section below serverLevel.addPlayerJoin(player);
+         // Paper end - Fire PlayerJoinEvent when Player is actually ready
+         player.initInventoryMenu();
+@@ -354,10 +360,20 @@ public abstract class PlayerList {
+         if (!onlinePlayers.isEmpty()) {
+             player.connection.send(ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(onlinePlayers, player)); // Paper - Add Listing API for Player
+         }
++        final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaMgr =
++            dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++        if (replicaMgr != null) {
++            replicaMgr.sendActiveReplicasToJoiningPlayer(player);
++        }
+         // Paper end - Use single player info update packet on join
+         player.sentListPacket = true;
+         player.suppressTrackerForLogin = false; // Paper - Fire PlayerJoinEvent when Player is actually ready
+-        player.level().getChunkSource().addEntity(player); // Paper - Fire PlayerJoinEvent when Player is actually ready; track entity now
++        if (promotedFromReplica) {
++            player.wasPromotedFromShardReplica = false;
++            player.level().getChunkSource().chunkMap.promoteReplicaPlayer(player);
++        } else {
++            player.level().getChunkSource().addEntity(player); // Paper - Fire PlayerJoinEvent when Player is actually ready; track entity now
++        }
+         // CraftBukkit end
+ 
+         //player.refreshEntityData(player); // CraftBukkit - BungeeCord#2321, send complete data to self on spawn // Paper - THIS IS NOT NEEDED ANYMORE
+@@ -486,6 +502,11 @@ public abstract class PlayerList {
+ 
+     protected void save(final ServerPlayer player) {
+         if (!player.getBukkitEntity().isPersistent()) return; // CraftBukkit
++        final io.papermc.paper.threadedregions.spi.RegionMigrationHook migrationHook =
++            io.papermc.paper.threadedregions.spi.RegionMigrationHook.get();
++        if (migrationHook != null && migrationHook.shouldSuppressDisconnectSave(player.getUUID())) {
++            return;
++        }
+         player.lastSave = System.nanoTime(); // Folia - region threading - changed to nanoTime tracking
+         this.playerIo.save(player);
+         ServerStatsCounter stats = player.getStats(); // CraftBukkit
+@@ -537,6 +558,13 @@ public abstract class PlayerList {
+         }
+         // Paper end - Drop carried item when player has disconnected
+         this.save(player);
++        final io.papermc.paper.threadedregions.spi.RegionMigrationHook handoffHook =
++            io.papermc.paper.threadedregions.spi.RegionMigrationHook.get();
++        final boolean handedOff = handoffHook != null && handoffHook.shouldSuppressDisconnectSave(player.getUUID());
++        if (handedOff) {
++            dev.leafcraft.goldleaf.sharding.BuiltInShardingDataContributors
++                .discardPendingCompanionsOnHandoffDisconnect(player.getUUID());
++        }
+         if (player.isPassenger()) {
+             Entity vehicle = player.getRootVehicle();
+             if (vehicle.hasExactlyOnePlayerPassenger()) {
+@@ -566,9 +594,17 @@ public abstract class PlayerList {
+             // Paper end - Allow using old ender pearl behavior
+         }
+ 
+-        level.removePlayerImmediately(player, Entity.RemovalReason.UNLOADED_WITH_PLAYER);
+-        player.retireScheduler(); // Paper - Folia schedulers
+-        player.getBukkitEntity().packetProcessor.close(); // Folia - region threading
++        final dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager replicaMgr =
++            dev.leafcraft.goldleaf.sharding.CrossShardPlayerReplicaManager.active();
++        final boolean demotedToReplica = handedOff && replicaMgr != null && replicaMgr.demotePlayerToReplica(player);
++        if (!demotedToReplica) {
++            level.removePlayerImmediately(player, Entity.RemovalReason.UNLOADED_WITH_PLAYER);
++            player.retireScheduler(); // Paper - Folia schedulers
++            player.getBukkitEntity().packetProcessor.close(); // Folia - region threading
++            if (replicaMgr != null) {
++                replicaMgr.onLocalPlayerDisconnected(player, handedOff);
++            }
++        }
+         player.getAdvancements().clearTriggers();
+         this.players.remove(player);
+         this.playersByName.remove(player.getScoreboardName().toLowerCase(java.util.Locale.ROOT)); // Spigot
+@@ -586,13 +622,15 @@ public abstract class PlayerList {
+ 
+         // CraftBukkit start
+         // this.broadcastAll(new ClientboundPlayerInfoRemovePacket(List.of(player.getUUID())));
+-        ClientboundPlayerInfoRemovePacket packet = new ClientboundPlayerInfoRemovePacket(List.of(player.getUUID()));
+-        for (ServerPlayer otherPlayer : this.players) { // Folia - region threading
++        if (!demotedToReplica) {
++            ClientboundPlayerInfoRemovePacket packet = new ClientboundPlayerInfoRemovePacket(List.of(player.getUUID()));
++            for (ServerPlayer otherPlayer : this.players) { // Folia - region threading
+ 
+-            if (otherPlayer.getBukkitEntity().canSee(player.getBukkitEntity())) {
+-                otherPlayer.connection.send(packet);
+-            } else {
+-                otherPlayer.getBukkitEntity().onEntityRemove(player);
++                if (otherPlayer.getBukkitEntity().canSee(player.getBukkitEntity())) {
++                    otherPlayer.connection.send(packet);
++                } else {
++                    otherPlayer.getBukkitEntity().onEntityRemove(player);
++                }
+             }
+         }
+         // This removes the scoreboard (and player reference) for the specific player in the manager
+diff --git a/net/minecraft/stats/ServerStatsCounter.java b/net/minecraft/stats/ServerStatsCounter.java
+index f5beb001b938072e78c0ead7e0ad0499784ed1cf..55174de7b5ef04103b8814bf0d9f557a91199ed8 100644
+--- a/net/minecraft/stats/ServerStatsCounter.java
++++ b/net/minecraft/stats/ServerStatsCounter.java
+@@ -133,6 +133,27 @@ public class ServerStatsCounter extends StatsCounter {
+         return result;
+     }
+ 
++    // GoldLeaf start - in-memory cross-shard stats handoff (zero tick-thread disk I/O, S-005)
++    public String exportStatsJson() {
++        return GSON.toJson(this.toJson());
++    }
++
++    public boolean importStatsJson(final DataFixer fixerUpper, final String jsonPayload) {
++        if (jsonPayload == null || jsonPayload.isBlank()) {
++            return false;
++        }
++        try {
++            final JsonElement element = StrictJsonParser.parse(jsonPayload);
++            this.parse(fixerUpper, element);
++            this.markAllDirty();
++            return true;
++        } catch (final RuntimeException ex) {
++            LOGGER.warn("Failed to import cross-shard statistics for {}", this.file, ex);
++            return false;
++        }
++    }
++    // GoldLeaf end
++
+     public void markAllDirty() {
+         this.dirty.addAll(this.stats.keySet());
+     }
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 22bfdbba80b8d150cec98dc6aca0ce67fce92eab..8fd90e978f96e4c3cd8c8d19d87b0312b78167d8 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -317,9 +317,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     }
+     // Paper end
+ 
++    // GoldLeaf start - Monotonic chunk content epoch for Quicksilver chunk-digest invalidation
++    private volatile int goldleaf$chunkContentEpoch;
++
++    public int goldleaf$getChunkContentEpoch() {
++        return this.goldleaf$chunkContentEpoch;
++    }
++    // GoldLeaf end - Monotonic chunk content epoch for Quicksilver chunk-digest invalidation
++
+     @Override
+     public void markUnsaved() {
+         super.markUnsaved(); // Folia - region threading - unsavedListener is not really use
++        this.goldleaf$chunkContentEpoch++;
+         if (this.loaded) {
+             if (!(this.getInhabitedTime() == 0L && io.papermc.paper.spi.PaperWorldgenSpi.shouldIgnoreNaturalTickModification())) {
+                 this.goldleaf$markPostGenModified();
+@@ -467,6 +476,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         if ((residencySpi != null || haloActive) && this.level instanceof ServerLevel serverLevel) {
+             final int localPos12 = (localY << 8) | (localZ << 4) | localX;
+             final int runtimeStateId = Block.getId(state) & io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink.RUNTIME_STATE_MASK;
++            final io.papermc.paper.threadedregions.RegionizedWorldData currentWorldData = serverLevel.getCurrentWorldData();
+             if (residencySpi != null) {
+                 residencySpi.onChunkBlockEdited(
+                     serverLevel.dimension().identifier().toString(),
+@@ -476,10 +486,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+                     localPos12,
+                     runtimeStateId
+                 );
+-                serverLevel.getCurrentWorldData().recordResidencyDirtyChunk(this.chunkPos.x(), this.chunkPos.z());
++                if (currentWorldData != null) {
++                    currentWorldData.recordResidencyDirtyChunk(this.chunkPos.x(), this.chunkPos.z());
++                }
+             }
+-            if (haloActive) {
+-                serverLevel.getCurrentWorldData().recordDirtyVoxelHalo(
++            if (haloActive && currentWorldData != null) {
++                currentWorldData.recordDirtyVoxelHalo(
+                     this.chunkPos.x(),
+                     this.chunkPos.z(),
+                     SectionPos.blockToSectionCoord(y),
+diff --git a/net/minecraft/world/level/storage/PlayerDataStorage.java b/net/minecraft/world/level/storage/PlayerDataStorage.java
+index 142a34eb046c87f16b73023c83218d8752922fbe..2e333aad173c83c5a7f0e740bfd43e95d4a62a53 100644
+--- a/net/minecraft/world/level/storage/PlayerDataStorage.java
++++ b/net/minecraft/world/level/storage/PlayerDataStorage.java
+@@ -21,9 +21,29 @@ import org.slf4j.Logger;
+ 
+ public class PlayerDataStorage {
+     private static final Logger LOGGER = LogUtils.getLogger();
++    private static volatile @org.jspecify.annotations.Nullable File sharedPlayerDirOverride;
+     private final File playerDir;
+     protected final DataFixer fixerUpper;
+ 
++    public static void setSharedPlayerDirOverride(final @org.jspecify.annotations.Nullable Path sharedDir) {
++        if (sharedDir == null) {
++            sharedPlayerDirOverride = null;
++            return;
++        }
++        final File dir = sharedDir.toAbsolutePath().normalize().toFile();
++        dir.mkdirs();
++        sharedPlayerDirOverride = dir;
++    }
++
++    public static @org.jspecify.annotations.Nullable File getSharedPlayerDirOverride() {
++        return sharedPlayerDirOverride;
++    }
++
++    private File effectivePlayerDir() {
++        final File override = sharedPlayerDirOverride;
++        return override != null ? override : this.playerDir;
++    }
++
+     public PlayerDataStorage(final LevelStorageSource.LevelStorageAccess levelAccess, final DataFixer fixerUpper) {
+         this.fixerUpper = fixerUpper;
+         this.playerDir = levelAccess.getLevelPath(LevelResource.PLAYER_DATA_DIR).toFile();
+@@ -35,7 +55,7 @@ public class PlayerDataStorage {
+         try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(player.problemPath(), LOGGER)) {
+             TagValueOutput output = TagValueOutput.createWithContext(reporter, player.registryAccess());
+             player.saveWithoutId(output);
+-            Path playerDirPath = this.playerDir.toPath();
++            Path playerDirPath = this.effectivePlayerDir().toPath();
+             Path tmpFile = Files.createTempFile(playerDirPath, player.getStringUUID() + "-", ".dat");
+             CompoundTag dataToStore = output.buildResult();
+             NbtIo.writeCompressed(dataToStore, tmpFile);
+@@ -48,7 +68,7 @@ public class PlayerDataStorage {
+     }
+ 
+     private void backup(final NameAndId nameAndId, final String suffix) {
+-        Path playerDirPath = this.playerDir.toPath();
++        Path playerDirPath = this.effectivePlayerDir().toPath();
+         String idString = nameAndId.id().toString();
+         Path realPath = playerDirPath.resolve(idString + suffix);
+         Path backupPath = playerDirPath.resolve(idString + "_corrupted_" + ZonedDateTime.now().format(FileNameDateFormatter.FORMATTER) + suffix);
+@@ -62,11 +82,11 @@ public class PlayerDataStorage {
+     }
+ 
+     private Optional<CompoundTag> load(final NameAndId nameAndId, final String suffix) {
+-        File realFile = new File(this.playerDir, nameAndId.id() + suffix);
++        File realFile = new File(this.effectivePlayerDir(), nameAndId.id() + suffix);
+         // Spigot start
+         boolean usingWrongFile = false;
+         if (org.bukkit.Bukkit.getOnlineMode() && !realFile.exists()) { // Paper - Check online mode first
+-            realFile = new File(this.playerDir, net.minecraft.core.UUIDUtil.createOfflinePlayerUUID(nameAndId.name()) + suffix);
++            realFile = new File(this.effectivePlayerDir(), net.minecraft.core.UUIDUtil.createOfflinePlayerUUID(nameAndId.name()) + suffix);
+             if (realFile.exists()) {
+                 usingWrongFile = true;
+                 LOGGER.warn("Using offline mode UUID file for player {} as it is the only copy we can find.", nameAndId.name());
+@@ -104,7 +124,7 @@ public class PlayerDataStorage {
+ 
+     // CraftBukkit start
+     public File getPlayerDir() {
+-        return this.playerDir;
++        return this.effectivePlayerDir();
+     }
+     // CraftBukkit end
+ }
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+index 52a7da01ce84b93a4444a002effa261d20e1a707..0a14ed9613c2f86027c4c8d11a8476ebeea63556 100644
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -136,6 +136,31 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+ 
+     @Override
+     public void schedule(final ScheduledTick<T> tick) {
++        // Paper start - forward cross-seam scheduled ticks targeting remotely leased shard sections
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence != null) {
++            final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++            final int regionShift = rawShift >= 31 ? 4 : rawShift;
++            final int sectionX = (tick.pos().getX() >> 4) >> regionShift;
++            final int sectionZ = (tick.pos().getZ() >> 4) >> regionShift;
++            if (shardFence.isRemoteLeasedSection(this.world, sectionX, sectionZ)) {
++                final io.papermc.paper.threadedregions.spi.RegionShardArbitrator arbitrator =
++                    io.papermc.paper.threadedregions.spi.RegionShardArbitrator.get();
++                if (arbitrator != null) {
++                    arbitrator.onCrossSeamScheduledTick(
++                        this.world,
++                        this.isBlock,
++                        tick.pos(),
++                        tick.triggerTick(),
++                        tick.priority().getValue(),
++                        tick.type()
++                    );
++                }
++                return;
++            }
++        }
++        // Paper end - forward cross-seam scheduled ticks targeting remotely leased shard sections
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.world, tick.pos(), "Cannot schedule tick for another region!"); // Folia - region threading
+         long chunkKey = ChunkPos.pack(tick.pos());
+         LevelChunkTicks<T> tickContainer = this.allContainers.get(chunkKey);
