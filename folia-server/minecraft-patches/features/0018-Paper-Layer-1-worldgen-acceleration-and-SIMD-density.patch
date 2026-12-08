@@ -2100,7 +2100,7 @@ index a9cee750a9df27ba1a773445cd105a76c731d03b..24d626084457d7a98fe5d6bdad0860c4
      }
  }
 diff --git a/net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.java b/net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.java
-index bc519bd6472959addac4d66a35c1a92a7fadc780..8927df5505e501bfa27fef057cb138c4b0452bfb 100644
+index bc519bd6472959addac4d66a35c1a92a7fadc780..7754af910f836dacda2839f05a4cc471caf23340 100644
 --- a/net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.java
 +++ b/net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.java
 @@ -144,7 +144,9 @@ public class JigsawPlacement {

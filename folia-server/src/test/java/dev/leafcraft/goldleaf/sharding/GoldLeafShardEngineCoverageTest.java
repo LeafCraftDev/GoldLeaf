@@ -101,16 +101,16 @@ class GoldLeafShardEngineCoverageTest {
             engine.setCombatListener(c -> received.incrementAndGet());
             engine.setHandoffListener(h -> received.incrementAndGet());
 
-            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.encodeHaloVoxelBatch(
-                "world", 1L, new long[]{0L}, new int[]{0}, new int[]{1}, 1));
-            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.encodeHaloVoxelBatchV11(
-                new GoldLeafShardPeerTransport.HaloVoxelBatchV11("world", 1L, 0, 1L, 0, new byte[]{1}, new int[0])));
-            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.encodeSeamScheduledTick(
-                new GoldLeafShardPeerTransport.SeamScheduledTick("world", true, 1, 64, 1, 10L, 0, "minecraft:stone")));
-            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.encodeCombatArbitration(
-                new GoldLeafShardPeerTransport.CombatArbitration("world", UUID.randomUUID(), UUID.randomUUID(), 4.0f, "generic", false, true)));
-            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.encodePlayerHandoff(
-                new GoldLeafShardPeerTransport.PlayerHandoff("world", UUID.randomUUID(), "shard-b", "shard-a", 1, 2)));
+            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.wrapPeerFrame(GoldLeafShardPeerTransport.encodeHaloVoxelBatch(
+                "world", 1L, new long[]{0L}, new int[]{0}, new int[]{1}, 1), cfg.clusterSecret));
+            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.wrapPeerFrame(GoldLeafShardPeerTransport.encodeHaloVoxelBatchV11(
+                new GoldLeafShardPeerTransport.HaloVoxelBatchV11("world", 1L, 0, 1L, 0, new byte[]{1}, new int[0])), cfg.clusterSecret));
+            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.wrapPeerFrame(GoldLeafShardPeerTransport.encodeSeamScheduledTick(
+                new GoldLeafShardPeerTransport.SeamScheduledTick("world", true, 1, 64, 1, 10L, 0, "minecraft:stone")), cfg.clusterSecret));
+            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.wrapPeerFrame(GoldLeafShardPeerTransport.encodeCombatArbitration(
+                new GoldLeafShardPeerTransport.CombatArbitration("world", UUID.randomUUID(), UUID.randomUUID(), 4.0f, "generic", false, true)), cfg.clusterSecret));
+            engine.onInboundFrame("shard-b", GoldLeafShardPeerTransport.wrapPeerFrame(GoldLeafShardPeerTransport.encodePlayerHandoff(
+                new GoldLeafShardPeerTransport.PlayerHandoff("world", UUID.randomUUID(), "shard-b", "shard-a", 1, 2)), cfg.clusterSecret));
             assertEquals(5L, received.get());
 
             // Playerdata backup local + fetch with no peer response

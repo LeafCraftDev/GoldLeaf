@@ -1628,6 +1628,7 @@ static jint dispatch_density_volume_batch_impl(
         (*env)->ReleaseIntArrayElements(env, jOriginsXyz4, origins, JNI_ABORT);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -1662,6 +1663,7 @@ static jint dispatch_density_volume_batch_impl(
     }
     pthread_mutex_unlock(&handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev) fn_clReleaseEvent(kern_ev);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
@@ -1677,6 +1679,7 @@ static jint dispatch_density_volume_batch_impl(
     } else {
         jfloat* out_ptr = (*env)->GetFloatArrayElements(env, jOutValues, NULL);
         if (!out_ptr) {
+            fn_clFinish(slot->queue);
             if (kern_ev) fn_clReleaseEvent(kern_ev);
             pthread_mutex_unlock(&slot->slot_mutex);
             return -7;
@@ -1684,6 +1687,9 @@ static jint dispatch_density_volume_batch_impl(
         err = fn_clEnqueueReadBuffer(slot->queue, slot->out_values_buf, 1, 0,
             total_floats * sizeof(float), out_ptr, 0, NULL, NULL);
         (*env)->ReleaseFloatArrayElements(env, jOutValues, out_ptr, err == CL_SUCCESS ? 0 : JNI_ABORT);
+    }
+    if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
     }
     uint64_t t_read1 = monotonic_ns();
 
@@ -1820,6 +1826,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         (*env)->ReleaseIntArrayElements(env, jOriginsXyz4, origins, JNI_ABORT);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -1849,6 +1856,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev) fn_clReleaseEvent(kern_ev);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
@@ -1868,6 +1876,8 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         if (slot->compact_meta_host_ptr) {
             memcpy(out_meta_ptr, slot->compact_meta_host_ptr, meta_bytes);
         }
+    } else {
+        fn_clFinish(slot->queue);
     }
     uint64_t t_read1 = monotonic_ns();
 
@@ -1963,6 +1973,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         (*env)->ReleaseIntArrayElements(env, jOriginsXyz4, origins, JNI_ABORT);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -1994,6 +2005,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev) fn_clReleaseEvent(kern_ev);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
@@ -2013,6 +2025,8 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         if (slot->compact_meta_host_ptr) {
             memcpy(out_meta_ptr, slot->compact_meta_host_ptr, meta_bytes);
         }
+    } else {
+        fn_clFinish(slot->queue);
     }
     uint64_t t_read1 = monotonic_ns();
 
@@ -2101,6 +2115,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         (*env)->ReleaseIntArrayElements(env, jOriginsXyz4, origins, JNI_ABORT);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -2138,6 +2153,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev) fn_clReleaseEvent(kern_ev);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
@@ -2152,12 +2168,16 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     } else {
         jbyte* out_ptr = (*env)->GetByteArrayElements(env, jOutBiomeIds, NULL);
         if (!out_ptr) {
+            fn_clFinish(slot->queue);
             if (kern_ev) fn_clReleaseEvent(kern_ev);
             pthread_mutex_unlock(&slot->slot_mutex);
             return -6;
         }
         err = fn_clEnqueueReadBuffer(slot->queue, slot->out_values_buf, 1, 0, total_voxels, out_ptr, 0, NULL, NULL);
         (*env)->ReleaseByteArrayElements(env, jOutBiomeIds, out_ptr, err == CL_SUCCESS ? 0 : JNI_ABORT);
+    }
+    if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
     }
     uint64_t t_read1 = monotonic_ns();
 
@@ -2192,6 +2212,9 @@ static cl_int ensure_slot_biomes_and_flags_locked(
 ) {
     cl_int err = CL_SUCCESS;
     if (biomes_bytes > slot->biomes_halo_cap_bytes || !slot->biomes_halo_host) {
+        if (slot->biomes_halo_host && slot->queue) {
+            fn_clFinish(slot->queue);
+        }
         if (slot->biomes_halo_buf) {
             fn_clReleaseMemObject(slot->biomes_halo_buf);
             slot->biomes_halo_buf = NULL;
@@ -2213,6 +2236,9 @@ static cl_int ensure_slot_biomes_and_flags_locked(
         slot->biomes_halo_cap_bytes = biomes_bytes;
     }
     if (prelim_bytes > slot->prelim_corners_cap_bytes || !slot->prelim_corners_host) {
+        if (slot->prelim_corners_host && slot->queue) {
+            fn_clFinish(slot->queue);
+        }
         if (slot->prelim_corners_buf) {
             fn_clReleaseMemObject(slot->prelim_corners_buf);
             slot->prelim_corners_buf = NULL;
@@ -2350,6 +2376,9 @@ static cl_int ensure_slot_beardifier_locked(
 ) {
     cl_int err = CL_SUCCESS;
     if (slot->beard_meta_cap_bytes < beard_meta_bytes || !slot->beard_meta_host) {
+        if (slot->beard_meta_host && slot->queue) {
+            fn_clFinish(slot->queue);
+        }
         if (slot->beard_meta_buf) {
             fn_clReleaseMemObject(slot->beard_meta_buf);
             slot->beard_meta_buf = NULL;
@@ -2372,6 +2401,9 @@ static cl_int ensure_slot_beardifier_locked(
         slot->beard_meta_cap_bytes = alloc_meta;
     }
     if (slot->beard_items_cap_bytes < beard_items_bytes || !slot->beard_items_host) {
+        if (slot->beard_items_host && slot->queue) {
+            fn_clFinish(slot->queue);
+        }
         if (slot->beard_items_buf) {
             fn_clReleaseMemObject(slot->beard_items_buf);
             slot->beard_items_buf = NULL;
@@ -2406,6 +2438,7 @@ static cl_int ensure_slot_carver_locked(
 ) {
     cl_int err = CL_SUCCESS;
     if (slot->carver_meta_cap_bytes < meta_bytes || !slot->carver_meta_host) {
+        if (slot->carver_meta_host && slot->queue) { fn_clFinish(slot->queue); }
         if (slot->carver_meta_buf) { fn_clReleaseMemObject(slot->carver_meta_buf); slot->carver_meta_buf = NULL; }
         free(slot->carver_meta_host);
         slot->carver_meta_host = NULL;
@@ -2422,6 +2455,7 @@ static cl_int ensure_slot_carver_locked(
         slot->carver_meta_cap_bytes = alloc;
     }
     if (slot->carver_masks_cap_bytes < masks_bytes || !slot->carver_masks_host) {
+        if (slot->carver_masks_host && slot->queue) { fn_clFinish(slot->queue); }
         if (slot->carver_masks_buf) { fn_clReleaseMemObject(slot->carver_masks_buf); slot->carver_masks_buf = NULL; }
         free(slot->carver_masks_host);
         slot->carver_masks_host = NULL;
@@ -2438,6 +2472,7 @@ static cl_int ensure_slot_carver_locked(
         slot->carver_masks_cap_bytes = alloc;
     }
     if (slot->carver_events_cap_bytes < events_bytes || !slot->carver_events_host) {
+        if (slot->carver_events_host && slot->queue) { fn_clFinish(slot->queue); }
         if (slot->carver_events_buf) { fn_clReleaseMemObject(slot->carver_events_buf); slot->carver_events_buf = NULL; }
         free(slot->carver_events_host);
         slot->carver_events_host = NULL;
@@ -2665,6 +2700,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         err = fn_clEnqueueFillBuffer(slot->queue, slot->carver_counts_buf, &zero_u32, sizeof(uint32_t), 0, carver_counts_bytes, 0, NULL, NULL);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -2712,6 +2748,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&t_handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev1) fn_clReleaseEvent(kern_ev1);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
@@ -2739,6 +2776,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
         pthread_mutex_unlock(&c_handle->kernel_arg_mutex);
         if (err != CL_SUCCESS) {
+            fn_clFinish(slot->queue);
             if (kern_ev1) fn_clReleaseEvent(kern_ev1);
             if (kern_ev1b) fn_clReleaseEvent(kern_ev1b);
             pthread_mutex_unlock(&slot->slot_mutex);
@@ -2766,6 +2804,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&s_handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev1) fn_clReleaseEvent(kern_ev1);
         if (kern_ev1b) fn_clReleaseEvent(kern_ev1b);
         if (kern_ev2) fn_clReleaseEvent(kern_ev2);
@@ -2794,6 +2833,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
         pthread_mutex_unlock(&cm_handle->kernel_arg_mutex);
         if (err != CL_SUCCESS) {
+            fn_clFinish(slot->queue);
             if (kern_ev1) fn_clReleaseEvent(kern_ev1);
             if (kern_ev1b) fn_clReleaseEvent(kern_ev1b);
             if (kern_ev2) fn_clReleaseEvent(kern_ev2);
@@ -2833,6 +2873,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
         pthread_mutex_unlock(&c_handle->kernel_arg_mutex);
         if (err != CL_SUCCESS) {
+            fn_clFinish(slot->queue);
             if (kern_ev1) fn_clReleaseEvent(kern_ev1);
             if (kern_ev1b) fn_clReleaseEvent(kern_ev1b);
             if (kern_ev2) fn_clReleaseEvent(kern_ev2);
@@ -2861,6 +2902,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
         pthread_mutex_unlock(&f_handle->kernel_arg_mutex);
         if (err != CL_SUCCESS) {
+            fn_clFinish(slot->queue);
             if (kern_ev1) fn_clReleaseEvent(kern_ev1);
             if (kern_ev1b) fn_clReleaseEvent(kern_ev1b);
             if (kern_ev2) fn_clReleaseEvent(kern_ev2);
@@ -2892,6 +2934,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&p_handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev1) fn_clReleaseEvent(kern_ev1);
         if (kern_ev1b) fn_clReleaseEvent(kern_ev1b);
         if (kern_ev2) fn_clReleaseEvent(kern_ev2);
@@ -2948,6 +2991,9 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
             }
         }
         (*env)->SetIntArrayRegion(env, jOutCarverCounts, 0, batchCount, counts_tmp);
+    }
+    if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
     }
     if (counts_tmp && counts_tmp != counts_stack) {
         free(counts_tmp);
@@ -3055,6 +3101,14 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         if (slot->origins_host_ptr) {
             (*env)->GetIntArrayRegion(env, jOriginsXyz4, 0, batchCount * 4, (jint*)slot->origins_host_ptr);
             err = fn_clEnqueueWriteBuffer(slot->queue, slot->origins_buf, 0, 0, (size_t)batchCount * 4 * sizeof(int32_t), slot->origins_host_ptr, 0, NULL, NULL);
+        } else {
+            jint* origins = (*env)->GetIntArrayElements(env, jOriginsXyz4, NULL);
+            if (!origins) {
+                pthread_mutex_unlock(&slot->slot_mutex);
+                return -4;
+            }
+            err = fn_clEnqueueWriteBuffer(slot->queue, slot->origins_buf, 1, 0, (size_t)batchCount * 4 * sizeof(int32_t), origins, 0, NULL, NULL);
+            (*env)->ReleaseIntArrayElements(env, jOriginsXyz4, origins, JNI_ABORT);
         }
         int32_t neg1_i32 = -1;
         uint32_t zero_u32 = 0;
@@ -3098,6 +3152,8 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     if (err == CL_SUCCESS) {
         (*env)->SetIntArrayRegion(env, jOutCarverMeta, 0, batchCount, (const jint*)slot->carver_meta_host);
         (*env)->SetIntArrayRegion(env, jOutCarverMasks, 0, (jsize)mask_ints, (const jint*)slot->carver_masks_host);
+    } else {
+        fn_clFinish(slot->queue);
     }
     pthread_mutex_unlock(&slot->slot_mutex);
     return (jint)err;
@@ -3105,6 +3161,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
 
 static cl_int ensure_ore_buf_pair_locked(
     GoldLeafDeviceState* dev,
+    cl_command_queue queue,
     cl_mem* buf_ptr,
     void** host_ptr,
     size_t* cap_ptr,
@@ -3114,6 +3171,9 @@ static cl_int ensure_ore_buf_pair_locked(
 ) {
     if (*buf_ptr && *host_ptr && *cap_ptr >= req_bytes) {
         return CL_SUCCESS;
+    }
+    if (*host_ptr && queue) {
+        fn_clFinish(queue);
     }
     if (*buf_ptr) {
         fn_clReleaseMemObject(*buf_ptr);
@@ -3188,18 +3248,18 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     size_t slices_bytes = vein_cnt * 2 * sizeof(int32_t);
     size_t voxels_cap_bytes = (size_t)max_voxels * sizeof(uint32_t);
 
-    cl_int err = ensure_ore_buf_pair_locked(dev, &slot->ore_meta_buf, (void**)&slot->ore_meta_host, &slot->ore_meta_cap_bytes, CL_MEM_READ_ONLY, meta_bytes, 8192);
+    cl_int err = ensure_ore_buf_pair_locked(dev, slot->queue, &slot->ore_meta_buf, (void**)&slot->ore_meta_host, &slot->ore_meta_cap_bytes, CL_MEM_READ_ONLY, meta_bytes, 8192);
     if (err == CL_SUCCESS) {
-        err = ensure_ore_buf_pair_locked(dev, &slot->ore_rel6_buf, (void**)&slot->ore_rel6_host, &slot->ore_rel6_cap_bytes, CL_MEM_READ_ONLY, rel6_bytes, 12288);
+        err = ensure_ore_buf_pair_locked(dev, slot->queue, &slot->ore_rel6_buf, (void**)&slot->ore_rel6_host, &slot->ore_rel6_cap_bytes, CL_MEM_READ_ONLY, rel6_bytes, 12288);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_ore_buf_pair_locked(dev, &slot->ore_seeds_buf, (void**)&slot->ore_seeds_host, &slot->ore_seeds_cap_bytes, CL_MEM_READ_ONLY, seeds_bytes, 8192);
+        err = ensure_ore_buf_pair_locked(dev, slot->queue, &slot->ore_seeds_buf, (void**)&slot->ore_seeds_host, &slot->ore_seeds_cap_bytes, CL_MEM_READ_ONLY, seeds_bytes, 8192);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_ore_buf_pair_locked(dev, &slot->ore_slices_buf, (void**)&slot->ore_slices_host, &slot->ore_slices_cap_bytes, CL_MEM_WRITE_ONLY, slices_bytes, 4096);
+        err = ensure_ore_buf_pair_locked(dev, slot->queue, &slot->ore_slices_buf, (void**)&slot->ore_slices_host, &slot->ore_slices_cap_bytes, CL_MEM_WRITE_ONLY, slices_bytes, 4096);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_ore_buf_pair_locked(dev, &slot->ore_voxels_buf, (void**)&slot->ore_voxels_host, &slot->ore_voxels_cap_bytes, CL_MEM_WRITE_ONLY, voxels_cap_bytes, 262144);
+        err = ensure_ore_buf_pair_locked(dev, slot->queue, &slot->ore_voxels_buf, (void**)&slot->ore_voxels_host, &slot->ore_voxels_cap_bytes, CL_MEM_WRITE_ONLY, voxels_cap_bytes, 262144);
     }
     if (err == CL_SUCCESS && !slot->ore_counter_buf) {
         slot->ore_counter_buf = fn_clCreateBuffer(dev->context, CL_MEM_READ_WRITE, sizeof(uint32_t), NULL, &err);
@@ -3228,6 +3288,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         err = fn_clEnqueueWriteBuffer(slot->queue, slot->ore_counter_buf, 0, 0, sizeof(uint32_t), &slot->ore_zero_val, 0, NULL, NULL);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -3261,6 +3322,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev) fn_clReleaseEvent(kern_ev);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
@@ -3305,6 +3367,8 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         if (clamped_voxels > 0U) {
             (*env)->SetIntArrayRegion(env, jOutVoxels, 0, (jsize)clamped_voxels, (const jint*)slot->ore_voxels_host);
         }
+    } else {
+        fn_clFinish(slot->queue);
     }
     uint64_t t_read1 = monotonic_ns();
 
@@ -3332,6 +3396,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
 
 static cl_int ensure_light_buf_and_host(
     GoldLeafDeviceState* dev,
+    cl_command_queue queue,
     cl_mem* buf_slot,
     void** host_slot,
     size_t* cap_slot,
@@ -3343,6 +3408,9 @@ static cl_int ensure_light_buf_and_host(
     }
     if (*buf_slot && (!host_slot || *host_slot) && *cap_slot >= required_bytes) {
         return CL_SUCCESS;
+    }
+    if (host_slot && *host_slot && queue) {
+        fn_clFinish(queue);
     }
     if (*buf_slot) {
         fn_clReleaseMemObject(*buf_slot);
@@ -3417,21 +3485,21 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         pthread_mutex_lock(&slot->slot_mutex);
     }
 
-    cl_int err = ensure_light_buf_and_host(dev, &slot->meta_buf, (void**)&slot->meta_host, &slot->meta_cap_bytes, CL_MEM_READ_ONLY, meta_bytes);
+    cl_int err = ensure_light_buf_and_host(dev, slot->queue, &slot->meta_buf, (void**)&slot->meta_host, &slot->meta_cap_bytes, CL_MEM_READ_ONLY, meta_bytes);
     if (err == CL_SUCCESS) {
-        err = ensure_light_buf_and_host(dev, &slot->voxel_info_buf, (void**)&slot->voxel_info_host, &slot->voxel_info_cap_bytes, CL_MEM_READ_ONLY, voxel_bytes);
+        err = ensure_light_buf_and_host(dev, slot->queue, &slot->voxel_info_buf, (void**)&slot->voxel_info_host, &slot->voxel_info_cap_bytes, CL_MEM_READ_ONLY, voxel_bytes);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_light_buf_and_host(dev, &slot->light_grid_buf, NULL, &slot->light_grid_cap_bytes, CL_MEM_READ_WRITE, voxel_bytes);
+        err = ensure_light_buf_and_host(dev, slot->queue, &slot->light_grid_buf, NULL, &slot->light_grid_cap_bytes, CL_MEM_READ_WRITE, voxel_bytes);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_light_buf_and_host(dev, &slot->sky_nibbles_buf, (void**)&slot->sky_nibbles_host, &slot->sky_nibbles_cap_bytes, CL_MEM_WRITE_ONLY, nibble_bytes);
+        err = ensure_light_buf_and_host(dev, slot->queue, &slot->sky_nibbles_buf, (void**)&slot->sky_nibbles_host, &slot->sky_nibbles_cap_bytes, CL_MEM_WRITE_ONLY, nibble_bytes);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_light_buf_and_host(dev, &slot->blk_nibbles_buf, (void**)&slot->blk_nibbles_host, &slot->blk_nibbles_cap_bytes, CL_MEM_WRITE_ONLY, nibble_bytes);
+        err = ensure_light_buf_and_host(dev, slot->queue, &slot->blk_nibbles_buf, (void**)&slot->blk_nibbles_host, &slot->blk_nibbles_cap_bytes, CL_MEM_WRITE_ONLY, nibble_bytes);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_light_buf_and_host(dev, &slot->sec_flags_buf, (void**)&slot->sec_flags_host, &slot->sec_flags_cap_bytes, CL_MEM_WRITE_ONLY, flags_bytes);
+        err = ensure_light_buf_and_host(dev, slot->queue, &slot->sec_flags_buf, (void**)&slot->sec_flags_host, &slot->sec_flags_cap_bytes, CL_MEM_WRITE_ONLY, flags_bytes);
     }
     if (err != CL_SUCCESS) {
         pthread_mutex_unlock(&slot->slot_mutex);
@@ -3446,6 +3514,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         err = fn_clEnqueueWriteBuffer(slot->queue, slot->voxel_info_buf, 0, 0, voxel_bytes, slot->voxel_info_host, 0, NULL, NULL);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -3469,6 +3538,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&handle->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         if (kern_ev) fn_clReleaseEvent(kern_ev);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
@@ -3488,6 +3558,8 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         if (jReadBlockLight && jOutBlkNibbles) {
             (*env)->SetByteArrayRegion(env, jOutBlkNibbles, 0, (jsize)nibble_bytes, (const jbyte*)slot->blk_nibbles_host);
         }
+    } else {
+        fn_clFinish(slot->queue);
     }
     uint64_t t_read1 = monotonic_ns();
 
@@ -3812,6 +3884,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_out_buf, 0, 0, out_bytes, out_ptr, 0, NULL, NULL);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(dev->compute_queue);
         pthread_mutex_unlock(&dev->compute_mutex);
         if (params_buf != params_stack) free(params_buf);
         return (jint)err;
@@ -3851,6 +3924,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     pthread_mutex_unlock(&handle->kernel_arg_mutex);
 
     if (err != CL_SUCCESS) {
+        fn_clFinish(dev->compute_queue);
         if (kern_ev) fn_clReleaseEvent(kern_ev);
         pthread_mutex_unlock(&dev->compute_mutex);
         if (params_buf != params_stack) free(params_buf);
@@ -3859,6 +3933,9 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
 
     uint64_t t_read0 = monotonic_ns();
     err = fn_clEnqueueReadBuffer(dev->compute_queue, dev->compute_out_buf, 1, 0, out_bytes, out_ptr, 0, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        fn_clFinish(dev->compute_queue);
+    }
     uint64_t t_read1 = monotonic_ns();
 
     uint64_t gpu_kern_ns = t_read1 >= t_kern0 ? (t_read1 - t_kern0) : 0;
@@ -4309,6 +4386,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         err = fn_clEnqueueFillBuffer(slot->queue, slot->carver_counts_buf, &zero_u32, sizeof(uint32_t), 0, carver_counts_bytes, 0, NULL, NULL);
     }
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         pthread_mutex_unlock(&slot->slot_mutex);
         return (jint)err;
     }
@@ -4518,6 +4596,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
 
     if (err != CL_SUCCESS) {
+        fn_clFinish(slot->queue);
         for (int si = 0; si < pipe->stage_count; si++) {
             if (stage_events[si]) fn_clReleaseEvent(stage_events[si]);
         }
@@ -4653,6 +4732,8 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         if (core_biomes_tmp && jOutCoreBiomes) {
             (*env)->SetByteArrayRegion(env, jOutCoreBiomes, 0, (jsize)core_biomes_bytes, core_biomes_tmp);
         }
+    } else {
+        fn_clFinish(slot->queue);
     }
     if (core_biomes_tmp && core_biomes_tmp != (jbyte*)slot->core_biomes_host_ptr) {
         free(core_biomes_tmp);
@@ -4688,6 +4769,9 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     if (stream_ev) {
         if (err == CL_SUCCESS) {
             err = fn_clWaitForEvents(1, &stream_ev);
+            if (err != CL_SUCCESS) {
+                fn_clFinish(slot->queue);
+            }
         }
         fn_clReleaseEvent(stream_ev);
         stream_ev = NULL;
@@ -5009,8 +5093,10 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         return CL_INVALID_VALUE;
     }
     void* host_in = (*env)->GetDirectBufferAddress(env, pinnedInDirectBuf);
+    jlong host_in_cap = (*env)->GetDirectBufferCapacity(env, pinnedInDirectBuf);
     void* host_out = (*env)->GetDirectBufferAddress(env, pinnedOutDirectBuf);
-    if (!host_in || !host_out) {
+    jlong host_out_cap = (*env)->GetDirectBufferCapacity(env, pinnedOutDirectBuf);
+    if (!host_in || !host_out || host_in_cap < (jlong)inBytes || host_out_cap < (jlong)outBytes) {
         return CL_INVALID_VALUE;
     }
 
@@ -5022,6 +5108,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     cl_int err = fn_clEnqueueWriteBuffer(
         q->queue, q->d_in[bufIdx], 0, 0, (size_t)inBytes, host_in, 0, NULL, NULL);
     if (err != CL_SUCCESS) {
+        fn_clFinish(q->queue);
         pthread_mutex_unlock(&q->queue_mutex);
         return (jint)err;
     }
@@ -5051,6 +5138,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
         pthread_mutex_unlock(&clearProg->kernel_arg_mutex);
         if (err != CL_SUCCESS) {
+            fn_clFinish(q->queue);
             pthread_mutex_unlock(&q->queue_mutex);
             return (jint)err;
         }
@@ -5064,6 +5152,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         }
         pthread_mutex_unlock(&buildProg->kernel_arg_mutex);
         if (err != CL_SUCCESS) {
+            fn_clFinish(q->queue);
             pthread_mutex_unlock(&q->queue_mutex);
             return (jint)err;
         }
@@ -5084,6 +5173,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
     pthread_mutex_unlock(&evalProg->kernel_arg_mutex);
     if (err != CL_SUCCESS) {
+        fn_clFinish(q->queue);
         pthread_mutex_unlock(&q->queue_mutex);
         return (jint)err;
     }
@@ -5092,6 +5182,13 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         q->queue, q->d_out[bufIdx], 0, 0, (size_t)outBytes, host_out, 0, NULL, &q->done_ev[bufIdx]);
     if (err == CL_SUCCESS) {
         err = fn_clFlush(q->queue);
+    }
+    if (err != CL_SUCCESS) {
+        fn_clFinish(q->queue);
+        if (q->done_ev[bufIdx]) {
+            fn_clReleaseEvent(q->done_ev[bufIdx]);
+            q->done_ev[bufIdx] = NULL;
+        }
     }
     pthread_mutex_unlock(&q->queue_mutex);
     return (jint)err;

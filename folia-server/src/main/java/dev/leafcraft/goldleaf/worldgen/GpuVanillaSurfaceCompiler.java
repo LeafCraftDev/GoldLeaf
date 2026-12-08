@@ -189,7 +189,7 @@ public final class GpuVanillaSurfaceCompiler {
         boolean hasHeightmaps,
         java.util.concurrent.ConcurrentHashMap<Holder<Biome>, Byte> holderIdCache,
         DensityFunctionIrLowerer.@Nullable SeedTables seedTables,
-        byte[] clayBands64,
+        byte[] clayBands192,
         long[] rngSeeds
     ) {
         CompiledCpuSurfaceProgram(
@@ -201,7 +201,7 @@ public final class GpuVanillaSurfaceCompiler {
             final boolean hasHeightmaps
         ) {
             this(c11Source, entrySymbol, blockPalette, biomeKeyToId, defaultFluidIsAir, hasHeightmaps,
-                new java.util.concurrent.ConcurrentHashMap<>(128), null, new byte[64], new long[2]);
+                new java.util.concurrent.ConcurrentHashMap<>(128), null, new byte[192], new long[2]);
         }
 
         CompiledCpuSurfaceProgram(
@@ -212,11 +212,11 @@ public final class GpuVanillaSurfaceCompiler {
             final boolean defaultFluidIsAir,
             final boolean hasHeightmaps,
             final DensityFunctionIrLowerer.@Nullable SeedTables seedTables,
-            final byte[] clayBands64,
+            final byte[] clayBands192,
             final long[] rngSeeds
         ) {
             this(c11Source, entrySymbol, blockPalette, biomeKeyToId, defaultFluidIsAir, hasHeightmaps,
-                new java.util.concurrent.ConcurrentHashMap<>(128), seedTables, clayBands64, rngSeeds);
+                new java.util.concurrent.ConcurrentHashMap<>(128), seedTables, clayBands192, rngSeeds);
         }
 
         byte mapBiomeByte(final Holder<Biome> biome) {
@@ -248,7 +248,7 @@ public final class GpuVanillaSurfaceCompiler {
                 && this.hasHeightmaps == other.hasHeightmaps
                 && Objects.equals(this.holderIdCache, other.holderIdCache)
                 && Objects.equals(this.seedTables, other.seedTables)
-                && Arrays.equals(this.clayBands64, other.clayBands64)
+                && Arrays.equals(this.clayBands192, other.clayBands192)
                 && Arrays.equals(this.rngSeeds, other.rngSeeds));
         }
 
@@ -264,7 +264,7 @@ public final class GpuVanillaSurfaceCompiler {
                 this.seedTables
             );
             result = 31 * result + Arrays.hashCode(this.blockPalette);
-            result = 31 * result + Arrays.hashCode(this.clayBands64);
+            result = 31 * result + Arrays.hashCode(this.clayBands192);
             return 31 * result + Arrays.hashCode(this.rngSeeds);
         }
 
@@ -278,7 +278,7 @@ public final class GpuVanillaSurfaceCompiler {
                 + ", hasHeightmaps=" + this.hasHeightmaps
                 + ", holderIdCache=" + this.holderIdCache
                 + ", seedTables=" + this.seedTables
-                + ", clayBands64=" + Arrays.toString(this.clayBands64)
+                + ", clayBands192=" + Arrays.toString(this.clayBands192)
                 + ", rngSeeds=" + Arrays.toString(this.rngSeeds) + "]";
         }
     }
@@ -373,11 +373,11 @@ public final class GpuVanillaSurfaceCompiler {
             return out;
         }
 
-        byte[] extractClayBands64() {
-            final byte[] out = new byte[64];
+        byte[] extractClayBands192() {
+            final byte[] out = new byte[192];
             if (this.usesClayBands) {
                 final BlockState[] bands = this.materialSystem.goldleaf$clayBands();
-                for (int i = 0; i < 64; i++) {
+                for (int i = 0; i < 192; i++) {
                     out[i] = (byte) this.blockToId.getOrDefault(bands[i % bands.length], 1).intValue();
                 }
             }
@@ -1016,7 +1016,7 @@ public final class GpuVanillaSurfaceCompiler {
             ctx.defaultFluidIsAir,
             ctx.blockPalette.size() <= 64,
             dyn ? DensityFunctionIrLowerer.SeedTables.extract(auxLowered.module()) : null,
-            ctx.extractClayBands64(),
+            ctx.extractClayBands192(),
             ctx.dynamicRngSeedsArray()
         );
     }
@@ -1170,6 +1170,21 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("    return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 40) * 5.9604645e-8f;\n");
         sb.append("}\n\n");
 
+        sb.append("static inline int gl_xoroshiro_next_int(ulong* s0_p, ulong* s1_p, const uint bound) {\n");
+        sb.append("    ulong random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);\n");
+        sb.append("    ulong prod = random_bits * (ulong)bound;\n");
+        sb.append("    uint frac = (uint)prod;\n");
+        sb.append("    if (frac < bound) {\n");
+        sb.append("        const uint threshold = (uint)(0u - bound) % bound;\n");
+        sb.append("        while (frac < threshold) {\n");
+        sb.append("            random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);\n");
+        sb.append("            prod = random_bits * (ulong)bound;\n");
+        sb.append("            frac = (uint)prod;\n");
+        sb.append("        }\n");
+        sb.append("    }\n");
+        sb.append("    return (int)(prod >> 32);\n");
+        sb.append("}\n\n");
+
         sb.append("static inline float gl_xoroshiro_next_double_f32(ulong* s0_p, ulong* s1_p) {\n");
         sb.append("    return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 11) * 1.11022302e-16f;\n");
         sb.append("}\n\n");
@@ -1313,8 +1328,8 @@ public final class GpuVanillaSurfaceCompiler {
 
         if (ctx.usesClayBands && !(hostC && ctx.dynamicSeedTables)) {
             final BlockState[] bands = ctx.materialSystem.goldleaf$clayBands();
-            sb.append(cq).append("uchar gl_clay_bands[64] = {");
-            for (int i = 0; i < 64; i++) {
+            sb.append(cq).append("uchar gl_clay_bands[192] = {");
+            for (int i = 0; i < 192; i++) {
                 if (i > 0) {
                     sb.append(',');
                 }
@@ -1673,7 +1688,10 @@ public final class GpuVanillaSurfaceCompiler {
             final int id = ctx.blockToId.get(blk.resultState());
             sb.append(indent).append("return ").append(id).append(";\n");
         } else if (rule instanceof BandlandsRule) {
-            sb.append(indent).append("return (int)gl_clay_bands[(by + (int)floor(clay_offset * 4.0f + 0.5f)) & 63];\n");
+            sb.append(indent).append("{\n");
+            sb.append(indent).append("    const int cb_idx = (by + (int)floor(clay_offset * 4.0f + 0.5f)) % 192;\n");
+            sb.append(indent).append("    return (int)gl_clay_bands[cb_idx < 0 ? cb_idx + 192 : cb_idx];\n");
+            sb.append(indent).append("}\n");
         } else if (rule instanceof OreVeinRule ore) {
             final int[] customIdx = ctx.customOreVeinAuxIdx.get(ore);
             if (customIdx != null) {
@@ -2369,6 +2387,7 @@ public final class GpuVanillaSurfaceCompiler {
             sb.append("        ore_has_vein = 0;\n");
         }
         sb.append("    }\n");
+        sb.append("    barrier(CLK_LOCAL_MEM_FENCE);\n");
         sb.append("    const int max_block_y = min_block_y + section_count * 16 - 1;\n");
         sb.append("    int world_surf_y = min_block_y;\n");
         sb.append("    for (int y = max_block_y; y >= min_block_y; y--) {\n");
@@ -2590,8 +2609,8 @@ public final class GpuVanillaSurfaceCompiler {
             } else {
                 sb.append("                    ulong fs0 = gl_mth_get_seed(bx, 0, bz) ^ ").append(toUnsignedHex(noiseRng.seedLo())).append(";\n");
                 sb.append("                    ulong fs1 = ").append(toUnsignedHex(noiseRng.seedHi())).append(";\n");
-                sb.append("                    const int max_snow = 2 + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 4UL) >> 32);\n");
-                sb.append("                    const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 10UL) >> 32);\n");
+                sb.append("                    const int max_snow = 2 + gl_xoroshiro_next_int(&fs0, &fs1, 4u);\n");
+                sb.append("                    const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + gl_xoroshiro_next_int(&fs0, &fs1, 10u);\n");
                 fsNextDouble = "gl_xoroshiro_next_double_f32(&fs0, &fs1)";
             }
             sb.append("                    int snow_d = 0;\n");
@@ -3057,8 +3076,8 @@ public final class GpuVanillaSurfaceCompiler {
                 } else {
                     sb.append("                                ulong fs0 = gl_mth_get_seed(bx, 0, bz) ^ gl_rng_seeds[").append(noiseRngSlot).append("];\n")
                         .append("                                ulong fs1 = gl_rng_seeds[").append(noiseRngSlot + 1).append("];\n")
-                        .append("                                const int max_snow = 2 + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 4ULL) >> 32);\n")
-                        .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 10ULL) >> 32);\n");
+                        .append("                                const int max_snow = 2 + gl_xoroshiro_next_int(&fs0, &fs1, 4u);\n")
+                        .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + gl_xoroshiro_next_int(&fs0, &fs1, 10u);\n");
                     fsNextDouble = "gl_xoroshiro_next_double_f32(&fs0, &fs1)";
                 }
             } else if (noiseRng.isLegacy()) {
@@ -3069,8 +3088,8 @@ public final class GpuVanillaSurfaceCompiler {
             } else {
                 sb.append("                                ulong fs0 = gl_mth_get_seed(bx, 0, bz) ^ ").append(toUnsignedHex(noiseRng.seedLo(), true)).append(";\n")
                     .append("                                ulong fs1 = ").append(toUnsignedHex(noiseRng.seedHi(), true)).append(";\n")
-                    .append("                                const int max_snow = 2 + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 4ULL) >> 32);\n")
-                    .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 10ULL) >> 32);\n");
+                    .append("                                const int max_snow = 2 + gl_xoroshiro_next_int(&fs0, &fs1, 4u);\n")
+                    .append("                                const int min_snow_y = ").append(ctx.seaLevel + 18).append(" + gl_xoroshiro_next_int(&fs0, &fs1, 10u);\n");
                 fsNextDouble = "gl_xoroshiro_next_double_f32(&fs0, &fs1)";
             }
             sb.append("                                int snow_d = 0;\n")

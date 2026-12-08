@@ -4,9 +4,13 @@ import com.mojang.logging.LogUtils;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -16,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
@@ -44,6 +49,11 @@ public final class NativeLibraryFallbackCompiler {
 
     private static final Logger LOGGER = LogUtils.getClassLogger();
     private static final long COMPILE_TIMEOUT_SEC = 120L;
+    private static final Set<PosixFilePermission> OWNER_ONLY_DIR_PERMS =
+        PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> OWNER_ONLY_FILE_PERMS =
+        PosixFilePermissions.fromString("rwx------");
+    private static volatile Path fallbackPrivateTempCacheRoot;
 
     private NativeLibraryFallbackCompiler() {
     }
@@ -200,14 +210,15 @@ public final class NativeLibraryFallbackCompiler {
         final String libFileName = sharedLibraryFileName(libraryBaseName, osName);
 
         final String cacheHash = computeBuildHash(libraryBaseName, normOs, normArch, compiler, files);
-        final Path cacheDir = cacheRoot.resolve("src-" + cacheHash);
+        final Path safeCacheRoot = ensurePrivateCacheDirectory(cacheRoot);
+        final Path cacheDir = ensurePrivateSubdirectory(safeCacheRoot, "src-" + cacheHash);
         final Path targetLib = cacheDir.resolve(libFileName);
-        if (Files.isRegularFile(targetLib) && Files.size(targetLib) > 0L) {
+        final Path digestFile = cacheDir.resolve(libFileName + ".sha256");
+        if (isVerifiedCachedCompiledLib(targetLib, digestFile)) {
             return targetLib;
         }
 
-        Files.createDirectories(cacheDir);
-        final Path workDir = Files.createTempDirectory(cacheDir, ".build_");
+        final Path workDir = createPrivateTempDir(cacheDir, ".build_");
         final long startNanos = System.nanoTime();
         try {
             for (final Map.Entry<String, byte[]> entry : files.entrySet()) {
@@ -284,13 +295,17 @@ public final class NativeLibraryFallbackCompiler {
                 return null;
             }
 
+            restrictOwnerOnlyIfPosix(tmpLib);
+            final String builtSha256 = sha256Hex(tmpLib);
             try {
                 Files.move(tmpLib, targetLib, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (final IOException ignored) {
-                if (!Files.isRegularFile(targetLib) || Files.size(targetLib) == 0L) {
+                if (!isVerifiedCachedCompiledLib(targetLib, digestFile)) {
                     Files.move(tmpLib, targetLib, StandardCopyOption.REPLACE_EXISTING);
                 }
             }
+            restrictOwnerOnlyIfPosix(targetLib);
+            writeDigestFileAtomically(cacheDir, digestFile, builtSha256);
             LOGGER.info(
                 "[GoldLeafNative] Compiled fallback {} for {}/{} using {} in {} ms (cached at {})",
                 libraryBaseName, normOs, normArch, compiler,
@@ -409,28 +424,42 @@ public final class NativeLibraryFallbackCompiler {
     }
 
     public static Path extractToDeterministicCache(final byte[] bytes, final String fileName) throws IOException {
+        return extractToPrivateCache(defaultCacheRoot(), bytes, fileName);
+    }
+
+    static Path extractToPrivateCache(
+        final Path cacheRoot,
+        final byte[] bytes,
+        final String fileName
+    ) throws IOException {
+        final byte[] expectedDigest;
         final String hash;
         try {
-            final byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
-            hash = HexFormat.of().formatHex(digest).substring(0, 16);
+            expectedDigest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            hash = HexFormat.of().formatHex(expectedDigest).substring(0, 16);
         } catch (final NoSuchAlgorithmException ex) {
             throw new IOException("SHA-256 unavailable", ex);
         }
-        final Path cacheDir = defaultCacheRoot().resolve(hash);
-        Files.createDirectories(cacheDir);
+        final Path safeRoot = ensurePrivateCacheDirectory(cacheRoot);
+        final Path cacheDir = ensurePrivateSubdirectory(safeRoot, hash);
         final Path target = cacheDir.resolve(fileName);
-        if (Files.isRegularFile(target) && Files.size(target) == bytes.length) {
+        if (isVerifiedExtractedFile(target, bytes.length, expectedDigest)) {
             return target;
         }
-        final Path tmp = Files.createTempFile(cacheDir, ".tmp_", "_" + fileName);
+        final Path tmp = createPrivateTempFile(cacheDir, ".tmp_", "_" + fileName);
         try {
             Files.write(tmp, bytes);
+            restrictOwnerOnlyIfPosix(tmp);
             try {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (final IOException ignored) {
-                if (!Files.isRegularFile(target) || Files.size(target) != bytes.length) {
+                if (!isVerifiedExtractedFile(target, bytes.length, expectedDigest)) {
                     Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
                 }
+            }
+            restrictOwnerOnlyIfPosix(target);
+            if (!isVerifiedExtractedFile(target, bytes.length, expectedDigest)) {
+                throw new IOException("Cached native library failed SHA-256 verification after extraction (S-004): " + target);
             }
             return target;
         } finally {
@@ -439,7 +468,202 @@ public final class NativeLibraryFallbackCompiler {
     }
 
     private static Path defaultCacheRoot() {
-        return Path.of(System.getProperty("java.io.tmpdir", "."), "goldleaf-native-cache");
+        final String override = System.getProperty("goldleaf.native.cache.dir");
+        if (override != null && !override.isBlank()) {
+            return Path.of(override.trim());
+        }
+        return Path.of(System.getProperty("user.dir", "."), ".goldleaf-native-cache");
+    }
+
+    private static boolean isPosixFs() {
+        return FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+    }
+
+    private static Path ensurePrivateCacheDirectory(final Path preferredRoot) throws IOException {
+        try {
+            return createOrVerifyOwnerOnlyDir(preferredRoot);
+        } catch (final IOException ex) {
+            LOGGER.warn(
+                "[GoldLeafNative S-004] Refusing unsafe or unwritable native cache root {} ({}); falling back to private temp dir",
+                preferredRoot,
+                ex.getMessage()
+            );
+            Path fallback = fallbackPrivateTempCacheRoot;
+            if (fallback != null && isSafePrivateDirectory(fallback)) {
+                return fallback;
+            }
+            fallback = createPrivateTempDir(null, "goldleaf-native-cache-");
+            fallbackPrivateTempCacheRoot = fallback;
+            return fallback;
+        }
+    }
+
+    private static Path ensurePrivateSubdirectory(final Path parent, final String childName) throws IOException {
+        return createOrVerifyOwnerOnlyDir(parent.resolve(childName));
+    }
+
+    private static Path createOrVerifyOwnerOnlyDir(final Path dir) throws IOException {
+        if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            if (Files.isSymbolicLink(dir) || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Native cache path is a symlink or non-directory: " + dir);
+            }
+            if (isPosixFs()) {
+                verifyPosixOwnerAndRestrictMode(dir);
+            }
+            return dir;
+        }
+        if (isPosixFs()) {
+            Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR_PERMS));
+            verifyPosixOwnerAndRestrictMode(dir);
+        } else {
+            Files.createDirectories(dir);
+        }
+        return dir;
+    }
+
+    private static boolean isSafePrivateDirectory(final Path dir) {
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)
+            || Files.isSymbolicLink(dir)
+            || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
+        }
+        if (!isPosixFs()) {
+            return true;
+        }
+        try {
+            verifyPosixOwnerAndRestrictMode(dir);
+            return true;
+        } catch (final IOException ex) {
+            return false;
+        }
+    }
+
+    private static void verifyPosixOwnerAndRestrictMode(final Path path) throws IOException {
+        final String currentUser = System.getProperty("user.name");
+        final String owner = Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).getName();
+        if (currentUser != null && !currentUser.isBlank() && owner != null && !owner.isBlank() && !currentUser.equals(owner)) {
+            throw new IOException("Native cache directory owner mismatch (expected " + currentUser + ", got " + owner + "): " + path);
+        }
+        final Set<PosixFilePermission> perms = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS);
+        if (perms.contains(PosixFilePermission.GROUP_WRITE) || perms.contains(PosixFilePermission.OTHERS_WRITE)) {
+            Files.setPosixFilePermissions(path, OWNER_ONLY_DIR_PERMS);
+            final Set<PosixFilePermission> updated = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS);
+            if (updated.contains(PosixFilePermission.GROUP_WRITE) || updated.contains(PosixFilePermission.OTHERS_WRITE)) {
+                throw new IOException("Native cache directory remains group/world writable: " + path);
+            }
+        }
+    }
+
+    private static void restrictOwnerOnlyIfPosix(final Path file) throws IOException {
+        if (isPosixFs()) {
+            Files.setPosixFilePermissions(file, OWNER_ONLY_FILE_PERMS);
+        }
+    }
+
+    private static Path createPrivateTempDir(final Path parent, final String prefix) throws IOException {
+        if (isPosixFs()) {
+            final var attr = PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR_PERMS);
+            return parent != null ? Files.createTempDirectory(parent, prefix, attr) : Files.createTempDirectory(prefix, attr);
+        }
+        return parent != null ? Files.createTempDirectory(parent, prefix) : Files.createTempDirectory(prefix);
+    }
+
+    private static Path createPrivateTempFile(final Path parent, final String prefix, final String suffix) throws IOException {
+        if (isPosixFs()) {
+            final var attr = PosixFilePermissions.asFileAttribute(OWNER_ONLY_FILE_PERMS);
+            return Files.createTempFile(parent, prefix, suffix, attr);
+        }
+        return Files.createTempFile(parent, prefix, suffix);
+    }
+
+    private static boolean isVerifiedExtractedFile(
+        final Path target,
+        final int expectedLength,
+        final byte[] expectedSha256
+    ) {
+        try {
+            if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(target)
+                || !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(target) != expectedLength) {
+                return false;
+            }
+            if (isPosixFs()) {
+                final Set<PosixFilePermission> perms = Files.getPosixFilePermissions(target, LinkOption.NOFOLLOW_LINKS);
+                if (perms.contains(PosixFilePermission.GROUP_WRITE) || perms.contains(PosixFilePermission.OTHERS_WRITE)) {
+                    return false;
+                }
+            }
+            return MessageDigest.isEqual(sha256File(target), expectedSha256);
+        } catch (final IOException ex) {
+            return false;
+        }
+    }
+
+    private static boolean isVerifiedCachedCompiledLib(final Path targetLib, final Path digestFile) {
+        try {
+            if (!Files.exists(targetLib, LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(targetLib)
+                || !Files.isRegularFile(targetLib, LinkOption.NOFOLLOW_LINKS)
+                || Files.size(targetLib) <= 0L
+                || !Files.exists(digestFile, LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(digestFile)
+                || !Files.isRegularFile(digestFile, LinkOption.NOFOLLOW_LINKS)) {
+                return false;
+            }
+            if (isPosixFs()) {
+                final Set<PosixFilePermission> perms = Files.getPosixFilePermissions(targetLib, LinkOption.NOFOLLOW_LINKS);
+                if (perms.contains(PosixFilePermission.GROUP_WRITE) || perms.contains(PosixFilePermission.OTHERS_WRITE)) {
+                    return false;
+                }
+            }
+            final String recorded = Files.readString(digestFile, StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+            if (recorded.length() != 64) {
+                return false;
+            }
+            final byte[] expected = HexFormat.of().parseHex(recorded);
+            return MessageDigest.isEqual(sha256File(targetLib), expected);
+        } catch (final IOException | IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
+    private static void writeDigestFileAtomically(
+        final Path cacheDir,
+        final Path digestFile,
+        final String hexDigest
+    ) throws IOException {
+        final Path tmp = createPrivateTempFile(cacheDir, ".sha_", ".tmp");
+        try {
+            Files.writeString(tmp, hexDigest + "\n", StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, digestFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (final IOException ignored) {
+                Files.move(tmp, digestFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static byte[] sha256File(final Path file) throws IOException {
+        try {
+            final MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = Files.newInputStream(file)) {
+                final byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    md.update(buf, 0, n);
+                }
+            }
+            return md.digest();
+        } catch (final NoSuchAlgorithmException ex) {
+            throw new IOException("SHA-256 unavailable", ex);
+        }
+    }
+
+    private static String sha256Hex(final Path file) throws IOException {
+        return HexFormat.of().formatHex(sha256File(file));
     }
 
     private static String computeBuildHash(

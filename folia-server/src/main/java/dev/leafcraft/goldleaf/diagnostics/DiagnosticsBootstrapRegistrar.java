@@ -14,6 +14,8 @@ import dev.leafcraft.goldleaf.worldgen.WorldgenStageProfiler;
 import io.papermc.paper.configuration.GlobalConfiguration;
 import io.papermc.paper.spi.ChunkActivityCounters;
 import io.papermc.paper.spi.PaperDiagnosticsSpi;
+import java.lang.management.ManagementFactory;
+import java.lang.management.OperatingSystemMXBean;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -236,6 +238,9 @@ public final class DiagnosticsBootstrapRegistrar {
                 warnCount,
                 hazardCount
             );
+            final List<String> jvmInputArguments = ManagementFactory.getRuntimeMXBean().getInputArguments();
+            final int javaFeatureVersion = Runtime.version().feature();
+            final long hostTotalRamBytes = detectHostTotalRamBytes();
             final List<HardwareConfigAdvisor.Advisory> advisories = HardwareConfigAdvisor.evaluate(
                 new HardwareConfigAdvisor.EvaluationInput(
                     hw,
@@ -243,13 +248,24 @@ public final class DiagnosticsBootstrapRegistrar {
                     configuredThreads,
                     hopperCheck,
                     aggressiveEntityActivation,
-                    hasRecentVerifiedBackup
+                    hasRecentVerifiedBackup,
+                    jvmInputArguments,
+                    javaFeatureVersion,
+                    hostTotalRamBytes
                 )
             );
             LOGGER.info("\n{}", GoldLeafStartupSummary.formatWithAdvisories(summaryInput, advisories));
         } catch (final Throwable t) {
             LOGGER.warn("Failed to emit GoldLeaf startup summary", t);
         }
+    }
+
+    private static long detectHostTotalRamBytes() {
+        final OperatingSystemMXBean osBean = ManagementFactory.getOperatingSystemMXBean();
+        if (osBean instanceof com.sun.management.OperatingSystemMXBean sunOs) {
+            return Math.max(0L, sunOs.getTotalMemorySize());
+        }
+        return 0L;
     }
 
     private static @Nullable List<WatchdogDiagnosticsRegistry.PlayerLocationSnapshot> collectWatchdogPlayersLockFree(

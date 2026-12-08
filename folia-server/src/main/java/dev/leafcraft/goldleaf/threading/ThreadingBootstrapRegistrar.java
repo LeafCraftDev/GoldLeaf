@@ -6,6 +6,7 @@ import dev.leafcraft.goldleaf.worldgen.WorldgenWorkerPacer;
 import io.papermc.paper.spi.PaperThreadingSpi;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.TickRegions;
+import io.papermc.paper.threadedregions.spi.TickThreadScratchPool;
 import net.minecraft.server.level.ServerLevel;
 import org.jspecify.annotations.Nullable;
 
@@ -19,6 +20,10 @@ public final class ThreadingBootstrapRegistrar {
     }
 
     public static void register(final @Nullable GoldLeafConfig config) {
+        if (config != null && config.threading != null) {
+            TickThreadScratchPool.setEnabled(config.threading.scratchPoolEnabled);
+            TickThreadScratchPool.setShrinkIntervalTicks(config.threading.scratchPoolShrinkIntervalTicks);
+        }
         PaperThreadingSpi.register(new PaperThreadingSpi.Provider() {
             @Override
             public int resolveTickThreads(final int configuredThreads) {

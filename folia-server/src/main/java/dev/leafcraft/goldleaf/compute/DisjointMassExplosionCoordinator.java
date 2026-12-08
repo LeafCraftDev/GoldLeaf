@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Objects;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Conservative blast-AABB disjointness coordinator for coalesced same-tick mass explosion
@@ -27,6 +29,8 @@ import org.jspecify.annotations.Nullable;
  */
 @NullMarked
 public final class DisjointMassExplosionCoordinator {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(DisjointMassExplosionCoordinator.class);
 
     /**
      * Conservative blast reach multiplier: vanilla ray intensity starts at up to {@code 1.3 * power}
@@ -147,49 +151,56 @@ public final class DisjointMassExplosionCoordinator {
         Objects.requireNonNull(wave, "wave");
         Objects.requireNonNull(arbiter, "arbiter");
 
-        final MassExplosionRaycastKernel.PackedBatch packed = MassExplosionRaycastKernel.packBatch(
+        try (MassExplosionRaycastKernel.PooledPackedBatch pooled = MassExplosionRaycastKernel.packBatchPooled(
             sizeX, sizeY, sizeZ, resistances, wave
-        );
-        final GoldLeafWorkloadArbiter.ArbiterPolicy policy = arbiter.currentPolicy();
-        final long estVram = (long) packed.inputBytes() + (long) packed.outputBytes();
+        )) {
+            final MassExplosionRaycastKernel.PackedBatch packed = pooled.batch();
+            final GoldLeafWorkloadArbiter.ArbiterPolicy policy = arbiter.currentPolicy();
+            final long estVram = (long) packed.inputBytes() + (long) packed.outputBytes();
 
-        if (!policy.massExplosionEnabled() || computeService == null || kernelHandle == null || kernelHandle.isClosed()) {
-            return runCpu(wave, packed, GoldLeafWorkloadArbiter.SpillReason.ARBITER_DISABLED);
-        }
+            if (!policy.massExplosionEnabled() || computeService == null || kernelHandle == null || kernelHandle.isClosed()) {
+                return runCpu(wave, packed, GoldLeafWorkloadArbiter.SpillReason.ARBITER_DISABLED);
+            }
 
-        final GoldLeafWorkloadArbiter.DispatchAdmission admission = arbiter.tryAcquireGpuDispatch(
-            GoldLeafWorkloadArbiter.PriorityLane.P0_CRITICAL_BURST,
-            estVram,
-            wave.size(),
-            policy.massExplosionMinBatch(),
-            computeService.gpuCircuitBreaker(),
-            nowNanos
-        );
-        if (!admission.admittedGpu() || admission.lease() == null) {
-            return runCpu(wave, packed, admission.spillReason());
-        }
-
-        try (GoldLeafWorkloadArbiter.Lease ignored = admission.lease()) {
-            final ComputeService.DispatchRequest req = new ComputeService.DispatchRequest(
-                packed.inputBuffer(),
-                packed.inputBytes(),
-                packed.outputBuffer(),
-                packed.outputBytes(),
-                packed.params(),
-                packed.globalWorkItems(),
-                0,
-                true
+            final GoldLeafWorkloadArbiter.DispatchAdmission admission = arbiter.tryAcquireGpuDispatch(
+                GoldLeafWorkloadArbiter.PriorityLane.P0_CRITICAL_BURST,
+                estVram,
+                wave.size(),
+                policy.massExplosionMinBatch(),
+                computeService.gpuCircuitBreaker(),
+                nowNanos
             );
-            final ComputeService.DispatchResult res = kernelHandle.dispatchAsync(req).join();
-            final int[] words = extractBitsetWords(packed.outputBuffer(), packed.outputBytes());
-            return new WaveResult(
-                List.copyOf(wave),
-                words,
-                res.backend() == ComputeService.ExecutionBackend.OPENCL_GPU,
-                GoldLeafWorkloadArbiter.SpillReason.NONE
-            );
-        } catch (final RuntimeException ex) {
-            return runCpu(wave, packed, GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN);
+            if (!admission.admittedGpu() || admission.lease() == null) {
+                return runCpu(wave, packed, admission.spillReason());
+            }
+
+            try (GoldLeafWorkloadArbiter.Lease ignored = admission.lease()) {
+                final ComputeService.DispatchRequest req = new ComputeService.DispatchRequest(
+                    packed.inputBuffer(),
+                    packed.inputBytes(),
+                    packed.outputBuffer(),
+                    packed.outputBytes(),
+                    packed.params(),
+                    packed.globalWorkItems(),
+                    0,
+                    true
+                );
+                final ComputeService.DispatchResult res = kernelHandle.dispatchAsync(req).join();
+                final int[] words = extractBitsetWords(packed.outputBuffer(), packed.outputBytes());
+                return new WaveResult(
+                    List.copyOf(wave),
+                    words,
+                    res.backend() == ComputeService.ExecutionBackend.OPENCL_GPU,
+                    GoldLeafWorkloadArbiter.SpillReason.NONE
+                );
+            } catch (final RuntimeException ex) {
+                LOGGER.warn(
+                    "[GoldLeaf-Arbiter S-004] Disjoint mass explosion GPU dispatch failed ({} explosions); falling back to CPU",
+                    wave.size(),
+                    ex
+                );
+                return runCpu(wave, packed, GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN);
+            }
         }
     }
 
@@ -198,7 +209,7 @@ public final class DisjointMassExplosionCoordinator {
         final MassExplosionRaycastKernel.PackedBatch packed,
         final GoldLeafWorkloadArbiter.SpillReason reason
     ) {
-        final ByteBuffer out = ByteBuffer.allocate(packed.outputBytes()).order(ByteOrder.LITTLE_ENDIAN);
+        final ByteBuffer out = packed.outputBuffer();
         MassExplosionRaycastKernel.executeCpu(
             packed.inputBuffer(),
             null,

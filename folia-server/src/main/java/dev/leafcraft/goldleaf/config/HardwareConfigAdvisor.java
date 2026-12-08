@@ -27,17 +27,56 @@ public final class HardwareConfigAdvisor {
     ) {
     }
 
+    private static final int COMPACT_HEADERS_MIN_JAVA_FEATURE = 25;
+    private static final long SMALL_HOST_RAM_BYTES = 8L * 1024L * 1024L * 1024L;
+
     public record EvaluationInput(
         HardwareEnvelope hardware,
         GoldLeafConfig config,
         int configuredTickThreads,
         int spigotHopperCheck,
         boolean aggressiveEntityActivation,
-        boolean hasRecentVerifiedBackup
+        boolean hasRecentVerifiedBackup,
+        List<String> jvmInputArguments,
+        int javaFeatureVersion,
+        long hostTotalRamBytes
     ) {
+        public EvaluationInput {
+            jvmInputArguments = jvmInputArguments == null ? List.of() : List.copyOf(jvmInputArguments);
+        }
+
+        public EvaluationInput(
+            final HardwareEnvelope hardware,
+            final GoldLeafConfig config,
+            final int configuredTickThreads,
+            final int spigotHopperCheck,
+            final boolean aggressiveEntityActivation,
+            final boolean hasRecentVerifiedBackup
+        ) {
+            this(
+                hardware,
+                config,
+                configuredTickThreads,
+                spigotHopperCheck,
+                aggressiveEntityActivation,
+                hasRecentVerifiedBackup,
+                List.of(),
+                0,
+                0L
+            );
+        }
     }
 
     private HardwareConfigAdvisor() {
+    }
+
+    private static boolean hasJvmFlag(final List<String> args, final String flag) {
+        for (final String arg : args) {
+            if (flag.equals(arg)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static List<Advisory> evaluate(final EvaluationInput input) {
@@ -90,6 +129,30 @@ public final class HardwareConfigAdvisor {
                 Severity.INFO,
                 "storage.format=lca is active without a recent verified backup marker; run"
                     + " LcaMigrationCli --verify periodically to confirm lossless .lca <-> .mca parity (ADR-014)."
+            ));
+        }
+
+        if (input.javaFeatureVersion() >= COMPACT_HEADERS_MIN_JAVA_FEATURE
+            && !hasJvmFlag(input.jvmInputArguments(), "-XX:+UseCompactObjectHeaders")) {
+            advisories.add(new Advisory(
+                "COMPACT_OBJECT_HEADERS_AVAILABLE",
+                Severity.INFO,
+                "Running on JDK " + input.javaFeatureVersion()
+                    + " without -XX:+UseCompactObjectHeaders; adding it (or using scripts/goldleaf-launch.py)"
+                    + " shrinks object headers from 12-16B to 8B for ~10-20% lower active heap (ADR-037)."
+            ));
+        }
+
+        if (input.hostTotalRamBytes() > 0L
+            && input.hostTotalRamBytes() <= SMALL_HOST_RAM_BYTES
+            && hasJvmFlag(input.jvmInputArguments(), "-XX:+AlwaysPreTouch")) {
+            final long hostGiB = Math.max(1L, input.hostTotalRamBytes() / (1024L * 1024L * 1024L));
+            advisories.add(new Advisory(
+                "PRETOUCH_SMALL_HOST",
+                Severity.INFO,
+                "-XX:+AlwaysPreTouch is active on a ~" + hostGiB
+                    + " GiB host; pre-touching forces the entire heap into physical RSS at startup and"
+                    + " increases OOM-killer risk on constrained hosts (ADR-037)."
             ));
         }
 

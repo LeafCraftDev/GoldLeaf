@@ -435,8 +435,9 @@ public final class AutosaveLcaModeAPackCoordinator {
                 continue;
             }
 
-            try (GoldLeafWorkloadArbiter.Lease ignored = admission.lease()) {
-                final LcaModeAPackKernel.PackedBatch packed = LcaModeAPackKernel.packBatch(slice);
+            try (GoldLeafWorkloadArbiter.Lease ignored = admission.lease();
+                 LcaModeAPackKernel.PooledPackedBatch pooled = LcaModeAPackKernel.packBatchPooled(slice)) {
+                final LcaModeAPackKernel.PackedBatch packed = pooled.batch();
                 final ComputeService.DispatchResult res = computeService.dispatchPreAdmittedSync(
                     kernelHandle,
                     packed.toDispatchRequest()
@@ -606,8 +607,9 @@ public final class AutosaveLcaModeAPackCoordinator {
                         continue;
                     }
 
-                    try (GoldLeafWorkloadArbiter.Lease ignored = admission.lease()) {
-                        final LcaModeAPackKernel.PackedBatch packed = LcaModeAPackKernel.packBatch(slice);
+                    try (GoldLeafWorkloadArbiter.Lease ignored = admission.lease();
+                         LcaModeAPackKernel.PooledPackedBatch pooled = LcaModeAPackKernel.packBatchPooled(slice)) {
+                        final LcaModeAPackKernel.PackedBatch packed = pooled.batch();
                         final ComputeService.DispatchResult res = computeService.dispatchPreAdmittedSync(
                             kernelHandle,
                             packed.toDispatchRequest()

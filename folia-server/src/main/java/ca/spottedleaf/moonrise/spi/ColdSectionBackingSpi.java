@@ -39,7 +39,32 @@ public interface ColdSectionBackingSpi<T> {
 
     int getSerializedSize(IdMap<T> globalMap);
 
+    /**
+     * Returns the exact Vanilla wire serialized byte size when Paper Anti-Xray
+     * {@code presetValues} are present on the owning {@link PalettedContainer}.
+     */
+    default int getSerializedSize(final IdMap<T> globalMap, final T @Nullable [] presetValues) {
+        return getSerializedSize(globalMap);
+    }
+
     void writeVanilla(FriendlyByteBuf buffer, IdMap<T> globalMap);
+
+    /**
+     * Writes Vanilla wire format directly while embedding {@code presetValues} and populating
+     * Paper Anti-Xray {@code chunkPacketInfo} without materializing an ephemeral
+     * {@link PalettedContainer}.
+     *
+     * @return {@code true} if handled directly, or {@code false} to fall back to ephemeral copy
+     */
+    default boolean writeVanillaWithPresets(
+        final FriendlyByteBuf buffer,
+        final IdMap<T> globalMap,
+        final io.papermc.paper.antixray.@Nullable ChunkPacketInfo<T> chunkPacketInfo,
+        final int chunkSectionIndex,
+        final T @Nullable [] presetValues
+    ) {
+        return false;
+    }
 
     boolean isCleanUniform();
 
@@ -90,6 +115,27 @@ public interface ColdSectionBackingSpi<T> {
      * @return {@code true} if this section should promote to {@code HOT_MUTABLE} on read
      */
     default boolean shouldPromoteOnHotRead() {
+        return false;
+    }
+
+    /**
+     * Marks whether this cold section belongs to a {@code FULL}-only outer-ring chunk
+     * ({@code < FullChunkStatus.BLOCK_TICKING}). While {@code true}, {@link #shouldPromoteOnHotRead()}
+     * returns {@code false} so read-only border accesses do not promote outer-ring chunks back onto
+     * heap, while write-triggered {@link #shouldPromoteToHotMutable()} remains active
+     * ({@code goldleaf-ADR-037}).
+     *
+     * @param outerRingReadOnly {@code true} while the owning chunk is below {@code BLOCK_TICKING}
+     */
+    default void setOuterRingReadOnly(final boolean outerRingReadOnly) {
+    }
+
+    /**
+     * Returns whether read-triggered hot promotion is currently suppressed for this outer-ring section.
+     *
+     * @return {@code true} if outer-ring read-only suppression is active
+     */
+    default boolean isOuterRingReadOnly() {
         return false;
     }
 

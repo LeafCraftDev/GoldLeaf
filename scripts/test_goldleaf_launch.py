@@ -463,7 +463,10 @@ class GoldLeafLauncherTest(unittest.TestCase):
 
             # 1) Cached launch prints confirmation banner to stderr
             sha = LAUNCHER.sha256_file(jar)
-            key = LAUNCHER.compute_cache_key(sha, 'openjdk version "25.0.4.1"', [], "org.bukkit.craftbukkit.Main")
+            resolved_args, _ = LAUNCHER.resolve_jvm_args([], java_major=25, gc_profile="auto")
+            key = LAUNCHER.compute_cache_key(
+                sha, 'openjdk version "25.0.4.1"', resolved_args, "org.bukkit.craftbukkit.Main"
+            )
             aot_dir = wd / ".goldleaf-aot"
             aot_dir.mkdir()
             (aot_dir / f"goldleaf-{key}.aot").write_bytes(b"X" * 1024)
@@ -522,6 +525,164 @@ class GoldLeafLauncherTest(unittest.TestCase):
             self.assertIn("First run for this JAR/JVM/flag set", live_err)
             self.assertIn("Assembling Leyden AOTCache archive", live_err)
             self.assertIn("Promoted AOTCache", live_err)
+
+    def test_gc_profile_auto_selects_g1_on_small_host_and_zgc_on_large_host(self) -> None:
+        small_args, small_profile = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="auto",
+            max_ram="2G",
+            logical_cores=4,
+            host_ram_bytes=8 * 1024**3,
+        )
+        self.assertEqual(small_profile, "g1")
+        self.assertIn("-Xmx2G", small_args)
+        self.assertIn("-XX:+UseCompactObjectHeaders", small_args)
+        self.assertIn("-XX:+UseG1GC", small_args)
+        self.assertNotIn("-XX:+AlwaysPreTouch", small_args)
+        self.assertFalse(any(a.startswith("-Xms") for a in small_args))
+
+        large_args, large_profile = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="auto",
+            max_ram="6G",
+            soft_max_ram="4G",
+            uncommit_delay=45,
+            logical_cores=8,
+            host_ram_bytes=16 * 1024**3,
+        )
+        self.assertEqual(large_profile, "zgc")
+        self.assertIn("-Xmx6G", large_args)
+        self.assertIn("-XX:+UseCompactObjectHeaders", large_args)
+        self.assertIn("-XX:+UseZGC", large_args)
+        self.assertIn("-XX:+ZUncommit", large_args)
+        self.assertIn("-XX:ZUncommitDelay=45", large_args)
+        self.assertIn("-XX:SoftMaxHeapSize=4G", large_args)
+
+    def test_gc_profile_none_and_no_compact_headers_and_user_overrides(self) -> None:
+        none_args, none_profile = LAUNCHER.resolve_jvm_args(
+            ["-Xmx3G"],
+            java_major=25,
+            gc_profile="none",
+            logical_cores=16,
+        )
+        self.assertEqual(none_profile, "none")
+        self.assertEqual(none_args, ["-Xmx3G"])
+
+        no_ch_args, no_ch_profile = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="zgc",
+            max_ram="4G",
+            no_compact_headers=True,
+            logical_cores=4,
+        )
+        self.assertEqual(no_ch_profile, "zgc")
+        self.assertNotIn("-XX:+UseCompactObjectHeaders", no_ch_args)
+        self.assertIn("-XX:+UseZGC", no_ch_args)
+
+        override_args, override_profile = LAUNCHER.resolve_jvm_args(
+            ["-XX:+UseG1GC", "-XX:-UseCompactObjectHeaders", "-Xmx8G"],
+            java_major=25,
+            gc_profile="auto",
+            max_ram="6G",
+            logical_cores=16,
+        )
+        self.assertEqual(override_profile, "user-override")
+        self.assertIn("-XX:+UseG1GC", override_args)
+        self.assertNotIn("-XX:+UseZGC", override_args)
+        self.assertIn("-XX:-UseCompactObjectHeaders", override_args)
+        self.assertNotIn("-XX:+UseCompactObjectHeaders", override_args)
+        self.assertEqual(sum(1 for a in override_args if a.startswith("-Xmx")), 1)
+        self.assertIn("-Xmx8G", override_args)
+
+        # Pre-JDK 25 never injects compact object headers
+        jdk21_args, _ = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=21,
+            gc_profile="g1",
+            max_ram="4G",
+            logical_cores=4,
+        )
+        self.assertNotIn("-XX:+UseCompactObjectHeaders", jdk21_args)
+
+    def test_cache_key_changes_across_gc_profiles_and_compact_headers(self) -> None:
+        zgc_args, _ = LAUNCHER.resolve_jvm_args([], java_major=25, gc_profile="zgc", max_ram="4G")
+        g1_args, _ = LAUNCHER.resolve_jvm_args([], java_major=25, gc_profile="g1", max_ram="4G")
+        zgc_noch, _ = LAUNCHER.resolve_jvm_args(
+            [], java_major=25, gc_profile="zgc", max_ram="4G", no_compact_headers=True
+        )
+        k_zgc = LAUNCHER.compute_cache_key("shaA", 'openjdk version "25.0.5"', zgc_args, "Main")
+        k_g1 = LAUNCHER.compute_cache_key("shaA", 'openjdk version "25.0.5"', g1_args, "Main")
+        k_noch = LAUNCHER.compute_cache_key("shaA", 'openjdk version "25.0.5"', zgc_noch, "Main")
+        self.assertNotEqual(k_zgc, k_g1)
+        self.assertNotEqual(k_zgc, k_noch)
+        self.assertNotEqual(k_g1, k_noch)
+
+    def test_zgc_aot_archived_heap_incompat_falls_back_to_no_class_linking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            aot_dir = pathlib.Path(tmp)
+            cfg_path = aot_dir / "zgc.aotconfig"
+            cfg_path.write_bytes(b"CFG")
+            tmp_aot = aot_dir / "zgc.aot.tmp"
+
+            calls: list[list[str] | None] = []
+
+            def fake_create(
+                java_bin: str,
+                jvm_args: list[str],
+                classpath: str,
+                cfg: pathlib.Path,
+                out_aot: pathlib.Path,
+                timeout_sec: int,
+                extra_args: list[str] | None = None,
+            ) -> tuple[int, str]:
+                calls.append(extra_args)
+                if not extra_args:
+                    return 1, "[error][aot] Archived heap objects are not supported with -XX:+UseZGC"
+                out_aot.write_bytes(b"ZGC_NOLINK_AOT")
+                return 0, "ok"
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(LAUNCHER, "run_aot_create", side_effect=fake_create),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                outcome = LAUNCHER.finalize_recorded_aot_config(
+                    java_bin="java",
+                    jvm_args=["-XX:+UseCompactObjectHeaders", "-XX:+UseZGC", "-Xmx4G"],
+                    classpath="/cp/a.jar",
+                    cfg_path=cfg_path,
+                    tmp_aot=tmp_aot,
+                    timeout_sec=120,
+                    mode_label="live",
+                )
+
+            self.assertTrue(outcome.ok)
+            self.assertEqual(outcome.mode, "live-no-class-linking")
+            self.assertFalse(outcome.aot_class_linking)
+            self.assertEqual(calls, [None, ["-XX:-AOTClassLinking"]])
+            self.assertIn("-XX:-AOTClassLinking", stderr_buf.getvalue())
+
+    def test_invalid_max_ram_fails_closed_with_exit_code_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            jar = root / "bundler.jar"
+            _create_dummy_bundler(jar)
+            wd = root / "wd"
+            wd.mkdir()
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(LAUNCHER, "detect_java_version", return_value=(25, 'openjdk version "25.0.5"')),
+                mock.patch.object(LAUNCHER, "ensure_unpacked", return_value=[wd / "versions" / "a.jar"]),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = LAUNCHER.main(["--jar", str(jar), "--workdir", str(wd), "--max-ram", "bogus"])
+
+            self.assertEqual(rc, 2)
+            self.assertIn("Invalid RAM size", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

@@ -131,7 +131,6 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         int[] carverMasksFlat = new int[0];
         byte[] outChunkFlags = new byte[0];
         int[] outCarverCounts = new int[0];
-        int[] outVramLightMeta2 = new int[0];
         byte[] outCoreBiomes = new byte[0];
     }
 
@@ -3405,7 +3404,6 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             scratch.carverEligible = new boolean[waveSize];
             scratch.outChunkFlags = new byte[waveSize];
             scratch.outCarverCounts = new int[waveSize];
-            scratch.outVramLightMeta2 = new int[waveSize * 2];
         }
         final int coreBytesPerChunk = 16 * qSizeY;
         final int reqCoreBytes = waveSize * coreBytesPerChunk;
@@ -3687,7 +3685,6 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             scratch.carverEligible = new boolean[waveSize];
             scratch.outChunkFlags = new byte[waveSize];
             scratch.outCarverCounts = new int[waveSize];
-            scratch.outVramLightMeta2 = new int[waveSize * 2];
         }
         if (scratch.biomesHalo.length < waveSize * haloPerChunk) {
             scratch.biomesHalo = new byte[waveSize * haloPerChunk];
@@ -3865,7 +3862,8 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
         final boolean useVramStageProgram = compiled.hasLiveVramStageProgram();
         final boolean useVramLight = useVramStageProgram && compiled.vramStageProgram().hasVramLight();
-        final int[] outVramLightMeta2 = useVramLight ? scratch.outVramLightMeta2 : null;
+        // Per-wave array because hostApplyExecutor lambdas read it asynchronously after dispatch returns.
+        final int[] outVramLightMeta2 = useVramLight ? new int[waveSize * 2] : null;
 
         if (!this.gpuCircuitBreaker.tryAcquireGpu()) {
             this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);

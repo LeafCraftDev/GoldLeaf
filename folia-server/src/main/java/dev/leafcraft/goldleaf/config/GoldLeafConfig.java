@@ -550,6 +550,14 @@ public final class GoldLeafConfig {
         @Setting("region-pacer-min-ticking-promotions")
         @Comment("Guaranteed minimum tickingQueue promotions per tick per player with ready chunks (valid range [1, 16], default 1; goldleaf-ADR-033).")
         public int regionPacerMinTickingPromotions = 1;
+
+        @Setting("scratch-pool-enabled")
+        @Comment("Enables TickThread-scoped reusable scratch pools for pathfinding, collision, and entity push queries (goldleaf-ADR-037, default true).")
+        public boolean scratchPoolEnabled = true;
+
+        @Setting("scratch-pool-shrink-interval-ticks")
+        @Comment("Tick interval between high-water-mark trimming passes on TickThread scratch pools (must be >= 20, default 1200; goldleaf-ADR-037).")
+        public int scratchPoolShrinkIntervalTicks = 1_200;
     }
 
     @ConfigSerializable
@@ -1698,6 +1706,12 @@ public final class GoldLeafConfig {
                 )
             );
         }
+        if (this.threading.scratchPoolShrinkIntervalTicks < 20) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.scratch-pool-shrink-interval-ticks must be >= 20, got "
+                    + this.threading.scratchPoolShrinkIntervalTicks
+            );
+        }
         if (this.diagnostics.chunkTelemetryMaxListeners < 1) {
             throw new ConfigurateException(
                 "goldleaf.yml diagnostics.chunk-telemetry-max-listeners must be >= 1, got "
@@ -2355,6 +2369,14 @@ public final class GoldLeafConfig {
                 "goldleaf.yml sharding.cluster-secret must not be blank when sharding.join is non-empty (S-004)"
             );
         }
+        if (this.sharding.enabled
+            && this.sharding.clusterSecret.isBlank()
+            && !isLoopbackBindHost(this.sharding.bindHost)) {
+            throw new ConfigurateException(
+                "goldleaf.yml sharding.cluster-secret must not be blank when sharding.enabled is true and sharding.bind-host is non-loopback ('"
+                    + this.sharding.bindHost + "', S-004)"
+            );
+        }
         if (this.sharding.clockSkewMaxMs <= 0L) {
             throw new ConfigurateException(
                 "goldleaf.yml sharding.clock-skew-max-ms must be > 0, got " + this.sharding.clockSkewMaxMs
@@ -2619,6 +2641,46 @@ public final class GoldLeafConfig {
                     + ") must be >= combat-rewind-max-ms (" + co.combatRewindMaxMs + ")"
             );
         }
+    }
+
+    static boolean isLoopbackBindHost(final String host) {
+        if (host == null) {
+            return false;
+        }
+        final String trimmed = host.trim().toLowerCase(java.util.Locale.ROOT);
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        if ("localhost".equals(trimmed)
+            || "::1".equals(trimmed)
+            || "[::1]".equals(trimmed)
+            || "0:0:0:0:0:0:0:1".equals(trimmed)
+            || "[0:0:0:0:0:0:0:1]".equals(trimmed)) {
+            return true;
+        }
+        // Pure-literal IPv4 127.0.0.0/8 check without triggering DNS resolution (S-004, S-005).
+        final String[] parts = trimmed.split("\\.", -1);
+        if (parts.length != 4 || !"127".equals(parts[0])) {
+            return false;
+        }
+        for (int i = 1; i < 4; i++) {
+            final String octet = parts[i];
+            if (octet.isEmpty() || octet.length() > 3) {
+                return false;
+            }
+            int value = 0;
+            for (int c = 0; c < octet.length(); c++) {
+                final char ch = octet.charAt(c);
+                if (ch < '0' || ch > '9') {
+                    return false;
+                }
+                value = value * 10 + (ch - '0');
+            }
+            if (value > 255) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String normalizeOffAlias(final String raw) {

@@ -43,7 +43,7 @@ index ede0e658340698b589a4e3a327fc2b13d9b65ac9..439f60383f3b4899d78a0357879e765d
                  this::hasIntermediateTasks,
                  () -> {
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
-index fde145390d017e9ef352bda2c0937bf3a6b0bd19..c984ff64e9888a956f656537e7f48ff0d3e7b887 100644
+index 28995bceba0304e7096b91a0c8e836e27c823d11..f3359ad1292ac015a9f72d6045ab429a03c8580e 100644
 --- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
 +++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 @@ -154,6 +154,9 @@ public final class RegionizedWorldData {
@@ -74,7 +74,7 @@ index fde145390d017e9ef352bda2c0937bf3a6b0bd19..c984ff64e9888a956f656537e7f48ff0
          }
      };
  
-@@ -563,7 +577,7 @@ public final class RegionizedWorldData {
+@@ -545,7 +559,7 @@ public final class RegionizedWorldData {
          this.wireHandler = null;
          this.turbo = null;
          this.attributeSamplers = null;
@@ -83,7 +83,7 @@ index fde145390d017e9ef352bda2c0937bf3a6b0bd19..c984ff64e9888a956f656537e7f48ff0
          this.telemetryAccumulator.reset();
          this.dirtyVoxelCount = 0;
          this.dirtyVoxelChunkKeys = null;
-@@ -587,6 +601,7 @@ public final class RegionizedWorldData {
+@@ -569,6 +583,7 @@ public final class RegionizedWorldData {
  
      public void rebind(final TickRegions.TickRegionData newRegionData) {
          this.regionData = newRegionData;

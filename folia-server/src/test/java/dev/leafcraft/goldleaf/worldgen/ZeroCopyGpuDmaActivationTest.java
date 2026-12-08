@@ -1968,6 +1968,136 @@ class ZeroCopyGpuDmaActivationTest {
         }
     }
 
+    @Test
+    void concurrentOffHeapActivationAndSparseSlabEvacuationNeverObservesNullSliceView() throws Exception {
+        final int[] voxels = buildRichMixedVoxels();
+        final LcaModeABlockSection reference = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        assertNotNull(reference);
+        final int[] refRuntimeIds = reference.paletteRuntimeIds();
+        final BlockState[] refPalette = new BlockState[refRuntimeIds.length];
+        for (int i = 0; i < refRuntimeIds.length; i++) {
+            refPalette[i] = Block.stateById(refRuntimeIds[i]);
+        }
+        final byte[] drPayload = extractRawDeltaRoaringPayload(reference);
+
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(1024 * 1024, 16 * 1024 * 1024, 4);
+        final GoldLeafActivePinnedArena.ActiveSlab sourceSlab = arena.checkoutWriterSlab(-1, drPayload.length + 128);
+        final int payloadOffset = 64;
+        sourceSlab.buffer().put(payloadOffset, drPayload, 0, drPayload.length);
+        // Pin wave read and anchor one backing before retiring sourceSlab into retiredLiveSlabs.
+        sourceSlab.beginWaveRead();
+        final GoldLeafOffHeapModeABlockSectionBacking anchor = GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+            sourceSlab,
+            sourceSlab.buffer(),
+            payloadOffset,
+            drPayload.length,
+            reference.curveId(),
+            reference.blockMode(),
+            reference.octreeMask64(),
+            refPalette,
+            refRuntimeIds,
+            "test:overworld"
+        );
+        assertNotNull(anchor);
+        sourceSlab.commitBytes(sourceSlab.remaining());
+        arena.returnWriterSlab(sourceSlab);
+        assertTrue(arena.retiredLiveSlabCount() >= 1, "sourceSlab must be retired and eligible for evacuation");
+
+        final int producerThreads = 4;
+        final int perThreadActivations = 250;
+        final java.util.concurrent.ConcurrentLinkedQueue<GoldLeafOffHeapModeABlockSectionBacking> created =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+        final java.util.concurrent.atomic.AtomicReference<Throwable> firstError = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.CountDownLatch startLatch = new java.util.concurrent.CountDownLatch(1);
+
+        final Thread evacThread = new Thread(() -> {
+            try {
+                startLatch.await();
+                while (!done.get()) {
+                    arena.evacuateSparseSlabs(0.99, 0L, 64, System.nanoTime() + 1_000_000_000L);
+                    Thread.yield();
+                }
+            } catch (final Throwable t) {
+                firstError.compareAndSet(null, t);
+            }
+        }, "test-sparse-slab-evac");
+
+        final Thread[] producers = new Thread[producerThreads];
+        for (int p = 0; p < producerThreads; p++) {
+            producers[p] = new Thread(() -> {
+                try {
+                    startLatch.await();
+                    for (int i = 0; i < perThreadActivations; i++) {
+                        final GoldLeafOffHeapModeABlockSectionBacking backing =
+                            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                                sourceSlab,
+                                sourceSlab.buffer(),
+                                payloadOffset,
+                                drPayload.length,
+                                reference.curveId(),
+                                reference.blockMode(),
+                                reference.octreeMask64(),
+                                refPalette,
+                                refRuntimeIds,
+                                "test:overworld"
+                            );
+                        assertNotNull(backing);
+                        created.add(backing);
+                    }
+                } catch (final Throwable t) {
+                    firstError.compareAndSet(null, t);
+                }
+            }, "test-offheap-producer-" + p);
+        }
+
+        evacThread.start();
+        for (final Thread producer : producers) {
+            producer.start();
+        }
+        startLatch.countDown();
+        for (final Thread producer : producers) {
+            producer.join(30_000L);
+            assertFalse(producer.isAlive(), "Producer thread timed out");
+        }
+        done.set(true);
+        evacThread.join(30_000L);
+        assertFalse(evacThread.isAlive(), "Evacuation thread timed out");
+        sourceSlab.endWaveRead();
+
+        if (firstError.get() != null) {
+            org.junit.jupiter.api.Assertions.fail("Concurrent activation + evacuation threw unexpectedly", firstError.get());
+        }
+        assertEquals(producerThreads * perThreadActivations, created.size());
+
+        // Drain any remaining slices from sourceSlab and verify a second evacuation pass works on dest slabs.
+        arena.evacuateSparseSlabs(0.99, 0L, producerThreads * perThreadActivations + 64, System.nanoTime() + 1_000_000_000L);
+        assertTrue(arena.totalSlicesEvacuated() > 0L, "Expected sparse-slab evacuation to relocate live backings");
+
+        final GoldLeafActivePinnedArena.ActiveSlab firstDest = anchor.activeSlab();
+        assertNotNull(firstDest);
+        org.junit.jupiter.api.Assertions.assertNotSame(sourceSlab, firstDest, "Anchor backing must have evacuated off sourceSlab");
+        assertEquals(Block.stateById(voxels[0]), anchor.getByIndex(0));
+        assertEquals(Block.stateById(voxels[4095]), anchor.getByIndex(4095));
+
+        // Force-retire firstDest and verify anchor is still registered for a second evacuation hop.
+        final GoldLeafActivePinnedArena.ActiveSlab writer = arena.checkoutWriterSlab(-1, 64);
+        if (writer == firstDest) {
+            writer.commitBytes(writer.remaining());
+            arena.returnWriterSlab(writer);
+            final GoldLeafActivePinnedArena.ActiveSlab fresh = arena.checkoutWriterSlab(-1, 64);
+            arena.returnWriterSlab(fresh);
+        } else {
+            arena.returnWriterSlab(writer);
+        }
+        final int secondHop = arena.evacuateSparseSlabs(
+            0.99, 0L, producerThreads * perThreadActivations + 64, System.nanoTime() + 1_000_000_000L
+        );
+        assertTrue(secondHop > 0 || anchor.activeSlab() != firstDest, "Evacuated backings must remain registered on destination slabs");
+        assertEquals(Block.stateById(voxels[0]), anchor.getByIndex(0));
+        assertEquals(Block.stateById(voxels[4095]), anchor.getByIndex(4095));
+    }
+
     private static Set<Short> shortListToSet(final ShortList list) {
         final Set<Short> out = new HashSet<>(list.size());
         for (int i = 0; i < list.size(); i++) {

@@ -329,4 +329,41 @@ class LcaChunkResidencyCacheTest {
         assertEquals(99, postSec3.getStateId(6, 3, 5));
         assertEquals(0, postSec3.getStateId(0, 0, 0));
     }
+
+    @Test
+    void postFreezeDirtyEditFencesStaleCommitSwapLiveDirtyBlocksEvictionAndSupportsSectionsAbove31() {
+        final LcaChunkResidencyCache cache = new LcaChunkResidencyCache();
+        final long key = ChunkPos.pack(12, -8);
+        cache.installBaseFrame(key, dummyFrame(4189, 40));
+
+        // 1. Live dirty edit BEFORE freezeTickEndSnapshot must block releaseBaseFrameIfClean (BLK-4A B-2)
+        assertTrue(cache.getReadSnapshot(key).isClean(), "Published snapshot is still clean before tick-end freeze");
+        assertTrue(cache.recordDirtyVoxel(key, 3, 42, 555));
+        assertEquals(1 << 3, cache.liveDirtySectionMask(key));
+        assertFalse(cache.releaseBaseFrameIfClean(key),
+            "Live uncommitted edit must prevent releaseBaseFrameIfClean even before tick-end freeze");
+        assertEquals(1, cache.residentCount());
+        assertEquals(555, cache.readLiveRuntimeStateId(key, 3, 42 & 15, (42 >>> 8) & 15, (42 >>> 4) & 15));
+
+        // 2. Post-freeze dirty edit must bump epoch and reject stale commit swap (BLK-4A B-1)
+        final LcaChunkResidencyCache.FrozenReadSnapshot frozen = cache.freezeTickEndSnapshot(key);
+        assertNotNull(frozen);
+        final long staleEpoch = frozen.epoch();
+        assertTrue(cache.recordDirtyVoxel(key, 4, 77, 888));
+        assertFalse(cache.completeCommitSwap(key, staleEpoch, dummyFrame(4189, 40)),
+            "Stale commit swap must fail closed when a newer dirty edit arrived after freeze");
+        assertEquals(888, cache.readLiveRuntimeStateId(key, 4, 77 & 15, (77 >>> 8) & 15, (77 >>> 4) & 15),
+            "Post-freeze edit must be preserved after rejected stale commit swap");
+
+        // 3. Section indices >= 32 must be tracked as dirty (not silently dropped as clean) (BLK-4A B-3)
+        final long tallKey = ChunkPos.pack(13, -8);
+        cache.installBaseFrame(tallKey, dummyFrame(4189, 40));
+        assertTrue(cache.recordDirtyVoxel(tallKey, 35, 19, 999));
+        assertTrue(cache.hasLiveDirtySectionAbove31(tallKey));
+        assertFalse(cache.releaseBaseFrameIfClean(tallKey), "Dirty edit in section 35 must prevent eviction");
+        final LcaChunkResidencyCache.FrozenReadSnapshot tallSnap = cache.freezeTickEndSnapshot(tallKey);
+        assertNotNull(tallSnap);
+        assertFalse(tallSnap.isClean(), "Frozen snapshot with dirty section 35 must not report isClean()");
+        assertEquals(999, tallSnap.lookupDirtyRuntimeState(35, 19));
+    }
 }

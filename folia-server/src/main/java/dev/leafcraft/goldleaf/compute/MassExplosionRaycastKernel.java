@@ -1,11 +1,13 @@
 package dev.leafcraft.goldleaf.compute;
 
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import io.papermc.paper.compute.ComputeService;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -33,6 +35,14 @@ public final class MassExplosionRaycastKernel {
     public static final int DEFAULT_MAX_GLOBAL_WORK_ITEMS = 512 * RAYS_PER_EXPLOSION;
 
     public static final float AIR_RESISTANCE = -1.0f;
+
+    private static final NativeOffHeapAllocator.SegmentPool DIRECT_BUF_POOL = new NativeOffHeapAllocator.SegmentPool(
+        4096L,
+        8L * 1024L * 1024L,
+        8,
+        32L * 1024L * 1024L,
+        64L
+    );
 
     /**
      * Single explosion descriptor in grid-local coordinates.
@@ -272,8 +282,128 @@ public final class MassExplosionRaycastKernel {
     }
 
     /**
+     * Auto-closeable lease wrapping a {@link PackedBatch} whose input/output direct buffers are
+     * checked out from {@link #DIRECT_BUF_POOL} ({@code S-002}). Must not escape its
+     * {@code try-with-resources} scope.
+     */
+    public static final class PooledPackedBatch implements AutoCloseable {
+        private final PackedBatch batch;
+        private final NativeOffHeapAllocator.NativeBlock inBlock;
+        private final NativeOffHeapAllocator.NativeBlock outBlock;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private PooledPackedBatch(
+            final PackedBatch batch,
+            final NativeOffHeapAllocator.NativeBlock inBlock,
+            final NativeOffHeapAllocator.NativeBlock outBlock
+        ) {
+            this.batch = batch;
+            this.inBlock = inBlock;
+            this.outBlock = outBlock;
+        }
+
+        public PackedBatch batch() {
+            return this.batch;
+        }
+
+        @Override
+        public void close() {
+            if (this.closed.compareAndSet(false, true)) {
+                DIRECT_BUF_POOL.release(this.inBlock);
+                DIRECT_BUF_POOL.release(this.outBlock);
+            }
+        }
+    }
+
+    public static void shutdownPool() {
+        DIRECT_BUF_POOL.drainAll();
+    }
+
+    /**
+     * Packs an immutable blast-resistance grid and a batch of explosions into reusable off-heap
+     * direct buffers checked out from {@link #DIRECT_BUF_POOL}, bypassing JVM
+     * {@code Bits.reserveMemory} ({@code S-002}). Accepts reusable resistance arrays with
+     * {@code resistances.length >= sizeX * sizeY * sizeZ}.
+     */
+    public static PooledPackedBatch packBatchPooled(
+        final int sizeX,
+        final int sizeY,
+        final int sizeZ,
+        final float[] resistances,
+        final List<ExplosionSpec> explosions
+    ) {
+        Objects.requireNonNull(resistances, "resistances");
+        Objects.requireNonNull(explosions, "explosions");
+        if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) {
+            throw new IllegalArgumentException("Grid dimensions must be > 0");
+        }
+        final int voxelCount = Math.multiplyExact(Math.multiplyExact(sizeX, sizeY), sizeZ);
+        if (resistances.length < voxelCount) {
+            throw new IllegalArgumentException(
+                "resistances.length (" + resistances.length + ") < sizeX*sizeY*sizeZ (" + voxelCount + ")"
+            );
+        }
+        if (explosions.isEmpty()) {
+            throw new IllegalArgumentException("explosions must not be empty");
+        }
+        final int gridBytes = Math.multiplyExact(voxelCount, Float.BYTES);
+        final int expBytes = Math.multiplyExact(explosions.size(), EXPLOSION_RECORD_BYTES);
+        final int inputBytes = Math.addExact(gridBytes, expBytes);
+        final int bitsetWords = (voxelCount + 31) >>> 5;
+        final int outputBytes = Math.multiplyExact(bitsetWords, Integer.BYTES);
+
+        final NativeOffHeapAllocator.NativeBlock inBlock = DIRECT_BUF_POOL.acquire(inputBytes);
+        final NativeOffHeapAllocator.NativeBlock outBlock;
+        try {
+            outBlock = DIRECT_BUF_POOL.acquire(outputBytes);
+        } catch (final Throwable t) {
+            DIRECT_BUF_POOL.release(inBlock);
+            throw t;
+        }
+        try {
+            final ByteBuffer inBuf = inBlock.asByteBufferSlice(inputBytes);
+            for (int i = 0; i < voxelCount; i++) {
+                inBuf.putFloat(resistances[i]);
+            }
+            for (final ExplosionSpec spec : explosions) {
+                inBuf.putFloat(spec.relX());
+                inBuf.putFloat(spec.relY());
+                inBuf.putFloat(spec.relZ());
+                inBuf.putFloat(spec.power());
+                inBuf.putInt(spec.seed());
+            }
+            inBuf.flip();
+
+            outBlock.segment().asSlice(0L, outputBytes).fill((byte) 0);
+            final ByteBuffer outBuf = outBlock.asByteBufferSlice(outputBytes);
+            final int[] params = new int[] { sizeX, sizeY, sizeZ, explosions.size(), voxelCount };
+            final int globalWorkItems = Math.multiplyExact(explosions.size(), RAYS_PER_EXPLOSION);
+            final PackedBatch batch = new PackedBatch(
+                sizeX,
+                sizeY,
+                sizeZ,
+                explosions.size(),
+                inBuf,
+                inputBytes,
+                outBuf,
+                outputBytes,
+                params,
+                globalWorkItems
+            );
+            return new PooledPackedBatch(batch, inBlock, outBlock);
+        } catch (final Throwable t) {
+            DIRECT_BUF_POOL.release(inBlock);
+            DIRECT_BUF_POOL.release(outBlock);
+            throw t;
+        }
+    }
+
+    /**
      * Packs an immutable blast-resistance grid and a batch of explosions into direct
      * little-endian {@link ByteBuffer}s suitable for GPU or CPU dispatch.
+     *
+     * <p>Hot-path callers should prefer {@link #packBatchPooled} to avoid JVM direct-memory
+     * churn.</p>
      */
     public static PackedBatch packBatch(
         final int sizeX,

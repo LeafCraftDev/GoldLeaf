@@ -624,6 +624,21 @@ static inline float gl_xoroshiro_next_float(ulong* s0_p, ulong* s1_p) {
     return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 40) * 5.9604645e-8f;
 }
 
+static inline int gl_xoroshiro_next_int(ulong* s0_p, ulong* s1_p, const uint bound) {
+    ulong random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);
+    ulong prod = random_bits * (ulong)bound;
+    uint frac = (uint)prod;
+    if (frac < bound) {
+        const uint threshold = (uint)(0u - bound) % bound;
+        while (frac < threshold) {
+            random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);
+            prod = random_bits * (ulong)bound;
+            frac = (uint)prod;
+        }
+    }
+    return (int)(prod >> 32);
+}
+
 static inline float gl_xoroshiro_next_double_f32(ulong* s0_p, ulong* s1_p) {
     return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 11) * 1.11022302e-16f;
 }

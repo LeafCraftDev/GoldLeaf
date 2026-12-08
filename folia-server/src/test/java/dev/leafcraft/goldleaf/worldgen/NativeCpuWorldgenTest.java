@@ -773,9 +773,21 @@ public final class NativeCpuWorldgenTest {
                     terrainBySeed[si] = ts;
 
                     // 4. Surface scalar vs AVX2 parity on the generated terrain buffer
+                    final byte[] clayBands192 = surfProg.clayBands192();
+                    assertEquals(192, clayBands192.length, "Overworld surface program must carry all 192 vanilla clay bands");
+                    final var vanillaClayBands = rs.surfaceSystem().goldleaf$clayBands();
+                    assertEquals(192, vanillaClayBands.length);
+                    final var surfPalette = surfProg.blockPalette();
+                    for (int bi = 0; bi < 192; bi++) {
+                        assertEquals(
+                            vanillaClayBands[bi],
+                            surfPalette[Byte.toUnsignedInt(clayBands192[bi])],
+                            "Clay band mismatch at index " + bi
+                        );
+                    }
                     final MemorySegment sPadj = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, surfProg.seedTables().perlinPAdj());
                     final MemorySegment sOrig = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, surfProg.seedTables().perlinOrigins());
-                    final MemorySegment sClay = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_BYTE, surfProg.clayBands64());
+                    final MemorySegment sClay = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_BYTE, clayBands192);
                     final MemorySegment sRng = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_LONG, surfProg.rngSeeds());
                     final MemorySegment metaScalar = arena.allocate(24L * 4L * 2L);
                     final MemorySegment metaAuto = arena.allocate(24L * 4L * 2L);

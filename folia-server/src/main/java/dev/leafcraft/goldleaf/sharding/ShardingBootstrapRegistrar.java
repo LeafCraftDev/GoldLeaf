@@ -156,7 +156,16 @@ public final class ShardingBootstrapRegistrar {
                         }
 
                         @Override
+                        public byte @Nullable [] getCachedPeerBackup(final java.util.UUID playerId) {
+                            final GoldLeafShardEngine.ReplicatedPlayerDataRecord local = engine.getLocalPlayerDataBackup(playerId);
+                            return local != null && local.compressedNbt().length > 0 ? local.compressedNbt() : null;
+                        }
+
+                        @Override
                         public byte @Nullable [] fetchPeerBackup(final java.util.UUID playerId) {
+                            if (engine.hasPendingPlayerState(playerId)) {
+                                return null;
+                            }
                             return engine.fetchPlayerDataBackupFromPeers(playerId, 1_500L);
                         }
                     });

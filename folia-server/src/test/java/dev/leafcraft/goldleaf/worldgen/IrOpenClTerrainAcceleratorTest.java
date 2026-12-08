@@ -2968,4 +2968,184 @@ class IrOpenClTerrainAcceleratorTest {
             "Malformed MODE_DELTA_ROARING payload must fail closed (S-004) instead of falling through to MODE_RAW_U8"
         );
     }
+
+    @Test
+    void lightKernelsSnapshotLocalChangedBeforeBarrierToAvoidDivergence() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        final String standaloneSrc = GpuLightEngine.buildLightKernelSource();
+        final String vramSrc = GpuLightEngine.buildVramLightKernelSource(new net.minecraft.world.level.block.state.BlockState[] {
+            net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
+            net.minecraft.world.level.block.Blocks.STONE.defaultBlockState()
+        });
+        assertNotNull(vramSrc, "VRAM light kernel must build for non-conditionally-opaque palette");
+        final var barrierPattern = java.util.regex.Pattern.compile(
+            "const int changed = l_changed;\\s+barrier\\(CLK_LOCAL_MEM_FENCE\\);\\s+if \\(changed == 0\\)"
+        );
+        for (final String src : java.util.List.of(standaloneSrc, vramSrc)) {
+            assertFalse(src.contains("if (l_changed == 0)"), "Light kernel must snapshot l_changed before barrier to avoid divergence");
+            assertTrue(src.contains("const int changed = l_changed;"), "Light kernel must snapshot l_changed");
+            assertTrue(
+                barrierPattern.matcher(src).find(),
+                "Light kernel must place a local barrier between reading l_changed and branching on break"
+            );
+        }
+    }
+
+    @Test
+    void vanillaSurfaceCompilerEmitsInitBarrier192ClayBandsAndVanillaXoroshiroNextInt() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        final var registries = net.minecraft.data.registries.VanillaRegistries.createWorldLookup();
+        final var noiseGetter = registries.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE);
+        final var settingsLookup = registries.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE_SETTINGS);
+        final var biomeLookup = registries.lookupOrThrow(net.minecraft.core.registries.Registries.BIOME);
+        final var owSettings = settingsLookup.getOrThrow(net.minecraft.world.level.levelgen.NoiseGeneratorSettings.OVERWORLD).value();
+        final var randomState = net.minecraft.world.level.levelgen.RandomState.create(noiseGetter, 123456789L, owSettings);
+        final var dummyBiome = biomeLookup.getOrThrow(net.minecraft.world.level.biome.Biomes.PLAINS);
+        final var wgCtx = new net.minecraft.world.level.levelgen.WorldGenerationContext(
+            new net.minecraft.world.level.levelgen.FlatLevelSource(
+                new net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings(java.util.Optional.empty(), dummyBiome, java.util.List.of())
+            ),
+            net.minecraft.world.level.LevelHeightAccessor.create(-64, 384)
+        ) {
+            @Override public int getMinGenY() { return -64; }
+            @Override public int getGenDepth() { return 384; }
+        };
+        final var compiled = GpuVanillaSurfaceCompiler.compile(
+            owSettings,
+            randomState,
+            wgCtx,
+            false,
+            false,
+            false,
+            new OpenClBackendEmitter(),
+            io.github.dailystruggle.bytecode.transpile.ConceptBackendEmitter.GpuExactArithmeticMode.INT64_Q32_FP32,
+            "ow_blk4_verify"
+        );
+        assertNotNull(compiled, "Overworld surface OpenCL program must compile");
+        final String surfSrc = compiled.surfaceProgram().sourceCode();
+
+        // Surface init barrier before any atomic_or
+        assertTrue(
+            surfSrc.contains("        ore_has_vein = 0;\n    }\n    barrier(CLK_LOCAL_MEM_FENCE);"),
+            "emitSurfaceApplyKernel must synchronize tid == 0 local flag initialization with barrier(CLK_LOCAL_MEM_FENCE)"
+        );
+
+        // Badlands 192-band table and positive modulo 192 indexing
+        assertTrue(surfSrc.contains("uchar gl_clay_bands[192] = {"), "OpenCL surface kernel must emit all 192 Badlands clay bands");
+        assertFalse(surfSrc.contains("gl_clay_bands[64]"), "OpenCL surface kernel must not truncate clay bands to 64");
+        assertTrue(surfSrc.contains("% 192;"), "Badlands clay band index must use modulo 192");
+        assertTrue(surfSrc.contains("cb_idx < 0 ? cb_idx + 192 : cb_idx"), "Badlands clay band index must handle negative Y wraparound");
+
+        // Iceberg Xoroshiro nextInt(bound) helper using low 32 bits + Lemire rejection
+        assertTrue(surfSrc.contains("static inline int gl_xoroshiro_next_int("), "Must emit gl_xoroshiro_next_int helper");
+        assertTrue(surfSrc.contains("gl_xoroshiro_next_int(&fs0, &fs1, 4u)"), "max_snow must use gl_xoroshiro_next_int(..., 4u)");
+        assertTrue(surfSrc.contains("gl_xoroshiro_next_int(&fs0, &fs1, 10u)"), "min_snow_y must use gl_xoroshiro_next_int(..., 10u)");
+        assertFalse(surfSrc.contains("gl_xoroshiro_next(&fs0, &fs1) >> 32"), "Iceberg nextInt must not read high 32 bits");
+
+        // Bit-exact verification of the emitted gl_xoroshiro_next_int algorithm against vanilla XoroshiroRandomSource
+        final long s0Init = 0x123456789ABCDEF0L;
+        final long s1Init = 0x0FEDCBA987654321L;
+        final var vanillaRng = new net.minecraft.world.level.levelgen.XoroshiroRandomSource(s0Init, s1Init);
+        final long[] simState = new long[] { s0Init, s1Init };
+        for (int i = 0; i < 4096; i++) {
+            assertEquals(vanillaRng.nextInt(4), simGlXoroshiroNextInt(simState, 4), "bound=4 mismatch at draw " + i);
+            assertEquals(vanillaRng.nextInt(10), simGlXoroshiroNextInt(simState, 10), "bound=10 mismatch at draw " + i);
+        }
+    }
+
+    private static int simGlXoroshiroNextInt(final long[] state, final int bound) {
+        long randomBits = Integer.toUnsignedLong((int) simGlXoroshiroNext(state));
+        long prod = randomBits * Integer.toUnsignedLong(bound);
+        int frac = (int) prod;
+        if (Integer.compareUnsigned(frac, bound) < 0) {
+            final int threshold = Integer.remainderUnsigned(-bound, bound);
+            while (Integer.compareUnsigned(frac, threshold) < 0) {
+                randomBits = Integer.toUnsignedLong((int) simGlXoroshiroNext(state));
+                prod = randomBits * Integer.toUnsignedLong(bound);
+                frac = (int) prod;
+            }
+        }
+        return (int) (prod >>> 32);
+    }
+
+    private static long simGlXoroshiroNext(final long[] state) {
+        long s0 = state[0];
+        long s1 = state[1];
+        if ((s0 | s1) == 0L) {
+            s0 = 0x9E3779B97F4A7C15L;
+            s1 = 0x6A09E667F3BCC909L;
+        }
+        final long res = Long.rotateLeft(s0 + s1, 17) + s0;
+        s1 ^= s0;
+        state[0] = Long.rotateLeft(s0, 49) ^ s1 ^ (s1 << 21);
+        state[1] = Long.rotateLeft(s1, 28);
+        return res;
+    }
+
+    @Test
+    void vanillaWaveScratchIsolatesOutVramLightMeta2PerWave() throws Exception {
+        final Class<?> scratchClass = Class.forName(
+            "dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator$VanillaWaveScratch"
+        );
+        for (final var field : scratchClass.getDeclaredFields()) {
+            org.junit.jupiter.api.Assertions.assertNotEquals("outVramLightMeta2", field.getName(),
+                "outVramLightMeta2 must be allocated per wave rather than shared via ThreadLocal VanillaWaveScratch");
+        }
+    }
+
+    @Test
+    void orePlacementFailsClosedAbove512BuildHeight() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        final net.minecraft.world.level.WorldGenLevel tallLevel =
+            (net.minecraft.world.level.WorldGenLevel) java.lang.reflect.Proxy.newProxyInstance(
+                net.minecraft.world.level.WorldGenLevel.class.getClassLoader(),
+                new Class<?>[] { net.minecraft.world.level.WorldGenLevel.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getMinY" -> -64;
+                    case "getMaxY" -> 511; // height = 576 > 512
+                    case "getHeight" -> 576;
+                    default -> throw new AssertionError("Tall world >512 must fail closed before calling " + method.getName());
+                }
+            );
+        final var heightAccessor = net.minecraft.world.level.LevelHeightAccessor.create(-64, 576);
+        final var sections = new net.minecraft.world.level.chunk.LevelChunkSection[36];
+        final var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        final var strat = net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+        for (int i = 0; i < sections.length; i++) {
+            sections[i] = new net.minecraft.world.level.chunk.LevelChunkSection(
+                new net.minecraft.world.level.chunk.PalettedContainer<>(air, strat, null), null
+            );
+        }
+        final var chunk = new net.minecraft.world.level.chunk.ProtoChunk(
+            new net.minecraft.world.level.ChunkPos(0, 0),
+            net.minecraft.world.level.chunk.UpgradeData.EMPTY,
+            sections,
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            heightAccessor,
+            null,
+            null
+        );
+        final var random = new net.minecraft.world.level.levelgen.WorldgenRandom(
+            new net.minecraft.world.level.levelgen.XoroshiroRandomSource(42L)
+        );
+        final boolean accelerated = GpuOrePlacementEngine.accelerateUndergroundOresNativeCpuStatic(
+            tallLevel,
+            null,
+            chunk,
+            random,
+            1234L,
+            new it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap<net.minecraft.core.Holder<net.minecraft.world.level.levelgen.feature.Feature>>(),
+            false,
+            net.minecraft.core.BlockPos.ZERO,
+            6,
+            java.util.List.<net.minecraft.world.level.levelgen.placement.PlacedFeature>of(),
+            new java.util.BitSet(),
+            null
+        );
+        assertFalse(accelerated, "Native CPU ore acceleration must fail closed when build height exceeds 512 blocks");
+    }
 }

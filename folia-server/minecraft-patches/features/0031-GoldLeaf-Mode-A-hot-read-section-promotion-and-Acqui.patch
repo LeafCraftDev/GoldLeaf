@@ -7,7 +7,7 @@ Subject: [PATCH] GoldLeaf: Mode A hot-read section promotion and AcquirePoi
 Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
-index 63a4e22d84b61deec7dd0731195aacab71989e05..c2622064587622ec6b4db01937e69c33554bfeeb 100644
+index f6eb2d397e3474889ac72fc41043bf6cbe842f64..1e016ed4f6f85e1858c83d9ddae9e8994efac345 100644
 --- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
 +++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 @@ -439,6 +439,7 @@ public final class RegionizedWorldData {

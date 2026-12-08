@@ -2,9 +2,11 @@ package dev.leafcraft.goldleaf.storage;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Wave-aligned pooled chunk slot arena with a compact 1-byte per-slot state table
@@ -36,8 +38,16 @@ public final class WaveChunkArena {
     public static final int DEFAULT_SLOT_COUNT = 1024;
     public static final int DEFAULT_SECTIONS_PER_SLOT = 24;
     public static final int FLAT_4BIT_SECTION_BYTES = 2048;
+    public static final String DEFAULT_WORLD_ID = "";
+
+    public record WorldChunkKey(String worldId, long chunkKey) {
+        public WorldChunkKey {
+            worldId = worldId == null ? DEFAULT_WORLD_ID : worldId;
+        }
+    }
 
     private static final VarHandle BYTE_ARRAY_VH = MethodHandles.arrayElementVarHandle(byte[].class);
+    private static final VarHandle WORLD_KEY_ARRAY_VH = MethodHandles.arrayElementVarHandle(WorldChunkKey[].class);
 
     private static final WaveChunkArena GLOBAL = new WaveChunkArena(DEFAULT_SLOT_COUNT, DEFAULT_SECTIONS_PER_SLOT);
 
@@ -46,9 +56,10 @@ public final class WaveChunkArena {
     private final int sectionsPerSlot;
     private final byte[] states;
     private final long[] chunkKeys;
+    private final WorldChunkKey[] worldChunkKeys;
     private final long[] acquiredNanos;
     private final byte[][][] sectionFlatBuffers;
-    private final ConcurrentHashMap<Long, Integer> chunkKeyToSlot = new ConcurrentHashMap<>(1024);
+    private final ConcurrentHashMap<WorldChunkKey, Integer> worldChunkKeyToSlot = new ConcurrentHashMap<>(1024);
     private final AtomicInteger allocCursor = new AtomicInteger(0);
     private final AtomicInteger activeSlots = new AtomicInteger(0);
     private final AtomicLong totalAcquires = new AtomicLong(0);
@@ -66,6 +77,7 @@ public final class WaveChunkArena {
         this.sectionsPerSlot = Math.max(1, sectionsPerSlot);
         this.states = new byte[this.slotCount];
         this.chunkKeys = new long[this.slotCount];
+        this.worldChunkKeys = new WorldChunkKey[this.slotCount];
         this.acquiredNanos = new long[this.slotCount];
         this.sectionFlatBuffers = new byte[this.slotCount][this.sectionsPerSlot][];
     }
@@ -121,14 +133,24 @@ public final class WaveChunkArena {
      * so the caller falls back cleanly to normal heap allocation.
      */
     public int acquireForGpuGen(final long chunkKey) {
+        return acquireForGpuGen(DEFAULT_WORLD_ID, chunkKey);
+    }
+
+    /**
+     * World-scoped overload acquiring a free wave slot bound to {@code (worldId, chunkKey)} so
+     * unloading coordinates in one dimension cannot interfere with another dimension ({@code S-002}).
+     */
+    public int acquireForGpuGen(final @Nullable String worldId, final long chunkKey) {
+        final WorldChunkKey boundKey = new WorldChunkKey(worldId, chunkKey);
         final int start = this.allocCursor.getAndIncrement() & this.slotMask;
         final int scanLimit = Math.min(this.slotCount, 128);
         for (int probe = 0; probe < scanLimit; probe++) {
             final int slot = (start + probe) & this.slotMask;
             if (BYTE_ARRAY_VH.compareAndSet(this.states, slot, STATE_FREE, STATE_GPU_GEN)) {
                 this.chunkKeys[slot] = chunkKey;
+                WORLD_KEY_ARRAY_VH.setRelease(this.worldChunkKeys, slot, boundKey);
                 this.acquiredNanos[slot] = System.nanoTime();
-                this.chunkKeyToSlot.put(chunkKey, slot);
+                this.worldChunkKeyToSlot.put(boundKey, slot);
                 this.activeSlots.incrementAndGet();
                 this.totalAcquires.incrementAndGet();
                 return slot;
@@ -136,6 +158,13 @@ public final class WaveChunkArena {
         }
         this.exhaustionFallbacks.incrementAndGet();
         return -1;
+    }
+
+    public @Nullable WorldChunkKey worldChunkKeyOf(final int slotId) {
+        if (slotId < 0 || slotId >= this.slotCount) {
+            return null;
+        }
+        return (WorldChunkKey) WORLD_KEY_ARRAY_VH.getAcquire(this.worldChunkKeys, slotId);
     }
 
     /**
@@ -195,8 +224,13 @@ public final class WaveChunkArena {
                 return false;
             }
             if (cur == STATE_LIVE || cur == STATE_GPU_GEN) {
+                // Capture bound key BEFORE releasing the slot to STATE_FREE so a concurrent
+                // acquireForGpuGen on this slot cannot race with our map removal (S-002).
+                final WorldChunkKey boundKey = (WorldChunkKey) WORLD_KEY_ARRAY_VH.getAcquire(this.worldChunkKeys, slotId);
                 if (BYTE_ARRAY_VH.compareAndSet(this.states, slotId, cur, STATE_FREE)) {
-                    this.chunkKeyToSlot.remove(this.chunkKeys[slotId], slotId);
+                    if (boundKey != null) {
+                        this.worldChunkKeyToSlot.remove(boundKey, slotId);
+                    }
                     this.activeSlots.decrementAndGet();
                     return true;
                 }
@@ -232,8 +266,11 @@ public final class WaveChunkArena {
                 continue;
             }
             if (cur == STATE_UNLOADED_SAVING) {
+                final WorldChunkKey boundKey = (WorldChunkKey) WORLD_KEY_ARRAY_VH.getAcquire(this.worldChunkKeys, slotId);
                 if (BYTE_ARRAY_VH.compareAndSet(this.states, slotId, STATE_UNLOADED_SAVING, STATE_FREE)) {
-                    this.chunkKeyToSlot.remove(this.chunkKeys[slotId], slotId);
+                    if (boundKey != null) {
+                        this.worldChunkKeyToSlot.remove(boundKey, slotId);
+                    }
                     this.activeSlots.decrementAndGet();
                     return true;
                 }
@@ -244,11 +281,22 @@ public final class WaveChunkArena {
     }
 
     /**
-     * Looks up any wave slot currently bound to {@code chunkKey} and marks it unloaded.
+     * Looks up any wave slot currently bound to {@code (DEFAULT_WORLD_ID, chunkKey)} and marks it unloaded.
      */
     public boolean markUnloadedByChunkKey(final long chunkKey) {
-        final Integer slot = this.chunkKeyToSlot.get(chunkKey);
+        return markUnloadedByChunkKey(DEFAULT_WORLD_ID, chunkKey);
+    }
+
+    /**
+     * Looks up any wave slot currently bound to {@code (worldId, chunkKey)} and marks it unloaded.
+     */
+    public boolean markUnloadedByChunkKey(final @Nullable String worldId, final long chunkKey) {
+        final WorldChunkKey key = new WorldChunkKey(worldId, chunkKey);
+        final Integer slot = this.worldChunkKeyToSlot.get(key);
         if (slot == null) {
+            return false;
+        }
+        if (!Objects.equals(key, WORLD_KEY_ARRAY_VH.getAcquire(this.worldChunkKeys, slot))) {
             return false;
         }
         return markUnloaded(slot);

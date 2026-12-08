@@ -1,0 +1,1428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:04:19 -0600
+Subject: [PATCH] Paper Layer 1: TickThread scratch pools, lazy entity
+ collections, and outer-ring chunk promotion hook
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index edda7c3a9c52cbeada4f17e78b45bfc3c5e6cb3f..a2b171b2f45f7f06579c7c4429b0a35197693366 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -1360,6 +1360,7 @@ public final class NewChunkHolder {
+                         PlatformHooks.get().onChunkTicking(chunk, this.vanillaChunkHolder);
+                         PlatformHooks.get().onFullChunkStatusChange(chunk, FullChunkStatus.FULL, FullChunkStatus.BLOCK_TICKING);
+                         this.completeFullStatusConsumers(FullChunkStatus.BLOCK_TICKING, chunk);
++                        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.notifyChunkPromotedToTicking(this.world, chunk);
+                     }
+ 
+                     if (!current.isOrAfter(FullChunkStatus.ENTITY_TICKING) && pending.isOrAfter(FullChunkStatus.ENTITY_TICKING)) {
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 4261e4318c7c800b47fee4efbd278ec89b6170ec..cbb352fa0bbfdc06fb6856a5b8e8cce1ebe697b9 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -514,6 +514,13 @@ public final class TickRegionScheduler {
+                     io.papermc.paper.spi.PaperDiagnosticsSpi.recordTickIfStalled(regionId, tickEnd - tickStart, tickPhase);
+                 }
+                 // Paper end - opt-in TICK_STALL runtime hazard monitor SPI
++                // Paper start - periodic TickThread scratch-pool high-water-mark trimming
++                final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++                    io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++                if (scratchPool != null) {
++                    scratchPool.onTickEnd();
++                }
++                // Paper end - periodic TickThread scratch-pool high-water-mark trimming
+                 TickRegionScheduler.setTickTask(null);
+                 if (this.region != null) {
+                     TickRegionScheduler.setTickingRegion(null);
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index e66ccbb0ddb2c7fee3dea566a6555aa595fa3ae9..19bbaa2f4a3f0c689b1ac267c72d88d866de6e92 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -573,9 +573,8 @@ public class ServerEntity {
+                 }
+                 // CraftBukkit end
+                 this.synchronizer.sendToTrackingPlayersAndSelf(new ClientboundUpdateAttributesPacket(this.entity.getId(), attributes));
++                attributes.clear(); // Paper - guard clear when getAttributesToSync() returns empty view
+             }
+-
+-            attributes.clear();
+         }
+     }
+ 
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 209607e439e425da702871297b684d170f69886d..f4ade3e0746299ce0e532a3f93ae697db5ff6406 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1772,70 +1772,79 @@ public abstract class Entity
+ 
+         final AABB currentBox = this.getBoundingBox();
+ 
+-        final List<VoxelShape> potentialCollisionsVoxel = new ArrayList<>();
+-        final List<AABB> potentialCollisionsBB = new ArrayList<>();
+-
+-        final AABB initialCollisionBox;
+-        if (xZero & zZero) {
+-            // note: xZero & zZero -> collision on x/z == 0 -> no step height calculation
+-            // this specifically optimises entities standing still
+-            initialCollisionBox = movement.y < 0.0 ?
+-                ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.cutDownwards(currentBox, movement.y) : ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.cutUpwards(currentBox, movement.y);
+-        } else {
+-            initialCollisionBox = currentBox.expandTowards(movement);
+-        }
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++            io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.CollisionScratch scratch =
++            scratchPool != null ? scratchPool.tryAcquireCollisionScratch() : null;
++        final List<VoxelShape> potentialCollisionsVoxel = scratch != null ? scratch.voxels() : new ArrayList<>();
++        final List<AABB> potentialCollisionsBB = scratch != null ? scratch.aabbs() : new ArrayList<>();
++        final List<AABB> entityAABBs = scratch != null ? scratch.entityAABBs() : new ArrayList<>();
++        try {
++            final AABB initialCollisionBox;
++            if (xZero & zZero) {
++                // note: xZero & zZero -> collision on x/z == 0 -> no step height calculation
++                // this specifically optimises entities standing still
++                initialCollisionBox = movement.y < 0.0 ?
++                    ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.cutDownwards(currentBox, movement.y) : ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.cutUpwards(currentBox, movement.y);
++            } else {
++                initialCollisionBox = currentBox.expandTowards(movement);
++            }
+ 
+-        final List<AABB> entityAABBs = new ArrayList<>();
+-        // Vanilla expands the entity query by maxUpStep: the step logic below tests raised positions, so
+-        // entities fully above this entity's hitbox must be fetched for those checks (MC-310289). When
+-        // there is no horizontal movement the step logic cannot run, so keep the smaller query.
+-        final AABB entityQueryBox = (xZero & zZero) ? initialCollisionBox
+-            : initialCollisionBox.expandTowards(0.0, (double)this.maxUpStep(), 0.0);
+-        ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getEntityHardCollisions(
+-            this.level, (Entity)(Object)this, entityQueryBox, entityAABBs, 0, null
+-        );
++            // Vanilla expands the entity query by maxUpStep: the step logic below tests raised positions, so
++            // entities fully above this entity's hitbox must be fetched for those checks (MC-310289). When
++            // there is no horizontal movement the step logic cannot run, so keep the smaller query.
++            final AABB entityQueryBox = (xZero & zZero) ? initialCollisionBox
++                : initialCollisionBox.expandTowards(0.0, (double)this.maxUpStep(), 0.0);
++            ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getEntityHardCollisions(
++                this.level, (Entity)(Object)this, entityQueryBox, entityAABBs, 0, null
++            );
+ 
+-        ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getCollisionsForBlocksOrWorldBorder(
+-            this.level, (Entity)(Object)this, initialCollisionBox, potentialCollisionsVoxel, potentialCollisionsBB,
+-            ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
+-        );
+-        potentialCollisionsBB.addAll(entityAABBs);
+-        final Vec3 collided = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.performCollisions(movement, currentBox, potentialCollisionsVoxel, potentialCollisionsBB);
++            ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getCollisionsForBlocksOrWorldBorder(
++                this.level, (Entity)(Object)this, initialCollisionBox, potentialCollisionsVoxel, potentialCollisionsBB,
++                ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
++            );
++            potentialCollisionsBB.addAll(entityAABBs);
++            final Vec3 collided = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.performCollisions(movement, currentBox, potentialCollisionsVoxel, potentialCollisionsBB);
+ 
+-        final boolean collidedX = collided.x != movement.x;
+-        final boolean collidedY = collided.y != movement.y;
+-        final boolean collidedZ = collided.z != movement.z;
++            final boolean collidedX = collided.x != movement.x;
++            final boolean collidedY = collided.y != movement.y;
++            final boolean collidedZ = collided.z != movement.z;
+ 
+-        final boolean collidedDownwards = collidedY && movement.y < 0.0;
++            final boolean collidedDownwards = collidedY && movement.y < 0.0;
+ 
+-        final double stepHeight;
++            final double stepHeight;
+ 
+-        if ((!collidedDownwards && !this.onGround()) || (!collidedX && !collidedZ) || (stepHeight = (double)this.maxUpStep()) <= 0.0) {
+-            return collided;
+-        }
++            if ((!collidedDownwards && !this.onGround()) || (!collidedX && !collidedZ) || (stepHeight = (double)this.maxUpStep()) <= 0.0) {
++                return collided;
++            }
+ 
+-        final AABB collidedYBox = collidedDownwards ? currentBox.move(0.0, collided.y, 0.0) : currentBox;
+-        AABB stepRetrievalBox = collidedYBox.expandTowards(movement.x, stepHeight, movement.z);
+-        if (!collidedDownwards) {
+-            stepRetrievalBox = stepRetrievalBox.expandTowards(0.0, (double)-1.0E-5F, 0.0);
+-        }
++            final AABB collidedYBox = collidedDownwards ? currentBox.move(0.0, collided.y, 0.0) : currentBox;
++            AABB stepRetrievalBox = collidedYBox.expandTowards(movement.x, stepHeight, movement.z);
++            if (!collidedDownwards) {
++                stepRetrievalBox = stepRetrievalBox.expandTowards(0.0, (double)-1.0E-5F, 0.0);
++            }
+ 
+-        final List<VoxelShape> stepVoxels = new ArrayList<>();
+-        final List<AABB> stepAABBs = entityAABBs;
++            final List<VoxelShape> stepVoxels = scratch != null ? scratch.stepVoxels() : new ArrayList<>();
++            final List<AABB> stepAABBs = entityAABBs;
+ 
+-        ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getCollisionsForBlocksOrWorldBorder(
+-            this.level, (Entity)(Object)this, stepRetrievalBox, stepVoxels, stepAABBs,
+-            ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
+-        );
++            ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.getCollisionsForBlocksOrWorldBorder(
++                this.level, (Entity)(Object)this, stepRetrievalBox, stepVoxels, stepAABBs,
++                ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
++            );
+ 
+-        for (final float step : calculateStepHeights(collidedYBox, stepVoxels, stepAABBs, (float)stepHeight, (float)collided.y)) {
+-            final Vec3 stepResult = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.performCollisions(new Vec3(movement.x, (double)step, movement.z), collidedYBox, stepVoxels, stepAABBs);
+-            if (stepResult.horizontalDistanceSqr() > collided.horizontalDistanceSqr()) {
+-                return stepResult.add(0.0, collidedYBox.minY - currentBox.minY, 0.0);
++            for (final float step : calculateStepHeights(collidedYBox, stepVoxels, stepAABBs, (float)stepHeight, (float)collided.y)) {
++                final Vec3 stepResult = ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.performCollisions(new Vec3(movement.x, (double)step, movement.z), collidedYBox, stepVoxels, stepAABBs);
++                if (stepResult.horizontalDistanceSqr() > collided.horizontalDistanceSqr()) {
++                    return stepResult.add(0.0, collidedYBox.minY - currentBox.minY, 0.0);
++                }
+             }
+-        }
+ 
+-        return collided;
++            return collided;
++        } finally {
++            if (scratch != null) {
++                scratchPool.releaseCollisionScratch(scratch);
++            }
++        }
+         // Paper end - optimise collisions
+     }
+ 
+diff --git a/net/minecraft/world/entity/EntityEquipment.java b/net/minecraft/world/entity/EntityEquipment.java
+index 1aa888376784dfc9ddd9c4e2493031ff2a564b59..2868b3ce2d84a5a5401a15e8b44a8ce8efe3f7cb 100644
+--- a/net/minecraft/world/entity/EntityEquipment.java
++++ b/net/minecraft/world/entity/EntityEquipment.java
+@@ -7,36 +7,52 @@ import java.util.Objects;
+ import java.util.Map.Entry;
+ import net.minecraft.world.entity.item.ItemEntity;
+ import net.minecraft.world.item.ItemStack;
++import org.jspecify.annotations.Nullable;
+ 
+ public class EntityEquipment {
+     public static final Codec<EntityEquipment> CODEC = Codec.unboundedMap(EquipmentSlot.CODEC, ItemStack.CODEC).xmap(items -> {
++        if (items.isEmpty()) {
++            return new EntityEquipment();
++        }
+         EnumMap<EquipmentSlot, ItemStack> map = new EnumMap<>(EquipmentSlot.class);
+         map.putAll((Map<? extends EquipmentSlot, ? extends ItemStack>)items);
+         return new EntityEquipment(map);
+     }, equipment -> {
++        if (equipment.items == null || equipment.items.isEmpty()) {
++            return Map.of();
++        }
+         Map<EquipmentSlot, ItemStack> items = new EnumMap<>(equipment.items);
+         items.values().removeIf(ItemStack::isEmpty);
+         return items;
+     });
+-    private final EnumMap<EquipmentSlot, ItemStack> items;
++    private @Nullable EnumMap<EquipmentSlot, ItemStack> items; // Paper - lazy equipment EnumMap
+ 
+-    private EntityEquipment(final EnumMap<EquipmentSlot, ItemStack> items) {
++    private EntityEquipment(final @Nullable EnumMap<EquipmentSlot, ItemStack> items) {
+         this.items = items;
+     }
+ 
+     public EntityEquipment() {
+-        this(new EnumMap<>(EquipmentSlot.class));
++        this(null);
+     }
+ 
+     public ItemStack set(final EquipmentSlot slot, final ItemStack itemStack) {
++        if (this.items == null) {
++            if (itemStack.isEmpty()) {
++                return ItemStack.EMPTY;
++            }
++            this.items = new EnumMap<>(EquipmentSlot.class);
++        }
+         return Objects.requireNonNullElse(this.items.put(slot, itemStack), ItemStack.EMPTY);
+     }
+ 
+     public ItemStack get(final EquipmentSlot slot) {
+-        return this.items.getOrDefault(slot, ItemStack.EMPTY);
++        return this.items == null ? ItemStack.EMPTY : this.items.getOrDefault(slot, ItemStack.EMPTY);
+     }
+ 
+     public boolean isEmpty() {
++        if (this.items == null || this.items.isEmpty()) {
++            return true;
++        }
+         for (ItemStack item : this.items.values()) {
+             if (!item.isEmpty()) {
+                 return false;
+@@ -47,6 +63,9 @@ public class EntityEquipment {
+     }
+ 
+     public void tick(final Entity owner) {
++        if (this.items == null || this.items.isEmpty()) {
++            return;
++        }
+         for (Entry<EquipmentSlot, ItemStack> entry : this.items.entrySet()) {
+             ItemStack item = entry.getValue();
+             if (!item.isEmpty()) {
+@@ -56,11 +75,24 @@ public class EntityEquipment {
+     }
+ 
+     public void setAll(final EntityEquipment equipment) {
+-        this.items.clear();
+-        this.items.putAll(equipment.items);
++        if (equipment.items == null || equipment.items.isEmpty()) {
++            if (this.items != null) {
++                this.items.clear();
++            }
++            return;
++        }
++        if (this.items == null) {
++            this.items = new EnumMap<>(equipment.items);
++        } else {
++            this.items.clear();
++            this.items.putAll(equipment.items);
++        }
+     }
+ 
+     public void dropAll(final LivingEntity dropper) {
++        if (this.items == null || this.items.isEmpty()) {
++            return;
++        }
+         for (ItemStack item : this.items.values()) {
+             ItemEntity drop = dropper.createItemStackToDrop(item, true, false);
+             if (drop != null) {
+@@ -72,13 +104,15 @@ public class EntityEquipment {
+     }
+ 
+     public void clear() {
+-        this.items.replaceAll((s, v) -> ItemStack.EMPTY);
++        if (this.items != null) {
++            this.items.replaceAll((s, v) -> ItemStack.EMPTY);
++        }
+     }
+ 
+     // Paper start - EntityDeathEvent
+     // Needed to not set ItemStack.EMPTY to not existent slot.
+     public boolean has(final EquipmentSlot slot) {
+-        return this.items.containsKey(slot);
++        return this.items != null && this.items.containsKey(slot);
+     }
+     // Paper end - EntityDeathEvent
+ }
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 20283cd5f62b9958141deecfaf2ec5ab0339e5eb..5800e4f8891c99ccce447a5e229a3a250bd68983 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -235,8 +235,14 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     };
+     private final AttributeMap attributes;
+     public CombatTracker combatTracker = new CombatTracker(this);
+-    private final Map<Holder<MobEffect>, MobEffectInstance> activeEffects = Maps.newHashMap();
+-    private final Map<EquipmentSlot, ItemStack> lastEquipmentItems = Util.makeEnumMap(EquipmentSlot.class, slot -> ItemStack.EMPTY);
++    // Paper start - lazy per-entity collections
++    private static final class EmptyEquipmentMapHolder {
++        static final Map<EquipmentSlot, ItemStack> INSTANCE =
++            java.util.Collections.unmodifiableMap(Util.makeEnumMap(EquipmentSlot.class, slot -> ItemStack.EMPTY));
++    }
++    private @Nullable Map<Holder<MobEffect>, MobEffectInstance> activeEffects;
++    private @Nullable Map<EquipmentSlot, ItemStack> lastEquipmentItems;
++    // Paper end - lazy per-entity collections
+     private final LivingEntity.SwingState swingState = new LivingEntity.SwingState();
+     private boolean discardFriction = false;
+     public int removeArrowTime;
+@@ -288,9 +294,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     private float swimAmountO;
+     protected Brain<?> brain;
+     protected boolean skipDropExperience;
+-    private final EnumMap<EquipmentSlot, Reference2ObjectMap<Enchantment, Set<EnchantmentLocationBasedEffect>>> activeLocationDependentEnchantments = new EnumMap<>(
+-        EquipmentSlot.class
+-    );
++    private @Nullable EnumMap<EquipmentSlot, Reference2ObjectMap<Enchantment, Set<EnchantmentLocationBasedEffect>>> activeLocationDependentEnchantments; // Paper - lazy per-entity collections
+     protected final EntityEquipment equipment;
+     private Waypoint.Icon locatorBarIcon = new Waypoint.Icon();
+     public @Nullable Vec3 currentImpulseImpactPos;
+@@ -299,7 +303,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     public @Nullable List<DefaultDrop> deathDropItems = null;
+     public final org.bukkit.craftbukkit.attribute.CraftAttributeMap craftAttributes;
+     public boolean collides = true;
+-    public Set<UUID> collidableExemptions = new java.util.HashSet<>();
++    public Set<UUID> collidableExemptions = new io.papermc.paper.util.LazyUuidSet(); // Paper - lazy backing HashSet
+     public boolean bukkitPickUpLoot;
+     public boolean silentDeath = true; // Paper - mark entity as dying silently for cancellable death event
+     public net.kyori.adventure.util.TriState frictionState = net.kyori.adventure.util.TriState.NOT_SET; // Paper - Friction API
+@@ -800,7 +804,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+ 
+         this.removeAllEffects(org.bukkit.event.entity.EntityPotionEffectEvent.Cause.DEATH); // CraftBukkit
+-        this.activeEffects.clear();
++        if (this.activeEffects != null) {
++            this.activeEffects.clear();
++        }
+     }
+ 
+     @Override
+@@ -817,7 +823,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         output.putInt("current_impulse_context_reset_grace_time", this.currentImpulseContextResetGraceTime);
+         output.storeNullable("current_explosion_impact_pos", Vec3.CODEC, this.currentImpulseImpactPos);
+         output.store("attributes", AttributeInstance.Packed.LIST_CODEC, this.getAttributes().pack());
+-        if (!this.activeEffects.isEmpty()) {
++        if (this.activeEffects != null && !this.activeEffects.isEmpty()) {
+             output.store("active_effects", MobEffectInstance.CODEC.listOf(), List.copyOf(this.activeEffects.values()));
+         }
+ 
+@@ -919,10 +925,12 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+ 
+         List<MobEffectInstance> effects = input.read("active_effects", MobEffectInstance.CODEC.listOf()).orElse(List.of());
+-        this.activeEffects.clear();
++        if (this.activeEffects != null) {
++            this.activeEffects.clear();
++        }
+ 
+         for (MobEffectInstance effect : effects) {
+-            this.activeEffects.put(effect.getEffect(), effect);
++            this.getOrCreateActiveEffects().put(effect.getEffect(), effect);
+             this.effectsDirty = true;
+         }
+ 
+@@ -964,8 +972,29 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     private boolean tickingEffects = false; // CraftBukkit
+     private final java.util.Queue<Runnable> deferredEffectUpdates = new java.util.concurrent.ConcurrentLinkedQueue<>(); // CraftBukkit
+ 
++    private Map<Holder<MobEffect>, MobEffectInstance> getOrCreateActiveEffects() {
++        Map<Holder<MobEffect>, MobEffectInstance> map = this.activeEffects;
++        if (map == null) {
++            map = Maps.newHashMapWithExpectedSize(4);
++            this.activeEffects = map;
++        }
++        return map;
++    }
++
++    private Map<EquipmentSlot, ItemStack> getOrCreateLastEquipmentItems() {
++        Map<EquipmentSlot, ItemStack> map = this.lastEquipmentItems;
++        if (map == null) {
++            map = Util.makeEnumMap(EquipmentSlot.class, slot -> ItemStack.EMPTY);
++            this.lastEquipmentItems = map;
++        }
++        return map;
++    }
++
+     protected void tickEffects() {
+         if (this.level() instanceof ServerLevel serverLevel) {
++            if (this.activeEffects == null || this.activeEffects.isEmpty()) {
++                return;
++            }
+             Iterator<Holder<MobEffect>> iterator = this.activeEffects.keySet().iterator();
+ 
+             this.tickingEffects = true; // CraftBukkit
+@@ -996,8 +1025,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             }
+             // CraftBukkit end
+         } else {
+-            for (MobEffectInstance effect : this.activeEffects.values()) {
+-                effect.tickClient();
++            if (this.activeEffects != null && !this.activeEffects.isEmpty()) {
++                for (MobEffectInstance effect : this.activeEffects.values()) {
++                    effect.tickClient();
++                }
+             }
+ 
+             List<ParticleOptions> particles = this.entityData.get(DATA_EFFECT_PARTICLES);
+@@ -1022,7 +1053,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     protected void updateInvisibilityStatus() {
+-        if (this.activeEffects.isEmpty()) {
++        if (this.activeEffects == null || this.activeEffects.isEmpty()) {
+             this.removeEffectParticles();
+             this.setInvisible(false);
+         } else {
+@@ -1032,6 +1063,11 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     private void updateSynchronizedMobEffectParticles() {
++        if (this.activeEffects == null || this.activeEffects.isEmpty()) {
++            this.entityData.set(DATA_EFFECT_PARTICLES, List.of());
++            this.entityData.set(DATA_EFFECT_AMBIENCE_ID, true);
++            return;
++        }
+         List<ParticleOptions> visibleEffectParticles = this.activeEffects
+             .values()
+             .stream()
+@@ -1116,7 +1152,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return false;
+         }
+ 
+-        if (this.activeEffects.isEmpty()) {
++        if (this.activeEffects == null || this.activeEffects.isEmpty()) {
+             return false;
+         }
+ 
+@@ -1140,19 +1176,19 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public Collection<MobEffectInstance> getActiveEffects() {
+-        return this.activeEffects.values();
++        return this.activeEffects == null ? java.util.Collections.emptyList() : this.activeEffects.values();
+     }
+ 
+     public Map<Holder<MobEffect>, MobEffectInstance> getActiveEffectsMap() {
+-        return this.activeEffects;
++        return this.activeEffects == null ? java.util.Collections.emptyMap() : this.activeEffects;
+     }
+ 
+     public boolean hasEffect(final Holder<MobEffect> effect) {
+-        return this.activeEffects.containsKey(effect);
++        return this.activeEffects != null && this.activeEffects.containsKey(effect);
+     }
+ 
+     public @Nullable MobEffectInstance getEffect(final Holder<MobEffect> effect) {
+-        return this.activeEffects.get(effect);
++        return this.activeEffects == null ? null : this.activeEffects.get(effect);
+     }
+ 
+     public float getEffectBlendFactor(final Holder<MobEffect> effect, final float partialTicks) {
+@@ -1190,7 +1226,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return false;
+         }
+ 
+-        MobEffectInstance effect = this.activeEffects.get(newEffect.getEffect());
++        MobEffectInstance effect = this.activeEffects == null ? null : this.activeEffects.get(newEffect.getEffect());
+         boolean changed = false;
+         // Paper start
+         boolean override = false;
+@@ -1209,7 +1245,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         }
+         // Paper end
+         if (effect == null) {
+-            this.activeEffects.put(newEffect.getEffect(), newEffect);
++            this.getOrCreateActiveEffects().put(newEffect.getEffect(), newEffect);
+             this.onEffectAdded(newEffect, source);
+             changed = true;
+             newEffect.onEffectAdded(this);
+@@ -1243,7 +1279,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     public void forceAddEffect(final MobEffectInstance newEffect, final @Nullable Entity source) {
+         if (this.canBeAffected(newEffect)) {
+-            MobEffectInstance previousEffect = this.activeEffects.put(newEffect.getEffect(), newEffect);
++            MobEffectInstance previousEffect = this.getOrCreateActiveEffects().put(newEffect.getEffect(), newEffect);
+             if (previousEffect == null) {
+                 this.onEffectAdded(newEffect, source);
+             } else {
+@@ -1268,7 +1304,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return null;
+         }
+ 
+-        MobEffectInstance effectInstance = this.activeEffects.get(effect);
++        MobEffectInstance effectInstance = this.activeEffects == null ? null : this.activeEffects.get(effect);
+         if (effectInstance == null) {
+             return null;
+         }
+@@ -1278,7 +1314,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             return null;
+         }
+         // CraftBukkit end
+-        return this.activeEffects.remove(effect);
++        return this.activeEffects != null ? this.activeEffects.remove(effect) : null;
+     }
+ 
+     public boolean removeEffect(final Holder<MobEffect> effect) {
+@@ -1351,12 +1387,13 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     private void refreshDirtyAttributes() {
+         Set<AttributeInstance> attributesToUpdate = this.getAttributes().getAttributesToUpdate();
++        if (!attributesToUpdate.isEmpty()) {
++            for (AttributeInstance changedAttributeInstance : attributesToUpdate) {
++                this.onAttributeUpdated(changedAttributeInstance.getAttribute());
++            }
+ 
+-        for (AttributeInstance changedAttributeInstance : attributesToUpdate) {
+-            this.onAttributeUpdated(changedAttributeInstance.getAttribute());
++            attributesToUpdate.clear(); // Paper - guard clear when getAttributesToUpdate() returns empty view
+         }
+-
+-        attributesToUpdate.clear();
+     }
+ 
+     protected void onAttributeUpdated(final Holder<Attribute> attribute) {
+@@ -2179,6 +2216,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public Map<Enchantment, Set<EnchantmentLocationBasedEffect>> activeLocationDependentEnchantments(final EquipmentSlot slot) {
++        if (this.activeLocationDependentEnchantments == null) {
++            this.activeLocationDependentEnchantments = new EnumMap<>(EquipmentSlot.class);
++        }
+         return this.activeLocationDependentEnchantments.computeIfAbsent(slot, s -> new Reference2ObjectArrayMap<>());
+     }
+ 
+@@ -3590,7 +3630,9 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public void detectEquipmentUpdates() {
+-        Map<EquipmentSlot, ItemStack> changedItems = this.collectEquipmentChanges(this.lastEquipmentItems);
++        Map<EquipmentSlot, ItemStack> changedItems = this.collectEquipmentChanges(
++            this.lastEquipmentItems != null ? this.lastEquipmentItems : EmptyEquipmentMapHolder.INSTANCE
++        );
+         if (changedItems != null) {
+             this.handleHandSwap(changedItems);
+             if (!changedItems.isEmpty()) {
+@@ -3672,24 +3714,27 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     private void handleHandSwap(final Map<EquipmentSlot, ItemStack> changedItems) {
+         ItemStack currentMainHand = changedItems.get(EquipmentSlot.MAINHAND);
+         ItemStack currentOffHand = changedItems.get(EquipmentSlot.OFFHAND);
++        Map<EquipmentSlot, ItemStack> previous = this.lastEquipmentItems != null ? this.lastEquipmentItems : EmptyEquipmentMapHolder.INSTANCE;
+         if (currentMainHand != null
+             && currentOffHand != null
+-            && ItemStack.matches(currentMainHand, this.lastEquipmentItems.get(EquipmentSlot.OFFHAND))
+-            && ItemStack.matches(currentOffHand, this.lastEquipmentItems.get(EquipmentSlot.MAINHAND))) {
++            && ItemStack.matches(currentMainHand, previous.get(EquipmentSlot.OFFHAND))
++            && ItemStack.matches(currentOffHand, previous.get(EquipmentSlot.MAINHAND))) {
+             ((ServerLevel)this.level()).getChunkSource().sendToTrackingPlayers(this, new ClientboundEntityEventPacket(this, EntityEvent.SWAP_HANDS));
+             changedItems.remove(EquipmentSlot.MAINHAND);
+             changedItems.remove(EquipmentSlot.OFFHAND);
+-            this.lastEquipmentItems.put(EquipmentSlot.MAINHAND, currentMainHand.copy());
+-            this.lastEquipmentItems.put(EquipmentSlot.OFFHAND, currentOffHand.copy());
++            Map<EquipmentSlot, ItemStack> target = this.getOrCreateLastEquipmentItems();
++            target.put(EquipmentSlot.MAINHAND, currentMainHand.copy());
++            target.put(EquipmentSlot.OFFHAND, currentOffHand.copy());
+         }
+     }
+ 
+     private void handleEquipmentChanges(final Map<EquipmentSlot, ItemStack> changedItems) {
+         List<Pair<EquipmentSlot, ItemStack>> itemsToSend = Lists.newArrayListWithCapacity(changedItems.size());
++        Map<EquipmentSlot, ItemStack> target = this.getOrCreateLastEquipmentItems();
+         changedItems.forEach((slot, newItem) -> {
+             ItemStack newItemToStore = newItem.copy();
+             itemsToSend.add(Pair.of(slot, newItemToStore));
+-            this.lastEquipmentItems.put(slot, newItemToStore);
++            target.put(slot, newItemToStore);
+         });
+         this.updatePlayersWithNewEquipment((ServerLevel)this.level(), itemsToSend);
+     }
+@@ -3938,38 +3983,58 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         if (dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.tryApplyGpuPush(this, (ServerLevel) this.level(), maxCramming, team)) { // GoldLeaf - K2 GPU push repulsion + cramming fast-path
+             return;
+         }
+-        List<Entity> pushableEntities = this.level().getPushableEntities(this, this.getBoundingBox());
+-        if (!pushableEntities.isEmpty()) {
+-            if (this.level() instanceof ServerLevel serverLevel) {
+-                // Paper - don't run getEntities if we're not going to use its result; moved up
+-                if (maxCramming > 0 && pushableEntities.size() > maxCramming - 1 && this.random.nextInt(4) == 0) {
+-                    int count = 0;
++        // Paper start - TickThread scratch push list
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++            io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++        final java.util.ArrayList<Entity> scratchPush =
++            scratchPool != null ? scratchPool.tryAcquirePushList() : null;
++        final List<Entity> pushableEntities;
++        if (scratchPush != null) {
++            pushableEntities = scratchPush;
++        } else {
++            pushableEntities = this.level().getPushableEntities(this, this.getBoundingBox());
++        }
++        try {
++            if (scratchPush != null) {
++                this.level().getPushableEntitiesInto(this, this.getBoundingBox(), scratchPush);
++            }
++            if (!pushableEntities.isEmpty()) {
++                if (this.level() instanceof ServerLevel serverLevel) {
++                    // Paper - don't run getEntities if we're not going to use its result; moved up
++                    if (maxCramming > 0 && pushableEntities.size() > maxCramming - 1 && this.random.nextInt(4) == 0) {
++                        int count = 0;
+ 
+-                    for (Entity entity : pushableEntities) {
+-                        if (!entity.isPassenger()) {
+-                            count++;
++                        for (Entity entity : pushableEntities) {
++                            if (!entity.isPassenger()) {
++                                count++;
++                            }
+                         }
+-                    }
+ 
+-                    if (count > maxCramming - 1) {
+-                        this.hurtServer(serverLevel, this.damageSources().cramming(), 6.0F);
++                        if (count > maxCramming - 1) {
++                            this.hurtServer(serverLevel, this.damageSources().cramming(), 6.0F);
++                        }
+                     }
+                 }
+-            }
+ 
+-            // Paper start - Cap entity collisions
+-            this.numCollisions = Math.max(0, this.numCollisions - this.level().paperConfig().collisions.maxEntityCollisions);
+-            for (Entity entity : pushableEntities) {
+-                if (this.numCollisions >= this.level().paperConfig().collisions.maxEntityCollisions) {
+-                    break;
+-                }
++                // Paper start - Cap entity collisions
++                this.numCollisions = Math.max(0, this.numCollisions - this.level().paperConfig().collisions.maxEntityCollisions);
++                for (Entity entity : pushableEntities) {
++                    if (this.numCollisions >= this.level().paperConfig().collisions.maxEntityCollisions) {
++                        break;
++                    }
+ 
+-                entity.numCollisions++;
+-                this.numCollisions++;
+-                // Paper end - Cap entity collisions
+-                this.doPush(entity);
++                    entity.numCollisions++;
++                    this.numCollisions++;
++                    // Paper end - Cap entity collisions
++                    this.doPush(entity);
++                }
++            }
++        } finally {
++            if (scratchPush != null) {
++                scratchPool.releasePushList(scratchPush);
+             }
+         }
++        // Paper end - TickThread scratch push list
+     }
+ 
+     protected void checkAutoSpinAttack(final AABB old, final AABB current) {
+diff --git a/net/minecraft/world/entity/ai/attributes/AttributeMap.java b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+index 68bad6752bd313ca3ebde7fd4e3b2c46c5dee3ef..82b74ff2c35bb8aa0c543ac114c1a2508491bcde 100644
+--- a/net/minecraft/world/entity/ai/attributes/AttributeMap.java
++++ b/net/minecraft/world/entity/ai/attributes/AttributeMap.java
+@@ -5,6 +5,7 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+ import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
+ import java.util.ArrayList;
+ import java.util.Collection;
++import java.util.Collections;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+@@ -14,59 +15,81 @@ import net.minecraft.resources.Identifier;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class AttributeMap {
+-    private final Map<Holder<Attribute>, AttributeInstance> attributes = new Object2ObjectOpenHashMap<>();
+-    private final Set<AttributeInstance> attributesToSync = new ObjectOpenHashSet<>();
+-    private final Set<AttributeInstance> attributesToUpdate = new ObjectOpenHashSet<>();
++    private static final int INITIAL_LAZY_CAPACITY = 4; // Paper - lazy per-entity attribute collections
++    private @Nullable Map<Holder<Attribute>, AttributeInstance> attributes;
++    private @Nullable Set<AttributeInstance> attributesToSync;
++    private @Nullable Set<AttributeInstance> attributesToUpdate;
+     private final AttributeSupplier supplier;
+ 
+     public AttributeMap(final AttributeSupplier supplier) {
+         this.supplier = supplier;
+     }
+ 
++    private Map<Holder<Attribute>, AttributeInstance> getOrCreateAttributes() {
++        Map<Holder<Attribute>, AttributeInstance> map = this.attributes;
++        if (map == null) {
++            map = new Object2ObjectOpenHashMap<>(INITIAL_LAZY_CAPACITY);
++            this.attributes = map;
++        }
++        return map;
++    }
++
+     private void onAttributeModified(final AttributeInstance attributeInstance) {
++        if (this.attributesToUpdate == null) {
++            this.attributesToUpdate = new ObjectOpenHashSet<>(INITIAL_LAZY_CAPACITY);
++        }
+         this.attributesToUpdate.add(attributeInstance);
+         if (attributeInstance.getAttribute().value().isClientSyncable()) {
++            if (this.attributesToSync == null) {
++                this.attributesToSync = new ObjectOpenHashSet<>(INITIAL_LAZY_CAPACITY);
++            }
+             this.attributesToSync.add(attributeInstance);
+         }
+     }
+ 
+     public Set<AttributeInstance> getAttributesToSync() {
+-        return this.attributesToSync;
++        return this.attributesToSync == null ? Collections.emptySet() : this.attributesToSync;
+     }
+ 
+     public Set<AttributeInstance> getAttributesToUpdate() {
+-        return this.attributesToUpdate;
++        return this.attributesToUpdate == null ? Collections.emptySet() : this.attributesToUpdate;
+     }
+ 
+     public Collection<AttributeInstance> getSyncableAttributes() {
++        if (this.attributes == null || this.attributes.isEmpty()) {
++            return Collections.emptyList();
++        }
+         return this.attributes.values().stream().filter(instance -> instance.getAttribute().value().isClientSyncable()).collect(Collectors.toList());
+     }
+ 
+     public @Nullable AttributeInstance getInstance(final Holder<Attribute> attribute) {
+-        return this.attributes.computeIfAbsent(attribute, key -> this.supplier.createInstance(this::onAttributeModified, (Holder<Attribute>)key));
++        if (this.attributes == null && !this.supplier.hasAttribute(attribute)) {
++            return null;
++        }
++        return this.getOrCreateAttributes().computeIfAbsent(attribute, key -> this.supplier.createInstance(this::onAttributeModified, (Holder<Attribute>)key));
+     }
+ 
+     public boolean hasAttribute(final Holder<Attribute> attribute) {
+-        return this.attributes.get(attribute) != null || this.supplier.hasAttribute(attribute);
++        return (this.attributes != null && this.attributes.get(attribute) != null) || this.supplier.hasAttribute(attribute);
+     }
+ 
+     public boolean hasModifier(final Holder<Attribute> attribute, final Identifier id) {
+-        AttributeInstance attributeInstance = this.attributes.get(attribute);
++        AttributeInstance attributeInstance = this.attributes == null ? null : this.attributes.get(attribute);
+         return attributeInstance != null ? attributeInstance.getModifier(id) != null : this.supplier.hasModifier(attribute, id);
+     }
+ 
+     public double getValue(final Holder<Attribute> attribute) {
+-        AttributeInstance ownAttribute = this.attributes.get(attribute);
++        AttributeInstance ownAttribute = this.attributes == null ? null : this.attributes.get(attribute);
+         return ownAttribute != null ? ownAttribute.getValue() : this.supplier.getValue(attribute);
+     }
+ 
+     public double getBaseValue(final Holder<Attribute> attribute) {
+-        AttributeInstance ownAttribute = this.attributes.get(attribute);
++        AttributeInstance ownAttribute = this.attributes == null ? null : this.attributes.get(attribute);
+         return ownAttribute != null ? ownAttribute.getBaseValue() : this.supplier.getBaseValue(attribute);
+     }
+ 
+     public double getModifierValue(final Holder<Attribute> attribute, final Identifier id) {
+-        AttributeInstance attributeInstance = this.attributes.get(attribute);
++        AttributeInstance attributeInstance = this.attributes == null ? null : this.attributes.get(attribute);
+         return attributeInstance != null ? attributeInstance.getModifier(id).amount() : this.supplier.getModifierValue(attribute, id);
+     }
+ 
+@@ -81,6 +104,9 @@ public class AttributeMap {
+     }
+ 
+     public void removeAttributeModifiers(final Multimap<Holder<Attribute>, AttributeModifier> modifiers) {
++        if (this.attributes == null || this.attributes.isEmpty()) {
++            return;
++        }
+         modifiers.asMap().forEach((attribute, attributeModifiers) -> {
+             AttributeInstance instance = this.attributes.get(attribute);
+             if (instance != null) {
+@@ -90,6 +116,9 @@ public class AttributeMap {
+     }
+ 
+     public void assignAllValues(final AttributeMap other) {
++        if (other.attributes == null || other.attributes.isEmpty()) {
++            return;
++        }
+         other.attributes.values().forEach(otherInstance -> {
+             AttributeInstance selfInstance = this.getInstance(otherInstance.getAttribute());
+             if (selfInstance != null) {
+@@ -99,6 +128,9 @@ public class AttributeMap {
+     }
+ 
+     public void assignBaseValues(final AttributeMap other) {
++        if (other.attributes == null || other.attributes.isEmpty()) {
++            return;
++        }
+         other.attributes.values().forEach(otherInstance -> {
+             AttributeInstance selfInstance = this.getInstance(otherInstance.getAttribute());
+             if (selfInstance != null) {
+@@ -108,6 +140,9 @@ public class AttributeMap {
+     }
+ 
+     public void assignPermanentModifiers(final AttributeMap other) {
++        if (other.attributes == null || other.attributes.isEmpty()) {
++            return;
++        }
+         other.attributes.values().forEach(otherInstance -> {
+             AttributeInstance selfInstance = this.getInstance(otherInstance.getAttribute());
+             if (selfInstance != null) {
+@@ -121,7 +156,7 @@ public class AttributeMap {
+             return false;
+         }
+ 
+-        AttributeInstance instance = this.attributes.get(attribute);
++        AttributeInstance instance = this.attributes == null ? null : this.attributes.get(attribute);
+         if (instance != null) {
+             instance.setBaseValue(this.supplier.getBaseValue(attribute));
+         }
+@@ -130,6 +165,9 @@ public class AttributeMap {
+     }
+ 
+     public List<AttributeInstance.Packed> pack() {
++        if (this.attributes == null || this.attributes.isEmpty()) {
++            return Collections.emptyList();
++        }
+         List<AttributeInstance.Packed> result = new ArrayList<>(this.attributes.values().size());
+ 
+         for (AttributeInstance attribute : this.attributes.values()) {
+@@ -151,7 +189,7 @@ public class AttributeMap {
+     // Paper - start - living entity allow attribute registration
+     public void registerAttribute(Holder<Attribute> attributeBase) {
+         AttributeInstance attributeModifiable = new AttributeInstance(attributeBase, AttributeInstance::getAttribute);
+-        attributes.put(attributeBase, attributeModifiable);
++        this.getOrCreateAttributes().put(attributeBase, attributeModifiable);
+     }
+     // Paper - end - living entity allow attribute registration
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index cd577af098295200b26aa56d29aba17a104572ed..349551e91815d076d8b642a8754bd091432d2d61 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -2069,6 +2069,20 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         return this.getEntities(pusher, boundingBox, EntitySelector.pushableBy(pusher));
+     }
+ 
++    // Paper start - allocation-free pushable entity query into TickThread scratch list
++    public void getPushableEntitiesInto(final Entity pusher, final AABB boundingBox, final List<Entity> into) {
++        final AABB queryBox = this.clampCrossSeamEntityQueryBox(boundingBox);
++        if (queryBox == null) {
++            return;
++        }
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, queryBox, "Cannot getEntities asynchronously"); // Folia - region threading
++        Profiler.get().incrementCounter("getEntities");
++        final Predicate<? super Entity> selector = EntitySelector.pushableBy(pusher);
++        ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().getEntities(pusher, queryBox, into, selector);
++        ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, pusher, queryBox, selector, into);
++    }
++    // Paper end - allocation-free pushable entity query into TickThread scratch list
++
+     public abstract @Nullable Entity getEntity(int id);
+ 
+     public @Nullable Entity getEntity(final UUID uuid) {
+diff --git a/net/minecraft/world/level/pathfinder/BinaryHeap.java b/net/minecraft/world/level/pathfinder/BinaryHeap.java
+index 2cb6d1322e44a683e790f9ff4d989aea3b9472b1..5c3a3bedef24af83546ed85f41f318f71f680a53 100644
+--- a/net/minecraft/world/level/pathfinder/BinaryHeap.java
++++ b/net/minecraft/world/level/pathfinder/BinaryHeap.java
+@@ -24,9 +24,22 @@ public class BinaryHeap {
+     }
+ 
+     public void clear() {
++        Arrays.fill(this.heap, 0, this.size, null); // Paper - prevent stale Node retention in pooled heaps
+         this.size = 0;
+     }
+ 
++    // Paper start - TickThread scratch pool shrink support
++    public int capacity() {
++        return this.heap.length;
++    }
++
++    public void shrinkToFloor(final int floorCapacity) {
++        if (this.size == 0 && this.heap.length > floorCapacity) {
++            this.heap = new Node[floorCapacity];
++        }
++    }
++    // Paper end - TickThread scratch pool shrink support
++
+     public Node peek() {
+         return this.heap[0];
+     }
+diff --git a/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java b/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
+index 95985269148e290fed45dd55f5472db9ca8a000b..f9912684352d586baabe1c8a9887961aaa504920 100644
+--- a/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/FlyNodeEvaluator.java
+@@ -13,7 +13,7 @@ import net.minecraft.world.phys.AABB;
+ import org.jspecify.annotations.Nullable;
+ 
+ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+-    private final Long2ObjectMap<PathType> pathTypeByPosCache = new Long2ObjectOpenHashMap<>();
++    private @Nullable Long2ObjectMap<PathType> pathTypeByPosCache; // Paper - TickThread scratch pool
+     private static final float SMALL_MOB_SIZE = 1.0F;
+     private static final float SMALL_MOB_INFLATED_START_NODE_BOUNDING_BOX = 1.1F;
+     private static final int MAX_START_NODE_CANDIDATES = 10;
+@@ -21,14 +21,28 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
++        // Paper start - TickThread scratch pool
++        if (this.activeScratch != null) {
++            this.pathTypeByPosCache = this.activeScratch.flyPathTypes();
++        } else {
++            this.pathTypeByPosCache = new Long2ObjectOpenHashMap<>();
++        }
+         this.pathTypeByPosCache.clear();
++        // Paper end - TickThread scratch pool
+         entity.onPathfindingStart();
+     }
+ 
+     @Override
+     public void done() {
+-        this.mob.onPathfindingDone();
+-        this.pathTypeByPosCache.clear();
++        if (this.mob != null) {
++            this.mob.onPathfindingDone();
++        }
++        // Paper start - TickThread scratch pool
++        if (this.activeScratch == null && this.pathTypeByPosCache != null) {
++            this.pathTypeByPosCache.clear();
++        }
++        this.pathTypeByPosCache = null;
++        // Paper end - TickThread scratch pool
+         super.done();
+     }
+ 
+@@ -282,7 +296,12 @@ public class FlyNodeEvaluator extends WalkNodeEvaluator {
+ 
+     @Override
+     protected PathType getCachedPathType(final int x, final int y, final int z) {
+-        return this.pathTypeByPosCache.computeIfAbsent(BlockPos.asLong(x, y, z), key -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
++        Long2ObjectMap<PathType> cache = this.pathTypeByPosCache;
++        if (cache == null) {
++            cache = new Long2ObjectOpenHashMap<>();
++            this.pathTypeByPosCache = cache;
++        }
++        return cache.computeIfAbsent(BlockPos.asLong(x, y, z), key -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/pathfinder/NodeEvaluator.java b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+index f4a30761483c4032b5942f84df7706b10976cb5d..92e7e229e80a30a30755570a078a3f4546850039 100644
+--- a/net/minecraft/world/level/pathfinder/NodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+@@ -10,11 +10,14 @@ import net.minecraft.world.level.PathNavigationRegion;
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.CampfireBlock;
+ import net.minecraft.world.level.block.state.BlockState;
++import org.jspecify.annotations.Nullable;
+ 
+ public abstract class NodeEvaluator {
+     protected PathfindingContext currentContext;
+     protected Mob mob;
+-    protected final Int2ObjectMap<Node> nodes = new Int2ObjectOpenHashMap<>();
++    protected @Nullable Int2ObjectMap<Node> nodes; // Paper - TickThread scratch pool & lazy allocation
++    protected io.papermc.paper.threadedregions.spi.TickThreadScratchPool.@Nullable PathScratch activeScratch; // Paper - TickThread scratch pool
++    private boolean ownsActiveScratch; // Paper - TickThread scratch pool
+     protected int entityWidth;
+     protected int entityHeight;
+     protected int entityDepth;
+@@ -23,10 +26,42 @@ public abstract class NodeEvaluator {
+     protected boolean canFloat;
+     protected boolean canWalkOverFences;
+ 
++    // Paper start - TickThread scratch pool binding
++    public final void bindPathScratch(
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.PathScratch scratch
++    ) {
++        this.activeScratch = scratch;
++        this.ownsActiveScratch = false;
++    }
++
++    public final void unbindPathScratch() {
++        this.activeScratch = null;
++        this.ownsActiveScratch = false;
++    }
++    // Paper end - TickThread scratch pool binding
++
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         this.currentContext = new PathfindingContext(level, entity);
+         this.mob = entity;
++        // Paper start - TickThread scratch pool
++        if (this.activeScratch == null) {
++            final io.papermc.paper.threadedregions.spi.TickThreadScratchPool pool =
++                io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++            if (pool != null) {
++                final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.PathScratch acquired = pool.tryAcquirePathScratch();
++                if (acquired != null) {
++                    this.activeScratch = acquired;
++                    this.ownsActiveScratch = true;
++                }
++            }
++        }
++        if (this.activeScratch != null) {
++            this.nodes = this.activeScratch.nodes();
++        } else if (this.nodes == null) {
++            this.nodes = new Int2ObjectOpenHashMap<>();
++        }
+         this.nodes.clear();
++        // Paper end - TickThread scratch pool
+         this.entityWidth = Mth.floor(entity.getBbWidth() + 1.0F);
+         this.entityHeight = Mth.floor(entity.getBbHeight() + 1.0F);
+         this.entityDepth = Mth.floor(entity.getBbWidth() + 1.0F);
+@@ -35,6 +70,27 @@ public abstract class NodeEvaluator {
+     public void done() {
+         this.currentContext = null;
+         this.mob = null;
++        // Paper start - release TickThread scratch pool & drop unpooled node retention
++        if (this.activeScratch != null) {
++            final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.PathScratch scratch = this.activeScratch;
++            final boolean owns = this.ownsActiveScratch;
++            this.activeScratch = null;
++            this.ownsActiveScratch = false;
++            this.nodes = null;
++            if (owns) {
++                final io.papermc.paper.threadedregions.spi.TickThreadScratchPool pool =
++                    io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++                if (pool != null) {
++                    pool.releasePathScratch(scratch);
++                } else {
++                    scratch.reset();
++                }
++            }
++        } else if (this.nodes != null) {
++            this.nodes.clear();
++            this.nodes = null;
++        }
++        // Paper end - release TickThread scratch pool & drop unpooled node retention
+     }
+ 
+     protected Node getNode(final BlockPos pos) {
+@@ -42,7 +98,12 @@ public abstract class NodeEvaluator {
+     }
+ 
+     protected Node getNode(final int x, final int y, final int z) {
+-        return this.nodes.computeIfAbsent(Node.createHash(x, y, z), k -> new Node(x, y, z));
++        Int2ObjectMap<Node> map = this.nodes;
++        if (map == null) {
++            map = new Int2ObjectOpenHashMap<>();
++            this.nodes = map;
++        }
++        return map.computeIfAbsent(Node.createHash(x, y, z), k -> new Node(x, y, z));
+     }
+ 
+     public abstract Node getStart();
+diff --git a/net/minecraft/world/level/pathfinder/PathFinder.java b/net/minecraft/world/level/pathfinder/PathFinder.java
+index b903ae067130b460fca782fa8f37e9405670eeee..c1ca90a38ac5c206c54eb29749c331debfda7551 100644
+--- a/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -21,10 +21,8 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class PathFinder {
+     private static final float FUDGING = 1.5F;
+-    private final Node[] neighbors = new Node[32];
+     private int maxVisitedNodes;
+     public final NodeEvaluator nodeEvaluator;
+-    private final BinaryHeap openSet = new BinaryHeap();
+     private BooleanSupplier captureDebug = () -> false;
+ 
+     public PathFinder(final NodeEvaluator nodeEvaluator, final int maxVisitedNodes) {
+@@ -48,26 +46,56 @@ public class PathFinder {
+         final int reachRange,
+         final float maxVisitedNodesMultiplier
+     ) {
+-        this.openSet.clear();
+-        this.nodeEvaluator.prepare(level, entity);
+-        Node from = this.nodeEvaluator.getStart();
+-        if (from == null) {
+-            return null;
++        // Paper start - TickThread-scoped pathfinding scratch pool
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++            io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.PathScratch scratch =
++            scratchPool != null ? scratchPool.tryAcquirePathScratch() : null;
++        final BinaryHeap activeOpenSet = scratch != null ? scratch.openSet() : new BinaryHeap();
++        final Node[] activeNeighbors = scratch != null ? scratch.neighbors() : new Node[32];
++        final List<Map.Entry<Target, BlockPos>> tos = scratch != null ? scratch.targets() : Lists.newArrayListWithExpectedSize(targets.size());
++        final List<Map.Entry<Target, BlockPos>> reachedTargets = scratch != null ? scratch.reachedTargets() : Lists.newArrayListWithExpectedSize(targets.size());
++        if (scratch != null) {
++            this.nodeEvaluator.bindPathScratch(scratch);
+         }
++        boolean prepared = false;
++        try {
++            activeOpenSet.clear();
++            this.nodeEvaluator.prepare(level, entity);
++            prepared = true;
++            Node from = this.nodeEvaluator.getStart();
++            if (from == null) {
++                return null;
++            }
+ 
+-        // Paper start - Perf: remove streams and optimize collection
+-        List<Map.Entry<Target, BlockPos>> tos = Lists.newArrayList();
+-        for (BlockPos pos : targets) {
+-            tos.add(new java.util.AbstractMap.SimpleEntry<>(this.nodeEvaluator.getTarget(pos.getX(), pos.getY(), pos.getZ()), pos));
++            // Paper start - Perf: remove streams and optimize collection
++            for (BlockPos pos : targets) {
++                tos.add(new java.util.AbstractMap.SimpleEntry<>(this.nodeEvaluator.getTarget(pos.getX(), pos.getY(), pos.getZ()), pos));
++            }
++            // Paper end - Perf: remove streams and optimize collection
++            return this.findPath(from, tos, reachedTargets, activeOpenSet, activeNeighbors, maxPathLength, reachRange, maxVisitedNodesMultiplier);
++        } finally {
++            if (prepared) {
++                this.nodeEvaluator.done();
++            } else if (scratch != null) {
++                this.nodeEvaluator.unbindPathScratch();
++            }
++            if (scratch != null) {
++                scratchPool.releasePathScratch(scratch);
++            }
+         }
+-        // Paper end - Perf: remove streams and optimize collection
+-        Path path = this.findPath(from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier);
+-        this.nodeEvaluator.done();
+-        return path;
++        // Paper end - TickThread-scoped pathfinding scratch pool
+     }
+ 
+     private @Nullable Path findPath(
+-        final Node from, final List<Map.Entry<Target, BlockPos>> targets, final float maxPathLength, final int reachRange, final float maxVisitedNodesMultiplier // Paper - optimize collection
++        final Node from,
++        final List<Map.Entry<Target, BlockPos>> targets,
++        final List<Map.Entry<Target, BlockPos>> reachedTargets,
++        final BinaryHeap openSet,
++        final Node[] neighbors,
++        final float maxPathLength,
++        final int reachRange,
++        final float maxVisitedNodesMultiplier // Paper - optimize collection & TickThread scratch pool
+     ) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("find_path");
+@@ -76,20 +104,19 @@ public class PathFinder {
+         from.g = 0.0F;
+         from.h = this.getBestH(from, targets);
+         from.f = from.h;
+-        this.openSet.clear();
+-        this.openSet.insert(from);
++        openSet.clear();
++        openSet.insert(from);
+         boolean captureDebug = this.captureDebug.getAsBoolean();
+         Set<Node> closedSet = captureDebug ? new HashSet<>() : Set.of();
+         int count = 0;
+-        List<Map.Entry<Target, BlockPos>> reachedTargets = Lists.newArrayListWithExpectedSize(targets.size()); // Paper - optimize collection
+         int maxVisitedNodesAdjusted = (int)(this.maxVisitedNodes * maxVisitedNodesMultiplier);
+ 
+-        while (!this.openSet.isEmpty()) {
++        while (!openSet.isEmpty()) {
+             if (++count >= maxVisitedNodesAdjusted) {
+                 break;
+             }
+ 
+-            Node current = this.openSet.pop();
++            Node current = openSet.pop();
+             current.closed = true;
+ 
+             // Paper start - Perf: remove streams and optimize collection
+@@ -112,10 +139,10 @@ public class PathFinder {
+             }
+ 
+             if (!(current.distanceTo(from) >= maxPathLength)) {
+-                int neighborCount = this.nodeEvaluator.getNeighbors(this.neighbors, current);
++                int neighborCount = this.nodeEvaluator.getNeighbors(neighbors, current);
+ 
+                 for (int i = 0; i < neighborCount; i++) {
+-                    Node neighbor = this.neighbors[i];
++                    Node neighbor = neighbors[i];
+                     float distance = this.distance(current, neighbor);
+                     neighbor.walkedDistance = current.walkedDistance + distance;
+                     float tentativeGScore = current.g + distance + neighbor.costMalus;
+@@ -124,10 +151,10 @@ public class PathFinder {
+                         neighbor.g = tentativeGScore;
+                         neighbor.h = this.getBestH(neighbor, targets) * 1.5F;
+                         if (neighbor.inOpenSet()) {
+-                            this.openSet.changeCost(neighbor, neighbor.g + neighbor.h);
++                            openSet.changeCost(neighbor, neighbor.g + neighbor.h);
+                         } else {
+                             neighbor.f = neighbor.g + neighbor.h;
+-                            this.openSet.insert(neighbor);
++                            openSet.insert(neighbor);
+                         }
+                     }
+                 }
+@@ -152,7 +179,7 @@ public class PathFinder {
+             for(Map.Entry<Target, BlockPos> entry : targets) {
+                 set.add(entry.getKey());
+             }
+-            best.setDebug(List.of(this.openSet.getHeap()), List.copyOf(closedSet), set);
++            best.setDebug(List.of(openSet.getHeap()), List.copyOf(closedSet), set);
+         }
+         return best;
+         // Paper end - Perf: remove streams and optimize collection
+diff --git a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+index e55558448f91410f6174548edc88327191358825..8512f4b80f134dbf69aec0a20b3eeecde846ab7d 100644
+--- a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+@@ -1,9 +1,8 @@
+ package net.minecraft.world.level.pathfinder;
+ 
+-import com.google.common.collect.Maps;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+-import java.util.Map;
++import java.util.Arrays;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+ import net.minecraft.tags.FluidTags;
+@@ -16,7 +15,10 @@ import org.jspecify.annotations.Nullable;
+ 
+ public class SwimNodeEvaluator extends NodeEvaluator {
+     private final boolean allowBreaching;
+-    private final Long2ObjectMap<PathType> pathTypesByPosCache = new Long2ObjectOpenHashMap<>();
++    // Paper start - TickThread scratch pool
++    private @Nullable Long2ObjectMap<PathType> pathTypesByPosCache;
++    private Node @Nullable [] swimNeighbors;
++    // Paper end - TickThread scratch pool
+ 
+     public SwimNodeEvaluator(final boolean allowBreaching) {
+         this.allowBreaching = allowBreaching;
+@@ -25,13 +27,28 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
++        // Paper start - TickThread scratch pool
++        if (this.activeScratch != null) {
++            this.pathTypesByPosCache = this.activeScratch.walkPathTypes();
++            this.swimNeighbors = this.activeScratch.swimNeighbors();
++        } else {
++            this.pathTypesByPosCache = new Long2ObjectOpenHashMap<>();
++            this.swimNeighbors = new Node[Direction.values().length];
++        }
+         this.pathTypesByPosCache.clear();
++        // Paper end - TickThread scratch pool
+     }
+ 
+     @Override
+     public void done() {
++        // Paper start - TickThread scratch pool
++        if (this.activeScratch == null && this.pathTypesByPosCache != null) {
++            this.pathTypesByPosCache.clear();
++        }
++        this.pathTypesByPosCache = null;
++        this.swimNeighbors = null;
++        // Paper end - TickThread scratch pool
+         super.done();
+-        this.pathTypesByPosCache.clear();
+     }
+ 
+     @Override
+@@ -49,11 +66,16 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+     @Override
+     public int getNeighbors(final Node[] neighbors, final Node pos) {
+         int count = 0;
+-        Map<Direction, Node> nodes = Maps.newEnumMap(Direction.class);
++        // Paper start - reuse Direction-indexed neighbor scratch array instead of allocating EnumMap per expansion
++        Node[] directionNodes = this.swimNeighbors;
++        if (directionNodes == null) {
++            directionNodes = new Node[Direction.values().length];
++            this.swimNeighbors = directionNodes;
++        }
+ 
+         for (Direction direction : Direction.values()) {
+             Node node = this.findAcceptedNode(pos.x + direction.getStepX(), pos.y + direction.getStepY(), pos.z + direction.getStepZ());
+-            nodes.put(direction, node);
++            directionNodes[direction.ordinal()] = node;
+             if (this.isNodeValid(node)) {
+                 neighbors[count++] = node;
+             }
+@@ -61,7 +83,7 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             Direction secondDirection = direction.getClockWise();
+-            if (hasMalus(nodes.get(direction)) && hasMalus(nodes.get(secondDirection))) {
++            if (hasMalus(directionNodes[direction.ordinal()]) && hasMalus(directionNodes[secondDirection.ordinal()])) {
+                 Node diagonalNode = this.findAcceptedNode(
+                     pos.x + direction.getStepX() + secondDirection.getStepX(), pos.y, pos.z + direction.getStepZ() + secondDirection.getStepZ()
+                 );
+@@ -70,6 +92,8 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+                 }
+             }
+         }
++        Arrays.fill(directionNodes, null);
++        // Paper end - reuse Direction-indexed neighbor scratch array instead of allocating EnumMap per expansion
+ 
+         return count;
+     }
+@@ -101,7 +125,12 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     protected PathType getCachedBlockType(final int x, final int y, final int z) {
+-        return this.pathTypesByPosCache.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathType(this.currentContext, x, y, z));
++        Long2ObjectMap<PathType> cache = this.pathTypesByPosCache;
++        if (cache == null) {
++            cache = new Long2ObjectOpenHashMap<>();
++            this.pathTypesByPosCache = cache;
++        }
++        return cache.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathType(this.currentContext, x, y, z));
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+index 7beeebdf6ddef8114ff8f56f438776c4daf1aa3e..638b126749a3784e2c3b89f4ad54c0b0e7b80333 100644
+--- a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+@@ -30,21 +30,47 @@ import org.jspecify.annotations.Nullable;
+ public class WalkNodeEvaluator extends NodeEvaluator {
+     public static final double SPACE_BETWEEN_WALL_POSTS = 0.5;
+     private static final double DEFAULT_MOB_JUMP_HEIGHT = 1.125;
+-    private final Long2ObjectMap<PathType> pathTypesByPosCacheByMob = new Long2ObjectOpenHashMap<>();
+-    private final Object2BooleanMap<AABB> collisionCache = new Object2BooleanOpenHashMap<>();
+-    private final Node[] reusableNeighbors = new Node[Direction.Plane.HORIZONTAL.length()];
++    // Paper start - TickThread scratch pool
++    private @Nullable Long2ObjectMap<PathType> pathTypesByPosCacheByMob;
++    private @Nullable Object2BooleanMap<AABB> collisionCache;
++    private Node @Nullable [] reusableNeighbors;
++    // Paper end - TickThread scratch pool
+ 
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
++        // Paper start - TickThread scratch pool
++        if (this.activeScratch != null) {
++            this.pathTypesByPosCacheByMob = this.activeScratch.walkPathTypes();
++            this.collisionCache = this.activeScratch.collisionCache();
++            this.reusableNeighbors = this.activeScratch.walkNeighbors();
++        } else {
++            this.pathTypesByPosCacheByMob = new Long2ObjectOpenHashMap<>();
++            this.collisionCache = new Object2BooleanOpenHashMap<>();
++            this.reusableNeighbors = new Node[Direction.Plane.HORIZONTAL.length()];
++        }
++        // Paper end - TickThread scratch pool
+         entity.onPathfindingStart();
+     }
+ 
+     @Override
+     public void done() {
+-        this.mob.onPathfindingDone();
+-        this.pathTypesByPosCacheByMob.clear();
+-        this.collisionCache.clear();
++        if (this.mob != null) {
++            this.mob.onPathfindingDone();
++        }
++        // Paper start - TickThread scratch pool
++        if (this.activeScratch == null) {
++            if (this.pathTypesByPosCacheByMob != null) {
++                this.pathTypesByPosCacheByMob.clear();
++            }
++            if (this.collisionCache != null) {
++                this.collisionCache.clear();
++            }
++        }
++        this.pathTypesByPosCacheByMob = null;
++        this.collisionCache = null;
++        this.reusableNeighbors = null;
++        // Paper end - TickThread scratch pool
+         super.done();
+     }
+ 
+@@ -124,12 +150,17 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         }
+ 
+         double posHeight = this.getFloorLevel(new BlockPos(pos.x, pos.y, pos.z));
++        Node[] reusable = this.reusableNeighbors;
++        if (reusable == null) {
++            reusable = new Node[Direction.Plane.HORIZONTAL.length()];
++            this.reusableNeighbors = reusable;
++        }
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             Node node = this.findAcceptedNode(
+                 pos.x + direction.getStepX(), pos.y, pos.z + direction.getStepZ(), jumpSize, posHeight, direction, blockPathTypeCurrent
+             );
+-            this.reusableNeighbors[direction.get2DDataValue()] = node;
++            reusable[direction.get2DDataValue()] = node;
+             if (this.isNeighborValid(node, pos)) {
+                 neighbors[p++] = node;
+             }
+@@ -137,7 +168,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+         for (Direction direction : Direction.Plane.HORIZONTAL) {
+             Direction secondDirection = direction.getClockWise();
+-            if (this.isDiagonalValid(pos, this.reusableNeighbors[direction.get2DDataValue()], this.reusableNeighbors[secondDirection.get2DDataValue()])) {
++            if (this.isDiagonalValid(pos, reusable[direction.get2DDataValue()], reusable[secondDirection.get2DDataValue()])) {
+                 Node diagonalNode = this.findAcceptedNode(
+                     pos.x + direction.getStepX() + secondDirection.getStepX(),
+                     pos.y,
+@@ -368,11 +399,21 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+     }
+ 
+     private boolean hasCollisions(final AABB aabb) {
+-        return this.collisionCache.computeIfAbsent(aabb, bb -> !this.currentContext.level().noCollision(this.mob, aabb));
++        Object2BooleanMap<AABB> cache = this.collisionCache;
++        if (cache == null) {
++            cache = new Object2BooleanOpenHashMap<>();
++            this.collisionCache = cache;
++        }
++        return cache.computeIfAbsent(aabb, bb -> !this.currentContext.level().noCollision(this.mob, aabb));
+     }
+ 
+     protected PathType getCachedPathType(final int x, final int y, final int z) {
+-        return this.pathTypesByPosCacheByMob.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
++        Long2ObjectMap<PathType> cache = this.pathTypesByPosCacheByMob;
++        if (cache == null) {
++            cache = new Long2ObjectOpenHashMap<>();
++            this.pathTypesByPosCacheByMob = cache;
++        }
++        return cache.computeIfAbsent(BlockPos.asLong(x, y, z), k -> this.getPathTypeOfMob(this.currentContext, x, y, z, this.mob));
+     }
+ 
+     @Override

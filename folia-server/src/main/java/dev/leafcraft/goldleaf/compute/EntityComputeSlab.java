@@ -218,10 +218,23 @@ public final class EntityComputeSlab implements AutoCloseable {
                     int fallback = 0;
                     const int cx = gl_floor_i32(xi * 0.25f);
                     const int cz = gl_floor_i32(zi * 0.25f);
+                    uint seen_buckets[9];
+                    int seen_count = 0;
                     for (int dz = -1; dz <= 1 && fallback == 0; dz++) {
                         for (int dx = -1; dx <= 1 && fallback == 0; dx++) {
                             const uint h = (((uint)(cx + dx) * 73856093u)
                                 ^ ((uint)(cz + dz) * 19349663u)) & (GL_CELL_BUCKETS - 1u);
+                            int dup = 0;
+                            for (int s = 0; s < seen_count; s++) {
+                                if (seen_buckets[s] == h) {
+                                    dup = 1;
+                                    break;
+                                }
+                            }
+                            if (dup != 0) {
+                                continue;
+                            }
+                            seen_buckets[seen_count++] = h;
                             int j = cells[h];
                             int guard = 0;
                             while (j >= 0 && guard < 256) {
@@ -791,9 +804,22 @@ public final class EntityComputeSlab implements AutoCloseable {
                     boolean fallback = false;
                     final int cx = (int) Math.floor(xi * 0.25f);
                     final int cz = (int) Math.floor(zi * 0.25f);
+                    final int[] seenBuckets = new int[9];
+                    int seenCount = 0;
                     for (int dz = -1; dz <= 1 && !fallback; dz++) {
                         for (int dx = -1; dx <= 1 && !fallback; dx++) {
                             final int h = (((cx + dx) * 73856093) ^ ((cz + dz) * 19349663)) & (CELL_BUCKETS - 1);
+                            boolean dup = false;
+                            for (int s = 0; s < seenCount; s++) {
+                                if (seenBuckets[s] == h) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (dup) {
+                                continue;
+                            }
+                            seenBuckets[seenCount++] = h;
                             int j = this.javaRefCellHead[h];
                             int guard = 0;
                             while (j >= 0 && guard < 256) {

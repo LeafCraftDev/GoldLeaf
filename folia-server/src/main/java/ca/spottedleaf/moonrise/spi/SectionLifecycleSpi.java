@@ -42,6 +42,17 @@ public interface SectionLifecycleSpi {
     default void onLoadedChunkFull(ServerLevel world, LevelChunk chunk) {
     }
 
+    /**
+     * Invoked on the owning region tick thread when a chunk promotes to
+     * {@code FullChunkStatus.BLOCK_TICKING} (or higher), clearing outer-ring read-only guards
+     * ({@code goldleaf-ADR-037}).
+     *
+     * @param world owning server level
+     * @param chunk promoted chunk
+     */
+    default void onChunkPromotedToTicking(ServerLevel world, LevelChunk chunk) {
+    }
+
     static void notifyChunkDowngraded(final ServerLevel world, final LevelChunk chunk) {
         final SectionLifecycleSpi spi = Holder.current;
         if (spi != null && world != null && chunk != null) {
@@ -60,6 +71,13 @@ public interface SectionLifecycleSpi {
         final SectionLifecycleSpi spi = Holder.current;
         if (spi != null && world != null && chunk != null) {
             spi.onLoadedChunkFull(world, chunk);
+        }
+    }
+
+    static void notifyChunkPromotedToTicking(final ServerLevel world, final LevelChunk chunk) {
+        final SectionLifecycleSpi spi = Holder.current;
+        if (spi != null && world != null && chunk != null) {
+            spi.onChunkPromotedToTicking(world, chunk);
         }
     }
 

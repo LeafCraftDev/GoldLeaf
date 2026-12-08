@@ -31,6 +31,9 @@ from dataclasses import dataclass
 
 DEFAULT_MAIN_CLASS = "org.bukkit.craftbukkit.Main"
 MIN_LEYDEN_JAVA_MAJOR = 25
+DEFAULT_UNCOMMIT_DELAY_SEC = 30
+ZGC_MIN_LOGICAL_CORES = 6
+ZGC_MIN_MAX_HEAP_BYTES = 4 * 1024 * 1024 * 1024
 DISPOSABLE_SERVER_ARGS = ("--nogui", "--nojline")
 AOT_CONTROL_PREFIXES = (
     "-XX:AOTCache=",
@@ -38,6 +41,26 @@ AOT_CONTROL_PREFIXES = (
     "-XX:AOTMode=",
     "-XX:AOTConfiguration=",
 )
+GC_SELECTOR_FLAGS = (
+    "-XX:+UseG1GC",
+    "-XX:+UseZGC",
+    "-XX:+UseParallelGC",
+    "-XX:+UseSerialGC",
+    "-XX:+UseShenandoahGC",
+    "-XX:+UseEpsilonGC",
+)
+COMPACT_HEADERS_FLAGS = (
+    "-XX:+UseCompactObjectHeaders",
+    "-XX:-UseCompactObjectHeaders",
+)
+RAM_SIZE_RE = re.compile(r"^\s*(\d+)\s*([kKmMgGtT]?)\s*$")
+RAM_UNIT_MULTIPLIERS = {
+    "": 1,
+    "k": 1024,
+    "m": 1024 * 1024,
+    "g": 1024 * 1024 * 1024,
+    "t": 1024 * 1024 * 1024 * 1024,
+}
 
 
 @dataclass(frozen=True)
@@ -125,6 +148,146 @@ def normalize_jvm_args_for_key(jvm_args: list[str]) -> list[str]:
             continue
         normalized.append(arg)
     return normalized
+
+
+def parse_ram_bytes(spec: str) -> int:
+    match = RAM_SIZE_RE.match(spec)
+    if not match:
+        raise ValueError(f"Invalid RAM size specification: {spec!r} (expected e.g. 4G, 6144M, 512K)")
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    if amount <= 0:
+        raise ValueError(f"RAM size must be positive: {spec!r}")
+    return amount * RAM_UNIT_MULTIPLIERS[unit]
+
+
+def detect_host_ram_bytes() -> int:
+    meminfo = pathlib.Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+        except OSError:
+            pass
+    try:
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                return pages * page_size
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def resolve_jvm_args(
+    user_jvm_args: list[str],
+    *,
+    java_major: int,
+    gc_profile: str = "auto",
+    max_ram: str | None = None,
+    soft_max_ram: str | None = None,
+    uncommit_delay: int = DEFAULT_UNCOMMIT_DELAY_SEC,
+    no_compact_headers: bool = False,
+    logical_cores: int | None = None,
+    host_ram_bytes: int | None = None,
+) -> tuple[list[str], str]:
+    if gc_profile not in ("auto", "zgc", "g1", "none"):
+        raise ValueError(f"Unsupported --gc-profile value: {gc_profile!r}")
+    if uncommit_delay < 0:
+        raise ValueError(f"--uncommit-delay must be >= 0, got {uncommit_delay}")
+
+    user_args = normalize_jvm_args_for_key(list(user_jvm_args))
+    user_xmx_spec: str | None = None
+    for arg in user_args:
+        if arg.startswith("-Xmx") and len(arg) > 4:
+            user_xmx_spec = arg[4:]
+
+    parsed_max_ram: int | None = parse_ram_bytes(max_ram) if max_ram is not None else None
+    if soft_max_ram is not None:
+        parse_ram_bytes(soft_max_ram)
+
+    if user_xmx_spec is not None:
+        try:
+            resolved_max_heap_bytes = parse_ram_bytes(user_xmx_spec)
+        except ValueError:
+            resolved_max_heap_bytes = 0
+    elif parsed_max_ram is not None:
+        resolved_max_heap_bytes = parsed_max_ram
+    else:
+        detected_ram = detect_host_ram_bytes() if host_ram_bytes is None else max(0, host_ram_bytes)
+        resolved_max_heap_bytes = detected_ram // 4
+
+    has_user_gc = any(arg in GC_SELECTOR_FLAGS for arg in user_args)
+    has_user_compact_headers = any(arg in COMPACT_HEADERS_FLAGS for arg in user_args)
+    has_user_soft_max = any(arg.startswith("-XX:SoftMaxHeapSize=") for arg in user_args)
+    has_user_z_uncommit = any(arg in ("-XX:+ZUncommit", "-XX:-ZUncommit") for arg in user_args)
+    has_user_z_uncommit_delay = any(arg.startswith("-XX:ZUncommitDelay=") for arg in user_args)
+    has_user_parallel_ref = any(
+        arg in ("-XX:+ParallelRefProcEnabled", "-XX:-ParallelRefProcEnabled") for arg in user_args
+    )
+    has_user_max_pause = any(arg.startswith("-XX:MaxGCPauseMillis=") for arg in user_args)
+    has_user_g1_reserve = any(arg.startswith("-XX:G1ReservePercent=") for arg in user_args)
+    has_user_ihop = any(arg.startswith("-XX:InitiatingHeapOccupancyPercent=") for arg in user_args)
+
+    injected: list[str] = []
+    if max_ram is not None and user_xmx_spec is None:
+        injected.append(f"-Xmx{max_ram.strip()}")
+
+    if (
+        gc_profile != "none"
+        and java_major >= MIN_LEYDEN_JAVA_MAJOR
+        and not no_compact_headers
+        and not has_user_compact_headers
+    ):
+        injected.append("-XX:+UseCompactObjectHeaders")
+
+    if gc_profile == "none":
+        selected_profile = "none"
+        if soft_max_ram is not None and not has_user_soft_max:
+            injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
+    elif has_user_gc:
+        selected_profile = "user-override"
+        if soft_max_ram is not None and not has_user_soft_max:
+            injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
+    else:
+        if gc_profile == "zgc":
+            selected_profile = "zgc"
+        elif gc_profile == "g1":
+            selected_profile = "g1"
+        else:
+            cores = logical_cores if logical_cores is not None else (os.cpu_count() or 1)
+            selected_profile = (
+                "zgc"
+                if (cores >= ZGC_MIN_LOGICAL_CORES and resolved_max_heap_bytes >= ZGC_MIN_MAX_HEAP_BYTES)
+                else "g1"
+            )
+
+        if selected_profile == "zgc":
+            injected.append("-XX:+UseZGC")
+            if not has_user_z_uncommit:
+                injected.append("-XX:+ZUncommit")
+            if not has_user_z_uncommit_delay:
+                injected.append(f"-XX:ZUncommitDelay={uncommit_delay}")
+            if soft_max_ram is not None and not has_user_soft_max:
+                injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
+        else:
+            injected.append("-XX:+UseG1GC")
+            if not has_user_parallel_ref:
+                injected.append("-XX:+ParallelRefProcEnabled")
+            if not has_user_max_pause:
+                injected.append("-XX:MaxGCPauseMillis=100")
+            if not has_user_g1_reserve:
+                injected.append("-XX:G1ReservePercent=15")
+            if not has_user_ihop:
+                injected.append("-XX:InitiatingHeapOccupancyPercent=25")
+            if soft_max_ram is not None and not has_user_soft_max:
+                injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
+
+    return [*injected, *user_args], selected_profile
 
 
 def compute_cache_key(
@@ -274,6 +437,23 @@ def has_existing_world(workdir: pathlib.Path, server_args: list[str]) -> bool:
 
 def is_aot_heap_limit_error(output: str) -> bool:
     return "Cannot archive the sub-graph" in output
+
+
+def is_aot_gc_incompat_error(output: str) -> bool:
+    lower = output.lower()
+    incompat_markers = (
+        "aotclasslinking is not supported",
+        "cannot use aotclasslinking",
+        "heap archiving is not supported",
+        "archived heap objects are not supported",
+        "archived java heap is not supported",
+        "cds heap is not supported",
+        "does not support archived heap",
+        "cannot archive java heap",
+    )
+    if any(marker in lower for marker in incompat_markers):
+        return True
+    return "usezgc" in lower and ("aotclasslinking" in lower or "archived heap" in lower or "aot" in lower)
 
 
 def _summarize_aot_error(output: str) -> str:
@@ -440,10 +620,13 @@ def _retry_without_class_linking(
     timeout_sec: int,
     *,
     mode_label: str,
+    reason: str = (
+        "AOTMode=create hit JDK 25's 256 KiB archived-heap object cap "
+        "(ReferencedKeySet overflow from worldgen/heavy load)"
+    ),
 ) -> TrainingOutcome:
     print(
-        "[GoldLeaf Launcher] WARN: AOTMode=create hit JDK 25's 256 KiB archived-heap object cap "
-        "(ReferencedKeySet overflow from worldgen/heavy load); retrying with -XX:-AOTClassLinking.",
+        f"[GoldLeaf Launcher] WARN: {reason}; retrying with -XX:-AOTClassLinking.",
         file=sys.stderr,
     )
     retry_rc, retry_out = run_aot_create(
@@ -502,6 +685,18 @@ def finalize_recorded_aot_config(
             file=sys.stderr,
         )
         return TrainingOutcome(ok=True, mode=mode_label, aot_class_linking=True)
+
+    if allow_no_class_linking_fallback and is_aot_gc_incompat_error(output):
+        return _retry_without_class_linking(
+            java_bin,
+            jvm_args,
+            classpath,
+            cfg_path,
+            tmp_aot,
+            timeout_sec,
+            mode_label=mode_label,
+            reason="AOTMode=create rejected archived heap objects under the selected GC (e.g. ZGC)",
+        )
 
     if is_aot_heap_limit_error(output) and allow_no_class_linking_fallback:
         return _retry_without_class_linking(
@@ -655,6 +850,18 @@ def train_aot_cache(
             )
             return TrainingOutcome(ok=True, mode=mode_label, aot_class_linking=True)
 
+        if is_aot_gc_incompat_error(create_out):
+            return _retry_without_class_linking(
+                java_bin,
+                jvm_args,
+                classpath,
+                warm_cfg,
+                tmp_aot,
+                timeout_sec,
+                mode_label=mode_label,
+                reason="AOTMode=create rejected archived heap objects under the selected GC (e.g. ZGC)",
+            )
+
         if is_aot_heap_limit_error(create_out):
             if train_mode == "auto":
                 print(
@@ -716,6 +923,37 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="append",
         default=[],
         help="Repeatable JVM flag (e.g. --jvm-arg=-Xms2G --jvm-arg=-Xmx2G)",
+    )
+    parser.add_argument(
+        "--gc-profile",
+        choices=("auto", "zgc", "g1", "none"),
+        default="auto",
+        help=(
+            "JDK 25 GC/memory profile (default: auto). auto enables -XX:+UseCompactObjectHeaders "
+            "on JDK 25+, selects Generational ZGC with -XX:+ZUncommit on >= 6 cores and >= 4 GiB "
+            "max heap, and tuned G1GC without AlwaysPreTouch otherwise; none injects no GC/header flags."
+        ),
+    )
+    parser.add_argument(
+        "--max-ram",
+        default=None,
+        help="Optional max JVM heap size (e.g. 4G, 6144M); adds -Xmx unless overridden via --jvm-arg",
+    )
+    parser.add_argument(
+        "--soft-max-ram",
+        default=None,
+        help="Optional -XX:SoftMaxHeapSize target (e.g. 3G) for ZGC/dynamic heap sizing",
+    )
+    parser.add_argument(
+        "--uncommit-delay",
+        type=int,
+        default=DEFAULT_UNCOMMIT_DELAY_SEC,
+        help=f"Seconds before ZGC uncommits unused heap pages (default: {DEFAULT_UNCOMMIT_DELAY_SEC})",
+    )
+    parser.add_argument(
+        "--no-compact-headers",
+        action="store_true",
+        help="Disable automatic -XX:+UseCompactObjectHeaders on JDK 25+",
     )
     parser.add_argument("--no-aot", action="store_true", help="Disable Leyden AOTCache (still uses direct classpath)")
     parser.add_argument("--retrain", action="store_true", help="Force retraining the AOTCache archive")
@@ -779,7 +1017,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         use_aot = False
 
-    jvm_args = normalize_jvm_args_for_key(list(args.jvm_arg))
+    try:
+        jvm_args, selected_gc_profile = resolve_jvm_args(
+            list(args.jvm_arg),
+            java_major=java_major,
+            gc_profile=args.gc_profile,
+            max_ram=args.max_ram,
+            soft_max_ram=args.soft_max_ram,
+            uncommit_delay=args.uncommit_delay,
+            no_compact_headers=args.no_compact_headers,
+        )
+    except ValueError as exc:
+        print(f"[GoldLeaf Launcher] ERROR: {exc}", file=sys.stderr)
+        return 2
     cache_key = compute_cache_key(bundler_sha, java_version_line, jvm_args, manifest.main_class)
     final_aot = aot_dir / f"goldleaf-{cache_key}.aot"
     meta_path = aot_dir / f"goldleaf-{cache_key}.meta.json"
@@ -787,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
         "cache_key": cache_key,
         "bundler_sha256": bundler_sha,
         "java_version": java_version_line,
+        "gc_profile": selected_gc_profile,
         "jvm_args": jvm_args,
         "main_class": manifest.main_class,
         "created_at": time.time(),

@@ -40,10 +40,10 @@ index 68751f44518a9451e1bf87a441926ce61d8c04dd..0b94284c070f3c4db7d9f778306d62a9
              LOGGER.info("Saved chunks");
  
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
-index c984ff64e9888a956f656537e7f48ff0d3e7b887..2a5f4242684cbafbfe94ad491438877339ca2a03 100644
+index f3359ad1292ac015a9f72d6045ab429a03c8580e..8e12d0989b13ced8b86ab8c2e3c4fbbd6936ecc1 100644
 --- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
 +++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
-@@ -583,7 +583,9 @@ public final class RegionizedWorldData {
+@@ -565,7 +565,9 @@ public final class RegionizedWorldData {
          this.dirtyVoxelChunkKeys = null;
          this.dirtyVoxelSectionYs = null;
          this.dirtyVoxelPackedCells = null;

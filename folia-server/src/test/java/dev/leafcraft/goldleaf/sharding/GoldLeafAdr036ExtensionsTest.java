@@ -665,4 +665,241 @@ class GoldLeafAdr036ExtensionsTest {
         assertFalse(snap.containsKey(pearl), "Expired cooldown must not be included in 0x15 snapshot");
         assertEquals(7, snap.get(shield));
     }
+
+    @Test
+    void playerDataFetchCleansUpPendingMapOnTimeoutAndHydratesOffTickWithoutBlockingLoad() throws Exception {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        final AtomicLong clock = new AtomicLong(1_700_000_900_000L);
+        final UUID playerId = UUID.randomUUID();
+
+        // 1. Timeout on unresponsive peer must clean up pendingPlayerDataFetches (S-002)
+        final GoldLeafConfig.Sharding cfg = new GoldLeafConfig.Sharding();
+        cfg.enabled = true;
+        cfg.nodeId = "shard-a";
+        cfg.clusterSecret = "timeout-secret";
+        final GoldLeafShardPeerTransport blackholeTransport = GoldLeafShardPeerTransport.createLoopback(
+            "shard-a",
+            java.util.Set.of("shard-dead-1", "shard-dead-2"),
+            (target, bytes) -> {
+                // Intentionally drop all 0x22 OP_GET frames to force timeout
+            }
+        );
+        try (GoldLeafShardEngine engine = new GoldLeafShardEngine(
+                 cfg, new GoldLeafShardLeaseTable("shard-a", clock::get), blackholeTransport, new LcaResidencyManager(32), clock::get)) {
+            final byte[] result = engine.fetchPlayerDataBackupFromPeers(playerId, 60L);
+            assertNull(result, "Timed-out peer fetch with no local replica must return null");
+            assertEquals(0, engine.pendingPlayerDataFetchCount(),
+                "pendingPlayerDataFetches must be empty after peer timeout (S-002)");
+
+            // Verify non-destructive hasPendingPlayerState check
+            assertFalse(engine.hasPendingPlayerState(playerId));
+            final byte[] snapBytes = "state-v1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            final byte[] raw0x15 = GoldLeafShardPeerTransport.encodePlayerStateFragment(
+                new GoldLeafShardPeerTransport.PlayerStateSnapshotFragment(
+                    "minecraft:overworld", playerId, "shard-dead-1", "shard-a",
+                    1L, 0, 1, GoldLeafShardPeerTransport.computeCrc32c(snapBytes), snapBytes
+                )
+            );
+            engine.onInboundFrame("shard-dead-1", GoldLeafShardPeerTransport.wrapPeerFrame(raw0x15, "timeout-secret"));
+            assertTrue(engine.hasPendingPlayerState(playerId), "Valid 0x24-wrapped 0x15 must buffer pending state");
+            assertNotNull(engine.consumePendingPlayerState(playerId));
+            assertFalse(engine.hasPendingPlayerState(playerId));
+        }
+
+        // 2. PlayerDataStorage#load must NEVER call blocking fetchPeerBackup (S-005); prefetchPeerBackupIfMissing runs off-tick
+        final java.nio.file.Path tempDir = java.nio.file.Files.createTempDirectory("goldleaf-pd-test-");
+        try {
+            final net.minecraft.world.level.storage.LevelStorageSource.LevelStorageAccess access =
+                org.mockito.Mockito.mock(net.minecraft.world.level.storage.LevelStorageSource.LevelStorageAccess.class);
+            org.mockito.Mockito.when(access.getLevelPath(net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR))
+                .thenReturn(tempDir);
+            final net.minecraft.world.level.storage.PlayerDataStorage storage =
+                new net.minecraft.world.level.storage.PlayerDataStorage(access, null);
+
+            final net.minecraft.nbt.CompoundTag sampleTag = new net.minecraft.nbt.CompoundTag();
+            sampleTag.putInt("DataVersion", net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version());
+            sampleTag.putInt("XpLevel", 17);
+            final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            net.minecraft.nbt.NbtIo.writeCompressed(sampleTag, baos);
+            final byte[] compressedNbt = baos.toByteArray();
+
+            final java.util.concurrent.atomic.AtomicInteger fetchCalls = new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicInteger cachedCalls = new java.util.concurrent.atomic.AtomicInteger();
+            net.minecraft.world.level.storage.PlayerDataStorage.setSharedPlayerDirOverride(null);
+            net.minecraft.world.level.storage.PlayerDataStorage.setPeerBackupHook(
+                new net.minecraft.world.level.storage.PlayerDataStorage.PeerBackupHook() {
+                    @Override
+                    public void onPlayerDataSaved(final UUID id, final byte[] bytes) {
+                    }
+
+                    @Override
+                    public byte @org.jspecify.annotations.Nullable [] getCachedPeerBackup(final UUID id) {
+                        cachedCalls.incrementAndGet();
+                        return null;
+                    }
+
+                    @Override
+                    public byte @org.jspecify.annotations.Nullable [] fetchPeerBackup(final UUID id) {
+                        fetchCalls.incrementAndGet();
+                        return compressedNbt;
+                    }
+                }
+            );
+            try {
+                final net.minecraft.server.players.NameAndId nameAndId = new net.minecraft.server.players.NameAndId(playerId, "TestPlayer");
+                assertTrue(storage.load(nameAndId).isEmpty());
+                assertEquals(0, fetchCalls.get(), "PlayerDataStorage#load must never invoke blocking fetchPeerBackup on tick threads (S-005)");
+                assertEquals(1, cachedCalls.get(), "PlayerDataStorage#load should check non-blocking getCachedPeerBackup");
+
+                // Off-tick prefetch hydrates <uuid>.dat so subsequent load() hits local disk with zero blocking RPC
+                storage.prefetchPeerBackupIfMissing(playerId);
+                assertEquals(1, fetchCalls.get());
+                assertTrue(java.nio.file.Files.isRegularFile(tempDir.resolve(playerId + ".dat")));
+
+                final var loaded = storage.load(nameAndId);
+                assertTrue(loaded.isPresent(), "Hydrated playerdata must load from local disk");
+                assertEquals(17, loaded.get().getIntOr("XpLevel", -1));
+                assertEquals(1, fetchCalls.get(), "Subsequent load() must not trigger additional peer fetch");
+            } finally {
+                net.minecraft.world.level.storage.PlayerDataStorage.setPeerBackupHook(null);
+            }
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tempDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (final IOException ignored) {
+                        // cleanup
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    void clusterSecretRejectsUnauthenticatedAndForged0x13And0x15AndStaticModeRejectsUnknownUdpSources() throws Exception {
+        final AtomicLong clock = new AtomicLong(1_700_001_000_000L);
+        final String secret = "cluster-auth-secret-42";
+        final UUID playerId = UUID.randomUUID();
+        final byte[] payload = "nbt-state-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        final GoldLeafConfig.Sharding cfgA = new GoldLeafConfig.Sharding();
+        cfgA.enabled = true;
+        cfgA.nodeId = "shard-a";
+        cfgA.clusterSecret = secret;
+        final GoldLeafConfig.Sharding cfgB = new GoldLeafConfig.Sharding();
+        cfgB.enabled = true;
+        cfgB.nodeId = "shard-b";
+        cfgB.clusterSecret = secret;
+
+        final List<byte[]> wireToShardB = new CopyOnWriteArrayList<>();
+        final List<byte[]> wireToProxy = new CopyOnWriteArrayList<>();
+        final GoldLeafShardEngine[] engines = new GoldLeafShardEngine[2];
+
+        final GoldLeafShardPeerTransport tA = GoldLeafShardPeerTransport.createLoopback(
+            "shard-a",
+            java.util.Set.of("shard-b", "proxy-eu-1"),
+            (target, bytes) -> {
+                if ("shard-b".equals(target)) {
+                    wireToShardB.add(bytes);
+                    if (engines[1] != null) {
+                        engines[1].onInboundFrame("shard-a", bytes);
+                    }
+                } else if ("proxy-eu-1".equals(target)) {
+                    wireToProxy.add(bytes);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport tB = GoldLeafShardPeerTransport.createLoopback(
+            "shard-b",
+            java.util.Set.of("shard-a"),
+            (target, bytes) -> {
+                if ("shard-a".equals(target) && engines[0] != null) {
+                    engines[0].onInboundFrame("shard-b", bytes);
+                }
+            }
+        );
+
+        try (GoldLeafShardEngine engA = new GoldLeafShardEngine(
+                 cfgA, new GoldLeafShardLeaseTable("shard-a", clock::get), tA, new LcaResidencyManager(32), clock::get);
+             GoldLeafShardEngine engB = new GoldLeafShardEngine(
+                 cfgB, new GoldLeafShardLeaseTable("shard-b", clock::get), tB, new LcaResidencyManager(32), clock::get)) {
+            engines[0] = engA;
+            engines[1] = engB;
+
+            // 1. Raw (unauthenticated) 0x13 and 0x15 must be rejected fail-closed when cluster-secret is set
+            final byte[] raw0x13 = GoldLeafShardPeerTransport.encodeLeaseSync(
+                new io.papermc.paper.threadedregions.spi.RegionShardFence.RegionLeaseRecord(
+                    "minecraft:overworld", 9, 9, "evil-shard", 99L, clock.get() + 60_000L
+                )
+            );
+            final byte[] raw0x15 = GoldLeafShardPeerTransport.encodePlayerStateFragment(
+                new GoldLeafShardPeerTransport.PlayerStateSnapshotFragment(
+                    "minecraft:overworld", playerId, "evil-shard", "shard-b",
+                    77L, 0, 1, GoldLeafShardPeerTransport.computeCrc32c(payload), payload
+                )
+            );
+            final long rejectedBefore = engB.malformedFramesRejected();
+            engB.onInboundFrame("evil-shard", raw0x13);
+            engB.onInboundFrame("evil-shard", raw0x15);
+            assertEquals(rejectedBefore + 2L, engB.malformedFramesRejected(),
+                "Raw unauthenticated 0x13 and 0x15 must be rejected when cluster-secret is configured");
+            assertNull(engB.leaseTable().resolveRemoteShardIdForWorld("minecraft:overworld", 9, 9));
+            assertNull(engB.consumePendingPlayerState(playerId));
+
+            // 2. Forged 0x24 envelope (wrong secret) wrapping 0x13 and 0x15 must be rejected fail-closed
+            engB.onInboundFrame("evil-shard", GoldLeafShardPeerTransport.wrapPeerFrame(raw0x13, "wrong-secret"));
+            engB.onInboundFrame("evil-shard", GoldLeafShardPeerTransport.wrapPeerFrame(raw0x15, "wrong-secret"));
+            assertEquals(rejectedBefore + 4L, engB.malformedFramesRejected(),
+                "Forged 0x24 envelopes with wrong HMAC must be rejected fail-closed");
+            assertNull(engB.leaseTable().resolveRemoteShardIdForWorld("minecraft:overworld", 9, 9));
+            assertNull(engB.consumePendingPlayerState(playerId));
+
+            // 3. Legitimate shard-a -> shard-b 0x13 and 0x15 are wrapped in 0x24 and accepted, while proxy-eu-1 gets raw 0x13
+            assertNotNull(engA.claimLocalSectionLease("minecraft:overworld", 3, 4));
+            assertEquals("shard-a", engB.leaseTable().resolveRemoteShardIdForWorld("minecraft:overworld", 3, 4));
+            assertFalse(wireToShardB.isEmpty());
+            assertEquals(GoldLeafShardPeerTransport.FRAME_AUTHENTICATED_ENVELOPE,
+                GoldLeafShardPeerTransport.peekFrameType(wireToShardB.get(0)),
+                "Shard-to-shard 0x13 must be wrapped in 0x24 when cluster-secret is configured");
+            assertFalse(wireToProxy.isEmpty());
+            assertEquals(GoldLeafShardPeerTransport.FRAME_LEASE_SYNC,
+                GoldLeafShardPeerTransport.peekFrameType(wireToProxy.get(0)),
+                "Proxy-bound 0x13 must stay raw for Quicksilver wire compatibility");
+
+            engA.onPlayerStateSnapshotReady(null, playerId, "shard-b", payload);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(payload, engB.consumePendingPlayerState(playerId));
+            assertEquals(1L, engA.playerStateAcksReceived(), "Authenticated 0x16 ACK must round-trip via 0x24");
+        }
+
+        // 4. Static loopback mode (blank secret, empty join) must drop UDP datagrams from unregistered sources
+        final GoldLeafConfig.Sharding staticCfg = new GoldLeafConfig.Sharding();
+        staticCfg.enabled = true;
+        staticCfg.nodeId = "static-shard-a";
+        staticCfg.clusterSecret = "";
+        try (GoldLeafShardPeerTransport victimTransport = GoldLeafShardPeerTransport.openUdp(
+                 "static-shard-a", "127.0.0.1", 0, Map.of(), (from, bytes) -> { });
+             GoldLeafShardEngine victim = new GoldLeafShardEngine(
+                 staticCfg, new GoldLeafShardLeaseTable("static-shard-a", clock::get), victimTransport, new LcaResidencyManager(32), clock::get);
+             GoldLeafShardPeerTransport rogue = GoldLeafShardPeerTransport.openUdp(
+                 "rogue-node", "127.0.0.1", 0,
+                 Map.of("static-shard-a", "127.0.0.1:" + victimTransport.boundPort()),
+                 (from, bytes) -> { })) {
+            final byte[] spoofedLease = GoldLeafShardPeerTransport.encodeLeaseSync(
+                new io.papermc.paper.threadedregions.spi.RegionShardFence.RegionLeaseRecord(
+                    "minecraft:overworld", 5, 6, "rogue-node", 10L, clock.get() + 60_000L
+                )
+            );
+            assertTrue(rogue.sendFrame("static-shard-a", spoofedLease));
+            final long deadline = System.currentTimeMillis() + 2_000L;
+            while (victimTransport.unknownSourceDatagramsRejected() == 0L && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertTrue(victimTransport.unknownSourceDatagramsRejected() >= 1L,
+                "Unregistered UDP source must be rejected in static blank-secret mode");
+            assertNull(victim.leaseTable().resolveRemoteShardIdForWorld("minecraft:overworld", 5, 6),
+                "Spoofed 0x13 from unregistered UDP source must not mutate lease table");
+        }
+    }
 }

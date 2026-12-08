@@ -513,7 +513,7 @@ index 2d14bacf45a26e1803d4ff447ea76a52fa3ced5a..140f489e404319dcdad85bd834659da4
          Registry<Structure> structuresRegistry = registryAccess.lookupOrThrow(Registries.STRUCTURE);
          CompoundTag referencesTag = tag.getCompoundOrEmpty("References");
 diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 8e9bf5352..27d6a4c5c 100644
+index 8e9bf535209c8f54e9a66d1eb4fc97bb3b602c18..27d6a4c5c2f2a8c7f5bbf67674c4ee0d7a4289d5 100644
 --- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -239,7 +239,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {

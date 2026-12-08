@@ -71,7 +71,7 @@ index 5ab990f6b780e65978c850f69937bca1f5152df4..9cb3e2b5a1b26461af680163e3b64010
                  ChunkTaskScheduler.this.scheduleTickingState(chunkX, chunkZ, toStatus, addTicket, priority, onComplete);
              }, priority);
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
-index 84804f398cf8d8f1bbaee3e7a029f03e9c8e285b..49df9374b68f82479f7a45a7ebaa2b5e34c1a2c3 100644
+index 83af2b1547842f59f9b94ab4dd8e42b8f08ad59d..9ad55ff24115b4a1670c448e5374517516af58f1 100644
 --- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
 +++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 @@ -165,9 +165,19 @@ public final class RegionizedWorldData {
@@ -128,7 +128,7 @@ index 84804f398cf8d8f1bbaee3e7a029f03e9c8e285b..49df9374b68f82479f7a45a7ebaa2b5e
          }
      };
  
-@@ -808,7 +832,7 @@ public final class RegionizedWorldData {
+@@ -790,7 +814,7 @@ public final class RegionizedWorldData {
              throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
          }
          if (this.allEntities.add(entity)) {
@@ -137,7 +137,7 @@ index 84804f398cf8d8f1bbaee3e7a029f03e9c8e285b..49df9374b68f82479f7a45a7ebaa2b5e
                  this.localPlayers.add(player);
                  player.getBukkitEntity().updateRegion(this);
              }
-@@ -833,6 +857,27 @@ public final class RegionizedWorldData {
+@@ -815,6 +839,27 @@ public final class RegionizedWorldData {
          }
      }
  

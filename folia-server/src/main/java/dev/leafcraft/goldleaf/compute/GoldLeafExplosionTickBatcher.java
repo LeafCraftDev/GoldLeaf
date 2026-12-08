@@ -75,6 +75,24 @@ public final class GoldLeafExplosionTickBatcher {
         boolean active;
         @Nullable ServerLevel level;
         final List<PendingExplosion> pending = new ArrayList<>();
+        float @Nullable [] resistanceScratch;
+
+        float[] ensureResistanceScratch(final int volume) {
+            float[] buf = this.resistanceScratch;
+            if (buf == null || buf.length < volume) {
+                int nextLen = Math.max(4096, buf == null ? 4096 : buf.length);
+                while (nextLen < volume && nextLen < MAX_GRID_VOXELS) {
+                    nextLen = Math.min(MAX_GRID_VOXELS, nextLen << 1);
+                }
+                buf = new float[Math.max(volume, nextLen)];
+                this.resistanceScratch = buf;
+            }
+            return buf;
+        }
+    }
+
+    public static void clearThreadLocalScratch() {
+        CURRENT_BATCH.remove();
     }
 
     private record PendingExplosion(
@@ -297,7 +315,7 @@ public final class GoldLeafExplosionTickBatcher {
             }
         }
 
-        final float[] resistances = new float[(int) volume];
+        final float[] resistances = CURRENT_BATCH.get().ensureResistanceScratch((int) volume);
         for (int ly = 0; ly < sizeY; ly++) {
             final int wy = minY + ly;
             final int yBase = ly * sizeZ * sizeX;

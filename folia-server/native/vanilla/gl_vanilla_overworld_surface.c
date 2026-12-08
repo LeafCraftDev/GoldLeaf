@@ -3954,6 +3954,21 @@ static inline float gl_xoroshiro_next_float(ulong* s0_p, ulong* s1_p) {
     return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 40) * 5.9604645e-8f;
 }
 
+static inline int gl_xoroshiro_next_int(ulong* s0_p, ulong* s1_p, const uint bound) {
+    ulong random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);
+    ulong prod = random_bits * (ulong)bound;
+    uint frac = (uint)prod;
+    if (frac < bound) {
+        const uint threshold = (uint)(0u - bound) % bound;
+        while (frac < threshold) {
+            random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);
+            prod = random_bits * (ulong)bound;
+            frac = (uint)prod;
+        }
+    }
+    return (int)(prod >> 32);
+}
+
 static inline float gl_xoroshiro_next_double_f32(ulong* s0_p, ulong* s1_p) {
     return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 11) * 1.11022302e-16f;
 }
@@ -4328,7 +4343,10 @@ static int gl_eval_material_rule(
                     if ((gl_get_n2d(0, bx, bz, n2d_mask, n2d_cache, gl_perlin_padj_all, gl_perlin_origins) >= 0.5454f && gl_get_n2d(0, bx, bz, n2d_mask, n2d_cache, gl_perlin_padj_all, gl_perlin_origins) <= 0.909f)) {
                         return 15;
                     }
-                    return (int)gl_clay_bands[(by + (int)floor(clay_offset * 4.0f + 0.5f)) & 63];
+                    {
+                        const int cb_idx = (by + (int)floor(clay_offset * 4.0f + 0.5f)) % 192;
+                        return (int)gl_clay_bands[cb_idx < 0 ? cb_idx + 192 : cb_idx];
+                    }
                 }
                 if ((water_height == -2147483648 || by >= (water_height + -1))) {
                     if ((stone_below <= (1))) {
@@ -4353,7 +4371,10 @@ static int gl_eval_material_rule(
                         return 14;
                     }
                 }
-                return (int)gl_clay_bands[(by + (int)floor(clay_offset * 4.0f + 0.5f)) & 63];
+                {
+                    const int cb_idx = (by + (int)floor(clay_offset * 4.0f + 0.5f)) % 192;
+                    return (int)gl_clay_bands[cb_idx < 0 ? cb_idx + 192 : cb_idx];
+                }
             }
             if ((stone_above <= (1 + surface_depth))) {
                 if ((water_height == -2147483648 || (by + stone_above) >= (water_height + -6 + surface_depth * -1))) {
@@ -4937,8 +4958,8 @@ int32_t GL_VANILLA_FN(gl_v_ow_apply_surface_chunk)(
                                 const int ext_top = (int)(top + (float)63);
                                 ulong fs0 = gl_mth_get_seed(bx, 0, bz) ^ gl_rng_seeds[8];
                                 ulong fs1 = gl_rng_seeds[9];
-                                const int max_snow = 2 + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 4ULL) >> 32);
-                                const int min_snow_y = 81 + (int)((((ulong)(uint)(gl_xoroshiro_next(&fs0, &fs1) >> 32)) * 10ULL) >> 32);
+                                const int max_snow = 2 + gl_xoroshiro_next_int(&fs0, &fs1, 4u);
+                                const int min_snow_y = 81 + gl_xoroshiro_next_int(&fs0, &fs1, 10u);
                                 int snow_d = 0;
                                 const int fy_start = gl_host_min_i(gl_host_max_i(world_surf_y, ext_top + 1), max_block_y);
                                 if (fy_start > max_written_y) max_written_y = fy_start;

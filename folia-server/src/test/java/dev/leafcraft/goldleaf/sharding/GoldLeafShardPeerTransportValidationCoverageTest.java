@@ -228,4 +228,46 @@ class GoldLeafShardPeerTransportValidationCoverageTest {
                 new GoldLeafShardPeerTransport.DuplicateKickNotice(UUID.randomUUID(), " ", 1L))), SECRET));
         assertEquals("p1", goodKick.winningProxyId());
     }
+
+    @Test
+    void authenticated0x24EnvelopeRoundTripsAndRejectsTamperedOrNestedFrames() throws Exception {
+        assertTrue(GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(GoldLeafShardPeerTransport.FRAME_LEASE_SYNC));
+        assertTrue(GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(GoldLeafShardPeerTransport.FRAME_PLAYER_STATE_SNAPSHOT));
+        assertTrue(GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(GoldLeafShardPeerTransport.FRAME_PLAYER_KINEMATICS));
+        assertTrue(GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(
+            dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient.FRAME_TIER4_CHUNK_PROBE_REQ));
+        assertTrue(GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(
+            dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient.FRAME_TIER4_CHUNK_PROBE_RESP));
+        org.junit.jupiter.api.Assertions.assertFalse(
+            GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(GoldLeafShardPeerTransport.FRAME_SHARD_HEARTBEAT_LOAD));
+        org.junit.jupiter.api.Assertions.assertFalse(
+            GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(GoldLeafShardPeerTransport.FRAME_AUTHENTICATED_ENVELOPE));
+
+        final byte[] inner = GoldLeafShardPeerTransport.encodeLeaseSync(
+            new io.papermc.paper.threadedregions.spi.RegionShardFence.RegionLeaseRecord(
+                "minecraft:overworld", 1, 2, "shard-a", 5L, 999_999L
+            )
+        );
+        final byte[] wrapped = GoldLeafShardPeerTransport.wrapPeerFrame(inner, SECRET);
+        assertEquals(GoldLeafShardPeerTransport.FRAME_AUTHENTICATED_ENVELOPE, GoldLeafShardPeerTransport.peekFrameType(wrapped));
+        final byte[] unwrapped = GoldLeafShardPeerTransport.unwrapPeerFrame(wrapped, SECRET);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(inner, unwrapped);
+
+        // Wrong secret fails closed
+        assertThrows(IOException.class, () -> GoldLeafShardPeerTransport.unwrapPeerFrame(wrapped, "wrong-secret"));
+        // Bit-flipped HMAC tag fails closed
+        final byte[] badTag = wrapped.clone();
+        badTag[12] ^= 0x01;
+        assertThrows(IOException.class, () -> GoldLeafShardPeerTransport.unwrapPeerFrame(badTag, SECRET));
+        // Bit-flipped payload fails closed
+        final byte[] badBody = wrapped.clone();
+        badBody[badBody.length - 1] ^= 0x01;
+        assertThrows(IOException.class, () -> GoldLeafShardPeerTransport.unwrapPeerFrame(badBody, SECRET));
+        // Nested 0x24 rejected on wrap and unwrap
+        assertThrows(IOException.class, () -> GoldLeafShardPeerTransport.wrapPeerFrame(wrapped, SECRET));
+        final byte[] forgedNested = GoldLeafShardPeerTransport.wrapAuthenticatedEnvelope(
+            GoldLeafShardPeerTransport.FRAME_AUTHENTICATED_ENVELOPE, wrapped, SECRET
+        );
+        assertThrows(IOException.class, () -> GoldLeafShardPeerTransport.unwrapPeerFrame(forgedNested, SECRET));
+    }
 }

@@ -297,7 +297,36 @@ class GoldLeafConfigValidationCoverageTest {
             c.sharding.join = new java.util.ArrayList<>(List.of("127.0.0.1:25665"));
             c.sharding.clusterSecret = "";
         });
+        assertInvalid(c -> {
+            c.sharding.enabled = true;
+            c.sharding.bindHost = "0.0.0.0";
+            c.sharding.clusterSecret = "";
+        });
+        assertInvalid(c -> {
+            c.sharding.enabled = true;
+            c.sharding.bindHost = "192.168.1.50";
+            c.sharding.clusterSecret = "   ";
+        });
         assertInvalid(c -> c.sharding.clockSkewMaxMs = 0L);
+
+        // Loopback bind-host with blank secret and non-loopback with non-blank secret remain valid
+        final GoldLeafConfig loopbackSharding = GoldLeafConfig.defaults();
+        loopbackSharding.sharding.enabled = true;
+        loopbackSharding.sharding.bindHost = "localhost";
+        loopbackSharding.sharding.clusterSecret = "";
+        loopbackSharding.validate();
+
+        final GoldLeafConfig ipv6Loopback = GoldLeafConfig.defaults();
+        ipv6Loopback.sharding.enabled = true;
+        ipv6Loopback.sharding.bindHost = "::1";
+        ipv6Loopback.sharding.clusterSecret = "";
+        ipv6Loopback.validate();
+
+        final GoldLeafConfig lanAuthed = GoldLeafConfig.defaults();
+        lanAuthed.sharding.enabled = true;
+        lanAuthed.sharding.bindHost = "0.0.0.0";
+        lanAuthed.sharding.clusterSecret = "lan-secret-123";
+        lanAuthed.validate();
 
         assertInvalid(c -> c.sharding.placement.policy = "RANDOM");
         assertInvalid(c -> c.sharding.placement.capacityWeight = Double.NaN);
