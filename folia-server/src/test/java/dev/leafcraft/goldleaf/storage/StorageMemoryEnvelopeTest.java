@@ -219,15 +219,115 @@ final class StorageMemoryEnvelopeTest {
 
     @Test
     void outerRingGeneratedCompactionPolicyRespondsToModeHeapAndPressure() {
-        // Auto mode: enabled on <= 1 GiB Pi envelope even at low occupancy
+        // Auto mode: compacts FULL-only outer-ring chunks across all heap sizes (<= 1 GiB and > 1 GiB; ADR-037)
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 512L * MIB, 0.20));
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 1L * GIB, 0.20));
-        // Auto mode: disabled on 4 GiB heap when occupancy < pressure ratio, enabled when >= pressure ratio
-        assertFalse(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 4L * GIB, 0.40));
+        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 4L * GIB, 0.30));
+        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 8L * GIB, 0.10));
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 4L * GIB, 0.72));
         // Explicit modes & legacy flag
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "always", 0.70, 8L * GIB, 0.10));
         assertFalse(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "off", 0.70, 512L * MIB, 0.90));
+        assertFalse(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, null, 0.70, 4L * GIB, 0.90));
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(true, "off", 0.70, 8L * GIB, 0.10));
+    }
+
+    @Test
+    void outerRingReadOnlySuppressesHotReadPromotionWhilePreservingWritePromotionAndRestoresOnTicking() {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState dirt = Blocks.DIRT.defaultBlockState();
+        final int airId = Block.getId(air);
+        final int stoneId = Block.getId(stone);
+
+        // Construct a sparse non-uniform section that encodes in Delta-Roaring mode so hot-read tracking runs
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i % 64 == 0) ? stoneId : airId;
+        }
+        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        assertNotNull(encoded);
+        final int payLen = encoded.payloadByteLength();
+        final byte[] wireFrame = encoded.toWireSectionFrameBytes();
+        final int payOff = wireFrame.length - payLen;
+        final int[] palIds = encoded.paletteRuntimeIds();
+        final BlockState[] palStates = new BlockState[palIds.length];
+        for (int i = 0; i < palIds.length; i++) {
+            palStates[i] = Block.stateById(palIds[i]);
+        }
+
+        final int slabBytes = 64 * 1024;
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+            slabBytes,
+            slabBytes * 4L,
+            2,
+            slabBytes * 4L
+        );
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.checkoutWriterSlab(-1, payLen);
+        final int off = slab.commitBytes(payLen);
+        slab.buffer().put(off, wireFrame, payOff, payLen);
+
+        final GoldLeafOffHeapModeABlockSectionBacking backing =
+            (encoded.blockMode() & 3) == GoldLeafOffHeapModeABlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                ? GoldLeafOffHeapModeABlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
+                    slab,
+                    slab.buffer(),
+                    off,
+                    payLen,
+                    encoded.flatBits(),
+                    palStates,
+                    palIds,
+                    "minecraft:overworld"
+                )
+                : GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                    slab,
+                    slab.buffer(),
+                    off,
+                    payLen,
+                    encoded.curveId(),
+                    encoded.blockMode(),
+                    encoded.octreeMask64(),
+                    palStates,
+                    palIds,
+                    "minecraft:overworld"
+                );
+        assertNotNull(backing);
+
+        // 1. While outerRingReadOnly is true, repeated reads (> 2048 threshold) must NOT trigger shouldPromoteOnHotRead()
+        backing.setOuterRingReadOnly(true);
+        assertTrue(backing.isOuterRingReadOnly());
+        for (int i = 0; i < 2_500; i++) {
+            assertEquals(stone, backing.getByIndex(0));
+        }
+        assertFalse(
+            backing.shouldPromoteOnHotRead(),
+            "Outer-ring read-only sections must suppress hot-read promotion"
+        );
+
+        // 2. Write-triggered promotion remains active even while outerRingReadOnly is true
+        for (int i = 0; i < 128; i++) {
+            backing.setByIndex(i, dirt);
+        }
+        assertTrue(
+            backing.shouldPromoteToHotMutable(),
+            "Write-triggered promotion must remain active on outer-ring sections"
+        );
+
+        // 3. Clearing outerRingReadOnly (on promotion to BLOCK_TICKING) restores hot-read promotion
+        backing.setOuterRingReadOnly(false);
+        assertFalse(backing.isOuterRingReadOnly());
+        if ((encoded.blockMode() & 3) != GoldLeafOffHeapModeABlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+            && Runtime.getRuntime().maxMemory() >= GIB) {
+            for (int i = 0; i < 2_500; i++) {
+                backing.queryVoxelOrdinal(0);
+            }
+            assertTrue(
+                backing.shouldPromoteOnHotRead(),
+                "Clearing outerRingReadOnly must restore hot-read promotion for Delta-Roaring sections"
+            );
+            // Re-enabling outerRingReadOnly on downgrade immediately suppresses shouldPromoteOnHotRead()
+            backing.setOuterRingReadOnly(true);
+            assertFalse(backing.shouldPromoteOnHotRead());
+        }
     }
 }

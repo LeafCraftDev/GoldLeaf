@@ -139,6 +139,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             return;
         }
         final String worldId = world.dimension().identifier().toString();
+        final boolean outerRing = !chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING);
 
         for (final LevelChunkSection section : sections) {
             if (section == null || section.hasOnlyAir()) {
@@ -147,6 +148,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             final PalettedContainer<BlockState> states = section.getStates();
             final ColdSectionBackingSpi<BlockState> cold = states.paper$getColdBacking();
             if (cold != null) {
+                if (outerRing) {
+                    cold.setOuterRingReadOnly(true);
+                }
                 if (cold instanceof GoldLeafFlatBlockSectionBacking flat) {
                     // Compact GPU-written flat sections (1,024-2,048 B) into standard Mode A (~451 B) off-tick.
                     scheduleFlatToModeACompaction(world, worldId, chunk, chunkX, chunkZ, section, flat, quietDelayMs);
@@ -168,10 +172,37 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     }
 
     @Override
+    public void onChunkPromotedToTicking(final ServerLevel world, final LevelChunk chunk) {
+        setChunkOuterRingReadOnly(chunk, false);
+    }
+
+    static void setChunkOuterRingReadOnly(final @Nullable LevelChunk chunk, final boolean outerRingReadOnly) {
+        if (chunk == null) {
+            return;
+        }
+        final LevelChunkSection[] sections = chunk.getSections();
+        if (sections == null) {
+            return;
+        }
+        for (final LevelChunkSection section : sections) {
+            if (section == null || section.hasOnlyAir()) {
+                continue;
+            }
+            final ColdSectionBackingSpi<BlockState> cold = section.getStates().paper$getColdBacking();
+            if (cold != null) {
+                cold.setOuterRingReadOnly(outerRingReadOnly);
+            }
+        }
+    }
+
+    @Override
     public void onLoadedChunkFull(final ServerLevel world, final LevelChunk chunk) {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         if (cfg == null || cfg.storage == null || !cfg.storage.lcaNativeSectionBacking) {
             return;
+        }
+        if (!chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+            setChunkOuterRingReadOnly(chunk, true);
         }
         if (!tryAcquireTaskSlot()) {
             return;
@@ -194,20 +225,46 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                             return;
                         }
                         if (current.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                            setChunkOuterRingReadOnly(current, false);
                             return;
                         }
                         final LevelChunkSection[] sections = current.getSections();
                         if (sections == null) {
                             return;
                         }
+                        final boolean allowCompact = shouldCompactGeneratedOuterRing(
+                            cfg.storage.lcaCompactGeneratedChunks,
+                            cfg.storage.lcaCompactGeneratedOuterRingMode,
+                            cfg.storage.lcaCompactHeapPressureRatio,
+                            Runtime.getRuntime().maxMemory(),
+                            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentJvmHeapOccupancy()
+                        ) && !GoldLeafActivePinnedArena.global().isOverOffHeapBudget()
+                            && this.pendingTasks.get() < MAX_PENDING_TASKS;
+                        List<SectionSnapshotTask> mcaSnapshots = null;
                         for (final LevelChunkSection section : sections) {
                             if (section == null || section.hasOnlyAir()) {
                                 continue;
                             }
-                            final ColdSectionBackingSpi<BlockState> cold = section.getStates().paper$getColdBacking();
-                            if (cold != null && cold.dirtyCount() == 0 && cold.tryDemoteCleanToCold()) {
-                                this.cleanDemotions.incrementAndGet();
+                            final PalettedContainer<BlockState> states = section.getStates();
+                            final ColdSectionBackingSpi<BlockState> cold = states.paper$getColdBacking();
+                            if (cold != null) {
+                                cold.setOuterRingReadOnly(true);
+                                if (cold.dirtyCount() == 0 && cold.tryDemoteCleanToCold()) {
+                                    this.cleanDemotions.incrementAndGet();
+                                }
+                            } else if (allowCompact && states.data.storage() instanceof SimpleBitStorage) {
+                                if (mcaSnapshots == null) {
+                                    mcaSnapshots = new ArrayList<>(8);
+                                }
+                                mcaSnapshots.add(new SectionSnapshotTask(
+                                    new WeakReference<>(section),
+                                    section.paper$getSectionEpoch(),
+                                    states.copy()
+                                ));
                             }
+                        }
+                        if (mcaSnapshots != null && !mcaSnapshots.isEmpty()) {
+                            submitOuterRingSnapshots(world, current, cfg, mcaSnapshots);
                         }
                     },
                     Priority.LOW
@@ -259,11 +316,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         if (outerRingMode == null || "off".equalsIgnoreCase(outerRingMode)) {
             return false;
         }
-        if ("always".equalsIgnoreCase(outerRingMode)) {
-            return true;
-        }
-        // "auto": active immediately on <= 1 GiB (Pi-envelope) heaps or whenever live heap crosses pressure ratio.
-        return (maxHeapBytes > 0L && maxHeapBytes <= GIB) || liveHeapOccupancy >= pressureRatio;
+        // Both "always" and "auto" compact FULL-only outer-ring chunks off-tick across all heap sizes,
+        // bounded by MAX_PENDING_TASKS and GoldLeafActivePinnedArena.isOverOffHeapBudget() (goldleaf-ADR-037).
+        return true;
     }
 
     @Override
@@ -271,6 +326,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         if (cfg == null || cfg.storage == null || !cfg.storage.lcaNativeSectionBacking) {
             return;
+        }
+        if (!chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+            setChunkOuterRingReadOnly(chunk, true);
         }
         if (!shouldCompactGeneratedOuterRing(
             cfg.storage.lcaCompactGeneratedChunks,
@@ -288,33 +346,83 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         if (GoldLeafActivePinnedArena.global().isOverOffHeapBudget()) {
             return;
         }
-        final LevelChunkSection[] sections = chunk.getSections();
-        if (sections == null || sections.length == 0) {
+        if (!tryAcquireTaskSlot()) {
             return;
         }
-        if (this.pendingTasks.get() >= MAX_PENDING_TASKS) {
-            return;
-        }
-        // Capture cheap PalettedContainer#copy() on the region tick thread (single array copy,
-        // avoiding a 4,096-voxel loop on the tick thread; S-005).
-        final List<SectionSnapshotTask> snapshots = new ArrayList<>(8);
-        for (final LevelChunkSection section : sections) {
-            if (section == null || section.hasOnlyAir()) {
-                continue;
+        final int chunkX = chunk.locX;
+        final int chunkZ = chunk.locZ;
+        final WeakReference<LevelChunk> chunkRef = new WeakReference<>(chunk);
+        this.worker.schedule(() -> {
+            try {
+                final LevelChunk live = chunkRef.get();
+                if (!isChunkStillLoaded(world, live)) {
+                    return;
+                }
+                ((ChunkSystemServerLevel) world).moonrise$getChunkTaskScheduler().scheduleChunkTask(
+                    chunkX,
+                    chunkZ,
+                    () -> {
+                        final LevelChunk current = chunkRef.get();
+                        if (!isChunkStillLoaded(world, current)) {
+                            return;
+                        }
+                        if (current.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                            setChunkOuterRingReadOnly(current, false);
+                            return;
+                        }
+                        if (GoldLeafActivePinnedArena.global().isOverOffHeapBudget()
+                            || this.pendingTasks.get() >= MAX_PENDING_TASKS) {
+                            return;
+                        }
+                        final LevelChunkSection[] sections = current.getSections();
+                        if (sections == null || sections.length == 0) {
+                            return;
+                        }
+                        // Capture cheap PalettedContainer#copy() on the region tick thread (single array copy,
+                        // avoiding a 4,096-voxel loop on the tick thread; S-005).
+                        final List<SectionSnapshotTask> snapshots = new ArrayList<>(8);
+                        for (final LevelChunkSection section : sections) {
+                            if (section == null || section.hasOnlyAir()) {
+                                continue;
+                            }
+                            final PalettedContainer<BlockState> states = section.getStates();
+                            final ColdSectionBackingSpi<BlockState> cold = states.paper$getColdBacking();
+                            if (cold != null) {
+                                cold.setOuterRingReadOnly(true);
+                                continue;
+                            }
+                            if (!(states.data.storage() instanceof SimpleBitStorage)) {
+                                continue;
+                            }
+                            snapshots.add(new SectionSnapshotTask(
+                                new WeakReference<>(section),
+                                section.paper$getSectionEpoch(),
+                                states.copy()
+                            ));
+                        }
+                        if (!snapshots.isEmpty()) {
+                            submitOuterRingSnapshots(world, current, cfg, snapshots);
+                        }
+                    },
+                    Priority.LOW
+                );
+            } catch (final Throwable t) {
+                if (t instanceof Error err) {
+                    throw err;
+                }
+                LOGGER.warn("Outer-ring generated-chunk compaction delay check failed for ({}, {})", chunkX, chunkZ, t);
+            } finally {
+                this.pendingTasks.decrementAndGet();
             }
-            final PalettedContainer<BlockState> states = section.getStates();
-            if (states.paper$getColdBacking() != null) {
-                continue;
-            }
-            if (!(states.data.storage() instanceof SimpleBitStorage)) {
-                continue;
-            }
-            final int epoch = section.paper$getSectionEpoch();
-            snapshots.add(new SectionSnapshotTask(new WeakReference<>(section), epoch, states.copy()));
-        }
-        if (snapshots.isEmpty()) {
-            return;
-        }
+        }, OUTER_RING_COLD_DEMOTE_DELAY_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void submitOuterRingSnapshots(
+        final ServerLevel world,
+        final LevelChunk chunk,
+        final GoldLeafConfig cfg,
+        final List<SectionSnapshotTask> snapshots
+    ) {
         final String worldId = world.dimension().identifier().toString();
         final int chunkX = chunk.locX;
         final int chunkZ = chunk.locZ;
@@ -584,6 +692,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         if (result.compactedBacking() == null) {
                             attachSec.getStates().paper$installUniform(result.uniformFallback());
                         } else {
+                            if (attachChunk != null && !attachChunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                                result.compactedBacking().setOuterRingReadOnly(true);
+                            }
                             attachSec.getStates().paper$attachColdBacking(result.compactedBacking(), result.uniformFallback());
                         }
                         this.dirtyCompactions.incrementAndGet();
@@ -672,6 +783,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         if (result.compactedBacking() == null) {
                             attachSec.getStates().paper$installUniform(result.uniformFallback());
                         } else {
+                            if (attachChunk != null && !attachChunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                                result.compactedBacking().setOuterRingReadOnly(true);
+                            }
                             attachSec.getStates().paper$attachColdBacking(result.compactedBacking(), result.uniformFallback());
                         }
                         this.dirtyCompactions.incrementAndGet();
@@ -761,6 +875,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         if (compacted == null) {
                             attachSec.getStates().paper$installUniform(uniformFallback);
                         } else {
+                            if (attachChunk != null && !attachChunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                                compacted.setOuterRingReadOnly(true);
+                            }
                             attachSec.getStates().paper$attachColdBacking(compacted, uniformFallback);
                         }
                         this.dirtyCompactions.incrementAndGet();
@@ -994,6 +1111,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         if (coldBacking == null) {
             states.paper$installUniform(uniformFallback);
         } else {
+            if (chunk != null && !chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                coldBacking.setOuterRingReadOnly(true);
+            }
             states.paper$attachColdBacking(coldBacking, uniformFallback);
         }
         return true;
@@ -1342,6 +1462,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             if (entry.backing == null) {
                 states.paper$installUniform(entry.uniformState);
             } else {
+                if (chunk != null && !chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
+                    entry.backing.setOuterRingReadOnly(true);
+                }
                 states.paper$attachColdBacking(entry.backing, entry.uniformState);
             }
             switch (entry.kind) {

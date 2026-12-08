@@ -6,6 +6,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -48,11 +49,46 @@ public final class GpuLightEngine implements AutoCloseable {
     public static final byte FLAG_BOTTOM_LEAK = io.papermc.paper.spi.PaperWorldgenSpi.LIGHT_FLAG_BOTTOM_LEAK;
 
     private static final int WAVE_MAX_CHUNKS = 32;
+    private static final int MAX_RETAINED_SCRATCH_SECTIONS = WAVE_MAX_CHUNKS * 32;
     private static final long WAVE_FLUSH_DEADLINE_NANOS = TimeUnit.MILLISECONDS.toNanos(4L);
     private static final int DISPATCH_THREADS = 2;
     private static final WorldgenWaveCoalescer.WaveKey LIGHT_WAVE_KEY = new WorldgenWaveCoalescer.WaveKey("light:sky", 0);
 
     private static final ThreadLocal<int[]> UNPACK_SCRATCH = ThreadLocal.withInitial(() -> new int[4096]);
+
+    /**
+     * Exclusively checked-out reusable wave staging workspace for {@link #dispatchLightWave}.
+     * Eliminates per-wave multi-MiB G1 humongous heap allocations while never escaping into
+     * returned {@link io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight} instances.
+     */
+    private static final class WaveScratch {
+        int[] meta4 = new int[0];
+        byte[] flatVoxels = new byte[0];
+        byte[] outSkyNibbles = new byte[0];
+        byte[] outBlkNibbles = new byte[0];
+        byte[] outSecFlags = new byte[0];
+        final long[] timings = new long[2];
+        int sectionCapacity;
+
+        void ensureCapacity(final int chunkCount, final int totalSections, final boolean needBlockLight) {
+            final int metaLen = chunkCount * 4;
+            if (this.meta4.length < metaLen) {
+                this.meta4 = new int[Math.max(metaLen, WAVE_MAX_CHUNKS * 4)];
+            }
+            if (this.sectionCapacity < totalSections) {
+                final int nextSecs = Math.max(totalSections, Math.max(WAVE_MAX_CHUNKS * 24, this.sectionCapacity << 1));
+                this.flatVoxels = new byte[nextSecs * 4096];
+                this.outSkyNibbles = new byte[nextSecs * 2048];
+                this.outSecFlags = new byte[nextSecs];
+                if (this.outBlkNibbles.length > 0 || needBlockLight) {
+                    this.outBlkNibbles = new byte[nextSecs * 2048];
+                }
+                this.sectionCapacity = nextSecs;
+            } else if (needBlockLight && this.outBlkNibbles.length < totalSections * 2048) {
+                this.outBlkNibbles = new byte[this.sectionCapacity * 2048];
+            }
+        }
+    }
 
     private final int deviceIndex;
     private final @Nullable OpenClKernelCache kernelCache;
@@ -61,6 +97,7 @@ public final class GpuLightEngine implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ExecutorService dispatchExecutor;
     private final WorldgenWaveCoalescer<PackedLightChunk, io.papermc.paper.spi.PaperWorldgenSpi.@Nullable PrecomputedChunkLight> waveCoalescer;
+    private final ConcurrentLinkedDeque<WaveScratch> waveScratchPool = new ConcurrentLinkedDeque<>();
 
     private final LongAdder gpuWaves = new LongAdder();
     private final LongAdder gpuChunks = new LongAdder();
@@ -385,83 +422,115 @@ public final class GpuLightEngine implements AutoCloseable {
             return results;
         }
 
-        final int[] meta4 = new int[n * 4];
-        final byte[] flatVoxels = new byte[totalSections * 4096];
-        int secCursor = 0;
-        for (int i = 0; i < n; i++) {
-            final PackedLightChunk item = batch.get(i);
-            final int secs = item.activeSections();
-            meta4[i * 4] = secCursor * 4096;
-            meta4[i * 4 + 1] = secs;
-            meta4[i * 4 + 2] = item.hasBlockEmission() ? 1 : 0;
-            meta4[i * 4 + 3] = secCursor;
-            System.arraycopy(item.voxelInfo(), 0, flatVoxels, secCursor * 4096, secs * 4096);
-            secCursor += secs;
-        }
-
-        final byte[] outSkyNibbles = new byte[totalSections * 2048];
-        final byte[] outBlkNibbles = anyBlockEmission ? new byte[totalSections * 2048] : null;
-        final byte[] outSecFlags = new byte[totalSections];
-        final long[] timings = new long[2];
-
-        final int rc;
+        final WaveScratch scratch = acquireWaveScratch();
         try {
-            rc = kernel.dispatchLightBatch(
-                meta4,
-                flatVoxels,
-                n,
-                totalSections,
-                anyBlockEmission,
-                outSkyNibbles,
-                outBlkNibbles,
-                outSecFlags,
-                timings
-            );
-        } catch (final Throwable ex) {
-            LOGGER.warn("[GoldLeaf-OpenCL S-004] GPU light batch dispatch threw for {} chunks; falling back to CPU", n, ex);
+            scratch.ensureCapacity(n, totalSections, anyBlockEmission);
+            final int[] meta4 = scratch.meta4;
+            final byte[] flatVoxels = scratch.flatVoxels;
+            int secCursor = 0;
             for (int i = 0; i < n; i++) {
-                results.add(null);
+                final PackedLightChunk item = batch.get(i);
+                final int secs = item.activeSections();
+                meta4[i * 4] = secCursor * 4096;
+                meta4[i * 4 + 1] = secs;
+                meta4[i * 4 + 2] = item.hasBlockEmission() ? 1 : 0;
+                meta4[i * 4 + 3] = secCursor;
+                System.arraycopy(item.voxelInfo(), 0, flatVoxels, secCursor * 4096, secs * 4096);
+                secCursor += secs;
             }
-            return results;
-        }
 
-        if (rc != 0) {
-            LOGGER.warn("[GoldLeaf-OpenCL S-004] GPU light batch dispatch returned rc={} for {} chunks; falling back to CPU", rc, n);
+            final byte[] outSkyNibbles = scratch.outSkyNibbles;
+            final byte[] outBlkNibbles = anyBlockEmission ? scratch.outBlkNibbles : null;
+            final byte[] outSecFlags = scratch.outSecFlags;
+            final long[] timings = scratch.timings;
+            timings[0] = 0L;
+            timings[1] = 0L;
+
+            final int rc;
+            try {
+                rc = kernel.dispatchLightBatch(
+                    meta4,
+                    flatVoxels,
+                    n,
+                    totalSections,
+                    anyBlockEmission,
+                    outSkyNibbles,
+                    outBlkNibbles,
+                    outSecFlags,
+                    timings
+                );
+            } catch (final Throwable ex) {
+                LOGGER.warn("[GoldLeaf-OpenCL S-004] GPU light batch dispatch threw for {} chunks; falling back to CPU", n, ex);
+                for (int i = 0; i < n; i++) {
+                    results.add(null);
+                }
+                return results;
+            }
+
+            if (rc != 0) {
+                LOGGER.warn("[GoldLeaf-OpenCL S-004] GPU light batch dispatch returned rc={} for {} chunks; falling back to CPU", rc, n);
+                for (int i = 0; i < n; i++) {
+                    results.add(null);
+                }
+                return results;
+            }
+
+            this.gpuWaves.increment();
+            this.gpuChunks.add(n);
+            this.totalKernelNanos.add(timings[0]);
+            this.totalReadbackNanos.add(timings[1]);
+
+            int outSecCursor = 0;
             for (int i = 0; i < n; i++) {
-                results.add(null);
-            }
-            return results;
-        }
-
-        this.gpuWaves.increment();
-        this.gpuChunks.add(n);
-        this.totalKernelNanos.add(timings[0]);
-        this.totalReadbackNanos.add(timings[1]);
-
-        int outSecCursor = 0;
-        for (int i = 0; i < n; i++) {
-            final PackedLightChunk item = batch.get(i);
-            final int secs = item.activeSections();
-            final io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight res =
-                new io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight(
+                final PackedLightChunk item = batch.get(i);
+                final int secs = item.activeSections();
+                if (secs > 0 && (outSecFlags[outSecCursor] & FLAG_BOTTOM_LEAK) != 0) {
+                    this.cpuFallbackChunks.increment();
+                    results.add(null);
+                    outSecCursor += secs;
+                    continue;
+                }
+                final byte[] chunkFlags = new byte[secs];
+                System.arraycopy(outSecFlags, outSecCursor, chunkFlags, 0, secs);
+                final int nibbleBytes = secs * 2048;
+                final byte[] chunkSky = new byte[nibbleBytes];
+                System.arraycopy(outSkyNibbles, outSecCursor * 2048, chunkSky, 0, nibbleBytes);
+                final byte @Nullable [] chunkBlk;
+                if (item.hasBlockEmission() && outBlkNibbles != null) {
+                    chunkBlk = new byte[nibbleBytes];
+                    System.arraycopy(outBlkNibbles, outSecCursor * 2048, chunkBlk, 0, nibbleBytes);
+                } else {
+                    chunkBlk = null;
+                }
+                results.add(new io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight(
                     secs,
                     item.hasBlockEmission(),
-                    outSecFlags,
-                    outSecCursor,
-                    outSkyNibbles,
-                    outSecCursor * 2048,
-                    item.hasBlockEmission() ? outBlkNibbles : null,
-                    outSecCursor * 2048
-                );
-            if (res.hasBottomLeak()) {
-                this.cpuFallbackChunks.increment();
-                results.add(null);
-            } else {
-                results.add(res);
+                    chunkFlags,
+                    0,
+                    chunkSky,
+                    0,
+                    chunkBlk,
+                    0
+                ));
+                outSecCursor += secs;
             }
-            outSecCursor += secs;
+            return results;
+        } finally {
+            releaseWaveScratch(scratch);
         }
-        return results;
+    }
+
+    private WaveScratch acquireWaveScratch() {
+        final WaveScratch pooled = this.waveScratchPool.pollFirst();
+        return pooled != null ? pooled : new WaveScratch();
+    }
+
+    private void releaseWaveScratch(final WaveScratch scratch) {
+        if (!this.closed.get()
+            && scratch.sectionCapacity <= MAX_RETAINED_SCRATCH_SECTIONS
+            && this.waveScratchPool.size() < DISPATCH_THREADS) {
+            this.waveScratchPool.offerFirst(scratch);
+        }
     }
 
     /**
@@ -757,7 +826,9 @@ public final class GpuLightEngine implements AutoCloseable {
                         atomic_or(&l_changed, 1);
                     }
                     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-                    if (l_changed == 0) {
+                    const int changed = l_changed;
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    if (changed == 0) {
                         break;
                     }
                 }
@@ -1082,7 +1153,9 @@ public final class GpuLightEngine implements AutoCloseable {
                         atomic_or(&l_changed, 1);
                     }
                     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-                    if (l_changed == 0) {
+                    const int changed = l_changed;
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    if (changed == 0) {
                         break;
                     }
                 }
@@ -1202,6 +1275,7 @@ public final class GpuLightEngine implements AutoCloseable {
             Thread.currentThread().interrupt();
             this.dispatchExecutor.shutdownNow();
         }
+        this.waveScratchPool.clear();
         final GoldLeafOpenClBridge.CompiledKernel kernel = this.compiledKernel.getAndSet(null);
         if (kernel != null && this.kernelCache == null) {
             try {

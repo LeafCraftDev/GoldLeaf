@@ -466,6 +466,7 @@ public final class GoldLeafShardEngine implements
         new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, GoldLeafShardPeerTransport.ProxyMemberRecord> knownProxyMembers =
         new ConcurrentHashMap<>();
+    private final Set<String> knownProxyIds = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, Long> lastMembershipSeqByProxy = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, PlayerProxyBinding> playerProxyBindings = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<GoldLeafShardLeaseTable.SectionKey, ConcurrentHashMap<UUID, String>> sectionPlayerLocales =
@@ -588,7 +589,27 @@ public final class GoldLeafShardEngine implements
         this.residencyManager = Objects.requireNonNull(residencyManager, "residencyManager");
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.leaseTable.setHandoffHysteresisBlocks(this.config.handoffHysteresisBlocks);
+        final boolean hasSecret = this.config.clusterSecret != null && !this.config.clusterSecret.isBlank();
+        this.transport.configurePeerAuthentication(hasSecret ? this.config.clusterSecret : "", this::isProxyPeerId);
+        final boolean hasJoinSeeds = this.config.join != null && !this.config.join.isEmpty();
+        if (!hasSecret && !hasJoinSeeds) {
+            this.transport.setRejectUnknownSources(true);
+        }
         this.transport.setInboundHandler(this::onInboundFrame);
+    }
+
+    private boolean isProxyPeerId(final @Nullable String peerId) {
+        if (peerId == null || peerId.isBlank()) {
+            return false;
+        }
+        if (this.knownProxyMembers.containsKey(peerId) || this.knownProxyIds.contains(peerId)) {
+            return true;
+        }
+        final String lower = peerId.toLowerCase(Locale.ROOT);
+        return lower.startsWith("proxy:")
+            || lower.startsWith("proxy-")
+            || lower.equals("quicksilver")
+            || lower.startsWith("quicksilver-");
     }
 
     public String localNodeId() {
@@ -879,7 +900,8 @@ public final class GoldLeafShardEngine implements
             return local != null ? local.compressedNbt() : null;
         }
         final long now = this.clockMs.getAsLong();
-        final List<java.util.concurrent.CompletableFuture<ReplicatedPlayerDataRecord>> futures = new ArrayList<>(peers.size());
+        final List<Map.Entry<UUID, java.util.concurrent.CompletableFuture<ReplicatedPlayerDataRecord>>> dispatched =
+            new ArrayList<>(peers.size());
         for (final String peer : peers) {
             final UUID reqId = UUID.randomUUID();
             final var future = new java.util.concurrent.CompletableFuture<ReplicatedPlayerDataRecord>();
@@ -897,35 +919,52 @@ public final class GoldLeafShardEngine implements
             try {
                 final byte[] encoded = GoldLeafShardPeerTransport.encodePlayerDataBackupOp(op, this.config.clusterSecret);
                 if (this.transport.sendFrame(peer, encoded)) {
-                    futures.add(future);
+                    dispatched.add(Map.entry(reqId, future));
                 } else {
-                    this.pendingPlayerDataFetches.remove(reqId);
+                    this.pendingPlayerDataFetches.remove(reqId, future);
                 }
             } catch (final IOException ex) {
-                this.pendingPlayerDataFetches.remove(reqId);
+                this.pendingPlayerDataFetches.remove(reqId, future);
             }
         }
         ReplicatedPlayerDataRecord best = local;
         final long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(50L, timeoutMs));
-        for (final var future : futures) {
-            final long remMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-            try {
-                final ReplicatedPlayerDataRecord candidate = future.get(remMs, java.util.concurrent.TimeUnit.MILLISECONDS);
-                if (candidate != null && candidate.compressedNbt().length > 0
-                    && (best == null || candidate.savedAtMillis() > best.savedAtMillis())) {
-                    best = candidate;
+        try {
+            for (final var entry : dispatched) {
+                final var future = entry.getValue();
+                final long remNanos = deadlineNanos - System.nanoTime();
+                try {
+                    final ReplicatedPlayerDataRecord candidate;
+                    if (remNanos <= 0L) {
+                        candidate = future.getNow(null);
+                    } else {
+                        final long remMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remNanos));
+                        candidate = future.get(remMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    }
+                    if (candidate != null && candidate.compressedNbt().length > 0
+                        && (best == null || candidate.savedAtMillis() > best.savedAtMillis())) {
+                        best = candidate;
+                    }
+                } catch (final InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (final Exception ignored) {
+                    // Peer unreachable or timed out; continue checking remaining peers.
                 }
-            } catch (final InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (final Exception ignored) {
-                // Peer unreachable or timed out; continue checking remaining peers.
+            }
+        } finally {
+            for (final var entry : dispatched) {
+                this.pendingPlayerDataFetches.remove(entry.getKey(), entry.getValue());
             }
         }
         if (best != null && (local == null || best.savedAtMillis() > local.savedAtMillis())) {
             storeLocalPlayerDataBackup(best);
         }
         return best != null ? best.compressedNbt() : null;
+    }
+
+    public int pendingPlayerDataFetchCount() {
+        return this.pendingPlayerDataFetches.size();
     }
 
     /**
@@ -1763,6 +1802,19 @@ public final class GoldLeafShardEngine implements
         return entry.compressedNbt();
     }
 
+    /**
+     * Non-destructive check indicating whether an unexpired inbound {@code 0x15} player-state
+     * snapshot is already buffered for {@code playerId} (used to avoid redundant {@code 0x22}
+     * pre-login peer fetches during seamless handoffs).
+     */
+    public boolean hasPendingPlayerState(final UUID playerId) {
+        if (this.closed.get() || playerId == null) {
+            return false;
+        }
+        final StoredPendingPlayerState entry = this.pendingInboundPlayerStates.get(playerId);
+        return entry != null && this.clockMs.getAsLong() < entry.expiresAtMs();
+    }
+
     // =========================================================================
     // Layer 1 SPI: RegionShardArbitrator
     // =========================================================================
@@ -1933,8 +1985,42 @@ public final class GoldLeafShardEngine implements
             return;
         }
         try {
-            final byte frameType = GoldLeafShardPeerTransport.peekFrameType(frameBytes);
-            switch (frameType) {
+            final boolean authRequired = this.config.clusterSecret != null && !this.config.clusterSecret.isBlank();
+            byte[] effectiveFrame = frameBytes;
+            byte frameType = GoldLeafShardPeerTransport.peekFrameType(effectiveFrame);
+            if (frameType == GoldLeafShardPeerTransport.FRAME_AUTHENTICATED_ENVELOPE) {
+                effectiveFrame = GoldLeafShardPeerTransport.unwrapPeerFrame(effectiveFrame, this.config.clusterSecret);
+                frameType = GoldLeafShardPeerTransport.peekFrameType(effectiveFrame);
+            } else if (authRequired && GoldLeafShardPeerTransport.requiresOuterAuthEnvelope(frameType)) {
+                this.malformedFramesRejected.incrementAndGet();
+                LOGGER.warn(
+                    "[GoldLeaf-Shard S-004] Rejected unauthenticated LSHD frame 0x{} from '{}' while cluster-secret is configured",
+                    Integer.toHexString(frameType & 0xFF),
+                    fromShardId
+                );
+                return;
+            }
+            if (!dispatchVerifiedInboundFrame(fromShardId, frameType, effectiveFrame)) {
+                return;
+            }
+            this.inboundFramesProcessed.incrementAndGet();
+        } catch (final IOException ex) {
+            this.malformedFramesRejected.incrementAndGet();
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Rejected malformed LSHD frame ({} bytes) from shard '{}': {}",
+                frameBytes.length,
+                fromShardId,
+                ex.getMessage()
+            );
+        }
+    }
+
+    private boolean dispatchVerifiedInboundFrame(
+        final String fromShardId,
+        final byte frameType,
+        final byte[] frameBytes
+    ) throws IOException {
+        switch (frameType) {
                 case LshdRemoteShardRpcClient.FRAME_TIER4_CHUNK_PROBE_REQ -> handleTier4ProbeRequest(fromShardId, frameBytes);
                 case LshdRemoteShardRpcClient.FRAME_TIER4_CHUNK_PROBE_RESP -> {
                     final LshdRemoteShardRpcClient rpc = this.attachedRpcClient;
@@ -2211,7 +2297,7 @@ public final class GoldLeafShardEngine implements
                             ecOp.originShardId(),
                             skewMs
                         );
-                        return;
+                        return false;
                     }
                     final var listener = this.ecBlobOpListener;
                     if (listener != null) {
@@ -2236,7 +2322,7 @@ public final class GoldLeafShardEngine implements
                             pdOp.originShardId(),
                             skewMs
                         );
-                        return;
+                        return false;
                     }
                     final Executor offTick = this.offTickExecutor;
                     if (offTick != null) {
@@ -2258,14 +2344,14 @@ public final class GoldLeafShardEngine implements
                             clockSync.leaderNodeId(),
                             skewMs
                         );
-                        return;
+                        return false;
                     }
                     final String localGroup = (this.config.serverGroup != null && !this.config.serverGroup.isBlank())
                         ? this.config.serverGroup.trim().toLowerCase(java.util.Locale.ROOT)
                         : "default";
                     if (this.leaseTable.localNodeId().equals(clockSync.leaderNodeId())
                         || !localGroup.equals(clockSync.serverGroup())) {
-                        return;
+                        return false;
                     }
                     final var listener = this.worldClockSyncListener;
                     if (listener != null) {
@@ -2279,19 +2365,10 @@ public final class GoldLeafShardEngine implements
                         Integer.toHexString(frameType & 0xFF),
                         fromShardId
                     );
-                    return;
+                    return false;
                 }
             }
-            this.inboundFramesProcessed.incrementAndGet();
-        } catch (final IOException ex) {
-            this.malformedFramesRejected.incrementAndGet();
-            LOGGER.warn(
-                "[GoldLeaf-Shard S-004] Rejected malformed LSHD frame ({} bytes) from shard '{}': {}",
-                frameBytes.length,
-                fromShardId,
-                ex.getMessage()
-            );
-        }
+            return true;
     }
 
     public void emitAuthoritativeBlockReconcile(
@@ -3776,6 +3853,9 @@ public final class GoldLeafShardEngine implements
     ) {
         Objects.requireNonNull(playerId, "playerId");
         final String normLocale = normalizeLocaleGroup(localeGroup);
+        if (proxyId != null && !proxyId.isBlank()) {
+            this.knownProxyIds.add(proxyId);
+        }
         this.playerProxyBindings.put(playerId, new PlayerProxyBinding(proxyId, normLocale));
     }
 

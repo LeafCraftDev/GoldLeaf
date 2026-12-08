@@ -138,7 +138,7 @@ index 4f2bd2e89f683bbc148e49cc8262c9b1f4544031..53ae99697f2c9f60d87bcbd6b81230a4
              throw new DecoderException("Not a compound tag: " + result);
          } else {
 diff --git a/net/minecraft/server/Main.java b/net/minecraft/server/Main.java
-index a6d9b95c42926754acd2e54e7af7ade3f7d2c322..6372b0e94713c88d68e76ac1948d8fcd78640922 100644
+index a6d9b95c42926754acd2e54e7af7ade3f7d2c322..bb8eb1d866eed9054d2910b18502fbd235281dac 100644
 --- a/net/minecraft/server/Main.java
 +++ b/net/minecraft/server/Main.java
 @@ -110,9 +110,16 @@ public class Main {

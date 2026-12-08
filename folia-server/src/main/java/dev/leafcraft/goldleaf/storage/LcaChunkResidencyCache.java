@@ -357,9 +357,8 @@ public final class LcaChunkResidencyCache {
     public boolean releaseBaseFrameIfClean(final long chunkKey) {
         final boolean[] released = new boolean[1];
         this.entries.computeIfPresent(chunkKey, (key, existing) -> {
-            final FrozenReadSnapshot snap = existing.publishedSnapshot();
-            if (snap != null && snap.isClean()) {
-                final int freed = existing.markUnloadedAndDrainBytes();
+            final int freed = existing.markUnloadedIfLiveCleanAndDrainBytes();
+            if (freed >= 0) {
                 if (freed > 0) {
                     this.residentBytes.addAndGet(-freed);
                 }
@@ -369,6 +368,24 @@ public final class LcaChunkResidencyCache {
             return existing;
         });
         return released[0];
+    }
+
+    /**
+     * Returns the live 32-bit dirty section bitmask for {@code chunkKey} under the entry's write
+     * lock (including edits recorded since the last {@link #freezeTickEndSnapshot(long)}).
+     */
+    public int liveDirtySectionMask(final long chunkKey) {
+        final ChunkResidencyEntry entry = this.entries.get(chunkKey);
+        return entry == null ? 0 : entry.liveDirtySectionMask();
+    }
+
+    /**
+     * Returns {@code true} if {@code chunkKey} has any live dirty section at index {@code >= 32}
+     * that cannot be represented in a 32-bit dirty section bitmask.
+     */
+    public boolean hasLiveDirtySectionAbove31(final long chunkKey) {
+        final ChunkResidencyEntry entry = this.entries.get(chunkKey);
+        return entry != null && entry.hasLiveDirtySectionAbove31();
     }
 
     public int residentCount() {
@@ -416,7 +433,7 @@ public final class LcaChunkResidencyCache {
         }
 
         public boolean isClean() {
-            return this.dirtySectionMask == 0;
+            return this.dirtySectionMask == 0 && this.frozenDirtyCells == null;
         }
 
         public long epoch() {
@@ -428,8 +445,7 @@ public final class LcaChunkResidencyCache {
          * returning {@code -1} if untouched in the frozen overlay.
          */
         public int lookupDirtyRuntimeState(final int sectionIndex, final int localPos12) {
-            if (this.dirtySectionMask == 0
-                || this.frozenDirtyCells == null
+            if (this.frozenDirtyCells == null
                 || sectionIndex < 0
                 || sectionIndex >= this.frozenDirtyCells.length) {
                 return -1;
@@ -452,8 +468,7 @@ public final class LcaChunkResidencyCache {
          * or an empty array when the section has no dirty edits.
          */
         public int[] copyDirtyCellsForSection(final int sectionIndex) {
-            if (this.dirtySectionMask == 0
-                || this.frozenDirtyCells == null
+            if (this.frozenDirtyCells == null
                 || sectionIndex < 0
                 || sectionIndex >= this.frozenDirtyCells.length) {
                 return new int[0];
@@ -1007,6 +1022,7 @@ public final class LcaChunkResidencyCache {
         private RawChunkFrameSnapshot baseFrame;
         private volatile int trackedBytes;
         private int dirtySectionMask;
+        private int dirtySectionCount;
         private int @Nullable [][] dirtyCellsBySection;
         private int[] dirtyCountsBySection;
 
@@ -1046,6 +1062,45 @@ public final class LcaChunkResidencyCache {
             }
         }
 
+        /**
+         * Atomically marks the entry unloaded and drains tracked bytes if and only if no live
+         * uncommitted dirty edits exist under {@link #writeLock} ({@code S-002}, {@code S-004}).
+         *
+         * @return drained bytes ({@code >= 0}) if evicted, or {@code -1} if live dirty or already unloaded
+         */
+        int markUnloadedIfLiveCleanAndDrainBytes() {
+            synchronized (this.writeLock) {
+                if ((this.epoch & UNLOADED_BIT) != 0L || this.dirtySectionCount > 0) {
+                    return -1;
+                }
+                this.epoch = (this.epoch + 1L) | UNLOADED_BIT;
+                this.publishedSlot.snapshot = null;
+                final int freed = this.trackedBytes;
+                this.trackedBytes = 0;
+                return freed;
+            }
+        }
+
+        int liveDirtySectionMask() {
+            synchronized (this.writeLock) {
+                return (this.epoch & UNLOADED_BIT) != 0L ? 0 : this.dirtySectionMask;
+            }
+        }
+
+        boolean hasLiveDirtySectionAbove31() {
+            synchronized (this.writeLock) {
+                if ((this.epoch & UNLOADED_BIT) != 0L || this.dirtySectionCount == 0) {
+                    return false;
+                }
+                for (int i = 32; i < this.dirtyCountsBySection.length; i++) {
+                    if (this.dirtyCountsBySection[i] > 0) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
         boolean resetBaseFrame(final RawChunkFrameSnapshot newBase, final int newBytes) {
             synchronized (this.writeLock) {
                 if ((this.epoch & UNLOADED_BIT) != 0L) {
@@ -1055,6 +1110,7 @@ public final class LcaChunkResidencyCache {
                 this.baseFrame = newBase;
                 this.trackedBytes = newBytes;
                 this.dirtySectionMask = 0;
+                this.dirtySectionCount = 0;
                 final int sectionCount = Math.max(1, newBase.sectionCount());
                 this.dirtyCellsBySection = new int[sectionCount][];
                 this.dirtyCountsBySection = new int[sectionCount];
@@ -1100,6 +1156,7 @@ public final class LcaChunkResidencyCache {
                     for (int i = 0; i < count; i++) {
                         if ((cells[i] & ~RUNTIME_STATE_MASK) == targetPrefix) {
                             cells[i] = packedCell;
+                            this.epoch = (this.epoch + 1L) & ~UNLOADED_BIT;
                             return true;
                         }
                     }
@@ -1113,9 +1170,13 @@ public final class LcaChunkResidencyCache {
                 }
                 cells[count] = packedCell;
                 this.dirtyCountsBySection[sectionIndex] = count + 1;
+                if (count == 0) {
+                    this.dirtySectionCount++;
+                }
                 if (sectionIndex < 32) {
                     this.dirtySectionMask |= (1 << sectionIndex);
                 }
+                this.epoch = (this.epoch + 1L) & ~UNLOADED_BIT;
                 return true;
             }
         }
@@ -1126,7 +1187,7 @@ public final class LcaChunkResidencyCache {
                     return null;
                 }
                 final long currentEpoch = this.epoch;
-                if (this.dirtySectionMask == 0) {
+                if (this.dirtySectionCount == 0) {
                     final FrozenReadSnapshot clean = new FrozenReadSnapshot(this.baseFrame, 0, null, currentEpoch);
                     this.publishedSlot.snapshot = clean;
                     return clean;
@@ -1159,11 +1220,12 @@ public final class LcaChunkResidencyCache {
                 if ((this.epoch & UNLOADED_BIT) != 0L || this.epoch != expectedEpoch) {
                     return false;
                 }
-                final long nextEpoch = expectedEpoch + 1L;
+                final long nextEpoch = (expectedEpoch + 1L) & ~UNLOADED_BIT;
                 this.epoch = nextEpoch;
                 this.baseFrame = committedBaseFrame;
                 this.trackedBytes = newBytes;
                 this.dirtySectionMask = 0;
+                this.dirtySectionCount = 0;
                 final int sectionCount = Math.max(1, committedBaseFrame.sectionCount());
                 this.dirtyCellsBySection = new int[sectionCount][];
                 this.dirtyCountsBySection = new int[sectionCount];

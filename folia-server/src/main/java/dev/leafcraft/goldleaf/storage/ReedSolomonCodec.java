@@ -209,6 +209,123 @@ public final class ReedSolomonCodec {
         return assembleDataShards(recoveredData, dataShards, expectedShardSize, originalLength);
     }
 
+    /**
+     * Computes {@code parityShards} Cauchy parity stripes of length {@code len} in-place from
+     * {@code dataShards} systematic data stripes ({@code goldleaf-ADR-036} §3.7, {@code S-004}).
+     * Caller owns and reuses the small stripe buffers (e.g. {@code 64 KiB}) to avoid multi-MiB
+     * G1 humongous heap allocations.
+     */
+    public static void encodeStripe(
+        final byte[][] dataInputs,
+        final byte[][] parityOutputs,
+        final int len,
+        final int dataShards,
+        final int parityShards
+    ) {
+        Objects.requireNonNull(dataInputs, "dataInputs");
+        Objects.requireNonNull(parityOutputs, "parityOutputs");
+        validateParams(dataShards, parityShards);
+        if (len < 0) {
+            throw new IllegalArgumentException("len must be >= 0, got " + len);
+        }
+        if (dataInputs.length < dataShards || parityOutputs.length < parityShards) {
+            throw new IllegalArgumentException(
+                "Stripe buffer arrays too small: data=" + dataInputs.length + " (need " + dataShards
+                    + "), parity=" + parityOutputs.length + " (need " + parityShards + ")"
+            );
+        }
+        if (len == 0) {
+            return;
+        }
+        for (int p = 0; p < parityShards; p++) {
+            final byte[] parityOut = parityOutputs[p];
+            Arrays.fill(parityOut, 0, len, (byte) 0);
+            final int rowElem = dataShards + p;
+            for (int c = 0; c < dataShards; c++) {
+                final int coeff = INV[rowElem ^ c];
+                final byte[] mulRow = MUL[coeff];
+                final byte[] dataIn = dataInputs[c];
+                for (int b = 0; b < len; b++) {
+                    parityOut[b] ^= mulRow[dataIn[b] & 0xFF];
+                }
+            }
+        }
+    }
+
+    /**
+     * Precomputes the {@code k x k} inverse decoding matrix for {@code selectedRows}
+     * ({@code selectedRows.length == dataShards}, each entry in {@code [0, dataShards + parityShards)}).
+     */
+    public static int[][] buildDecodeMatrix(
+        final int[] selectedRows,
+        final int dataShards,
+        final int parityShards
+    ) {
+        Objects.requireNonNull(selectedRows, "selectedRows");
+        validateParams(dataShards, parityShards);
+        final int totalShards = dataShards + parityShards;
+        if (selectedRows.length != dataShards) {
+            throw new IllegalArgumentException(
+                "Expected " + dataShards + " selected rows, got " + selectedRows.length
+            );
+        }
+        final int[][] subMatrix = new int[dataShards][dataShards];
+        for (int r = 0; r < dataShards; r++) {
+            final int rowIdx = selectedRows[r];
+            if (rowIdx < 0 || rowIdx >= totalShards) {
+                throw new IllegalArgumentException("selectedRows[" + r + "] out of range: " + rowIdx);
+            }
+            if (rowIdx < dataShards) {
+                subMatrix[r][rowIdx] = 1;
+            } else {
+                for (int c = 0; c < dataShards; c++) {
+                    subMatrix[r][c] = INV[rowIdx ^ c];
+                }
+            }
+        }
+        return invertMatrix(subMatrix);
+    }
+
+    /**
+     * Recovers {@code dataShards} systematic data stripes of length {@code len} in-place using a
+     * precomputed {@code inverse} matrix from {@link #buildDecodeMatrix(int[], int, int)}.
+     */
+    public static void decodeStripe(
+        final byte[][] selectedInputs,
+        final int[][] inverse,
+        final byte[][] recoveredOutputs,
+        final int len,
+        final int dataShards
+    ) {
+        Objects.requireNonNull(selectedInputs, "selectedInputs");
+        Objects.requireNonNull(inverse, "inverse");
+        Objects.requireNonNull(recoveredOutputs, "recoveredOutputs");
+        if (len < 0) {
+            throw new IllegalArgumentException("len must be >= 0, got " + len);
+        }
+        if (selectedInputs.length < dataShards || inverse.length != dataShards || recoveredOutputs.length < dataShards) {
+            throw new IllegalArgumentException("Invalid stripe/matrix dimensions for dataShards=" + dataShards);
+        }
+        if (len == 0) {
+            return;
+        }
+        for (int dataRow = 0; dataRow < dataShards; dataRow++) {
+            final byte[] out = recoveredOutputs[dataRow];
+            Arrays.fill(out, 0, len, (byte) 0);
+            for (int col = 0; col < dataShards; col++) {
+                final int coeff = inverse[dataRow][col];
+                if (coeff == 0) {
+                    continue;
+                }
+                final byte[] mulRow = MUL[coeff];
+                final byte[] src = selectedInputs[col];
+                for (int b = 0; b < len; b++) {
+                    out[b] ^= mulRow[src[b] & 0xFF];
+                }
+            }
+        }
+    }
+
     private static byte[] assembleDataShards(
         final byte[][] dataShardsArr,
         final int dataShards,

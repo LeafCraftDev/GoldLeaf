@@ -1,12 +1,11 @@
 package dev.leafcraft.goldleaf.compute;
 
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
-import java.lang.foreign.Arena;
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.Cleaner;
 import java.nio.ByteOrder;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.util.Mth;
@@ -40,19 +39,26 @@ public final class RegionEntityTrackerSlab implements AutoCloseable {
     private static final ValueLayout.OfDouble DOUBLE_LE = ValueLayout.JAVA_DOUBLE_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfFloat FLOAT_LE = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
-    private static final Set<RegionEntityTrackerSlab> ALL_SLABS = ConcurrentHashMap.newKeySet();
+    private static final NativeOffHeapAllocator.SegmentPool TRACKER_POOL = new NativeOffHeapAllocator.SegmentPool(
+        64L * 1024L,
+        8L * 1024L * 1024L,
+        16,
+        32L * 1024L * 1024L,
+        4096L
+    );
     private static final AtomicLong TOTAL_BATCH_EVALUATED = new AtomicLong(0L);
     private static final AtomicLong TOTAL_FAST_PATH_SKIPS = new AtomicLong(0L);
 
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    private @Nullable Arena arena;
+    private NativeOffHeapAllocator.@Nullable NativeBlock backingBlock;
+    private @Nullable AtomicBoolean blockReleased;
+    private Cleaner.@Nullable Cleanable blockCleanable;
     private @Nullable MemorySegment inRecords;
     private @Nullable MemorySegment outFlags;
     private int[] scratchBatchIndices = new int[0];
     private int capacity;
 
     public RegionEntityTrackerSlab() {
-        ALL_SLABS.add(this);
     }
 
     public static long totalBatchEvaluated() {
@@ -68,10 +74,7 @@ public final class RegionEntityTrackerSlab implements AutoCloseable {
     }
 
     public static void shutdownAll() {
-        for (final RegionEntityTrackerSlab slab : ALL_SLABS) {
-            slab.close();
-        }
-        ALL_SLABS.clear();
+        TRACKER_POOL.drainAll();
     }
 
     public int capacity() {
@@ -108,23 +111,42 @@ public final class RegionEntityTrackerSlab implements AutoCloseable {
         while (nextCap < target && nextCap < MAX_CAPACITY) {
             nextCap = Math.min(MAX_CAPACITY, nextCap << 1);
         }
-        final Arena oldArena = this.arena;
-        final Arena newArena = Arena.ofShared();
+        final NativeOffHeapAllocator.NativeBlock oldBlock = this.backingBlock;
+        final AtomicBoolean oldReleased = this.blockReleased;
+        final Cleaner.Cleanable oldCleanable = this.blockCleanable;
+        final long inBytes = (((long) nextCap * RECORD_STRIDE) + 4095L) & ~4095L;
+        final long outBytes = ((long) nextCap + 63L) & ~63L;
+        final long totalBytes = inBytes + outBytes;
+        final NativeOffHeapAllocator.NativeBlock newBlock = TRACKER_POOL.acquire(totalBytes);
+        final AtomicBoolean newReleased = new AtomicBoolean(false);
+        final Cleaner.Cleanable newCleanable;
         try {
-            final long inBytes = (((long) nextCap * RECORD_STRIDE) + 4095L) & ~4095L;
-            final long outBytes = ((long) nextCap + 63L) & ~63L;
-            final MemorySegment newIn = newArena.allocate(inBytes, 4096L);
-            final MemorySegment newOut = newArena.allocate(outBytes, 64L);
-            this.arena = newArena;
+            final MemorySegment seg = newBlock.segment();
+            final MemorySegment newIn = seg.asSlice(0L, inBytes);
+            final MemorySegment newOut = seg.asSlice(inBytes, outBytes);
+            newCleanable = NativeOffHeapAllocator.registerOwnerReleaseCleaner(
+                this,
+                newBlock,
+                TRACKER_POOL,
+                newReleased
+            );
+            this.backingBlock = newBlock;
+            this.blockReleased = newReleased;
+            this.blockCleanable = newCleanable;
             this.inRecords = newIn;
             this.outFlags = newOut;
             this.capacity = nextCap;
         } catch (final RuntimeException ex) {
-            newArena.close();
+            if (newReleased.compareAndSet(false, true)) {
+                TRACKER_POOL.release(newBlock);
+            }
             throw ex;
         }
-        if (oldArena != null) {
-            oldArena.close();
+        if (oldBlock != null && oldReleased != null && oldReleased.compareAndSet(false, true)) {
+            TRACKER_POOL.release(oldBlock);
+        }
+        if (oldCleanable != null) {
+            oldCleanable.clean();
         }
         return this.capacity;
     }
@@ -227,14 +249,21 @@ public final class RegionEntityTrackerSlab implements AutoCloseable {
     @Override
     public void close() {
         if (this.closed.compareAndSet(false, true)) {
-            ALL_SLABS.remove(this);
-            final Arena a = this.arena;
-            this.arena = null;
+            final NativeOffHeapAllocator.NativeBlock block = this.backingBlock;
+            final AtomicBoolean guard = this.blockReleased;
+            final Cleaner.Cleanable cleanable = this.blockCleanable;
+            this.backingBlock = null;
+            this.blockReleased = null;
+            this.blockCleanable = null;
             this.inRecords = null;
             this.outFlags = null;
             this.capacity = 0;
-            if (a != null) {
-                a.close();
+            this.scratchBatchIndices = new int[0];
+            if (block != null && guard != null && guard.compareAndSet(false, true)) {
+                TRACKER_POOL.release(block);
+            }
+            if (cleanable != null) {
+                cleanable.clean();
             }
         }
     }

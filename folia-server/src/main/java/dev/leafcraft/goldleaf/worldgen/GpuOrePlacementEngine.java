@@ -306,6 +306,10 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final int regionMinZ = (centerCz - 1) << 4;
         final int minBuildY = level.getMinY();
         final int maxBuildY = level.getMaxY();
+        // Fail closed when build height exceeds the 9-bit relative-Y packing range [0, 511] (S-001, S-004).
+        if ((long) maxBuildY - (long) minBuildY + 1L > 512L) {
+            return false;
+        }
 
         // Reuse 3x3 region chunks already fetched by ChunkGenerator#addVanillaDecorations when available
         final ChunkAccess[] placerChunks = placer.goldleaf$regionChunks();
@@ -819,6 +823,10 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final int regionMinZ = (centerCz - 1) << 4;
         final int minBuildY = level.getMinY();
         final int maxBuildY = level.getMaxY();
+        // Fail closed when build height exceeds the 9-bit relative-Y packing range [0, 511] (S-001, S-004).
+        if ((long) maxBuildY - (long) minBuildY + 1L > 512L) {
+            return false;
+        }
 
         final ChunkAccess[] placerChunks = placer.goldleaf$regionChunks();
         final ChunkAccess[] regionChunks;

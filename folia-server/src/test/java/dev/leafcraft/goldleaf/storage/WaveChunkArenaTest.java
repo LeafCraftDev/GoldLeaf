@@ -66,4 +66,88 @@ class WaveChunkArenaTest {
         assertEquals(-1, arena.acquireForGpuGen(9999L), "Saturated arena must return -1 for heap fallback");
         assertEquals(1L, arena.exhaustionFallbacks());
     }
+
+    @Test
+    void multiWorldChunkKeysAreIsolatedAcrossDimensions() {
+        final WaveChunkArena arena = new WaveChunkArena(64, 4);
+        final long sharedChunkKey = 0x0000_0001_0000_0002L;
+        final int owSlot = arena.acquireForGpuGen("minecraft:overworld", sharedChunkKey);
+        final int netherSlot = arena.acquireForGpuGen("minecraft:the_nether", sharedChunkKey);
+        assertTrue(owSlot >= 0 && netherSlot >= 0 && owSlot != netherSlot);
+        assertTrue(arena.markLive(owSlot));
+        assertTrue(arena.markLive(netherSlot));
+        assertEquals(new WaveChunkArena.WorldChunkKey("minecraft:overworld", sharedChunkKey), arena.worldChunkKeyOf(owSlot));
+        assertEquals(new WaveChunkArena.WorldChunkKey("minecraft:the_nether", sharedChunkKey), arena.worldChunkKeyOf(netherSlot));
+
+        // Unloading Overworld (x, z) must NEVER release Nether (x, z) (S-002)
+        assertTrue(arena.markUnloadedByChunkKey("minecraft:overworld", sharedChunkKey));
+        assertEquals(WaveChunkArena.STATE_FREE, arena.stateOf(owSlot));
+        assertEquals(WaveChunkArena.STATE_LIVE, arena.stateOf(netherSlot));
+        assertEquals(1, arena.activeSlots());
+
+        // Subsequent Overworld unload is a no-op; Nether slot unloads cleanly via its own worldId
+        assertFalse(arena.markUnloadedByChunkKey("minecraft:overworld", sharedChunkKey));
+        assertTrue(arena.markUnloadedByChunkKey("minecraft:the_nether", sharedChunkKey));
+        assertEquals(WaveChunkArena.STATE_FREE, arena.stateOf(netherSlot));
+        assertEquals(0, arena.activeSlots());
+    }
+
+    @Test
+    void concurrentUnloadAndReacquirePreservesNewWorldChunkMapping() throws Exception {
+        final WaveChunkArena arena = new WaveChunkArena(64, 1);
+        final int iterations = 2_000;
+        final java.util.concurrent.atomic.AtomicReference<Throwable> error = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicInteger liveCount = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.ConcurrentLinkedQueue<Integer> toUnload = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+        final Thread producer = new Thread(() -> {
+            try {
+                for (int i = 0; i < iterations; i++) {
+                    final String world = (i & 1) == 0 ? "minecraft:overworld" : "minecraft:the_end";
+                    final int slot = arena.acquireForGpuGen(world, i);
+                    if (slot >= 0) {
+                        assertTrue(arena.markLive(slot));
+                        liveCount.incrementAndGet();
+                        toUnload.add(slot);
+                    }
+                }
+            } catch (final Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        }, "wave-arena-producer");
+
+        final Thread unloader = new Thread(() -> {
+            try {
+                while (producer.isAlive() || !toUnload.isEmpty()) {
+                    final Integer slot = toUnload.poll();
+                    if (slot != null) {
+                        if (arena.markUnloaded(slot)) {
+                            liveCount.decrementAndGet();
+                        }
+                    } else {
+                        Thread.yield();
+                    }
+                }
+            } catch (final Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        }, "wave-arena-unloader");
+
+        producer.start();
+        unloader.start();
+        producer.join(15_000L);
+        unloader.join(15_000L);
+        if (error.get() != null) {
+            org.junit.jupiter.api.Assertions.fail("Concurrent wave acquire/unload threw", error.get());
+        }
+        assertEquals(0, liveCount.get());
+        assertEquals(0, arena.activeSlots());
+
+        // Final mapping integrity check after high-churn slot reuse
+        final int finalSlot = arena.acquireForGpuGen("minecraft:the_nether", 777_777L);
+        assertTrue(finalSlot >= 0);
+        assertTrue(arena.markLive(finalSlot));
+        assertTrue(arena.markUnloadedByChunkKey("minecraft:the_nether", 777_777L));
+        assertEquals(0, arena.activeSlots());
+    }
 }

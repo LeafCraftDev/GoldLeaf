@@ -1573,10 +1573,23 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
                 int fallback = 0;
                 const int32_t cx = gl_floor_i32_inline(ei.pos_x * 0.25f);
                 const int32_t cz = gl_floor_i32_inline(ei.pos_z * 0.25f);
+                uint32_t seen_buckets[9];
+                int32_t seen_count = 0;
                 for (int32_t dz = -1; dz <= 1 && !fallback; dz++) {
                     for (int32_t dx = -1; dx <= 1 && !fallback; dx++) {
                         const uint32_t h = (((uint32_t)(cx + dx) * 73856093u)
                             ^ ((uint32_t)(cz + dz) * 19349663u)) & (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
+                        int dup = 0;
+                        for (int32_t s = 0; s < seen_count; s++) {
+                            if (seen_buckets[s] == h) {
+                                dup = 1;
+                                break;
+                            }
+                        }
+                        if (dup) {
+                            continue;
+                        }
+                        seen_buckets[seen_count++] = h;
                         int32_t j = cell_head[h];
                         int32_t guard = 0;
                         while (j >= 0 && guard < 256) {

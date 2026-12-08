@@ -326,9 +326,12 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         final byte[] baseFrameBytes;
         int dirtySectionMask;
         if (commitEpoch >= 0L && snapshot != null) {
+            if (cache != null && cache.hasLiveDirtySectionAbove31(chunkKey)) {
+                return null;
+            }
             baseSnapshot = snapshot.baseFrame();
             baseFrameBytes = baseSnapshot.chunkFrame();
-            dirtySectionMask = snapshot.dirtySectionMask();
+            dirtySectionMask = snapshot.dirtySectionMask() | (cache != null ? cache.liveDirtySectionMask(chunkKey) : 0);
         } else {
             // Never perform blocking .lca disk I/O on Moonrise's saveExecutor worker threads (S-005):
             // build a lock-free DirectFreshLcaWritePayload envelope and let LcaRegionStorageProvider
@@ -342,6 +345,10 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         int[] basePalMap = null;
         for (final SerializableChunkData.SectionData section : data.sectionData()) {
             final int idx = section.y() - minSectionY;
+            if (section.chunkSection() != null && (idx < 0 || idx >= sectionsByIndex.length)) {
+                // Tall custom dimension exceeds 32-bit CoW dirty mask: fail closed to full NBT path (S-004).
+                return null;
+            }
             if (idx >= 0 && idx < sectionsByIndex.length) {
                 sectionsByIndex[idx] = section;
                 if (section.chunkSection() != null) {
@@ -350,7 +357,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                         if (cold.dirtyCount() > 0) {
                             dirtySectionMask |= (1 << idx);
                         }
-                    } else if (snapshot == null) {
+                    } else {
                         final int entry16 = idx < baseSnapshot.sectionCount()
                             ? baseSnapshot.sectionDirectoryEntry16(idx)
                             : -1;
@@ -618,7 +625,11 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             final int blockLightState = ((StarlightSectionData) (Object) section).starlight$getBlockLightState();
             final int skyLightState = ((StarlightSectionData) (Object) section).starlight$getSkyLightState();
 
-            if (chunkSection != null && idx >= 0 && idx < archiveSectionCount) {
+            if (chunkSection != null && (idx < 0 || idx >= archiveSectionCount)) {
+                // Custom-height dimension section outside [-4, 19]: fail closed to full serializer so no blocks/biomes are lost (S-004).
+                return null;
+            }
+            if (chunkSection != null) {
                 if (chunkSection.hasOnlyAir()) {
                     blockPalettes[idx] = SINGLE_AIR_PALETTE;
                     preResolvedDictIds[idx] = SINGLE_AIR_DICT_ID;
@@ -1317,6 +1328,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         );
         if (refreshed != null) {
             cache.completeCommitSwap(chunkKey, commitEpoch, refreshed);
+        } else {
+            cache.markUnloadedAndEvict(chunkKey);
         }
         this.zeroNbtCoWSplices.incrementAndGet();
         return createDirectCoWCommittedSentinel(worldId, chunkX, chunkZ);

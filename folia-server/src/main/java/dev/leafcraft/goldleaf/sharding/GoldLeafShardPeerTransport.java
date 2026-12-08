@@ -27,7 +27,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.jspecify.annotations.Nullable;
@@ -91,6 +93,8 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_PLAYER_DATA_BACKUP = 0x22;
     /** Frame {@code 0x23}: Authenticated cluster-wide world clock and weather synchronization ({@code goldleaf-ADR-036}). */
     public static final byte FRAME_WORLD_CLOCK_SYNC = 0x23;
+    /** Frame {@code 0x24}: Authenticated {@code A.1.1} outer envelope wrapping {@code 0x0D}/{@code 0x0E}/{@code 0x10}..{@code 0x1C} peer frames ({@code goldleaf-ADR-036} A.1.1, {@code S-004}). */
+    public static final byte FRAME_AUTHENTICATED_ENVELOPE = 0x24;
 
     public static final int PLAYER_DATA_OP_PUT = 0x01;
     public static final int PLAYER_DATA_OP_GET = 0x02;
@@ -696,6 +700,10 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     private final @Nullable Thread ioThread;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile @Nullable BiConsumer<String, byte[]> inboundHandler;
+    private volatile String outboundClusterSecret = "";
+    private volatile Predicate<String> rawProxyTargetPredicate = peerId -> false;
+    private volatile boolean rejectUnknownSources = false;
+    private final AtomicLong unknownSourceDatagramsRejected = new AtomicLong();
 
     private GoldLeafShardPeerTransport(
         final String localNodeId,
@@ -785,9 +793,22 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
                         buf.flip();
                         final byte[] packet = new byte[buf.remaining()];
                         buf.get(packet);
-                        final String fromId = (self != null && remote instanceof InetSocketAddress isa)
-                            ? self.addressToPeerId.getOrDefault(isa, isa.toString())
-                            : String.valueOf(remote);
+                        final String mappedPeerId = (self != null && remote instanceof InetSocketAddress isa)
+                            ? self.addressToPeerId.get(isa)
+                            : null;
+                        if (self != null && self.rejectUnknownSources && mappedPeerId == null) {
+                            self.unknownSourceDatagramsRejected.incrementAndGet();
+                            LOGGER.warn(
+                                "[GoldLeaf-Shard S-004] Rejected UDP LSHD datagram ({} bytes) from unregistered source {} on node '{}'",
+                                packet.length,
+                                remote,
+                                localNodeId
+                            );
+                            continue;
+                        }
+                        final String fromId = mappedPeerId != null
+                            ? mappedPeerId
+                            : (remote instanceof InetSocketAddress isa ? isa.toString() : String.valueOf(remote));
                         final BiConsumer<String, byte[]> handler = self != null ? self.inboundHandler : inboundHandler;
                         if (handler != null) {
                             handler.accept(fromId, packet);
@@ -829,6 +850,34 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
 
     public void setInboundHandler(final @Nullable BiConsumer<String, byte[]> handler) {
         this.inboundHandler = handler;
+    }
+
+    /**
+     * Configures outbound {@code 0x24} HMAC-SHA256 peer-frame wrapping when {@code clusterSecret}
+     * is non-blank ({@code goldleaf-ADR-036} A.1.1, {@code S-004}).
+     *
+     * <p>When {@code rawProxyTargetPredicate} matches a target peer ID, {@code 0x13}/{@code 0x14}
+     * frames keep raw proxy wire format for Quicksilver compatibility while all shard-to-shard
+     * {@code 0x0D}/{@code 0x0E}/{@code 0x10}..{@code 0x1C} frames are wrapped in {@code 0x24}.</p>
+     */
+    public void configurePeerAuthentication(
+        final @Nullable String clusterSecret,
+        final @Nullable Predicate<String> rawProxyTargetPredicate
+    ) {
+        this.outboundClusterSecret = (clusterSecret != null && !clusterSecret.isBlank()) ? clusterSecret : "";
+        this.rawProxyTargetPredicate = rawProxyTargetPredicate != null ? rawProxyTargetPredicate : peerId -> false;
+    }
+
+    /**
+     * Enables or disables fail-closed rejection of UDP datagrams arriving from unregistered source
+     * {@link InetSocketAddress}es ({@code S-004}).
+     */
+    public void setRejectUnknownSources(final boolean rejectUnknownSources) {
+        this.rejectUnknownSources = rejectUnknownSources;
+    }
+
+    public long unknownSourceDatagramsRejected() {
+        return this.unknownSourceDatagramsRejected.get();
     }
 
     public Set<String> peerIds() {
@@ -923,8 +972,12 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
         if (this.closed.get()) {
             return false;
         }
+        final byte[] wireBytes = maybeWrapOutboundFrame(targetShardId, frameBytes);
+        if (wireBytes == null) {
+            return false;
+        }
         if (this.customSender != null) {
-            this.customSender.accept(targetShardId, frameBytes);
+            this.customSender.accept(targetShardId, wireBytes);
             return true;
         }
         if (this.channel == null) {
@@ -936,12 +989,12 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             return false;
         }
         try {
-            this.channel.send(ByteBuffer.wrap(frameBytes), target);
+            this.channel.send(ByteBuffer.wrap(wireBytes), target);
             return true;
         } catch (final IOException ex) {
             LOGGER.warn(
                 "[GoldLeaf-Shard S-004] Failed sending {} byte LSHD frame from '{}' to '{}': {}",
-                frameBytes.length,
+                wireBytes.length,
                 this.localNodeId,
                 targetShardId,
                 ex.getMessage(),
@@ -949,6 +1002,84 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
             );
             return false;
         }
+    }
+
+    private byte @Nullable [] maybeWrapOutboundFrame(final String targetShardId, final byte[] frameBytes) {
+        final String secret = this.outboundClusterSecret;
+        if (secret.isEmpty() || frameBytes.length < 6) {
+            return frameBytes;
+        }
+        final int magic = ((frameBytes[0] & 0xFF) << 24)
+            | ((frameBytes[1] & 0xFF) << 16)
+            | ((frameBytes[2] & 0xFF) << 8)
+            | (frameBytes[3] & 0xFF);
+        if (magic != PEER_FRAME_MAGIC || frameBytes[4] != PEER_FRAME_VERSION) {
+            return frameBytes;
+        }
+        final byte frameType = frameBytes[5];
+        if (!requiresOuterAuthEnvelope(frameType)) {
+            return frameBytes;
+        }
+        if ((frameType == FRAME_LEASE_SYNC || frameType == FRAME_PLAYER_HANDOFF)
+            && this.rawProxyTargetPredicate.test(targetShardId)) {
+            return frameBytes;
+        }
+        try {
+            return wrapPeerFrame(frameBytes, secret);
+        } catch (final IOException ex) {
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Failed authenticating outbound LSHD frame 0x{} from '{}' to '{}': {}",
+                Integer.toHexString(frameType & 0xFF),
+                this.localNodeId,
+                targetShardId,
+                ex.getMessage()
+            );
+            return null;
+        }
+    }
+
+    /**
+     * Returns {@code true} for legacy {@code LSHD} peer frames ({@code 0x0D}, {@code 0x0E}, and
+     * {@code 0x10}..{@code 0x1C}) that do not carry an inline {@code A.1.1} HMAC tag and therefore
+     * require {@link #FRAME_AUTHENTICATED_ENVELOPE} ({@code 0x24}) when {@code cluster-secret} is
+     * configured ({@code S-004}).
+     */
+    public static boolean requiresOuterAuthEnvelope(final byte frameType) {
+        return frameType == LshdRemoteShardRpcClient.FRAME_TIER4_CHUNK_PROBE_REQ
+            || frameType == LshdRemoteShardRpcClient.FRAME_TIER4_CHUNK_PROBE_RESP
+            || (frameType >= FRAME_HALO_VOXEL_BATCH && frameType <= FRAME_PLAYER_KINEMATICS);
+    }
+
+    /**
+     * Wraps a complete {@code LSHD} v1 peer frame inside {@link #FRAME_AUTHENTICATED_ENVELOPE}
+     * ({@code 0x24}) with CRC-32C + 128-bit HMAC-SHA256 ({@code goldleaf-ADR-036} A.1.1,
+     * {@code S-004}). Rejects nested {@code 0x24} frames fail-closed.
+     */
+    public static byte[] wrapPeerFrame(
+        final byte[] innerFrameBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte innerType = peekFrameType(innerFrameBytes);
+        if (innerType == FRAME_AUTHENTICATED_ENVELOPE) {
+            throw new IOException("Nested 0x24 authenticated LSHD envelope rejected (S-004)");
+        }
+        return wrapAuthenticatedEnvelope(FRAME_AUTHENTICATED_ENVELOPE, innerFrameBytes, clusterSecret);
+    }
+
+    /**
+     * Verifies and unwraps a {@link #FRAME_AUTHENTICATED_ENVELOPE} ({@code 0x24}) datagram in
+     * constant time, rejecting nested {@code 0x24} envelopes fail-closed ({@code S-004}).
+     */
+    public static byte[] unwrapPeerFrame(
+        final byte[] envelopeBytes,
+        final @Nullable String clusterSecret
+    ) throws IOException {
+        final byte[] inner = unwrapAuthenticatedEnvelope(envelopeBytes, FRAME_AUTHENTICATED_ENVELOPE, clusterSecret);
+        final byte innerType = peekFrameType(inner);
+        if (innerType == FRAME_AUTHENTICATED_ENVELOPE) {
+            throw new IOException("Nested 0x24 authenticated LSHD envelope rejected (S-004)");
+        }
+        return inner;
     }
 
     public boolean hasPeerAddress(final InetSocketAddress address) {

@@ -495,4 +495,243 @@ final class WorldgenCpuOptimizationParityTest {
         assertTrue(AbstractOreFeature.isAdjacentToAirFast(section, 0, 7, 9, bulk, boundaryPos, neighborPos));
         Mockito.verifyNoInteractions(section);
     }
+
+    @Test
+    void geodeFeatureNoiseCachePublishesSeedAndNoiseAtomicallyAcrossConcurrentWorlds() throws Exception {
+        final java.lang.reflect.Method getNoise = net.minecraft.world.level.levelgen.feature.GeodeFeature.class
+            .getDeclaredMethod("goldleaf$getNoiseForSeed", long.class);
+        getNoise.setAccessible(true);
+
+        final long seedA = 0x1111_2222_3333_4444L;
+        final long seedB = 0x5555_6666_7777_8888L;
+        final net.minecraft.world.level.levelgen.synth.Noise refA =
+            (net.minecraft.world.level.levelgen.synth.Noise) getNoise.invoke(null, seedA);
+        final net.minecraft.world.level.levelgen.synth.Noise refB =
+            (net.minecraft.world.level.levelgen.synth.Noise) getNoise.invoke(null, seedB);
+        final double expectedA = refA.get(13.5, 42.25, -19.75);
+        final double expectedB = refB.get(13.5, 42.25, -19.75);
+        assertTrue(Double.compare(expectedA, expectedB) != 0, "Distinct world seeds must produce distinct geode noise values");
+
+        final java.util.concurrent.atomic.AtomicReference<Throwable> firstError = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        final Thread[] workers = new Thread[4];
+        for (int w = 0; w < workers.length; w++) {
+            final long workerSeed = (w & 1) == 0 ? seedA : seedB;
+            final double expectedVal = (w & 1) == 0 ? expectedA : expectedB;
+            workers[w] = new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 400; i++) {
+                        final net.minecraft.world.level.levelgen.synth.Noise n =
+                            (net.minecraft.world.level.levelgen.synth.Noise) getNoise.invoke(null, workerSeed);
+                        final double actual = n.get(13.5, 42.25, -19.75);
+                        assertEquals(expectedVal, actual, "Concurrent multi-world geode noise cache returned wrong world's noise");
+                    }
+                } catch (final Throwable t) {
+                    firstError.compareAndSet(null, t);
+                }
+            }, "geode-noise-worker-" + w);
+            workers[w].start();
+        }
+        start.countDown();
+        for (final Thread worker : workers) {
+            worker.join(15_000L);
+            assertFalse(worker.isAlive(), "Geode noise worker timed out");
+        }
+        if (firstError.get() != null) {
+            org.junit.jupiter.api.Assertions.fail("Geode noise cache concurrency test failed", firstError.get());
+        }
+    }
+
+    @Test
+    void oreFeatureDoPlaceMatchesVanillaXyzOrderUnderPartialAirDiscard() throws Exception {
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState diamondOre = Blocks.DIAMOND_ORE.defaultBlockState();
+        final var oreFeature = new net.minecraft.world.level.levelgen.feature.OreFeature(
+            List.of(new net.minecraft.world.level.levelgen.feature.BlockReplacement(
+                new net.minecraft.world.level.levelgen.structure.templatesystem.BlockMatchTest(Blocks.STONE),
+                diamondOre
+            )),
+            10,
+            0.5F
+        );
+
+        final var strategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(
+            net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY
+        );
+        final LevelChunkSection actualSec = new LevelChunkSection(
+            new net.minecraft.world.level.chunk.PalettedContainer<>(stone, strategy, null), null
+        );
+        final LevelChunkSection expectedSec = new LevelChunkSection(
+            new net.minecraft.world.level.chunk.PalettedContainer<>(stone, strategy, null), null
+        );
+        // Carve air pockets inside the chunk so multiple (x, y, z) stone voxels are air-adjacent
+        // and invoke shouldSkipAirCheck(random, 0.5f) in iteration order.
+        for (int x = 3; x <= 12; x++) {
+            for (int y = 3; y <= 12; y++) {
+                for (int z = 3; z <= 12; z++) {
+                    if (((x + y + z) & 3) == 0) {
+                        actualSec.setBlockState(x, y, z, air, false);
+                        expectedSec.setBlockState(x, y, z, air, false);
+                    }
+                }
+            }
+        }
+
+        final var heightAccessor = net.minecraft.world.level.LevelHeightAccessor.create(0, 16);
+        final var actualChunk = new net.minecraft.world.level.chunk.ProtoChunk(
+            new net.minecraft.world.level.ChunkPos(0, 0),
+            net.minecraft.world.level.chunk.UpgradeData.EMPTY,
+            new LevelChunkSection[] { actualSec },
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            heightAccessor,
+            null,
+            null
+        );
+        final net.minecraft.world.level.WorldGenLevel level = Mockito.mock(net.minecraft.world.level.WorldGenLevel.class);
+        Mockito.when(level.getMinY()).thenReturn(0);
+        Mockito.when(level.getHeight()).thenReturn(16);
+        Mockito.when(level.getMinSectionY()).thenReturn(0);
+        Mockito.when(level.getMaxSectionY()).thenReturn(0);
+        Mockito.when(level.getSectionsCount()).thenReturn(1);
+        Mockito.when(level.getSectionIndex(Mockito.anyInt())).thenAnswer(inv -> {
+            final int y = inv.getArgument(0);
+            return y >> 4;
+        });
+        Mockito.when(level.isOutsideBuildHeight(Mockito.anyInt())).thenAnswer(inv -> {
+            final int y = inv.getArgument(0);
+            return y < 0 || y >= 16;
+        });
+        Mockito.when(level.isOutsideBuildHeight(Mockito.any(BlockPos.class))).thenAnswer(inv -> {
+            final BlockPos p = inv.getArgument(0);
+            return p.getY() < 0 || p.getY() >= 16;
+        });
+        Mockito.when(level.ensureCanWrite(Mockito.any(BlockPos.class))).thenReturn(true);
+        Mockito.when(level.getChunk(Mockito.anyInt(), Mockito.anyInt())).thenAnswer(inv -> {
+            final int cx = inv.getArgument(0);
+            final int cz = inv.getArgument(1);
+            return (cx == 0 && cz == 0) ? actualChunk : null;
+        });
+
+        final double x0 = 5.0, x1 = 10.0, y0 = 5.0, y1 = 10.0, z0 = 5.0, z1 = 10.0;
+        final int xStart = 2, yStart = 2, zStart = 2, sizeXZ = 12, sizeY = 12;
+
+        final java.lang.reflect.Method doPlace = net.minecraft.world.level.levelgen.feature.OreFeature.class.getDeclaredMethod(
+            "doPlace",
+            net.minecraft.world.level.WorldGenLevel.class,
+            RandomSource.class,
+            double.class, double.class, double.class, double.class, double.class, double.class,
+            int.class, int.class, int.class, int.class, int.class
+        );
+        doPlace.setAccessible(true);
+
+        final XoroshiroRandomSource actualRng = new XoroshiroRandomSource(987654321L);
+        final boolean placed = (boolean) doPlace.invoke(
+            oreFeature, level, actualRng, x0, x1, z0, z1, y0, y1, xStart, yStart, zStart, sizeXZ, sizeY
+        );
+        assertTrue(placed, "Expected ore feature to place at least one diamond ore block");
+
+        // Exact vanilla x -> y -> z reference run with the identical seed
+        final XoroshiroRandomSource refRng = new XoroshiroRandomSource(987654321L);
+        final int size = 10;
+        final double[] data = new double[size * 4];
+        for (int i = 0; i < size; i++) {
+            final float step = (float) i / size;
+            data[i * 4] = net.minecraft.util.Mth.lerp(step, x0, x1);
+            data[i * 4 + 1] = net.minecraft.util.Mth.lerp(step, y0, y1);
+            data[i * 4 + 2] = net.minecraft.util.Mth.lerp(step, z0, z1);
+            final double ss = refRng.nextDouble() * size / 16.0;
+            data[i * 4 + 3] = ((net.minecraft.util.Mth.sin(net.minecraft.util.Mth.PI * step) + 1.0F) * ss + 1.0) / 2.0;
+        }
+        for (int i1 = 0; i1 < size - 1; i1++) {
+            if (!(data[i1 * 4 + 3] <= 0.0)) {
+                for (int i2 = i1 + 1; i2 < size; i2++) {
+                    if (!(data[i2 * 4 + 3] <= 0.0)) {
+                        final double dx = data[i1 * 4] - data[i2 * 4];
+                        final double dy = data[i1 * 4 + 1] - data[i2 * 4 + 1];
+                        final double dz = data[i1 * 4 + 2] - data[i2 * 4 + 2];
+                        final double dr = data[i1 * 4 + 3] - data[i2 * 4 + 3];
+                        if (dr * dr > dx * dx + dy * dy + dz * dz) {
+                            if (dr > 0.0) {
+                                data[i2 * 4 + 3] = -1.0;
+                            } else {
+                                data[i1 * 4 + 3] = -1.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        final java.util.BitSet tested = new java.util.BitSet(sizeXZ * sizeY * sizeXZ);
+        for (int i = 0; i < size; i++) {
+            final double r = data[i * 4 + 3];
+            if (r < 0.0) {
+                continue;
+            }
+            final double xx = data[i * 4], yy = data[i * 4 + 1], zz = data[i * 4 + 2];
+            final int xMin = Math.max(net.minecraft.util.Mth.floor(xx - r), xStart);
+            final int yMin = Math.max(net.minecraft.util.Mth.floor(yy - r), yStart);
+            final int zMin = Math.max(net.minecraft.util.Mth.floor(zz - r), zStart);
+            final int xMax = Math.max(net.minecraft.util.Mth.floor(xx + r), xMin);
+            final int yMax = Math.max(net.minecraft.util.Mth.floor(yy + r), yMin);
+            final int zMax = Math.max(net.minecraft.util.Mth.floor(zz + r), zMin);
+            for (int x = xMin; x <= xMax; x++) {
+                final double xd = (x + 0.5 - xx) / r;
+                if (xd * xd < 1.0) {
+                    for (int y = yMin; y <= yMax; y++) {
+                        final double yd = (y + 0.5 - yy) / r;
+                        if (xd * xd + yd * yd < 1.0 && y >= 0 && y < 16) {
+                            for (int z = zMin; z <= zMax; z++) {
+                                final double zd = (z + 0.5 - zz) / r;
+                                if (xd * xd + yd * yd + zd * zd < 1.0) {
+                                    final int idx = (x - xStart) + (y - yStart) * sizeXZ + (z - zStart) * sizeXZ * sizeY;
+                                    if (!tested.get(idx)) {
+                                        tested.set(idx);
+                                        final BlockState cur = expectedSec.getBlockState(x, y, z);
+                                        if (cur == stone) {
+                                            boolean skipAir = refRng.nextFloat() >= 0.5F;
+                                            boolean adjAir = false;
+                                            if (!skipAir) {
+                                                for (final Direction d : Direction.values()) {
+                                                    final int nx = x + d.getStepX();
+                                                    final int ny = y + d.getStepY();
+                                                    final int nz = z + d.getStepZ();
+                                                    if (nx >= 0 && nx < 16 && ny >= 0 && ny < 16 && nz >= 0 && nz < 16
+                                                        && expectedSec.getBlockState(nx, ny, nz).isAir()) {
+                                                        adjAir = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (skipAir || !adjAir) {
+                                                expectedSec.setBlockState(x, y, z, diamondOre, false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        int diamondCount = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    final BlockState exp = expectedSec.getBlockState(x, y, z);
+                    final BlockState act = actualSec.getBlockState(x, y, z);
+                    assertEquals(exp, act, "OreFeature#doPlace diverged from vanilla x->y->z parity at (" + x + "," + y + "," + z + ")");
+                    if (act == diamondOre) {
+                        diamondCount++;
+                    }
+                }
+            }
+        }
+        assertTrue(diamondCount > 0, "Expected non-zero diamond ore placements");
+        assertEquals(refRng.nextLong(), actualRng.nextLong(), "Final RandomSource state after OreFeature#doPlace must match vanilla");
+    }
 }

@@ -134,6 +134,37 @@ class LcaMigrationAndAdvisorTest {
     }
 
     @Test
+    void hardwareAdvisorEmitsJdk25CompactHeadersAndSmallHostPretouchAdvisories() {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.storage.format = "mca";
+        final HardwareEnvelope hw = HardwareEnvelope.of(4, 4096L * 1024L * 1024L);
+        final long eightGiB = 8L * 1024L * 1024L * 1024L;
+        final long sixteenGiB = 16L * 1024L * 1024L * 1024L;
+
+        // JDK 25 without compact headers + AlwaysPreTouch on an 8 GiB host emits both INFO advisories
+        final List<HardwareConfigAdvisor.Advisory> both = HardwareConfigAdvisor.evaluate(
+            new HardwareConfigAdvisor.EvaluationInput(
+                hw, cfg, -1, 1, false, true, List.of("-Xmx4G", "-XX:+AlwaysPreTouch"), 25, eightGiB
+            )
+        );
+        assertEquals(2, both.size());
+        assertTrue(both.stream().anyMatch(
+            a -> "COMPACT_OBJECT_HEADERS_AVAILABLE".equals(a.code()) && a.severity() == HardwareConfigAdvisor.Severity.INFO
+        ));
+        assertTrue(both.stream().anyMatch(
+            a -> "PRETOUCH_SMALL_HOST".equals(a.code()) && a.severity() == HardwareConfigAdvisor.Severity.INFO
+        ));
+
+        // JDK 25 with compact headers + AlwaysPreTouch on a 16 GiB host emits neither advisory
+        final List<HardwareConfigAdvisor.Advisory> none = HardwareConfigAdvisor.evaluate(
+            new HardwareConfigAdvisor.EvaluationInput(
+                hw, cfg, -1, 1, false, true, List.of("-XX:+UseCompactObjectHeaders", "-XX:+AlwaysPreTouch"), 25, sixteenGiB
+            )
+        );
+        assertTrue(none.isEmpty(), () -> "Expected no advisories, got: " + none);
+    }
+
+    @Test
     void paperUnsupportedSettingsDefaultsRemainIntact() throws Exception {
         // Verify Paper's technical-vanilla UnsupportedSettings fields exist on GlobalConfiguration
         // and default to false with zero hidden overrides (ADR-014 §3).

@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -20,8 +21,14 @@ import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 import net.minecraft.core.IdMap;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.VarInt;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.GlobalPalette;
+import net.minecraft.world.level.chunk.MissingPaletteEntryException;
+import net.minecraft.world.level.chunk.Palette;
+import net.minecraft.world.level.chunk.PaletteResize;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import org.jspecify.annotations.Nullable;
 
@@ -110,6 +117,8 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         final int[] ordinals = new int[SECTION_VOXELS];
         final int[] chunkBase = new int[64];
         final int[] distinctIds = new int[256];
+        final int[] mergedIds = new int[256];
+        final BlockState[] mergedStates = new BlockState[256];
         final int[] hashKeys = new int[HASH_CAP];
         final int[] hashVals = new int[HASH_CAP];
         byte[] payloadBytes = new byte[4096];
@@ -200,6 +209,97 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
 
     private static final ThreadLocal<WireScratch> WIRE_SCRATCH = ThreadLocal.withInitial(WireScratch::new);
     private static volatile int cachedGlobalBits;
+    private static volatile @Nullable GlobalPalette<BlockState> cachedGlobalBlockPalette;
+
+    /**
+     * Lightweight immutable {@link Palette} snapshot handed to Paper's async Anti-Xray worker
+     * ({@code goldleaf-ADR-031}, {@code S-005}). Eliminates ephemeral {@link PalettedContainer} and
+     * {@code SimpleBitStorage} heap materialization during Anti-Xray chunk packet serialization.
+     */
+    private static final class ColdAntiXrayPalette implements Palette<BlockState> {
+        private final BlockState[] states;
+
+        ColdAntiXrayPalette(final BlockState[] states) {
+            this.states = states;
+        }
+
+        @Override
+        public int idFor(final BlockState value, final PaletteResize<BlockState> resizeHandler) {
+            for (int i = 0; i < this.states.length; i++) {
+                if (this.states[i] == value) {
+                    return i;
+                }
+            }
+            for (int i = 0; i < this.states.length; i++) {
+                if (Objects.equals(this.states[i], value)) {
+                    return i;
+                }
+            }
+            return resizeHandler.onResize(Math.max(4, 32 - Integer.numberOfLeadingZeros(this.states.length)), value);
+        }
+
+        @Override
+        public boolean maybeHas(final Predicate<BlockState> predicate) {
+            for (final BlockState st : this.states) {
+                if (predicate.test(st)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public BlockState valueFor(final int index) {
+            if (index >= 0 && index < this.states.length) {
+                return this.states[index];
+            }
+            throw new MissingPaletteEntryException(index);
+        }
+
+        @Override
+        public void read(final FriendlyByteBuf buffer, final IdMap<BlockState> globalMap) {
+            throw new UnsupportedOperationException("ColdAntiXrayPalette is immutable");
+        }
+
+        @Override
+        public void write(final FriendlyByteBuf buffer, final IdMap<BlockState> globalMap) {
+            buffer.writeVarInt(this.states.length);
+            for (final BlockState st : this.states) {
+                buffer.writeVarInt(globalMap.getId(st));
+            }
+        }
+
+        @Override
+        public int getSerializedSize(final IdMap<BlockState> globalMap) {
+            int size = VarInt.getByteSize(this.states.length);
+            for (final BlockState st : this.states) {
+                size += VarInt.getByteSize(globalMap.getId(st));
+            }
+            return size;
+        }
+
+        @Override
+        public int getSize() {
+            return this.states.length;
+        }
+
+        @Override
+        public Palette<BlockState> copy() {
+            return this;
+        }
+    }
+
+    private static GlobalPalette<BlockState> resolveGlobalBlockPalette(final IdMap<BlockState> globalMap) {
+        if (globalMap == Block.BLOCK_STATE_REGISTRY) {
+            GlobalPalette<BlockState> cached = cachedGlobalBlockPalette;
+            if (cached == null) {
+                cached = new GlobalPalette<>(globalMap);
+                cachedGlobalBlockPalette = cached;
+            }
+            return cached;
+        }
+        return new GlobalPalette<>(globalMap);
+    }
 
     /**
      * Immutable off-heap slab slice descriptor swapped atomically during lock-free sparse-slab
@@ -219,19 +319,19 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
             final ByteBuffer slabBuf,
             final int payloadOffset,
-            final int payloadLength,
-            final @Nullable GoldLeafOffHeapModeABlockSectionBacking evacuableOwner
+            final int payloadLength
         ) {
             this.slab = slab;
             this.slabBuf = Objects.requireNonNull(slabBuf, "slabBuf");
             this.littleEndianBuf = slabBuf.order() == ByteOrder.LITTLE_ENDIAN;
             this.payloadOffset = payloadOffset;
-            this.slabLease = slab != null ? slab.retainSlice(this, payloadLength, evacuableOwner) : null;
+            this.slabLease = slab != null ? slab.retainSlice(this, payloadLength) : null;
         }
     }
 
     private volatile SlabSliceView sliceView;
     private final Object gatherPinEvacLock = new Object();
+    private final AtomicBoolean leaseReleased = new AtomicBoolean(false);
     private int activeGatherWritePins;
     private final int payloadLength;
     private final byte curveId;
@@ -323,6 +423,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     private volatile @Nullable LcaDeltaRoaringReadIndex readIndex;
     private int deltaRoaringReadHits;
     private boolean hotReadPromoteReady;
+    private volatile boolean outerRingReadOnly;
 
     private GoldLeafOffHeapModeABlockSectionBacking(
         final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
@@ -341,46 +442,6 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         final IntFunction<BlockState> stateById,
         final ToIntFunction<BlockState> idByState,
         final @Nullable String worldId
-    ) {
-        this(
-            slab,
-            slabBuf,
-            payloadOffset,
-            payloadLength,
-            curveId,
-            blockMode,
-            flatBits,
-            octreeMask64,
-            palette,
-            paletteRuntimeIds,
-            containerOffsets,
-            precomputedPaletteVoxelCounts,
-            hotPromoteDirtyThreshold,
-            stateById,
-            idByState,
-            worldId,
-            true
-        );
-    }
-
-    private GoldLeafOffHeapModeABlockSectionBacking(
-        final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
-        final ByteBuffer slabBuf,
-        final int payloadOffset,
-        final int payloadLength,
-        final int curveId,
-        final int blockMode,
-        final int flatBits,
-        final long octreeMask64,
-        final BlockState[] palette,
-        final int[] paletteRuntimeIds,
-        final short[] containerOffsets,
-        final int @Nullable [] precomputedPaletteVoxelCounts,
-        final int hotPromoteDirtyThreshold,
-        final IntFunction<BlockState> stateById,
-        final ToIntFunction<BlockState> idByState,
-        final @Nullable String worldId,
-        final boolean registerForEvacuation
     ) {
         Objects.requireNonNull(slabBuf, "slabBuf");
         this.payloadLength = payloadLength;
@@ -433,8 +494,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             slab,
             slabBuf,
             payloadOffset,
-            payloadLength,
-            registerForEvacuation ? this : null
+            payloadLength
         );
     }
 
@@ -519,7 +579,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if (validatedLen <= 0 || validatedLen > Short.MAX_VALUE) {
             return null;
         }
-        return new GoldLeafOffHeapModeABlockSectionBacking(
+        final GoldLeafOffHeapModeABlockSectionBacking backing = new GoldLeafOffHeapModeABlockSectionBacking(
             slab,
             slabBuf,
             payloadOffset,
@@ -537,6 +597,10 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             idByState,
             worldId
         );
+        if (slab != null) {
+            slab.registerEvacuableBacking(backing);
+        }
+        return backing;
     }
 
     /**
@@ -563,7 +627,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if (payloadLength < requiredBytes) {
             return null;
         }
-        return new GoldLeafOffHeapModeABlockSectionBacking(
+        final GoldLeafOffHeapModeABlockSectionBacking backing = new GoldLeafOffHeapModeABlockSectionBacking(
             slab,
             slabBuf,
             payloadOffset,
@@ -581,6 +645,10 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             Block::getId,
             worldId
         );
+        if (slab != null) {
+            slab.registerEvacuableBacking(backing);
+        }
+        return backing;
     }
 
     /**
@@ -769,6 +837,10 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         return this.sliceView.slab == null;
     }
 
+    boolean isLeaseReleased() {
+        return this.leaseReleased.get();
+    }
+
     /**
      * Lock-free off-tick sparse-slab evacuation helper called by
      * {@link GoldLeafActivePinnedArena#evacuateSparseSlabs}: copies this section's immutable
@@ -780,11 +852,11 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         final GoldLeafActivePinnedArena.ActiveSlab expectedOldSlab,
         final GoldLeafActivePinnedArena.ActiveSlab destSlab
     ) {
-        if (this.payloadLength <= 0 || destSlab == expectedOldSlab) {
+        if (this.payloadLength <= 0 || destSlab == expectedOldSlab || this.leaseReleased.get()) {
             return false;
         }
         synchronized (this.gatherPinEvacLock) {
-            if (this.activeGatherWritePins > 0) {
+            if (this.leaseReleased.get() || this.activeGatherWritePins > 0) {
                 return false;
             }
             final SlabSliceView oldView = this.sliceView;
@@ -797,7 +869,8 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             final int newOffset = destSlab.commitBytes(this.payloadLength);
             final ByteBuffer destBuf = destSlab.buffer();
             destBuf.put(newOffset, oldView.slabBuf, oldView.payloadOffset, this.payloadLength);
-            this.sliceView = new SlabSliceView(destSlab, destBuf, newOffset, this.payloadLength, this);
+            this.sliceView = new SlabSliceView(destSlab, destBuf, newOffset, this.payloadLength);
+            destSlab.registerEvacuableBacking(this);
             return true;
         }
     }
@@ -1348,6 +1421,364 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     @Override
+    public int getSerializedSize(final IdMap<BlockState> globalMap, final BlockState @Nullable [] presetValues) {
+        if (presetValues == null || presetValues.length == 0) {
+            return getSerializedSize(globalMap);
+        }
+        final int globalBits = resolveGlobalPaletteBits(globalMap);
+        final DirtyOverlay ov = this.dirtyOverlay;
+        final WireScratch scratch = WIRE_SCRATCH.get();
+        if (ov == null || ov.count == 0) {
+            final int baseLen = this.paletteRuntimeIds.length;
+            if (baseLen == 1 && this.palette[0] == Blocks.AIR.defaultBlockState()) {
+                return 1 + varIntSize(this.paletteRuntimeIds[0]);
+            }
+            if (baseLen > 256) {
+                final int entriesPerLong = 64 / globalBits;
+                final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                return 1 + (numLongs << 3);
+            }
+            final int mergedLen = mergePaletteIds(this.paletteRuntimeIds, baseLen, presetValues, globalMap, scratch.mergedIds, null, false);
+            return computeMergedWireSize(scratch.mergedIds, mergedLen, globalBits);
+        }
+        final int currentVersion = ov.version.get();
+        final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
+        if (distinctLen == 1) {
+            final BlockState single = this.stateById.apply(scratch.distinctIds[0]);
+            if (single == Blocks.AIR.defaultBlockState()) {
+                return 1 + varIntSize(scratch.distinctIds[0]);
+            }
+        }
+        if (distinctLen > 256) {
+            final int entriesPerLong = 64 / globalBits;
+            final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+            return 1 + (numLongs << 3);
+        }
+        final int mergedLen = mergePaletteIds(scratch.distinctIds, distinctLen, presetValues, globalMap, scratch.mergedIds, null, false);
+        return computeMergedWireSize(scratch.mergedIds, mergedLen, globalBits);
+    }
+
+    @Override
+    public boolean writeVanillaWithPresets(
+        final FriendlyByteBuf buffer,
+        final IdMap<BlockState> globalMap,
+        final io.papermc.paper.antixray.@Nullable ChunkPacketInfo<BlockState> chunkPacketInfo,
+        final int chunkSectionIndex,
+        final BlockState @Nullable [] presetValues
+    ) {
+        if (chunkPacketInfo == null && (presetValues == null || presetValues.length == 0)) {
+            writeVanilla(buffer, globalMap);
+            return true;
+        }
+        final int globalBits = resolveGlobalPaletteBits(globalMap);
+        final DirtyOverlay ov = this.dirtyOverlay;
+        final WireScratch scratch = WIRE_SCRATCH.get();
+        final boolean needPalette = chunkPacketInfo != null;
+        if (ov == null || ov.count == 0) {
+            writeCleanWireWithPresets(buffer, globalMap, globalBits, chunkPacketInfo, chunkSectionIndex, presetValues, scratch, needPalette);
+            return true;
+        }
+        final int currentVersion = ov.version.get();
+        final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
+        final int[] voxels = scratch.ordinals;
+        if (distinctLen == 1) {
+            final int singleId = scratch.distinctIds[0];
+            final BlockState singleState = this.stateById.apply(singleId);
+            if (presetValues == null || presetValues.length == 0 || singleState == Blocks.AIR.defaultBlockState()) {
+                buffer.writeByte(0);
+                buffer.writeVarInt(singleId);
+                if (chunkPacketInfo != null) {
+                    chunkPacketInfo.setBits(chunkSectionIndex, 0);
+                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+                }
+                return true;
+            }
+        }
+        if (distinctLen <= 256) {
+            final int mergedLen = mergePaletteIds(
+                scratch.distinctIds,
+                distinctLen,
+                presetValues,
+                globalMap,
+                scratch.mergedIds,
+                needPalette ? scratch.mergedStates : null,
+                false
+            );
+            if (mergedLen == 1) {
+                buffer.writeByte(0);
+                buffer.writeVarInt(scratch.mergedIds[0]);
+                if (chunkPacketInfo != null) {
+                    chunkPacketInfo.setBits(chunkSectionIndex, 0);
+                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+                }
+                return true;
+            }
+            if (mergedLen <= 256) {
+                final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(mergedLen - 1));
+                buffer.writeByte(bits);
+                buffer.writeVarInt(mergedLen);
+                for (int i = 0; i < mergedLen; i++) {
+                    buffer.writeVarInt(scratch.mergedIds[i]);
+                }
+                if (chunkPacketInfo != null) {
+                    final BlockState[] statesCopy = Arrays.copyOf(scratch.mergedStates, mergedLen);
+                    chunkPacketInfo.setBits(chunkSectionIndex, bits);
+                    chunkPacketInfo.setPalette(chunkSectionIndex, new ColdAntiXrayPalette(statesCopy));
+                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+                }
+                final int entriesPerLong = 64 / bits;
+                final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                if (distinctLen == 1) {
+                    for (int w = 0; w < numLongs; w++) {
+                        buffer.writeLong(0L);
+                    }
+                } else {
+                    int idx = 0;
+                    for (int w = 0; w < numLongs; w++) {
+                        long word = 0L;
+                        int shift = 0;
+                        for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                            word |= ((long) scratch.lookupOrdinal(voxels[idx])) << shift;
+                            shift += bits;
+                        }
+                        buffer.writeLong(word);
+                    }
+                }
+                return true;
+            }
+        }
+        buffer.writeByte(globalBits);
+        if (chunkPacketInfo != null) {
+            chunkPacketInfo.setBits(chunkSectionIndex, globalBits);
+            chunkPacketInfo.setPalette(chunkSectionIndex, resolveGlobalBlockPalette(globalMap));
+            chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+            chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+        }
+        final int entriesPerLong = 64 / globalBits;
+        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+        int idx = 0;
+        for (int w = 0; w < numLongs; w++) {
+            long word = 0L;
+            int shift = 0;
+            for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                word |= ((long) (voxels[idx] & STATE_ID_MASK)) << shift;
+                shift += globalBits;
+            }
+            buffer.writeLong(word);
+        }
+        return true;
+    }
+
+    private void writeCleanWireWithPresets(
+        final FriendlyByteBuf buffer,
+        final IdMap<BlockState> globalMap,
+        final int globalBits,
+        final io.papermc.paper.antixray.@Nullable ChunkPacketInfo<BlockState> chunkPacketInfo,
+        final int chunkSectionIndex,
+        final BlockState @Nullable [] presetValues,
+        final WireScratch scratch,
+        final boolean needPalette
+    ) {
+        final int palLen = this.paletteRuntimeIds.length;
+        if (palLen == 1 && (presetValues == null || presetValues.length == 0 || this.palette[0] == Blocks.AIR.defaultBlockState())) {
+            buffer.writeByte(0);
+            buffer.writeVarInt(this.paletteRuntimeIds[0]);
+            if (chunkPacketInfo != null) {
+                chunkPacketInfo.setBits(chunkSectionIndex, 0);
+                chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+            }
+            return;
+        }
+        if (palLen <= 256) {
+            final int mergedLen = mergePaletteIds(
+                this.paletteRuntimeIds,
+                palLen,
+                presetValues,
+                globalMap,
+                scratch.mergedIds,
+                needPalette ? scratch.mergedStates : null,
+                true
+            );
+            if (mergedLen == 1) {
+                buffer.writeByte(0);
+                buffer.writeVarInt(scratch.mergedIds[0]);
+                if (chunkPacketInfo != null) {
+                    chunkPacketInfo.setBits(chunkSectionIndex, 0);
+                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+                }
+                return;
+            }
+            if (mergedLen <= 256) {
+                final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(mergedLen - 1));
+                buffer.writeByte(bits);
+                buffer.writeVarInt(mergedLen);
+                for (int i = 0; i < mergedLen; i++) {
+                    buffer.writeVarInt(scratch.mergedIds[i]);
+                }
+                if (chunkPacketInfo != null) {
+                    final BlockState[] statesCopy = Arrays.copyOf(scratch.mergedStates, mergedLen);
+                    chunkPacketInfo.setBits(chunkSectionIndex, bits);
+                    chunkPacketInfo.setPalette(chunkSectionIndex, new ColdAntiXrayPalette(statesCopy));
+                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+                }
+                final int entriesPerLong = 64 / bits;
+                final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                if (palLen == 1) {
+                    for (int w = 0; w < numLongs; w++) {
+                        buffer.writeLong(0L);
+                    }
+                    return;
+                }
+                if ((this.blockMode & 3) == BLOCK_MODE_FLAT_BITPACK) {
+                    int idx = 0;
+                    for (int w = 0; w < numLongs; w++) {
+                        long word = 0L;
+                        int shift = 0;
+                        for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                            final int ord = readFlatOrdinal(idx);
+                            word |= ((long) (ord < palLen ? ord : 0)) << shift;
+                            shift += bits;
+                        }
+                        buffer.writeLong(word);
+                    }
+                    return;
+                }
+                scratch.invalidateDirtyCache();
+                materializeOrdinals(scratch.ordinals, scratch);
+                final int[] ordinals = scratch.ordinals;
+                int idx = 0;
+                for (int w = 0; w < numLongs; w++) {
+                    long word = 0L;
+                    int shift = 0;
+                    for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                        word |= ((long) ordinals[idx]) << shift;
+                        shift += bits;
+                    }
+                    buffer.writeLong(word);
+                }
+                return;
+            }
+        }
+        buffer.writeByte(globalBits);
+        if (chunkPacketInfo != null) {
+            chunkPacketInfo.setBits(chunkSectionIndex, globalBits);
+            chunkPacketInfo.setPalette(chunkSectionIndex, resolveGlobalBlockPalette(globalMap));
+            chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+            chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+        }
+        final int entriesPerLong = 64 / globalBits;
+        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+        if ((this.blockMode & 3) == BLOCK_MODE_FLAT_BITPACK) {
+            int idx = 0;
+            for (int w = 0; w < numLongs; w++) {
+                long word = 0L;
+                int shift = 0;
+                for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                    final int ord = readFlatOrdinal(idx);
+                    final int stateId = this.paletteRuntimeIds[ord < palLen ? ord : 0];
+                    word |= ((long) (stateId & STATE_ID_MASK)) << shift;
+                    shift += globalBits;
+                }
+                buffer.writeLong(word);
+            }
+            return;
+        }
+        scratch.invalidateDirtyCache();
+        materializeOrdinals(scratch.ordinals, scratch);
+        final int[] ordinals = scratch.ordinals;
+        int idx = 0;
+        for (int w = 0; w < numLongs; w++) {
+            long word = 0L;
+            int shift = 0;
+            for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                final int ord = ordinals[idx];
+                final int stateId = this.paletteRuntimeIds[ord < palLen ? ord : 0];
+                word |= ((long) (stateId & STATE_ID_MASK)) << shift;
+                shift += globalBits;
+            }
+            buffer.writeLong(word);
+        }
+    }
+
+    private int mergePaletteIds(
+        final int[] baseIds,
+        final int baseLen,
+        final BlockState @Nullable [] presetValues,
+        final IdMap<BlockState> globalMap,
+        final int[] outIds,
+        final BlockState @Nullable [] outStates,
+        final boolean useCleanPaletteStates
+    ) {
+        int len = baseLen;
+        System.arraycopy(baseIds, 0, outIds, 0, baseLen);
+        if (outStates != null) {
+            if (useCleanPaletteStates) {
+                System.arraycopy(this.palette, 0, outStates, 0, baseLen);
+            } else {
+                for (int i = 0; i < baseLen; i++) {
+                    final BlockState st = this.stateById.apply(baseIds[i]);
+                    outStates[i] = st != null ? st : this.palette[0];
+                }
+            }
+        }
+        if (presetValues == null || presetValues.length == 0) {
+            return len;
+        }
+        for (final BlockState preset : presetValues) {
+            if (preset == null) {
+                continue;
+            }
+            final int presetId = globalMap.getId(preset);
+            if (presetId < 0) {
+                continue;
+            }
+            boolean exists = false;
+            for (int i = 0; i < len; i++) {
+                if (outIds[i] == presetId) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                if (len >= 256) {
+                    return 257;
+                }
+                outIds[len] = presetId;
+                if (outStates != null) {
+                    outStates[len] = preset;
+                }
+                len++;
+            }
+        }
+        return len;
+    }
+
+    private static int computeMergedWireSize(final int[] mergedIds, final int mergedLen, final int globalBits) {
+        if (mergedLen == 1) {
+            return 1 + varIntSize(mergedIds[0]);
+        }
+        if (mergedLen <= 256) {
+            final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(mergedLen - 1));
+            final int entriesPerLong = 64 / bits;
+            final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+            int size = 1 + varIntSize(mergedLen);
+            for (int i = 0; i < mergedLen; i++) {
+                size += varIntSize(mergedIds[i]);
+            }
+            return size + (numLongs << 3);
+        }
+        final int entriesPerLong = 64 / globalBits;
+        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+        return 1 + (numLongs << 3);
+    }
+
+    @Override
     public void writeVanilla(final FriendlyByteBuf buffer, final IdMap<BlockState> globalMap) {
         final int globalBits = resolveGlobalPaletteBits(globalMap);
         final DirtyOverlay ov = this.dirtyOverlay;
@@ -1481,7 +1912,17 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
 
     @Override
     public boolean shouldPromoteOnHotRead() {
-        return this.hotReadPromoteReady;
+        return !this.outerRingReadOnly && this.hotReadPromoteReady;
+    }
+
+    @Override
+    public void setOuterRingReadOnly(final boolean outerRingReadOnly) {
+        this.outerRingReadOnly = outerRingReadOnly;
+    }
+
+    @Override
+    public boolean isOuterRingReadOnly() {
+        return this.outerRingReadOnly;
     }
 
     @Override
@@ -1508,8 +1949,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             this.hotPromoteDirtyThreshold,
             this.stateById,
             this.idByState,
-            this.worldId,
-            false
+            this.worldId
         );
         final DirtyOverlay ov = this.dirtyOverlay;
         if (ov != null && ov.count > 0) {
@@ -1521,7 +1961,13 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
 
     @Override
     public void releaseSnapshotLease() {
-        final Cleaner.Cleanable lease = this.sliceView.slabLease;
+        final Cleaner.Cleanable lease;
+        synchronized (this.gatherPinEvacLock) {
+            if (!this.leaseReleased.compareAndSet(false, true)) {
+                return;
+            }
+            lease = this.sliceView.slabLease;
+        }
         if (lease != null) {
             lease.clean();
         }
@@ -1541,7 +1987,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             return 0;
         }
         final int readThresh = this.hotPromoteReadThreshold;
-        if (readThresh > 0 && !this.hotReadPromoteReady) {
+        if (readThresh > 0 && !this.outerRingReadOnly && !this.hotReadPromoteReady) {
             final int hits = ++this.deltaRoaringReadHits;
             if (hits >= readThresh) {
                 this.hotReadPromoteReady = true;

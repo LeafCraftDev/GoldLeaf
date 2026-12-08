@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.storage;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge;
 import java.lang.ref.Cleaner;
 import java.lang.ref.WeakReference;
@@ -436,6 +437,7 @@ public final class GoldLeafActivePinnedArena {
             trimPooledSlabs(allocBytes);
         }
         long nativeHandle = 0L;
+        NativeOffHeapAllocator.NativeBlock nativeBlock = null;
         ByteBuffer directBuf = null;
         if (deviceIndex >= 0 && GoldLeafOpenClBridge.isAvailable() && tryReservePinnedBudget(allocBytes)) {
             final GoldLeafOpenClBridge.PinnedHostSlab pinned = GoldLeafOpenClBridge.allocPinnedSlab(deviceIndex, allocBytes);
@@ -447,11 +449,12 @@ public final class GoldLeafActivePinnedArena {
             }
         }
         if (directBuf == null) {
-            directBuf = ByteBuffer.allocateDirect(allocBytes).order(ByteOrder.LITTLE_ENDIAN);
+            nativeBlock = NativeOffHeapAllocator.allocateZeroed(allocBytes, 4096L, true);
+            directBuf = nativeBlock.asByteBuffer();
         }
         this.liveOffHeapBytes.addAndGet(allocBytes);
         this.totalSlabsAllocated.incrementAndGet();
-        return new ActiveSlab(this, deviceIndex, directBuf, nativeHandle);
+        return new ActiveSlab(this, deviceIndex, directBuf, nativeHandle, nativeBlock);
     }
 
     private boolean tryReservePinnedBudget(final int bytes) {
@@ -474,16 +477,36 @@ public final class GoldLeafActivePinnedArena {
         final ConcurrentLinkedDeque<ActiveSlab> freePool = this.freeSlabsByDevice.computeIfAbsent(
             slab.deviceIndex(), ignored -> new ConcurrentLinkedDeque<>()
         );
-        if (slab.capacity() == this.defaultSlabBytes
-            && freePool.size() < this.maxPooledSlabsPerDevice
-            && this.liveOffHeapBytes.get() <= effectiveMaxTotalOffHeapBytes()) {
-            slab.markPooled(System.nanoTime());
+        if (slab.capacity() == this.defaultSlabBytes && this.maxPooledSlabsPerDevice > 0) {
+            final long nowNanos = System.nanoTime();
+            slab.markPooled(nowNanos);
             this.pooledOffHeapBytes.addAndGet(slab.capacity());
             if (slab.isPinned()) {
                 this.pooledPinnedBytes.addAndGet(slab.capacity());
             }
             this.totalSlabsRecycled.incrementAndGet();
-            freePool.offerFirst(slab);
+            // FIFO enqueue: newly emptied slabs stay mapped while oldest idle slabs recycle/evict first.
+            freePool.offerLast(slab);
+            while (freePool.size() > this.maxPooledSlabsPerDevice
+                || this.liveOffHeapBytes.get() > effectiveMaxTotalOffHeapBytes()) {
+                final ActiveSlab oldest = freePool.pollFirst();
+                if (oldest == null) {
+                    break;
+                }
+                if (oldest == slab && freePool.isEmpty() && this.liveOffHeapBytes.get() <= effectiveMaxTotalOffHeapBytes()) {
+                    freePool.offerLast(oldest);
+                    break;
+                }
+                if (!oldest.tryClaimPooledForDestroy()) {
+                    continue;
+                }
+                this.pooledOffHeapBytes.addAndGet(-oldest.capacity());
+                if (oldest.isPinned()) {
+                    this.pooledPinnedBytes.addAndGet(-oldest.capacity());
+                }
+                oldest.finishDestroyFromClaimed();
+                this.totalIdleSlabsEvicted.incrementAndGet();
+            }
             return;
         }
         slab.destroyNativeNow();
@@ -507,6 +530,7 @@ public final class GoldLeafActivePinnedArena {
         private final int deviceIndex;
         private final ByteBuffer buffer;
         private final long nativeHandle;
+        private final NativeOffHeapAllocator.@Nullable NativeBlock nativeBlock;
         private final int capacity;
         private int bumpCursor;
         private static final int STATE_ACTIVE = 0;
@@ -529,12 +553,14 @@ public final class GoldLeafActivePinnedArena {
             final GoldLeafActivePinnedArena ownerArena,
             final int deviceIndex,
             final ByteBuffer buffer,
-            final long nativeHandle
+            final long nativeHandle,
+            final NativeOffHeapAllocator.@Nullable NativeBlock nativeBlock
         ) {
             this.ownerArena = Objects.requireNonNull(ownerArena, "ownerArena");
             this.deviceIndex = deviceIndex;
             this.buffer = Objects.requireNonNull(buffer, "buffer");
             this.nativeHandle = nativeHandle;
+            this.nativeBlock = nativeBlock;
             this.capacity = buffer.capacity();
         }
 
@@ -622,27 +648,25 @@ public final class GoldLeafActivePinnedArena {
          * Guarantees the slab is never recycled or unmapped while any reader can still reach {@code owner}.
          */
         public Cleaner.Cleanable retain(final Object owner) {
-            return retainSlice(owner, 0, null);
+            return retainSlice(owner, 0);
         }
 
         /**
          * Retains a safe-memory-reclamation lease on this slab tied to {@code leaseOwner}'s
-         * reachability, accounting for {@code sliceBytes} of live payload occupancy and optionally
-         * registering {@code evacuableBacking} for lock-free sparse-slab defragmentation.
+         * reachability, accounting for {@code sliceBytes} of live payload occupancy. Callers that
+         * participate in sparse-slab defragmentation must invoke
+         * {@link #registerEvacuableBacking(GoldLeafOffHeapModeABlockSectionBacking)} strictly after
+         * construction or {@code sliceView} publication completes ({@code S-002}).
          */
         public Cleaner.Cleanable retainSlice(
             final Object leaseOwner,
-            final int sliceBytes,
-            final @Nullable GoldLeafOffHeapModeABlockSectionBacking evacuableBacking
+            final int sliceBytes
         ) {
             Objects.requireNonNull(leaseOwner, "leaseOwner");
             final int trackedBytes = Math.max(0, sliceBytes);
             this.liveRefs.incrementAndGet();
             if (trackedBytes > 0) {
                 this.liveSliceBytes.addAndGet(trackedBytes);
-            }
-            if (evacuableBacking != null) {
-                registerEvacuableBacking(evacuableBacking);
             }
             final ActiveSlab slabRef = this;
             final AtomicBoolean released = new AtomicBoolean(false);
@@ -657,7 +681,7 @@ public final class GoldLeafActivePinnedArena {
         }
 
         @SuppressWarnings("unchecked")
-        private void registerEvacuableBacking(final GoldLeafOffHeapModeABlockSectionBacking backing) {
+        void registerEvacuableBacking(final GoldLeafOffHeapModeABlockSectionBacking backing) {
             synchronized (this.evacRefsLock) {
                 if (this.evacRefs == null) {
                     this.evacRefs = new WeakReference[16];
@@ -678,7 +702,7 @@ public final class GoldLeafActivePinnedArena {
                 for (int i = 0; i < this.evacRefCount; i++) {
                     final WeakReference<GoldLeafOffHeapModeABlockSectionBacking> ref = this.evacRefs[i];
                     final GoldLeafOffHeapModeABlockSectionBacking b = ref != null ? ref.get() : null;
-                    if (b != null && b.activeSlab() == this) {
+                    if (b != null && !b.isLeaseReleased() && b.activeSlab() == this) {
                         live.add(b);
                         this.evacRefs[writeIdx++] = ref;
                     }
@@ -842,6 +866,9 @@ public final class GoldLeafActivePinnedArena {
             if (this.nativeHandle != 0L) {
                 GoldLeafOpenClBridge.releasePinnedSlab(this.nativeHandle);
                 this.ownerArena.livePinnedBytes.addAndGet(-this.capacity);
+            }
+            if (this.nativeBlock != null) {
+                this.nativeBlock.freeNow();
             }
         }
 

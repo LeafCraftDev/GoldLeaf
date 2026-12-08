@@ -513,4 +513,48 @@ class GoldLeafNativeBridgeTest {
             GoldLeafConfig.get().nativeAccel.lcaCodec = true;
         }
     }
+
+    @Test
+    void testFallbackCacheRejectsPoisonedDigestAndEnforcesOwnerOnlyPermissions() throws Exception {
+        final java.nio.file.Path tempRoot = java.nio.file.Files.createTempDirectory("goldleaf-cache-sec-");
+        try {
+            final java.nio.file.Path cacheRoot = tempRoot.resolve("private-cache");
+            final byte[] authentic = "GOLDLEAF-AUTHENTIC-NATIVE-BINARY-PAYLOAD-V1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            final byte[] poisoned = "GOLDLEAF-POISONED!-NATIVE-BINARY-PAYLOAD-V1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(authentic.length, poisoned.length, "Poisoned payload must match exact byte length");
+
+            final java.nio.file.Path extracted = NativeLibraryFallbackCompiler.extractToPrivateCache(cacheRoot, authentic, "libmock.so");
+            assertArrayEquals(authentic, java.nio.file.Files.readAllBytes(extracted));
+            if (java.nio.file.FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+                final var perms = java.nio.file.Files.getPosixFilePermissions(extracted);
+                assertFalse(perms.contains(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE));
+                assertFalse(perms.contains(java.nio.file.attribute.PosixFilePermission.OTHERS_WRITE));
+            }
+
+            // Overwrite cached library with same-length poisoned bytes -> extractor must detect SHA-256 mismatch and restore authentic bytes
+            java.nio.file.Files.write(extracted, poisoned);
+            final java.nio.file.Path revalidated = NativeLibraryFallbackCompiler.extractToPrivateCache(cacheRoot, authentic, "libmock.so");
+            assertArrayEquals(authentic, java.nio.file.Files.readAllBytes(revalidated),
+                "Same-length poisoned cached library must be rejected by SHA-256 verification (CWE-377/426)");
+
+            // Symlink at cache root must be refused fail-closed and redirected to a safe private directory
+            final java.nio.file.Path realTarget = tempRoot.resolve("real-target");
+            java.nio.file.Files.createDirectories(realTarget);
+            final java.nio.file.Path symlinkRoot = tempRoot.resolve("symlink-cache");
+            java.nio.file.Files.createSymbolicLink(symlinkRoot, realTarget);
+            final java.nio.file.Path safeFallback = NativeLibraryFallbackCompiler.extractToPrivateCache(symlinkRoot, authentic, "libmock.so");
+            assertFalse(safeFallback.startsWith(symlinkRoot), "Symlink cache root must be refused fail-closed");
+            assertArrayEquals(authentic, java.nio.file.Files.readAllBytes(safeFallback));
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (final java.io.IOException ignored) {
+                        // cleanup
+                    }
+                });
+            }
+        }
+    }
 }

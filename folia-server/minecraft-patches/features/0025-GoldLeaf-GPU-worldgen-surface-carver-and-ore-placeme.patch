@@ -1014,7 +1014,7 @@ index 6e9967afbd0d83f3ef46cd7b3a3b5dd779a0d680..92eeca714cdd6003c410d622cf261444
      public void setRawData(final ChunkAccess chunk, final Heightmap.Types type, final long[] data) {
          long[] rawData = this.data.getRaw();
 diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
-index 08217bcc5..8e9bf5352 100644
+index 08217bcc564ab1b9d03685d51aafdf8b7b7614aa..8e9bf535209c8f54e9a66d1eb4fc97bb3b602c18 100644
 --- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 +++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
 @@ -69,6 +69,10 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {

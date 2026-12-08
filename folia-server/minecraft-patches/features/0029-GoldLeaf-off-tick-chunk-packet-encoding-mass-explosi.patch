@@ -224,7 +224,7 @@ index 0d2ea2ad992dec40b2ccd4bad4b8f918a697593d..59939f39ad37d32202a3b8bb782833b6
              // try to pull sending chunks
              final long maxSends = Math.max(0L, Math.min(MAX_RATE, Math.min(this.sendQueue.size(), Integer.MAX_VALUE))); // note: no logic to track concurrent sends
 diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
-index 280277bed1d272c5d7cd3b0beb386af1ac27d846..9ea5da7e4ea2fa6d2d1aa968396c532e7990867b 100644
+index 280277bed1d272c5d7cd3b0beb386af1ac27d846..1ff4d0355e21407ceefe03e8acf8b4f443c9b8e7 100644
 --- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
 +++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
 @@ -469,10 +469,15 @@ public final class StarLightInterface {
@@ -299,7 +299,7 @@ index 280277bed1d272c5d7cd3b0beb386af1ac27d846..9ea5da7e4ea2fa6d2d1aa968396c532e
          for (int dz = -1; dz <= 1; dz++) {
              for (int dx = -1; dx <= 1; dx++) {
                  if (dx == 0 && dz == 0) {
-@@ -491,17 +541,85 @@ public final class StarLightInterface {
+@@ -491,14 +541,82 @@ public final class StarLightInterface {
                  }
                  final net.minecraft.world.level.chunk.LightChunk neighbor =
                      this.lightAccess.getChunkForLighting(chunkX + dx, chunkZ + dz);
@@ -382,9 +382,6 @@ index 280277bed1d272c5d7cd3b0beb386af1ac27d846..9ea5da7e4ea2fa6d2d1aa968396c532e
          return true;
      }
  
-     public void lightChunk(final ChunkAccess chunk, final Boolean[] emptySections) {
-         final io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight precomputed =
-             this.hasSkyLight ? io.papermc.paper.spi.PaperWorldgenSpi.tryComputeChunkLight(chunk, emptySections, true) : null;
 diff --git a/io/papermc/paper/threadedregions/RegionizedTaskQueue.java b/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
 index d94743af5274437d382e18c460efa01e0e2d8f26..daccb8bc40e0134caf6ba181c624642eaf064941 100644
 --- a/io/papermc/paper/threadedregions/RegionizedTaskQueue.java
@@ -543,7 +540,7 @@ index b1d6631c77070319a3e900d2c9a1c126d4068f93..0f5336e5a9e2b3825dcf2e8920b0f282
                      worldData.getChunkCount()
                  );
 diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
-index 23b49ee61c95884aad9d1457add050513d433bf4..a327ce27a5b61b947b3cfe8a8e1fb385aafb4349 100644
+index 23b49ee61c95884aad9d1457add050513d433bf4..f7ad52234ad225ed30714e010e35a070009c3204 100644
 --- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 +++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
 @@ -39,7 +39,7 @@ public class ClientboundLevelChunkPacketData {

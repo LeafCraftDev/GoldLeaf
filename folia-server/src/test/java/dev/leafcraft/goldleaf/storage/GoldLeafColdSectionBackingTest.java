@@ -550,6 +550,7 @@ class GoldLeafColdSectionBackingTest {
 
         final var prev = ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.get();
         final java.util.concurrent.atomic.AtomicInteger loadedCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger promotedCalls = new java.util.concurrent.atomic.AtomicInteger();
         try {
             ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.register(new ca.spottedleaf.moonrise.spi.SectionLifecycleSpi() {
                 @Override
@@ -573,13 +574,50 @@ class GoldLeafColdSectionBackingTest {
                 ) {
                     loadedCalls.incrementAndGet();
                 }
+
+                @Override
+                public void onChunkPromotedToTicking(
+                    final net.minecraft.server.level.ServerLevel world,
+                    final net.minecraft.world.level.chunk.LevelChunk chunk
+                ) {
+                    promotedCalls.incrementAndGet();
+                }
             });
             // Null world or chunk must be ignored safely
             ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.notifyLoadedChunkFull(null, null);
+            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.notifyChunkPromotedToTicking(null, null);
             assertEquals(0, loadedCalls.get());
+            assertEquals(0, promotedCalls.get());
         } finally {
             ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.register(prev);
         }
+
+        // Verify outerRingReadOnly toggle on heap Mode A and legacy LcaSectionBacking cold backings
+        final int[] voxels = new int[4096];
+        final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+        final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i % 16 == 0) ? stoneId : airId;
+        }
+        final GoldLeafModeABlockSectionBacking modeA = GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(
+            voxels, "minecraft:overworld", Block::stateById, Block::getId
+        );
+        assertNotNull(modeA);
+        assertFalse(modeA.isOuterRingReadOnly());
+        modeA.setOuterRingReadOnly(true);
+        assertTrue(modeA.isOuterRingReadOnly());
+        assertFalse(modeA.shouldPromoteOnHotRead());
+        modeA.setOuterRingReadOnly(false);
+        assertFalse(modeA.isOuterRingReadOnly());
+
+        final GoldLeafBlockSectionBacking legacyCold =
+            GoldLeafSectionLifecycleManager.encodeVoxelsToColdBacking(voxels, "minecraft:overworld");
+        assertFalse(legacyCold.isOuterRingReadOnly());
+        legacyCold.setOuterRingReadOnly(true);
+        assertTrue(legacyCold.isOuterRingReadOnly());
+        assertFalse(legacyCold.shouldPromoteOnHotRead());
+        legacyCold.setOuterRingReadOnly(false);
+        assertFalse(legacyCold.isOuterRingReadOnly());
     }
 
     @Test
@@ -1153,5 +1191,253 @@ class GoldLeafColdSectionBackingTest {
             original.paper$getDirectLoadAttachment(),
             "Clearing attachment on a copied tag must not clear the original tag"
         );
+    }
+
+    @Test
+    void offHeapModeAAntiXrayWriteMatchesSerializedSizePopulatesPacketInfoAndAvoidsMaterialization() {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState dirt = Blocks.DIRT.defaultBlockState();
+        final BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        final BlockState diamondOre = Blocks.DIAMOND_ORE.defaultBlockState();
+        final BlockState ironOre = Blocks.IRON_ORE.defaultBlockState();
+        final BlockState deepslate = Blocks.DEEPSLATE.defaultBlockState();
+        final BlockState[] presets = new BlockState[]{stone, diamondOre, ironOre, deepslate};
+
+        final int slabBytes = 64 * 1024;
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, slabBytes * 4L, 2, slabBytes * 4L);
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.checkoutWriterSlab(-1, 16 * 1024);
+
+        final net.minecraft.world.level.chunk.LevelChunk mockChunk = org.mockito.Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
+        org.mockito.Mockito.when(mockChunk.getSectionsCount()).thenReturn(6);
+
+        try {
+            // Case 1: Clean mixed section (Delta-Roaring or Flat-Bitpack) with Anti-Xray presets
+            final int[] mixedVoxels = buildMixedSectionVoxels(air, stone, grass, Blocks.WATER.defaultBlockState(), Blocks.OAK_FENCE.defaultBlockState());
+            final GoldLeafOffHeapModeABlockSectionBacking cleanBacking = activateOffHeapSection(slab, mixedVoxels);
+            final PalettedContainer<BlockState> cleanContainer = new PalettedContainer<>(air, blockStrategy, presets);
+            cleanContainer.paper$attachColdBacking(cleanBacking, cleanBacking.uniformFallback());
+
+            verifyAntiXrayRoundTrip(cleanContainer, mockChunk, 0, presets, mixedVoxels, true);
+
+            // Case 2: Dirty section (mutated sparse overlay) with Anti-Xray presets
+            final int[] dirtyExpected = mixedVoxels.clone();
+            cleanContainer.set(3, 7, 5, dirt);
+            dirtyExpected[(7 << 8) | (5 << 4) | 3] = Block.getId(dirt);
+            verifyAntiXrayRoundTrip(cleanContainer, mockChunk, 1, presets, dirtyExpected, true);
+
+            // Case 3: High-entropy Flat-Bitpack section (forces BLOCK_MODE_FLAT_BITPACK) with Anti-Xray presets
+            final BlockState[] flatPalette = {
+                air, stone, dirt, grass, Blocks.COBBLESTONE.defaultBlockState(),
+                Blocks.OAK_PLANKS.defaultBlockState(), Blocks.GRANITE.defaultBlockState(),
+                Blocks.DIORITE.defaultBlockState(), Blocks.ANDESITE.defaultBlockState(),
+                Blocks.GRAVEL.defaultBlockState()
+            };
+            final int[] flatVoxels = new int[4096];
+            final java.util.Random rng = new java.util.Random(42L);
+            for (int i = 0; i < 4096; i++) {
+                flatVoxels[i] = Block.getId(flatPalette[rng.nextInt(flatPalette.length)]);
+            }
+            final GoldLeafOffHeapModeABlockSectionBacking flatBacking = activateOffHeapSection(slab, flatVoxels);
+            final PalettedContainer<BlockState> flatContainer = new PalettedContainer<>(air, blockStrategy, presets);
+            flatContainer.paper$attachColdBacking(flatBacking, flatBacking.uniformFallback());
+            verifyAntiXrayRoundTrip(flatContainer, mockChunk, 2, presets, flatVoxels, true);
+
+            // Case 4: Dirty-to-uniform non-air (all STONE after 1 edit) -> presets MUST be embedded so Anti-Xray obfuscates it
+            final int[] nearlyAllStone = new int[4096];
+            java.util.Arrays.fill(nearlyAllStone, Block.getId(stone));
+            nearlyAllStone[0] = Block.getId(dirt);
+            final GoldLeafOffHeapModeABlockSectionBacking uniformStoneBacking = activateOffHeapSection(slab, nearlyAllStone);
+            final PalettedContainer<BlockState> stoneContainer = new PalettedContainer<>(air, blockStrategy, presets);
+            stoneContainer.paper$attachColdBacking(uniformStoneBacking, uniformStoneBacking.uniformFallback());
+            stoneContainer.set(0, 0, 0, stone);
+            final int[] allStoneExpected = new int[4096];
+            java.util.Arrays.fill(allStoneExpected, Block.getId(stone));
+            verifyAntiXrayRoundTrip(stoneContainer, mockChunk, 3, presets, allStoneExpected, true);
+
+            // Case 5: Dirty-to-uniform AIR (all AIR after 1 edit) -> presets omitted (0-bit, not written to Anti-Xray)
+            final int[] nearlyAllAir = new int[4096];
+            java.util.Arrays.fill(nearlyAllAir, Block.getId(air));
+            nearlyAllAir[0] = Block.getId(stone);
+            final GoldLeafOffHeapModeABlockSectionBacking uniformAirBacking = activateOffHeapSection(slab, nearlyAllAir);
+            final PalettedContainer<BlockState> airContainer = new PalettedContainer<>(air, blockStrategy, presets);
+            airContainer.paper$attachColdBacking(uniformAirBacking, uniformAirBacking.uniformFallback());
+            airContainer.set(0, 0, 0, air);
+            final int[] allAirExpected = new int[4096];
+            java.util.Arrays.fill(allAirExpected, Block.getId(air));
+            verifyAntiXrayRoundTrip(airContainer, mockChunk, 4, presets, allAirExpected, false);
+
+            // Case 6: Bypass player (chunkPacketInfo == null) on Anti-Xray world (presetValues != null) must STILL match getSerializedSize()
+            final int bypassSize = cleanContainer.getSerializedSize();
+            final FriendlyByteBuf bypassBuf = new FriendlyByteBuf(Unpooled.buffer(bypassSize));
+            cleanContainer.write(bypassBuf, null, 0);
+            assertEquals(bypassSize, bypassBuf.writerIndex(), "Bypass-player write size must match getSerializedSize()");
+            final PalettedContainer<BlockState> decodedBypass = new PalettedContainer<>(air, blockStrategy, null);
+            decodedBypass.read(bypassBuf);
+            for (int i = 0; i < 4096; i++) {
+                assertEquals(dirtyExpected[i], Block.getId(decodedBypass.get(i)));
+            }
+        } finally {
+            slab.retire();
+            arena.evictIdlePooledSlabs(1L, System.nanoTime() + 1_000_000_000L);
+        }
+    }
+
+    @Test
+    void releaseColdBackingOnUnloadReleasesSlabLeaseDeterministicallyBlocksEvacuationAndUsesFifoPool() {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i % 5 == 0) ? Block.getId(stone) : Block.getId(air);
+        }
+
+        final int slabBytes = 64 * 1024;
+        // maxPooledSlabsPerDevice = 2 -> FIFO eviction when 3rd slab becomes empty
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, slabBytes * 8L, 2, slabBytes * 8L);
+        try {
+            final GoldLeafActivePinnedArena.ActiveSlab slab1 = arena.checkoutWriterSlab(-1, 8192);
+            final GoldLeafOffHeapModeABlockSectionBacking backing1 = activateOffHeapSection(slab1, voxels);
+            final PalettedContainer<BlockState> c1 = new PalettedContainer<>(air, blockStrategy, null);
+            c1.paper$attachColdBacking(backing1, backing1.uniformFallback());
+            slab1.retire();
+            assertEquals(1, slab1.liveRefCount());
+
+            // Deterministic unload release detaches backing, drops liveRefCount -> 0, and is idempotent
+            c1.paper$releaseColdBackingOnUnload();
+            c1.paper$releaseColdBackingOnUnload();
+            backing1.releaseSnapshotLease();
+            assertNull(c1.paper$getColdBacking());
+            assertEquals(0, slab1.liveRefCount());
+            assertEquals(1L, arena.totalSlabsRecycled());
+            assertTrue(backing1.isLeaseReleased());
+
+            // Post-release sparse evacuation must refuse released backings
+            final GoldLeafActivePinnedArena.ActiveSlab dest = arena.checkoutWriterSlab(-1, 8192);
+            assertFalse(backing1.tryEvacuateFromSlab(slab1, dest));
+            dest.retire();
+
+            // Fill 3 distinct slabs and release them to verify FIFO pool cap (max 2 pooled, 1 evicted)
+            final GoldLeafActivePinnedArena.ActiveSlab sA = arena.checkoutWriterSlab(-1, 8192);
+            final GoldLeafOffHeapModeABlockSectionBacking bA = activateOffHeapSection(sA, voxels);
+            sA.retire();
+            final GoldLeafActivePinnedArena.ActiveSlab sB = arena.checkoutWriterSlab(-1, 8192);
+            final GoldLeafOffHeapModeABlockSectionBacking bB = activateOffHeapSection(sB, voxels);
+            sB.retire();
+            final GoldLeafActivePinnedArena.ActiveSlab sC = arena.checkoutWriterSlab(-1, 8192);
+            final GoldLeafOffHeapModeABlockSectionBacking bC = activateOffHeapSection(sC, voxels);
+            sC.retire();
+
+            bA.releaseSnapshotLease();
+            bB.releaseSnapshotLease();
+            bC.releaseSnapshotLease();
+            assertEquals(0, sA.liveRefCount());
+            assertEquals(0, sB.liveRefCount());
+            assertEquals(0, sC.liveRefCount());
+            assertTrue(arena.pooledOffHeapBytes() <= slabBytes * 2L, "FIFO pool must stay bounded by maxPooledSlabsPerDevice");
+            assertTrue(arena.totalIdleSlabsEvicted() >= 1L, "Oldest idle slab must be evicted when FIFO pool exceeds cap");
+        } finally {
+            arena.evictIdlePooledSlabs(1L, System.nanoTime() + 1_000_000_000L);
+        }
+    }
+
+    private static GoldLeafOffHeapModeABlockSectionBacking activateOffHeapSection(
+        final GoldLeafActivePinnedArena.ActiveSlab slab,
+        final int[] voxels
+    ) {
+        final io.github.dailystruggle.anvil.LcaModeABlockSection encoded =
+            io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        assertNotNull(encoded);
+        final int payLen = encoded.payloadByteLength();
+        final byte[] wireFrame = encoded.toWireSectionFrameBytes();
+        final int payOff = wireFrame.length - payLen;
+        final int[] palIds = encoded.paletteRuntimeIds();
+        final BlockState[] palStates = new BlockState[palIds.length];
+        for (int i = 0; i < palIds.length; i++) {
+            palStates[i] = Block.stateById(palIds[i]);
+        }
+        final int off = slab.commitBytes(Math.max(1, payLen));
+        if (payLen > 0) {
+            slab.buffer().put(off, wireFrame, payOff, payLen);
+        }
+        final GoldLeafOffHeapModeABlockSectionBacking backing =
+            (encoded.blockMode() & 3) == GoldLeafOffHeapModeABlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                ? GoldLeafOffHeapModeABlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
+                    slab,
+                    slab.buffer(),
+                    off,
+                    payLen,
+                    encoded.flatBits(),
+                    palStates,
+                    palIds,
+                    "minecraft:overworld"
+                )
+                : GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                    slab,
+                    slab.buffer(),
+                    off,
+                    payLen,
+                    encoded.curveId(),
+                    encoded.blockMode(),
+                    encoded.octreeMask64(),
+                    palStates,
+                    palIds,
+                    "minecraft:overworld"
+                );
+        assertNotNull(backing);
+        return backing;
+    }
+
+    private static void verifyAntiXrayRoundTrip(
+        final PalettedContainer<BlockState> container,
+        final net.minecraft.world.level.chunk.LevelChunk mockChunk,
+        final int sectionIdx,
+        final BlockState[] presets,
+        final int[] expectedVoxelIds,
+        final boolean expectAntiXrayWritten
+    ) {
+        final long materializedBefore = GoldLeafOffHeapModeABlockSectionBacking.totalMaterializedCopiesForTest();
+        final int expectedSize = container.getSerializedSize();
+        final byte[] raw = new byte[expectedSize];
+        final io.papermc.paper.antixray.ChunkPacketInfo<BlockState> info =
+            new io.papermc.paper.antixray.ChunkPacketInfo<>(mockChunk);
+        info.setBuffer(raw);
+
+        final FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.wrappedBuffer(raw));
+        buf.writerIndex(0);
+        container.write(buf, info, sectionIdx);
+        assertEquals(expectedSize, buf.writerIndex(), "Anti-Xray write length must exactly match getSerializedSize()");
+        assertEquals(
+            materializedBefore,
+            GoldLeafOffHeapModeABlockSectionBacking.totalMaterializedCopiesForTest(),
+            "Anti-Xray cold write must not trigger ephemeral PalettedContainer materialization"
+        );
+        assertEquals(expectAntiXrayWritten, info.isWritten(sectionIdx));
+        if (expectAntiXrayWritten) {
+            assertTrue(info.getBits(sectionIdx) >= 4);
+            assertNotNull(info.getPalette(sectionIdx));
+            assertEquals(
+                "ColdAntiXrayPalette",
+                info.getPalette(sectionIdx).getClass().getSimpleName(),
+                "Anti-Xray cold write must use ColdAntiXrayPalette instead of materializing an ephemeral PalettedContainer"
+            );
+            assertTrue(info.getIndex(sectionIdx) > 0 && info.getIndex(sectionIdx) < expectedSize);
+            for (final BlockState preset : presets) {
+                final int id = info.getPalette(sectionIdx).idFor(
+                    preset,
+                    net.minecraft.world.level.chunk.PaletteResize.noResizeExpected()
+                );
+                assertTrue(id >= 0 && id < info.getPalette(sectionIdx).getSize());
+                assertEquals(preset, info.getPalette(sectionIdx).valueFor(id));
+            }
+        }
+
+        // Decode vanilla wire bytes back into a fresh PalettedContainer and verify all 4,096 voxels
+        final PalettedContainer<BlockState> decoded =
+            new PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy, null);
+        decoded.read(new FriendlyByteBuf(Unpooled.wrappedBuffer(raw)));
+        for (int i = 0; i < 4096; i++) {
+            assertEquals(expectedVoxelIds[i], Block.getId(decoded.get(i)), "Voxel mismatch at index " + i);
+        }
     }
 }

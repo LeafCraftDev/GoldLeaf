@@ -162,7 +162,10 @@ class GoldLeafCrowdOffloadTest {
             // Primary acquires section (0, 0) and replicates lease to peers via 0x13
             final var lease = primary.leaseTable().tryAcquireLease("minecraft:overworld", 0, 0, "shard-primary", 0L, 30_000L);
             assertNotNull(lease);
-            final byte[] leaseFrame = GoldLeafShardPeerTransport.encodeLeaseSync(lease);
+            final byte[] leaseFrame = GoldLeafShardPeerTransport.wrapPeerFrame(
+                GoldLeafShardPeerTransport.encodeLeaseSync(lease),
+                "crowd-secret"
+            );
             offloadEu.onInboundFrame("shard-primary", leaseFrame);
             offloadNa.onInboundFrame("shard-primary", leaseFrame);
 

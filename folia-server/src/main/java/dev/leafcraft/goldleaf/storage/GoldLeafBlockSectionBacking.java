@@ -272,10 +272,27 @@ public final class GoldLeafBlockSectionBacking implements ColdSectionBackingSpi<
         return this.backing.dirtyCount();
     }
 
+    private volatile boolean outerRingReadOnly;
+
     @Override
     public boolean shouldPromoteToHotMutable() {
         final int threshold = this.hotPromoteDirtyThreshold;
         return threshold > 0 && this.backing.dirtyCount() >= threshold;
+    }
+
+    @Override
+    public boolean shouldPromoteOnHotRead() {
+        return !this.outerRingReadOnly && false;
+    }
+
+    @Override
+    public void setOuterRingReadOnly(final boolean outerRingReadOnly) {
+        this.outerRingReadOnly = outerRingReadOnly;
+    }
+
+    @Override
+    public boolean isOuterRingReadOnly() {
+        return this.outerRingReadOnly;
     }
 
     @Override

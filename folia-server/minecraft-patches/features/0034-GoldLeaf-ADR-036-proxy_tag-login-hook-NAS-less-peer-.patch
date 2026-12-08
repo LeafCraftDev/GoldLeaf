@@ -121,7 +121,7 @@ index 77552a1deff259339d1e83cf646b6d8b1faa25d8..f5c610fa5b30176b92d56c311c74f8bb
                  this.markDead();
              }
 diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
-index eae5096f5ce28aa4bbe1cde689cb6de93fe53038..fc7960d3a51d6bde6c24708a9cee4455c68779f5 100644
+index eae5096f5ce28aa4bbe1cde689cb6de93fe53038..62add8938b1a4b803123574418d8c61068a06af4 100644
 --- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
 +++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
 @@ -68,6 +68,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
@@ -132,7 +132,16 @@ index eae5096f5ce28aa4bbe1cde689cb6de93fe53038..fc7960d3a51d6bde6c24708a9cee4455
      public java.util.@Nullable UUID requestedUuid; // Paper
      private final io.papermc.paper.connection.PaperPlayerLoginConnection paperLoginConnection; // Paper - Config API
  
-@@ -413,25 +414,76 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+@@ -367,6 +368,8 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+         } else {
+             if (asyncEvent.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+                 this.disconnect(io.papermc.paper.adventure.PaperAdventure.asVanilla(asyncEvent.kickMessage())); // Paper - Adventure
++            } else if (this.connection.isConnected()) {
++                this.server.getPlayerList().playerIo.prefetchPeerBackupIfMissing(uniqueId); // GoldLeaf - off-tick NAS-less 0x22 playerdata prefetch (S-005)
+             }
+         }
+         return gameprofile; // Paper - Add more fields to AsyncPlayerPreLoginEvent
+@@ -413,25 +416,76 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
  
              this.authenticatedProfile = com.destroystokyo.paper.proxy.VelocityProxy.createProfile(buf);
  
@@ -232,10 +241,10 @@ index c9217d494c7cafd455c2bb75de1c31f4067be05b..7714c3704961411a0720a23d2b95ed12
                                  Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
                                      level, structureManager, generator, mobCategory, level.random, pos
 diff --git a/net/minecraft/world/level/storage/PlayerDataStorage.java b/net/minecraft/world/level/storage/PlayerDataStorage.java
-index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..a683c2d10cecd4fa50e0ef8ae15a87ac512ffa32 100644
+index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..396279ba1319f023b5db3a23c8f9c87ead94db8c 100644
 --- a/net/minecraft/world/level/storage/PlayerDataStorage.java
 +++ b/net/minecraft/world/level/storage/PlayerDataStorage.java
-@@ -22,9 +22,28 @@ import org.slf4j.Logger;
+@@ -22,9 +22,86 @@ import org.slf4j.Logger;
  public class PlayerDataStorage {
      private static final Logger LOGGER = LogUtils.getLogger();
      private static volatile @org.jspecify.annotations.Nullable File sharedPlayerDirOverride;
@@ -250,7 +259,65 @@ index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..a683c2d10cecd4fa50e0ef8ae15a87ac
 +    public interface PeerBackupHook {
 +        void onPlayerDataSaved(java.util.UUID playerId, byte[] compressedNbt);
 +
++        default @org.jspecify.annotations.Nullable byte[] getCachedPeerBackup(final java.util.UUID playerId) {
++            return null;
++        }
++
 +        @org.jspecify.annotations.Nullable byte[] fetchPeerBackup(java.util.UUID playerId);
++    }
++
++    /**
++     * Off-tick pre-login peer playerdata hydration invoked from {@code ServerLoginPacketListenerImpl}'s
++     * virtual authenticator thread so Folia tick threads never block on UDP {@code 0x22} RPCs ({@code S-005}).
++     */
++    public void prefetchPeerBackupIfMissing(final java.util.UUID playerId) {
++        if (playerId == null || sharedPlayerDirOverride != null) {
++            return;
++        }
++        final PeerBackupHook backupHook = peerBackupHook;
++        if (backupHook == null) {
++            return;
++        }
++        final File dir = this.effectivePlayerDir();
++        if (new File(dir, playerId + ".dat").isFile() || new File(dir, playerId + ".dat_old").isFile()) {
++            return;
++        }
++        final byte[] peerBytes = backupHook.fetchPeerBackup(playerId);
++        if (peerBytes != null && peerBytes.length > 0) {
++            this.hydratePeerBackupBytes(playerId, playerId.toString(), peerBytes);
++        }
++    }
++
++    private Optional<CompoundTag> hydratePeerBackupBytes(
++        final java.util.UUID playerId,
++        final String playerName,
++        final byte[] peerBytes
++    ) {
++        Path tmpFile = null;
++        try {
++            final CompoundTag peerTag = NbtIo.readCompressed(
++                new java.io.ByteArrayInputStream(peerBytes),
++                NbtAccounter.defaultQuota()
++            );
++            final Path playerDirPath = this.effectivePlayerDir().toPath();
++            tmpFile = Files.createTempFile(playerDirPath, playerId + "-peer-", ".dat");
++            Files.write(tmpFile, peerBytes); // goldleaf-audit-ok: GL-PATCH-007 playerdata peer-backup disk I/O path
++            final Path realFile = playerDirPath.resolve(playerId + ".dat");
++            final Path oldFile = playerDirPath.resolve(playerId + ".dat_old");
++            Util.safeReplaceFile(realFile, tmpFile, oldFile);
++            tmpFile = null;
++            return Optional.of(peerTag);
++        } catch (final Exception ex) {
++            if (tmpFile != null) {
++                try {
++                    Files.deleteIfExists(tmpFile);
++                } catch (final Exception cleanupEx) {
++                    ex.addSuppressed(cleanupEx);
++                }
++            }
++            LOGGER.warn("Failed to hydrate peer playerdata backup for {}", playerName, ex);
++            return Optional.empty();
++        }
 +    }
 +
 +    public static void setPeerBackupHook(final @org.jspecify.annotations.Nullable PeerBackupHook hook) {
@@ -264,7 +331,7 @@ index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..a683c2d10cecd4fa50e0ef8ae15a87ac
      public static void setSharedPlayerDirOverride(final @org.jspecify.annotations.Nullable Path sharedDir) {
          if (sharedDir == null) {
              sharedPlayerDirOverride = null;
-@@ -62,6 +81,10 @@ public class PlayerDataStorage {
+@@ -62,6 +139,10 @@ public class PlayerDataStorage {
              Path realFile = playerDirPath.resolve(player.getStringUUID() + ".dat");
              Path oldFile = playerDirPath.resolve(player.getStringUUID() + ".dat_old");
              Util.safeReplaceFile(realFile, tmpFile, oldFile);
@@ -275,7 +342,7 @@ index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..a683c2d10cecd4fa50e0ef8ae15a87ac
          } catch (Exception ignored) {
              LOGGER.warn("Failed to save player data for {}", player.getPlainTextName(), ignored); // Paper - Print exception
          }
-@@ -116,7 +139,32 @@ public class PlayerDataStorage {
+@@ -116,7 +197,19 @@ public class PlayerDataStorage {
              this.backup(nameAndId, ".dat");
          }
  
@@ -284,23 +351,10 @@ index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..a683c2d10cecd4fa50e0ef8ae15a87ac
 +        if (resolved.isEmpty() && sharedPlayerDirOverride == null) {
 +            final PeerBackupHook backupHook = peerBackupHook;
 +            if (backupHook != null) {
-+                final byte[] peerBytes = backupHook.fetchPeerBackup(nameAndId.id());
++                // Non-blocking local replica lookup only on tick threads; network 0x22 prefetch runs off-tick in login (S-005).
++                final byte[] peerBytes = backupHook.getCachedPeerBackup(nameAndId.id());
 +                if (peerBytes != null && peerBytes.length > 0) {
-+                    try {
-+                        final CompoundTag peerTag = NbtIo.readCompressed(
-+                            new java.io.ByteArrayInputStream(peerBytes),
-+                            NbtAccounter.unlimitedHeap()
-+                        );
-+                        final Path playerDirPath = this.effectivePlayerDir().toPath();
-+                        final Path tmpFile = Files.createTempFile(playerDirPath, nameAndId.id() + "-peer-", ".dat");
-+                        Files.write(tmpFile, peerBytes); // goldleaf-audit-ok: GL-PATCH-007 playerdata load disk I/O path
-+                        final Path realFile = playerDirPath.resolve(nameAndId.id() + ".dat");
-+                        final Path oldFile = playerDirPath.resolve(nameAndId.id() + ".dat_old");
-+                        Util.safeReplaceFile(realFile, tmpFile, oldFile);
-+                        resolved = Optional.of(peerTag);
-+                    } catch (final Exception ex) {
-+                        LOGGER.warn("Failed to hydrate peer playerdata backup for {}", nameAndId.name(), ex);
-+                    }
++                    resolved = this.hydratePeerBackupBytes(nameAndId.id(), nameAndId.name(), peerBytes);
 +                }
 +            }
 +        }

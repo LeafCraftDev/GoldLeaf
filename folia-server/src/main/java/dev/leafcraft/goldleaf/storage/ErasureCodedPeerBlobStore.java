@@ -1,16 +1,23 @@
 package dev.leafcraft.goldleaf.storage;
 
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardPeerTransport;
 import dev.leafcraft.goldleaf.sharding.ShardPlacementPolicy;
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -26,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.zip.CRC32C;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +57,8 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
 
     public static final int FRAGMENT_MAGIC = 0x474C4543; // "GLEC"
     public static final byte FRAGMENT_VERSION = 1;
+    private static final int FRAGMENT_HEADER_BYTES = 32;
+    private static final int STRIPE_BYTES = 65_536;
     private static final int PUT_MAX_ATTEMPTS = 2;
     private static final long ASSEMBLY_STALE_TTL_MS = 60_000L;
 
@@ -131,7 +141,151 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         }
     }
 
-    private record FetchResult(boolean found, boolean error, @Nullable StoredFragment fragment) {
+    private record FragmentHeader(
+        int dataShards,
+        int parityShards,
+        int shardIndex,
+        long generation,
+        int originalLength,
+        int originalCrc32c,
+        int shardCrc32c,
+        int payloadLength
+    ) {
+    }
+
+    private interface FragmentSource {
+        int length();
+
+        void readRange(int offset, byte[] dest, int destOff, int len) throws IOException;
+    }
+
+    private static final class FileSliceFragmentSource implements FragmentSource {
+        private final FileChannel channel;
+        private final long baseOffset;
+        private final long availableBytes;
+        private final int totalLength;
+
+        FileSliceFragmentSource(
+            final FileChannel channel,
+            final long baseOffset,
+            final long availableBytes,
+            final int totalLength
+        ) {
+            this.channel = channel;
+            this.baseOffset = baseOffset;
+            this.availableBytes = Math.max(0L, availableBytes);
+            this.totalLength = totalLength;
+        }
+
+        @Override
+        public int length() {
+            return this.totalLength;
+        }
+
+        @Override
+        public void readRange(final int offset, final byte[] dest, final int destOff, final int len) throws IOException {
+            if (len <= 0) {
+                return;
+            }
+            final long availFromOffset = Math.max(0L, this.availableBytes - offset);
+            final int toRead = (int) Math.min(len, availFromOffset);
+            if (toRead > 0) {
+                readFullyAt(this.channel, this.baseOffset + offset, dest, destOff, toRead);
+            }
+            if (toRead < len) {
+                Arrays.fill(dest, destOff + toRead, destOff + len, (byte) 0);
+            }
+        }
+    }
+
+    private static final class NativeBlockFragmentSource implements FragmentSource {
+        private final NativeOffHeapAllocator.NativeBlock block;
+        private final int totalLength;
+
+        NativeBlockFragmentSource(final NativeOffHeapAllocator.NativeBlock block, final int totalLength) {
+            this.block = block;
+            this.totalLength = totalLength;
+        }
+
+        @Override
+        public int length() {
+            return this.totalLength;
+        }
+
+        @Override
+        public void readRange(final int offset, final byte[] dest, final int destOff, final int len) {
+            if (len <= 0) {
+                return;
+            }
+            MemorySegment.copy(this.block.segment(), ValueLayout.JAVA_BYTE, offset, dest, destOff, len);
+        }
+    }
+
+    private static final class ChunkedArrayFragmentSource implements FragmentSource {
+        private final byte[][] chunks;
+        private final int[] offsets;
+        private final int totalLength;
+
+        ChunkedArrayFragmentSource(final byte[][] chunks) {
+            this.chunks = chunks;
+            this.offsets = new int[chunks.length + 1];
+            int pos = 0;
+            for (int i = 0; i < chunks.length; i++) {
+                this.offsets[i] = pos;
+                pos += chunks[i].length;
+            }
+            this.offsets[chunks.length] = pos;
+            this.totalLength = pos;
+        }
+
+        @Override
+        public int length() {
+            return this.totalLength;
+        }
+
+        @Override
+        public void readRange(final int offset, final byte[] dest, final int destOff, final int len) {
+            if (len <= 0) {
+                return;
+            }
+            int remaining = len;
+            int curOff = offset;
+            int outPos = destOff;
+            int idx = Arrays.binarySearch(this.offsets, 0, this.chunks.length, curOff);
+            if (idx < 0) {
+                idx = -idx - 2;
+            }
+            if (idx < 0) {
+                idx = 0;
+            }
+            while (remaining > 0 && idx < this.chunks.length) {
+                final int chunkStart = this.offsets[idx];
+                final byte[] chunk = this.chunks[idx];
+                final int inChunkOff = curOff - chunkStart;
+                final int avail = chunk.length - inChunkOff;
+                if (avail > 0) {
+                    final int take = Math.min(remaining, avail);
+                    System.arraycopy(chunk, inChunkOff, dest, outPos, take);
+                    curOff += take;
+                    outPos += take;
+                    remaining -= take;
+                }
+                idx++;
+            }
+            if (remaining > 0) {
+                Arrays.fill(dest, outPos, outPos + remaining, (byte) 0);
+            }
+        }
+    }
+
+    private record CollectedFragment(
+        FragmentHeader header,
+        @Nullable Path localFilePath,
+        byte @Nullable [][] remoteChunks
+    ) {
+    }
+
+    private record FetchResult(boolean found, boolean error, @Nullable CollectedFragment fragment) {
         static FetchResult notFound() {
             return new FetchResult(false, false, null);
         }
@@ -140,7 +294,7 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             return new FetchResult(false, true, null);
         }
 
-        static FetchResult of(final StoredFragment fragment) {
+        static FetchResult of(final CollectedFragment fragment) {
             return new FetchResult(true, false, fragment);
         }
     }
@@ -171,7 +325,7 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             this.chunks = new byte[first.chunkCount()][];
         }
 
-        synchronized @Nullable byte[] addChunk(final int index, final byte[] data) {
+        synchronized byte @Nullable [][] addChunk(final int index, final byte[] data) {
             if (index < 0 || index >= this.chunkCount) {
                 return null;
             }
@@ -182,17 +336,7 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             if (this.receivedCount < this.chunkCount) {
                 return null;
             }
-            int totalLen = 0;
-            for (final byte[] chunk : this.chunks) {
-                totalLen += chunk.length;
-            }
-            final byte[] assembled = new byte[totalLen];
-            int pos = 0;
-            for (final byte[] chunk : this.chunks) {
-                System.arraycopy(chunk, 0, assembled, pos, chunk.length);
-                pos += chunk.length;
-            }
-            return assembled;
+            return this.chunks;
         }
     }
 
@@ -332,44 +476,121 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             );
         }
 
-        final byte[] blobBytes = Files.readAllBytes(localSource);
-        final int originalCrc = GoldLeafShardPeerTransport.computeCrc32c(blobBytes);
-        final long generation = nextGeneration();
-        final byte[][] encodedShards = ReedSolomonCodec.encode(blobBytes, this.dataShards, this.parityShards);
-
-        int committed = 0;
-        final List<String> failures = new ArrayList<>();
-        for (int i = 0; i < total; i++) {
-            final String targetPeer = targets.get(i);
-            final byte[] shardPayload = encodedShards[i];
-            final int shardCrc = GoldLeafShardPeerTransport.computeCrc32c(shardPayload);
-            final StoredFragment fragment = new StoredFragment(
-                this.dataShards,
-                this.parityShards,
-                i,
-                generation,
-                blobBytes.length,
-                originalCrc,
-                shardCrc,
-                shardPayload
+        final long fileLenLong = Files.size(localSource);
+        if (fileLenLong > Integer.MAX_VALUE) {
+            throw new IOException(
+                "Cold region blob exceeds 2 GiB EC protocol bound (" + fileLenLong + " bytes): " + localSource
             );
-            if (this.localNodeId.equals(targetPeer)) {
-                writeLocalFragmentAtomic(safeWorld, safeCategory, regionX, regionZ, fragment);
-                committed++;
+        }
+        final int originalLength = (int) fileLenLong;
+        final int shardSize = originalLength == 0 ? 0 : (originalLength + this.dataShards - 1) / this.dataShards;
+        final long generation = nextGeneration();
+
+        final NativeOffHeapAllocator.NativeBlock[] parityBlocks = new NativeOffHeapAllocator.NativeBlock[this.parityShards];
+        try (FileChannel srcChannel = FileChannel.open(localSource, StandardOpenOption.READ)) {
+            final int[] shardCrcs = new int[total];
+            final int originalCrc;
+            if (shardSize == 0) {
+                originalCrc = (int) new CRC32C().getValue();
+                for (int i = 0; i < total; i++) {
+                    shardCrcs[i] = originalCrc;
+                }
             } else {
-                if (putFragmentToPeer(targetPeer, safeWorld, safeCategory, regionX, regionZ, fragment)) {
-                    committed++;
-                } else {
-                    failures.add(targetPeer + "[shard=" + i + "]");
+                for (int p = 0; p < this.parityShards; p++) {
+                    parityBlocks[p] = NativeOffHeapAllocator.allocateZeroed(shardSize, 64L, false);
+                }
+                final int stripeCap = Math.min(STRIPE_BYTES, shardSize);
+                final byte[][] dataStripes = new byte[this.dataShards][stripeCap];
+                final byte[][] parityStripes = new byte[this.parityShards][stripeCap];
+                final CRC32C[] crcs = new CRC32C[total];
+                for (int i = 0; i < total; i++) {
+                    crcs[i] = new CRC32C();
+                }
+
+                // Compute full-blob CRC-32C sequentially using a single <= 64 KiB buffer.
+                originalCrc = computeChannelCrc32c(srcChannel, 0L, originalLength, dataStripes[0]);
+
+                // Encode k data shards into m off-heap parity blocks in <= 64 KiB stripes (0 humongous heap).
+                for (int off = 0; off < shardSize; off += stripeCap) {
+                    final int len = Math.min(stripeCap, shardSize - off);
+                    for (int c = 0; c < this.dataShards; c++) {
+                        final long shardBase = (long) c * shardSize;
+                        final long avail = Math.max(0L, (long) originalLength - shardBase - off);
+                        final int toRead = (int) Math.min(len, avail);
+                        if (toRead > 0) {
+                            readFullyAt(srcChannel, shardBase + off, dataStripes[c], 0, toRead);
+                        }
+                        if (toRead < len) {
+                            Arrays.fill(dataStripes[c], toRead, len, (byte) 0);
+                        }
+                        crcs[c].update(dataStripes[c], 0, len);
+                    }
+                    ReedSolomonCodec.encodeStripe(dataStripes, parityStripes, len, this.dataShards, this.parityShards);
+                    for (int p = 0; p < this.parityShards; p++) {
+                        crcs[this.dataShards + p].update(parityStripes[p], 0, len);
+                        MemorySegment.copy(
+                            parityStripes[p],
+                            0,
+                            parityBlocks[p].segment(),
+                            ValueLayout.JAVA_BYTE,
+                            off,
+                            len
+                        );
+                    }
+                }
+                for (int i = 0; i < total; i++) {
+                    shardCrcs[i] = (int) crcs[i].getValue();
                 }
             }
-        }
-        if (committed < total) {
-            throw new IOException(
-                "Failed to commit full RAID-5/6 stripe (" + committed + "/" + total + ") for "
-                    + safeWorld + ":" + safeCategory + " (" + regionX + "," + regionZ
-                    + "); failed targets=" + failures
-            );
+
+            int committed = 0;
+            final List<String> failures = new ArrayList<>();
+            for (int i = 0; i < total; i++) {
+                final String targetPeer = targets.get(i);
+                final FragmentHeader header = new FragmentHeader(
+                    this.dataShards,
+                    this.parityShards,
+                    i,
+                    generation,
+                    originalLength,
+                    originalCrc,
+                    shardCrcs[i],
+                    shardSize
+                );
+                final FragmentSource source;
+                if (i < this.dataShards) {
+                    final long shardBase = (long) i * shardSize;
+                    final long avail = Math.max(0L, (long) originalLength - shardBase);
+                    source = new FileSliceFragmentSource(srcChannel, shardBase, avail, shardSize);
+                } else {
+                    source = shardSize == 0
+                        ? new ChunkedArrayFragmentSource(new byte[0][])
+                        : new NativeBlockFragmentSource(parityBlocks[i - this.dataShards], shardSize);
+                }
+                if (this.localNodeId.equals(targetPeer)) {
+                    writeLocalFragmentStreamAtomic(safeWorld, safeCategory, regionX, regionZ, header, source);
+                    committed++;
+                } else {
+                    if (putFragmentSourceToPeer(targetPeer, safeWorld, safeCategory, regionX, regionZ, header, source)) {
+                        committed++;
+                    } else {
+                        failures.add(targetPeer + "[shard=" + i + "]");
+                    }
+                }
+            }
+            if (committed < total) {
+                throw new IOException(
+                    "Failed to commit full RAID-5/6 stripe (" + committed + "/" + total + ") for "
+                        + safeWorld + ":" + safeCategory + " (" + regionX + "," + regionZ
+                        + "); failed targets=" + failures
+                );
+            }
+        } finally {
+            for (final NativeOffHeapAllocator.NativeBlock block : parityBlocks) {
+                if (block != null) {
+                    block.freeNow();
+                }
+            }
         }
     }
 
@@ -391,14 +612,15 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         }
 
         final Map<String, CompletableFuture<FetchResult>> futures = new HashMap<>(targets.size() * 2);
-        final List<StoredFragment> collected = new ArrayList<>(targets.size());
+        final List<CollectedFragment> collected = new ArrayList<>(targets.size());
         int errorResponses = 0;
 
         for (final String target : targets) {
             if (this.localNodeId.equals(target)) {
-                final StoredFragment local = readLocalFragment(safeWorld, safeCategory, regionX, regionZ);
-                if (local != null) {
-                    collected.add(local);
+                final Path localPath = resolveFragmentPath(safeWorld, safeCategory, regionX, regionZ);
+                final FragmentHeader localHdr = readLocalFragmentHeader(localPath, true);
+                if (localHdr != null) {
+                    collected.add(new CollectedFragment(localHdr, localPath, null));
                 }
             } else {
                 futures.put(target, requestFragmentFromPeer(target, safeWorld, safeCategory, regionX, regionZ));
@@ -428,32 +650,34 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             return false;
         }
 
-        final Map<Long, List<StoredFragment>> byGeneration = new HashMap<>();
-        for (final StoredFragment frag : collected) {
-            byGeneration.computeIfAbsent(frag.generation(), ignored -> new ArrayList<>()).add(frag);
+        final Map<Long, List<CollectedFragment>> byGeneration = new HashMap<>();
+        for (final CollectedFragment frag : collected) {
+            byGeneration.computeIfAbsent(frag.header().generation(), ignored -> new ArrayList<>()).add(frag);
         }
         final List<Long> generationsDesc = new ArrayList<>(byGeneration.keySet());
         generationsDesc.sort(Comparator.reverseOrder());
 
         for (final long gen : generationsDesc) {
-            final List<StoredFragment> group = byGeneration.get(gen);
-            final StoredFragment meta = group.get(0);
+            final List<CollectedFragment> group = byGeneration.get(gen);
+            final FragmentHeader meta = group.get(0).header();
             final int k = meta.dataShards();
             final int m = meta.parityShards();
             final int total = k + m;
-            final byte[][] shardSlots = new byte[total][];
+            final CollectedFragment[] shardSlots = new CollectedFragment[total];
             final boolean[] present = new boolean[total];
             int validCount = 0;
-            for (final StoredFragment frag : group) {
-                if (frag.dataShards() != k
-                    || frag.parityShards() != m
-                    || frag.originalLength() != meta.originalLength()
-                    || frag.originalCrc32c() != meta.originalCrc32c()) {
+            for (final CollectedFragment frag : group) {
+                final FragmentHeader h = frag.header();
+                if (h.dataShards() != k
+                    || h.parityShards() != m
+                    || h.originalLength() != meta.originalLength()
+                    || h.originalCrc32c() != meta.originalCrc32c()
+                    || h.payloadLength() != meta.payloadLength()) {
                     continue;
                 }
-                final int idx = frag.shardIndex();
+                final int idx = h.shardIndex();
                 if (idx >= 0 && idx < total && !present[idx]) {
-                    shardSlots[idx] = frag.payload();
+                    shardSlots[idx] = frag;
                     present[idx] = true;
                     validCount++;
                 }
@@ -461,23 +685,16 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             if (validCount < k) {
                 continue;
             }
-            final byte[] reconstructed = ReedSolomonCodec.reconstruct(
+            reconstructStreamingAtomic(
+                safeWorld,
+                safeCategory,
+                regionX,
+                regionZ,
+                meta,
                 shardSlots,
                 present,
-                k,
-                m,
-                meta.originalLength()
+                localDestination
             );
-            final int actualCrc = GoldLeafShardPeerTransport.computeCrc32c(reconstructed);
-            if (actualCrc != meta.originalCrc32c()) {
-                throw new IOException(
-                    "Full-blob CRC-32C mismatch after RAID-5/6 reconstruction for "
-                        + safeWorld + ":" + safeCategory + " (" + regionX + "," + regionZ
-                        + "): expected=0x" + Integer.toHexString(meta.originalCrc32c())
-                        + ", actual=0x" + Integer.toHexString(actualCrc)
-                );
-            }
-            writeFileAtomic(localDestination, reconstructed);
             return true;
         }
 
@@ -508,7 +725,10 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
 
         for (final String target : targets) {
             if (this.localNodeId.equals(target)) {
-                final StoredFragment local = readLocalFragment(safeWorld, safeCategory, regionX, regionZ);
+                final FragmentHeader local = readLocalFragmentHeader(
+                    resolveFragmentPath(safeWorld, safeCategory, regionX, regionZ),
+                    true
+                );
                 if (local != null) {
                     foundProbes.add(new ProbeResult(
                         true,
@@ -587,7 +807,10 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         final List<ProbeResult> foundProbes = new ArrayList<>(targets.size());
         for (final String target : targets) {
             if (this.localNodeId.equals(target)) {
-                final StoredFragment local = readLocalFragment(safeWorld, safeCategory, regionX, regionZ);
+                final FragmentHeader local = readLocalFragmentHeader(
+                    resolveFragmentPath(safeWorld, safeCategory, regionX, regionZ),
+                    true
+                );
                 if (local != null) {
                     foundProbes.add(new ProbeResult(
                         true,
@@ -730,12 +953,12 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             op.requestId(),
             ignored -> new ChunkAssembly(op, this.clockMs.getAsLong())
         );
-        final byte[] complete = assembly.addChunk(op.chunkIndex(), op.payload());
-        if (complete == null) {
+        final byte[][] chunks = assembly.addChunk(op.chunkIndex(), op.payload());
+        if (chunks == null) {
             return;
         }
         this.inboundPutAssemblies.remove(op.requestId(), assembly);
-        final int actualCrc = GoldLeafShardPeerTransport.computeCrc32c(complete);
+        final int actualCrc = computeChunksCrc32c(chunks);
         if (actualCrc != assembly.shardCrc32c) {
             LOGGER.warn(
                 "[GoldLeaf-EC-Store S-004] Rejected corrupt 0x21 PUT_CHUNK for {}:{}:({},{}) shard={}: CRC mismatch",
@@ -753,12 +976,21 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             if (assembly.shardIndex >= assembly.dataShards + assembly.parityShards) {
                 throw new IllegalArgumentException("shardIndex out of range");
             }
-            writeLocalFragmentAtomic(
+            final ChunkedArrayFragmentSource source = new ChunkedArrayFragmentSource(chunks);
+            final int expectedShardSize = assembly.originalLength == 0
+                ? 0
+                : (assembly.originalLength + assembly.dataShards - 1) / assembly.dataShards;
+            if (source.length() != expectedShardSize) {
+                throw new IllegalArgumentException(
+                    "Fragment length mismatch: expected " + expectedShardSize + ", got " + source.length()
+                );
+            }
+            writeLocalFragmentStreamAtomic(
                 op.worldId(),
                 op.storageCategory(),
                 op.regionX(),
                 op.regionZ(),
-                new StoredFragment(
+                new FragmentHeader(
                     assembly.dataShards,
                     assembly.parityShards,
                     assembly.shardIndex,
@@ -766,8 +998,9 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
                     assembly.originalLength,
                     assembly.originalCrc32c,
                     assembly.shardCrc32c,
-                    complete
-                )
+                    source.length()
+                ),
+                source
             );
             sendPutAck(op, GoldLeafShardPeerTransport.EC_STATUS_OK);
         } catch (final RuntimeException | IOException ex) {
@@ -818,12 +1051,13 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
     }
 
     private void handleInboundGetReq(final GoldLeafShardPeerTransport.EcBlobOp req) throws IOException {
-        final StoredFragment local = readLocalFragment(
+        final Path path = resolveFragmentPath(
             req.worldId(),
             req.storageCategory(),
             req.regionX(),
             req.regionZ()
         );
+        final FragmentHeader local = readLocalFragmentHeader(path, true);
         if (local == null) {
             this.opSender.send(
                 req.originShardId(),
@@ -851,16 +1085,25 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             );
             return;
         }
-        sendChunkedOp(
-            req.originShardId(),
-            GoldLeafShardPeerTransport.EC_OP_GET_CHUNK,
-            req.requestId(),
-            req.worldId(),
-            req.storageCategory(),
-            req.regionX(),
-            req.regionZ(),
-            local
-        );
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
+            final FragmentSource source = new FileSliceFragmentSource(
+                ch,
+                FRAGMENT_HEADER_BYTES,
+                local.payloadLength(),
+                local.payloadLength()
+            );
+            sendChunkedStreamOp(
+                req.originShardId(),
+                GoldLeafShardPeerTransport.EC_OP_GET_CHUNK,
+                req.requestId(),
+                req.worldId(),
+                req.storageCategory(),
+                req.regionX(),
+                req.regionZ(),
+                local,
+                source
+            );
+        }
     }
 
     private void handleInboundGetChunk(final GoldLeafShardPeerTransport.EcBlobOp op) {
@@ -884,13 +1127,13 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             op.requestId(),
             ignored -> new ChunkAssembly(op, this.clockMs.getAsLong())
         );
-        final byte[] complete = assembly.addChunk(op.chunkIndex(), op.payload());
-        if (complete == null) {
+        final byte[][] chunks = assembly.addChunk(op.chunkIndex(), op.payload());
+        if (chunks == null) {
             return;
         }
         this.inboundGetAssemblies.remove(op.requestId(), assembly);
         this.pendingGets.remove(op.requestId(), future);
-        final int actualCrc = GoldLeafShardPeerTransport.computeCrc32c(complete);
+        final int actualCrc = computeChunksCrc32c(chunks);
         if (actualCrc != assembly.shardCrc32c) {
             LOGGER.warn(
                 "[GoldLeaf-EC-Store S-004] Rejected corrupt 0x21 GET_CHUNK from '{}' for {}:{}:({},{}): CRC mismatch",
@@ -903,7 +1146,11 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             future.complete(FetchResult.errorResult());
             return;
         }
-        future.complete(FetchResult.of(new StoredFragment(
+        int totalLen = 0;
+        for (final byte[] chunk : chunks) {
+            totalLen += chunk.length;
+        }
+        final FragmentHeader hdr = new FragmentHeader(
             assembly.dataShards,
             assembly.parityShards,
             assembly.shardIndex,
@@ -911,16 +1158,15 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             assembly.originalLength,
             assembly.originalCrc32c,
             assembly.shardCrc32c,
-            complete
-        )));
+            totalLen
+        );
+        future.complete(FetchResult.of(new CollectedFragment(hdr, null, chunks)));
     }
 
     private void handleInboundProbeReq(final GoldLeafShardPeerTransport.EcBlobOp req) throws IOException {
-        final StoredFragment local = readLocalFragment(
-            req.worldId(),
-            req.storageCategory(),
-            req.regionX(),
-            req.regionZ()
+        final FragmentHeader local = readLocalFragmentHeader(
+            resolveFragmentPath(req.worldId(), req.storageCategory(), req.regionX(), req.regionZ()),
+            true
         );
         if (local == null) {
             this.opSender.send(
@@ -999,20 +1245,21 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         }
     }
 
-    private boolean putFragmentToPeer(
+    private boolean putFragmentSourceToPeer(
         final String targetPeer,
         final String worldId,
         final String storageCategory,
         final int regionX,
         final int regionZ,
-        final StoredFragment fragment
+        final FragmentHeader header,
+        final FragmentSource source
     ) {
         for (int attempt = 0; attempt < PUT_MAX_ATTEMPTS; attempt++) {
             final UUID requestId = UUID.randomUUID();
             final CompletableFuture<Integer> ackFuture = new CompletableFuture<>();
             this.pendingPutAcks.put(requestId, ackFuture);
             try {
-                final boolean allSent = sendChunkedOp(
+                final boolean allSent = sendChunkedStreamOp(
                     targetPeer,
                     GoldLeafShardPeerTransport.EC_OP_PUT_CHUNK,
                     requestId,
@@ -1020,7 +1267,8 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
                     storageCategory,
                     regionX,
                     regionZ,
-                    fragment
+                    header,
+                    source
                 );
                 if (!allSent) {
                     this.pendingPutAcks.remove(requestId, ackFuture);
@@ -1133,7 +1381,7 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         return future;
     }
 
-    private boolean sendChunkedOp(
+    private boolean sendChunkedStreamOp(
         final String targetPeer,
         final int opCode,
         final UUID requestId,
@@ -1141,15 +1389,19 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         final String storageCategory,
         final int regionX,
         final int regionZ,
-        final StoredFragment fragment
+        final FragmentHeader header,
+        final FragmentSource source
     ) throws IOException {
-        final byte[] payload = fragment.payload();
+        final int payloadLen = source.length();
         final int maxChunk = GoldLeafShardPeerTransport.MAX_EC_CHUNK_PAYLOAD_BYTES;
-        final int chunkCount = payload.length == 0 ? 1 : (payload.length + maxChunk - 1) / maxChunk;
+        final int chunkCount = payloadLen == 0 ? 1 : (payloadLen + maxChunk - 1) / maxChunk;
         for (int c = 0; c < chunkCount; c++) {
             final int start = c * maxChunk;
-            final int end = Math.min(payload.length, start + maxChunk);
-            final byte[] slice = payload.length == 0 ? new byte[0] : Arrays.copyOfRange(payload, start, end);
+            final int len = payloadLen == 0 ? 0 : Math.min(maxChunk, payloadLen - start);
+            final byte[] slice = len == 0 ? new byte[0] : new byte[len];
+            if (len > 0) {
+                source.readRange(start, slice, 0, len);
+            }
             final boolean sent = this.opSender.send(
                 targetPeer,
                 new GoldLeafShardPeerTransport.EcBlobOp(
@@ -1160,13 +1412,13 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
                     storageCategory,
                     regionX,
                     regionZ,
-                    fragment.shardIndex(),
-                    fragment.dataShards(),
-                    fragment.parityShards(),
-                    fragment.generation(),
-                    fragment.originalLength(),
-                    fragment.originalCrc32c(),
-                    fragment.shardCrc32c(),
+                    header.shardIndex(),
+                    header.dataShards(),
+                    header.parityShards(),
+                    header.generation(),
+                    header.originalLength(),
+                    header.originalCrc32c(),
+                    header.shardCrc32c(),
                     c,
                     chunkCount,
                     GoldLeafShardPeerTransport.EC_STATUS_OK,
@@ -1195,37 +1447,314 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             .resolve("r." + regionX + "." + regionZ + ".ec.frag");
     }
 
-    private void writeLocalFragmentAtomic(
+    private void writeLocalFragmentStreamAtomic(
         final String worldId,
         final String storageCategory,
         final int regionX,
         final int regionZ,
-        final StoredFragment fragment
+        final FragmentHeader header,
+        final FragmentSource source
     ) throws IOException {
-        final StoredFragment existing = readLocalFragment(worldId, storageCategory, regionX, regionZ);
-        if (existing != null && existing.generation() > fragment.generation()) {
+        final Path target = resolveFragmentPath(worldId, storageCategory, regionX, regionZ);
+        final FragmentHeader existing = readLocalFragmentHeader(target, true);
+        if (existing != null && existing.generation() > header.generation()) {
             return;
         }
-        final Path target = resolveFragmentPath(worldId, storageCategory, regionX, regionZ);
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream(32 + fragment.payload().length);
-        try (DataOutputStream out = new DataOutputStream(baos)) {
-            out.writeInt(FRAGMENT_MAGIC);
-            out.writeByte(FRAGMENT_VERSION);
-            out.writeByte(fragment.dataShards());
-            out.writeByte(fragment.parityShards());
-            out.writeByte(fragment.shardIndex());
-            out.writeLong(fragment.generation());
-            out.writeInt(fragment.originalLength());
-            out.writeInt(fragment.originalCrc32c());
-            out.writeInt(fragment.shardCrc32c());
-            out.writeInt(fragment.payload().length);
-            out.write(fragment.payload());
+        final Path abs = target.toAbsolutePath().normalize();
+        final Path parent = abs.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
         }
-        writeFileAtomic(target, baos.toByteArray());
+        final Path tmp = (parent != null ? parent : Path.of("."))
+            .resolve(abs.getFileName() + ".ec." + UUID.randomUUID() + ".tmp");
+        try {
+            final int payloadLen = source.length();
+            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), STRIPE_BYTES))) {
+                out.writeInt(FRAGMENT_MAGIC);
+                out.writeByte(FRAGMENT_VERSION);
+                out.writeByte(header.dataShards());
+                out.writeByte(header.parityShards());
+                out.writeByte(header.shardIndex());
+                out.writeLong(header.generation());
+                out.writeInt(header.originalLength());
+                out.writeInt(header.originalCrc32c());
+                out.writeInt(header.shardCrc32c());
+                out.writeInt(payloadLen);
+                if (payloadLen > 0) {
+                    final byte[] buf = new byte[Math.min(STRIPE_BYTES, payloadLen)];
+                    for (int off = 0; off < payloadLen; off += buf.length) {
+                        final int len = Math.min(buf.length, payloadLen - off);
+                        source.readRange(off, buf, 0, len);
+                        out.write(buf, 0, len);
+                    }
+                }
+            }
+            moveAtomicReplace(tmp, abs);
+        } catch (final IOException ex) {
+            Files.deleteIfExists(tmp);
+            throw ex;
+        }
         this.knownLocalBlobs.put(
             new BlobKey(normalizeWorld(worldId), normalizeCategory(storageCategory), regionX, regionZ),
             Boolean.TRUE
         );
+    }
+
+    private @Nullable FragmentHeader readLocalFragmentHeader(final Path path, final boolean verifyPayloadCrc) {
+        if (!Files.isRegularFile(path)) {
+            return null;
+        }
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path), STRIPE_BYTES))) {
+            final int magic = in.readInt();
+            final byte version = in.readByte();
+            if (magic != FRAGMENT_MAGIC || version != FRAGMENT_VERSION) {
+                LOGGER.warn("[GoldLeaf-EC-Store S-004] Corrupt EC fragment header in {}", path);
+                return null;
+            }
+            final int k = in.readUnsignedByte();
+            final int m = in.readUnsignedByte();
+            final int shardIdx = in.readUnsignedByte();
+            final long generation = in.readLong();
+            final int originalLength = in.readInt();
+            final int originalCrc32c = in.readInt();
+            final int shardCrc32c = in.readInt();
+            final int payloadLen = in.readInt();
+            ReedSolomonCodec.validateParams(k, m);
+            if (shardIdx >= k + m || originalLength < 0 || payloadLen < 0) {
+                LOGGER.warn("[GoldLeaf-EC-Store S-004] Out-of-bounds EC fragment metadata in {}", path);
+                return null;
+            }
+            final int expectedShardSize = originalLength == 0 ? 0 : (originalLength + k - 1) / k;
+            if (payloadLen != expectedShardSize) {
+                LOGGER.warn("[GoldLeaf-EC-Store S-004] EC fragment length mismatch in {}", path);
+                return null;
+            }
+            if (verifyPayloadCrc) {
+                final CRC32C crc = new CRC32C();
+                int remaining = payloadLen;
+                if (remaining > 0) {
+                    final byte[] buf = new byte[Math.min(STRIPE_BYTES, remaining)];
+                    while (remaining > 0) {
+                        final int n = in.read(buf, 0, Math.min(buf.length, remaining));
+                        if (n < 0) {
+                            LOGGER.warn("[GoldLeaf-EC-Store S-004] Truncated EC fragment in {}", path);
+                            return null;
+                        }
+                        crc.update(buf, 0, n);
+                        remaining -= n;
+                    }
+                }
+                final int actualCrc = (int) crc.getValue();
+                if (actualCrc != shardCrc32c) {
+                    LOGGER.warn(
+                        "[GoldLeaf-EC-Store S-004] CRC-32C mismatch in EC fragment {} (expected=0x{}, actual=0x{})",
+                        path,
+                        Integer.toHexString(shardCrc32c),
+                        Integer.toHexString(actualCrc)
+                    );
+                    return null;
+                }
+            }
+            return new FragmentHeader(k, m, shardIdx, generation, originalLength, originalCrc32c, shardCrc32c, payloadLen);
+        } catch (final IOException | IllegalArgumentException ex) {
+            LOGGER.warn("[GoldLeaf-EC-Store S-004] Failed reading EC fragment {}: {}", path, ex.getMessage());
+            return null;
+        }
+    }
+
+    private void reconstructStreamingAtomic(
+        final String safeWorld,
+        final String safeCategory,
+        final int regionX,
+        final int regionZ,
+        final FragmentHeader meta,
+        final CollectedFragment[] shardSlots,
+        final boolean[] present,
+        final Path localDestination
+    ) throws IOException {
+        final int k = meta.dataShards();
+        final int m = meta.parityShards();
+        final int total = k + m;
+        final int originalLength = meta.originalLength();
+        final int shardSize = meta.payloadLength();
+
+        final int[] selectedRows = new int[k];
+        int selectedCount = 0;
+        boolean allDataPresent = true;
+        for (int i = 0; i < total; i++) {
+            if (present[i]) {
+                if (selectedCount < k) {
+                    selectedRows[selectedCount++] = i;
+                }
+            } else if (i < k) {
+                allDataPresent = false;
+            }
+        }
+
+        final Path abs = localDestination.toAbsolutePath().normalize();
+        final Path parent = abs.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        final Path tmp = (parent != null ? parent : Path.of("."))
+            .resolve(abs.getFileName() + ".ec." + UUID.randomUUID() + ".tmp");
+
+        final List<FileChannel> openedChannels = new ArrayList<>(k);
+        try {
+            final FragmentSource[] selectedSources = new FragmentSource[k];
+            for (int r = 0; r < k; r++) {
+                final CollectedFragment cf = shardSlots[selectedRows[r]];
+                if (cf.localFilePath() != null) {
+                    final FileChannel ch = FileChannel.open(cf.localFilePath(), StandardOpenOption.READ);
+                    openedChannels.add(ch);
+                    selectedSources[r] = new FileSliceFragmentSource(ch, FRAGMENT_HEADER_BYTES, shardSize, shardSize);
+                } else {
+                    selectedSources[r] = new ChunkedArrayFragmentSource(Objects.requireNonNull(cf.remoteChunks()));
+                }
+            }
+
+            final int actualCrc;
+            if (originalLength == 0) {
+                Files.write(tmp, new byte[0]);
+                actualCrc = (int) new CRC32C().getValue();
+            } else if (allDataPresent) {
+                final CRC32C crc = new CRC32C();
+                final byte[] buf = new byte[Math.min(STRIPE_BYTES, shardSize)];
+                try (BufferedOutputStream out = new BufferedOutputStream(Files.newOutputStream(tmp), STRIPE_BYTES)) {
+                    int remainingTotal = originalLength;
+                    for (int c = 0; c < k && remainingTotal > 0; c++) {
+                        final int toWriteFromShard = Math.min(shardSize, remainingTotal);
+                        for (int off = 0; off < toWriteFromShard; off += buf.length) {
+                            final int len = Math.min(buf.length, toWriteFromShard - off);
+                            selectedSources[c].readRange(off, buf, 0, len);
+                            crc.update(buf, 0, len);
+                            out.write(buf, 0, len);
+                        }
+                        remainingTotal -= toWriteFromShard;
+                    }
+                }
+                actualCrc = (int) crc.getValue();
+            } else {
+                final int[][] inverse = ReedSolomonCodec.buildDecodeMatrix(selectedRows, k, m);
+                final int stripeCap = Math.min(STRIPE_BYTES, shardSize);
+                final byte[][] inStripes = new byte[k][stripeCap];
+                final byte[][] outStripes = new byte[k][stripeCap];
+                try (FileChannel outCh = FileChannel.open(
+                    tmp,
+                    StandardOpenOption.CREATE_NEW,
+                    StandardOpenOption.READ,
+                    StandardOpenOption.WRITE
+                )) {
+                    for (int off = 0; off < shardSize; off += stripeCap) {
+                        final int len = Math.min(stripeCap, shardSize - off);
+                        for (int c = 0; c < k; c++) {
+                            selectedSources[c].readRange(off, inStripes[c], 0, len);
+                        }
+                        ReedSolomonCodec.decodeStripe(inStripes, inverse, outStripes, len, k);
+                        for (int d = 0; d < k; d++) {
+                            final long filePos = (long) d * shardSize + off;
+                            if (filePos >= originalLength) {
+                                continue;
+                            }
+                            final int writeLen = (int) Math.min(len, originalLength - filePos);
+                            writeFullyAt(outCh, filePos, outStripes[d], 0, writeLen);
+                        }
+                    }
+                    actualCrc = computeChannelCrc32c(outCh, 0L, originalLength, inStripes[0]);
+                }
+            }
+
+            if (actualCrc != meta.originalCrc32c()) {
+                throw new IOException(
+                    "Full-blob CRC-32C mismatch after RAID-5/6 reconstruction for "
+                        + safeWorld + ":" + safeCategory + " (" + regionX + "," + regionZ
+                        + "): expected=0x" + Integer.toHexString(meta.originalCrc32c())
+                        + ", actual=0x" + Integer.toHexString(actualCrc)
+                );
+            }
+            moveAtomicReplace(tmp, abs);
+        } catch (final IOException ex) {
+            Files.deleteIfExists(tmp);
+            throw ex;
+        } finally {
+            for (final FileChannel ch : openedChannels) {
+                try {
+                    ch.close();
+                } catch (final IOException closeEx) {
+                    LOGGER.warn("[GoldLeaf-EC-Store S-004] Failed closing local EC fragment channel: {}", closeEx.getMessage());
+                }
+            }
+        }
+    }
+
+    private static int computeChunksCrc32c(final byte[][] chunks) {
+        final CRC32C crc = new CRC32C();
+        for (final byte[] chunk : chunks) {
+            if (chunk != null && chunk.length > 0) {
+                crc.update(chunk, 0, chunk.length);
+            }
+        }
+        return (int) crc.getValue();
+    }
+
+    private static int computeChannelCrc32c(
+        final FileChannel channel,
+        final long startPos,
+        final int totalLen,
+        final byte[] scratch
+    ) throws IOException {
+        final CRC32C crc = new CRC32C();
+        int remaining = totalLen;
+        long pos = startPos;
+        while (remaining > 0) {
+            final int step = Math.min(scratch.length, remaining);
+            readFullyAt(channel, pos, scratch, 0, step);
+            crc.update(scratch, 0, step);
+            pos += step;
+            remaining -= step;
+        }
+        return (int) crc.getValue();
+    }
+
+    private static void readFullyAt(
+        final FileChannel channel,
+        final long startPos,
+        final byte[] dest,
+        final int destOff,
+        final int len
+    ) throws IOException {
+        final ByteBuffer bb = ByteBuffer.wrap(dest, destOff, len);
+        long pos = startPos;
+        while (bb.hasRemaining()) {
+            final int n = channel.read(bb, pos);
+            if (n < 0) {
+                throw new IOException("Unexpected EOF reading EC file at offset " + pos);
+            }
+            pos += n;
+        }
+    }
+
+    private static void writeFullyAt(
+        final FileChannel channel,
+        final long startPos,
+        final byte[] src,
+        final int srcOff,
+        final int len
+    ) throws IOException {
+        final ByteBuffer bb = ByteBuffer.wrap(src, srcOff, len);
+        long pos = startPos;
+        while (bb.hasRemaining()) {
+            final int n = channel.write(bb, pos);
+            pos += n;
+        }
+    }
+
+    private static void moveAtomicReplace(final Path tmp, final Path abs) throws IOException {
+        try {
+            Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (final AtomicMoveNotSupportedException ignored) {
+            Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     public @Nullable StoredFragment readLocalFragment(
@@ -1340,26 +1869,5 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
 
     private static String sanitizeSegment(final String raw) {
         return raw.replace(':', '_').replace('/', '_').replace('\\', '_');
-    }
-
-    private static void writeFileAtomic(final Path target, final byte[] bytes) throws IOException {
-        final Path abs = target.toAbsolutePath().normalize();
-        final Path parent = abs.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
-        final Path tmp = (parent != null ? parent : Path.of("."))
-            .resolve(abs.getFileName() + ".ec." + UUID.randomUUID() + ".tmp");
-        try {
-            Files.write(tmp, bytes);
-            try {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (final AtomicMoveNotSupportedException ignored) {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (final IOException ex) {
-            Files.deleteIfExists(tmp);
-            throw ex;
-        }
     }
 }

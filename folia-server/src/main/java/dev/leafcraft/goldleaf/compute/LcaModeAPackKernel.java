@@ -1,11 +1,13 @@
 package dev.leafcraft.goldleaf.compute;
 
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import io.github.dailystruggle.anvil.LcaModeABlockSection;
 import io.papermc.paper.compute.ComputeService;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -46,6 +48,14 @@ public final class LcaModeAPackKernel {
     public static final int OUT_MODE_FALLBACK = 0;
     public static final int OUT_MODE_UNIFORM = 1;
     public static final int OUT_MODE_DELTA_ROARING = 3;
+
+    private static final NativeOffHeapAllocator.SegmentPool DIRECT_BUF_POOL = new NativeOffHeapAllocator.SegmentPool(
+        4096L,
+        DEFAULT_MAX_INPUT_BYTES,
+        8,
+        8L * 1024L * 1024L,
+        64L
+    );
 
     /**
      * Immutable per-section input snapshot: 4,096 local palette ordinals ({@code 0..15}) and their
@@ -926,8 +936,96 @@ public final class LcaModeAPackKernel {
     }
 
     /**
+     * Auto-closeable lease wrapping a {@link PackedBatch} whose input/output direct buffers are
+     * checked out from {@link #DIRECT_BUF_POOL} ({@code S-002}). Must not escape its
+     * {@code try-with-resources} scope.
+     */
+    public static final class PooledPackedBatch implements AutoCloseable {
+        private final PackedBatch batch;
+        private final NativeOffHeapAllocator.NativeBlock inBlock;
+        private final NativeOffHeapAllocator.NativeBlock outBlock;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private PooledPackedBatch(
+            final PackedBatch batch,
+            final NativeOffHeapAllocator.NativeBlock inBlock,
+            final NativeOffHeapAllocator.NativeBlock outBlock
+        ) {
+            this.batch = batch;
+            this.inBlock = inBlock;
+            this.outBlock = outBlock;
+        }
+
+        public PackedBatch batch() {
+            return this.batch;
+        }
+
+        @Override
+        public void close() {
+            if (this.closed.compareAndSet(false, true)) {
+                DIRECT_BUF_POOL.release(this.inBlock);
+                DIRECT_BUF_POOL.release(this.outBlock);
+            }
+        }
+    }
+
+    public static void shutdownPool() {
+        DIRECT_BUF_POOL.drainAll();
+    }
+
+    /**
+     * Packs {@code 1..MAX_SECTIONS_PER_MICRO_BATCH} section ordinal snapshots into reusable
+     * off-heap direct buffers checked out from {@link #DIRECT_BUF_POOL}, bypassing JVM
+     * {@code Bits.reserveMemory} ({@code S-002}).
+     */
+    public static PooledPackedBatch packBatchPooled(final List<SectionInput> sections) {
+        Objects.requireNonNull(sections, "sections");
+        final int count = sections.size();
+        if (count <= 0 || count > MAX_SECTIONS_PER_MICRO_BATCH) {
+            throw new IllegalArgumentException(
+                "sections.size() must be in [1, " + MAX_SECTIONS_PER_MICRO_BATCH + "], got " + count
+            );
+        }
+        final int bytes = Math.multiplyExact(count, SECTION_VOXELS);
+        final NativeOffHeapAllocator.NativeBlock inBlock = DIRECT_BUF_POOL.acquire(bytes);
+        final NativeOffHeapAllocator.NativeBlock outBlock;
+        try {
+            outBlock = DIRECT_BUF_POOL.acquire(bytes);
+        } catch (final Throwable t) {
+            DIRECT_BUF_POOL.release(inBlock);
+            throw t;
+        }
+        try {
+            final ByteBuffer inBuf = inBlock.asByteBufferSlice(bytes);
+            for (int s = 0; s < count; s++) {
+                final SectionInput sec = Objects.requireNonNull(sections.get(s), "section[" + s + "]");
+                inBuf.put(sec.localOrdinals4096(), 0, SECTION_VOXELS);
+            }
+            inBuf.flip();
+            final ByteBuffer outBuf = outBlock.asByteBufferSlice(bytes);
+            final PackedBatch batch = new PackedBatch(
+                count,
+                inBuf,
+                bytes,
+                outBuf,
+                bytes,
+                new int[] { count },
+                Math.multiplyExact(count, WORKGROUP_SIZE)
+            );
+            return new PooledPackedBatch(batch, inBlock, outBlock);
+        } catch (final Throwable t) {
+            DIRECT_BUF_POOL.release(inBlock);
+            DIRECT_BUF_POOL.release(outBlock);
+            throw t;
+        }
+    }
+
+    /**
      * Packs {@code 1..MAX_SECTIONS_PER_MICRO_BATCH} section ordinal snapshots into direct
      * little-endian {@link ByteBuffer}s for GPU or CPU dispatch.
+     *
+     * <p>Hot-path callers should prefer {@link #packBatchPooled} to avoid JVM direct-memory
+     * churn.</p>
      */
     public static PackedBatch packBatch(final List<SectionInput> sections) {
         Objects.requireNonNull(sections, "sections");

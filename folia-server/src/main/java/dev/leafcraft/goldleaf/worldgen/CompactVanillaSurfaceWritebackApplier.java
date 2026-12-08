@@ -662,6 +662,11 @@ public final class CompactVanillaSurfaceWritebackApplier {
         if (waveSlotId >= 0) {
             if (waveSlotUsed) {
                 waveArena.markLive(waveSlotId);
+                final int prevSlot = chunk.goldleaf$takeWaveSlotId();
+                if (prevSlot >= 0 && prevSlot != waveSlotId) {
+                    waveArena.markUnloaded(prevSlot);
+                }
+                chunk.goldleaf$setWaveSlotId(waveSlotId);
             } else {
                 waveArena.markUnloaded(waveSlotId);
             }

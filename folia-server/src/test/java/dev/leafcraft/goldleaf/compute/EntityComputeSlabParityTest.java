@@ -356,4 +356,40 @@ class EntityComputeSlabParityTest {
         assertTrue(zeroCram > 0 && posCram > 0 && fallbackCram > 0,
             "Test world must exercise zero (" + zeroCram + "), positive (" + posCram + "), and fallback (" + fallbackCram + ") K2 cases");
     }
+
+    @Test
+    void k2DeduplicatesColliding3x3SpatialHashBucketsInJavaAndNativeC() {
+        // Cell (-997, -870) has 3x3 neighbors (dx=+1, dz=0) and (dx=0, dz=+1) that both hash to bucket 1418.
+        final int cx = -997;
+        final int cz = -870;
+        final int h1 = (((cx + 1) * 73856093) ^ (cz * 19349663)) & (EntityComputeSlab.CELL_BUCKETS - 1);
+        final int h2 = ((cx * 73856093) ^ ((cz + 1) * 19349663)) & (EntityComputeSlab.CELL_BUCKETS - 1);
+        assertEquals(h1, h2, "Regression fixture must trigger a 3x3 spatial-hash bucket collision");
+
+        final float x0 = cx * 4.0f + 3.9f; // cell (-997, -870)
+        final float x1 = cx * 4.0f + 4.1f; // cell (-996, -870), distance 0.2f < halfW0 + halfW1 = 0.7f
+        final float z = cz * 4.0f + 2.0f;
+        final int flags = EntityComputeSlab.FLAG_PUSHABLE | EntityComputeSlab.FLAG_SIMPLE_PUSHABLE;
+
+        // Exact vanilla single-pair push repulsion for xa = x0 - x1 = -0.2f, za = 0
+        final float dd = (float) Math.sqrt(0.2f);
+        final float expectedDx0 = (-0.2f / dd) * Math.min(1.0f, 1.0f / dd) * 0.10f;
+
+        try (EntityComputeSlab javaSlab = new EntityComputeSlab(64, false);
+             EntityComputeSlab nativeSlab = new EntityComputeSlab(64, false)) {
+            javaSlab.writeEntity(0, 0, x0, 64.0f, z, 0.35f, 0.90f, 0.35f, 0.0f, flags);
+            javaSlab.writeEntity(0, 1, x1, 64.0f, z, 0.35f, 0.90f, 0.35f, 0.0f, flags);
+            javaSlab.evalJavaReference(0, 2, 0, 0, EntityComputeSlab.MODE_K2 | (24 << 16));
+            assertEquals(1, javaSlab.readOutCramCount(0, 0), "Java K2 must count colliding-bucket neighbor exactly once");
+            assertEquals(expectedDx0, javaSlab.readOutPushDx(0, 0), 1e-4f, "Java K2 must not double push force on hash collision");
+
+            if (GoldLeafNativeBridge.isAvailable()) {
+                nativeSlab.writeEntity(0, 0, x0, 64.0f, z, 0.35f, 0.90f, 0.35f, 0.0f, flags);
+                nativeSlab.writeEntity(0, 1, x1, 64.0f, z, 0.35f, 0.90f, 0.35f, 0.0f, flags);
+                assertTrue(nativeSlab.evalCpu(0, 2, 0, 0, EntityComputeSlab.MODE_K2 | (24 << 16)));
+                assertEquals(1, nativeSlab.readOutCramCount(0, 0), "Native C K2 must count colliding-bucket neighbor exactly once");
+                assertEquals(expectedDx0, nativeSlab.readOutPushDx(0, 0), 1e-4f, "Native C K2 must not double push force on hash collision");
+            }
+        }
+    }
 }

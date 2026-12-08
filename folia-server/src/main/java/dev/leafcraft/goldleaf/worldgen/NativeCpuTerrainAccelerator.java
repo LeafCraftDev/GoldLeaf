@@ -722,7 +722,7 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                                     final MemorySegment terrainOrig = copyDoubleArrayOffHeap(seedArena, terrainSeeds.perlinOrigins());
                                     final MemorySegment surfPAdj = copyIntArrayOffHeap(seedArena, dynSurfProg.seedTables().perlinPAdj());
                                     final MemorySegment surfOrig = copyDoubleArrayOffHeap(seedArena, dynSurfProg.seedTables().perlinOrigins());
-                                    final MemorySegment clayBands = copyByteArrayOffHeap(seedArena, dynSurfProg.clayBands64());
+                                    final MemorySegment clayBands = copyByteArrayOffHeap(seedArena, dynSurfProg.clayBands192());
                                     final MemorySegment rngSeeds = copyLongArrayOffHeap(seedArena, dynSurfProg.rngSeeds());
                                     LOGGER.info(
                                         "[GoldLeaf-NativeCPU] Activated precompiled Vanilla terrain+surface bundle for '{}' in {} ms (zero compiler, blocks={}, biomes={})",

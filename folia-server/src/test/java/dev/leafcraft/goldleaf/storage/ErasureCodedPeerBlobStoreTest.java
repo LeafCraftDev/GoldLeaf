@@ -421,6 +421,146 @@ class ErasureCodedPeerBlobStoreTest {
         }
     }
 
+    @Test
+    void reedSolomonStripeHelpersMatchFullEncodeAndReconstructAcrossEdgeLengths() {
+        final int[] lengths = {0, 1, 7, 65_535, 65_536, 65_537, 196_613};
+        final int[][] configs = {{2, 1}, {3, 1}, {4, 2}};
+        final int stripeCap = 65_536;
+        for (final int[] cfg : configs) {
+            final int k = cfg[0];
+            final int m = cfg[1];
+            final int total = k + m;
+            for (final int len : lengths) {
+                final byte[] payload = randomBytes(len, 1009L * k + len);
+                final byte[][] refShards = ReedSolomonCodec.encode(payload, k, m);
+                final int shardSize = len == 0 ? 0 : (len + k - 1) / k;
+
+                final byte[][] streamedParity = new byte[m][shardSize];
+                if (shardSize > 0) {
+                    final int cap = Math.min(stripeCap, shardSize);
+                    final byte[][] dataIn = new byte[k][cap];
+                    final byte[][] parityOut = new byte[m][cap];
+                    for (int off = 0; off < shardSize; off += cap) {
+                        final int step = Math.min(cap, shardSize - off);
+                        for (int c = 0; c < k; c++) {
+                            System.arraycopy(refShards[c], off, dataIn[c], 0, step);
+                        }
+                        ReedSolomonCodec.encodeStripe(dataIn, parityOut, step, k, m);
+                        for (int p = 0; p < m; p++) {
+                            System.arraycopy(parityOut[p], 0, streamedParity[p], off, step);
+                        }
+                    }
+                }
+                for (int p = 0; p < m; p++) {
+                    assertArrayEquals(refShards[k + p], streamedParity[p], "Parity mismatch for k=" + k + " m=" + m + " len=" + len);
+                }
+
+                // Reconstruct losing up to m data shards using buildDecodeMatrix + decodeStripe
+                final int[] selectedRows = new int[k];
+                int idx = 0;
+                for (int i = m; i < total && idx < k; i++) {
+                    selectedRows[idx++] = i;
+                }
+                final int[][] inverse = ReedSolomonCodec.buildDecodeMatrix(selectedRows, k, m);
+                final byte[] recovered = new byte[len];
+                if (shardSize > 0) {
+                    final int cap = Math.min(stripeCap, shardSize);
+                    final byte[][] inStripes = new byte[k][cap];
+                    final byte[][] outStripes = new byte[k][cap];
+                    for (int off = 0; off < shardSize; off += cap) {
+                        final int step = Math.min(cap, shardSize - off);
+                        for (int r = 0; r < k; r++) {
+                            System.arraycopy(refShards[selectedRows[r]], off, inStripes[r], 0, step);
+                        }
+                        ReedSolomonCodec.decodeStripe(inStripes, inverse, outStripes, step, k);
+                        for (int d = 0; d < k; d++) {
+                            final int pos = d * shardSize + off;
+                            if (pos < len) {
+                                final int copyLen = Math.min(step, len - pos);
+                                System.arraycopy(outStripes[d], 0, recovered, pos, copyLen);
+                            }
+                        }
+                    }
+                }
+                assertArrayEquals(payload, recovered, "Decoded payload mismatch for k=" + k + " m=" + m + " len=" + len);
+            }
+        }
+    }
+
+    @Test
+    void streamingMultiStripeUploadFetchAndDegradedRecoveryFreesAllNativeParityBlocks(@TempDir final Path tempDir)
+        throws Exception {
+        final List<String> nodeIds = List.of("n0", "n1", "n2", "n3", "n4", "n5");
+        final AtomicLong clock = new AtomicLong(1_700_000_000_000L);
+        final Set<String> offline = ConcurrentHashMap.newKeySet();
+        final Map<String, ErasureCodedPeerBlobStore> stores = new LinkedHashMap<>();
+        final ExecutorService pool = Executors.newFixedThreadPool(4);
+        final List<ShardPlacementPolicy.ShardCandidate> allCandidates = nodeIds.stream()
+            .map(id -> new ShardPlacementPolicy.ShardCandidate(id, "global", 1_000, 0, 5.0D, true))
+            .toList();
+
+        final long liveNativeBefore = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes();
+        try {
+            for (final String id : nodeIds) {
+                stores.put(id, new ErasureCodedPeerBlobStore(
+                    id,
+                    tempDir.resolve("ec-" + id),
+                    4,
+                    2,
+                    5_000L,
+                    () -> allCandidates.stream().filter(c -> !offline.contains(c.shardId())).toList(),
+                    (target, op) -> {
+                        if (offline.contains(target) || offline.contains(id)) {
+                            return false;
+                        }
+                        final ErasureCodedPeerBlobStore dest = stores.get(target);
+                        if (dest == null) {
+                            return false;
+                        }
+                        pool.execute(() -> dest.handleInboundOp(op));
+                        return true;
+                    },
+                    clock::get
+                ));
+            }
+
+            // 1. Multi-stripe (> 64 KiB * 4 = 256 KiB) non-aligned blob
+            final byte[] bigBlob = randomBytes(524_309, 2026L);
+            final Path srcBig = tempDir.resolve("r.7.-9.lca");
+            Files.write(srcBig, bigBlob);
+            stores.get("n0").uploadRegionAtomic("minecraft:overworld", "region", 7, -9, srcBig);
+            assertEquals(
+                liveNativeBefore,
+                dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes(),
+                "Off-heap parity blocks must be freed deterministically after upload (S-002)"
+            );
+
+            // Fast-path fetch (all 6 healthy)
+            final Path fastOut = tempDir.resolve("out-fast.lca");
+            assertTrue(stores.get("n0").fetchRegionIfPresent("minecraft:overworld", "region", 7, -9, fastOut));
+            assertArrayEquals(bigBlob, Files.readAllBytes(fastOut));
+
+            // Degraded fetch (2 nodes offline -> exercises multi-stripe parity reconstruction)
+            offline.add("n1");
+            offline.add("n4");
+            final Path degradedOut = tempDir.resolve("out-degraded.lca");
+            assertTrue(stores.get("n0").fetchRegionIfPresent("minecraft:overworld", "region", 7, -9, degradedOut));
+            assertArrayEquals(bigBlob, Files.readAllBytes(degradedOut));
+
+            // 2. Empty 0-byte blob edge case
+            offline.clear();
+            final Path srcEmpty = tempDir.resolve("r.8.-9.lca");
+            Files.write(srcEmpty, new byte[0]);
+            stores.get("n0").uploadRegionAtomic("minecraft:overworld", "region", 8, -9, srcEmpty);
+            final Path emptyOut = tempDir.resolve("out-empty.lca");
+            assertTrue(stores.get("n0").fetchRegionIfPresent("minecraft:overworld", "region", 8, -9, emptyOut));
+            assertEquals(0, Files.readAllBytes(emptyOut).length);
+        } finally {
+            stores.values().forEach(ErasureCodedPeerBlobStore::close);
+            pool.shutdownNow();
+        }
+    }
+
     private static byte[] randomBytes(final int length, final long seed) {
         final byte[] bytes = new byte[length];
         new Random(seed).nextBytes(bytes);

@@ -7,7 +7,7 @@ Subject: [PATCH] GoldLeaf: C11 entity tracker delta batch and exact entity
 Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
-index c2622064587622ec6b4db01937e69c33554bfeeb..84804f398cf8d8f1bbaee3e7a029f03e9c8e285b 100644
+index 1e016ed4f6f85e1858c83d9ddae9e8994efac345..83af2b1547842f59f9b94ab4dd8e42b8f08ad59d 100644
 --- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
 +++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 @@ -102,6 +102,10 @@ public final class RegionizedWorldData {

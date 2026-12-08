@@ -1,13 +1,12 @@
 package dev.leafcraft.goldleaf.compute;
 
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
-import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.Cleaner;
 import java.nio.ByteOrder;
 import java.util.Arrays;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
@@ -45,13 +44,20 @@ public final class RegionEntitySlabState implements AutoCloseable {
     private static final ValueLayout.OfFloat FLOAT_LE = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt INT_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
-    private static final Set<RegionEntitySlabState> ALL_STATES = ConcurrentHashMap.newKeySet();
+    private static final NativeOffHeapAllocator.SegmentPool SLAB_POOL = new NativeOffHeapAllocator.SegmentPool(
+        4096L,
+        2L * 1024L * 1024L,
+        16,
+        32L * 1024L * 1024L,
+        4096L
+    );
 
     private final int capacity;
-    private final Arena arena;
+    private final NativeOffHeapAllocator.NativeBlock backingBlock;
     private final MemorySegment liveIn;
     private final @Nullable Entity[] slotToEntity;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Cleaner.Cleanable cleanable;
 
     private int count;
     private int oversizedCount;
@@ -60,17 +66,19 @@ public final class RegionEntitySlabState implements AutoCloseable {
     public RegionEntitySlabState(final int requestedCapacity) {
         this.capacity = (Math.max(64, Math.min(65536, requestedCapacity)) + 63) & ~63;
         final long bytes = (((long) this.capacity * EntityComputeSlab.ENTITY_IN_STRIDE) + 4095L) & ~4095L;
-        this.arena = Arena.ofShared();
-        this.liveIn = this.arena.allocate(bytes, 4096L);
+        this.backingBlock = SLAB_POOL.acquire(bytes);
+        this.liveIn = this.backingBlock.segment().asSlice(0L, bytes);
         this.slotToEntity = new Entity[this.capacity];
-        ALL_STATES.add(this);
+        this.cleanable = NativeOffHeapAllocator.registerOwnerReleaseCleaner(
+            this,
+            this.backingBlock,
+            SLAB_POOL,
+            this.closed
+        );
     }
 
     public static void shutdownAll() {
-        for (final RegionEntitySlabState state : ALL_STATES) {
-            state.detachAll();
-        }
-        ALL_STATES.clear();
+        SLAB_POOL.drainAll();
     }
 
     public int capacity() {
@@ -335,7 +343,7 @@ public final class RegionEntitySlabState implements AutoCloseable {
         if (!this.closed.compareAndSet(false, true)) {
             return;
         }
-        ALL_STATES.remove(this);
-        this.arena.close();
+        SLAB_POOL.release(this.backingBlock);
+        this.cleanable.clean();
     }
 }

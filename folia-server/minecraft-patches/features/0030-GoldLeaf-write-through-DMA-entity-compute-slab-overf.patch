@@ -7,7 +7,7 @@ Subject: [PATCH] GoldLeaf write-through DMA entity compute slab, overflow
 Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
-index 2a5f4242684cbafbfe94ad491438877339ca2a03..63a4e22d84b61deec7dd0731195aacab71989e05 100644
+index 8e12d0989b13ced8b86ab8c2e3c4fbbd6936ecc1..f6eb2d397e3474889ac72fc41043bf6cbe842f64 100644
 --- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
 +++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 @@ -98,6 +98,13 @@ public final class RegionizedWorldData {
@@ -45,7 +45,7 @@ index 2a5f4242684cbafbfe94ad491438877339ca2a03..63a4e22d84b61deec7dd0731195aacab
      // GoldLeaf end - lazy RegionizedWorldData heavy subsystems (ADR-003)
      public final List<LevelChunk> temporaryChunkTickList = new java.util.ArrayList<>();
      public final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceLinkedOpenHashSet<>();
-@@ -746,6 +760,9 @@ public final class RegionizedWorldData {
+@@ -728,6 +742,9 @@ public final class RegionizedWorldData {
              throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
          }
          this.entityTickList.add(entity);
@@ -55,7 +55,7 @@ index 2a5f4242684cbafbfe94ad491438877339ca2a03..63a4e22d84b61deec7dd0731195aacab
          TickRegions.RegionStats.updateCurrentRegion();
      }
  
-@@ -758,6 +775,9 @@ public final class RegionizedWorldData {
+@@ -740,6 +757,9 @@ public final class RegionizedWorldData {
              throw new IllegalArgumentException("Entity " + entity + " is not under this region's control");
          }
          this.entityTickList.remove(entity);
@@ -384,7 +384,7 @@ index f78464bcbf82fdc7cbf43c2ee586586b2cdfa552..2142b390a8bf83a54371cfbfcc23b199
      public final boolean tryStart(final ServerLevel level, final E body, final long timestamp) {
          // Paper start - configurable behavior tick rate and timings
 diff --git a/net/minecraft/world/entity/ai/navigation/PathNavigation.java b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
-index 34b71f5276a00dbbc375728246ae544953a54146..1ef5b1049bb30f3b9cb1cc2d35cdb161f5810bf9 100644
+index 34b71f5276a00dbbc375728246ae544953a54146..904c4c19ed25ebd65ae9c4283ebbf080e57b055a 100644
 --- a/net/minecraft/world/entity/ai/navigation/PathNavigation.java
 +++ b/net/minecraft/world/entity/ai/navigation/PathNavigation.java
 @@ -191,10 +191,27 @@ public abstract class PathNavigation {

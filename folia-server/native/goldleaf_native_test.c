@@ -414,6 +414,51 @@ cleanup:
     return rc;
 }
 
+static int test_entity_k2_hash_collision_dedup(void) {
+    /* Cell (-997, -870) has colliding 3x3 neighbors (+1, 0) and (0, +1) both hashing to bucket 1418. */
+    const int32_t cap = 64;
+    const size_t in_bytes = (size_t)cap * 32u + (size_t)cap * 24u + 64u;
+    uint8_t* in_buf = (uint8_t*)calloc(1, in_bytes);
+    uint8_t* out_buf = (uint8_t*)calloc(1, (size_t)cap * 32u);
+    if (!in_buf || !out_buf) {
+        free(in_buf); free(out_buf);
+        return 1;
+    }
+    typedef struct {
+        float pos_x, pos_y, pos_z, half_w, half_y, half_z, speed_sq;
+        uint32_t flags;
+    } TestEntityIn32;
+    typedef struct {
+        float push_dx, push_dz;
+        int32_t cram_count, np_idx;
+        float np_d2;
+        uint32_t pad;
+        uint64_t beh_mask;
+    } TestEntityOut32;
+    TestEntityIn32* ent = (TestEntityIn32*)in_buf;
+    ent[0].pos_x = -997.0f * 4.0f + 3.9f;
+    ent[0].pos_y = 64.0f;
+    ent[0].pos_z = -870.0f * 4.0f + 2.0f;
+    ent[0].half_w = 0.35f; ent[0].half_y = 0.90f; ent[0].half_z = 0.35f;
+    ent[0].flags = GL_ENTITY_FLAG_PUSHABLE | GL_ENTITY_FLAG_SIMPLE_PUSHABLE;
+
+    ent[1] = ent[0];
+    ent[1].pos_x = -997.0f * 4.0f + 4.1f;
+
+    const int32_t rc = gl_entity_slab_eval_k1k2k3(
+        in_buf, out_buf, cap, 2, 0, 0, GL_ENTITY_MODE_K2 | (24 << 16));
+    const TestEntityOut32* out = (const TestEntityOut32*)out_buf;
+    int fail = 0;
+    if (rc != GL_OK || out[0].cram_count != 1 || out[1].cram_count != 1) {
+        fprintf(stderr, "FAIL: K2 hash collision dedup rc=%d cram0=%d cram1=%d\n",
+            rc, out[0].cram_count, out[1].cram_count);
+        fail = 1;
+    }
+    free(in_buf);
+    free(out_buf);
+    return fail;
+}
+
 int main(void) {
     if (test_abi_and_bounds() != 0) return 1;
     if (test_octree_and_unpack_parity() != 0) return 1;
@@ -422,6 +467,7 @@ int main(void) {
     if (test_light_compute_chunk() != 0) return 1;
     if (test_lca_unpack_delta_roaring() != 0) return 1;
     if (test_antixray_and_encode_avx2_parity() != 0) return 1;
+    if (test_entity_k2_hash_collision_dedup() != 0) return 1;
 
     /* Verify ISA override switching between scalar and active HW ISA. */
     const int32_t initial_isa = goldleaf_native_active_isa();
