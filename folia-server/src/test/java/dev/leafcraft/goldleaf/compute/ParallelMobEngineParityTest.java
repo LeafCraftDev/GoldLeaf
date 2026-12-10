@@ -360,8 +360,19 @@ class ParallelMobEngineParityTest {
         assertTrue(GoldLeafNativeBridge.isAvailable());
         final net.minecraft.world.level.chunk.LevelChunkSection floorSec =
             mock(net.minecraft.world.level.chunk.LevelChunkSection.class);
+        final net.minecraft.world.level.chunk.PalettedContainer<BlockState> floorStates =
+            new net.minecraft.world.level.chunk.PalettedContainer<>(
+                Blocks.AIR.defaultBlockState(),
+                net.minecraft.world.level.chunk.Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY)
+            );
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                floorStates.set(x, 0, z, Blocks.STONE.defaultBlockState());
+            }
+        }
         when(floorSec.hasOnlyAir()).thenReturn(false);
         when(floorSec.paper$getSectionEpoch()).thenReturn(1);
+        when(floorSec.getStates()).thenReturn(floorStates);
         when(floorSec.getBlockState(anyInt(), anyInt(), anyInt())).thenAnswer(inv -> {
             final int y = inv.getArgument(1);
             return y == 0 ? Blocks.STONE.defaultBlockState() : Blocks.AIR.defaultBlockState();

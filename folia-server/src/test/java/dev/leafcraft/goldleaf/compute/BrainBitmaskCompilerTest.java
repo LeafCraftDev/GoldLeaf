@@ -5,6 +5,9 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.behavior.Behavior;
@@ -12,6 +15,7 @@ import net.minecraft.world.entity.ai.behavior.BehaviorControl;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.ai.memory.MemoryStatus;
 import net.minecraft.world.entity.schedule.Activity;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -26,6 +30,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * deduplication ({@code goldleaf-ADR-008}, {@code S-001}).
  */
 class BrainBitmaskCompilerTest {
+
+    @BeforeAll
+    static void bootstrapRegistries() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
 
     private static final class StubBehavior extends Behavior<LivingEntity> {
         StubBehavior(final Map<MemoryModuleType<?>, MemoryStatus> entryCondition) {
@@ -73,7 +83,31 @@ class BrainBitmaskCompilerTest {
         MemoryModuleType<?> registeredMem = null;
         MemoryModuleType<?> overflowMem = null;
 
-        for (int i = 0; i < 140; i++) {
+        // Seed built-in MemoryModuleTypes first so shared static [0..127] bit indices stay
+        // discoverable by subsequent tests in the same JVM suite (e.g. CpuBrainAndGoalGateParityTest).
+        for (final MemoryModuleType<?> mem : BuiltInRegistries.MEMORY_MODULE_TYPE) {
+            final int bit = BrainBitmaskCompiler.bitIndexFor(mem);
+            assertEquals(bit, BrainBitmaskCompiler.bitIndexFor(mem), "bitIndexFor must be stable for the same MemoryModuleType");
+            if (bit >= 0 && bit < 64) {
+                if (lowPres == null) {
+                    lowPres = mem;
+                } else if (lowAbs == null) {
+                    lowAbs = mem;
+                } else if (registeredMem == null) {
+                    registeredMem = mem;
+                }
+            } else if (bit >= 64 && bit < BrainBitmaskCompiler.MAX_MEMORY_BITS) {
+                if (highPres == null) {
+                    highPres = mem;
+                } else if (highAbs == null) {
+                    highAbs = mem;
+                }
+            } else if (bit == -1 && overflowMem == null) {
+                overflowMem = mem;
+            }
+        }
+
+        for (int i = 0; i < 140 && (highPres == null || highAbs == null || overflowMem == null); i++) {
             final MemoryModuleType<Void> mem = new MemoryModuleType<>(Optional.empty());
             final int bit = BrainBitmaskCompiler.bitIndexFor(mem);
             assertEquals(bit, BrainBitmaskCompiler.bitIndexFor(mem), "bitIndexFor must be stable for the same MemoryModuleType");
