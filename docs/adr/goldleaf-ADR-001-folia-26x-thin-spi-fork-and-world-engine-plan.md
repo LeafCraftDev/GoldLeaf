@@ -146,3 +146,13 @@ All stages must be validated against two concrete hardware targets plus strict v
   - Stage 4 native sharding seams & Layer 2 engine (`RegionShardFence`, `RegionMigrationHook`, `DirtyVoxelHaloSink`, `RegionShardArbitrator`, `LevelTicks`/`ServerPlayer` cross-seam hooks, `GoldLeafShardLeaseTable`, `GoldLeafShardPeerTransport`, `GoldLeafShardEngine`, `ShardingBootstrapRegistrar`, and multi-world Tier 4 `0x0D`/`0x0E` RPC).
   - Stage 5 (`io_uring` Netty 4.2 transport, `BytecodeFoliaPreflightProvider`, `LcaNetWireEngine` per-world residency resolution, `PaperTelemetrySpi#onRegionTickEnd` driving `GoldLeafMetricsCollector` and `GoldLeafPredictPacer`, and config-gated default-off `BuiltInTechnicalProtocolHandlers` for Servux/Syncmatica/Jade/AppleSkin/Map World-ID; Mob AI deferred past `v0.1`).
 - **Decision §3 (Hardware Benchmark Envelope):** Multi-section `.lca` round-trip, bit-exact `.lca <-> .mca` migration (`LcaMigrationCli --verify`), zero-NBT CoW write bypass, workstation auto-tuner, and Stage 5 telemetry/pacer/protocol gates are verified by `Adr001Decision3VerificationTest` under `GoldLeafTestSuite` and `PaperSpiTestSuite`. Physical Floor (4–8 core NVMe/HDD + live vanilla redstone farms) and Ceiling (4+ node `LeafShard` cluster) hardware benchmarks remain environment-gated before transitioning status from `In Progress` to `Accepted`.
+
+---
+
+## Amendment (2026-12-09): Hybrid Engine Fork Charter
+
+GoldLeaf is an **effortful, test-backed Hybrid Engine Fork**, not a "razor-thin" patchset constrained to ~4–5 SPI seams. The initial "thin fork" framing in §1–§2 is formally superseded by the following charter:
+
+- **Mission:** Retain full Bukkit/Paper/Folia Java plugin API compatibility and vanilla technical-gameplay parity while intentionally owning and replacing the Mojang/Paper internal subsystems that impose structural ceilings on memory residency, world storage, visual-horizon streaming, world generation, and native compute.
+- **Architectural Modularity (`Layer 1` / `Layer 2`):** Clean `Layer 1` (`ca.spottedleaf.moonrise.spi.*` / `io.papermc.paper.*`) vs. `Layer 2` (`dev.leafcraft.goldleaf.*`) SPI separation and `GL-PATCH-001` static audits remain enforced for testability, licensing clarity, and engineering discipline—not as a barrier against deep, test-verified engine replacement (such as `goldleaf-ADR-040` `Sparse LcaNativeChunk` residency and zero-hydration `.lca` streaming).
+- **Evidence & Parity Bar:** Deeper engine ownership is earned and maintained through mechanical verification gates (JUnit 5 parity suites, JDK 25 `ClassFile` C2 inline checks, C11 ASan/UBSan sanitizer runs, `patch_static_audit.py`, and live `bamboo` benchmarks/JFR profiles).

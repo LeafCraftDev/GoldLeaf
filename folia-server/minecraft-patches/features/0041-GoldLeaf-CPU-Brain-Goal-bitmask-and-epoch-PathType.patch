@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:15:17 -0600
+Subject: [PATCH] GoldLeaf: CPU Brain/Goal bitmask and epoch PathType
+
+
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 29665fd86e95b9c96d897b0e6e2debaf504cd0df..7e21bec73ade0274227fadf3c6a04f7f7ef57f68 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -901,11 +901,14 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             this.goalSelector.tickRunningGoals(false);
+             profiler.pop();
+         } else {
++            final long goldleafMobStateBits = dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.cpuGoalSelectorBitmaskGate
++                ? dev.leafcraft.goldleaf.compute.GoalSelectorBitmaskGate.captureMobState(this).bits()
++                : dev.leafcraft.goldleaf.compute.GoalSelectorBitmaskGate.MobStateBits.UNKNOWN.bits();
+             profiler.push("targetSelector");
+-            this.targetSelector.tick();
++            this.targetSelector.tick(goldleafMobStateBits);
+             profiler.pop();
+             profiler.push("goalSelector");
+-            this.goalSelector.tick();
++            this.goalSelector.tick(goldleafMobStateBits);
+             profiler.pop();
+         }
+ 
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index 2f197a655209ef747af9c6cbdd21307cc5e35aa2..6057f3a6994a6320b379ce76760bfff91cd00d0d 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -510,28 +510,17 @@ public class Brain<E extends LivingEntity> {
+ 
+     private void startEachNonRunningBehavior(final ServerLevel level, final E body) {
+         long time = level.getGameTime();
+-        if (dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.isEnabled()) {
+-            final dev.leafcraft.goldleaf.compute.BrainBitmaskCompiler.CompiledBrainLayout<E> layout = this.goldleafCompiledLayout();
+-            final BehaviorControl<? super E>[] behaviors = layout.behaviors;
+-            final Activity[] activities = layout.activities;
+-            final Set<Activity> active = this.activeActivities;
+-            for (int i = 0, len = layout.count; i < len; i++) {
+-                if (active.contains(activities[i])) {
+-                    final BehaviorControl<? super E> behavior = behaviors[i];
+-                    if (behavior.getStatus() == Behavior.Status.STOPPED
+-                        && layout.passesLiveMasks(i, this.goldleafPresent0, this.goldleafPresent1)) {
+-                        behavior.tryStart(level, body, time);
+-                    }
+-                }
+-            }
+-            for (int i = 0, len = layout.overflowBehaviors.size(); i < len; i++) {
+-                if (active.contains(layout.overflowActivities.get(i))) {
+-                    final BehaviorControl<? super E> behavior = layout.overflowBehaviors.get(i);
+-                    if (behavior.getStatus() == Behavior.Status.STOPPED) {
+-                        behavior.tryStart(level, body, time);
+-                    }
+-                }
+-            }
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.cpuBrainBitmaskGate
++            || dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.isEnabled()) {
++            dev.leafcraft.goldleaf.compute.CpuBrainGate.startNonRunning(
++                this.goldleafCompiledLayout(),
++                this.activeActivities,
++                this.goldleafPresent0,
++                this.goldleafPresent1,
++                level,
++                body,
++                time
++            );
+             return;
+         }
+ 
+@@ -551,6 +540,16 @@ public class Brain<E extends LivingEntity> {
+ 
+     private void tickEachRunningBehavior(final ServerLevel level, final E body) {
+         long timestamp = level.getGameTime();
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.cpuBrainBitmaskGate
++            || dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.isEnabled()) {
++            dev.leafcraft.goldleaf.compute.CpuBrainGate.tickRunning(
++                this.goldleafCompiledLayout(),
++                level,
++                body,
++                timestamp
++            );
++            return;
++        }
+ 
+         for (BehaviorControl<? super E> behavior : this.getRunningBehaviors()) {
+             behavior.tickOrStop(level, body, timestamp);
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index 0439543fbb25ddb974550fe9dbdaa479e330937d..e9a5423edaaba67d3ed9dc1cf82a3089990b96b3 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -26,9 +26,14 @@ public class GoalSelector {
+     private static final Goal.Flag[] GOAL_FLAG_VALUES = Goal.Flag.values(); // Paper - remove streams from GoalSelector
+     private final ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<net.minecraft.world.entity.ai.goal.Goal.Flag> goalTypes = new ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<>(Goal.Flag.class); // Paper - remove streams from GoalSelector
+     private int curRate; // Paper - EAR 2
++    // GoldLeaf start - pure-CPU GoalSelector bitmask gate (goldleaf-ADR-038)
++    private final dev.leafcraft.goldleaf.compute.GoalSelectorBitmaskGate goldleaf$bitmaskGate =
++        new dev.leafcraft.goldleaf.compute.GoalSelectorBitmaskGate();
++    // GoldLeaf end - pure-CPU GoalSelector bitmask gate (goldleaf-ADR-038)
+ 
+     public void addGoal(final int prio, final Goal goal) {
+         this.availableGoals.add(new WrappedGoal(prio, goal));
++        this.goldleaf$bitmaskGate.markDirty();
+     }
+ 
+     public void removeAllGoals(final Predicate<Goal> predicate) {
+@@ -39,6 +44,7 @@ public class GoalSelector {
+         }
+ 
+         this.availableGoals.removeIf(goal -> predicate.test(goal.getGoal()));
++        this.goldleaf$bitmaskGate.markDirty();
+     }
+ 
+     // Paper start - EAR 2
+@@ -48,6 +54,9 @@ public class GoalSelector {
+     }
+ 
+     public boolean hasTasks() {
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.cpuGoalSelectorBitmaskGate) {
++            return this.goldleaf$bitmaskGate.hasRunningGoals(this.availableGoals);
++        }
+         for (final WrappedGoal task : this.availableGoals) {
+             if (task.isRunning()) {
+                 return true;
+@@ -82,6 +91,28 @@ public class GoalSelector {
+     }
+ 
+     public void tick() {
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.cpuGoalSelectorBitmaskGate) {
++            this.tick(dev.leafcraft.goldleaf.compute.GoalSelectorBitmaskGate.MobStateBits.UNKNOWN.bits());
++            return;
++        }
++        this.tickVanilla();
++    }
++
++    // GoldLeaf start - pure-CPU GoalSelector bitmask gate with captured mob state (goldleaf-ADR-038)
++    public void tick(final long goldleafMobStateBits) {
++        if (!dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.cpuGoalSelectorBitmaskGate) {
++            this.tickVanilla();
++            return;
++        }
++        ProfilerFiller profiler = Profiler.get();
++        profiler.push("goalCleanup");
++        this.goldleaf$bitmaskGate.tick(this.availableGoals, this.goalTypes.getBackingSet(), goldleafMobStateBits);
++        profiler.pop();
++        this.tickRunningGoals(true);
++    }
++    // GoldLeaf end - pure-CPU GoalSelector bitmask gate with captured mob state (goldleaf-ADR-038)
++
++    private void tickVanilla() {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("goalCleanup");
+ 
+@@ -120,6 +151,11 @@ public class GoalSelector {
+     public void tickRunningGoals(final boolean forceTickAllRunningGoals) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("goalTick");
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.cpuGoalSelectorBitmaskGate) {
++            this.goldleaf$bitmaskGate.tickRunningGoals(this.availableGoals, forceTickAllRunningGoals);
++            profiler.pop();
++            return;
++        }
+ 
+         for (WrappedGoal goal : this.availableGoals) {
+             if (goal.isRunning() && (forceTickAllRunningGoals || goal.requiresUpdateEveryTick())) {
+diff --git a/net/minecraft/world/level/PathNavigationRegion.java b/net/minecraft/world/level/PathNavigationRegion.java
+index 24e82cff2bc2908852bcd4f1367b54690a65e2da..c8d047f144a5ea96c467fd4fac67044be43af765 100644
+--- a/net/minecraft/world/level/PathNavigationRegion.java
++++ b/net/minecraft/world/level/PathNavigationRegion.java
+@@ -87,6 +87,12 @@ public class PathNavigationRegion implements CollisionGetter {
+         return null;
+     }
+ 
++    // GoldLeaf start - direct chunk lookup for section-epoch PathType cache (goldleaf-ADR-038)
++    public @Nullable ChunkAccess goldleaf$getChunkIfLoaded(final int chunkX, final int chunkZ) {
++        return this.getChunkIfLoaded(chunkX, chunkZ);
++    }
++    // GoldLeaf end - direct chunk lookup for section-epoch PathType cache (goldleaf-ADR-038)
++
+     @Nullable
+     @Override
+     public final FluidState getFluidIfLoaded(BlockPos pos) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 1e11e08463ebcdde2848f5e472f3a77c0bb4f65c..c07742a8c292b4d84f6a8752544a104cb6344c68 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -51,6 +51,19 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.paper$sectionEpoch;
+     }
+ 
++    // GoldLeaf start - section-epoch-fenced 4-bit PathType cache (goldleaf-ADR-038)
++    private dev.leafcraft.goldleaf.compute.@Nullable ChunkEpochPathTypeCache goldleaf$pathTypeCache;
++
++    public dev.leafcraft.goldleaf.compute.ChunkEpochPathTypeCache goldleaf$getOrCreatePathTypeCache() {
++        dev.leafcraft.goldleaf.compute.ChunkEpochPathTypeCache cache = this.goldleaf$pathTypeCache;
++        if (cache == null) {
++            cache = new dev.leafcraft.goldleaf.compute.ChunkEpochPathTypeCache();
++            this.goldleaf$pathTypeCache = cache;
++        }
++        return cache;
++    }
++    // GoldLeaf end - section-epoch-fenced 4-bit PathType cache (goldleaf-ADR-038)
++
+     // GoldLeaf start - ADR-005/ADR-017 zero-per-voxel bulk section install
+     public boolean paper$installUniformBlockSection(
+         final BlockState state,
+diff --git a/net/minecraft/world/level/pathfinder/PathfindingContext.java b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+index 64e1a34de133beccb90486f247e7e74d6535941f..da87957e073aae849a7276b2c3d783bfec4b76fd 100644
+--- a/net/minecraft/world/level/pathfinder/PathfindingContext.java
++++ b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+@@ -25,10 +25,45 @@ public class PathfindingContext {
+     }
+ 
+     public PathType getPathTypeFromState(final int x, final int y, final int z) {
++        // GoldLeaf start - section-epoch-fenced 4-bit PathType cache (goldleaf-ADR-038, S-005)
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.chunkEpochPathTypeCache) {
++            final PathType cached = this.goldleaf$getPathTypeFromSectionCache(x, y, z);
++            if (cached != null) {
++                return cached;
++            }
++        }
++        // GoldLeaf end - section-epoch-fenced 4-bit PathType cache (goldleaf-ADR-038, S-005)
+         BlockPos pos = this.mutablePos.set(x, y, z);
+         return this.cache == null ? WalkNodeEvaluator.getPathTypeFromState(this.level, pos) : this.cache.getOrCompute(this.level, pos);
+     }
+ 
++    private @Nullable PathType goldleaf$getPathTypeFromSectionCache(final int x, final int y, final int z) {
++        final net.minecraft.world.level.chunk.ChunkAccess chunk;
++        if (this.level instanceof net.minecraft.world.level.PathNavigationRegion navRegion) {
++            chunk = navRegion.goldleaf$getChunkIfLoaded(x >> 4, z >> 4);
++        } else if (this.level instanceof ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel chunkSystemLevel) {
++            chunk = chunkSystemLevel.moonrise$getFullChunkIfLoaded(x >> 4, z >> 4);
++        } else {
++            return null;
++        }
++        if (chunk == null) {
++            return PathType.BLOCKED;
++        }
++        if (this.level.isOutsideBuildHeight(y)) {
++            return PathType.OPEN;
++        }
++        final int sectionIdx = chunk.getSectionIndex(y);
++        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        if (sectionIdx < 0 || sectionIdx >= sections.length) {
++            return PathType.OPEN;
++        }
++        final net.minecraft.world.level.chunk.LevelChunkSection section = sections[sectionIdx];
++        if (section == null || section.hasOnlyAir()) {
++            return PathType.OPEN;
++        }
++        return section.goldleaf$getOrCreatePathTypeCache().getOrComputePathType(section, x, y, z);
++    }
++
+     public BlockState getBlockState(final BlockPos pos) {
+         return this.level.getBlockState(pos);
+     }
+diff --git a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+index 638b126749a3784e2c3b89f4ad54c0b0e7b80333..14d1330dd22dd721bf490086a9955b4a9c8c11c8 100644
+--- a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+@@ -418,6 +418,23 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+     @Override
+     public PathType getPathTypeOfMob(final PathfindingContext context, final int x, final int y, final int z, final Mob mob) {
++        // GoldLeaf start - zero-allocation PathType bitmask evaluation (goldleaf-ADR-038)
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.chunkEpochPathTypeCache) {
++            return dev.leafcraft.goldleaf.compute.ChunkEpochPathTypeCache.evaluatePathTypeOfMob(
++                context,
++                x,
++                y,
++                z,
++                mob,
++                this.entityWidth,
++                this.entityHeight,
++                this.entityDepth,
++                this.canPassDoors(),
++                this.canOpenDoors(),
++                this::getPathType
++            );
++        }
++        // GoldLeaf end - zero-allocation PathType bitmask evaluation (goldleaf-ADR-038)
+         Set<PathType> blockTypes = this.getPathTypeWithinMobBB(context, x, y, z);
+         if (blockTypes.size() == 1) {
+             return blockTypes.iterator().next();
+@@ -495,6 +512,9 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+ 
+     @Override
+     public PathType getPathType(final PathfindingContext context, final int x, final int y, final int z) {
++        if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.chunkEpochPathTypeCache) {
++            return dev.leafcraft.goldleaf.compute.ChunkEpochPathTypeCache.getPathTypeStatic(context, x, y, z);
++        }
+         return getPathTypeStatic(context, new BlockPos.MutableBlockPos(x, y, z));
+     }
+ 

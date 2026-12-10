@@ -50,6 +50,15 @@ public interface ColdSectionBackingSpi<T> {
     void writeVanilla(FriendlyByteBuf buffer, IdMap<T> globalMap);
 
     /**
+     * Returns {@code true} if {@link #writeVanillaWithPresets} handles Paper Anti-Xray
+     * {@code presetValues} directly with size matching {@link #getSerializedSize(IdMap, Object[])},
+     * or {@code false} if {@link PalettedContainer} must fall back to an ephemeral materialized copy.
+     */
+    default boolean supportsWriteVanillaWithPresets() {
+        return false;
+    }
+
+    /**
      * Writes Vanilla wire format directly while embedding {@code presetValues} and populating
      * Paper Anti-Xray {@code chunkPacketInfo} without materializing an ephemeral
      * {@link PalettedContainer}.
@@ -115,6 +124,33 @@ public interface ColdSectionBackingSpi<T> {
      * @return {@code true} if this section should promote to {@code HOT_MUTABLE} on read
      */
     default boolean shouldPromoteOnHotRead() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when this cold section backing is already stored in O(1) direct-indexed
+     * {@code BLOCK_MODE_FLAT_BITPACK} format ({@code goldleaf-ADR-040}).
+     */
+    default boolean isFlatBitPack() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when sustained read density on a non-FlatBitPack cold section warrants
+     * off-tick promotion into an off-heap {@code ActiveSlab} {@code BLOCK_MODE_FLAT_BITPACK} slice
+     * under {@code storage.lca-active-mode-a-strict} ({@code goldleaf-ADR-040}).
+     */
+    default boolean shouldPromoteToOffHeapFlatBitPack() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when an active section's sparse dirty overlay has crossed its compaction
+     * threshold and should compact off-tick into an off-heap {@code ActiveSlab}
+     * {@code BLOCK_MODE_FLAT_BITPACK} slice rather than unpacking to Java-heap
+     * {@code SimpleBitStorage} ({@code goldleaf-ADR-040}).
+     */
+    default boolean shouldCompactActiveDirtyOverlay() {
         return false;
     }
 

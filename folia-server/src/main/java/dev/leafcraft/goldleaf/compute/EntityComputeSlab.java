@@ -1,9 +1,10 @@
 package dev.leafcraft.goldleaf.compute;
 
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge;
 import dev.leafcraft.goldleaf.worldgen.OpenClFailureCircuitBreaker;
-import java.lang.foreign.Arena;
+import io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
@@ -49,11 +50,19 @@ public final class EntityComputeSlab implements AutoCloseable {
     public static final int FLAG_SIMPLE_PUSHABLE = 2;
     public static final int FLAG_OVERSIZED = 4;
     public static final int FLAG_HAS_BRAIN = 8;
+    public static final int FLAG_DESPAWN_ELIGIBLE = 16;
 
     public static final int MODE_K1 = 1;
     public static final int MODE_K2 = 2;
     public static final int MODE_K3 = 4;
     public static final int MODE_REGION_HAS_OVERSIZED = 8;
+    public static final int MODE_K3_FILTER_MOBS = 16;
+    public static final int MODE_K5_VOXEL = 32;
+
+    public static final int K5_OUT_FLUID_FREE = 1;
+    public static final int K5_OUT_COLLISION_FREE = 2;
+    public static final int K5_OUT_SPECIAL_FREE = 4;
+    public static final int MAX_CELL_BUCKETS = 32768;
 
     public static final int STATE_IDLE = 0;
     public static final int STATE_REGION_WRITING = 1;
@@ -93,10 +102,12 @@ public final class EntityComputeSlab implements AutoCloseable {
         #define GL_FLAG_SIMPLE_PUSHABLE 2u
         #define GL_FLAG_OVERSIZED 4u
         #define GL_FLAG_HAS_BRAIN 8u
+        #define GL_FLAG_DESPAWN_ELIGIBLE 16u
         #define GL_MODE_K1 1
         #define GL_MODE_K2 2
         #define GL_MODE_K3 4
         #define GL_MODE_REGION_HAS_OVERSIZED 8
+        #define GL_MODE_K3_FILTER_MOBS 16
 
         inline int gl_floor_i32(float v) {
             int iv = (int)v;
@@ -298,7 +309,8 @@ public final class EntityComputeSlab implements AutoCloseable {
                 }
             }
 
-            if ((mode_flags & GL_MODE_K3) != 0) {
+            if ((mode_flags & GL_MODE_K3) != 0
+                && ((mode_flags & GL_MODE_K3_FILTER_MOBS) == 0 || (f & GL_FLAG_DESPAWN_ELIGIBLE) != 0u)) {
                 for (int p = 0; p < n_players; p++) {
                     const ulong poff = off_pl + (ulong)p * 16ul;
                     const float dx = xi - *(__global const float*)(in_buf + poff + 0ul);
@@ -327,7 +339,8 @@ public final class EntityComputeSlab implements AutoCloseable {
     private final int maxCellsBytes;
     private final int maxOutBytes;
 
-    private final @Nullable Arena fallbackArena;
+    private final NativeOffHeapAllocator.@Nullable NativeBlock[] cpuInBlocks = new NativeOffHeapAllocator.NativeBlock[2];
+    private final NativeOffHeapAllocator.@Nullable NativeBlock[] cpuOutBlocks = new NativeOffHeapAllocator.NativeBlock[2];
     private final GoldLeafOpenClBridge.@Nullable PinnedHostSlab[] pinnedIn = new GoldLeafOpenClBridge.PinnedHostSlab[2];
     private final GoldLeafOpenClBridge.@Nullable PinnedHostSlab[] pinnedOut = new GoldLeafOpenClBridge.PinnedHostSlab[2];
     private final ByteBuffer[] inByteBufs = new ByteBuffer[2];
@@ -336,6 +349,9 @@ public final class EntityComputeSlab implements AutoCloseable {
     private final MemorySegment[] outSegments = new MemorySegment[2];
     private final AtomicInteger[] bufStates = { new AtomicInteger(STATE_IDLE), new AtomicInteger(STATE_IDLE) };
     private final int[] javaRefCellHead = new int[CELL_BUCKETS];
+    private NativeOffHeapAllocator.@Nullable NativeBlock parallelCellHeadBlock;
+    private NativeOffHeapAllocator.@Nullable NativeBlock parallelCellNextBlock;
+    private NativeOffHeapAllocator.@Nullable NativeBlock parallelBucketMaskBlock;
 
     private final boolean gpuEnabled;
     private long gpuQueueHandle;
@@ -352,7 +368,6 @@ public final class EntityComputeSlab implements AutoCloseable {
         this.maxOutBytes = (int) ((((long) this.capacity * ENTITY_OUT_STRIDE) + 4095L) & ~4095L);
 
         boolean gpuOk = false;
-        Arena localArena = null;
         if (allowGpu && GoldLeafOpenClBridge.isAvailable() && ensureSharedKernels() != null) {
             final long q = GoldLeafOpenClBridge.createEntitySlabQueue(0, this.maxInBytes, this.maxCellsBytes, this.maxOutBytes);
             if (q != 0L) {
@@ -385,15 +400,29 @@ public final class EntityComputeSlab implements AutoCloseable {
             }
         }
         if (!gpuOk) {
-            localArena = Arena.ofShared();
-            for (int b = 0; b < 2; b++) {
-                this.inSegments[b] = localArena.allocate(this.maxInBytes, 4096L);
-                this.outSegments[b] = localArena.allocate(this.maxOutBytes, 4096L);
-                this.inByteBufs[b] = this.inSegments[b].asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
-                this.outByteBufs[b] = this.outSegments[b].asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+            try {
+                for (int b = 0; b < 2; b++) {
+                    this.cpuInBlocks[b] = NativeOffHeapAllocator.allocateZeroed(this.maxInBytes, 4096L, true);
+                    this.cpuOutBlocks[b] = NativeOffHeapAllocator.allocateZeroed(this.maxOutBytes, 4096L, true);
+                    this.inSegments[b] = this.cpuInBlocks[b].segment().asSlice(0L, this.maxInBytes);
+                    this.outSegments[b] = this.cpuOutBlocks[b].segment().asSlice(0L, this.maxOutBytes);
+                    this.inByteBufs[b] = this.inSegments[b].asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+                    this.outByteBufs[b] = this.outSegments[b].asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
+                }
+            } catch (final Throwable t) {
+                for (int b = 0; b < 2; b++) {
+                    if (this.cpuInBlocks[b] != null) {
+                        this.cpuInBlocks[b].freeNow();
+                        this.cpuInBlocks[b] = null;
+                    }
+                    if (this.cpuOutBlocks[b] != null) {
+                        this.cpuOutBlocks[b].freeNow();
+                        this.cpuOutBlocks[b] = null;
+                    }
+                }
+                throw t;
             }
         }
-        this.fallbackArena = localArena;
         this.gpuEnabled = gpuOk;
     }
 
@@ -611,6 +640,10 @@ public final class EntityComputeSlab implements AutoCloseable {
         return this.outSegments[bufIdx].get(FLOAT_LE, (long) slot * ENTITY_OUT_STRIDE + 16L);
     }
 
+    public int readOutK5Flags(final int bufIdx, final int slot) {
+        return this.outSegments[bufIdx].get(INT_LE, (long) slot * ENTITY_OUT_STRIDE + 20L);
+    }
+
     public long readOutBehMask(final int bufIdx, final int slot) {
         return this.outSegments[bufIdx].get(LONG_LE, (long) slot * ENTITY_OUT_STRIDE + 24L);
     }
@@ -692,17 +725,48 @@ public final class EntityComputeSlab implements AutoCloseable {
         final int nArchetypes,
         final int modeFlags
     ) {
+        return this.evalCpu(bufIdx, nEntities, nPlayers, nArchetypes, modeFlags, null, true);
+    }
+
+    public boolean evalCpu(
+        final int bufIdx,
+        final int nEntities,
+        final int nPlayers,
+        final int nArchetypes,
+        final int modeFlags,
+        final @Nullable MemorySegment optVoxelGrid,
+        final boolean allowFanOut
+    ) {
         if (this.closed.get()) {
             return false;
         }
-        final int rc = GoldLeafNativeBridge.entitySlabEvalK1K2K3(
-            this.inSegments[bufIdx],
-            this.outSegments[bufIdx],
+        final MemorySegment inSeg = this.inSegments[bufIdx];
+        final MemorySegment outSeg = this.outSegments[bufIdx];
+
+        if (allowFanOut
+            && nEntities >= 512
+            && GoldLeafNativeBridge.isAvailable()
+            && RegionReadFanOutSpi.isFanOutActive(null, nEntities)) {
+            if (this.tryEvalCpuParallelSlices(inSeg, outSeg, nEntities, nPlayers, nArchetypes, modeFlags, optVoxelGrid)) {
+                this.bufStates[bufIdx].set(STATE_READY);
+                return true;
+            }
+        }
+
+        final int rc = GoldLeafNativeBridge.entitySlabEvalK1K2K3Range(
+            inSeg,
+            outSeg,
             this.capacity,
+            nEntities,
+            0,
             nEntities,
             nPlayers,
             nArchetypes,
-            modeFlags
+            modeFlags,
+            null,
+            null,
+            0,
+            optVoxelGrid
         );
         if (rc == GoldLeafNativeBridge.GL_OK) {
             this.bufStates[bufIdx].set(STATE_READY);
@@ -711,6 +775,59 @@ public final class EntityComputeSlab implements AutoCloseable {
         evalJavaReference(bufIdx, nEntities, nPlayers, nArchetypes, modeFlags);
         this.bufStates[bufIdx].set(STATE_READY);
         return true;
+    }
+
+    private boolean tryEvalCpuParallelSlices(
+        final MemorySegment inSeg,
+        final MemorySegment outSeg,
+        final int nEntities,
+        final int nPlayers,
+        final int nArchetypes,
+        final int modeFlags,
+        final @Nullable MemorySegment optVoxelGrid
+    ) {
+        if (this.parallelCellHeadBlock == null) {
+            this.parallelCellHeadBlock = NativeOffHeapAllocator.allocateZeroed((long) MAX_CELL_BUCKETS * 4L, 64L, true);
+            this.parallelCellNextBlock = NativeOffHeapAllocator.allocateZeroed((long) this.capacity * 4L, 64L, true);
+            this.parallelBucketMaskBlock = NativeOffHeapAllocator.allocateZeroed(64L, 64L, true);
+        }
+        final MemorySegment cellHeadSeg = this.parallelCellHeadBlock.segment();
+        final MemorySegment cellNextSeg = this.parallelCellNextBlock.segment();
+        final MemorySegment bucketMaskSeg = this.parallelBucketMaskBlock.segment();
+
+        final int buildRc = GoldLeafNativeBridge.entitySlabBuildCells(
+            inSeg,
+            this.capacity,
+            nEntities,
+            modeFlags,
+            cellHeadSeg,
+            cellNextSeg,
+            bucketMaskSeg
+        );
+        if (buildRc != GoldLeafNativeBridge.GL_OK) {
+            return false;
+        }
+        final int bucketMask = bucketMaskSeg.get(INT_LE, 0L);
+        return RegionReadFanOutSpi.dispatchRange(nEntities, 256, (startIdx, endIdx) -> {
+            final int rc = GoldLeafNativeBridge.entitySlabEvalK1K2K3Range(
+                inSeg,
+                outSeg,
+                this.capacity,
+                nEntities,
+                startIdx,
+                endIdx,
+                nPlayers,
+                nArchetypes,
+                modeFlags,
+                bucketMask > 0 ? cellHeadSeg : null,
+                bucketMask > 0 ? cellNextSeg : null,
+                bucketMask,
+                optVoxelGrid
+            );
+            if (rc != GoldLeafNativeBridge.GL_OK) {
+                throw new IllegalStateException("gl_entity_slab_eval_k1k2k3_range failed with rc=" + rc);
+            }
+        });
     }
 
     public void evalJavaReference(
@@ -725,6 +842,7 @@ public final class EntityComputeSlab implements AutoCloseable {
         final boolean doK1 = (modeFlags & MODE_K1) != 0;
         final boolean doK2 = (modeFlags & MODE_K2) != 0;
         final boolean doK3 = (modeFlags & MODE_K3) != 0;
+        final boolean filterK3Mobs = (modeFlags & MODE_K3_FILTER_MOBS) != 0;
         final boolean regionHasOversized = (modeFlags & MODE_REGION_HAS_OVERSIZED) != 0;
         int maxCollisions = (modeFlags >>> 16) & 0xFF;
         if (maxCollisions <= 0) {
@@ -809,6 +927,10 @@ public final class EntityComputeSlab implements AutoCloseable {
                     for (int dz = -1; dz <= 1 && !fallback; dz++) {
                         for (int dx = -1; dx <= 1 && !fallback; dx++) {
                             final int h = (((cx + dx) * 73856093) ^ ((cz + dz) * 19349663)) & (CELL_BUCKETS - 1);
+                            int j = this.javaRefCellHead[h];
+                            if (j < 0 || (j == i && cellNext[j] < 0)) {
+                                continue;
+                            }
                             boolean dup = false;
                             for (int s = 0; s < seenCount; s++) {
                                 if (seenBuckets[s] == h) {
@@ -820,7 +942,6 @@ public final class EntityComputeSlab implements AutoCloseable {
                                 continue;
                             }
                             seenBuckets[seenCount++] = h;
-                            int j = this.javaRefCellHead[h];
                             int guard = 0;
                             while (j >= 0 && guard < 256) {
                                 if (j != i) {
@@ -881,7 +1002,7 @@ public final class EntityComputeSlab implements AutoCloseable {
                 }
             }
 
-            if (doK3) {
+            if (doK3 && (!filterK3Mobs || (f & FLAG_DESPAWN_ELIGIBLE) != 0)) {
                 for (int p = 0; p < nPlayers; p++) {
                     final long poff = offPl + (long) p * PLAYER_IN_STRIDE;
                     final float dx = xi - in.get(FLOAT_LE, poff);
@@ -924,10 +1045,27 @@ public final class EntityComputeSlab implements AutoCloseable {
                 GoldLeafOpenClBridge.releasePinnedSlab(this.pinnedOut[b].nativeHandle());
                 this.pinnedOut[b] = null;
             }
+            if (this.cpuInBlocks[b] != null) {
+                this.cpuInBlocks[b].freeNow();
+                this.cpuInBlocks[b] = null;
+            }
+            if (this.cpuOutBlocks[b] != null) {
+                this.cpuOutBlocks[b].freeNow();
+                this.cpuOutBlocks[b] = null;
+            }
             this.bufStates[b].set(STATE_IDLE);
         }
-        if (this.fallbackArena != null) {
-            this.fallbackArena.close();
+        if (this.parallelCellHeadBlock != null) {
+            this.parallelCellHeadBlock.freeNow();
+            this.parallelCellHeadBlock = null;
+        }
+        if (this.parallelCellNextBlock != null) {
+            this.parallelCellNextBlock.freeNow();
+            this.parallelCellNextBlock = null;
+        }
+        if (this.parallelBucketMaskBlock != null) {
+            this.parallelBucketMaskBlock.freeNow();
+            this.parallelBucketMaskBlock = null;
         }
     }
 }

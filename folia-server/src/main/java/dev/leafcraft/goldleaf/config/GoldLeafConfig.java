@@ -507,6 +507,18 @@ public final class GoldLeafConfig {
         @Setting("explosion-raycast")
         @Comment("Enables native small-batch explosion raycast acceleration when available.")
         public boolean explosionRaycast = true;
+
+        @Setting("page-cache-advisor-enabled")
+        @Comment("Opt-in JDK 25 FFM posix_fadvise(POSIX_FADV_DONTNEED) off-thread page-cache eviction for flushed .lca region files (default false; goldleaf-ADR-038).")
+        public boolean pageCacheAdvisorEnabled = false;
+
+        @Setting("page-cache-advisor-auto-detect-cgroup-v2")
+        @Comment("When page-cache-advisor-enabled is true, inspects /sys/fs/cgroup/memory.max so page-cache eviction targets memory-capped containers (default true; goldleaf-ADR-038).")
+        public boolean pageCacheAdvisorAutoDetectCgroupV2 = true;
+
+        @Setting("page-cache-advisor-min-file-bytes")
+        @Comment("Minimum .lca region file size in bytes before advising POSIX_FADV_DONTNEED (>= 0, default 65536; goldleaf-ADR-038).")
+        public long pageCacheAdvisorMinFileBytes = 65_536L;
     }
 
     @ConfigSerializable
@@ -558,6 +570,78 @@ public final class GoldLeafConfig {
         @Setting("scratch-pool-shrink-interval-ticks")
         @Comment("Tick interval between high-water-mark trimming passes on TickThread scratch pools (must be >= 20, default 1200; goldleaf-ADR-037).")
         public int scratchPoolShrinkIntervalTicks = 1_200;
+
+        @Setting("dynamic-simulation-distance-enabled")
+        @Comment("Opt-in per-region closed-loop dynamic simulation distance clamped to [dynamic-sim-min-distance, configured simulation-distance] without shrinking view-distance (default false; goldleaf-ADR-038).")
+        public boolean dynamicSimulationDistanceEnabled = false;
+
+        @Setting("dynamic-sim-min-distance")
+        @Comment("Minimum effective simulation distance floor when dynamic simulation distance is active (>= 2, default 4; goldleaf-ADR-038).")
+        public int dynamicSimMinDistance = 4;
+
+        @Setting("dynamic-sim-pressure-mspt-ms")
+        @Comment("Region EWMA MSPT threshold in milliseconds triggering dynamic simulation-distance step-down ([15.0, 48.0], default 40.0; goldleaf-ADR-038).")
+        public double dynamicSimPressureMsptMs = 40.0D;
+
+        @Setting("dynamic-sim-heap-trigger-ratio")
+        @Comment("JVM heap occupancy ratio triggering dynamic simulation-distance step-down ((0.0, 1.0], default 0.75; goldleaf-ADR-038).")
+        public double dynamicSimHeapTriggerRatio = 0.75D;
+
+        @Setting("dynamic-sim-slab-trigger-ratio")
+        @Comment("Off-heap ActiveSlab occupancy ratio triggering dynamic simulation-distance step-down ((0.0, 1.0], default 0.80; goldleaf-ADR-038).")
+        public double dynamicSimSlabTriggerRatio = 0.80D;
+
+        @Setting("dynamic-sim-step-down-hold-ticks")
+        @Comment("Consecutive pressured ticks required before stepping dynamic simulation distance down by 1 (>= 1, default 40; goldleaf-ADR-038).")
+        public int dynamicSimStepDownHoldTicks = 40;
+
+        @Setting("dynamic-sim-step-up-calm-ticks")
+        @Comment("Consecutive calm ticks required before stepping dynamic simulation distance up by 1 (>= 1, default 200; goldleaf-ADR-038).")
+        public int dynamicSimStepUpCalmTicks = 200;
+
+        @Setting("dynamic-sim-pin-contraptions")
+        @Comment("Retains TICK_TICKET_LEVEL on outer chunks satisfying the 4-rule non-sticky mechanical contraption predicate when dynamic simulation distance shrinks (default true; goldleaf-ADR-038).")
+        public boolean dynamicSimPinContraptions = true;
+
+        @Setting("dynamic-sim-pin-emergency-mspt-ms")
+        @Comment("Region EWMA MSPT ceiling at or above which automatic contraption pinning yields to protect tick stability (> 0.0, default 48.0; goldleaf-ADR-038).")
+        public double dynamicSimPinEmergencyMsptMs = 48.0D;
+
+        @Setting("dynamic-sim-max-pinned-chunks")
+        @Comment("Hard cap on simultaneously pinned contraption chunks per region (>= 1, default 64; goldleaf-ADR-038, S-002).")
+        public int dynamicSimMaxPinnedChunks = 64;
+
+        @Setting("defer-unloaded-regionizer-stubs")
+        @Comment("Opt-in deferral of empty INACCESSIBLE level 34..44 NewChunkHolder stubs from ThreadedRegionizer until ticketLevel <= 33 or chunk/entity/POI data attaches, with Global Region stub drain (default false; goldleaf-ADR-039).")
+        public boolean deferUnloadedRegionizerStubs = false;
+
+        @Setting("intra-region-read-fanout-enabled")
+        @Comment("Opt-in Phase-Split Read-Only dynamic intra-region parallelism borrowing idle tick threads for zero-event NaturalSpawner pre-filtering and parallel off-heap EntityComputeSlab slices (default false; goldleaf-ADR-039).")
+        public boolean intraRegionReadFanoutEnabled = false;
+
+        @Setting("intra-region-read-fanout-enter-mspt")
+        @Comment("Region rolling 5s MSPT threshold (ms) to engage read-only intra-region fan-out ([5.0, 200.0], default 35.0; goldleaf-ADR-039).")
+        public double intraRegionReadFanoutEnterMspt = 35.0D;
+
+        @Setting("intra-region-read-fanout-exit-mspt")
+        @Comment("Region rolling 5s MSPT threshold (ms) to disengage read-only intra-region fan-out ([1.0, enter-mspt], default 25.0; goldleaf-ADR-039).")
+        public double intraRegionReadFanoutExitMspt = 25.0D;
+
+        @Setting("intra-region-read-fanout-max-workers")
+        @Comment("Maximum background daemon workers borrowed from idle tick-thread headroom for read-only intra-region fan-out ([1, 16], default 4; goldleaf-ADR-039).")
+        public int intraRegionReadFanoutMaxWorkers = 4;
+
+        @Setting("contextual-region-splitting-enabled")
+        @Comment("Opt-in load- and idle-thread-gated Empty-Halo Seam Split heuristics in ThreadedRegionizer (default false; goldleaf-ADR-041).")
+        public boolean contextualRegionSplittingEnabled = false;
+
+        @Setting("contextual-region-split-enter-mspt")
+        @Comment("Region rolling 5s MSPT threshold (ms) to engage contextual Empty-Halo Seam Split ([5.0, 200.0], default 35.0; goldleaf-ADR-041).")
+        public double contextualRegionSplitEnterMspt = 35.0D;
+
+        @Setting("contextual-region-split-cooldown-seconds")
+        @Comment("Per-region split/merge hysteresis cooldown in seconds preventing repeated oscillation ([5, 300], default 20; goldleaf-ADR-041).")
+        public int contextualRegionSplitCooldownSeconds = 20;
     }
 
     @ConfigSerializable
@@ -862,6 +946,62 @@ public final class GoldLeafConfig {
         @Setting("lca-compact-generated-outer-ring-mode")
         @Comment("Controls immediate off-tick Mode A compaction of freshly generated outer-ring (> simulation-distance) chunks at ChunkFullTask handoff: 'auto' (active on <= 1 GiB heaps or when live heap >= lca-compact-heap-pressure-ratio), 'always', or 'off'.")
         public String lcaCompactGeneratedOuterRingMode = "auto";
+
+        @Setting("ghost-view-ring-enabled")
+        @Comment("Opt-in Tier-2 Ghost View-Ring releasing PLAYER_TICKET post-send for clean outer chunks while retaining client-rendered chunks without ForgetPacket (default false; goldleaf-ADR-038).")
+        public boolean ghostViewRingEnabled = false;
+
+        @Setting("ghost-view-ring-evict-margin-beyond-sim")
+        @Comment("Chunks beyond effective simulation distance before clean outer chunks qualify for Ghost View-Ring ticket release (>= 1, default 2; goldleaf-ADR-038).")
+        public int ghostViewRingEvictMarginBeyondSim = 2;
+
+        @Setting("ghost-view-ring-recall-hysteresis")
+        @Comment("Hysteresis band in chunks between ghost eviction radius and async .lca recall radius (>= 1, default 1; goldleaf-ADR-038).")
+        public int ghostViewRingRecallHysteresis = 1;
+
+        @Setting("ghost-view-ring-max-evictions-per-tick")
+        @Comment("Maximum outer chunks transitioned to Ghost View-Ring per player per tick (>= 1, default 8; goldleaf-ADR-038).")
+        public int ghostViewRingMaxEvictionsPerTick = 8;
+
+        @Setting("ghost-view-ring-trigger-heap-ratio")
+        @Comment("Minimum JVM heap occupancy ratio before Ghost View-Ring starts releasing outer PLAYER_TICKETs ([0.0, 1.0], default 0.60; goldleaf-ADR-038).")
+        public double ghostViewRingTriggerHeapRatio = 0.60D;
+
+        @Setting("region-sorted-recall-batching-enabled")
+        @Comment("Groups each player's dequeued chunk load and Ghost View-Ring recall batch by (regionX, regionZ) anchored on nearest-region priority to prevent intra-batch region ping-pong (default true; goldleaf-ADR-038).")
+        public boolean regionSortedRecallBatchingEnabled = true;
+
+        @Setting("io-read-region-elevator-mode")
+        @Comment("Cross-region C-SCAN async read elevator in MoonriseRegionFileIO: 'auto' enables automatically on Linux rotational disks (/sys/block/*/queue/rotational == 1), 'true' forces on, 'false' disables (default 'auto'; goldleaf-ADR-038).")
+        public String ioReadRegionElevatorMode = "auto";
+
+        @Setting("io-read-elevator-max-burst-per-region")
+        @Comment("Maximum queued async chunk reads drained contiguously for a single region per coalesced turn before advancing for fairness (>= 1, default 32; goldleaf-ADR-038).")
+        public int ioReadElevatorMaxBurstPerRegion = 32;
+
+        @Setting("io-read-elevator-max-concurrent-regions")
+        @Comment("Maximum concurrent region read bursts dispatched simultaneously for CHUNK_DATA (>= 1, default 2; goldleaf-ADR-038).")
+        public int ioReadElevatorMaxConcurrentRegions = 2;
+
+        @Setting("lca-active-mode-a-strict")
+        @Comment("Keeps active .lca-loaded and GPU-generated chunks as Sparse LcaNativeChunk descriptors and promotes hot-read/active-dirty sections off-heap to ActiveSlab FLAT_BITPACK instead of unpacking to Java-heap SimpleBitStorage (default true; goldleaf-ADR-040).")
+        public boolean lcaActiveModeAStrict = true;
+
+        @Setting("direct-lca-visual-streaming")
+        @Comment("Opt-in zero-hydration outer visual-horizon streamer serving clean chunks (> simulation-distance) straight from .lca storage to Netty without hydrating NewChunkHolder/LevelChunk/ThreadedRegionizer entries (default false; goldleaf-ADR-040).")
+        public boolean directLcaVisualStreaming = false;
+
+        @Setting("direct-lca-stream-workers")
+        @Comment("Bounded daemon worker threads for direct outer-ring .lca -> wire streaming ([1, 16], default 2; goldleaf-ADR-040).")
+        public int directLcaStreamWorkers = 2;
+
+        @Setting("direct-lca-stream-max-inflight-per-player")
+        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads per player ([2, 64], default 16; goldleaf-ADR-040).")
+        public int directLcaStreamMaxInflightPerPlayer = 16;
+
+        @Setting("direct-lca-stream-max-inflight-global")
+        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads across all players ([16, 2048], default 256; goldleaf-ADR-040).")
+        public int directLcaStreamMaxInflightGlobal = 256;
     }
 
     @ConfigSerializable
@@ -1219,6 +1359,62 @@ public final class GoldLeafConfig {
         @Comment("Prevents crowds of villagers from repeatedly pathfinding to the same unreachable bed or workstation. 100% farm-safe; bypasses beds/workstations within 6 blocks (default true).")
         public boolean cacheUnreachableVillagerPois = true;
 
+        @Setting("voxel-arena-enabled")
+        @Comment("Opt-in persistent off-heap C11 2 KiB per-section voxel tile arena driving whole WalkNodeEvaluator A* pathfinding and batched K5 air/fluid/collision pre-checks (default false; goldleaf-ADR-039).")
+        public boolean voxelArenaEnabled = false;
+
+        @Setting("voxel-arena-max-mib")
+        @Comment("Hard off-heap memory cap in MiB for the persistent C11 voxel tile arena ([8, 512], default 64; goldleaf-ADR-039, S-002).")
+        public int voxelArenaMaxMib = 64;
+
+        @Setting("cpu-brain-bitmask-gate")
+        @Comment("Enables lossless pure-CPU Brain bitmask precondition gating and allocation-free running-behavior iteration without requiring GPU acceleration (default true; goldleaf-ADR-038).")
+        public boolean cpuBrainBitmaskGate = true;
+
+        @Setting("cpu-goal-selector-bitmask-gate")
+        @Comment("Enables lossless pure-CPU GoalSelector 4-slot locked-flag array and exact-class vanilla goal bitmask pre-filtering (default true; goldleaf-ADR-038).")
+        public boolean cpuGoalSelectorBitmaskGate = true;
+
+        @Setting("chunk-epoch-path-type-cache")
+        @Comment("Enables section-epoch-fenced 4-bit packed PathType caching and zero-allocation WalkNodeEvaluator bounding-box scans (default true; goldleaf-ADR-038).")
+        public boolean chunkEpochPathTypeCache = true;
+
+        @Setting("stationary-floor-collision-guard")
+        @Comment("Enables bit-exact section-epoch-fenced full-cube floor collision short-circuiting for stationary grounded entities in Entity#collide (default true; goldleaf-ADR-038).")
+        public boolean stationaryFloorCollisionGuard = true;
+
+        @Setting("confined-mob-epoch-folding")
+        @Comment("Opt-in ADR-131 Regime 2 confined-mob epoch folding with 0-tick fail-open wakeup on block, entity, damage, or interaction events (default false; goldleaf-ADR-038).")
+        public boolean confinedMobEpochFolding = false;
+
+        @Setting("confined-mob-quiet-window-ticks")
+        @Comment("Consecutive quiet ticks required before an eligible confined vanilla mob folds (>= 1, default 40; goldleaf-ADR-038).")
+        public int confinedMobQuietWindowTicks = 40;
+
+        @Setting("confined-mob-max-folded-ticks")
+        @Comment("Maximum ticks a folded confined mob may remain folded before a mandatory full audit tick (>= 1, default 200; goldleaf-ADR-038).")
+        public int confinedMobMaxFoldedTicks = 200;
+
+        @Setting("parallel-mob-engine-enabled")
+        @Comment("Opt-in Hybrid C11 Slab Parallel Mob Engine for bulk !isFarmExempt ground mobs reading RAII-pinned live .lca FLAT_BITPACK slabs (default false; goldleaf-ADR-041).")
+        public boolean parallelMobEngineEnabled = false;
+
+        @Setting("parallel-mob-engine-enter-mspt")
+        @Comment("Region rolling 5s MSPT threshold (ms) to engage the parallel C11 mob engine ([5.0, 200.0], default 35.0; goldleaf-ADR-041).")
+        public double parallelMobEngineEnterMspt = 35.0D;
+
+        @Setting("parallel-mob-engine-exit-mspt")
+        @Comment("Region rolling 5s MSPT threshold (ms) to disengage the parallel C11 mob engine ([1.0, enter-mspt], default 25.0; goldleaf-ADR-041).")
+        public double parallelMobEngineExitMspt = 25.0D;
+
+        @Setting("parallel-mob-engine-min-mobs")
+        @Comment("Minimum eligible !isFarmExempt ground mobs in a region before dispatching parallel C11 workers ([16, 16384], default 128; goldleaf-ADR-041).")
+        public int parallelMobEngineMinMobs = 128;
+
+        @Setting("parallel-mob-engine-max-workers")
+        @Comment("Maximum idle-core worker slices for the parallel C11 mob engine ([1, 16], default 4; goldleaf-ADR-041).")
+        public int parallelMobEngineMaxWorkers = 4;
+
         @Setting("advanced")
         @Comment("Optional power-user tuning for entity acceleration, fast pathfinding, and overload throttling.")
         public Advanced advanced = new Advanced();
@@ -1309,6 +1505,7 @@ public final class GoldLeafConfig {
         final GoldLeafConfig loaded = load(configDirectory.resolve(FILE_NAME));
         instance = loaded;
         dev.leafcraft.goldleaf.diagnostics.TickHazardMonitor.refreshFromConfig();
+        dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
         if (loaded.diagnostics.logHardwareEnvelopeOnStartup && !hardwareEnvelopeLogged) {
             hardwareEnvelopeLogged = true;
             LOGGER.info("GoldLeaf hardware envelope detected: {}", HardwareEnvelope.detect().describe());
@@ -1710,6 +1907,44 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml threading.scratch-pool-shrink-interval-ticks must be >= 20, got "
                     + this.threading.scratchPoolShrinkIntervalTicks
+            );
+        }
+        if (!Double.isFinite(this.threading.intraRegionReadFanoutEnterMspt)
+            || this.threading.intraRegionReadFanoutEnterMspt < 5.0D
+            || this.threading.intraRegionReadFanoutEnterMspt > 200.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.intra-region-read-fanout-enter-mspt must be in [5.0, 200.0], got "
+                    + this.threading.intraRegionReadFanoutEnterMspt
+            );
+        }
+        if (!Double.isFinite(this.threading.intraRegionReadFanoutExitMspt)
+            || this.threading.intraRegionReadFanoutExitMspt < 1.0D
+            || this.threading.intraRegionReadFanoutExitMspt > this.threading.intraRegionReadFanoutEnterMspt) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.intra-region-read-fanout-exit-mspt must be in [1.0, enter-mspt], got "
+                    + this.threading.intraRegionReadFanoutExitMspt
+            );
+        }
+        if (this.threading.intraRegionReadFanoutMaxWorkers < 1
+            || this.threading.intraRegionReadFanoutMaxWorkers > 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.intra-region-read-fanout-max-workers must be in [1, 16], got "
+                    + this.threading.intraRegionReadFanoutMaxWorkers
+            );
+        }
+        if (!Double.isFinite(this.threading.contextualRegionSplitEnterMspt)
+            || this.threading.contextualRegionSplitEnterMspt < 5.0D
+            || this.threading.contextualRegionSplitEnterMspt > 200.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.contextual-region-split-enter-mspt must be in [5.0, 200.0], got "
+                    + this.threading.contextualRegionSplitEnterMspt
+            );
+        }
+        if (this.threading.contextualRegionSplitCooldownSeconds < 5
+            || this.threading.contextualRegionSplitCooldownSeconds > 300) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.contextual-region-split-cooldown-seconds must be in [5, 300], got "
+                    + this.threading.contextualRegionSplitCooldownSeconds
             );
         }
         if (this.diagnostics.chunkTelemetryMaxListeners < 1) {
@@ -2170,6 +2405,40 @@ public final class GoldLeafConfig {
                     + entAdv.throttleEnterMspt
             );
         }
+        if (this.entities.voxelArenaMaxMib < 8 || this.entities.voxelArenaMaxMib > 512) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.voxel-arena-max-mib must be in [8, 512], got "
+                    + this.entities.voxelArenaMaxMib
+            );
+        }
+        if (!Double.isFinite(this.entities.parallelMobEngineEnterMspt)
+            || this.entities.parallelMobEngineEnterMspt < 5.0D
+            || this.entities.parallelMobEngineEnterMspt > 200.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.parallel-mob-engine-enter-mspt must be in [5.0, 200.0], got "
+                    + this.entities.parallelMobEngineEnterMspt
+            );
+        }
+        if (!Double.isFinite(this.entities.parallelMobEngineExitMspt)
+            || this.entities.parallelMobEngineExitMspt < 1.0D
+            || this.entities.parallelMobEngineExitMspt > this.entities.parallelMobEngineEnterMspt) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.parallel-mob-engine-exit-mspt must be in [1.0, enter-mspt], got "
+                    + this.entities.parallelMobEngineExitMspt
+            );
+        }
+        if (this.entities.parallelMobEngineMinMobs < 16 || this.entities.parallelMobEngineMinMobs > 16384) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.parallel-mob-engine-min-mobs must be in [16, 16384], got "
+                    + this.entities.parallelMobEngineMinMobs
+            );
+        }
+        if (this.entities.parallelMobEngineMaxWorkers < 1 || this.entities.parallelMobEngineMaxWorkers > 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.parallel-mob-engine-max-workers must be in [1, 16], got "
+                    + this.entities.parallelMobEngineMaxWorkers
+            );
+        }
         if (!Double.isFinite(entAdv.throttleExitMspt)
             || entAdv.throttleExitMspt < 0.5D
             || entAdv.throttleExitMspt >= entAdv.throttleEnterMspt) {
@@ -2535,7 +2804,153 @@ public final class GoldLeafConfig {
             );
         }
         this.validateCrowdOffloadConfig();
+        this.validateTieredResidencyAndEntityConfig();
         this.configVersion = CURRENT_VERSION;
+    }
+
+    private void validateTieredResidencyAndEntityConfig() throws ConfigurateException {
+        if (this.nativeAccel.pageCacheAdvisorMinFileBytes < 0L) {
+            throw new ConfigurateException(
+                "goldleaf.yml native-accel.page-cache-advisor-min-file-bytes must be >= 0, got "
+                    + this.nativeAccel.pageCacheAdvisorMinFileBytes
+            );
+        }
+        if (this.threading.dynamicSimMinDistance < 2) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-min-distance must be >= 2, got "
+                    + this.threading.dynamicSimMinDistance
+            );
+        }
+        if (!Double.isFinite(this.threading.dynamicSimPressureMsptMs)
+            || this.threading.dynamicSimPressureMsptMs < 15.0D
+            || this.threading.dynamicSimPressureMsptMs > 48.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-pressure-mspt-ms must be in [15.0, 48.0], got "
+                    + this.threading.dynamicSimPressureMsptMs
+            );
+        }
+        if (!Double.isFinite(this.threading.dynamicSimHeapTriggerRatio)
+            || this.threading.dynamicSimHeapTriggerRatio <= 0.0D
+            || this.threading.dynamicSimHeapTriggerRatio > 1.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-heap-trigger-ratio must be in (0.0, 1.0], got "
+                    + this.threading.dynamicSimHeapTriggerRatio
+            );
+        }
+        if (!Double.isFinite(this.threading.dynamicSimSlabTriggerRatio)
+            || this.threading.dynamicSimSlabTriggerRatio <= 0.0D
+            || this.threading.dynamicSimSlabTriggerRatio > 1.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-slab-trigger-ratio must be in (0.0, 1.0], got "
+                    + this.threading.dynamicSimSlabTriggerRatio
+            );
+        }
+        if (this.threading.dynamicSimStepDownHoldTicks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-step-down-hold-ticks must be >= 1, got "
+                    + this.threading.dynamicSimStepDownHoldTicks
+            );
+        }
+        if (this.threading.dynamicSimStepUpCalmTicks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-step-up-calm-ticks must be >= 1, got "
+                    + this.threading.dynamicSimStepUpCalmTicks
+            );
+        }
+        if (!Double.isFinite(this.threading.dynamicSimPinEmergencyMsptMs)
+            || this.threading.dynamicSimPinEmergencyMsptMs <= 0.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-pin-emergency-mspt-ms must be finite and > 0, got "
+                    + this.threading.dynamicSimPinEmergencyMsptMs
+            );
+        }
+        if (this.threading.dynamicSimMaxPinnedChunks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml threading.dynamic-sim-max-pinned-chunks must be >= 1, got "
+                    + this.threading.dynamicSimMaxPinnedChunks
+            );
+        }
+        if (this.storage.ghostViewRingEvictMarginBeyondSim < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.ghost-view-ring-evict-margin-beyond-sim must be >= 1, got "
+                    + this.storage.ghostViewRingEvictMarginBeyondSim
+            );
+        }
+        if (this.storage.ghostViewRingRecallHysteresis < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.ghost-view-ring-recall-hysteresis must be >= 1, got "
+                    + this.storage.ghostViewRingRecallHysteresis
+            );
+        }
+        if (this.storage.ghostViewRingMaxEvictionsPerTick < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.ghost-view-ring-max-evictions-per-tick must be >= 1, got "
+                    + this.storage.ghostViewRingMaxEvictionsPerTick
+            );
+        }
+        if (!Double.isFinite(this.storage.ghostViewRingTriggerHeapRatio)
+            || this.storage.ghostViewRingTriggerHeapRatio < 0.0D
+            || this.storage.ghostViewRingTriggerHeapRatio > 1.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.ghost-view-ring-trigger-heap-ratio must be in [0.0, 1.0], got "
+                    + this.storage.ghostViewRingTriggerHeapRatio
+            );
+        }
+        if (this.storage.ioReadRegionElevatorMode == null || this.storage.ioReadRegionElevatorMode.isBlank()) {
+            this.storage.ioReadRegionElevatorMode = "auto";
+        } else {
+            this.storage.ioReadRegionElevatorMode = this.storage.ioReadRegionElevatorMode.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        if (!"auto".equals(this.storage.ioReadRegionElevatorMode)
+            && !"true".equals(this.storage.ioReadRegionElevatorMode)
+            && !"false".equals(this.storage.ioReadRegionElevatorMode)) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.io-read-region-elevator-mode must be auto, true, or false, got "
+                    + this.storage.ioReadRegionElevatorMode
+            );
+        }
+        if (this.storage.ioReadElevatorMaxBurstPerRegion < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.io-read-elevator-max-burst-per-region must be >= 1, got "
+                    + this.storage.ioReadElevatorMaxBurstPerRegion
+            );
+        }
+        if (this.storage.ioReadElevatorMaxConcurrentRegions < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.io-read-elevator-max-concurrent-regions must be >= 1, got "
+                    + this.storage.ioReadElevatorMaxConcurrentRegions
+            );
+        }
+        if (this.storage.directLcaStreamWorkers < 1 || this.storage.directLcaStreamWorkers > 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.direct-lca-stream-workers must be in [1, 16], got "
+                    + this.storage.directLcaStreamWorkers
+            );
+        }
+        if (this.storage.directLcaStreamMaxInflightPerPlayer < 2 || this.storage.directLcaStreamMaxInflightPerPlayer > 64) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.direct-lca-stream-max-inflight-per-player must be in [2, 64], got "
+                    + this.storage.directLcaStreamMaxInflightPerPlayer
+            );
+        }
+        if (this.storage.directLcaStreamMaxInflightGlobal < 16 || this.storage.directLcaStreamMaxInflightGlobal > 2048) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.direct-lca-stream-max-inflight-global must be in [16, 2048], got "
+                    + this.storage.directLcaStreamMaxInflightGlobal
+            );
+        }
+        if (this.entities.confinedMobQuietWindowTicks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.confined-mob-quiet-window-ticks must be >= 1, got "
+                    + this.entities.confinedMobQuietWindowTicks
+            );
+        }
+        if (this.entities.confinedMobMaxFoldedTicks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.confined-mob-max-folded-ticks must be >= 1, got "
+                    + this.entities.confinedMobMaxFoldedTicks
+            );
+        }
     }
 
     private void validateCrowdOffloadConfig() throws ConfigurateException {

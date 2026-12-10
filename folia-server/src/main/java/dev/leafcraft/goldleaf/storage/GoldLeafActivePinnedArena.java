@@ -31,8 +31,8 @@ import org.jspecify.annotations.Nullable;
  * sections activate zero-copy off-heap slices on the slab and reclaim leases via {@link Cleaner}
  * safe memory reclamation (preventing use-after-free against concurrent lock-free Folia readers).</p>
  *
- * @governedBy goldleaf-ADR-005, goldleaf-ADR-017
- * @trace S-002, S-004, F-001
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-017, goldleaf-ADR-030, goldleaf-ADR-031, goldleaf-ADR-040
+ * @trace S-002, S-004, S-005, F-001
  */
 public final class GoldLeafActivePinnedArena {
 
@@ -439,7 +439,7 @@ public final class GoldLeafActivePinnedArena {
         long nativeHandle = 0L;
         NativeOffHeapAllocator.NativeBlock nativeBlock = null;
         ByteBuffer directBuf = null;
-        if (deviceIndex >= 0 && GoldLeafOpenClBridge.isAvailable() && tryReservePinnedBudget(allocBytes)) {
+        if (deviceIndex >= 0 && GoldLeafOpenClBridge.isInitializedAndAvailable() && tryReservePinnedBudget(allocBytes)) {
             final GoldLeafOpenClBridge.PinnedHostSlab pinned = GoldLeafOpenClBridge.allocPinnedSlab(deviceIndex, allocBytes);
             if (pinned != null) {
                 nativeHandle = pinned.nativeHandle();

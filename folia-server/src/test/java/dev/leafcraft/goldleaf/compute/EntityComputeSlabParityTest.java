@@ -392,4 +392,76 @@ class EntityComputeSlabParityTest {
             }
         }
     }
+
+    @Test
+    void dynamic32kHashResizingFluctuatingCountsAndMobFilteredK3MatchReferenceAndReleaseOffHeap() throws Exception {
+        final long liveBefore = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes();
+        final int[] tickSizes = { 10_000, 200, 12_000 };
+        final int nPlayers = 50;
+        final int maxCollisions = 8;
+        final int modeFlags = EntityComputeSlab.packModeFlags(
+            EntityComputeSlab.MODE_K2 | EntityComputeSlab.MODE_K3 | EntityComputeSlab.MODE_K3_FILTER_MOBS,
+            maxCollisions
+        );
+
+        try (EntityComputeSlab refSlab = new EntityComputeSlab(12_288, false);
+             EntityComputeSlab cpuSlab = new EntityComputeSlab(12_288, false)) {
+            assertTrue(
+                dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes() > liveBefore,
+                "CPU EntityComputeSlab must allocate via NativeOffHeapAllocator GlobalSession"
+            );
+            final Random rng = new Random(0xC11F17EL);
+            for (final int nEntities : tickSizes) {
+                for (int p = 0; p < nPlayers; p++) {
+                    final float px = (p % 7) * 671.0f - 2000.0f;
+                    final float py = 70.0f + (p % 5) * 4.0f;
+                    final float pz = (p / 7) * 671.0f - 2000.0f;
+                    refSlab.writePlayer(0, nEntities, p, px, py, pz);
+                    cpuSlab.writePlayer(0, nEntities, p, px, py, pz);
+                }
+                for (int i = 0; i < nEntities; i++) {
+                    final int cell = i % nPlayers;
+                    final float baseX = (cell % 7) * 671.0f - 2000.0f;
+                    final float baseZ = (cell / 7) * 671.0f - 2000.0f;
+                    final float x = baseX + (i < 64 ? (i % 4) * 0.25f : (rng.nextFloat() - 0.5f) * 200.0f);
+                    final float y = 64.0f + (i < 64 ? 0.0f : (rng.nextFloat() - 0.5f) * 16.0f);
+                    final float z = baseZ + (i < 64 ? (i / 4) * 0.25f : (rng.nextFloat() - 0.5f) * 200.0f);
+                    int flags = 0;
+                    if (i % 10 != 0) {
+                        flags |= EntityComputeSlab.FLAG_PUSHABLE | EntityComputeSlab.FLAG_SIMPLE_PUSHABLE;
+                    }
+                    if (i % 4 != 0) {
+                        flags |= EntityComputeSlab.FLAG_DESPAWN_ELIGIBLE;
+                    }
+                    refSlab.writeEntity(0, i, x, y, z, 0.30f, 0.90f, 0.30f, 0.0f, flags);
+                    cpuSlab.writeEntity(0, i, x, y, z, 0.30f, 0.90f, 0.30f, 0.0f, flags);
+                }
+
+                refSlab.evalJavaReference(0, nEntities, nPlayers, 0, modeFlags);
+                assertTrue(cpuSlab.evalCpu(0, nEntities, nPlayers, 0, modeFlags));
+
+                for (int i = 0; i < nEntities; i++) {
+                    assertEquals(refSlab.readOutCramCount(0, i), cpuSlab.readOutCramCount(0, i),
+                        "Cram mismatch at N=" + nEntities + " idx=" + i);
+                    assertEquals(refSlab.readOutPushDx(0, i), cpuSlab.readOutPushDx(0, i), 1e-4f,
+                        "pushDx mismatch at N=" + nEntities + " idx=" + i);
+                    assertEquals(refSlab.readOutPushDz(0, i), cpuSlab.readOutPushDz(0, i), 1e-4f,
+                        "pushDz mismatch at N=" + nEntities + " idx=" + i);
+                    assertEquals(refSlab.readOutNearestPlayerIdx(0, i), cpuSlab.readOutNearestPlayerIdx(0, i),
+                        "npIdx mismatch at N=" + nEntities + " idx=" + i);
+                    final float expD2 = refSlab.readOutNearestPlayerDist2(0, i);
+                    final float actD2 = cpuSlab.readOutNearestPlayerDist2(0, i);
+                    if (i % 4 == 0) {
+                        assertEquals(-1, cpuSlab.readOutNearestPlayerIdx(0, i), "Non-mob entity must skip K3 under MODE_K3_FILTER_MOBS");
+                        assertEquals(Float.MAX_VALUE, actD2, "Non-mob entity must retain Float.MAX_VALUE sentinel");
+                    } else {
+                        assertEquals(expD2, actD2, Math.max(1e-2f, Math.abs(expD2) * 1e-5f),
+                            "K3 dist2 mismatch at N=" + nEntities + " idx=" + i);
+                    }
+                }
+            }
+        }
+        assertEquals(liveBefore, dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes(),
+            "Closing CPU EntityComputeSlabs must release all NativeOffHeapAllocator blocks (S-002)");
+    }
 }

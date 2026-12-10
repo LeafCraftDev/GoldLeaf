@@ -107,12 +107,24 @@ public interface OffTickChunkPacketController {
          */
         public boolean isStale(final LevelChunk chunk) {
             Objects.requireNonNull(chunk, "chunk");
-            final LevelChunkSection[] live = chunk.getSections();
-            if (live.length != this.sections.length) {
+            if (chunk.paper$getSparseDescriptor() == null) {
+                final LevelChunkSection[] live = chunk.getSections();
+                if (live.length != this.sections.length) {
+                    return true;
+                }
+                for (int i = 0; i < live.length; i++) {
+                    if (live[i].paper$getSectionEpoch() != this.sections[i].capturedSectionEpoch()) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            final int count = chunk.paper$getSectionCountRaw();
+            if (count != this.sections.length) {
                 return true;
             }
-            for (int i = 0; i < live.length; i++) {
-                if (live[i].paper$getSectionEpoch() != this.sections[i].capturedSectionEpoch()) {
+            for (int i = 0; i < count; i++) {
+                if (chunk.paper$getSectionEpoch(i) != this.sections[i].capturedSectionEpoch()) {
                     return true;
                 }
             }
@@ -121,16 +133,41 @@ public interface OffTickChunkPacketController {
 
         public static ChunkPacketPlan capture(final LevelChunk chunk, final boolean shouldModifyAntiXray) {
             Objects.requireNonNull(chunk, "chunk");
-            final LevelChunkSection[] live = chunk.getSections();
-            final SectionSnapshot[] snaps = new SectionSnapshot[live.length];
-            for (int i = 0; i < live.length; i++) {
-                final LevelChunkSection sec = live[i];
-                final boolean onlyAir = sec.hasOnlyAir();
+            if (chunk.paper$getSparseDescriptor() == null) {
+                final LevelChunkSection[] live = chunk.getSections();
+                final SectionSnapshot[] snaps = new SectionSnapshot[live.length];
+                for (int i = 0; i < live.length; i++) {
+                    final LevelChunkSection sec = live[i];
+                    final boolean onlyAir = sec.hasOnlyAir();
+                    final int palSize = sec.paper$hasMaterializedStates()
+                        ? sec.getStates().data.palette().getSize()
+                        : (onlyAir ? 1 : 2);
+                    snaps[i] = new SectionSnapshot(
+                        i,
+                        sec.paper$getSectionEpoch(),
+                        onlyAir,
+                        palSize,
+                        onlyAir ? 0L : ~0L
+                    );
+                }
+                return new ChunkPacketPlan(chunk.getPos().x(), chunk.getPos().z(), shouldModifyAntiXray, snaps);
+            }
+            final int count = chunk.paper$getSectionCountRaw();
+            final SectionSnapshot[] snaps = new SectionSnapshot[count];
+            for (int i = 0; i < count; i++) {
+                final boolean onlyAir = chunk.paper$isSectionEmpty(i);
+                final LevelChunkSection mat = chunk.paper$getSectionIfMaterialized(i);
+                final int palSize;
+                if (mat != null && mat.paper$hasMaterializedStates()) {
+                    palSize = mat.getStates().data.palette().getSize();
+                } else {
+                    palSize = onlyAir ? 1 : 2;
+                }
                 snaps[i] = new SectionSnapshot(
                     i,
-                    sec.paper$getSectionEpoch(),
+                    chunk.paper$getSectionEpoch(i),
                     onlyAir,
-                    sec.getStates().data.palette().getSize(),
+                    palSize,
                     onlyAir ? 0L : ~0L
                 );
             }

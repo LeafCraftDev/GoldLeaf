@@ -256,6 +256,7 @@ public final class AutosaveLcaModeAPackCoordinator {
                     this.payloadOffset,
                     this.payloadLength,
                     this.flatBits,
+                    this.octreeMask64,
                     pal,
                     this.paletteRuntimeIds,
                     worldId
@@ -347,7 +348,7 @@ public final class AutosaveLcaModeAPackCoordinator {
             && policy.autosaveLcaPackEnabled()
             && computeService != null
             && computeService.isEnabled()
-            && computeService.isGpuAvailable();
+            && computeService.isGpuInitializedAndAvailable();
     }
 
     /**
@@ -541,7 +542,7 @@ public final class AutosaveLcaModeAPackCoordinator {
 
         final boolean needGatherPin = sink == SectionPackSink.FLUSH_DISK || sink == SectionPackSink.ATTACH_RAM_AND_FLUSH_DISK;
         final boolean needAttachPin = sink == SectionPackSink.ATTACH_RAM || sink == SectionPackSink.ATTACH_RAM_AND_FLUSH_DISK;
-        final boolean gpuHost = computeService != null && computeService.isGpuAvailable();
+        final boolean gpuHost = computeService != null && computeService.isGpuInitializedAndAvailable();
         final int deviceIndex = gpuHost ? 0 : -1;
         final int requiredBytes = Math.max(65536, total * LcaModeAPackKernel.SECTION_VOXELS);
 
@@ -961,7 +962,7 @@ public final class AutosaveLcaModeAPackCoordinator {
         if (existing != null && !existing.isClosed()) {
             return existing;
         }
-        if (!computeService.isEnabled()) {
+        if (!computeService.isEnabled() || !computeService.isGpuInitializedAndAvailable()) {
             return null;
         }
         try {

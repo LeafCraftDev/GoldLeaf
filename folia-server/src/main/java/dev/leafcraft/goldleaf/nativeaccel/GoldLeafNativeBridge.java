@@ -62,13 +62,18 @@ public final class GoldLeafNativeBridge {
         MethodHandle antixrayObfuscateMode1,
         MethodHandle antixrayObfuscateMode2,
         MethodHandle lcaEncodeFlatBitpack,
+        MethodHandle lcaPackOrdinalsFlatBitpack,
         MethodHandle lcaUnpackFlatOrdinals,
         MethodHandle oreRasterizeVeinsBatch,
         MethodHandle lightComputeChunk,
         MethodHandle lcaUnpackDeltaRoaring,
         MethodHandle entitySlabEvalK1K2K3,
+        MethodHandle entitySlabBuildCells,
+        MethodHandle entitySlabEvalK1K2K3Range,
+        MethodHandle voxelAStarWalk,
         MethodHandle entityK4MlpEvalBatch,
-        MethodHandle entityTrackerEvalBatch
+        MethodHandle entityTrackerEvalBatch,
+        MethodHandle parallelMobStepRange
     ) {
     }
 
@@ -415,6 +420,41 @@ public final class GoldLeafNativeBridge {
         }
     }
 
+    public static int lcaPackOrdinalsFlatBitpack(
+        final int[] yzxOrdinals,
+        final int flatBits,
+        final int palLen,
+        final int @org.jspecify.annotations.Nullable [] yzxToOctant6,
+        final MemorySegment outBuf,
+        final int outOffset,
+        final int outBufLen,
+        final long @org.jspecify.annotations.Nullable [] outOctreeMask1
+    ) {
+        final Handles h = isLcaCodecEnabled() ? ensureInitialized() : null;
+        if (h == null || yzxOrdinals == null || outBuf == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            final MemorySegment octSeg = yzxToOctant6 != null ? MemorySegment.ofArray(yzxToOctant6) : MemorySegment.NULL;
+            final MemorySegment maskSeg = outOctreeMask1 != null ? MemorySegment.ofArray(outOctreeMask1) : MemorySegment.NULL;
+            return (int) h.lcaPackOrdinalsFlatBitpack().invokeExact(
+                MemorySegment.ofArray(yzxOrdinals),
+                yzxOrdinals.length,
+                flatBits,
+                palLen,
+                octSeg,
+                yzxToOctant6 != null ? yzxToOctant6.length : 0,
+                outBuf,
+                outOffset,
+                outBufLen,
+                maskSeg
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lca_pack_ordinals_flat_bitpack downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
     public static int lcaUnpackFlatOrdinals(
         final byte[] flatPayload,
         final int flatBits,
@@ -466,6 +506,111 @@ public final class GoldLeafNativeBridge {
         } catch (final Throwable t) {
             warnOnce("gl_entity_slab_eval_k1k2k3 downcall failed; falling back to Java", t);
             return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int entitySlabBuildCells(
+        final MemorySegment inBuf,
+        final int cap,
+        final int nEntities,
+        final int modeFlags,
+        final MemorySegment outCellHead,
+        final MemorySegment outCellNext,
+        final MemorySegment outBucketMask
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inBuf == null || outCellHead == null || outCellNext == null || outBucketMask == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.entitySlabBuildCells().invokeExact(
+                inBuf,
+                cap,
+                nEntities,
+                modeFlags,
+                outCellHead,
+                outCellNext,
+                outBucketMask
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_slab_build_cells downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int entitySlabEvalK1K2K3Range(
+        final MemorySegment inBuf,
+        final MemorySegment outBuf,
+        final int cap,
+        final int nEntities,
+        final int startIdx,
+        final int endIdx,
+        final int nPlayers,
+        final int nArchetypes,
+        final int modeFlags,
+        final MemorySegment extCellHead,
+        final MemorySegment extCellNext,
+        final int extBucketMask,
+        final MemorySegment optVoxelGrid
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inBuf == null || outBuf == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            final MemorySegment cellHeadArg = extCellHead != null ? extCellHead : MemorySegment.NULL;
+            final MemorySegment cellNextArg = extCellNext != null ? extCellNext : MemorySegment.NULL;
+            final MemorySegment voxelGridArg = optVoxelGrid != null ? optVoxelGrid : MemorySegment.NULL;
+            return (int) h.entitySlabEvalK1K2K3Range().invokeExact(
+                inBuf,
+                outBuf,
+                cap,
+                nEntities,
+                startIdx,
+                endIdx,
+                nPlayers,
+                nArchetypes,
+                modeFlags,
+                cellHeadArg,
+                cellNextArg,
+                extBucketMask,
+                voxelGridArg
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_entity_slab_eval_k1k2k3_range downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static final int GL_ASTAR_OK = 0;
+    public static final int GL_ASTAR_NO_PATH = 1;
+    public static final int GL_ASTAR_FALLBACK_SPECIAL = 2;
+    public static final int GL_ASTAR_FALLBACK_BOUNDS = 3;
+
+    public static int voxelAStarWalk(
+        final MemorySegment gridView,
+        final int startX, final int startY, final int startZ,
+        final int goalX, final int goalY, final int goalZ,
+        final float mobWidth, final float mobHeight, final int maxFall,
+        final int maxNodes, final int reachDist,
+        final MemorySegment outXyz, final int maxOutNodes, final MemorySegment outLen
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || gridView == null || outXyz == null || outLen == null) {
+            return GL_ASTAR_FALLBACK_SPECIAL;
+        }
+        try {
+            return (int) h.voxelAStarWalk().invokeExact(
+                gridView,
+                startX, startY, startZ,
+                goalX, goalY, goalZ,
+                mobWidth, mobHeight, maxFall,
+                maxNodes, reachDist,
+                outXyz, maxOutNodes, outLen
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_voxel_astar_walk downcall failed; falling back to Java", t);
+            return GL_ASTAR_FALLBACK_SPECIAL;
         }
     }
 
@@ -540,6 +685,78 @@ public final class GoldLeafNativeBridge {
             );
         } catch (final Throwable t) {
             warnOnce("gl_entity_tracker_eval_batch downcall failed; falling back to Java", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static final int GL_MOB_FLAG_HOSTILE = 1 << 0;
+    public static final int GL_MOB_FLAG_ON_GROUND = 1 << 1;
+    public static final int GL_MOB_FLAG_SUN_SENSITIVE = 1 << 2;
+    public static final int GL_MOB_FLAG_HAS_GOAL_POS = 1 << 3;
+
+    public static final int GL_MOB_OUT_COMMIT_OK = 1 << 0;
+    public static final int GL_MOB_OUT_DEFER_TO_SERIAL = 1 << 1;
+    public static final int GL_MOB_OUT_ON_GROUND = 1 << 2;
+    public static final int GL_MOB_OUT_ACQUIRED_TARGET = 1 << 3;
+    public static final int GL_MOB_OUT_CROSSED_CHUNK = 1 << 4;
+    public static final int GL_MOB_OUT_GOAL_UPDATED = 1 << 5;
+
+    public static final int GL_PLAYER_FLAG_TARGETABLE = 1 << 0;
+
+    public static final long GL_SPARSE_KEY_EMPTY = Long.MIN_VALUE;
+    public static final int GL_SPARSE_VOXEL_GRID_BYTES = 24;
+    public static final int GL_LIVE_SECTION_DESC_BYTES = 32;
+    public static final int GL_PARALLEL_MOB_IN_BYTES = 96;
+    public static final int GL_PARALLEL_MOB_OUT_BYTES = 80;
+    public static final int GL_PARALLEL_PLAYER_BYTES = 32;
+
+    /**
+     * Bit-identical 64-bit packed section key matching C11 {@code gl_pack_section_key}
+     * across signed Minecraft world coordinates ({@code ±30,000,000}).
+     */
+    public static long packSparseSectionKey(final int secX, final int secY, final int secZ) {
+        final long ux = Integer.toUnsignedLong(secX) & 0x3FFFFFL;
+        final long uz = Integer.toUnsignedLong(secZ) & 0x3FFFFFL;
+        final long uy = Integer.toUnsignedLong(secY) & 0xFFFFFL;
+        long k = (ux << 42) | (uz << 20) | uy;
+        if (k == GL_SPARSE_KEY_EMPTY) {
+            k ^= 1L;
+        }
+        return k;
+    }
+
+    public static int parallelMobStepRange(
+        final MemorySegment inMobs,
+        final MemorySegment outMobs,
+        final int startIdx,
+        final int endIdx,
+        final MemorySegment players,
+        final int nPlayers,
+        final MemorySegment sparseGrid,
+        final int worldMinY,
+        final int worldMaxY,
+        final int daytimeSunFlag
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inMobs == null || outMobs == null || sparseGrid == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            final MemorySegment playersArg = players != null ? players : MemorySegment.NULL;
+            return (int) h.parallelMobStepRange().invokeExact(
+                inMobs,
+                outMobs,
+                startIdx,
+                endIdx,
+                playersArg,
+                nPlayers,
+                sparseGrid,
+                worldMinY,
+                worldMaxY,
+                daytimeSunFlag
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_parallel_mob_step_range downcall failed; falling back to serial vanilla tick", t);
             return GL_ERR_INVALID_ARG;
         }
     }
@@ -660,6 +877,16 @@ public final class GoldLeafNativeBridge {
                 ),
                 true, criticalHeap
             );
+            final MethodHandle lcaPackOrdinalsFn = bindRequired(
+                linker, lookup, "gl_lca_pack_ordinals_flat_bitpack",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
             final MethodHandle lcaUnpackFn = bindRequired(
                 linker, lookup, "gl_lca_unpack_flat_ordinals",
                 FunctionDescriptor.of(
@@ -716,6 +943,43 @@ public final class GoldLeafNativeBridge {
                 ),
                 false
             );
+            final MethodHandle entitySlabBuildCellsFn = bindRequired(
+                linker, lookup, "gl_entity_slab_build_cells",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                ),
+                false
+            );
+            final MethodHandle entitySlabEvalRangeFn = bindRequired(
+                linker, lookup, "gl_entity_slab_eval_k1k2k3_range",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                false
+            );
+            final MethodHandle voxelAStarWalkFn = bindRequired(
+                linker, lookup, "gl_voxel_astar_walk",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_FLOAT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                ),
+                false
+            );
             // Non-critical FFM downcall: Tier-2 Hybrid K4 INT8 MLP single/batch evaluator.
             final MethodHandle entityK4MlpFn = bindRequired(
                 linker, lookup, "gl_entity_k4_mlp_eval_batch",
@@ -746,6 +1010,20 @@ public final class GoldLeafNativeBridge {
                 false
             );
 
+            final MethodHandle parallelMobStepRangeFn = bindRequired(
+                linker, lookup, "gl_parallel_mob_step_range",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
+
             final int detectedIsa = (int) activeIsaFn.invokeExact();
             LOGGER.info(
                 "[GoldLeafNative] Loaded libgoldleaf_native (abi={}, isa={}, path={})",
@@ -753,8 +1031,9 @@ public final class GoldLeafNativeBridge {
             );
             return new Handles(
                 abi, activeIsaFn, setIsaFn, octreeFn, mode1Fn, mode2Fn,
-                lcaEncFn, lcaUnpackFn, oreRasterFn, lightComputeFn, lcaDeltaRoaringFn,
-                entitySlabEvalFn, entityK4MlpFn, entityTrackerEvalFn
+                lcaEncFn, lcaPackOrdinalsFn, lcaUnpackFn, oreRasterFn, lightComputeFn, lcaDeltaRoaringFn,
+                entitySlabEvalFn, entitySlabBuildCellsFn, entitySlabEvalRangeFn,
+                voxelAStarWalkFn, entityK4MlpFn, entityTrackerEvalFn, parallelMobStepRangeFn
             );
         } catch (final Throwable t) {
             warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);

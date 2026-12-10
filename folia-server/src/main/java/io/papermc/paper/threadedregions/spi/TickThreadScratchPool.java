@@ -1,14 +1,18 @@
 package io.papermc.paper.threadedregions.spi;
 
 import ca.spottedleaf.moonrise.common.util.TickThread;
+import ca.spottedleaf.moonrise.patches.collisions.CollisionUtil;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2BooleanOpenHashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.pathfinder.BinaryHeap;
 import net.minecraft.world.level.pathfinder.Node;
 import net.minecraft.world.level.pathfinder.PathType;
@@ -35,7 +39,9 @@ public final class TickThreadScratchPool {
     public static final int PATH_MAP_FLOOR_CAPACITY = 256;
     public static final int HEAP_FLOOR_CAPACITY = 128;
     public static final int LIST_FLOOR_CAPACITY = 64;
+    public static final int BLOCK_STEP_FLOOR_CAPACITY = 64;
     public static final int SHRINK_TRIGGER_MULTIPLIER = 4;
+    public static final int CHUNK_CACHE_SLOTS = 16;
 
     private static volatile boolean enabled = true;
     private static volatile int shrinkIntervalTicks = DEFAULT_SHRINK_INTERVAL_TICKS;
@@ -50,6 +56,17 @@ public final class TickThreadScratchPool {
     private int pushDepth;
     private int pushListPeak;
 
+    private @Nullable BlockStepScratch blockStepScratch;
+    private int blockStepDepth;
+
+    private @Nullable CollisionContextScratch collisionContextScratch;
+    private int collisionContextDepth;
+
+    private @Nullable ServerLevel chunkCacheWorld;
+    private final long[] chunkCacheKeys = new long[CHUNK_CACHE_SLOTS];
+    private final @Nullable LevelChunk[] chunkCacheValues = new LevelChunk[CHUNK_CACHE_SLOTS];
+    private boolean chunkCacheDirty;
+
     private long tickCounter;
     private long lastShrinkTick;
 
@@ -59,6 +76,12 @@ public final class TickThreadScratchPool {
     private long collisionReentryFallbacks;
     private long pushHits;
     private long pushReentryFallbacks;
+    private long blockStepHits;
+    private long blockStepReentryFallbacks;
+    private long collisionContextHits;
+    private long collisionContextReentryFallbacks;
+    private long chunkCacheHits;
+    private long chunkCacheMisses;
     private long shrinkCount;
 
     public static boolean isEnabled() {
@@ -173,7 +196,103 @@ public final class TickThreadScratchPool {
         }
     }
 
+    public @Nullable BlockStepScratch tryAcquireBlockStepScratch() {
+        if (this.blockStepDepth > 0) {
+            this.blockStepReentryFallbacks++;
+            return null;
+        }
+        this.blockStepDepth = 1;
+        this.blockStepHits++;
+        if (this.blockStepScratch == null) {
+            this.blockStepScratch = new BlockStepScratch();
+        }
+        return this.blockStepScratch;
+    }
+
+    public void releaseBlockStepScratch(final @Nullable BlockStepScratch scratch) {
+        if (scratch == null || scratch != this.blockStepScratch) {
+            return;
+        }
+        try {
+            scratch.reset();
+        } finally {
+            this.blockStepDepth = 0;
+        }
+    }
+
+    public @Nullable CollisionContextScratch tryAcquireCollisionContextScratch(final @Nullable Entity entity) {
+        if (this.collisionContextDepth > 0) {
+            this.collisionContextReentryFallbacks++;
+            return null;
+        }
+        this.collisionContextDepth = 1;
+        this.collisionContextHits++;
+        if (this.collisionContextScratch == null) {
+            this.collisionContextScratch = new CollisionContextScratch();
+        }
+        this.collisionContextScratch.collisionContext.paper$reset(entity);
+        return this.collisionContextScratch;
+    }
+
+    public void releaseCollisionContextScratch(final @Nullable CollisionContextScratch scratch) {
+        if (scratch == null || scratch != this.collisionContextScratch) {
+            return;
+        }
+        try {
+            scratch.collisionContext.paper$reset(null);
+        } finally {
+            this.collisionContextDepth = 0;
+        }
+    }
+
+    public @Nullable LevelChunk getCachedFullChunk(final ServerLevel world, final int chunkX, final int chunkZ) {
+        if (this.chunkCacheWorld != world) {
+            this.chunkCacheMisses++;
+            return null;
+        }
+        final int slot = (chunkX & 3) | ((chunkZ & 3) << 2);
+        final LevelChunk cached = this.chunkCacheValues[slot];
+        if (cached != null) {
+            final long key = ((long) chunkX & 0xFFFFFFFFL) | (((long) chunkZ & 0xFFFFFFFFL) << 32);
+            if (this.chunkCacheKeys[slot] == key) {
+                if (cached.isLoaded()) {
+                    this.chunkCacheHits++;
+                    return cached;
+                }
+                this.chunkCacheValues[slot] = null;
+            }
+        }
+        this.chunkCacheMisses++;
+        return null;
+    }
+
+    public void putCachedFullChunk(final ServerLevel world, final int chunkX, final int chunkZ, final @Nullable LevelChunk chunk) {
+        if (chunk == null || !chunk.isLoaded()) {
+            return;
+        }
+        if (this.chunkCacheWorld != world) {
+            if (this.chunkCacheDirty) {
+                Arrays.fill(this.chunkCacheValues, null);
+                this.chunkCacheDirty = false;
+            }
+            this.chunkCacheWorld = world;
+        }
+        final int slot = (chunkX & 3) | ((chunkZ & 3) << 2);
+        this.chunkCacheKeys[slot] = ((long) chunkX & 0xFFFFFFFFL) | (((long) chunkZ & 0xFFFFFFFFL) << 32);
+        this.chunkCacheValues[slot] = chunk;
+        this.chunkCacheDirty = true;
+    }
+
+    public void clearChunkCache() {
+        if (this.chunkCacheDirty) {
+            Arrays.fill(this.chunkCacheValues, null);
+            this.chunkCacheDirty = false;
+        }
+        this.chunkCacheWorld = null;
+    }
+
     public void onTickEnd() {
+        this.clearChunkCache();
         this.maybeShrink(++this.tickCounter);
     }
 
@@ -197,6 +316,9 @@ public final class TickThreadScratchPool {
                 didShrink = true;
             }
             this.pushListPeak = 0;
+        }
+        if (this.blockStepDepth == 0 && this.blockStepScratch != null) {
+            didShrink |= this.blockStepScratch.shrinkToFloor();
         }
         if (didShrink) {
             this.shrinkCount++;
@@ -225,6 +347,30 @@ public final class TickThreadScratchPool {
 
     public long pushReentryFallbacks() {
         return this.pushReentryFallbacks;
+    }
+
+    public long blockStepHits() {
+        return this.blockStepHits;
+    }
+
+    public long blockStepReentryFallbacks() {
+        return this.blockStepReentryFallbacks;
+    }
+
+    public long collisionContextHits() {
+        return this.collisionContextHits;
+    }
+
+    public long collisionContextReentryFallbacks() {
+        return this.collisionContextReentryFallbacks;
+    }
+
+    public long chunkCacheHits() {
+        return this.chunkCacheHits;
+    }
+
+    public long chunkCacheMisses() {
+        return this.chunkCacheMisses;
     }
 
     public long shrinkCount() {
@@ -454,6 +600,50 @@ public final class TickThreadScratchPool {
             this.peakEntityAabbs = 0;
 
             return shrunk;
+        }
+    }
+
+    public static final class BlockStepScratch {
+        private final LongOpenHashSet visitedBlocks = new LongOpenHashSet(32);
+        private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+        private int peakVisitedBlocks;
+
+        public LongOpenHashSet visitedBlocks() {
+            return this.visitedBlocks;
+        }
+
+        public BlockPos.MutableBlockPos mutablePos() {
+            return this.mutablePos;
+        }
+
+        public void reset() {
+            if (this.visitedBlocks.size() > this.peakVisitedBlocks) {
+                this.peakVisitedBlocks = this.visitedBlocks.size();
+            }
+            this.visitedBlocks.clear();
+        }
+
+        boolean shrinkToFloor() {
+            boolean shrunk = false;
+            if (this.peakVisitedBlocks > BLOCK_STEP_FLOOR_CAPACITY) {
+                this.visitedBlocks.trim(BLOCK_STEP_FLOOR_CAPACITY);
+                shrunk = true;
+            }
+            this.peakVisitedBlocks = 0;
+            return shrunk;
+        }
+    }
+
+    public static final class CollisionContextScratch {
+        private final CollisionUtil.LazyEntityCollisionContext collisionContext = new CollisionUtil.LazyEntityCollisionContext(null);
+        private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+
+        public CollisionUtil.LazyEntityCollisionContext collisionContext() {
+            return this.collisionContext;
+        }
+
+        public BlockPos.MutableBlockPos mutablePos() {
+            return this.mutablePos;
         }
     }
 }

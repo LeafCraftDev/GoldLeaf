@@ -1,0 +1,1672 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:45:14 -0600
+Subject: [PATCH] Paper Layer 1: zero-lambda Connection, hot-loop allocs, stub
+ deferral, read fan-out, and voxel arena SPI
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/queue/ChunkUnloadQueue.java b/ca/spottedleaf/moonrise/patches/chunk_system/queue/ChunkUnloadQueue.java
+index 4e13aee3cd89204e1e8eb2b4bd276fec0dff5f26..e1dff8f0dd3648112b112d5377954c780ee69047 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/queue/ChunkUnloadQueue.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/queue/ChunkUnloadQueue.java
+@@ -60,6 +60,36 @@ public final class ChunkUnloadQueue {
+ 
+         return ret;
+     }
++
++    public List<SectionToUnload> retrieveUnownedSections(
++        final io.papermc.paper.threadedregions.ThreadedRegionizer<
++            io.papermc.paper.threadedregions.TickRegions.TickRegionData,
++            io.papermc.paper.threadedregions.TickRegions.TickRegionSectionData
++        > regionizer
++    ) {
++        final int shift = this.coordinateShift;
++        final List<SectionToUnload> ret = new ArrayList<>();
++
++        for (final Iterator<ConcurrentChainedLong2ReferenceHashTable.TableEntry<UnloadSection>> iterator = this.unloadSections.entryIterator(); iterator.hasNext();) {
++            final ConcurrentChainedLong2ReferenceHashTable.TableEntry<UnloadSection> entry = iterator.next();
++            final long key = entry.getKey();
++            final UnloadSection section = entry.getValue();
++            final int sectionX = CoordinateUtils.getChunkX(key);
++            final int sectionZ = CoordinateUtils.getChunkZ(key);
++            final int chunkX = sectionX << shift;
++            final int chunkZ = sectionZ << shift;
++
++            if (regionizer.getRegionAtUnsynchronised(chunkX, chunkZ) != null) {
++                continue;
++            }
++
++            ret.add(new SectionToUnload(sectionX, sectionZ, section.order, section.chunks.size()));
++        }
++
++        ret.sort((final SectionToUnload s1, final SectionToUnload s2) -> Long.compare(s1.order, s2.order));
++
++        return ret;
++    }
+     // Folia end - threaded regions
+ 
+     public List<SectionToUnload> retrieveForAllRegions() {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 70c9717425ff77ccc6ece2d3b104e6e0dd9ff4cd..a904202f1a1e0041e0115cc6aefaabcec5fe96d7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -1095,7 +1095,9 @@ public final class ChunkHolderManager {
+     private NewChunkHolder createChunkHolder(final long position) {
+         final NewChunkHolder ret = new NewChunkHolder(this.world, CoordinateUtils.getChunkX(position), CoordinateUtils.getChunkZ(position), this.taskScheduler);
+ 
+-        PlatformHooks.get().onChunkHolderCreate(this.world, ret.vanillaChunkHolder);
++        if (!io.papermc.paper.spi.PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled()) {
++            ret.paper$ensureInRegioniser();
++        }
+ 
+         return ret;
+     }
+@@ -1353,13 +1355,95 @@ public final class ChunkHolderManager {
+     }
+ 
+     private void removeChunkHolder(final NewChunkHolder holder) {
++        if (holder.getCurrentChunk() instanceof net.minecraft.world.level.chunk.LevelChunk unloadedChunk) {
++            io.papermc.paper.spi.PaperVoxelArenaSpi.onChunkUnloaded(this.world, unloadedChunk);
++        }
+         holder.onUnload();
+-        this.getCurrentRegionData().autoSaveQueue.remove(holder); // Folia - region threading
+-        ((ChunkSystemServerChunkCache)this.world.getChunkSource()).moonrise$chunkHolderUnload(holder);
+-        PlatformHooks.get().onChunkHolderDelete(this.world, holder.vanillaChunkHolder);
++        final boolean inRegioniser = holder.paper$isInRegioniser();
++        if (inRegioniser) {
++            this.getCurrentRegionData().autoSaveQueue.remove(holder); // Folia - region threading
++            ((ChunkSystemServerChunkCache)this.world.getChunkSource()).moonrise$chunkHolderUnload(holder);
++            PlatformHooks.get().onChunkHolderDelete(this.world, holder.vanillaChunkHolder);
++        }
+         this.chunkHolders.remove(CoordinateUtils.getChunkKey(holder.chunkX, holder.chunkZ));
+     }
+ 
++    // Paper start - drain unowned level 34..44 pure-stub unload sections from Global Region tick (goldleaf-ADR-039, S-002)
++    public int processUnownedStubUnloads() {
++        if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
++            return 0;
++        }
++        final List<ChunkUnloadQueue.SectionToUnload> unownedSections =
++            this.unloadQueue.retrieveUnownedSections(this.world.regioniser);
++        if (unownedSections.isEmpty()) {
++            return 0;
++        }
++
++        final int sectionShift = this.unloadQueue.coordinateShift;
++        final int maxSectionsPerTick = 256;
++        int removedCount = 0;
++        int processedSections = 0;
++
++        for (final ChunkUnloadQueue.SectionToUnload sectionRef : unownedSections) {
++            if (++processedSections > maxSectionsPerTick) {
++                break;
++            }
++            final int sectionLowerX = sectionRef.sectionX() << sectionShift;
++            final int sectionLowerZ = sectionRef.sectionZ() << sectionShift;
++
++            final ReentrantAreaLock.Node ticketLock = this.ticketLockArea.lock(sectionLowerX, sectionLowerZ);
++            try {
++                final ReentrantAreaLock.Node scheduleLock = this.taskScheduler.schedulingLockArea.lock(sectionLowerX, sectionLowerZ);
++                try {
++                    final ChunkUnloadQueue.UnloadSection section =
++                        this.unloadQueue.getSectionUnsynchronized(sectionRef.sectionX(), sectionRef.sectionZ());
++                    if (section == null) {
++                        continue;
++                    }
++
++                    for (final LongIterator iterator = section.chunks.iterator(); iterator.hasNext();) {
++                        final long chunkKey = iterator.nextLong();
++                        final NewChunkHolder holder = this.chunkHolders.get(chunkKey);
++                        if (holder == null) {
++                            iterator.remove();
++                            continue;
++                        }
++                        if (holder.paper$isInRegioniser()) {
++                            // Holder was promoted into ThreadedRegionizer concurrently; leave for its owning region
++                            continue;
++                        }
++                        if (holder.isSafeToUnload() != null) {
++                            continue;
++                        }
++                        if (holder.getCurrentChunk() != null || holder.getEntityChunk() != null || holder.getPoiChunk() != null) {
++                            // Defensive fail-closed: register in regionizer so owning region runs full stage1/stage2/stage3 save
++                            holder.paper$ensureInRegioniser();
++                            continue;
++                        }
++                        final NewChunkHolder.UnloadState state = holder.unloadStage1();
++                        if (state == null) {
++                            iterator.remove();
++                            holder.removeFromUnloadQueue();
++                            this.removeChunkHolder(holder);
++                            removedCount++;
++                        }
++                    }
++
++                    if (section.chunks.isEmpty()) {
++                        this.unloadQueue.removeSection(sectionRef.sectionX(), sectionRef.sectionZ());
++                    }
++                } finally {
++                    this.taskScheduler.schedulingLockArea.unlock(scheduleLock);
++                }
++            } finally {
++                this.ticketLockArea.unlock(ticketLock);
++            }
++        }
++
++        return removedCount;
++    }
++    // Paper end - drain unowned level 34..44 pure-stub unload sections from Global Region tick
++
+     // note: never call while inside the chunk system, this will absolutely break everything
+     public void processUnloads() {
+         TickThread.ensureTickThread("Cannot unload chunks off-main");
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+index 9cb3e2b5a1b26461af680163e3b640104c541752..ff307afc4d04588b18d69f59c47a67e0791cefd1 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+@@ -690,6 +690,7 @@ public final class ChunkTaskScheduler {
+         if (!this.schedulingLockArea.isHeldByCurrentThread(chunkX, chunkZ, getAccessRadius(targetStatus))) {
+             throw new IllegalStateException("Not holding scheduling lock");
+         }
++        chunkHolder.paper$ensureInRegioniser(); // Paper - ensure deferred stub is registered before scheduling generation/load
+ 
+         if (chunkHolder.hasGenerationTask()) {
+             chunkHolder.upgradeGenTarget(targetStatus);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index f01346916b5969fdd328822c7599f0a54d6d9ce4..fb6159c19447171f1c8ae709eb7cdd5cca009738 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -68,6 +68,21 @@ public final class NewChunkHolder {
+ 
+     public final ChunkTaskScheduler scheduler;
+ 
++    // Paper start - opt-in level 34..44 regionizer stub deferral (goldleaf-ADR-039)
++    private volatile boolean paper$inRegioniser;
++
++    public boolean paper$isInRegioniser() {
++        return this.paper$inRegioniser;
++    }
++
++    public void paper$ensureInRegioniser() {
++        if (!this.paper$inRegioniser) {
++            this.paper$inRegioniser = true;
++            PlatformHooks.get().onChunkHolderCreate(this.world, this.vanillaChunkHolder);
++        }
++    }
++    // Paper end - opt-in level 34..44 regionizer stub deferral
++
+     // load/unload state
+ 
+     // chunk data state
+@@ -82,6 +97,7 @@ public final class NewChunkHolder {
+         final ChunkEntitySlices ret;
+         final ReentrantAreaLock.Node schedulingLock = this.scheduler.schedulingLockArea.lock(this.chunkX, this.chunkZ);
+         try {
++            this.paper$ensureInRegioniser(); // Paper - ensure holder in regionizer when entity chunk attaches
+             if (this.entityChunk != null && (transientChunk || !this.entityChunk.isTransient())) {
+                 return this.entityChunk;
+             }
+@@ -221,6 +237,7 @@ public final class NewChunkHolder {
+         if (!this.scheduler.schedulingLockArea.isHeldByCurrentThread(this.chunkX, this.chunkZ)) {
+             throw new IllegalStateException("Must hold scheduling lock");
+         }
++        this.paper$ensureInRegioniser(); // Paper - ensure holder in regionizer when entity data loads
+ 
+         final GenericDataLoadTaskCallback ret = new EntityDataLoadTaskCallback((Consumer)consumer, this);
+ 
+@@ -341,6 +358,7 @@ public final class NewChunkHolder {
+         if (!this.scheduler.schedulingLockArea.isHeldByCurrentThread(this.chunkX, this.chunkZ)) {
+             throw new IllegalStateException("Must hold scheduling lock");
+         }
++        this.paper$ensureInRegioniser(); // Paper - ensure holder in regionizer when POI data loads
+ 
+         final GenericDataLoadTaskCallback ret = new PoiDataLoadTaskCallback((Consumer)consumer, this);
+ 
+@@ -990,6 +1008,9 @@ public final class NewChunkHolder {
+         }
+ 
+         this.oldTicketLevel = newLevel;
++        if (newLevel <= ChunkHolderManager.FULL_LOADED_TICKET_LEVEL) {
++            this.paper$ensureInRegioniser(); // Paper - register deferred stub once ticketLevel <= 33
++        }
+ 
+         final FullChunkStatus oldState = ChunkLevel.fullStatus(oldLevel);
+         final FullChunkStatus newState = ChunkLevel.fullStatus(newLevel);
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 43c723c8a66ab6a4d63e80cb1a723f1462c1f3b4..0582eac54eb4327db5465292ef6f1065a9aa337f 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -1916,16 +1916,23 @@ public final class CollisionUtil {
+         final int minBlockZ = Mth.floor(aabb.minZ - COLLISION_EPSILON) - 1;
+         final int maxBlockZ = Mth.floor(aabb.maxZ + COLLISION_EPSILON) + 1;
+ 
+-        final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+-        final CollisionContext collisionShape = new LazyEntityCollisionContext(entity);
+-        final boolean useEntityCollisionShape = LazyEntityCollisionContext.useEntityCollisionShape(world, entity);
+-
+         // special cases:
+         if (minBlockY > maxBlockY) {
+             // no point in checking
+             return ret;
+         }
+ 
++        // Paper start - reuse TickThreadScratchPool collision context & 4x4 chunk cache
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++            io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.CollisionContextScratch ctxScratch =
++            scratchPool != null ? scratchPool.tryAcquireCollisionContextScratch(entity) : null;
++        final BlockPos.MutableBlockPos mutablePos = ctxScratch != null ? ctxScratch.mutablePos() : new BlockPos.MutableBlockPos();
++        final CollisionContext collisionShape = ctxScratch != null ? ctxScratch.collisionContext() : new LazyEntityCollisionContext(entity);
++        final boolean useEntityCollisionShape = LazyEntityCollisionContext.useEntityCollisionShape(world, entity);
++        try {
++        // Paper end - reuse TickThreadScratchPool collision context & 4x4 chunk cache
++
+         final int minChunkX = minBlockX >> 4;
+         final int maxChunkX = maxBlockX >> 4;
+ 
+@@ -1937,6 +1944,8 @@ public final class CollisionUtil {
+ 
+         final boolean loadChunks = (collisionFlags & COLLISION_FLAG_LOAD_CHUNKS) != 0;
+         final ChunkSource chunkSource = world.getChunkSource();
++        final net.minecraft.server.level.ServerLevel cachedServerLevel =
++            (!loadChunks && world instanceof net.minecraft.server.level.ServerLevel sl) ? sl : null;
+ 
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+@@ -1975,7 +1984,20 @@ public final class CollisionUtil {
+                     }
+                 }
+                 // Folia end - region threading
+-                final ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, loadChunks && ownedChunkWithBuffer);
++                final ChunkAccess chunk;
++                if (cachedServerLevel != null) {
++                    net.minecraft.world.level.chunk.LevelChunk fullChunk =
++                        scratchPool != null ? scratchPool.getCachedFullChunk(cachedServerLevel, currChunkX, currChunkZ) : null;
++                    if (fullChunk == null) {
++                        fullChunk = cachedServerLevel.getChunkSource().getChunkAtIfLoadedImmediately(currChunkX, currChunkZ);
++                        if (fullChunk != null && scratchPool != null) {
++                            scratchPool.putCachedFullChunk(cachedServerLevel, currChunkX, currChunkZ, fullChunk);
++                        }
++                    }
++                    chunk = fullChunk;
++                } else {
++                    chunk = chunkSource.getChunk(currChunkX, currChunkZ, ChunkStatus.FULL, loadChunks && ownedChunkWithBuffer);
++                }
+ 
+                 if (chunk == null) {
+                     if ((collisionFlags & COLLISION_FLAG_COLLIDE_WITH_UNLOADED_CHUNKS) != 0) {
+@@ -2110,6 +2132,11 @@ public final class CollisionUtil {
+         }
+ 
+         return ret;
++        } finally {
++            if (ctxScratch != null) {
++                scratchPool.releaseCollisionContextScratch(ctxScratch);
++            }
++        }
+     }
+ 
+     public static boolean getEntityHardCollisions(final Level world, final Entity entity, AABB aabb,
+@@ -2164,11 +2191,19 @@ public final class CollisionUtil {
+ 
+     public static final class LazyEntityCollisionContext extends EntityCollisionContext {
+ 
++        private Entity paper$currentEntity;
+         private CollisionContext delegate;
+         private boolean delegated;
+ 
+         public LazyEntityCollisionContext(final Entity entity) {
+             super(false, false, 0.0, null, false, entity);
++            this.paper$currentEntity = entity;
++        }
++
++        public void paper$reset(final Entity entity) {
++            this.paper$currentEntity = entity;
++            this.delegate = null;
++            this.delegated = false;
+         }
+ 
+         public static boolean useEntityCollisionShape(final Level world, final Entity entity) {
+@@ -2183,14 +2218,14 @@ public final class CollisionUtil {
+ 
+         public CollisionContext getDelegate() {
+             this.delegated = true;
+-            final Entity entity = super.getEntity();
++            final Entity entity = this.paper$currentEntity;
+             return this.delegate == null ? this.delegate = (entity == null ? CollisionContext.empty() : CollisionContext.of(entity)) : this.delegate;
+         }
+ 
+         @Override
+         public Entity getEntity() {
+             this.getDelegate();
+-            return super.getEntity();
++            return this.paper$currentEntity;
+         }
+ 
+         @Override
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index 439f60383f3b4899d78a0357879e765d2e432ed3..b21c6d79fb061cf5c476fc66b9f07c9cde151dca 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -389,6 +389,9 @@ public final class RegionizedServer {
+         world.updateTickData();
+ 
+         world.moonrise$getChunkTaskScheduler().chunkHolderManager.processTicketUpdates(); // required to eventually process ticket updates
++        if (io.papermc.paper.spi.PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled()) {
++            world.moonrise$getChunkTaskScheduler().chunkHolderManager.processUnownedStubUnloads();
++        }
+     }
+ 
+     private void updateRaids(final ServerLevel world) {
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index cbb352fa0bbfdc06fb6856a5b8e8cce1ebe697b9..5404dc531fe67afca037d7b141c80383fbd7415d 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -53,6 +53,10 @@ public final class TickRegionScheduler {
+     // Folia end - watchdog
+ 
+     private final Scheduler scheduler;
++    // Paper start - live active region counter & rolling MSPT for opt-in read-only intra-region fan-out (goldleaf-ADR-039)
++    private static final AtomicInteger ACTIVE_TICKING_REGIONS = new AtomicInteger();
++    private static volatile TickRegionScheduler ACTIVE_SCHEDULER;
++    // Paper end - live active region counter & rolling MSPT
+ 
+     public static enum SchedulerType {
+         EDF,
+@@ -91,6 +95,7 @@ public final class TickRegionScheduler {
+                 throw new IllegalStateException("Unknown scheduler type: " + schedulerType);
+             }
+         }
++        ACTIVE_SCHEDULER = this;
+     }
+ 
+     public void start() {
+@@ -131,6 +136,35 @@ public final class TickRegionScheduler {
+         return this.scheduler.getAliveThreads().length;
+     }
+ 
++    // Paper start - live active region & idle tick-thread telemetry (goldleaf-ADR-039)
++    public static int getActiveTickingRegions() {
++        return ACTIVE_TICKING_REGIONS.get();
++    }
++
++    public static int getConfiguredTickThreads() {
++        final TickRegionScheduler sched = ACTIVE_SCHEDULER;
++        return sched != null ? Math.max(1, sched.getTotalThreadCount()) : 1;
++    }
++
++    public static int getAvailableIdleTickThreads(final int maxWorkers) {
++        if (maxWorkers <= 0) {
++            return 0;
++        }
++        final int total = getConfiguredTickThreads();
++        final int active = Math.max(1, ACTIVE_TICKING_REGIONS.get());
++        final int idle = total - active;
++        return idle <= 0 ? 0 : Math.min(maxWorkers, idle);
++    }
++
++    public static double getCurrentRegionRollingMspt5s() {
++        final SchedulableTick task = getCurrentTickingTask();
++        if (task instanceof RegionScheduleHandle handle) {
++            return handle.rollingMspt5s;
++        }
++        return 0.0D;
++    }
++    // Paper end - live active region & idle tick-thread telemetry
++
+     private static void setTickingRegion(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
+         final Thread currThread = Thread.currentThread();
+         if (!(currThread instanceof TickThreadRunner tickThreadRunner)) {
+@@ -312,6 +346,7 @@ public final class TickRegionScheduler {
+         protected long intermediateTaskTime = 0L;
+         protected long intermediateTaskTimeCPU = 0L;
+         protected Thread currentTickingThread;
++        protected volatile double rollingMspt5s; // Paper - O(1) lock-free rolling MSPT for fan-out hysteresis
+ 
+         public final TickRegions.TickRegionData region;
+         private final AtomicBoolean cancelled = new AtomicBoolean();
+@@ -482,6 +517,7 @@ public final class TickRegionScheduler {
+ 
+             final FoliaWatchdogThread.RunningTick runningTick = new FoliaWatchdogThread.RunningTick(tickStart, this, Thread.currentThread()); // Folia - region threading
+             WATCHDOG_THREAD.addTick(runningTick); // Folia - region threading
++            ACTIVE_TICKING_REGIONS.incrementAndGet(); // Paper - track concurrent ticking regions
+             try {
+                 // next start isn't updated until the end of this tick
+                 this.tickRegion(tickCount, tickStart, scheduledEnd);
+@@ -490,6 +526,7 @@ public final class TickRegionScheduler {
+                 // regionFailed will schedule a shutdown, so we should avoid letting this region tick further
+                 return false;
+             } finally {
++                ACTIVE_TICKING_REGIONS.decrementAndGet(); // Paper - track concurrent ticking regions
+                 WATCHDOG_THREAD.removeTick(runningTick); // Folia - region threading
+                 final long tickEnd = System.nanoTime();
+                 final long cpuEnd = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getCurrentThreadCpuTime() : 0L;
+@@ -543,6 +580,11 @@ public final class TickRegionScheduler {
+                 this.tickTimes1m.addDataFrom(time);
+                 this.tickTimes5m.addDataFrom(time);
+                 this.tickTimes15m.addDataFrom(time);
++                // Paper start - O(1) rolling MSPT update (~5s EMA alpha=0.04 at 20 TPS)
++                final double tickMs = (time.tickEnd() - time.tickStart()) * 1.0e-6D;
++                final double prev = this.rollingMspt5s;
++                this.rollingMspt5s = prev == 0.0D ? tickMs : (prev * 0.96D + tickMs * 0.04D);
++                // Paper end - O(1) rolling MSPT update
+             }
+         }
+ 
+diff --git a/net/minecraft/network/Connection.java b/net/minecraft/network/Connection.java
+index f077beadd4f7a2b2fde779adcabd35abf07f7a3b..5bda3aefd09b9f32e0779014a487e4dbc0c79786 100644
+--- a/net/minecraft/network/Connection.java
++++ b/net/minecraft/network/Connection.java
+@@ -451,32 +451,44 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+ 
+         packet.onPacketDispatch(this.getPlayer());
+-        if (false && connected && (InnerUtil.canSendImmediate(this, packet) // Folia - region threading - connection fixes
+-            || (io.papermc.paper.util.MCUtil.isMainThread() && packet.isReady() && this.pendingActions.isEmpty()
+-            && (packet.getExtraPackets() == null || packet.getExtraPackets().isEmpty())))) {
+-            this.sendPacket(packet, listener, flush);
+-        } else {
+-            // Write the packets to the queue, then flush - antixray hooks there already
+-            final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
+-            final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
+-            if (!hasExtraPackets) {
+-                this.pendingActions.add(new PacketSendAction(packet, listener, flush));
+-            } else {
+-                final java.util.List<PacketSendAction> actions = new java.util.ArrayList<>(1 + extraPackets.size());
+-                actions.add(new PacketSendAction(packet, null, false)); // Delay the future listener until the end of the extra packets
+-
+-                for (int i = 0, len = extraPackets.size(); i < len;) {
+-                    final Packet<?> extraPacket = extraPackets.get(i);
+-                    final boolean end = ++i == len;
+-                    actions.add(new PacketSendAction(extraPacket, end ? listener : null, end)); // Append listener to the end
++        // Paper start - Optimize network: zero-lambda FIFO-safe uncontended fast-path
++        final java.util.List<Packet<?>> extraPackets = InnerUtil.buildExtraPackets(packet);
++        final boolean hasExtraPackets = extraPackets != null && !extraPackets.isEmpty();
++        if (connected && !hasExtraPackets && packet.isReady() && this.flushingQueue.compareAndSet(false, true)) {
++            boolean sentDirect = false;
++            try {
++                if (this.pendingActions.isEmpty() && this.isConnected()) {
++                    this.sendPacketDirect(packet, listener, flush);
++                    sentDirect = true;
++                }
++            } finally {
++                this.flushingQueue.set(false);
++            }
++            if (sentDirect) {
++                if (this.canWritePackets()) {
++                    this.processQueue();
+                 }
++                return;
++            }
++        }
++        // Write the packets to the queue, then flush - antixray hooks there already
++        if (!hasExtraPackets) {
++            this.pendingActions.add(new PacketSendAction(packet, listener, flush));
++        } else {
++            final java.util.List<PacketSendAction> actions = new java.util.ArrayList<>(1 + extraPackets.size());
++            actions.add(new PacketSendAction(packet, null, false)); // Delay the future listener until the end of the extra packets
+ 
+-                this.pendingActions.addAll(actions);
++            for (int i = 0, len = extraPackets.size(); i < len;) {
++                final Packet<?> extraPacket = extraPackets.get(i);
++                final boolean end = ++i == len;
++                actions.add(new PacketSendAction(extraPacket, end ? listener : null, end)); // Append listener to the end
+             }
+ 
+-            this.flushQueue();
+-            // Paper end - Optimize network
++            this.pendingActions.addAll(actions);
+         }
++
++        this.flushQueue();
++        // Paper end - Optimize network
+     }
+ 
+     public void runOnceConnected(final Consumer<Connection> action) {
+@@ -531,13 +543,28 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     // Paper end - Add netty task scheduling helper
+ 
+     private void sendPacket(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
++        this.sendPacketDirect(packet, listener, flush);
++    }
++
++    // Paper start - Optimize network: zero-lambda Netty dispatch
++    private void sendPacketDirect(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
+         this.sentPackets++;
+         if (this.channel.eventLoop().inEventLoop()) {
+             this.doSendPacket(packet, listener, flush);
+         } else {
+-            this.channel.eventLoop().execute(() -> this.doSendPacket(packet, listener, flush));
++            this.channel.eventLoop().execute(new PacketSendAction(packet, listener, flush, this));
++        }
++    }
++
++    private void sendPacketAction(final PacketSendAction action) {
++        this.sentPackets++;
++        if (this.channel.eventLoop().inEventLoop()) {
++            this.doSendPacket(action.packet, action.listener, action.flush);
++        } else {
++            this.channel.eventLoop().execute(action);
+         }
+     }
++    // Paper end - Optimize network: zero-lambda Netty dispatch
+ 
+     private void doSendPacket(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean flush) {
+         // Paper start - Optimize network
+@@ -580,11 +607,13 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         }
+     }
+ 
++    private final Runnable paper$flushTask = () -> this.channel.flush();
++
+     private void flush() {
+         if (this.channel.eventLoop().inEventLoop()) {
+             this.channel.flush();
+         } else {
+-            this.channel.eventLoop().execute(() -> this.channel.flush());
++            this.channel.eventLoop().execute(this.paper$flushTask);
+         }
+     }
+ 
+@@ -1086,8 +1115,11 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+     }
+ 
+     private static class WrappedConsumer implements Consumer<Connection> {
+-        private final Consumer<Connection> delegate;
+-        private final java.util.concurrent.atomic.AtomicBoolean consumed = new java.util.concurrent.atomic.AtomicBoolean(false);
++        private final @Nullable Consumer<Connection> delegate;
++
++        protected WrappedConsumer() {
++            this.delegate = null;
++        }
+ 
+         private WrappedConsumer(final Consumer<Connection> delegate) {
+             this.delegate = delegate;
+@@ -1097,22 +1129,43 @@ public class Connection extends SimpleChannelInboundHandler<Packet<?>> {
+         public void accept(final Connection connection) {
+             this.delegate.accept(connection);
+         }
+-
+-        public boolean tryMarkConsumed() {
+-            return consumed.compareAndSet(false, true);
+-        }
+-
+-        public boolean isConsumed() {
+-            return consumed.get();
+-        }
+     }
+ 
+-    private static final class PacketSendAction extends WrappedConsumer {
++    private static final class PacketSendAction extends WrappedConsumer implements Runnable {
+         private final Packet<?> packet;
++        private final @Nullable ChannelFutureListener listener;
++        private final boolean flush;
++        private @Nullable Connection target;
+ 
+         private PacketSendAction(final Packet<?> packet, @Nullable final ChannelFutureListener channelFutureListener, final boolean flush) {
+-            super(connection -> connection.sendPacket(packet, channelFutureListener, flush));
++            super();
+             this.packet = packet;
++            this.listener = channelFutureListener;
++            this.flush = flush;
++        }
++
++        private PacketSendAction(
++            final Packet<?> packet,
++            @Nullable final ChannelFutureListener channelFutureListener,
++            final boolean flush,
++            final Connection target
++        ) {
++            super();
++            this.packet = packet;
++            this.listener = channelFutureListener;
++            this.flush = flush;
++            this.target = target;
++        }
++
++        @Override
++        public void accept(final Connection connection) {
++            this.target = connection;
++            connection.sendPacketAction(this);
++        }
++
++        @Override
++        public void run() {
++            this.target.doSendPacket(this.packet, this.listener, this.flush);
+         }
+     }
+     // Paper end - Optimize network
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 2641e5e210fc02b7c5c99b879e84a7aa5a8303ec..a795404b0816091aa70861c008ad2503ab1b2430 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1169,6 +1169,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+         // Paper end - rewrite chunk system
+         // Paper start - Improved watchdog support - move final shutdown items here
++        io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi.shutdown(); // Paper - clean shutdown of read-only fan-out pool (S-002)
++        io.papermc.paper.spi.PaperVoxelArenaSpi.shutdown(); // Paper - clean shutdown of persistent C11 voxel arena (S-002)
+         Util.shutdownExecutors();
+         io.papermc.paper.spi.PaperDiagnosticsSpi.logShutdownSummaryAndAudit(); // GoldLeaf - ADR-016
+         this.onServerExit();
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 86750009d909a807cbdfd5c1790d732beeab985c..7334dd6d057bb15c68b30e796472f3940001dc9b 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -672,9 +672,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             final boolean thunderAllowed = !this.level.paperConfig().environment.disableThunder && this.level.spigotConfig.thunderChance > 0;
+             final net.minecraft.world.level.border.WorldBorder worldBorder = this.level.getWorldBorder();
+             final boolean hasSpawningCategories = !spawningCategories.isEmpty();
+-            for (int i = 0, len = spawningChunks.size(); i < len; i++) {
+-                this.tickSpawningChunk(
+-                    spawningChunks.get(i),
++            final int chunkListLen = spawningChunks.size();
++            if (hasSpawningCategories
++                && chunkListLen >= 64
++                && io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi.isFanOutActive(this.level, chunkListLen)) {
++                this.tickSpawningChunksWithReadOnlyFanOut(
++                    spawningChunks,
+                     spawningCategories,
+                     spawnCookie,
+                     shardFence,
+@@ -685,8 +688,25 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+                     allowSpawnRangeFastPath,
+                     thunderAllowed,
+                     worldBorder,
+-                    hasSpawningCategories
++                    regionizedWorldData.captureTreeGeneration
+                 );
++            } else {
++                for (int i = 0; i < chunkListLen; i++) {
++                    this.tickSpawningChunk(
++                        spawningChunks.get(i),
++                        spawningCategories,
++                        spawnCookie,
++                        shardFence,
++                        regionShift,
++                        categoryLimits,
++                        localPlayers,
++                        nearbyPlayers,
++                        allowSpawnRangeFastPath,
++                        thunderAllowed,
++                        worldBorder,
++                        hasSpawningCategories
++                    );
++                }
+             }
+             // Paper end - hoist shardFence, per-category spawn limits, localPlayers, and NearbyPlayers out of spawning loop
+             } finally { foliaProfiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.SPAWN_TICK); } // Folia - profiler
+@@ -740,6 +760,94 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         }
+     }
+ 
++    // Paper start - Phase-Split read-only candidate pre-filtering for NaturalSpawner (goldleaf-ADR-039)
++    private void tickSpawningChunksWithReadOnlyFanOut(
++        final List<LevelChunk> spawningChunks,
++        final List<MobCategory> spawningCategories,
++        final NaturalSpawner.SpawnState spawnCookie,
++        final io.papermc.paper.threadedregions.spi.@Nullable RegionShardFence shardFence,
++        final int regionShift,
++        final int @Nullable [] categoryLimits,
++        final List<ServerPlayer> localPlayers,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers,
++        final boolean allowSpawnRangeFastPath,
++        final boolean thunderAllowed,
++        final net.minecraft.world.level.border.WorldBorder worldBorder,
++        final boolean captureTreeGeneration
++    ) {
++        final int chunkCount = spawningChunks.size();
++        final int catCount = spawningCategories.size();
++        final LevelChunk[] eligibleChunks = new LevelChunk[chunkCount];
++        final BlockPos[] preDrawnStarts = new BlockPos[chunkCount * catCount];
++        final byte[] keepFlags = new byte[chunkCount * catCount];
++        final boolean rainingAndThundering = thunderAllowed && this.level.isRaining() && this.level.isThundering();
++
++        // Phase 1 (serial on owning TickThread): inhabited time, thunder, and deterministic start-pos draws
++        int eligibleCount = 0;
++        for (int i = 0; i < chunkCount; i++) {
++            final LevelChunk chunk = spawningChunks.get(i);
++            final ChunkPos chunkPos = chunk.getPos();
++            if (shardFence != null
++                && shardFence.isRemoteLeasedSection(this.level, chunkPos.x() >> regionShift, chunkPos.z() >> regionShift)) {
++                continue;
++            }
++            chunk.incrementInhabitedTime();
++            if (rainingAndThundering) {
++                this.level.tickThunder(chunk);
++            }
++            if (!worldBorder.isWithinBounds(chunkPos)) {
++                continue;
++            }
++            final int baseSlot = eligibleCount * catCount;
++            eligibleChunks[eligibleCount++] = chunk;
++            for (int c = 0; c < catCount; c++) {
++                preDrawnStarts[baseSlot + c] = NaturalSpawner.paper$drawRandomStartPos(this.level, chunk);
++            }
++        }
++        if (eligibleCount == 0) {
++            return;
++        }
++
++        // Phase 2 (parallel strictly read-only, zero-event, zero-RNG block/border pre-filter)
++        final int totalSlots = eligibleCount * catCount;
++        final boolean parallelOk = io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi.dispatchRange(
++            totalSlots,
++            32,
++            (startSlot, endSlot) -> {
++                for (int slot = startSlot; slot < endSlot; slot++) {
++                    final LevelChunk chunk = eligibleChunks[slot / catCount];
++                    final BlockPos start = preDrawnStarts[slot];
++                    keepFlags[slot] = (start != null
++                        && NaturalSpawner.paper$isStartPosEligibleReadOnly(
++                            this.level, chunk, start, worldBorder, captureTreeGeneration
++                        )) ? (byte) 1 : (byte) 0;
++                }
++            }
++        );
++        if (!parallelOk) {
++            // Fail-closed serial fallback (S-004): mark every slot eligible so owning thread evaluates all
++            java.util.Arrays.fill(keepFlags, 0, totalSlots, (byte) 1);
++        }
++
++        // Phase 3 (serial on owning TickThread): exact mob-cap checks, entity instantiation & Bukkit events
++        for (int i = 0; i < eligibleCount; i++) {
++            NaturalSpawner.paper$spawnForChunkWithPreFilteredStarts(
++                this.level,
++                eligibleChunks[i],
++                spawnCookie,
++                spawningCategories,
++                categoryLimits,
++                localPlayers,
++                nearbyPlayers,
++                allowSpawnRangeFastPath,
++                preDrawnStarts,
++                keepFlags,
++                i * catCount
++            );
++        }
++    }
++    // Paper end - Phase-Split read-only candidate pre-filtering for NaturalSpawner
++
+     private void getFullChunk(final long chunkKey, final Consumer<LevelChunk> output) {
+         // Paper start - rewrite chunk system
+         // note: bypass currentlyLoaded from getChunkNow
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index ed6aa849a7ba718f673026c74a454f993f791ee5..33d58649d3b863b9d37ff11378c63e16d94282fd 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -27,6 +27,7 @@ import org.jspecify.annotations.Nullable;
+ public class EntityFluidInteraction {
+     private final List<EntityFluidInteraction.Tracker> fluidTrackers = new ArrayList<>();
+     private final Reference2ObjectMap<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> currentAccumulators = new Reference2ObjectArrayMap<>();
++    private boolean dirty; // Paper - skip reset allocations on dry entities
+ 
+     public EntityFluidInteraction(final Set<TagKey<Fluid>> fluidsWithCurrent) {
+         for (TagKey<Fluid> fluid : fluidsWithCurrent) {
+@@ -35,20 +36,53 @@ public class EntityFluidInteraction {
+     }
+ 
+     public boolean update(final Entity entity, final boolean ignoreCurrent) {
+-        this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
+-        this.currentAccumulators.values().forEach(EntityFluidInteraction.CurrentAccumulator::reset);
+-        AABB box = entity.getFluidInteractionBox();
+-        if (box == null) {
++        // Paper start - zero-allocation dry-entity fast-path & TickThread 4x4 chunk cache
++        if (this.dirty) {
++            this.fluidTrackers.removeIf(EntityFluidInteraction.Tracker::reset);
++            for (Entry<TagKey<Fluid>, EntityFluidInteraction.CurrentAccumulator> entry : Reference2ObjectMaps.fastIterable(this.currentAccumulators)) {
++                entry.getValue().reset();
++            }
++            this.dirty = !this.fluidTrackers.isEmpty();
++        } else if (entity.getVehicle() == null && io.papermc.paper.spi.PaperVoxelArenaSpi.isEntityFluidFree(entity)) {
+             return false;
+         }
++        final double boxMinX;
++        final double boxMinY;
++        final double boxMinZ;
++        final double boxMaxX;
++        final double boxMaxY;
++        final double boxMaxZ;
++        if (entity.getVehicle() == null) {
++            final AABB bb = entity.getBoundingBox();
++            boxMinX = bb.minX + 0.001;
++            boxMinY = bb.minY + 0.001;
++            boxMinZ = bb.minZ + 0.001;
++            boxMaxX = bb.maxX - 0.001;
++            boxMaxY = bb.maxY - 0.001;
++            boxMaxZ = bb.maxZ - 0.001;
++        } else {
++            final AABB box = entity.getFluidInteractionBox();
++            if (box == null) {
++                return false;
++            }
++            boxMinX = box.minX;
++            boxMinY = box.minY;
++            boxMinZ = box.minZ;
++            boxMaxX = box.maxX;
++            boxMaxY = box.maxY;
++            boxMaxZ = box.maxZ;
++        }
+ 
+-        int x0 = Mth.floor(box.minX);
+-        int y0 = Mth.floor(box.minY);
+-        int z0 = Mth.floor(box.minZ);
+-        int x1 = Mth.ceil(box.maxX) - 1;
+-        int y1 = Mth.ceil(box.maxY) - 1;
+-        int z1 = Mth.ceil(box.maxZ) - 1;
+-        if (!hasFluidAndLoaded(entity.level(), x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1)) {
++        int x0 = Mth.floor(boxMinX);
++        int y0 = Mth.floor(boxMinY);
++        int z0 = Mth.floor(boxMinZ);
++        int x1 = Mth.ceil(boxMaxX) - 1;
++        int y1 = Mth.ceil(boxMaxY) - 1;
++        int z1 = Mth.ceil(boxMaxZ) - 1;
++        final Level levelObj = entity.level();
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++            io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++        if (!hasFluidAndLoaded(levelObj, scratchPool, x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1)) {
+             return false;
+         }
+ 
+@@ -59,18 +93,30 @@ public class EntityFluidInteraction {
+         Holder<Fluid> lastFluidType = null;
+         EntityFluidInteraction.Tracker tracker = null;
+         EntityFluidInteraction.CurrentAccumulator current = null;
+-        BlockGetter level = entity.level();
++        BlockGetter level = levelObj;
+         BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
++        final net.minecraft.server.level.ServerLevel serverLevel =
++            levelObj instanceof net.minecraft.server.level.ServerLevel sl ? sl : null;
++        int cachedChunkX = Integer.MIN_VALUE;
++        int cachedChunkZ = Integer.MIN_VALUE;
++        net.minecraft.world.level.chunk.LevelChunk cachedChunk = null;
+ 
+         for (int x = x0; x <= x1; x++) {
++            final int cx = x >> 4;
+             for (int y = y0; y <= y1; y++) {
+                 for (int z = z0; z <= z1; z++) {
++                    final int cz = z >> 4;
++                    if (serverLevel != null && (cx != cachedChunkX || cz != cachedChunkZ)) {
++                        cachedChunk = resolveFullChunk(serverLevel, scratchPool, cx, cz);
++                        cachedChunkX = cx;
++                        cachedChunkZ = cz;
++                    }
+                     mutablePos.set(x, y, z);
+-                    FluidState fluidState = level.getFluidState(mutablePos);
++                    FluidState fluidState = cachedChunk != null ? cachedChunk.getFluidState(x, y, z) : level.getFluidState(mutablePos);
+                     if (!fluidState.isEmpty()) {
+                         double fluidBottom = mutablePos.getY();
+                         double fluidTop = fluidBottom + fluidState.getHeight(level, mutablePos);
+-                        if (!(fluidTop < box.minY)) {
++                        if (!(fluidTop < boxMinY)) {
+                             Holder<Fluid> fluidType = fluidState.typeHolder();
+                             if (fluidType != lastFluidType) {
+                                 lastFluidType = fluidType;
+@@ -108,10 +154,35 @@ public class EntityFluidInteraction {
+             }
+         }
+ 
+-        return lastFluidType != null;
++        if (lastFluidType != null) {
++            this.dirty = true;
++            return true;
++        }
++        return false;
++    }
++
++    private static net.minecraft.world.level.chunk.@Nullable LevelChunk resolveFullChunk(
++        final net.minecraft.server.level.ServerLevel serverLevel,
++        final io.papermc.paper.threadedregions.spi.@Nullable TickThreadScratchPool scratchPool,
++        final int chunkX,
++        final int chunkZ
++    ) {
++        net.minecraft.world.level.chunk.LevelChunk chunk =
++            scratchPool != null ? scratchPool.getCachedFullChunk(serverLevel, chunkX, chunkZ) : null;
++        if (chunk == null) {
++            chunk = serverLevel.getChunkSource().getChunkAtIfLoadedImmediately(chunkX, chunkZ);
++            if (chunk != null && scratchPool != null) {
++                scratchPool.putCachedFullChunk(serverLevel, chunkX, chunkZ, chunk);
++            }
++        }
++        return chunk;
+     }
+ 
+-    private static boolean hasFluidAndLoaded(final Level level, final int x0, final int y0, final int z0, final int x1, final int y1, final int z1) {
++    private static boolean hasFluidAndLoaded(
++        final Level level,
++        final io.papermc.paper.threadedregions.spi.@Nullable TickThreadScratchPool scratchPool,
++        final int x0, final int y0, final int z0, final int x1, final int y1, final int z1
++    ) {
+         int sectionX0 = SectionPos.blockToSectionCoord(x0);
+         int sectionY0 = SectionPos.blockToSectionCoord(y0);
+         int sectionZ0 = SectionPos.blockToSectionCoord(z0);
+@@ -119,10 +190,14 @@ public class EntityFluidInteraction {
+         int sectionY1 = SectionPos.blockToSectionCoord(y1);
+         int sectionZ1 = SectionPos.blockToSectionCoord(z1);
+         boolean hasFluid = false;
++        final net.minecraft.server.level.ServerLevel serverLevel =
++            level instanceof net.minecraft.server.level.ServerLevel sl ? sl : null;
+ 
+         for (int chunkZ = sectionZ0; chunkZ <= sectionZ1; chunkZ++) {
+             for (int chunkX = sectionX0; chunkX <= sectionX1; chunkX++) {
+-                ChunkAccess chunk = level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
++                final ChunkAccess chunk = serverLevel != null
++                    ? resolveFullChunk(serverLevel, scratchPool, chunkX, chunkZ)
++                    : level.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false);
+                 if (chunk == null) {
+                     return false;
+                 }
+@@ -140,6 +215,7 @@ public class EntityFluidInteraction {
+ 
+         return hasFluid;
+     }
++    // Paper end - zero-allocation dry-entity fast-path & TickThread 4x4 chunk cache
+ 
+     private EntityFluidInteraction.Tracker getOrCreateTrackerFor(final Holder<Fluid> fluidType) {
+         for (EntityFluidInteraction.Tracker tracker : this.fluidTrackers) {
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index b4398a8ae986ea2e0625284f990be9e02bca1a89..7486841666cb4f8c7edc887287a0615cd0f2277a 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -203,6 +203,10 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         this.pathfindingMalus.put(pathType, cost);
+     }
+ 
++    public boolean paper$hasCustomPathfindingMalus() {
++        return !this.pathfindingMalus.isEmpty();
++    }
++
+     public void onPathfindingStart() {
+     }
+ 
+@@ -964,14 +968,18 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         final int y = pos.getY();
+         final int x = pos.getX();
+         final int z = pos.getZ();
+-        final net.minecraft.world.level.block.state.BlockState east = level.getBlockStateIfLoaded(new BlockPos(x + 1, y, z));
+-        final net.minecraft.world.level.block.state.BlockState west = level.getBlockStateIfLoaded(new BlockPos(x - 1, y, z));
+-        final net.minecraft.world.level.block.state.BlockState south = level.getBlockStateIfLoaded(new BlockPos(x, y, z + 1));
+-        final net.minecraft.world.level.block.state.BlockState north = level.getBlockStateIfLoaded(new BlockPos(x, y, z - 1));
+-        return east != null && east.blocksMotion()
+-            && west != null && west.blocksMotion()
+-            && south != null && south.blocksMotion()
+-            && north != null && north.blocksMotion();
++        final BlockPos eastPos = new BlockPos(x + 1, y, z);
++        final BlockPos westPos = new BlockPos(x - 1, y, z);
++        final BlockPos southPos = new BlockPos(x, y, z + 1);
++        final BlockPos northPos = new BlockPos(x, y, z - 1);
++        final net.minecraft.world.level.block.state.BlockState east = level.getBlockStateIfLoaded(eastPos);
++        final net.minecraft.world.level.block.state.BlockState west = level.getBlockStateIfLoaded(westPos);
++        final net.minecraft.world.level.block.state.BlockState south = level.getBlockStateIfLoaded(southPos);
++        final net.minecraft.world.level.block.state.BlockState north = level.getBlockStateIfLoaded(northPos);
++        return east != null && !east.getCollisionShape(level, eastPos).isEmpty()
++            && west != null && !west.getCollisionShape(level, westPos).isEmpty()
++            && south != null && !south.getCollisionShape(level, southPos).isEmpty()
++            && north != null && !north.getCollisionShape(level, northPos).isEmpty();
+     }
+     // GoldLeaf end - ADR-131 Regime 2 confined-mob epoch folder hook (goldleaf-ADR-038)
+ 
+diff --git a/net/minecraft/world/level/BlockGetter.java b/net/minecraft/world/level/BlockGetter.java
+index 2a4c928281c7e455d6f210aeb599881855d328f8..0f28f1499e9783fabbe1c1bf7ab653f8a7c0e8b1 100644
+--- a/net/minecraft/world/level/BlockGetter.java
++++ b/net/minecraft/world/level/BlockGetter.java
+@@ -206,134 +206,401 @@ public interface BlockGetter extends LevelHeightAccessor {
+         return missFactory.apply(context);
+     }
+ 
++    // Paper start - zero-allocation scalarized forEachBlockIntersectedBetween with TickThreadScratchPool
+     static boolean forEachBlockIntersectedBetween(final Vec3 from, final Vec3 to, final AABB aabbAtTarget, final BlockGetter.BlockStepVisitor visitor) {
+-        Vec3 travel = to.subtract(from);
+-        if (travel.lengthSqr() < Mth.square(1.0E-5F)) {
+-            for (BlockPos blockPos : BlockPos.betweenClosed(aabbAtTarget)) {
+-                if (!visitor.visit(blockPos, 0)) {
+-                    return false;
++        final double dx = to.x - from.x;
++        final double dy = to.y - from.y;
++        final double dz = to.z - from.z;
++        final double travelLenSqr = dx * dx + dy * dy + dz * dz;
++
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++            io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
++        final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.BlockStepScratch scratch =
++            scratchPool != null ? scratchPool.tryAcquireBlockStepScratch() : null;
++        final BlockPos.MutableBlockPos cursor = scratch != null ? scratch.mutablePos() : new BlockPos.MutableBlockPos();
++
++        try {
++            if (travelLenSqr < Mth.square(1.0E-5F)) {
++                final int minX = Mth.floor(aabbAtTarget.minX);
++                final int minY = Mth.floor(aabbAtTarget.minY);
++                final int minZ = Mth.floor(aabbAtTarget.minZ);
++                final int maxX = Mth.floor(aabbAtTarget.maxX);
++                final int maxY = Mth.floor(aabbAtTarget.maxY);
++                final int maxZ = Mth.floor(aabbAtTarget.maxZ);
++                for (int z = minZ; z <= maxZ; z++) {
++                    for (int y = minY; y <= maxY; y++) {
++                        for (int x = minX; x <= maxX; x++) {
++                            if (!visitor.visit(cursor.set(x, y, z), 0)) {
++                                return false;
++                            }
++                        }
++                    }
+                 }
++                return true;
+             }
+ 
+-            return true;
+-        } else {
+-            LongSet visitedBlocks = new LongOpenHashSet();
+-
+-            for (BlockPos blockPos : BlockPos.betweenCornersInDirection(aabbAtTarget.move(travel.scale(-1.0)), travel)) {
+-                if (!visitor.visit(blockPos, 0)) {
+-                    return false;
+-                }
++            final int eMinX = Mth.floor(aabbAtTarget.minX);
++            final int eMinY = Mth.floor(aabbAtTarget.minY);
++            final int eMinZ = Mth.floor(aabbAtTarget.minZ);
++            final int eMaxX = Mth.floor(aabbAtTarget.maxX);
++            final int eMaxY = Mth.floor(aabbAtTarget.maxY);
++            final int eMaxZ = Mth.floor(aabbAtTarget.maxZ);
++
++            final int sMinX = Mth.floor(aabbAtTarget.minX - dx);
++            final int sMinY = Mth.floor(aabbAtTarget.minY - dy);
++            final int sMinZ = Mth.floor(aabbAtTarget.minZ - dz);
++            final int sMaxX = Mth.floor(aabbAtTarget.maxX - dx);
++            final int sMaxY = Mth.floor(aabbAtTarget.maxY - dy);
++            final int sMaxZ = Mth.floor(aabbAtTarget.maxZ - dz);
++
++            final double boxSizeX = aabbAtTarget.maxX - aabbAtTarget.minX;
++            final double boxSizeY = aabbAtTarget.maxY - aabbAtTarget.minY;
++            final double boxSizeZ = aabbAtTarget.maxZ - aabbAtTarget.minZ;
++
++            final double xDot = Math.abs(dx);
++            final double yDot = Math.abs(dy);
++            final double zDot = Math.abs(dz);
++            final int xSign = dx >= 0.0 ? 1 : -1;
++            final int ySign = dy >= 0.0 ? 1 : -1;
++            final int zSign = dz >= 0.0 ? 1 : -1;
++            final int cornerDirX;
++            final int cornerDirY;
++            final int cornerDirZ;
++            if (xDot <= yDot && xDot <= zDot) {
++                cornerDirX = -xSign;
++                cornerDirY = -zSign;
++                cornerDirZ = ySign;
++            } else if (yDot <= zDot) {
++                cornerDirX = zSign;
++                cornerDirY = -ySign;
++                cornerDirZ = -xSign;
++            } else {
++                cornerDirX = -ySign;
++                cornerDirY = xSign;
++                cornerDirZ = -zSign;
++            }
+ 
+-                visitedBlocks.add(blockPos.asLong());
++            final double toCornerX = Mth.lerp(0.5, aabbAtTarget.minX, aabbAtTarget.maxX) + boxSizeX * 0.5 * cornerDirX;
++            final double toCornerY = Mth.lerp(0.5, aabbAtTarget.minY, aabbAtTarget.maxY) + boxSizeY * 0.5 * cornerDirY;
++            final double toCornerZ = Mth.lerp(0.5, aabbAtTarget.minZ, aabbAtTarget.maxZ) + boxSizeZ * 0.5 * cornerDirZ;
++            final double fromCornerX = toCornerX - dx;
++            final double fromCornerY = toCornerY - dy;
++            final double fromCornerZ = toCornerZ - dz;
++
++            final int signX = Mth.sign(dx);
++            final int signY = Mth.sign(dy);
++            final int signZ = Mth.sign(dz);
++            final double tDeltaX = signX == 0 ? Double.MAX_VALUE : signX / dx;
++            final double tDeltaY = signY == 0 ? Double.MAX_VALUE : signY / dy;
++            final double tDeltaZ = signZ == 0 ? Double.MAX_VALUE : signZ / dz;
++            double tX = tDeltaX * (signX > 0 ? 1.0 - Mth.frac(fromCornerX) : Mth.frac(fromCornerX));
++            double tY = tDeltaY * (signY > 0 ? 1.0 - Mth.frac(fromCornerY) : Mth.frac(fromCornerY));
++            double tZ = tDeltaZ * (signZ > 0 ? 1.0 - Mth.frac(fromCornerZ) : Mth.frac(fromCornerZ));
++
++            // Exact same-block-box fast-path: zero LongOpenHashSet touches when start/end integer bounds match and ray never crosses a voxel face.
++            if (sMinX == eMinX && sMinY == eMinY && sMinZ == eMinZ
++                && sMaxX == eMaxX && sMaxY == eMaxY && sMaxZ == eMaxZ
++                && tX > 1.0 && tY > 1.0 && tZ > 1.0) {
++                return visitCornersInDirectionNoDedupe(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, dx, dy, dz, cursor, visitor);
+             }
+ 
+-            int iterations = addCollisionsAlongTravel(visitedBlocks, travel, aabbAtTarget, visitor);
+-            if (iterations < 0) {
++            final LongSet visitedBlocks = scratch != null ? scratch.visitedBlocks() : new LongOpenHashSet();
++            if (!visitCornersInDirectionRecord(sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ, dx, dy, dz, visitedBlocks, cursor, visitor)) {
+                 return false;
+             }
+ 
+-            for (BlockPos blockPos : BlockPos.betweenCornersInDirection(aabbAtTarget, travel)) {
+-                if (visitedBlocks.add(blockPos.asLong()) && !visitor.visit(blockPos, iterations + 1)) {
+-                    return false;
++            int cornerVisitedBlockX = Mth.floor(fromCornerX);
++            int cornerVisitedBlockY = Mth.floor(fromCornerY);
++            int cornerVisitedBlockZ = Mth.floor(fromCornerZ);
++            final double clipDx = toCornerX - fromCornerX;
++            final double clipDy = toCornerY - fromCornerY;
++            final double clipDz = toCornerZ - fromCornerZ;
++            int iterations = 0;
++
++            while (tX <= 1.0 || tY <= 1.0 || tZ <= 1.0) {
++                if (tX < tY) {
++                    if (tX < tZ) {
++                        cornerVisitedBlockX += signX;
++                        tX += tDeltaX;
++                    } else {
++                        cornerVisitedBlockZ += signZ;
++                        tZ += tDeltaZ;
++                    }
++                } else if (tY < tZ) {
++                    cornerVisitedBlockY += signY;
++                    tY += tDeltaY;
++                } else {
++                    cornerVisitedBlockZ += signZ;
++                    tZ += tDeltaZ;
++                }
++
++                final double hitScale = clipUnitBlockScale(
++                    cornerVisitedBlockX,
++                    cornerVisitedBlockY,
++                    cornerVisitedBlockZ,
++                    fromCornerX,
++                    fromCornerY,
++                    fromCornerZ,
++                    clipDx,
++                    clipDy,
++                    clipDz
++                );
++                if (!Double.isNaN(hitScale)) {
++                    iterations++;
++                    final double hitX = fromCornerX + hitScale * clipDx;
++                    final double hitY = fromCornerY + hitScale * clipDy;
++                    final double hitZ = fromCornerZ + hitScale * clipDz;
++                    final double cornerHitX = Mth.clamp(hitX, cornerVisitedBlockX + 1.0E-5F, cornerVisitedBlockX + 1.0 - 1.0E-5F);
++                    final double cornerHitY = Mth.clamp(hitY, cornerVisitedBlockY + 1.0E-5F, cornerVisitedBlockY + 1.0 - 1.0E-5F);
++                    final double cornerHitZ = Mth.clamp(hitZ, cornerVisitedBlockZ + 1.0E-5F, cornerVisitedBlockZ + 1.0 - 1.0E-5F);
++                    final int oppositeCornerX = Mth.floor(cornerHitX - boxSizeX * cornerDirX);
++                    final int oppositeCornerY = Mth.floor(cornerHitY - boxSizeY * cornerDirY);
++                    final int oppositeCornerZ = Mth.floor(cornerHitZ - boxSizeZ * cornerDirZ);
++                    if (!visitCornersInDirectionDedupe(
++                        Math.min(cornerVisitedBlockX, oppositeCornerX),
++                        Math.min(cornerVisitedBlockY, oppositeCornerY),
++                        Math.min(cornerVisitedBlockZ, oppositeCornerZ),
++                        Math.max(cornerVisitedBlockX, oppositeCornerX),
++                        Math.max(cornerVisitedBlockY, oppositeCornerY),
++                        Math.max(cornerVisitedBlockZ, oppositeCornerZ),
++                        dx, dy, dz,
++                        visitedBlocks,
++                        cursor,
++                        iterations,
++                        visitor
++                    )) {
++                        return false;
++                    }
+                 }
+             }
+ 
+-            return true;
++            return visitCornersInDirectionDedupe(
++                eMinX, eMinY, eMinZ, eMaxX, eMaxY, eMaxZ,
++                dx, dy, dz,
++                visitedBlocks,
++                cursor,
++                iterations + 1,
++                visitor
++            );
++        } finally {
++            if (scratch != null) {
++                scratchPool.releaseBlockStepScratch(scratch);
++            }
+         }
+     }
+ 
+-    private static int addCollisionsAlongTravel(
+-        final LongSet visitedBlocks, final Vec3 deltaMove, final AABB aabbAtTarget, final BlockGetter.BlockStepVisitor visitor
++    private static boolean visitCornersInDirectionNoDedupe(
++        final int minX, final int minY, final int minZ,
++        final int maxX, final int maxY, final int maxZ,
++        final double dx, final double dy, final double dz,
++        final BlockPos.MutableBlockPos cursor,
++        final BlockGetter.BlockStepVisitor visitor
+     ) {
+-        double boxSizeX = aabbAtTarget.getXsize();
+-        double boxSizeY = aabbAtTarget.getYsize();
+-        double boxSizeZ = aabbAtTarget.getZsize();
+-        Vec3i cornerDir = getFurthestCorner(deltaMove);
+-        Vec3 toCenter = aabbAtTarget.getCenter();
+-        Vec3 toCorner = new Vec3(
+-            toCenter.x() + boxSizeX * 0.5 * cornerDir.getX(),
+-            toCenter.y() + boxSizeY * 0.5 * cornerDir.getY(),
+-            toCenter.z() + boxSizeZ * 0.5 * cornerDir.getZ()
+-        );
+-        Vec3 fromCorner = toCorner.subtract(deltaMove);
+-        int cornerVisitedBlockX = Mth.floor(fromCorner.x);
+-        int cornerVisitedBlockY = Mth.floor(fromCorner.y);
+-        int cornerVisitedBlockZ = Mth.floor(fromCorner.z);
+-        int signX = Mth.sign(deltaMove.x);
+-        int signY = Mth.sign(deltaMove.y);
+-        int signZ = Mth.sign(deltaMove.z);
+-        double tDeltaX = signX == 0 ? Double.MAX_VALUE : signX / deltaMove.x;
+-        double tDeltaY = signY == 0 ? Double.MAX_VALUE : signY / deltaMove.y;
+-        double tDeltaZ = signZ == 0 ? Double.MAX_VALUE : signZ / deltaMove.z;
+-        double tX = tDeltaX * (signX > 0 ? 1.0 - Mth.frac(fromCorner.x) : Mth.frac(fromCorner.x));
+-        double tY = tDeltaY * (signY > 0 ? 1.0 - Mth.frac(fromCorner.y) : Mth.frac(fromCorner.y));
+-        double tZ = tDeltaZ * (signZ > 0 ? 1.0 - Mth.frac(fromCorner.z) : Mth.frac(fromCorner.z));
+-        int iterations = 0;
+-
+-        while (tX <= 1.0 || tY <= 1.0 || tZ <= 1.0) {
+-            if (tX < tY) {
+-                if (tX < tZ) {
+-                    cornerVisitedBlockX += signX;
+-                    tX += tDeltaX;
+-                } else {
+-                    cornerVisitedBlockZ += signZ;
+-                    tZ += tDeltaZ;
++        final int diffX = maxX - minX;
++        final int diffY = maxY - minY;
++        final int diffZ = maxZ - minZ;
++        final int startX = dx >= 0.0 ? minX : maxX;
++        final int startY = dy >= 0.0 ? minY : maxY;
++        final int startZ = dz >= 0.0 ? minZ : maxZ;
++        final int stepX = dx >= 0.0 ? 1 : -1;
++        final int stepY = dy >= 0.0 ? 1 : -1;
++        final int stepZ = dz >= 0.0 ? 1 : -1;
++        if (Math.abs(dx) < Math.abs(dz)) {
++            for (int iy = 0; iy <= diffY; iy++) {
++                final int y = startY + iy * stepY;
++                for (int iz = 0; iz <= diffZ; iz++) {
++                    final int z = startZ + iz * stepZ;
++                    for (int ix = 0; ix <= diffX; ix++) {
++                        if (!visitor.visit(cursor.set(startX + ix * stepX, y, z), 0)) {
++                            return false;
++                        }
++                    }
+                 }
+-            } else if (tY < tZ) {
+-                cornerVisitedBlockY += signY;
+-                tY += tDeltaY;
+-            } else {
+-                cornerVisitedBlockZ += signZ;
+-                tZ += tDeltaZ;
+             }
+-
+-            Optional<Vec3> hitPointOpt = AABB.clip(
+-                cornerVisitedBlockX,
+-                cornerVisitedBlockY,
+-                cornerVisitedBlockZ,
+-                cornerVisitedBlockX + 1,
+-                cornerVisitedBlockY + 1,
+-                cornerVisitedBlockZ + 1,
+-                fromCorner,
+-                toCorner
+-            );
+-            if (!hitPointOpt.isEmpty()) {
+-                iterations++;
+-                Vec3 hitPoint = hitPointOpt.get();
+-                double cornerHitX = Mth.clamp(hitPoint.x, cornerVisitedBlockX + 1.0E-5F, cornerVisitedBlockX + 1.0 - 1.0E-5F);
+-                double cornerHitY = Mth.clamp(hitPoint.y, cornerVisitedBlockY + 1.0E-5F, cornerVisitedBlockY + 1.0 - 1.0E-5F);
+-                double cornerHitZ = Mth.clamp(hitPoint.z, cornerVisitedBlockZ + 1.0E-5F, cornerVisitedBlockZ + 1.0 - 1.0E-5F);
+-                int oppositeCornerX = Mth.floor(cornerHitX - boxSizeX * cornerDir.getX());
+-                int oppositeCornerY = Mth.floor(cornerHitY - boxSizeY * cornerDir.getY());
+-                int oppositeCornerZ = Mth.floor(cornerHitZ - boxSizeZ * cornerDir.getZ());
+-                int currentIteration = iterations;
+-
+-                for (BlockPos pos : BlockPos.betweenCornersInDirection(
+-                    cornerVisitedBlockX, cornerVisitedBlockY, cornerVisitedBlockZ, oppositeCornerX, oppositeCornerY, oppositeCornerZ, deltaMove
+-                )) {
+-                    if (visitedBlocks.add(pos.asLong()) && !visitor.visit(pos, currentIteration)) {
+-                        return -1;
++        } else {
++            for (int iy = 0; iy <= diffY; iy++) {
++                final int y = startY + iy * stepY;
++                for (int ix = 0; ix <= diffX; ix++) {
++                    final int x = startX + ix * stepX;
++                    for (int iz = 0; iz <= diffZ; iz++) {
++                        if (!visitor.visit(cursor.set(x, y, startZ + iz * stepZ), 0)) {
++                            return false;
++                        }
+                     }
+                 }
+             }
+         }
++        return true;
++    }
+ 
+-        return iterations;
++    private static boolean visitCornersInDirectionRecord(
++        final int minX, final int minY, final int minZ,
++        final int maxX, final int maxY, final int maxZ,
++        final double dx, final double dy, final double dz,
++        final LongSet visitedBlocks,
++        final BlockPos.MutableBlockPos cursor,
++        final BlockGetter.BlockStepVisitor visitor
++    ) {
++        final int diffX = maxX - minX;
++        final int diffY = maxY - minY;
++        final int diffZ = maxZ - minZ;
++        final int startX = dx >= 0.0 ? minX : maxX;
++        final int startY = dy >= 0.0 ? minY : maxY;
++        final int startZ = dz >= 0.0 ? minZ : maxZ;
++        final int stepX = dx >= 0.0 ? 1 : -1;
++        final int stepY = dy >= 0.0 ? 1 : -1;
++        final int stepZ = dz >= 0.0 ? 1 : -1;
++        if (Math.abs(dx) < Math.abs(dz)) {
++            for (int iy = 0; iy <= diffY; iy++) {
++                final int y = startY + iy * stepY;
++                for (int iz = 0; iz <= diffZ; iz++) {
++                    final int z = startZ + iz * stepZ;
++                    for (int ix = 0; ix <= diffX; ix++) {
++                        cursor.set(startX + ix * stepX, y, z);
++                        if (!visitor.visit(cursor, 0)) {
++                            return false;
++                        }
++                        visitedBlocks.add(cursor.asLong());
++                    }
++                }
++            }
++        } else {
++            for (int iy = 0; iy <= diffY; iy++) {
++                final int y = startY + iy * stepY;
++                for (int ix = 0; ix <= diffX; ix++) {
++                    final int x = startX + ix * stepX;
++                    for (int iz = 0; iz <= diffZ; iz++) {
++                        cursor.set(x, y, startZ + iz * stepZ);
++                        if (!visitor.visit(cursor, 0)) {
++                            return false;
++                        }
++                        visitedBlocks.add(cursor.asLong());
++                    }
++                }
++            }
++        }
++        return true;
+     }
+ 
+-    private static Vec3i getFurthestCorner(final Vec3 direction) {
+-        double xDot = Math.abs(Vec3.X_AXIS.dot(direction));
+-        double yDot = Math.abs(Vec3.Y_AXIS.dot(direction));
+-        double zDot = Math.abs(Vec3.Z_AXIS.dot(direction));
+-        int xSign = direction.x >= 0.0 ? 1 : -1;
+-        int ySign = direction.y >= 0.0 ? 1 : -1;
+-        int zSign = direction.z >= 0.0 ? 1 : -1;
+-        if (xDot <= yDot && xDot <= zDot) {
+-            return new Vec3i(-xSign, -zSign, ySign);
++    private static boolean visitCornersInDirectionDedupe(
++        final int minX, final int minY, final int minZ,
++        final int maxX, final int maxY, final int maxZ,
++        final double dx, final double dy, final double dz,
++        final LongSet visitedBlocks,
++        final BlockPos.MutableBlockPos cursor,
++        final int iteration,
++        final BlockGetter.BlockStepVisitor visitor
++    ) {
++        final int diffX = maxX - minX;
++        final int diffY = maxY - minY;
++        final int diffZ = maxZ - minZ;
++        final int startX = dx >= 0.0 ? minX : maxX;
++        final int startY = dy >= 0.0 ? minY : maxY;
++        final int startZ = dz >= 0.0 ? minZ : maxZ;
++        final int stepX = dx >= 0.0 ? 1 : -1;
++        final int stepY = dy >= 0.0 ? 1 : -1;
++        final int stepZ = dz >= 0.0 ? 1 : -1;
++        if (Math.abs(dx) < Math.abs(dz)) {
++            for (int iy = 0; iy <= diffY; iy++) {
++                final int y = startY + iy * stepY;
++                for (int iz = 0; iz <= diffZ; iz++) {
++                    final int z = startZ + iz * stepZ;
++                    for (int ix = 0; ix <= diffX; ix++) {
++                        final int x = startX + ix * stepX;
++                        if (visitedBlocks.add(BlockPos.asLong(x, y, z)) && !visitor.visit(cursor.set(x, y, z), iteration)) {
++                            return false;
++                        }
++                    }
++                }
++            }
+         } else {
+-            return yDot <= zDot ? new Vec3i(zSign, -ySign, -xSign) : new Vec3i(-ySign, xSign, -zSign);
++            for (int iy = 0; iy <= diffY; iy++) {
++                final int y = startY + iy * stepY;
++                for (int ix = 0; ix <= diffX; ix++) {
++                    final int x = startX + ix * stepX;
++                    for (int iz = 0; iz <= diffZ; iz++) {
++                        final int z = startZ + iz * stepZ;
++                        if (visitedBlocks.add(BlockPos.asLong(x, y, z)) && !visitor.visit(cursor.set(x, y, z), iteration)) {
++                            return false;
++                        }
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    private static double clipUnitBlockScale(
++        final int bx, final int by, final int bz,
++        final double fromX, final double fromY, final double fromZ,
++        final double dx, final double dy, final double dz
++    ) {
++        final double minX = bx;
++        final double minY = by;
++        final double minZ = bz;
++        final double maxX = bx + 1;
++        final double maxY = by + 1;
++        final double maxZ = bz + 1;
++        double scale = 1.0;
++        boolean hit = false;
++
++        if (dx > 1.0E-7) {
++            final double s = (minX - fromX) / dx;
++            final double pb = fromY + s * dy;
++            final double pc = fromZ + s * dz;
++            if (0.0 < s && s < scale && minY - 1.0E-7 < pb && pb < maxY + 1.0E-7 && minZ - 1.0E-7 < pc && pc < maxZ + 1.0E-7) {
++                scale = s;
++                hit = true;
++            }
++        } else if (dx < -1.0E-7) {
++            final double s = (maxX - fromX) / dx;
++            final double pb = fromY + s * dy;
++            final double pc = fromZ + s * dz;
++            if (0.0 < s && s < scale && minY - 1.0E-7 < pb && pb < maxY + 1.0E-7 && minZ - 1.0E-7 < pc && pc < maxZ + 1.0E-7) {
++                scale = s;
++                hit = true;
++            }
++        }
++
++        if (dy > 1.0E-7) {
++            final double s = (minY - fromY) / dy;
++            final double pb = fromZ + s * dz;
++            final double pc = fromX + s * dx;
++            if (0.0 < s && s < scale && minZ - 1.0E-7 < pb && pb < maxZ + 1.0E-7 && minX - 1.0E-7 < pc && pc < maxX + 1.0E-7) {
++                scale = s;
++                hit = true;
++            }
++        } else if (dy < -1.0E-7) {
++            final double s = (maxY - fromY) / dy;
++            final double pb = fromZ + s * dz;
++            final double pc = fromX + s * dx;
++            if (0.0 < s && s < scale && minZ - 1.0E-7 < pb && pb < maxZ + 1.0E-7 && minX - 1.0E-7 < pc && pc < maxX + 1.0E-7) {
++                scale = s;
++                hit = true;
++            }
++        }
++
++        if (dz > 1.0E-7) {
++            final double s = (minZ - fromZ) / dz;
++            final double pb = fromX + s * dx;
++            final double pc = fromY + s * dy;
++            if (0.0 < s && s < scale && minX - 1.0E-7 < pb && pb < maxX + 1.0E-7 && minY - 1.0E-7 < pc && pc < maxY + 1.0E-7) {
++                scale = s;
++                hit = true;
++            }
++        } else if (dz < -1.0E-7) {
++            final double s = (maxZ - fromZ) / dz;
++            final double pb = fromX + s * dx;
++            final double pc = fromY + s * dy;
++            if (0.0 < s && s < scale && minX - 1.0E-7 < pb && pb < maxX + 1.0E-7 && minY - 1.0E-7 < pc && pc < maxY + 1.0E-7) {
++                scale = s;
++                hit = true;
++            }
+         }
++
++        return hit ? scale : Double.NaN;
+     }
++    // Paper end - zero-allocation scalarized forEachBlockIntersectedBetween with TickThreadScratchPool
+ 
+     @FunctionalInterface
+     interface BlockStepVisitor {
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index 2f8e682195dee1585a2aad8644a89d0d5f12da37..b886cf52ad8845045f937cd74bc511e1c034081d 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -307,6 +307,111 @@ public final class NaturalSpawner {
+ 
+         profiler.pop();
+     }
++
++    // Paper start - Phase-Split read-only candidate pre-filtering helpers for intra-region fan-out (goldleaf-ADR-039)
++    public static BlockPos paper$drawRandomStartPos(final ServerLevel level, final LevelChunk chunk) {
++        return getRandomPosWithin(level, chunk);
++    }
++
++    public static boolean paper$isStartPosEligibleReadOnly(
++        final ServerLevel level,
++        final LevelChunk chunk,
++        final BlockPos start,
++        final net.minecraft.world.level.border.WorldBorder worldBorder,
++        final boolean captureTreeGeneration
++    ) {
++        final int yStart = start.getY();
++        if (yStart < level.getMinY() + 1) {
++            return false;
++        }
++        if (!worldBorder.isWithinBounds(start)) {
++            return false;
++        }
++        if (captureTreeGeneration || level.isOutsideBuildHeight(yStart)) {
++            return true;
++        }
++        final BlockState state = chunk.getBlockState(start);
++        return state != null && !state.isRedstoneConductor(chunk, start);
++    }
++
++    public static void paper$spawnForChunkWithPreFilteredStarts(
++        final ServerLevel level,
++        final LevelChunk chunk,
++        final NaturalSpawner.SpawnState state,
++        final List<MobCategory> spawningCategories,
++        final int @Nullable [] categoryLimits,
++        final List<net.minecraft.server.level.ServerPlayer> localPlayers,
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers,
++        final boolean allowSpawnRangeFastPath,
++        final BlockPos[] preDrawnStarts,
++        final byte[] keepFlags,
++        final int baseSlot
++    ) {
++        final ProfilerFiller profiler = Profiler.get();
++        profiler.push("spawner");
++
++        final boolean perPlayerMobSpawns = level.paperConfig().entities.spawning.perPlayerMobSpawns;
++        final ChunkPos chunkPos = chunk.getPos();
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk tracked = nearbyPlayers.getChunk(chunkPos);
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> inRange =
++            (perPlayerMobSpawns && tracked != null)
++                ? tracked.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.TICK_VIEW_DISTANCE)
++                : null;
++        if (perPlayerMobSpawns && (inRange == null || inRange.size() == 0)) {
++            profiler.pop();
++            return;
++        }
++        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> spawnRangePlayers =
++            (allowSpawnRangeFastPath && tracked != null)
++                ? tracked.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE)
++                : null;
++        final net.minecraft.server.level.ChunkMap chunkMap = perPlayerMobSpawns ? level.getChunkSource().chunkMap : null;
++        final Consumer<Entity> trackEntity = perPlayerMobSpawns ? chunkMap::updatePlayerMobTypeMap : null;
++
++        for (int idx = 0, catLen = spawningCategories.size(); idx < catLen; idx++) {
++            final int slot = baseSlot + idx;
++            if (keepFlags[slot] == 0) {
++                continue;
++            }
++            final MobCategory mobCategory = spawningCategories.get(idx);
++            final boolean canSpawn;
++            int maxSpawns = Integer.MAX_VALUE;
++            if (perPlayerMobSpawns) {
++                final int limit;
++                if (categoryLimits != null) {
++                    limit = categoryLimits[mobCategory.ordinal()];
++                } else {
++                    int l = mobCategory.getMaxInstancesPerChunk();
++                    org.bukkit.entity.SpawnCategory spawnCategory = org.bukkit.craftbukkit.util.CraftSpawnCategory.toBukkit(mobCategory);
++                    if (org.bukkit.craftbukkit.util.CraftSpawnCategory.isValidForLimits(spawnCategory)) {
++                        l = level.getWorld().getSpawnLimit(spawnCategory);
++                    }
++                    limit = l;
++                }
++                int minDiff = Integer.MAX_VALUE;
++                final net.minecraft.server.level.ServerPlayer[] backingSet = inRange.getRawDataUnchecked();
++                for (int k = 0, len = inRange.size(); k < len; k++) {
++                    minDiff = Math.min(limit - chunkMap.getMobCountNear(backingSet[k], mobCategory), minDiff);
++                }
++                maxSpawns = (minDiff == Integer.MAX_VALUE) ? 0 : minDiff;
++                canSpawn = maxSpawns > 0;
++            } else {
++                canSpawn = state.canSpawnForCategoryLocal(mobCategory, chunkPos);
++            }
++            if (canSpawn) {
++                final BlockPos start = preDrawnStarts[slot];
++                if (start != null && start.getY() >= level.getMinY() + 1) {
++                    spawnCategoryForPositionInternal(
++                        mobCategory, level, chunk, start, state::canSpawn, state::afterSpawn,
++                        maxSpawns, trackEntity, localPlayers, spawnRangePlayers
++                    );
++                }
++            }
++        }
++
++        profiler.pop();
++    }
++    // Paper end - Phase-Split read-only candidate pre-filtering helpers for intra-region fan-out
+     // Paper end - hoisted NearbyPlayers, limits, and localPlayers per spawning chunk
+ 
+     // Paper start - Add mobcaps commands
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 840a8b74e22feff94d1a200a0f966696db642fce..bbc1362248a87c5e1e486f1665bd11b409f29514 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -890,6 +890,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+     }
+ 
++    public boolean isLoaded() { // Paper - expose loaded flag for TickThread chunk cache
++        return this.loaded;
++    }
++
+     public void setLoaded(final boolean loaded) {
+         this.loaded = loaded;
+     }
+diff --git a/net/minecraft/world/level/pathfinder/PathFinder.java b/net/minecraft/world/level/pathfinder/PathFinder.java
+index c1ca90a38ac5c206c54eb29749c331debfda7551..683d1c71233d3c0520800f2d2c8f5e49145386b7 100644
+--- a/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -47,6 +47,23 @@ public class PathFinder {
+         final float maxVisitedNodesMultiplier
+     ) {
+         // Paper start - TickThread-scoped pathfinding scratch pool
++        // Paper start - opt-in persistent off-heap C11 WalkNodeEvaluator whole-A* fast-path (goldleaf-ADR-039)
++        if (io.papermc.paper.spi.PaperVoxelArenaSpi.isEnabled()
++            && targets.size() == 1
++            && !this.captureDebug.getAsBoolean()
++            && this.nodeEvaluator.getClass() == WalkNodeEvaluator.class
++            && !entity.paper$hasCustomPathfindingMalus()) {
++            final BlockPos singleTarget = targets.iterator().next();
++            final int maxVisitedAdjusted = (int)(this.maxVisitedNodes * maxVisitedNodesMultiplier);
++            final Path nativePath = io.papermc.paper.spi.PaperVoxelArenaSpi.tryFindWalkPath(
++                level, entity, singleTarget, maxPathLength, reachRange, maxVisitedAdjusted
++            );
++            if (nativePath != null) {
++                return nativePath;
++            }
++        }
++        // Paper end - opt-in persistent off-heap C11 WalkNodeEvaluator whole-A* fast-path
++
+         final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
+             io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
+         final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.PathScratch scratch =

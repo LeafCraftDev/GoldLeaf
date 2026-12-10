@@ -92,9 +92,14 @@ public final class RegionChunkPacer {
         }
     }
 
+    private static final double REGION_EWMA_ALPHA = 0.10D;
+
     private final Supplier<Config> configSupplier;
     private AimdLimiter aimdLimiter;
     private BudgetPacer chunkDrainPacer;
+    private DynamicSimulationDistanceController dynamicSimController;
+    private ChunkFarmPinEvaluator farmPinEvaluator;
+    private double regionEwmaMsptMs = Double.NaN;
     private long currentTickStartNanos = Long.MIN_VALUE;
 
     public RegionChunkPacer() {
@@ -106,13 +111,23 @@ public final class RegionChunkPacer {
     }
 
     public RegionChunkPacer(final Supplier<Config> configSupplier) {
-        this(configSupplier, 1.0D, INITIAL_CHUNK_TASK_EWMA_NANOS);
+        this(
+            configSupplier,
+            1.0D,
+            INITIAL_CHUNK_TASK_EWMA_NANOS,
+            new DynamicSimulationDistanceController(RegionChunkPacer::dynamicSimConfigFromGoldLeaf),
+            new ChunkFarmPinEvaluator(RegionChunkPacer::farmPinConfigFromGoldLeaf),
+            Double.NaN
+        );
     }
 
     private RegionChunkPacer(
         final Supplier<Config> configSupplier,
         final double initialScale,
-        final long initialChunkTaskNanos
+        final long initialChunkTaskNanos,
+        final DynamicSimulationDistanceController dynamicSimController,
+        final ChunkFarmPinEvaluator farmPinEvaluator,
+        final double initialRegionEwmaMsptMs
     ) {
         this.configSupplier = Objects.requireNonNull(configSupplier, "configSupplier");
         final Config cfg = currentConfig();
@@ -120,6 +135,47 @@ public final class RegionChunkPacer {
         this.chunkDrainPacer = BudgetPacer.ofEstimator(
             EwmaEstimator.ofTaskPipe(Math.max(1L, initialChunkTaskNanos)),
             cfg.drainSafetyMultiplier()
+        );
+        this.dynamicSimController = Objects.requireNonNull(dynamicSimController, "dynamicSimController");
+        this.farmPinEvaluator = Objects.requireNonNull(farmPinEvaluator, "farmPinEvaluator");
+        this.regionEwmaMsptMs = initialRegionEwmaMsptMs;
+    }
+
+    private static DynamicSimulationDistanceController.Config dynamicSimConfigFromGoldLeaf() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.threading == null) {
+            return DynamicSimulationDistanceController.Config.defaults();
+        }
+        final GoldLeafConfig.Threading t = cfg.threading;
+        return new DynamicSimulationDistanceController.Config(
+            t.dynamicSimulationDistanceEnabled,
+            Math.max(2, t.dynamicSimMinDistance),
+            clampDouble(t.dynamicSimPressureMsptMs, 15.0D, 48.0D, DynamicSimulationDistanceController.DEFAULT_PRESSURE_MSPT_MS),
+            clampDouble(t.dynamicSimHeapTriggerRatio, 0.05D, 1.0D, DynamicSimulationDistanceController.DEFAULT_HEAP_TRIGGER_RATIO),
+            clampDouble(t.dynamicSimSlabTriggerRatio, 0.05D, 1.0D, DynamicSimulationDistanceController.DEFAULT_SLAB_TRIGGER_RATIO),
+            Math.max(1, t.dynamicSimStepDownHoldTicks),
+            Math.max(1, t.dynamicSimStepUpCalmTicks)
+        );
+    }
+
+    private static ChunkFarmPinEvaluator.Config farmPinConfigFromGoldLeaf() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.threading == null) {
+            return ChunkFarmPinEvaluator.Config.defaults();
+        }
+        final GoldLeafConfig.Threading t = cfg.threading;
+        return new ChunkFarmPinEvaluator.Config(
+            t.dynamicSimPinContraptions,
+            ChunkFarmPinEvaluator.DEFAULT_MIN_SCHEDULED_BLOCK_TICKS,
+            ChunkFarmPinEvaluator.DEFAULT_MIN_ACTIVE_BLOCK_ENTITIES,
+            ChunkFarmPinEvaluator.DEFAULT_MIN_MECHANICAL_OPS_PER_TICK,
+            ChunkFarmPinEvaluator.DEFAULT_MIN_ACTIVE_SAMPLES,
+            ChunkFarmPinEvaluator.DEFAULT_QUALIFICATION_WINDOW_TICKS,
+            ChunkFarmPinEvaluator.DEFAULT_PIN_GRACE_TICKS,
+            ChunkFarmPinEvaluator.DEFAULT_MAX_SCHEDULED_TICKS_BEFORE_UNPIN,
+            ChunkFarmPinEvaluator.DEFAULT_MAX_MECHANICAL_OPS_PER_TICK,
+            clampDouble(t.dynamicSimPinEmergencyMsptMs, 1.0D, 250.0D, ChunkFarmPinEvaluator.DEFAULT_EMERGENCY_OVERRIDE_MSPT_MS),
+            Math.max(1, t.dynamicSimMaxPinnedChunks)
         );
     }
 
@@ -157,6 +213,12 @@ public final class RegionChunkPacer {
      * Feeds the completed region tick duration into the per-region {@link AimdLimiter}.
      */
     public void onTickEnd(final long tickDurationNanos, final long nowNanos) {
+        final double tickMs = Math.max(0.0D, (double) tickDurationNanos / 1_000_000.0D);
+        if (!Double.isFinite(this.regionEwmaMsptMs)) {
+            this.regionEwmaMsptMs = tickMs;
+        } else {
+            this.regionEwmaMsptMs += REGION_EWMA_ALPHA * (tickMs - this.regionEwmaMsptMs);
+        }
         final Config cfg = currentConfig();
         if (!cfg.enabled()) {
             return;
@@ -167,6 +229,31 @@ public final class RegionChunkPacer {
         final long targetNanos = Math.round(cfg.targetMsptMs() * 1_000_000.0D);
         final boolean breached = tickDurationNanos > targetNanos;
         this.aimdLimiter.evaluate(1.0D, breached, 0L, false, false, nowNanos);
+    }
+
+    public double regionEwmaMsptMs() {
+        return Double.isFinite(this.regionEwmaMsptMs) ? this.regionEwmaMsptMs : 0.0D;
+    }
+
+    public DynamicSimulationDistanceController dynamicSimController() {
+        return this.dynamicSimController;
+    }
+
+    public ChunkFarmPinEvaluator farmPinEvaluator() {
+        return this.farmPinEvaluator;
+    }
+
+    public int sampleEffectiveSimulationDistance(
+        final int configuredMaxSim,
+        final double heapUsedRatio,
+        final double slabUsedRatio
+    ) {
+        return this.dynamicSimController.tickRegionSample(
+            configuredMaxSim,
+            regionEwmaMsptMs(),
+            heapUsedRatio,
+            slabUsedRatio
+        );
     }
 
     /**
@@ -238,7 +325,14 @@ public final class RegionChunkPacer {
     public RegionChunkPacer copyForSplit() {
         final double inheritedScale = Math.min(this.aimdLimiter.rawLimit(), this.aimdLimiter.publishedValue());
         final long inheritedEwma = Math.max(1L, this.chunkDrainPacer.estimator().meanNanos());
-        final RegionChunkPacer copy = new RegionChunkPacer(this.configSupplier, inheritedScale, inheritedEwma);
+        final RegionChunkPacer copy = new RegionChunkPacer(
+            this.configSupplier,
+            inheritedScale,
+            inheritedEwma,
+            this.dynamicSimController.copyForSplit(),
+            this.farmPinEvaluator.copyForSplit(),
+            this.regionEwmaMsptMs
+        );
         copy.currentTickStartNanos = this.currentTickStartNanos;
         return copy;
     }
@@ -266,6 +360,14 @@ public final class RegionChunkPacer {
                 cfg.drainSafetyMultiplier()
             );
         }
+
+        if (Double.isFinite(other.regionEwmaMsptMs)) {
+            this.regionEwmaMsptMs = Double.isFinite(this.regionEwmaMsptMs)
+                ? Math.max(this.regionEwmaMsptMs, other.regionEwmaMsptMs)
+                : other.regionEwmaMsptMs;
+        }
+        this.dynamicSimController.mergeFrom(other.dynamicSimController);
+        this.farmPinEvaluator.mergeFrom(other.farmPinEvaluator);
 
         if (this.currentTickStartNanos == Long.MIN_VALUE) {
             this.currentTickStartNanos = other.currentTickStartNanos;

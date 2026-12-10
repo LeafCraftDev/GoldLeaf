@@ -1,6 +1,8 @@
 package ca.spottedleaf.moonrise.spi;
 
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.jspecify.annotations.Nullable;
 
@@ -53,6 +55,52 @@ public interface SectionLifecycleSpi {
     default void onChunkPromotedToTicking(ServerLevel world, LevelChunk chunk) {
     }
 
+    /**
+     * Invoked when a chunk unloads so any off-heap sparse descriptor resources (such as compact
+     * off-heap Starlight light buffers and unmaterialized section leases) are deterministically
+     * released ({@code goldleaf-ADR-040}, {@code S-002}).
+     *
+     * @param world owning server level (may be {@code null} in synthetic tests)
+     * @param chunk unloaded chunk
+     */
+    default void onChunkUnloaded(@Nullable ServerLevel world, ChunkAccess chunk) {
+    }
+
+    /**
+     * Returns {@code true} when strict active off-heap Mode A residency
+     * ({@code storage.lca-active-mode-a-strict}) is enabled, preventing active sections from
+     * unpacking to Java-heap {@code SimpleBitStorage} ({@code goldleaf-ADR-040}).
+     */
+    default boolean isStrictActiveModeAEnabled() {
+        return false;
+    }
+
+    /**
+     * Enqueues a non-blocking off-tick repack of an active section (either a hot-read
+     * {@code Delta-Roaring} section or a dirty-threshold active section) into an off-heap
+     * {@code ActiveSlab} {@code BLOCK_MODE_FLAT_BITPACK} slice ({@code goldleaf-ADR-040},
+     * {@code S-005}).
+     *
+     * @param world           owning server level
+     * @param chunk           owning chunk
+     * @param sectionIdx      0-based section index
+     * @param expectedEpoch   section mutation epoch observed at enqueue time
+     * @param currentBacking  current cold section backing
+     * @param dirtyCompaction {@code true} if triggered by active dirty-overlay threshold,
+     *                        {@code false} if triggered by hot-read promotion
+     * @return {@code true} if accepted for off-tick repack, {@code false} if rejected/over-budget
+     */
+    default boolean enqueueActiveOffHeapRepack(
+        @Nullable ServerLevel world,
+        ChunkAccess chunk,
+        int sectionIdx,
+        int expectedEpoch,
+        ColdSectionBackingSpi<BlockState> currentBacking,
+        boolean dirtyCompaction
+    ) {
+        return false;
+    }
+
     static void notifyChunkDowngraded(final ServerLevel world, final LevelChunk chunk) {
         final SectionLifecycleSpi spi = Holder.current;
         if (spi != null && world != null && chunk != null) {
@@ -79,6 +127,40 @@ public interface SectionLifecycleSpi {
         if (spi != null && world != null && chunk != null) {
             spi.onChunkPromotedToTicking(world, chunk);
         }
+    }
+
+    static void notifyChunkUnloaded(final @Nullable ServerLevel world, final @Nullable ChunkAccess chunk) {
+        if (chunk == null) {
+            return;
+        }
+        final SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
+        if (desc != null) {
+            desc.releaseOffHeapResources();
+        }
+        final SectionLifecycleSpi spi = Holder.current;
+        if (spi != null) {
+            spi.onChunkUnloaded(world, chunk);
+        }
+    }
+
+    static boolean strictActiveModeAEnabled() {
+        final SectionLifecycleSpi spi = Holder.current;
+        return spi != null && spi.isStrictActiveModeAEnabled();
+    }
+
+    static boolean requestActiveOffHeapRepack(
+        final @Nullable ServerLevel world,
+        final @Nullable ChunkAccess chunk,
+        final int sectionIdx,
+        final int expectedEpoch,
+        final ColdSectionBackingSpi<BlockState> currentBacking,
+        final boolean dirtyCompaction
+    ) {
+        final SectionLifecycleSpi spi = Holder.current;
+        if (spi == null || chunk == null || currentBacking == null) {
+            return false;
+        }
+        return spi.enqueueActiveOffHeapRepack(world, chunk, sectionIdx, expectedEpoch, currentBacking, dirtyCompaction);
     }
 
     static @Nullable SectionLifecycleSpi get() {

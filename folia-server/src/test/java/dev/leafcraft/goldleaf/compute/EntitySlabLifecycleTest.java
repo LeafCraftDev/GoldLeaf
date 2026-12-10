@@ -190,4 +190,148 @@ class EntitySlabLifecycleTest {
         EntitySlabTickCoordinator.pollBeforeEntityTick(null);
         EntitySlabTickCoordinator.endEntityTick(null);
     }
+
+    @Test
+    void disabledCoordinatorSkipsThreadLocalAllocationUntilActivatedAndResetsOnShutdown() {
+        EntitySlabTickCoordinator.shutdownAll();
+        GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
+        assertFalse(EntitySlabTickCoordinator.isEverActivatedForTest());
+        assertEquals(0, EntitySlabTickCoordinator.activeContextCountForTest());
+
+        final Entity dummy = mockPushableEntity(new AABB(0, 64, 0, 0.6, 65.8, 0.6));
+        final net.minecraft.world.entity.LivingEntity mockLiving = Mockito.mock(net.minecraft.world.entity.LivingEntity.class);
+        final net.minecraft.world.entity.Mob mockMob = Mockito.mock(net.minecraft.world.entity.Mob.class);
+
+        EntitySlabTickCoordinator.pollBeforeEntityTick(null);
+        EntitySlabTickCoordinator.endEntityTick(null);
+        EntitySlabTickCoordinator.endRegionTick(null, null);
+        assertFalse(EntitySlabTickCoordinator.tryApplyGpuPush(mockLiving, null, 24, null));
+        assertEquals(-1.0f, EntitySlabTickCoordinator.lookupNearestPlayerDist2(dummy));
+        assertFalse(EntitySlabTickCoordinator.isRegionK4OverflowActive());
+        assertFalse(EntitySlabTickCoordinator.shouldSkipMobAiStep(mockMob));
+        assertFalse(EntitySlabTickCoordinator.isEverActivatedForTest());
+        assertEquals(0, EntitySlabTickCoordinator.activeContextCountForTest(),
+            "Disabled coordinator fast-paths must not initialize ThreadLocal RegionSlabContext");
+
+        final dev.leafcraft.goldleaf.config.GoldLeafConfig cfg = dev.leafcraft.goldleaf.config.GoldLeafConfig.get();
+        final boolean prevGpuAccel = cfg.entities.gpuAcceleration;
+        try {
+            cfg.entities.gpuAcceleration = true;
+            GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
+            final io.papermc.paper.threadedregions.RegionizedWorldData worldData =
+                Mockito.mock(io.papermc.paper.threadedregions.RegionizedWorldData.class);
+            EntitySlabTickCoordinator.beginRegionTick(null, worldData);
+            assertTrue(EntitySlabTickCoordinator.isEverActivatedForTest());
+            assertEquals(1, EntitySlabTickCoordinator.activeContextCountForTest());
+            // Mid-tick hot-disable keeps EVER_ACTIVATED latched until shutdownAll() so endEntityTick() can drain leases (S-002)
+            cfg.entities.gpuAcceleration = false;
+            GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
+            assertTrue(EntitySlabTickCoordinator.isEverActivatedForTest());
+            EntitySlabTickCoordinator.endEntityTick(null);
+        } finally {
+            cfg.entities.gpuAcceleration = prevGpuAccel;
+            GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
+            EntitySlabTickCoordinator.shutdownAll();
+        }
+        assertFalse(EntitySlabTickCoordinator.isEverActivatedForTest());
+        assertEquals(0, EntitySlabTickCoordinator.activeContextCountForTest());
+    }
+
+    @Test
+    void classifyK3aDespawnZoneRespectsMarginShapesAndCustomRadii() throws Exception {
+        final io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair vanilla =
+            io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair.createDefault();
+        vanilla.soft().preComputed(32, "monster-soft");
+        vanilla.hard().preComputed(128, "monster-hard");
+
+        final io.papermc.paper.configuration.type.DespawnRange.Shape ellipsoid =
+            io.papermc.paper.configuration.type.DespawnRange.Shape.ELLIPSOID;
+        final io.papermc.paper.configuration.type.DespawnRange.Shape cylinder =
+            io.papermc.paper.configuration.type.DespawnRange.Shape.CYLINDER;
+
+        // Invalid / sentinel distances always fall back
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(-1.0f, vanilla, ellipsoid));
+
+        // Vanilla 32/128 ELLIPSOID with 2-block safety margin
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_INSIDE_SOFT,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(0.0f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_INSIDE_SOFT,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(29.9f * 29.9f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(30.1f * 30.1f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(33.9f * 33.9f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_SOFT_ANNULUS,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(34.1f * 34.1f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_SOFT_ANNULUS,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(64.0f * 64.0f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_SOFT_ANNULUS,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(125.9f * 125.9f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(126.1f * 126.1f, vanilla, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(140.0f * 140.0f, vanilla, ellipsoid));
+
+        // CYLINDER allows INSIDE_SOFT (3D sphere <= cylinder) but conservatively falls back in annulus
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_INSIDE_SOFT,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(29.0f * 29.0f, vanilla, cylinder));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(64.0f * 64.0f, vanilla, cylinder));
+
+        // Asymmetric custom ELLIPSOID: soft=(40 horiz, 20 vert), hard=(128 horiz, 64 vert)
+        final io.papermc.paper.configuration.type.DespawnRange customSoft =
+            new io.papermc.paper.configuration.type.DespawnRange(
+                new io.papermc.paper.configuration.type.number.IntOr.Default(java.util.OptionalInt.of(40)),
+                new io.papermc.paper.configuration.type.number.IntOr.Default(java.util.OptionalInt.of(20)),
+                true
+            );
+        final io.papermc.paper.configuration.type.DespawnRange customHard =
+            new io.papermc.paper.configuration.type.DespawnRange(
+                new io.papermc.paper.configuration.type.number.IntOr.Default(java.util.OptionalInt.of(128)),
+                new io.papermc.paper.configuration.type.number.IntOr.Default(java.util.OptionalInt.of(64)),
+                true
+            );
+        customSoft.preComputed(32, "custom-soft");
+        customHard.preComputed(128, "custom-hard");
+        final io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair custom =
+            new io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair(customHard, customSoft);
+
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_INSIDE_SOFT,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(17.9f * 17.9f, custom, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(25.0f * 25.0f, custom, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_SOFT_ANNULUS,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(50.0f * 50.0f, custom, ellipsoid));
+        assertEquals(EntitySlabTickCoordinator.K3A_DESPAWN_FALLBACK,
+            EntitySlabTickCoordinator.classifyK3aDespawnZone(62.5f * 62.5f, custom, ellipsoid));
+    }
+
+    @Test
+    void computeFlagsMarksOnlyMobsDespawnEligibleAndTrackerInlineStatsBatchCleanly() {
+        final net.minecraft.world.entity.Mob pushableMob = Mockito.mock(net.minecraft.world.entity.Mob.class);
+        Mockito.when(pushableMob.isPushable()).thenReturn(true);
+        final net.minecraft.world.entity.Mob nonPushableMob = Mockito.mock(net.minecraft.world.entity.Mob.class);
+        Mockito.when(nonPushableMob.isPushable()).thenReturn(false);
+        final Player player = Mockito.mock(Player.class);
+        Mockito.when(player.isPushable()).thenReturn(true);
+
+        final int fPushMob = RegionEntitySlabState.computeFlags(pushableMob, 0.3f, 0.3f);
+        final int fNoPushMob = RegionEntitySlabState.computeFlags(nonPushableMob, 0.3f, 0.3f);
+        final int fPlayer = RegionEntitySlabState.computeFlags(player, 0.3f, 0.3f);
+
+        assertTrue((fPushMob & EntityComputeSlab.FLAG_DESPAWN_ELIGIBLE) != 0);
+        assertTrue((fPushMob & EntityComputeSlab.FLAG_PUSHABLE) != 0);
+        assertTrue((fNoPushMob & EntityComputeSlab.FLAG_DESPAWN_ELIGIBLE) != 0,
+            "Non-pushable mobs must still receive K3 nearest-player distance");
+        assertEquals(0, fNoPushMob & EntityComputeSlab.FLAG_PUSHABLE);
+        assertEquals(0, fPlayer & EntityComputeSlab.FLAG_DESPAWN_ELIGIBLE,
+            "Non-mob entities must be excluded from Mob-filtered K3");
+
+        final long evalBefore = RegionEntityTrackerSlab.totalBatchEvaluated();
+        final long skipBefore = RegionEntityTrackerSlab.totalFastPathSkips();
+        RegionEntityTrackerSlab.recordInlineTickStats(120, 95);
+        assertEquals(evalBefore + 120L, RegionEntityTrackerSlab.totalBatchEvaluated());
+        assertEquals(skipBefore + 95L, RegionEntityTrackerSlab.totalFastPathSkips());
+    }
 }

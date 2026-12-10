@@ -492,7 +492,9 @@ class GoldLeafLauncherTest(unittest.TestCase):
             (aot_dir / f"goldleaf-{key}.aot").unlink()
             (aot_dir / f"goldleaf-{key}.meta.json").unlink()
 
-            def fake_live_run(cmd: list[str], cwd: str, check: bool = False) -> mock.Mock:
+            def fake_live_run(
+                cmd: list[str], cwd: str, env: dict[str, str] | None = None, check: bool = False
+            ) -> mock.Mock:
                 for arg in cmd:
                     if arg.startswith("-XX:AOTConfiguration="):
                         pathlib.Path(arg.split("=", 1)[1]).write_bytes(b"CFG")
@@ -537,10 +539,33 @@ class GoldLeafLauncherTest(unittest.TestCase):
         )
         self.assertEqual(small_profile, "g1")
         self.assertIn("-Xmx2G", small_args)
+        self.assertIn("-Xms256m", small_args)
         self.assertIn("-XX:+UseCompactObjectHeaders", small_args)
         self.assertIn("-XX:+UseG1GC", small_args)
+        self.assertIn("-XX:G1PeriodicGCInterval=15000", small_args)
+        self.assertIn("-XX:MaxHeapFreeRatio=50", small_args)
+        self.assertIn("-XX:MinHeapFreeRatio=15", small_args)
+
+        override_free_args, _ = LAUNCHER.resolve_jvm_args(
+            ["-XX:MaxHeapFreeRatio=40"],
+            java_major=25,
+            gc_profile="g1",
+            max_ram="4G",
+            logical_cores=4,
+            host_ram_bytes=8 * 1024**3,
+        )
+        self.assertIn("-XX:MaxHeapFreeRatio=40", override_free_args)
+        self.assertNotIn("-XX:MaxHeapFreeRatio=50", override_free_args)
+        k_default = LAUNCHER.compute_cache_key("shaA", 'openjdk version "25.0.5"', small_args, "Main")
+        k_override = LAUNCHER.compute_cache_key("shaA", 'openjdk version "25.0.5"', override_free_args, "Main")
+        self.assertNotEqual(k_default, k_override)
+        self.assertIn("-XX:ReservedCodeCacheSize=128m", small_args)
+        self.assertIn("-Dio.netty.allocator.numDirectArenas=4", small_args)
+        self.assertIn("-Dio.netty.allocator.maxOrder=9", small_args)
         self.assertNotIn("-XX:+AlwaysPreTouch", small_args)
-        self.assertFalse(any(a.startswith("-Xms") for a in small_args))
+        self.assertNotIn("-Xms2G", small_args)
+        self.assertFalse(any(a.startswith("-XX:ParallelGCThreads=") for a in small_args))
+        self.assertFalse(any(a.startswith("-XX:CICompilerCount=") for a in small_args))
 
         large_args, large_profile = LAUNCHER.resolve_jvm_args(
             [],
@@ -554,11 +579,16 @@ class GoldLeafLauncherTest(unittest.TestCase):
         )
         self.assertEqual(large_profile, "zgc")
         self.assertIn("-Xmx6G", large_args)
+        self.assertIn("-Xms256m", large_args)
         self.assertIn("-XX:+UseCompactObjectHeaders", large_args)
         self.assertIn("-XX:+UseZGC", large_args)
         self.assertIn("-XX:+ZUncommit", large_args)
         self.assertIn("-XX:ZUncommitDelay=45", large_args)
         self.assertIn("-XX:SoftMaxHeapSize=4G", large_args)
+        self.assertIn("-XX:ReservedCodeCacheSize=128m", large_args)
+        self.assertIn("-Dio.netty.allocator.numDirectArenas=4", large_args)
+        self.assertIn("-Dio.netty.allocator.maxOrder=9", large_args)
+        self.assertNotIn("-XX:G1PeriodicGCInterval=15000", large_args)
 
     def test_gc_profile_none_and_no_compact_headers_and_user_overrides(self) -> None:
         none_args, none_profile = LAUNCHER.resolve_jvm_args(
@@ -683,6 +713,97 @@ class GoldLeafLauncherTest(unittest.TestCase):
 
             self.assertEqual(rc, 2)
             self.assertIn("Invalid RAM size", stderr_buf.getvalue())
+
+    def test_high_core_native_caps_min_ram_clamping_and_user_overrides(self) -> None:
+        # 64-core G1 host gets bounded GC/JIT/CodeCache/Netty caps
+        g1_64, prof = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="g1",
+            max_ram="2G",
+            logical_cores=64,
+        )
+        self.assertEqual(prof, "g1")
+        self.assertIn("-Xms256m", g1_64)
+        self.assertIn("-XX:ParallelGCThreads=8", g1_64)
+        self.assertIn("-XX:ConcGCThreads=2", g1_64)
+        self.assertIn("-XX:G1ConcRefinementThreads=4", g1_64)
+        self.assertIn("-XX:CICompilerCount=4", g1_64)
+        self.assertIn("-XX:ReservedCodeCacheSize=128m", g1_64)
+        self.assertIn("-Dio.netty.allocator.numDirectArenas=4", g1_64)
+        self.assertIn("-Dio.netty.allocator.maxOrder=9", g1_64)
+
+        # Tiny -Xmx128M clamps default -Xms to 128m
+        tiny_args, _ = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="g1",
+            max_ram="128M",
+            logical_cores=4,
+        )
+        self.assertIn("-Xmx128M", tiny_args)
+        self.assertIn("-Xms128m", tiny_args)
+
+        # --no-native-caps suppresses Netty, CodeCache, and high-core GC/JIT caps
+        nocaps, _ = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="g1",
+            max_ram="2G",
+            min_ram="512M",
+            no_native_caps=True,
+            logical_cores=64,
+        )
+        self.assertIn("-Xms512M", nocaps)
+        self.assertFalse(any(a.startswith("-XX:ParallelGCThreads=") for a in nocaps))
+        self.assertFalse(any(a.startswith("-XX:ReservedCodeCacheSize=") for a in nocaps))
+        self.assertFalse(any(a.startswith("-Dio.netty.allocator.") for a in nocaps))
+
+        # Explicit user overrides win without duplicating flags
+        overrides, _ = LAUNCHER.resolve_jvm_args(
+            [
+                "-Xms1G",
+                "-XX:G1PeriodicGCInterval=0",
+                "-XX:ReservedCodeCacheSize=256m",
+                "-XX:ParallelGCThreads=12",
+                "-Dio.netty.allocator.numDirectArenas=8",
+            ],
+            java_major=25,
+            gc_profile="g1",
+            max_ram="2G",
+            logical_cores=64,
+        )
+        self.assertEqual(sum(1 for a in overrides if a.startswith("-Xms")), 1)
+        self.assertIn("-Xms1G", overrides)
+        self.assertEqual(sum(1 for a in overrides if a.startswith("-XX:G1PeriodicGCInterval=")), 1)
+        self.assertIn("-XX:G1PeriodicGCInterval=0", overrides)
+        self.assertEqual(sum(1 for a in overrides if a.startswith("-XX:ReservedCodeCacheSize=")), 1)
+        self.assertEqual(sum(1 for a in overrides if a.startswith("-XX:ParallelGCThreads=")), 1)
+        self.assertEqual(sum(1 for a in overrides if a.startswith("-Dio.netty.allocator.numDirectArenas=")), 1)
+
+    def test_resolve_launch_env_sets_linux_glibc_caps_respecting_user_env(self) -> None:
+        env, injected = LAUNCHER.resolve_launch_env(
+            {"PATH": "/usr/bin"}, gc_profile="auto", no_native_caps=False, platform_name="linux"
+        )
+        self.assertEqual(env["MALLOC_ARENA_MAX"], "2")
+        self.assertEqual(env["MALLOC_MMAP_THRESHOLD_"], "131072")
+        self.assertEqual(injected, {"MALLOC_ARENA_MAX": "2", "MALLOC_MMAP_THRESHOLD_": "131072"})
+
+        # Existing operator env vars take precedence
+        env_custom, injected_custom = LAUNCHER.resolve_launch_env(
+            {"MALLOC_ARENA_MAX": "4"}, gc_profile="g1", no_native_caps=False, platform_name="linux"
+        )
+        self.assertEqual(env_custom["MALLOC_ARENA_MAX"], "4")
+        self.assertEqual(env_custom["MALLOC_MMAP_THRESHOLD_"], "131072")
+        self.assertEqual(injected_custom, {"MALLOC_MMAP_THRESHOLD_": "131072"})
+
+        # Disabled on --no-native-caps, --gc-profile=none, and non-Linux
+        _, inj_nocaps = LAUNCHER.resolve_launch_env({}, gc_profile="g1", no_native_caps=True, platform_name="linux")
+        _, inj_none = LAUNCHER.resolve_launch_env({}, gc_profile="none", no_native_caps=False, platform_name="linux")
+        _, inj_win = LAUNCHER.resolve_launch_env({}, gc_profile="g1", no_native_caps=False, platform_name="win32")
+        self.assertEqual(inj_nocaps, {})
+        self.assertEqual(inj_none, {})
+        self.assertEqual(inj_win, {})
 
 
 if __name__ == "__main__":

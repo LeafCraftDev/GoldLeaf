@@ -97,6 +97,26 @@ final class StorageMemoryEnvelopeTest {
         assertEquals(0L, arena.liveOffHeapBytes());
         assertTrue(s1.isFreed());
         assertEquals(1L, arena.totalIdleSlabsEvicted());
+
+        // Maintenance pass invokes off-tick native heap trim when idle slabs are evicted
+        final GoldLeafActivePinnedArena.ActiveSlab s2 = arena.checkoutWriterSlab(-1, 4096);
+        s2.retire();
+        final dev.leafcraft.goldleaf.config.GoldLeafConfig cfg = new dev.leafcraft.goldleaf.config.GoldLeafConfig();
+        cfg.storage.slabPoolIdleTtlSeconds = 1;
+        cfg.storage.slabDefragOccupancyThreshold = 0.0;
+        final long trimsBefore = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.totalNativeTrims();
+        GoldLeafSectionLifecycleManager.runArenaMaintenancePass(
+            arena,
+            cfg,
+            System.nanoTime() + TimeUnit.SECONDS.toNanos(120L)
+        );
+        assertTrue(s2.isFreed(), "Maintenance pass must evict expired idle slab");
+        if (dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.isNativeTrimSupported()) {
+            assertTrue(
+                dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.totalNativeTrims() > trimsBefore,
+                "Maintenance pass must trigger native heap trim after evicting idle slabs"
+            );
+        }
     }
 
     @Test
@@ -219,12 +239,16 @@ final class StorageMemoryEnvelopeTest {
 
     @Test
     void outerRingGeneratedCompactionPolicyRespondsToModeHeapAndPressure() {
-        // Auto mode: compacts FULL-only outer-ring chunks across all heap sizes (<= 1 GiB and > 1 GiB; ADR-037)
+        // Auto mode: compacts FULL-only outer-ring chunks on constrained heaps (<= 2 GiB)
+        // or once live heap occupancy reaches pressureRatio (goldleaf-ADR-037).
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 512L * MIB, 0.20));
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 1L * GIB, 0.20));
-        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 4L * GIB, 0.30));
-        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 8L * GIB, 0.10));
-        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 4L * GIB, 0.72));
+        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 2L * GIB, 0.20));
+        assertFalse(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 4L * GIB, 0.30));
+        assertFalse(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 8L * GIB, 0.10));
+        assertFalse(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 6L * GIB, 0.69));
+        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 4L * GIB, 0.70));
+        assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "auto", 0.70, 8L * GIB, 0.72));
         // Explicit modes & legacy flag
         assertTrue(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "always", 0.70, 8L * GIB, 0.10));
         assertFalse(GoldLeafSectionLifecycleManager.shouldCompactGeneratedOuterRing(false, "off", 0.70, 512L * MIB, 0.90));
@@ -293,7 +317,7 @@ final class StorageMemoryEnvelopeTest {
                 );
         assertNotNull(backing);
 
-        // 1. While outerRingReadOnly is true, repeated reads (> 2048 threshold) must NOT trigger shouldPromoteOnHotRead()
+        // 1. While outerRingReadOnly is true, repeated reads (> 2048 threshold) must NOT trigger hot-read promotion
         backing.setOuterRingReadOnly(true);
         assertTrue(backing.isOuterRingReadOnly());
         for (int i = 0; i < 2_500; i++) {
@@ -303,15 +327,30 @@ final class StorageMemoryEnvelopeTest {
             backing.shouldPromoteOnHotRead(),
             "Outer-ring read-only sections must suppress hot-read promotion"
         );
+        assertFalse(
+            backing.shouldPromoteToOffHeapFlatBitPack(),
+            "Outer-ring read-only sections must suppress off-heap FLAT_BITPACK hot-read promotion"
+        );
 
-        // 2. Write-triggered promotion remains active even while outerRingReadOnly is true
+        // 2. Write-triggered compaction/promotion remains active even while outerRingReadOnly is true
         for (int i = 0; i < 128; i++) {
             backing.setByIndex(i, dirt);
         }
         assertTrue(
-            backing.shouldPromoteToHotMutable(),
-            "Write-triggered promotion must remain active on outer-ring sections"
+            backing.shouldCompactActiveDirtyOverlay(),
+            "Write-triggered off-heap dirty compaction must remain active on outer-ring sections"
         );
+        if (ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.strictActiveModeAEnabled()) {
+            assertFalse(
+                backing.shouldPromoteToHotMutable(),
+                "Strict Mode A must never bail out to Java-heap SimpleBitStorage"
+            );
+        } else {
+            assertTrue(
+                backing.shouldPromoteToHotMutable(),
+                "Legacy non-strict write-triggered promotion must remain active on outer-ring sections"
+            );
+        }
 
         // 3. Clearing outerRingReadOnly (on promotion to BLOCK_TICKING) restores hot-read promotion
         backing.setOuterRingReadOnly(false);
@@ -322,12 +361,21 @@ final class StorageMemoryEnvelopeTest {
                 backing.queryVoxelOrdinal(0);
             }
             assertTrue(
-                backing.shouldPromoteOnHotRead(),
-                "Clearing outerRingReadOnly must restore hot-read promotion for Delta-Roaring sections"
+                backing.shouldPromoteToOffHeapFlatBitPack(),
+                "Clearing outerRingReadOnly must restore off-heap FLAT_BITPACK promotion for Delta-Roaring sections"
             );
-            // Re-enabling outerRingReadOnly on downgrade immediately suppresses shouldPromoteOnHotRead()
+            if (ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.strictActiveModeAEnabled()) {
+                assertFalse(backing.shouldPromoteOnHotRead());
+            } else {
+                assertTrue(
+                    backing.shouldPromoteOnHotRead(),
+                    "Clearing outerRingReadOnly must restore legacy hot-read promotion for Delta-Roaring sections"
+                );
+            }
+            // Re-enabling outerRingReadOnly on downgrade immediately suppresses promotion again
             backing.setOuterRingReadOnly(true);
             assertFalse(backing.shouldPromoteOnHotRead());
+            assertFalse(backing.shouldPromoteToOffHeapFlatBitPack());
         }
     }
 }

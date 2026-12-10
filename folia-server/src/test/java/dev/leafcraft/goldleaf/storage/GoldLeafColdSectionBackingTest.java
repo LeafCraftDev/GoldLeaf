@@ -1440,4 +1440,56 @@ class GoldLeafColdSectionBackingTest {
             assertEquals(expectedVoxelIds[i], Block.getId(decoded.get(i)), "Voxel mismatch at index " + i);
         }
     }
+
+    @Test
+    void palettedContainerHotGetMethodsStayWithinC2MaxInlineSize() throws Exception {
+        final byte[] classBytes;
+        try (final java.io.InputStream in = PalettedContainer.class.getResourceAsStream("PalettedContainer.class")) {
+            assertNotNull(in, "PalettedContainer.class bytecode resource must be readable");
+            classBytes = in.readAllBytes();
+        }
+        final java.lang.classfile.ClassModel model = java.lang.classfile.ClassFile.of().parse(classBytes);
+        int xyzBytes = -1;
+        int idxBytes = -1;
+        for (final java.lang.classfile.MethodModel method : model.methods()) {
+            if (!"get".equals(method.methodName().stringValue())) {
+                continue;
+            }
+            final String desc = method.methodType().stringValue();
+            final java.lang.classfile.attribute.CodeAttribute code =
+                method.findAttribute(java.lang.classfile.Attributes.code()).orElseThrow();
+            if ("(III)Ljava/lang/Object;".equals(desc)) {
+                xyzBytes = code.codeLength();
+            } else if ("(I)Ljava/lang/Object;".equals(desc)) {
+                idxBytes = code.codeLength();
+            }
+        }
+        assertTrue(xyzBytes > 0 && xyzBytes <= 35,
+            "PalettedContainer#get(int,int,int) must stay <= HotSpot C2 MaxInlineSize (35 B), was " + xyzBytes + " B");
+        assertTrue(idxBytes > 0 && idxBytes <= 35,
+            "PalettedContainer#get(int) must stay <= HotSpot C2 MaxInlineSize (35 B), was " + idxBytes + " B");
+    }
+
+    @Test
+    void palettedContainerOutlinedColdHelpersHandleConcurrentPromotionRaceSafely() throws Exception {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        final PalettedContainer<BlockState> container = new PalettedContainer<>(air, blockStrategy, null);
+        final int idx = blockStrategy.getIndex(3, 5, 7);
+        container.set(idx, stone);
+        assertEquals(stone, container.get(3, 5, 7));
+        assertEquals(stone, container.get(idx));
+
+        // Simulate a concurrent promotion clearing paper$coldBacking to null after the hot null-check
+        final java.lang.reflect.Method getCold = PalettedContainer.class.getDeclaredMethod("paper$getCold", int.class);
+        getCold.setAccessible(true);
+        assertEquals(stone, getCold.invoke(container, idx));
+
+        final java.lang.reflect.Method setCold = PalettedContainer.class.getDeclaredMethod("paper$setCold", int.class, Object.class);
+        setCold.setAccessible(true);
+        setCold.invoke(container, idx, grass);
+        assertEquals(grass, container.get(3, 5, 7));
+        assertEquals(grass, container.get(idx));
+    }
 }

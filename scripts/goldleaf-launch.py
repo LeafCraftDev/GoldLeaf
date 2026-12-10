@@ -32,6 +32,15 @@ from dataclasses import dataclass
 DEFAULT_MAIN_CLASS = "org.bukkit.craftbukkit.Main"
 MIN_LEYDEN_JAVA_MAJOR = 25
 DEFAULT_UNCOMMIT_DELAY_SEC = 30
+DEFAULT_MIN_HEAP_BYTES = 256 * 1024 * 1024
+DEFAULT_CODE_CACHE_SIZE = "128m"
+DEFAULT_NETTY_DIRECT_ARENAS = 4
+DEFAULT_NETTY_MAX_ORDER = 9
+HIGH_CORE_CAP_THRESHOLD = 8
+LINUX_MALLOC_ENV_DEFAULTS = (
+    ("MALLOC_ARENA_MAX", "2"),
+    ("MALLOC_MMAP_THRESHOLD_", "131072"),
+)
 ZGC_MIN_LOGICAL_CORES = 6
 ZGC_MIN_MAX_HEAP_BYTES = 4 * 1024 * 1024 * 1024
 DISPOSABLE_SERVER_ARGS = ("--nogui", "--nojline")
@@ -183,15 +192,54 @@ def detect_host_ram_bytes() -> int:
     return 0
 
 
+def format_ram_flag_value(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        raise ValueError(f"num_bytes must be positive, got {num_bytes}")
+    if num_bytes % (1024 * 1024 * 1024) == 0:
+        return f"{num_bytes // (1024 * 1024 * 1024)}G"
+    if num_bytes % (1024 * 1024) == 0:
+        return f"{num_bytes // (1024 * 1024)}m"
+    if num_bytes % 1024 == 0:
+        return f"{num_bytes // 1024}k"
+    return str(num_bytes)
+
+
+def resolve_launch_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    gc_profile: str = "auto",
+    no_native_caps: bool = False,
+    platform_name: str | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    env = dict(os.environ if base_env is None else base_env)
+    injected: dict[str, str] = {}
+    plat = sys.platform if platform_name is None else platform_name
+    if gc_profile != "none" and not no_native_caps and plat.startswith("linux"):
+        for key, value in LINUX_MALLOC_ENV_DEFAULTS:
+            if key not in env:
+                env[key] = value
+                injected[key] = value
+    return env, injected
+
+
+def format_cmd_for_print(cmd: list[str], injected_env: dict[str, str] | None = None) -> str:
+    if not injected_env:
+        return shlex.join(cmd)
+    env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in injected_env.items())
+    return f"{env_prefix} {shlex.join(cmd)}"
+
+
 def resolve_jvm_args(
     user_jvm_args: list[str],
     *,
     java_major: int,
     gc_profile: str = "auto",
     max_ram: str | None = None,
+    min_ram: str | None = None,
     soft_max_ram: str | None = None,
     uncommit_delay: int = DEFAULT_UNCOMMIT_DELAY_SEC,
     no_compact_headers: bool = False,
+    no_native_caps: bool = False,
     logical_cores: int | None = None,
     host_ram_bytes: int | None = None,
 ) -> tuple[list[str], str]:
@@ -207,6 +255,8 @@ def resolve_jvm_args(
             user_xmx_spec = arg[4:]
 
     parsed_max_ram: int | None = parse_ram_bytes(max_ram) if max_ram is not None else None
+    if min_ram is not None:
+        parse_ram_bytes(min_ram)
     if soft_max_ram is not None:
         parse_ram_bytes(soft_max_ram)
 
@@ -221,6 +271,11 @@ def resolve_jvm_args(
         detected_ram = detect_host_ram_bytes() if host_ram_bytes is None else max(0, host_ram_bytes)
         resolved_max_heap_bytes = detected_ram // 4
 
+    cores = logical_cores if logical_cores is not None else (os.cpu_count() or 1)
+
+    has_user_xms = any(
+        (arg.startswith("-Xms") and len(arg) > 4) or arg.startswith("-XX:InitialHeapSize=") for arg in user_args
+    )
     has_user_gc = any(arg in GC_SELECTOR_FLAGS for arg in user_args)
     has_user_compact_headers = any(arg in COMPACT_HEADERS_FLAGS for arg in user_args)
     has_user_soft_max = any(arg.startswith("-XX:SoftMaxHeapSize=") for arg in user_args)
@@ -232,10 +287,30 @@ def resolve_jvm_args(
     has_user_max_pause = any(arg.startswith("-XX:MaxGCPauseMillis=") for arg in user_args)
     has_user_g1_reserve = any(arg.startswith("-XX:G1ReservePercent=") for arg in user_args)
     has_user_ihop = any(arg.startswith("-XX:InitiatingHeapOccupancyPercent=") for arg in user_args)
+    has_user_g1_periodic = any(arg.startswith("-XX:G1PeriodicGCInterval=") for arg in user_args)
+    has_user_max_heap_free = any(arg.startswith("-XX:MaxHeapFreeRatio=") for arg in user_args)
+    has_user_min_heap_free = any(arg.startswith("-XX:MinHeapFreeRatio=") for arg in user_args)
+    has_user_code_cache = any(arg.startswith("-XX:ReservedCodeCacheSize=") for arg in user_args)
+    has_user_parallel_gc_threads = any(arg.startswith("-XX:ParallelGCThreads=") for arg in user_args)
+    has_user_conc_gc_threads = any(arg.startswith("-XX:ConcGCThreads=") for arg in user_args)
+    has_user_g1_refinement = any(arg.startswith("-XX:G1ConcRefinementThreads=") for arg in user_args)
+    has_user_ci_compiler = any(arg.startswith("-XX:CICompilerCount=") for arg in user_args)
+    has_user_netty_arenas = any(arg.startswith("-Dio.netty.allocator.numDirectArenas=") for arg in user_args)
+    has_user_netty_max_order = any(arg.startswith("-Dio.netty.allocator.maxOrder=") for arg in user_args)
 
     injected: list[str] = []
     if max_ram is not None and user_xmx_spec is None:
         injected.append(f"-Xmx{max_ram.strip()}")
+
+    if min_ram is not None and not has_user_xms:
+        injected.append(f"-Xms{min_ram.strip()}")
+    elif gc_profile != "none" and not has_user_xms:
+        xms_bytes = (
+            min(DEFAULT_MIN_HEAP_BYTES, resolved_max_heap_bytes)
+            if resolved_max_heap_bytes > 0
+            else DEFAULT_MIN_HEAP_BYTES
+        )
+        injected.append(f"-Xms{format_ram_flag_value(xms_bytes)}")
 
     if (
         gc_profile != "none"
@@ -259,7 +334,6 @@ def resolve_jvm_args(
         elif gc_profile == "g1":
             selected_profile = "g1"
         else:
-            cores = logical_cores if logical_cores is not None else (os.cpu_count() or 1)
             selected_profile = (
                 "zgc"
                 if (cores >= ZGC_MIN_LOGICAL_CORES and resolved_max_heap_bytes >= ZGC_MIN_MAX_HEAP_BYTES)
@@ -284,8 +358,32 @@ def resolve_jvm_args(
                 injected.append("-XX:G1ReservePercent=15")
             if not has_user_ihop:
                 injected.append("-XX:InitiatingHeapOccupancyPercent=25")
+            if not has_user_g1_periodic:
+                injected.append("-XX:G1PeriodicGCInterval=15000")
+            if not has_user_max_heap_free:
+                injected.append("-XX:MaxHeapFreeRatio=50")
+            if not has_user_min_heap_free:
+                injected.append("-XX:MinHeapFreeRatio=15")
             if soft_max_ram is not None and not has_user_soft_max:
                 injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
+
+    if gc_profile != "none" and not no_native_caps:
+        if not has_user_code_cache:
+            injected.append(f"-XX:ReservedCodeCacheSize={DEFAULT_CODE_CACHE_SIZE}")
+        if cores > HIGH_CORE_CAP_THRESHOLD:
+            if selected_profile in ("g1", "zgc"):
+                if not has_user_parallel_gc_threads:
+                    injected.append(f"-XX:ParallelGCThreads={min(cores, 8)}")
+                if not has_user_conc_gc_threads:
+                    injected.append(f"-XX:ConcGCThreads={min(max(1, cores // 4), 2)}")
+            if selected_profile == "g1" and not has_user_g1_refinement:
+                injected.append(f"-XX:G1ConcRefinementThreads={min(cores, 4)}")
+            if not has_user_ci_compiler:
+                injected.append(f"-XX:CICompilerCount={min(max(2, cores // 2), 4)}")
+        if not has_user_netty_arenas:
+            injected.append(f"-Dio.netty.allocator.numDirectArenas={DEFAULT_NETTY_DIRECT_ARENAS}")
+        if not has_user_netty_max_order:
+            injected.append(f"-Dio.netty.allocator.maxOrder={DEFAULT_NETTY_MAX_ORDER}")
 
     return [*injected, *user_args], selected_profile
 
@@ -533,10 +631,12 @@ def run_headless_boot(
     timeout_sec: int,
     *,
     stop_on_done: bool = True,
+    env: dict[str, str] | None = None,
 ) -> int:
     proc = subprocess.Popen(
         cmd,
         cwd=str(workdir),
+        env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -586,6 +686,7 @@ def run_aot_create(
     out_aot: pathlib.Path,
     timeout_sec: int,
     extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     cmd = [
         java_bin,
@@ -599,6 +700,7 @@ def run_aot_create(
     ]
     proc = subprocess.run(
         cmd,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -720,6 +822,7 @@ def _record_init_settings_config(
     scratch_root: pathlib.Path,
     cfg_path: pathlib.Path,
     timeout_sec: int,
+    env: dict[str, str] | None = None,
 ) -> int:
     init_dir = prepare_disposable_train_dir(scratch_root / "init", workdir)
     cmd = [
@@ -733,6 +836,8 @@ def _record_init_settings_config(
         *DISPOSABLE_SERVER_ARGS,
         "--initSettings",
     ]
+    if env is not None:
+        return run_headless_boot(cmd, init_dir, timeout_sec, stop_on_done=False, env=env)
     return run_headless_boot(cmd, init_dir, timeout_sec, stop_on_done=False)
 
 
@@ -747,6 +852,7 @@ def train_aot_cache(
     tmp_aot: pathlib.Path,
     timeout_sec: int,
     train_mode: str = "auto",
+    env: dict[str, str] | None = None,
 ) -> TrainingOutcome:
     aot_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".goldleaf-train-", dir=str(aot_dir)) as tmp_dir_str:
@@ -760,7 +866,7 @@ def train_aot_cache(
             )
             t_rec = time.monotonic()
             rc = _record_init_settings_config(
-                java_bin, jvm_args, classpath, main_class, workdir, scratch_root, init_cfg, timeout_sec
+                java_bin, jvm_args, classpath, main_class, workdir, scratch_root, init_cfg, timeout_sec, env=env
             )
             if rc != 0:
                 return TrainingOutcome(
@@ -801,7 +907,11 @@ def train_aot_cache(
             )
             t_prime = time.monotonic()
             prime_cmd = [java_bin, *jvm_args, "-cp", classpath, main_class, *record_server_args]
-            prime_rc = run_headless_boot(prime_cmd, disposable_dir, timeout_sec, stop_on_done=True)
+            prime_rc = (
+                run_headless_boot(prime_cmd, disposable_dir, timeout_sec, stop_on_done=True, env=env)
+                if env is not None
+                else run_headless_boot(prime_cmd, disposable_dir, timeout_sec, stop_on_done=True)
+            )
             if prime_rc != 0:
                 return TrainingOutcome(
                     ok=False,
@@ -826,7 +936,11 @@ def train_aot_cache(
             main_class,
             *record_server_args,
         ]
-        record_rc = run_headless_boot(record_cmd, record_cwd, timeout_sec, stop_on_done=True)
+        record_rc = (
+            run_headless_boot(record_cmd, record_cwd, timeout_sec, stop_on_done=True, env=env)
+            if env is not None
+            else run_headless_boot(record_cmd, record_cwd, timeout_sec, stop_on_done=True)
+        )
         if record_rc != 0:
             return TrainingOutcome(
                 ok=False,
@@ -879,6 +993,7 @@ def train_aot_cache(
                     scratch_root,
                     init_cfg,
                     timeout_sec,
+                    env=env,
                 )
                 if init_rc == 0 and init_cfg.is_file() and init_cfg.stat().st_size > 0:
                     print(
@@ -940,6 +1055,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Optional max JVM heap size (e.g. 4G, 6144M); adds -Xmx unless overridden via --jvm-arg",
     )
     parser.add_argument(
+        "--min-ram",
+        default=None,
+        help="Optional initial JVM heap size (e.g. 256M); defaults to -Xms256m (clamped to <= -Xmx) unless overridden",
+    )
+    parser.add_argument(
         "--soft-max-ram",
         default=None,
         help="Optional -XX:SoftMaxHeapSize target (e.g. 3G) for ZGC/dynamic heap sizing",
@@ -954,6 +1074,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--no-compact-headers",
         action="store_true",
         help="Disable automatic -XX:+UseCompactObjectHeaders on JDK 25+",
+    )
+    parser.add_argument(
+        "--no-native-caps",
+        action="store_true",
+        help="Disable automatic Netty arena, code-cache, high-core GC/JIT thread, and Linux glibc malloc caps",
     )
     parser.add_argument("--no-aot", action="store_true", help="Disable Leyden AOTCache (still uses direct classpath)")
     parser.add_argument("--retrain", action="store_true", help="Force retraining the AOTCache archive")
@@ -1023,13 +1148,19 @@ def main(argv: list[str] | None = None) -> int:
             java_major=java_major,
             gc_profile=args.gc_profile,
             max_ram=args.max_ram,
+            min_ram=args.min_ram,
             soft_max_ram=args.soft_max_ram,
             uncommit_delay=args.uncommit_delay,
             no_compact_headers=args.no_compact_headers,
+            no_native_caps=args.no_native_caps,
         )
     except ValueError as exc:
         print(f"[GoldLeaf Launcher] ERROR: {exc}", file=sys.stderr)
         return 2
+    launch_env, injected_env = resolve_launch_env(
+        gc_profile=args.gc_profile,
+        no_native_caps=args.no_native_caps,
+    )
     cache_key = compute_cache_key(bundler_sha, java_version_line, jvm_args, manifest.main_class)
     final_aot = aot_dir / f"goldleaf-{cache_key}.aot"
     meta_path = aot_dir / f"goldleaf-{cache_key}.meta.json"
@@ -1060,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest.main_class,
                 *preview_args,
             ]
-            print(shlex.join(train_cmd))
+            print(format_cmd_for_print(train_cmd, injected_env))
             return 0
         train_reason = "--retrain requested" if args.retrain else "no cached archive for this JAR/JVM/flag set"
         print(
@@ -1081,6 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
                 tmp_aot=tmp_aot,
                 timeout_sec=args.train_timeout,
                 train_mode=args.train_mode,
+                env=launch_env,
             )
         except BaseException:
             cleanup_aot_temps(tmp_aot)
@@ -1115,14 +1247,14 @@ def main(argv: list[str] | None = None) -> int:
     if not use_aot:
         cmd = [args.java, *jvm_args, "-cp", classpath, manifest.main_class, *server_args]
         if args.print_cmd:
-            print(shlex.join(cmd))
+            print(format_cmd_for_print(cmd, injected_env))
             return 0
-        return subprocess.run(cmd, cwd=str(workdir), check=False).returncode
+        return subprocess.run(cmd, cwd=str(workdir), env=launch_env, check=False).returncode
 
     if has_cache:
         cmd = [args.java, *jvm_args, f"-XX:AOTCache={final_aot}", "-cp", classpath, manifest.main_class, *server_args]
         if args.print_cmd:
-            print(shlex.join(cmd))
+            print(format_cmd_for_print(cmd, injected_env))
             return 0
         cached_meta = read_aot_metadata(meta_path)
         cached_mode = cached_meta.get("train_mode", "cached")
@@ -1132,7 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
             f"({cached_mib:.1f} MiB, mode={cached_mode}).",
             file=sys.stderr,
         )
-        return subprocess.run(cmd, cwd=str(workdir), check=False).returncode
+        return subprocess.run(cmd, cwd=str(workdir), env=launch_env, check=False).returncode
 
     # Live-run training (2-step): serve normally under AOTMode=record and assemble AOTCache on clean /stop
     aot_dir.mkdir(parents=True, exist_ok=True)
@@ -1149,7 +1281,7 @@ def main(argv: list[str] | None = None) -> int:
         *server_args,
     ]
     if args.print_cmd:
-        print(shlex.join(cmd))
+        print(format_cmd_for_print(cmd, injected_env))
         return 0
     print(
         f"[GoldLeaf Launcher] First run for this JAR/JVM/flag set ({cache_key}): recording AOT profile "
@@ -1157,7 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     try:
-        rc = subprocess.run(cmd, cwd=str(workdir), check=False).returncode
+        rc = subprocess.run(cmd, cwd=str(workdir), env=launch_env, check=False).returncode
         if rc == 0:
             outcome = finalize_recorded_aot_config(
                 java_bin=args.java,

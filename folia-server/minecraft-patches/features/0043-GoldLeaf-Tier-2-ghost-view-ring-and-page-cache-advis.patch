@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:18:22 -0600
+Subject: [PATCH] GoldLeaf: Tier-2 ghost view-ring and page-cache advisor
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index b02e49847d6d9abb2660a6e3083cab507e523722..976c86f9407eaceeb5107c6b3caaf6c5197bb754 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -481,14 +481,45 @@ public final class RegionizedPlayerChunkLoader {
+         private static final byte CHUNK_TICKET_STAGE_GENERATING     = 3;
+         private static final byte CHUNK_TICKET_STAGE_GENERATED      = 4;
+         private static final byte CHUNK_TICKET_STAGE_TICK           = 5;
++        private static final byte CHUNK_TICKET_STAGE_GHOST          = 6;
+         private static final int[] TICKET_STAGE_TO_LEVEL = new int[] {
+             ChunkHolderManager.MAX_TICKET_LEVEL + 1,
+             LOADED_TICKET_LEVEL,
+             LOADED_TICKET_LEVEL,
+             GENERATED_TICKET_LEVEL,
+             GENERATED_TICKET_LEVEL,
+-            TICK_TICKET_LEVEL
++            TICK_TICKET_LEVEL,
++            ChunkHolderManager.MAX_TICKET_LEVEL + 1
+         };
++        // GoldLeaf start - Tier-2 Ghost View-Ring per-player tracker (goldleaf-ADR-038)
++        private final dev.leafcraft.goldleaf.storage.GhostViewRingTracker goldleaf$ghostViewRingTracker =
++            new dev.leafcraft.goldleaf.storage.GhostViewRingTracker(
++                PlayerChunkLoaderData::ghostViewRingConfigFromGoldLeaf,
++                dev.leafcraft.goldleaf.storage.GhostChunkInvalidationRegistry.global(),
++                this.id
++            );
++        private final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap goldleaf$recalledGhostDigests =
++            new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
++        {
++            this.goldleaf$recalledGhostDigests.defaultReturnValue(
++                dev.leafcraft.goldleaf.storage.GhostViewRingTracker.INVALIDATED_OR_ABSENT
++            );
++        }
++
++        private static dev.leafcraft.goldleaf.storage.GhostViewRingTracker.Config ghostViewRingConfigFromGoldLeaf() {
++            final dev.leafcraft.goldleaf.config.GoldLeafConfig cfg = dev.leafcraft.goldleaf.config.GoldLeafConfig.get();
++            if (cfg == null || cfg.storage == null) {
++                return dev.leafcraft.goldleaf.storage.GhostViewRingTracker.Config.defaults();
++            }
++            return new dev.leafcraft.goldleaf.storage.GhostViewRingTracker.Config(
++                cfg.storage.ghostViewRingEnabled,
++                Math.max(1, cfg.storage.ghostViewRingEvictMarginBeyondSim),
++                Math.max(1, cfg.storage.ghostViewRingRecallHysteresis),
++                Math.max(1, cfg.storage.ghostViewRingMaxEvictionsPerTick),
++                Math.max(0.0D, Math.min(1.0D, cfg.storage.ghostViewRingTriggerHeapRatio))
++            );
++        }
++        // GoldLeaf end - Tier-2 Ghost View-Ring per-player tracker (goldleaf-ADR-038)
+         private final Long2ByteOpenHashMap chunkTicketStage = new Long2ByteOpenHashMap();
+         {
+             this.chunkTicketStage.defaultReturnValue(CHUNK_TICKET_STAGE_NONE);
+@@ -585,6 +616,15 @@ public final class RegionizedPlayerChunkLoader {
+                     if (this.preservedClientChunks.isEmpty()) {
+                         this.preservedClientChunks = null;
+                     }
++                    this.goldleaf$recalledGhostDigests.remove(chunkKey);
++                    return;
++                }
++                final long recalledDigest = this.goldleaf$recalledGhostDigests.remove(chunkKey);
++                if (recalledDigest != dev.leafcraft.goldleaf.storage.GhostViewRingTracker.INVALIDATED_OR_ABSENT
++                    && this.goldleaf$ghostViewRingTracker.canSkipChunkPacketResend(
++                        recalledDigest,
++                        dev.leafcraft.goldleaf.storage.GhostViewRingTracker.computeSectionEpochDigest(chunk)
++                    )) {
+                     return;
+                 }
+                 PlayerChunkSender.sendChunk(this.player.connection, this.world, chunk);
+@@ -595,7 +635,19 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private void sendUnloadChunk(final int chunkX, final int chunkZ) {
+             final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++            this.goldleaf$recalledGhostDigests.remove(chunkKey);
+             if (!this.sentChunks.remove(chunkKey)) {
++                final boolean wasGhosted = this.goldleaf$ghostViewRingTracker.onLeaveBroadcastView(chunkKey);
++                if (wasGhosted && !this.player.silentHaloChunkTransfer) {
++                    dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                        this.player.getUUID(),
++                        this.world.dimension().identifier().toString(),
++                        chunkX,
++                        chunkZ
++                    );
++                    this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++                    return;
++                }
+                 if (this.preservedClientChunks != null && this.preservedClientChunks.remove(chunkKey)) {
+                     if (this.preservedClientChunks.isEmpty()) {
+                         this.preservedClientChunks = null;
+@@ -1353,8 +1405,10 @@ public final class RegionizedPlayerChunkLoader {
+ 
+                     // can we still generate chunks?
+                     && this.canGenerateChunks == canGenerateChunks;
++            final boolean ghostViewEnabled = this.goldleaf$ghostViewRingTracker.currentConfig().enabled();
+             final boolean periodicDynamicSimRefresh =
+-                tickViewDistance < configuredTickDistance && (this.world.getGameTime() % 20L) == 0L;
++                (tickViewDistance < configuredTickDistance || ghostViewEnabled)
++                    && (this.world.getGameTime() % 20L) == 0L;
+             if (unchanged && !periodicDynamicSimRefresh) {
+                 final boolean hasPendingWork = !this.loadQueue.isEmpty()
+                     || !this.loadingQueue.isEmpty()
+@@ -1409,10 +1463,24 @@ public final class RegionizedPlayerChunkLoader {
+             final boolean dynamicSimShrunk = tickViewDistance < configuredTickDistance && pacer != null;
+             final long dynamicSimGameTime = dynamicSimShrunk ? this.world.getGameTime() : 0L;
+             final double dynamicSimEwmaMspt = dynamicSimShrunk ? pacer.regionEwmaMsptMs() : 0.0D;
+-            final double dynamicDirX = dynamicSimShrunk ? this.headingSnapshot.dirX() : 0.0D;
+-            final double dynamicDirZ = dynamicSimShrunk ? this.headingSnapshot.dirZ() : 0.0D;
+-            final boolean dynamicMovingFast = dynamicSimShrunk
++            final double dynamicDirX = (dynamicSimShrunk || ghostViewEnabled) ? this.headingSnapshot.dirX() : 0.0D;
++            final double dynamicDirZ = (dynamicSimShrunk || ghostViewEnabled) ? this.headingSnapshot.dirZ() : 0.0D;
++            final boolean dynamicMovingFast = (dynamicSimShrunk || ghostViewEnabled)
+                 && this.player.getDeltaMovement().horizontalDistanceSqr() >= 0.04D;
++            final double ghostHeapRatio;
++            if (ghostViewEnabled) {
++                final Runtime ghostRuntime = Runtime.getRuntime();
++                final long ghostMaxMem = ghostRuntime.maxMemory();
++                ghostHeapRatio = ghostMaxMem > 0L
++                    ? Math.max(0.0D, Math.min(1.0D, (double) (ghostRuntime.totalMemory() - ghostRuntime.freeMemory()) / (double) ghostMaxMem))
++                    : 0.0D;
++            } else {
++                ghostHeapRatio = 0.0D;
++            }
++            int ghostEvictionsThisTick = 0;
++            final ChunkHolderManager chunkHolderManager = ghostViewEnabled
++                ? ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
++                : null;
+             // the iteration order is by increasing manhattan distance - so, we do NOT need to
+             // sort anything in the queue!
+             for (final long deltaChunk : toIterate) {
+@@ -1476,6 +1544,58 @@ public final class RegionizedPlayerChunkLoader {
+                         }
+                         if (wantTick) {
+                             this.tickingQueue.enqueue(chunk);
++                        } else if (ghostViewEnabled && sendChunk && sentChunk && chunkHolderManager != null) {
++                            final LevelChunk loadedChunk = ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
++                            if (loadedChunk != null) {
++                                final boolean hasNonPlayer = chunkHolderManager.hasNonPlayerTickets(chunkX, chunkZ, PLAYER_TICKET);
++                                if (this.goldleaf$ghostViewRingTracker.shouldEvictToGhost(
++                                    dx, dz, tickViewDistance, ghostHeapRatio, hasNonPlayer, loadedChunk.isUnsaved(), ghostEvictionsThisTick
++                                )) {
++                                    final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
++                                    if (holder != null && holder.vanillaChunkHolder != null) {
++                                        final long digest = dev.leafcraft.goldleaf.storage.GhostViewRingTracker.computeSectionEpochDigest(loadedChunk);
++                                        this.sentChunks.remove(chunk);
++                                        final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
++                                        if (ch.moonrise$hasChunkBeenSent(this.player)) {
++                                            ch.moonrise$removeReceivedChunk(this.player);
++                                        }
++                                        this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_GHOST);
++                                        this.pushDelayedTicketOp(
++                                            ChunkHolderManager.TicketOperation.removeOp(
++                                                chunk, PLAYER_TICKET, GENERATED_TICKET_LEVEL, this.idBoxed
++                                            )
++                                        );
++                                        this.goldleaf$ghostViewRingTracker.markGhosted(chunk, digest);
++                                        ghostEvictionsThisTick++;
++                                    }
++                                }
++                            }
++                        }
++                        break;
++                    }
++                    case CHUNK_TICKET_STAGE_GHOST: {
++                        if (!sendChunk) {
++                            this.chunkTicketStage.remove(chunk);
++                            if (this.goldleaf$ghostViewRingTracker.onLeaveBroadcastView(chunk) && !this.player.silentHaloChunkTransfer) {
++                                dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                                    this.player.getUUID(),
++                                    this.world.dimension().identifier().toString(),
++                                    chunkX,
++                                    chunkZ
++                                );
++                                this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++                            }
++                        } else if (!ghostViewEnabled || this.goldleaf$ghostViewRingTracker.shouldRecallFromGhost(
++                            dx, dz, tickViewDistance, dynamicDirX, dynamicDirZ, dynamicMovingFast
++                        )) {
++                            final long recalledDigest = this.goldleaf$ghostViewRingTracker.pollRecallDigest(chunk);
++                            if (recalledDigest != dev.leafcraft.goldleaf.storage.GhostViewRingTracker.INVALIDATED_OR_ABSENT) {
++                                this.goldleaf$recalledGhostDigests.put(chunk, recalledDigest);
++                            } else {
++                                this.goldleaf$recalledGhostDigests.remove(chunk);
++                            }
++                            this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_NONE);
++                            this.loadQueue.enqueue(chunk);
+                         }
+                         break;
+                     }
+@@ -1534,6 +1654,7 @@ public final class RegionizedPlayerChunkLoader {
+                 if (this.preservedClientChunks != null && !this.preservedClientChunks.isEmpty()) {
+                     snapshot.addAll(this.preservedClientChunks);
+                 }
++                this.goldleaf$ghostViewRingTracker.forEachGhostedChunk(snapshot::add);
+                 this.player.silentHaloPreservedClientChunks = snapshot;
+                 this.preservedClientChunks = null;
+                 this.pendingCrossRegionSends.clear();
+@@ -1562,6 +1683,10 @@ public final class RegionizedPlayerChunkLoader {
+             this.loadTicketCleanup.remove();
+             // cleans up ticking tickets
+             this.tickMap.remove();
++            // GoldLeaf start - Tier-2 Ghost View-Ring leak-free cleanup (goldleaf-ADR-038, S-002)
++            this.goldleaf$ghostViewRingTracker.clearAll();
++            this.goldleaf$recalledGhostDigests.clear();
++            // GoldLeaf end - Tier-2 Ghost View-Ring leak-free cleanup (goldleaf-ADR-038, S-002)
+ 
+             // purge queues
+             this.sendQueue.clear();
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index bc80601b063c3b2eacc3ced7c2c749bcc38ea199..70c9717425ff77ccc6ece2d3b104e6e0dd9ff4cd 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -546,6 +546,30 @@ public final class ChunkHolderManager {
+         return !this.tickets.isEmpty();
+     }
+ 
++    // GoldLeaf start - Tier-2 Ghost View-Ring external ticket guard (goldleaf-ADR-038, S-002)
++    public boolean hasNonPlayerTickets(final int chunkX, final int chunkZ, final TicketType playerTicketType) {
++        final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        if (!this.tickets.containsKey(key)) {
++            return false;
++        }
++        final ReentrantAreaLock.Node lock = this.ticketLockArea.lock(chunkX, chunkZ);
++        try {
++            final TicketSet chunkTickets = this.tickets.get(key);
++            if (chunkTickets == null || chunkTickets.isEmpty()) {
++                return false;
++            }
++            for (final Ticket ticket : chunkTickets) {
++                if (ticket.getType() != playerTicketType) {
++                    return true;
++                }
++            }
++            return false;
++        } finally {
++            this.ticketLockArea.unlock(lock);
++        }
++    }
++    // GoldLeaf end - Tier-2 Ghost View-Ring external ticket guard (goldleaf-ADR-038, S-002)
++
+     public List<Ticket> getTicketsAt(final int chunkX, final int chunkZ) {
+         final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+ 
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 3f89688ca7026d716cc7bab9b71325db7ee7990e..840a8b74e22feff94d1a200a0f966696db642fce 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -335,6 +335,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     public void markUnsaved() {
+         super.markUnsaved(); // Folia - region threading - unsavedListener is not really use
+         this.goldleaf$chunkContentEpoch++;
++        dev.leafcraft.goldleaf.storage.GhostChunkInvalidationRegistry.global().onChunkMutated(this.chunkPos.longKey());
+         if (this.loaded) {
+             if (!(this.getInhabitedTime() == 0L && io.papermc.paper.spi.PaperWorldgenSpi.shouldIgnoreNaturalTickModification())) {
+                 this.goldleaf$markPostGenModified();

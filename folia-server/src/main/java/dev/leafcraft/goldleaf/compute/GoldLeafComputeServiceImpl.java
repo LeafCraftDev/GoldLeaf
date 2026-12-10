@@ -217,6 +217,14 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
         return !this.forceCpuFallback && GoldLeafOpenClBridge.isAvailable();
     }
 
+    /**
+     * Non-initializing GPU readiness check for background {@code .lca} consumers so CPU-mode
+     * servers never trigger {@code dlopen(libOpenCL.so)} on boot or autosave.
+     */
+    public boolean isGpuInitializedAndAvailable() {
+        return !this.forceCpuFallback && GoldLeafOpenClBridge.isInitializedAndAvailable();
+    }
+
     @Override
     public Set<String> builtInKernelIds() {
         return this.builtInFactories.keySet();

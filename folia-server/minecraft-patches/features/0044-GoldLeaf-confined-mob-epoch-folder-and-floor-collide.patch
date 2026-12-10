@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:20:02 -0600
+Subject: [PATCH] GoldLeaf: confined-mob epoch folder and floor collide
+
+
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index f4ade3e0746299ce0e532a3f93ae697db5ff6406..5144360e388b0d31b63d4a44340899df1dffdec1 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1761,6 +1761,10 @@ public abstract class Entity
+         return colliders.isEmpty() ? maxDistance : -Shapes.collide(Direction.Axis.Y, aabb, colliders, -maxDistance);
+     }
+ 
++    // GoldLeaf start - bit-exact stationary full-cube floor collision guard (goldleaf-ADR-038, S-001, S-005)
++    private dev.leafcraft.goldleaf.compute.@Nullable StationaryFloorCollisionGuard goldleaf$floorCollisionGuard;
++    // GoldLeaf end - bit-exact stationary full-cube floor collision guard (goldleaf-ADR-038, S-001, S-005)
++
+     private Vec3 collide(final Vec3 movement) {
+         // Paper start - optimise collisions
+         final boolean xZero = movement.x == 0.0;
+@@ -1772,6 +1776,55 @@ public abstract class Entity
+ 
+         final AABB currentBox = this.getBoundingBox();
+ 
++        // GoldLeaf start - bit-exact stationary full-cube floor collision short-circuit (goldleaf-ADR-038, S-001, S-005)
++        if (xZero && zZero && movement.y < 0.0
++            && dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities.stationaryFloorCollisionGuard
++            && this.level instanceof ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel chunkSystemLevel) {
++            final double boxMinY = currentBox.minY;
++            final int floorY = (int) Math.floor(boxMinY);
++            if (boxMinY == (double) floorY) {
++                final int supportBlockX = Mth.floor((currentBox.minX + currentBox.maxX) * 0.5);
++                final int supportBlockZ = Mth.floor((currentBox.minZ + currentBox.maxZ) * 0.5);
++                final int supportBlockY = floorY - 1;
++                final int chunkX = supportBlockX >> 4;
++                final int chunkZ = supportBlockZ >> 4;
++                final net.minecraft.world.level.chunk.LevelChunk supportChunk = chunkSystemLevel.moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
++                if (supportChunk != null) {
++                    final int sectionIdx = supportChunk.getSectionIndex(supportBlockY);
++                    final net.minecraft.world.level.chunk.LevelChunkSection[] sections = supportChunk.getSections();
++                    if (sectionIdx >= 0 && sectionIdx < sections.length) {
++                        final net.minecraft.world.level.chunk.LevelChunkSection supportSection = sections[sectionIdx];
++                        if (supportSection != null && !supportSection.hasOnlyAir()) {
++                            dev.leafcraft.goldleaf.compute.StationaryFloorCollisionGuard guard = this.goldleaf$floorCollisionGuard;
++                            if (guard == null) {
++                                guard = new dev.leafcraft.goldleaf.compute.StationaryFloorCollisionGuard();
++                                this.goldleaf$floorCollisionGuard = guard;
++                            }
++                            final long supportChunkKey = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ);
++                            if (guard.tryShortCircuit(
++                                currentBox,
++                                movement,
++                                supportSection,
++                                supportChunkKey,
++                                sectionIdx,
++                                supportBlockX,
++                                floorY,
++                                supportBlockZ,
++                                () -> dev.leafcraft.goldleaf.compute.StationaryFloorCollisionGuard.isFullCubeCollisionBlock(
++                                    supportSection.getBlockState(supportBlockX & 15, supportBlockY & 15, supportBlockZ & 15),
++                                    this.level,
++                                    new BlockPos(supportBlockX, supportBlockY, supportBlockZ)
++                                )
++                            )) {
++                                return Vec3.ZERO;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        // GoldLeaf end - bit-exact stationary full-cube floor collision short-circuit (goldleaf-ADR-038, S-001, S-005)
++
+         final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
+             io.papermc.paper.threadedregions.spi.TickThreadScratchPool.current();
+         final io.papermc.paper.threadedregions.spi.TickThreadScratchPool.CollisionScratch scratch =
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 5800e4f8891c99ccce447a5e229a3a250bd68983..6ca3bfcc7f74c6eac1b1b00ed6425dd8e3748bbc 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1498,8 +1498,14 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         return this.hurtTime > 0;
+     }
+ 
++    // GoldLeaf start - 0-tick wakeup hook for ADR-131 Regime 2 confined-mob folding (goldleaf-ADR-038)
++    protected void goldleaf$wakeConfinedMob(final boolean blockMutation) {
++    }
++    // GoldLeaf end - 0-tick wakeup hook for ADR-131 Regime 2 confined-mob folding (goldleaf-ADR-038)
++
+     @Override
+     public boolean hurtServer(final ServerLevel level, final DamageSource source, float damage) {
++        this.goldleaf$wakeConfinedMob(false);
+         if (this.isInvulnerableTo(level, source)) {
+             return false;
+         }
+@@ -2137,6 +2143,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+     }
+ 
+     public void knockback(double power, double xd, double zd, final DamageSource source, final float damage, final boolean comesFromEffect, @Nullable Entity attacker, io.papermc.paper.event.entity.EntityKnockbackEvent.Cause eventCause) { // Paper - knockback events
++        this.goldleaf$wakeConfinedMob(false);
+         power *= 1.0 - this.getAttributeValue(Attributes.KNOCKBACK_RESISTANCE);
+         if (true || !(power <= 0.0)) { // CraftBukkit - Call event even when force is 0
+             // this.needsSync = true; // Paper - moved down
+@@ -3019,6 +3026,7 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+     @Override
+     public void push(final Entity entity) {
++        this.goldleaf$wakeConfinedMob(false);
+         if (!this.isSleeping()) {
+             super.push(entity);
+         }
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 7e21bec73ade0274227fadf3c6a04f7f7ef57f68..b4398a8ae986ea2e0625284f990be9e02bca1a89 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -867,6 +867,114 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         }
+     }
+ 
++    // GoldLeaf start - ADR-131 Regime 2 confined-mob epoch folder hook (goldleaf-ADR-038)
++    private dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.@Nullable FoldState goldleaf$confinedFoldState;
++    private static volatile dev.leafcraft.goldleaf.compute.@Nullable ConfinedMobEpochFolder goldleaf$confinedFolderCache;
++
++    private static dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder goldleaf$resolveConfinedFolder(
++        final dev.leafcraft.goldleaf.config.GoldLeafConfig.Entities cfg
++    ) {
++        dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder folder = goldleaf$confinedFolderCache;
++        if (folder != null
++            && folder.config().enabled() == cfg.confinedMobEpochFolding
++            && folder.config().quietWindowTicks() == cfg.confinedMobQuietWindowTicks
++            && folder.config().maxFoldedTicksBeforeAudit() == cfg.confinedMobMaxFoldedTicks) {
++            return folder;
++        }
++        folder = new dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder(
++            new dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.Config(
++                cfg.confinedMobEpochFolding,
++                Math.max(1, cfg.confinedMobQuietWindowTicks),
++                Math.max(1, cfg.confinedMobMaxFoldedTicks)
++            )
++        );
++        goldleaf$confinedFolderCache = folder;
++        return folder;
++    }
++
++    @Override
++    protected void goldleaf$wakeConfinedMob(final boolean blockMutation) {
++        final dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.FoldState state = this.goldleaf$confinedFoldState;
++        if (state != null) {
++            final dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder folder =
++                goldleaf$resolveConfinedFolder(dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities);
++            if (blockMutation) {
++                folder.wakeOnBlockMutation(state);
++            } else {
++                folder.wakeOnDamageOrImpulse(state);
++            }
++        }
++    }
++
++    private int @Nullable [] goldleaf$sampleWatchedSectionEpochs(final ServerLevel level) {
++        final ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel chunkLevel =
++            (ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel) level;
++        final int centerChunkX = this.chunkPosition().x();
++        final int centerChunkZ = this.chunkPosition().z();
++        final int centerBlockY = this.getBlockY();
++        final int[] epochs = new int[dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.MAX_WATCHED_SECTIONS];
++        int idx = 0;
++        for (int dz = -1; dz <= 1; dz++) {
++            for (int dx = -1; dx <= 1; dx++) {
++                final net.minecraft.world.level.chunk.LevelChunk chunk =
++                    chunkLevel.moonrise$getFullChunkIfLoaded(centerChunkX + dx, centerChunkZ + dz);
++                if (chunk == null) {
++                    return null;
++                }
++                final int baseSectionIdx = chunk.getSectionIndex(centerBlockY);
++                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                for (int dy = -1; dy <= 1; dy++) {
++                    final int sIdx = baseSectionIdx + dy;
++                    if (sIdx >= 0 && sIdx < sections.length && sections[sIdx] != null) {
++                        epochs[idx++] = sections[sIdx].paper$getSectionEpoch();
++                    } else {
++                        epochs[idx++] = 0;
++                    }
++                }
++            }
++        }
++        return epochs;
++    }
++
++    private boolean goldleaf$hasOnlyVanillaGoals() {
++        for (final net.minecraft.world.entity.ai.goal.WrappedGoal wg : this.goalSelector.getAvailableGoals()) {
++            if (!dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.isVanillaEligibleGoalClass(wg.getGoal().getClass())) {
++                return false;
++            }
++        }
++        for (final net.minecraft.world.entity.ai.goal.WrappedGoal wg : this.targetSelector.getAvailableGoals()) {
++            if (!dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.isVanillaEligibleGoalClass(wg.getGoal().getClass())) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private boolean goldleaf$isNearAnyLocalPlayer(final ServerLevel level, final double radiusSq) {
++        for (final net.minecraft.server.level.ServerPlayer player : level.getLocalPlayers()) {
++            if (!player.isSpectator() && player.distanceToSqr(this) <= radiusSq) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private boolean goldleaf$isConfinedInSingleCell(final ServerLevel level) {
++        final BlockPos pos = this.blockPosition();
++        final int y = pos.getY();
++        final int x = pos.getX();
++        final int z = pos.getZ();
++        final net.minecraft.world.level.block.state.BlockState east = level.getBlockStateIfLoaded(new BlockPos(x + 1, y, z));
++        final net.minecraft.world.level.block.state.BlockState west = level.getBlockStateIfLoaded(new BlockPos(x - 1, y, z));
++        final net.minecraft.world.level.block.state.BlockState south = level.getBlockStateIfLoaded(new BlockPos(x, y, z + 1));
++        final net.minecraft.world.level.block.state.BlockState north = level.getBlockStateIfLoaded(new BlockPos(x, y, z - 1));
++        return east != null && east.blocksMotion()
++            && west != null && west.blocksMotion()
++            && south != null && south.blocksMotion()
++            && north != null && north.blocksMotion();
++    }
++    // GoldLeaf end - ADR-131 Regime 2 confined-mob epoch folder hook (goldleaf-ADR-038)
++
+     @Override
+     protected final void serverAiStep() {
+         this.noActionTime++;
+@@ -879,6 +987,40 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             return;
+         }
+         // Paper end - Allow nerfed mobs to jump and float
++        // GoldLeaf start - ADR-131 Regime 2 confined-mob epoch folding (goldleaf-ADR-038, opt-in)
++        final dev.leafcraft.goldleaf.config.GoldLeafConfig.Entities goldleafEntitiesCfg =
++            dev.leafcraft.goldleaf.config.GoldLeafConfig.get().entities;
++        dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder goldleafConfinedFolder = null;
++        int[] goldleafWatchedEpochs = null;
++        if (goldleafEntitiesCfg.confinedMobEpochFolding
++            && this.level() instanceof ServerLevel goldleafServerLevel
++            && dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.isVanillaEligibleMobClass(this.getClass())) {
++            goldleafConfinedFolder = goldleaf$resolveConfinedFolder(goldleafEntitiesCfg);
++            final long gameTime = goldleafServerLevel.getGameTime();
++            goldleafWatchedEpochs = this.goldleaf$sampleWatchedSectionEpochs(goldleafServerLevel);
++            final boolean externalEvent = this.hurtTime > 0
++                || this.isOnFire()
++                || this.isInWater()
++                || this.isInLava()
++                || this.isInPowderSnow
++                || this.isPassenger()
++                || this.isVehicle()
++                || this.getTarget() != null
++                || this.getLastHurtByMob() != null
++                || !this.onGround()
++                || this.getDeltaMovement().horizontalDistanceSqr() > 1.0E-6D
++                || this.goldleaf$isNearAnyLocalPlayer(goldleafServerLevel, 64.0D);
++            final dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.FoldState state = this.goldleaf$confinedFoldState;
++            if (state != null && state.isFolded()) {
++                if (!goldleafConfinedFolder.shouldWakeImmediately(state, goldleafWatchedEpochs, externalEvent, gameTime)) {
++                    return;
++                }
++            }
++        } else if (this.goldleaf$confinedFoldState != null) {
++            this.goldleaf$confinedFoldState.reset();
++            this.goldleaf$confinedFoldState = null;
++        }
++        // GoldLeaf end - ADR-131 Regime 2 confined-mob epoch folding (goldleaf-ADR-038, opt-in)
+         // GoldLeaf start - per-region Tier 3 farm-safe DAB overflow fed by GPU K3a (ADR-035 §2.6)
+         if (dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.shouldSkipMobAiStep(this)) {
+             if (this.goalFloat != null) {
+@@ -927,6 +1069,52 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         this.jumpControl.tick();
+         profiler.pop();
+         profiler.pop();
++        // GoldLeaf start - ADR-131 Regime 2 confined-mob quiet-window evaluation (goldleaf-ADR-038, opt-in)
++        if (goldleafConfinedFolder != null && goldleafWatchedEpochs != null && this.level() instanceof ServerLevel goldleafEvalLevel) {
++            final long gameTime = goldleafEvalLevel.getGameTime();
++            dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.FoldState state = this.goldleaf$confinedFoldState;
++            if (state == null) {
++                state = new dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.FoldState();
++                this.goldleaf$confinedFoldState = state;
++            }
++            final boolean noDamageOrEffects = this.hurtTime == 0
++                && !this.isOnFire()
++                && !this.isInWater()
++                && !this.isInLava()
++                && !this.isInPowderSnow
++                && this.getActiveEffects().isEmpty();
++            final boolean zeroMoveDegree = this.onGround()
++                && !this.isPassenger()
++                && !this.isVehicle()
++                && !this.navigation.isInProgress()
++                && this.getDeltaMovement().horizontalDistanceSqr() <= 1.0E-6D
++                && this.goldleaf$isConfinedInSingleCell(goldleafEvalLevel);
++            final boolean noTaint = this.getTarget() == null
++                && this.getLastHurtByMob() == null
++                && !this.goldleaf$isNearAnyLocalPlayer(goldleafEvalLevel, 64.0D);
++            final long nextWakeup = dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.computeNextScheduledWakeupTick(
++                gameTime,
++                goldleafConfinedFolder.config().maxFoldedTicksBeforeAudit(),
++                Long.MAX_VALUE,
++                Long.MAX_VALUE,
++                Long.MAX_VALUE,
++                Long.MAX_VALUE
++            );
++            final dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.MobEligibilityInput input =
++                new dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder.MobEligibilityInput(
++                    this.goldleaf$hasOnlyVanillaGoals(),
++                    zeroMoveDegree,
++                    noTaint,
++                    noDamageOrEffects,
++                    this.chunkPosition().x(),
++                    this.chunkPosition().z(),
++                    this.getBlockY() >> 4,
++                    goldleafWatchedEpochs,
++                    nextWakeup
++                );
++            goldleafConfinedFolder.evaluateAndMaybeFold(state, input, gameTime);
++        }
++        // GoldLeaf end - ADR-131 Regime 2 confined-mob quiet-window evaluation (goldleaf-ADR-038, opt-in)
+     }
+ 
+     protected void customServerAiStep(final ServerLevel level) {
+@@ -1375,6 +1563,7 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+ 
+     @Override
+     public InteractionResult interact(final Player player, final InteractionHand hand, final Vec3 location) {
++        this.goldleaf$wakeConfinedMob(false);
+         if (!this.isAlive()) {
+             return InteractionResult.PASS;
+         } else {
