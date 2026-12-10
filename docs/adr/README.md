@@ -43,6 +43,10 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-035](goldleaf-ADR-035-write-through-dma-entity-compute-slab-and-heterogeneous-entity-offload.md) | Write-Through DMA `EntityComputeSlab`, Exact `K1+K2+K3a` Offload, and Heterogeneous Entity Compute Boundary | Accepted (`K1+K2+K3a` Implemented Opt-In; `K4` Offline-Verified Prototype) |
 | [goldleaf-ADR-036](goldleaf-ADR-036-spatial-load-balanced-placement-and-declustered-raid-redundancy.md) | Spatially-Aware Load-Balanced Placement, Live Lease Transfers, Crowd Offload & Declustered RAID Redundancy | Accepted (Core Implemented) |
 | [goldleaf-ADR-037](goldleaf-ADR-037-selective-ram-reduction-and-tail-latency-architecture.md) | Selective Active-RAM Reduction and Tail-Latency Architecture (JDK 25 Profiles, TickThread Scratch Pools, Lazy Entities, Outer-Ring Compaction) | Accepted |
+| [goldleaf-ADR-038](goldleaf-ADR-038-tiered-ghost-residency-and-cpu-entity-collapse.md) | Tiered Ghost View-Ring Residency, Dynamic Per-Region Simulation Distance, and Pure-CPU Entity Collapse | Accepted (CPU Fast Paths Default-On; Adaptive Residency & Folding Opt-In) |
+| [goldleaf-ADR-039](goldleaf-ADR-039-networking-allocations-regionizer-fanout-and-c11-voxel-arena.md) | Networking & Hot-Loop Allocation Overhaul, Opt-In Level 34–44 Regionizer Stub Deferral, Phase-Split Read-Only Fan-Out, and Persistent C11 Voxel Arena | Accepted (In Implementation) |
+| [goldleaf-ADR-040](goldleaf-ADR-040-full-lca-native-chunk-residency-and-zero-hydration-streaming.md) | Full `.lca`-Native Chunk Residency (`Sparse LcaNativeChunk`), Zero-Hydration Outer Visual-Horizon Streaming, and Direct Live Slab C11 Compute | Accepted (In Implementation) |
+| [goldleaf-ADR-041](goldleaf-ADR-041-contextual-parallelism-spawner-empty-halo-and-c11-mob-engine.md) | Contextual Parallelism: Full Read-Only `NaturalSpawner` Proposals, Empty-Halo Region Breaking, and Hybrid C11 Slab Parallel Mob Engine | Accepted (In Implementation) |
 
 ## Template
 

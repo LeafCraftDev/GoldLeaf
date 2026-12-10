@@ -93,6 +93,9 @@ import org.slf4j.LoggerFactory;
  * containers, bypassing empty air-only block-state codec trees when untouched, preserving Folia
  * {@code redstoneGameTime} ticks, Starlight light-state metadata, and {@code ChunkBukkitValues}
  * PDC identically to vanilla, and tracking serialized chunks in {@link LcaResidencyManager}.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-005, goldleaf-ADR-030, goldleaf-ADR-040, anvil-api-ADR-007
+ * @trace S-002, S-004, S-005, F-001
  */
 public final class LcaDirectSectionSerializer implements DirectSectionSerializer {
 
@@ -640,7 +643,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     final var coldBacking = states.paper$getColdBacking();
                     if (coldBacking instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap) {
                         if (offHeap.dirtyCount() == 0) {
-                            if (offHeap.tryPinForGatherWrite()) {
+                            if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
                                 if (!offHeap.isDiskReadBacked()) {
                                     if (pinnedOffHeapSlabs == null) {
                                         pinnedOffHeapSlabs = new ArrayList<>(8);
@@ -659,18 +662,23 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                 if (mat == null) {
                                     return null;
                                 }
-                                final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(offHeap.paletteRuntimeIds());
+                                final int[] matPalIds = mat.paletteRuntimeIds();
+                                final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(matPalIds);
                                 if (fastDictIds != null) {
                                     preResolvedDictIds[idx] = fastDictIds;
                                 } else {
-                                    blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
+                                    final String[] palStrings = canonicalPaletteStringsFromRuntimeIds(matPalIds);
+                                    if (palStrings == null) {
+                                        return null;
+                                    }
+                                    blockPalettes[idx] = palStrings;
                                 }
                                 preEncodedModeA[idx] = mat;
                             }
                         } else {
                             final GoldLeafModeABlockSectionBacking.CompactionResult compacted = offHeap.compactDirtyOffThread();
                             if (compacted == null) {
-                                if (offHeap.tryPinForGatherWrite()) {
+                                if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
                                     if (!offHeap.isDiskReadBacked()) {
                                         if (pinnedOffHeapSlabs == null) {
                                             pinnedOffHeapSlabs = new ArrayList<>(8);
@@ -689,7 +697,17 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                     if (mat == null) {
                                         return null;
                                     }
-                                    blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
+                                    final int[] matPalIds = mat.paletteRuntimeIds();
+                                    final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(matPalIds);
+                                    if (fastDictIds != null) {
+                                        preResolvedDictIds[idx] = fastDictIds;
+                                    } else {
+                                        final String[] palStrings = canonicalPaletteStringsFromRuntimeIds(matPalIds);
+                                        if (palStrings == null) {
+                                            return null;
+                                        }
+                                        blockPalettes[idx] = palStrings;
+                                    }
                                     preEncodedModeA[idx] = mat;
                                 }
                             } else if (compacted.compactedBacking() == null) {
@@ -1757,7 +1775,6 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 : null;
 
             final int sectionCount = level.getSectionsCount();
-            final LevelChunkSection[] sections = new LevelChunkSection[sectionCount];
             final Registry<Biome> biomeRegistry = level.registryAccess().lookupOrThrow(Registries.BIOME);
             final net.minecraft.core.Holder<Biome> defaultBiome = containerFactory.defaultBiome();
             final List<String> biomeKeys = meta.biomeKeys();
@@ -1770,10 +1787,28 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             final int maxSecY = level.getMaxSectionY();
             final boolean hasSkyLight = level.dimensionType().hasSkyLight();
             final int minLightSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMinLightSection(level);
-            final SWMRNibbleArray[] blockNibbles =
-                ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(level);
-            final SWMRNibbleArray[] skyNibbles =
-                ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(level);
+            final int lightSectionCount = ca.spottedleaf.moonrise.common.util.WorldUtil.getTotalLightSections(level);
+            final ChunkType chunkType = status.getChunkType();
+            final GoldLeafConfig cfg = GoldLeafConfig.get();
+            final boolean useSparseNativeChunk = chunkType == ChunkType.LEVELCHUNK
+                && cfg != null
+                && cfg.storage != null
+                && cfg.storage.lcaActiveModeAStrict
+                && !(level.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
+
+            final LevelChunkSection[] sections = useSparseNativeChunk ? null : new LevelChunkSection[sectionCount];
+            final SWMRNibbleArray[] blockNibbles = (useSparseNativeChunk && lightCorrect)
+                ? null
+                : ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(level);
+            final SWMRNibbleArray[] skyNibbles = (useSparseNativeChunk && lightCorrect)
+                ? null
+                : ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(level);
+            final LcaNativeChunkDescriptor.Builder sparseBuilder = useSparseNativeChunk
+                ? LcaNativeChunkDescriptor.builder(sectionCount, lightSectionCount, defaultBiome)
+                : null;
+            if (sparseBuilder != null && lightCorrect) {
+                sparseBuilder.enableCompactLight(hasSkyLight);
+            }
             long attachedInChunk = 0L;
 
             for (final LcaDecodedChunkMeta.DecodedSectionMeta dsec : decodedSections) {
@@ -1783,52 +1818,129 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     if (frameSectionIdx < 0 || frameSectionIdx >= view.sectionCount()) {
                         return null;
                     }
-                    final PalettedContainer<net.minecraft.core.Holder<Biome>> biomes = buildDirectBiomeContainer(
-                        containerFactory, biomeRegistry, biomeKeys, dsec.biomeGlobalDictIds(), dsec.biomePackedLongs(), defaultBiome
-                    );
-                    final PalettedContainer<BlockState> blocks = containerFactory.createForBlockStates(level, chunkPos, y);
-                    final LevelChunkSection section;
-                    final int uniformId = view.resolveUniformRuntimeStateId(frameSectionIdx);
-                    if (uniformId >= 0) {
-                        final BlockState uniformState = Block.stateById(uniformId);
-                        if (uniformState == null) {
-                            return null;
-                        }
-                        blocks.paper$installUniform(uniformState);
-                        section = LevelChunkSection.paper$createUniform(blocks, biomes, uniformState);
-                    } else {
-                        final LcaModeABlockSection.OffHeapModeASlice slice =
-                            view.trySliceOffHeapModeASection(frameSectionIdx);
-                        final GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
-                            slice != null ? GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice, worldId) : null;
-                        if (offHeapBacking == null) {
-                            return null;
-                        }
-                        blocks.paper$attachColdBacking(offHeapBacking, airFallback);
-                        attachedInChunk++;
-                        final GoldLeafOffHeapModeABlockSectionBacking.SectionBlockCounts preCounts =
-                            offHeapBacking.computePrecomputedSectionBlockCounts();
-                        if (preCounts != null) {
-                            section = LevelChunkSection.paper$createColdBacked(
-                                blocks,
-                                biomes,
-                                preCounts.nonEmptyBlockCount(),
-                                preCounts.fluidCount(),
-                                preCounts.tickingBlockCount(),
-                                preCounts.tickingFluidCount(),
-                                preCounts.specialCollidingBlocks(),
-                                offHeapBacking
-                            );
+                    final int secIdx = y - minSecY;
+                    if (sparseBuilder != null) {
+                        populateSparseBiomes(
+                            sparseBuilder, secIdx, biomeRegistry, biomeKeys,
+                            dsec.biomeGlobalDictIds(), dsec.biomePackedLongs(), defaultBiome
+                        );
+                        final int uniformId = view.resolveUniformRuntimeStateId(frameSectionIdx);
+                        if (uniformId >= 0) {
+                            final BlockState uniformState = Block.stateById(uniformId);
+                            if (uniformState == null) {
+                                return null;
+                            }
+                            sparseBuilder.setUniformSection(secIdx, uniformState);
                         } else {
-                            section = new LevelChunkSection(blocks, biomes);
+                            final LcaModeABlockSection.OffHeapModeASlice slice =
+                                view.trySliceOffHeapModeASection(frameSectionIdx);
+                            final GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
+                                slice != null ? GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice, worldId) : null;
+                            if (offHeapBacking == null) {
+                                return null;
+                            }
+                            attachedInChunk++;
+                            final GoldLeafOffHeapModeABlockSectionBacking.SectionBlockCounts preCounts =
+                                offHeapBacking.computePrecomputedSectionBlockCounts();
+                            if (preCounts != null) {
+                                sparseBuilder.setColdSection(
+                                    secIdx,
+                                    offHeapBacking,
+                                    preCounts.nonEmptyBlockCount(),
+                                    preCounts.fluidCount(),
+                                    preCounts.tickingBlockCount(),
+                                    preCounts.tickingFluidCount(),
+                                    preCounts.specialCollidingBlocks()
+                                );
+                            } else {
+                                final short[] counted = new short[5];
+                                offHeapBacking.count((final BlockState st, final int cnt) -> {
+                                    if (st.isAir() || cnt <= 0) {
+                                        return;
+                                    }
+                                    counted[0] += (short) cnt;
+                                    if (st.isRandomlyTicking()) {
+                                        counted[2] += (short) cnt;
+                                    }
+                                    if (ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(st)) {
+                                        counted[4] += (short) cnt;
+                                    }
+                                    final net.minecraft.world.level.material.FluidState fl = st.getFluidState();
+                                    if (!fl.isEmpty()) {
+                                        counted[1] += (short) cnt;
+                                        if (fl.isRandomlyTicking()) {
+                                            counted[3] += (short) cnt;
+                                        }
+                                    }
+                                });
+                                sparseBuilder.setColdSection(
+                                    secIdx, offHeapBacking, counted[0], counted[1], counted[2], counted[3], counted[4]
+                                );
+                            }
                         }
+                    } else {
+                        final PalettedContainer<net.minecraft.core.Holder<Biome>> biomes = buildDirectBiomeContainer(
+                            containerFactory, biomeRegistry, biomeKeys, dsec.biomeGlobalDictIds(), dsec.biomePackedLongs(), defaultBiome
+                        );
+                        final PalettedContainer<BlockState> blocks = containerFactory.createForBlockStates(level, chunkPos, y);
+                        final LevelChunkSection section;
+                        final int uniformId = view.resolveUniformRuntimeStateId(frameSectionIdx);
+                        if (uniformId >= 0) {
+                            final BlockState uniformState = Block.stateById(uniformId);
+                            if (uniformState == null) {
+                                return null;
+                            }
+                            blocks.paper$installUniform(uniformState);
+                            section = LevelChunkSection.paper$createUniform(blocks, biomes, uniformState);
+                        } else {
+                            final LcaModeABlockSection.OffHeapModeASlice slice =
+                                view.trySliceOffHeapModeASection(frameSectionIdx);
+                            final GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
+                                slice != null ? GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice, worldId) : null;
+                            if (offHeapBacking == null) {
+                                return null;
+                            }
+                            blocks.paper$attachColdBacking(offHeapBacking, airFallback);
+                            attachedInChunk++;
+                            final GoldLeafOffHeapModeABlockSectionBacking.SectionBlockCounts preCounts =
+                                offHeapBacking.computePrecomputedSectionBlockCounts();
+                            if (preCounts != null) {
+                                section = LevelChunkSection.paper$createColdBacked(
+                                    blocks,
+                                    biomes,
+                                    preCounts.nonEmptyBlockCount(),
+                                    preCounts.fluidCount(),
+                                    preCounts.tickingBlockCount(),
+                                    preCounts.tickingFluidCount(),
+                                    preCounts.specialCollidingBlocks(),
+                                    offHeapBacking
+                                );
+                            } else {
+                                section = new LevelChunkSection(blocks, biomes);
+                            }
+                        }
+                        sections[secIdx] = section;
                     }
-                    sections[y - minSecY] = section;
                 }
 
                 if (lightCorrect) {
                     final int lightIdx = y - minLightSection;
-                    if (lightIdx >= 0 && lightIdx < blockNibbles.length) {
+                    if (sparseBuilder != null) {
+                        if (lightIdx >= 0 && lightIdx < lightSectionCount) {
+                            final int blockState = dsec.blockLightStarlightState();
+                            if (blockState >= 0) {
+                                sparseBuilder.setDirectLightSection(
+                                    false, lightIdx, dsec.blockLightKind(), dsec.blockLightBytes(), blockState
+                                );
+                            }
+                            final int skyState = dsec.skyLightStarlightState();
+                            if (skyState >= 0 && hasSkyLight) {
+                                sparseBuilder.setDirectLightSection(
+                                    true, lightIdx, dsec.skyLightKind(), dsec.skyLightBytes(), skyState
+                                );
+                            }
+                        }
+                    } else if (lightIdx >= 0 && lightIdx < blockNibbles.length) {
                         final int blockState = dsec.blockLightStarlightState();
                         if (blockState >= 0) {
                             blockNibbles[lightIdx] = buildDirectNibbleArray(
@@ -1871,43 +1983,65 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 : List.of();
             final List<CompoundTag> blockEntities = decodeDirectBlockEntities(meta, hasResidual, residualTag, chunkX, chunkZ);
 
-            final ChunkType chunkType = status.getChunkType();
+            final LcaNativeChunkDescriptor sparseDescriptor = sparseBuilder != null ? sparseBuilder.build() : null;
             final ChunkAccess chunk;
-            if (chunkType == ChunkType.LEVELCHUNK) {
-                final net.minecraft.world.ticks.LevelChunkTicks<Block> lcBlockTicks = blockTicks.isEmpty()
-                    ? new net.minecraft.world.ticks.LevelChunkTicks<>()
-                    : new net.minecraft.world.ticks.LevelChunkTicks<>(blockTicks);
-                final net.minecraft.world.ticks.LevelChunkTicks<Fluid> lcFluidTicks = fluidTicks.isEmpty()
-                    ? new net.minecraft.world.ticks.LevelChunkTicks<>()
-                    : new net.minecraft.world.ticks.LevelChunkTicks<>(fluidTicks);
-                chunk = new net.minecraft.world.level.chunk.LevelChunk(
-                    level.getLevel(),
-                    chunkPos,
-                    upgradeData,
-                    lcBlockTicks,
-                    lcFluidTicks,
-                    inhabitedTime,
-                    sections,
-                    SerializableChunkData.postLoadChunk(level, entities, blockEntities),
-                    BlendingData.unpack(blendingData)
-                );
-            } else {
-                final net.minecraft.world.ticks.ProtoChunkTicks<Block> pcBlockTicks =
-                    net.minecraft.world.ticks.ProtoChunkTicks.load(blockTicks);
-                final net.minecraft.world.ticks.ProtoChunkTicks<Fluid> pcFluidTicks =
-                    net.minecraft.world.ticks.ProtoChunkTicks.load(fluidTicks);
-                final net.minecraft.world.level.chunk.ProtoChunk protoChunk = new net.minecraft.world.level.chunk.ProtoChunk(
-                    chunkPos, upgradeData, sections, pcBlockTicks, pcFluidTicks, level, containerFactory, BlendingData.unpack(blendingData)
-                );
-                chunk = protoChunk;
-                chunk.setInhabitedTime(inhabitedTime);
-                if (belowZeroRetrogen != null) {
-                    protoChunk.setBelowZeroRetrogen(belowZeroRetrogen);
+            try {
+                if (chunkType == ChunkType.LEVELCHUNK) {
+                    final net.minecraft.world.ticks.LevelChunkTicks<Block> lcBlockTicks = blockTicks.isEmpty()
+                        ? new net.minecraft.world.ticks.LevelChunkTicks<>()
+                        : new net.minecraft.world.ticks.LevelChunkTicks<>(blockTicks);
+                    final net.minecraft.world.ticks.LevelChunkTicks<Fluid> lcFluidTicks = fluidTicks.isEmpty()
+                        ? new net.minecraft.world.ticks.LevelChunkTicks<>()
+                        : new net.minecraft.world.ticks.LevelChunkTicks<>(fluidTicks);
+                    if (sparseDescriptor != null) {
+                        chunk = new net.minecraft.world.level.chunk.LevelChunk(
+                            level.getLevel(),
+                            chunkPos,
+                            upgradeData,
+                            lcBlockTicks,
+                            lcFluidTicks,
+                            inhabitedTime,
+                            containerFactory,
+                            sparseDescriptor,
+                            SerializableChunkData.postLoadChunk(level, entities, blockEntities),
+                            BlendingData.unpack(blendingData)
+                        );
+                    } else {
+                        chunk = new net.minecraft.world.level.chunk.LevelChunk(
+                            level.getLevel(),
+                            chunkPos,
+                            upgradeData,
+                            lcBlockTicks,
+                            lcFluidTicks,
+                            inhabitedTime,
+                            sections,
+                            SerializableChunkData.postLoadChunk(level, entities, blockEntities),
+                            BlendingData.unpack(blendingData)
+                        );
+                    }
+                } else {
+                    final net.minecraft.world.ticks.ProtoChunkTicks<Block> pcBlockTicks =
+                        net.minecraft.world.ticks.ProtoChunkTicks.load(blockTicks);
+                    final net.minecraft.world.ticks.ProtoChunkTicks<Fluid> pcFluidTicks =
+                        net.minecraft.world.ticks.ProtoChunkTicks.load(fluidTicks);
+                    final net.minecraft.world.level.chunk.ProtoChunk protoChunk = new net.minecraft.world.level.chunk.ProtoChunk(
+                        chunkPos, upgradeData, sections, pcBlockTicks, pcFluidTicks, level, containerFactory, BlendingData.unpack(blendingData)
+                    );
+                    chunk = protoChunk;
+                    chunk.setInhabitedTime(inhabitedTime);
+                    if (belowZeroRetrogen != null) {
+                        protoChunk.setBelowZeroRetrogen(belowZeroRetrogen);
+                    }
+                    protoChunk.setPersistedStatus(status);
+                    if (status.isOrAfter(ChunkStatus.INITIALIZE_LIGHT)) {
+                        protoChunk.setLightEngine(level.getChunkSource().getLightEngine());
+                    }
                 }
-                protoChunk.setPersistedStatus(status);
-                if (status.isOrAfter(ChunkStatus.INITIALIZE_LIGHT)) {
-                    protoChunk.setLightEngine(level.getChunkSource().getLightEngine());
+            } catch (final RuntimeException ex) {
+                if (sparseDescriptor != null) {
+                    sparseDescriptor.releaseOffHeapResources();
                 }
+                throw ex;
             }
 
             if (hasResidual) {
@@ -1967,12 +2101,14 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 ));
             }
 
+            boolean hasPostProcessing = false;
             if (meta.sparsePostProcessing() != null) {
                 final short[][] sparsePp = meta.sparsePostProcessing();
                 for (int sectionIndex = 0; sectionIndex < sparsePp.length; sectionIndex++) {
                     final short[] arr = sparsePp[sectionIndex];
                     if (arr != null && arr.length > 0) {
                         chunk.addPackedPostProcess(new ShortArrayList(arr), sectionIndex);
+                        hasPostProcessing = true;
                     }
                 }
             } else if (hasResidual && residualTag.contains("PostProcessing")) {
@@ -1985,6 +2121,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             packedOffsets.add(offsetsTag.getShortOr(i, (short) 0));
                         }
                         chunk.addPackedPostProcess(packedOffsets, sectionIndex);
+                        hasPostProcessing = true;
                     }
                 }
             }
@@ -2003,8 +2140,20 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     ret.setBlockEntityNbt(blockEntity);
                 }
             }
-            ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk) ret).starlight$setBlockNibbles(blockNibbles);
-            ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk) ret).starlight$setSkyNibbles(skyNibbles);
+            if (blockNibbles != null) {
+                ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk) ret).starlight$setBlockNibbles(blockNibbles);
+            }
+            if (skyNibbles != null) {
+                ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk) ret).starlight$setSkyNibbles(skyNibbles);
+            }
+            if (chunkType == ChunkType.LEVELCHUNK
+                && lightCorrect
+                && toPrime.isEmpty()
+                && upgradeData.isEmpty()
+                && !hasPostProcessing
+                && meta.dataVersion() == net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version()) {
+                chunk.goldleaf$clearDeserializationUnsaved();
+            }
 
             this.directChunksDeserialized.incrementAndGet();
             this.coldSectionsAttached.addAndGet(attachedInChunk);
@@ -2993,6 +3142,44 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         return null;
     }
 
+    @SuppressWarnings("unchecked")
+    static void populateSparseBiomes(
+        final LcaNativeChunkDescriptor.Builder builder,
+        final int sectionIdx,
+        final Registry<Biome> biomeRegistry,
+        final List<String> biomeKeys,
+        final int @Nullable [] biomeGlobalDictIds,
+        final long @Nullable [] biomePackedLongs,
+        final net.minecraft.core.Holder<Biome> defaultBiome
+    ) {
+        if (biomeGlobalDictIds == null || biomeGlobalDictIds.length == 0) {
+            builder.setUniformBiome(sectionIdx, defaultBiome);
+            return;
+        }
+        if (biomeGlobalDictIds.length == 1 || biomePackedLongs == null) {
+            builder.setUniformBiome(sectionIdx, resolveBiomeHolder(biomeRegistry, biomeKeys, biomeGlobalDictIds[0], defaultBiome));
+            return;
+        }
+        final int palLen = biomeGlobalDictIds.length;
+        final net.minecraft.core.Holder<Biome>[] palette = new net.minecraft.core.Holder[palLen];
+        for (int i = 0; i < palLen; i++) {
+            palette[i] = resolveBiomeHolder(biomeRegistry, biomeKeys, biomeGlobalDictIds[i], defaultBiome);
+        }
+        final int bits = Math.max(1, net.minecraft.util.Mth.ceillog2(palLen));
+        final int valuesPerLong = 64 / bits;
+        final long mask = (1L << bits) - 1L;
+        final byte[] indices64 = new byte[64];
+        for (int i = 0; i < 64; i++) {
+            final int longIdx = i / valuesPerLong;
+            final int bitOff = (i - longIdx * valuesPerLong) * bits;
+            final int ord = longIdx < biomePackedLongs.length
+                ? (int) ((biomePackedLongs[longIdx] >>> bitOff) & mask)
+                : 0;
+            indices64[i] = (byte) (ord < palLen ? ord : 0);
+        }
+        builder.setMixedBiomes(sectionIdx, palette, indices64);
+    }
+
     static PalettedContainer<net.minecraft.core.Holder<Biome>> buildDirectBiomeContainer(
         final PalettedContainerFactory containerFactory,
         final Registry<Biome> biomeRegistry,
@@ -3392,6 +3579,18 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             return residualTag.getList("block_entities").stream().flatMap(ListTag::compoundStream).toList();
         }
         return List.of();
+    }
+
+    private static String @Nullable [] canonicalPaletteStringsFromRuntimeIds(final int[] runtimeIds) {
+        final String[] out = new String[runtimeIds.length];
+        for (int i = 0; i < runtimeIds.length; i++) {
+            final BlockState st = Block.stateById(runtimeIds[i]);
+            if (st == null) {
+                return null;
+            }
+            out[i] = canonicalBlockStateString(st);
+        }
+        return out;
     }
 
     public static LcaDecodedChunkMeta.DirectNbtBuilder<CompoundTag, ListTag> mojangNbtBuilder() {

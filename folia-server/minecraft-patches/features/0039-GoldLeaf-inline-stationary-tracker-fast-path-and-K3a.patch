@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:06:13 -0600
+Subject: [PATCH] GoldLeaf: inline stationary tracker fast-path and K3a annulus
+ despawn guard
+
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 2f64feb6298d99dde1cb78f11651f6abc1154745..41dde103ccf6e1c806e898f870d9b7189c370fd3 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1136,37 +1136,11 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+             final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.entity.Entity> trackerEntities = worldData.trackerEntities; // Folia - region threading
+             final Entity[] trackerEntitiesRaw = trackerEntities.getRawDataUnchecked();
+             final int len = totalEntities = trackerEntities.size();
+-            // GoldLeaf start - batched C11 tracker delta evaluation (ADR-035)
+-            dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab trackerSlab = null;
+-            int[] batchIndices = null;
+-            int batchCount = 0;
+-            if (len >= 64 && dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.isEnabled()) {
+-                trackerSlab = worldData.goldleafTrackerSlab;
+-                if (trackerSlab == null || trackerSlab.isClosed()) {
+-                    trackerSlab = new dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab();
+-                    worldData.goldleafTrackerSlab = trackerSlab;
+-                }
+-                final int cap = trackerSlab.ensureCapacity(len);
+-                if (cap > 0) {
+-                    batchIndices = trackerSlab.scratchBatchIndices(len);
+-                    for (int i = 0; i < len; ++i) {
+-                        final Entity entity = trackerEntitiesRaw[i];
+-                        final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity) entity).moonrise$getTrackedEntity();
+-                        if (tracker != null && batchCount < cap
+-                            && (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity) tracker).moonrise$hasPlayers()
+-                                || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING))
+-                            && tracker.serverEntity.goldleaf$prepareBatchDelta(trackerSlab, batchCount)) {
+-                            batchIndices[i] = batchCount++;
+-                        } else {
+-                            batchIndices[i] = -1;
+-                        }
+-                    }
+-                    if (batchCount > 0 && !trackerSlab.evaluateBatch(batchCount)) {
+-                        batchIndices = null;
+-                    }
+-                }
+-            }
+-            // GoldLeaf end - batched C11 tracker delta evaluation (ADR-035)
++            // GoldLeaf start - single-pass inline stationary tracker fast-path (ADR-035)
++            final boolean inlineTrackerFastPath = len >= 64 && dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.isEnabled();
++            int inlineEvaluated = 0;
++            int inlineSkipped = 0;
++            // GoldLeaf end - single-pass inline stationary tracker fast-path (ADR-035)
+             for (int i = 0; i < len; ++i) { // Folia - region profiler
+                 final Entity entity = trackerEntitiesRaw[i];
+                 final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
+@@ -1176,12 +1150,19 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$tick(nearbyPlayers.getChunk(entity.chunkPosition())); // Folia - region threading
+                 if (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$hasPlayers()
+                     || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING)) {
+-                    final int bIdx = (batchIndices != null) ? batchIndices[i] : -1;
+-                    if (bIdx < 0 || !tracker.serverEntity.goldleaf$tryCompleteStationaryBatch(trackerSlab.readFlags(bIdx))) {
+-                        tracker.serverEntity.sendChanges();
++                    if (inlineTrackerFastPath) {
++                        inlineEvaluated++;
++                        if (tracker.serverEntity.goldleaf$tryCompleteStationaryInline()) {
++                            inlineSkipped++;
++                            continue;
++                        }
+                     }
++                    tracker.serverEntity.sendChanges();
+                 }
+             }
++            if (inlineEvaluated > 0) {
++                dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab.recordInlineTickStats(inlineEvaluated, inlineSkipped);
++            }
+         } finally {
+             worldData.iteratingTrackerEntities = false; // Folia - region threading
+         }
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 19bbaa2f4a3f0c689b1ac267c72d88d866de6e92..6d35ce4fe3ec24b2255ab96256a139e2ebfb74a5 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -113,21 +113,37 @@ public class ServerEntity {
+     }
+     // Paper end - fix desync when a player is added to the tracker
+ 
+-    // GoldLeaf start - exact C11 batched tracker stationary fast-path (ADR-035)
+-    public boolean goldleaf$prepareBatchDelta(
+-        final dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab slab,
+-        final int idx
+-    ) {
+-        if (this.forceStateResync
++    // GoldLeaf start - single-pass inline stationary tracker fast-path (ADR-035)
++    public boolean goldleaf$tryCompleteStationaryInline() {
++        if (!this.updateInterval.test(this.tickCount)
++            || this.forceStateResync
+             || this.entity.needsSync
+             || this.entity.syncPosition
+             || this.entity.syncVelocity
+             || this.wasRiding
+-            || (this.trackDelta && !this.entity.getDeltaMovement().equals(this.lastSentMovement))
+             || this.teleportDelay >= 400
+             || (this.tickCount % 60) == 0
+-            || this.wasOnGround != this.entity.onGround()
+-            || !this.updateInterval.test(this.tickCount)
++            || this.wasOnGround != this.entity.onGround()) {
++            return false;
++        }
++        final Vec3 currentPosition = this.entity.trackingPosition();
++        final Vec3 base = this.positionCodec.base;
++        final double dx = currentPosition.x - base.x;
++        final double dy = currentPosition.y - base.y;
++        final double dz = currentPosition.z - base.z;
++        if ((dx * dx + dy * dy + dz * dz) >= 7.62939453125E-6D) {
++            return false;
++        }
++        final byte yRotn = Mth.packDegrees(this.entity.getYRot());
++        final byte xRotn = Mth.packDegrees(this.entity.getXRot());
++        if (Math.abs(yRotn - this.lastSentYRot) >= 1 || Math.abs(xRotn - this.lastSentXRot) >= 1) {
++            return false;
++        }
++        final byte yHeadRot = Mth.packDegrees(this.entity.getYHeadRot());
++        if (Math.abs(yHeadRot - this.lastSentYHeadRot) >= 1) {
++            return false;
++        }
++        if ((this.trackDelta && !this.entity.getDeltaMovement().equals(this.lastSentMovement))
+             || this.entity.isPassenger()
+             || this.entity.getRequiresPrecisePosition()
+             || this.entity instanceof ItemFrame
+@@ -143,30 +159,6 @@ public class ServerEntity {
+             && (living.isFallFlying() || !living.getAttributes().getAttributesToSync().isEmpty())) {
+             return false;
+         }
+-        final Vec3 currentPosition = this.entity.trackingPosition();
+-        final Vec3 base = this.positionCodec.base;
+-        slab.writeRecord(
+-            idx,
+-            currentPosition.x,
+-            currentPosition.y,
+-            currentPosition.z,
+-            base.x,
+-            base.y,
+-            base.z,
+-            this.entity.getYRot(),
+-            this.entity.getXRot(),
+-            this.entity.getYHeadRot(),
+-            this.lastSentYRot,
+-            this.lastSentXRot,
+-            this.lastSentYHeadRot
+-        );
+-        return true;
+-    }
+-
+-    public boolean goldleaf$tryCompleteStationaryBatch(final byte deltaFlags) {
+-        if (deltaFlags != 0) {
+-            return false;
+-        }
+         this.entity.updateDataBeforeSync();
+         if (this.entity.getEntityData().isDirty()
+             || this.entity.needsSync
+@@ -178,10 +170,9 @@ public class ServerEntity {
+         this.interpolationTracker.clear();
+         this.wasRiding = false;
+         this.tickCount++;
+-        dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab.recordFastPathSkip();
+         return true;
+     }
+-    // GoldLeaf end - exact C11 batched tracker stationary fast-path (ADR-035)
++    // GoldLeaf end - single-pass inline stationary tracker fast-path (ADR-035)
+ 
+     public void sendChanges() {
+         // Paper start - optimise collisions
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index b7f86b42d7207261b0954ed6561dc867172df53c..29665fd86e95b9c96d897b0e6e2debaf504cd0df 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -802,9 +802,40 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+         } else {
+             boolean isPersistent = this.isPersistenceRequired() || this.requiresCustomPersistence();
+             final float goldleafDist2 = dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.lookupNearestPlayerDist2(this);
+-            if (goldleafDist2 >= 0.0F && goldleafDist2 < 900.0F) {
+-                this.noActionTime = 0;
+-                return;
++            if (goldleafDist2 >= 0.0F) {
++                final io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair despawnRangePair = this.level().paperConfig().entities.spawning.despawnRanges.get(this.getType().getCategory());
++                final io.papermc.paper.configuration.type.DespawnRange.Shape shape = this.level().paperConfig().entities.spawning.despawnRangeShape;
++                final int zone = dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.classifyK3aDespawnZone(goldleafDist2, despawnRangePair, shape);
++                if (zone == dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.K3A_DESPAWN_INSIDE_SOFT) {
++                    this.noActionTime = 0;
++                    dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.recordK3aDespawnSkip();
++                    return;
++                }
++                if (zone == dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.K3A_DESPAWN_SOFT_ANNULUS) {
++                    if (isPersistent || this.noActionTime <= 600 || this.random.nextInt(800) != 0) {
++                        dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.recordK3aDespawnSkip();
++                        return;
++                    }
++                    // 1/800 RNG hit: resolve exact nearest player without re-rolling random.nextInt(800).
++                    Entity exactPlayer = this.level().findNearbyPlayer(this, -1.0, EntitySelector.PLAYER_AFFECTS_SPAWNING);
++                    if (exactPlayer != null) {
++                        final double dy = Math.abs(exactPlayer.getY() - this.getY());
++                        final double dySqr = Mth.square(dy);
++                        final double dxSqr = Mth.square(exactPlayer.getX() - this.getX());
++                        final double dzSqr = Mth.square(exactPlayer.getZ() - this.getZ());
++                        final double distanceSquared = dxSqr + dzSqr + dySqr;
++                        if (despawnRangePair.hard().shouldDespawn(shape, dxSqr, dySqr, dzSqr, dy) && this.removeWhenFarAway(distanceSquared)) {
++                            this.discard(EntityRemoveEvent.Cause.DESPAWN);
++                        } else if (despawnRangePair.soft().shouldDespawn(shape, dxSqr, dySqr, dzSqr, dy)) {
++                            if (this.removeWhenFarAway(distanceSquared)) {
++                                this.discard(EntityRemoveEvent.Cause.DESPAWN);
++                            }
++                        } else {
++                            this.noActionTime = 0;
++                        }
++                    }
++                    return;
++                }
+             }
+             Entity player = this.level().findNearbyPlayer(this, -1.0, EntitySelector.PLAYER_AFFECTS_SPAWNING); // Paper - Affects Spawning API
+             if (player != null) {

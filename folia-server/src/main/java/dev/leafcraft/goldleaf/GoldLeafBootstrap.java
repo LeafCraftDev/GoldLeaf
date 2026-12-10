@@ -88,4 +88,12 @@ public final class GoldLeafBootstrap {
     public static boolean isRegistered() {
         return registered;
     }
+
+    /**
+     * Deterministically shuts down bounded Layer 2 worker pools during server teardown ({@code S-002}).
+     */
+    public static void shutdown() {
+        dev.leafcraft.goldleaf.network.DirectLcaVisualStreamer.global().shutdown();
+        dev.leafcraft.goldleaf.compute.ParallelMobEngineCoordinator.global().shutdown();
+    }
 }

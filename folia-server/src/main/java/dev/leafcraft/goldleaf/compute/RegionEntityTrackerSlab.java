@@ -73,6 +73,15 @@ public final class RegionEntityTrackerSlab implements AutoCloseable {
         TOTAL_FAST_PATH_SKIPS.incrementAndGet();
     }
 
+    public static void recordInlineTickStats(final int evaluated, final int skipped) {
+        if (evaluated > 0) {
+            TOTAL_BATCH_EVALUATED.addAndGet(evaluated);
+        }
+        if (skipped > 0) {
+            TOTAL_FAST_PATH_SKIPS.addAndGet(skipped);
+        }
+    }
+
     public static void shutdownAll() {
         TRACKER_POOL.drainAll();
     }

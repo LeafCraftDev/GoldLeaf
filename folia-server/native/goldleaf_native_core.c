@@ -640,6 +640,127 @@ GL_EXPORT int32_t gl_lca_encode_flat_bitpack(
     );
 }
 
+GL_EXPORT int32_t gl_lca_pack_ordinals_flat_bitpack(
+    const int32_t* yzx_ordinals,
+    int32_t len,
+    int32_t flat_bits,
+    int32_t pal_len,
+    const int32_t* yzx_to_octant6,
+    int32_t yzx_lut_len,
+    uint8_t* out_buf,
+    int32_t out_offset,
+    int32_t out_buf_len,
+    uint64_t* out_octree_mask64
+) {
+    if (yzx_ordinals == NULL || out_buf == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (len != GOLDLEAF_SECTION_VOXELS || flat_bits < 1 || flat_bits > 12 || pal_len < 2
+        || pal_len > (1 << flat_bits) || out_offset < 0 || out_buf_len < out_offset) {
+        return GL_ERR_INVALID_ARG;
+    }
+    const int32_t required_bytes = (GOLDLEAF_SECTION_VOXELS * flat_bits + 7) >> 3;
+    if (out_buf_len - out_offset < required_bytes) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    const int compute_mask = (yzx_to_octant6 != NULL && yzx_lut_len == GOLDLEAF_SECTION_VOXELS && out_octree_mask64 != NULL);
+    uint8_t* dst = out_buf + out_offset;
+    uint64_t octree_mask = 0ULL;
+
+    if (flat_bits == 1) {
+        for (int32_t b = 0; b < 512; b++) {
+            const int32_t base = b << 3;
+            uint32_t acc = 0u;
+            for (int32_t k = 0; k < 8; k++) {
+                const int32_t ord = yzx_ordinals[base + k];
+                if ((uint32_t)ord >= (uint32_t)pal_len) {
+                    return GL_ERR_BOUNDS;
+                }
+                if (ord != 0) {
+                    acc |= (1u << (uint32_t)k);
+                    if (compute_mask) {
+                        octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[base + k] & 63));
+                    }
+                }
+            }
+            dst[b] = (uint8_t)acc;
+        }
+    } else if (flat_bits == 2) {
+        for (int32_t b = 0; b < 1024; b++) {
+            const int32_t base = b << 2;
+            const int32_t o0 = yzx_ordinals[base + 0];
+            const int32_t o1 = yzx_ordinals[base + 1];
+            const int32_t o2 = yzx_ordinals[base + 2];
+            const int32_t o3 = yzx_ordinals[base + 3];
+            if ((uint32_t)o0 >= (uint32_t)pal_len || (uint32_t)o1 >= (uint32_t)pal_len
+                || (uint32_t)o2 >= (uint32_t)pal_len || (uint32_t)o3 >= (uint32_t)pal_len) {
+                return GL_ERR_BOUNDS;
+            }
+            dst[b] = (uint8_t)((uint32_t)o0 | ((uint32_t)o1 << 2u) | ((uint32_t)o2 << 4u) | ((uint32_t)o3 << 6u));
+            if (compute_mask) {
+                if (o0 != 0) octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[base + 0] & 63));
+                if (o1 != 0) octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[base + 1] & 63));
+                if (o2 != 0) octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[base + 2] & 63));
+                if (o3 != 0) octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[base + 3] & 63));
+            }
+        }
+    } else if (flat_bits == 4) {
+        for (int32_t b = 0; b < 2048; b++) {
+            const int32_t base = b << 1;
+            const int32_t o0 = yzx_ordinals[base + 0];
+            const int32_t o1 = yzx_ordinals[base + 1];
+            if ((uint32_t)o0 >= (uint32_t)pal_len || (uint32_t)o1 >= (uint32_t)pal_len) {
+                return GL_ERR_BOUNDS;
+            }
+            dst[b] = (uint8_t)((uint32_t)o0 | ((uint32_t)o1 << 4u));
+            if (compute_mask) {
+                if (o0 != 0) octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[base + 0] & 63));
+                if (o1 != 0) octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[base + 1] & 63));
+            }
+        }
+    } else if (flat_bits == 8) {
+        for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+            const int32_t ord = yzx_ordinals[i];
+            if ((uint32_t)ord >= (uint32_t)pal_len) {
+                return GL_ERR_BOUNDS;
+            }
+            dst[i] = (uint8_t)ord;
+            if (compute_mask && ord != 0) {
+                octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[i] & 63));
+            }
+        }
+    } else {
+        memset(dst, 0, (size_t)required_bytes);
+        for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+            const int32_t ord = yzx_ordinals[i];
+            if ((uint32_t)ord >= (uint32_t)pal_len) {
+                return GL_ERR_BOUNDS;
+            }
+            if (ord != 0) {
+                if (compute_mask) {
+                    octree_mask |= (1ULL << (uint32_t)(yzx_to_octant6[i] & 63));
+                }
+                const int32_t bit_pos = i * flat_bits;
+                const int32_t byte_idx = bit_pos >> 3;
+                const uint32_t bit_off = (uint32_t)(bit_pos & 7);
+                const uint32_t shifted = ((uint32_t)ord) << bit_off;
+                dst[byte_idx] |= (uint8_t)(shifted & 0xFFu);
+                if (byte_idx + 1 < required_bytes) {
+                    dst[byte_idx + 1] |= (uint8_t)((shifted >> 8u) & 0xFFu);
+                }
+                if (byte_idx + 2 < required_bytes && (bit_off + (uint32_t)flat_bits) > 16u) {
+                    dst[byte_idx + 2] |= (uint8_t)((shifted >> 16u) & 0xFFu);
+                }
+            }
+        }
+    }
+
+    if (out_octree_mask64 != NULL) {
+        *out_octree_mask64 = octree_mask;
+    }
+    return GL_OK;
+}
+
 GL_EXPORT int32_t gl_lca_unpack_flat_ordinals(
     const uint8_t* flat_payload,
     int32_t payload_len,
@@ -1442,24 +1563,259 @@ typedef struct {
 } GlEntityOut32;
 
 #if defined(_MSC_VER)
+static __declspec(thread) int32_t g_entity_cell_head[GL_ENTITY_SLAB_MAX_CELL_BUCKETS];
 static __declspec(thread) int32_t g_entity_cell_next[65536];
 #else
+static _Thread_local int32_t g_entity_cell_head[GL_ENTITY_SLAB_MAX_CELL_BUCKETS];
 static _Thread_local int32_t g_entity_cell_next[65536];
 #endif
 
-GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
+GL_EXPORT int32_t gl_entity_slab_build_cells(
+    const uint8_t* in_buf,
+    int32_t cap,
+    int32_t n_entities,
+    int32_t mode_flags,
+    int32_t* out_cell_head,
+    int32_t* out_cell_next,
+    int32_t* out_bucket_mask
+) {
+    if (in_buf == NULL || out_cell_head == NULL || out_cell_next == NULL || out_bucket_mask == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (cap <= 0 || cap > 65536 || (cap & 63) != 0 || n_entities < 0 || n_entities > cap) {
+        return GL_ERR_INVALID_ARG;
+    }
+    const int do_k2 = (mode_flags & GL_ENTITY_MODE_K2) != 0;
+    const int region_has_oversized = (mode_flags & GL_ENTITY_MODE_REGION_HAS_OVERSIZED) != 0;
+    if (!do_k2 || region_has_oversized || n_entities <= 0) {
+        *out_bucket_mask = 0;
+        return GL_OK;
+    }
+
+    int32_t buckets = GL_ENTITY_SLAB_CELL_BUCKETS;
+    while (buckets < GL_ENTITY_SLAB_MAX_CELL_BUCKETS && buckets < (n_entities << 1)) {
+        buckets <<= 1;
+    }
+    const uint32_t bucket_mask = (uint32_t)(buckets - 1);
+    for (int32_t h = 0; h < buckets; h++) {
+        out_cell_head[h] = -1;
+    }
+    const GlEntityIn32* in_ent = (const GlEntityIn32*)in_buf;
+    for (int32_t i = 0; i < n_entities; i++) {
+        const uint32_t f = in_ent[i].flags;
+        if ((f & GL_ENTITY_FLAG_PUSHABLE) != 0u && (f & GL_ENTITY_FLAG_OVERSIZED) == 0u) {
+            const int32_t cx = gl_floor_i32_inline(in_ent[i].pos_x * 0.25f);
+            const int32_t cz = gl_floor_i32_inline(in_ent[i].pos_z * 0.25f);
+            const uint32_t h = (((uint32_t)cx * 73856093u) ^ ((uint32_t)cz * 19349663u))
+                & bucket_mask;
+            out_cell_next[i] = out_cell_head[h];
+            out_cell_head[h] = i;
+        } else {
+            out_cell_next[i] = -1;
+        }
+    }
+    *out_bucket_mask = (int32_t)bucket_mask;
+    return GL_OK;
+}
+
+static inline int32_t gl_sample_live_flat_voxel_flags(const GlLiveSectionDesc* d, const int32_t v) {
+    if (d->dirty_count > 0u && d->dirty_entries != NULL) {
+        const uint32_t target = (uint32_t)v;
+        for (uint16_t i = 0u; i < d->dirty_count; i++) {
+            const uint32_t e = d->dirty_entries[i];
+            if ((e & 0xFFFu) == target) {
+                return (int32_t)((e >> 12u) & 0x0Fu);
+            }
+        }
+    }
+    if (d->payload_ptr == NULL || d->palette_flags == NULL) {
+        return -2;
+    }
+    uint32_t ord;
+    switch (d->flat_bits) {
+        case 1u:
+            ord = (uint32_t)((d->payload_ptr[v >> 3] >> (v & 7)) & 1u);
+            break;
+        case 2u:
+            ord = (uint32_t)((d->payload_ptr[v >> 2] >> ((v & 3) << 1)) & 3u);
+            break;
+        case 4u:
+            ord = (uint32_t)((d->payload_ptr[v >> 1] >> ((v & 1) << 2)) & 0x0Fu);
+            break;
+        case 8u:
+            ord = (uint32_t)d->payload_ptr[v];
+            break;
+        default:
+            return -2;
+    }
+    if (ord >= (uint32_t)d->pal_len) {
+        return -2;
+    }
+    return (int32_t)(d->palette_flags[ord] & 0x0Fu);
+}
+
+static inline int32_t gl_sample_voxel_flags(const GlVoxelGridView* grid, const int32_t idx, const int32_t v) {
+    if (grid->live_descs != NULL) {
+        const GlLiveSectionDesc* d = &grid->live_descs[idx];
+        const uint8_t mode = d->mode;
+        if (mode == GL_TILE_MODE_UNIFORM) {
+            return (int32_t)(d->summary_mask & 0x0Fu);
+        }
+        if (mode == GL_TILE_MODE_LIVE_FLAT_BITPACK) {
+            return gl_sample_live_flat_voxel_flags(d, v);
+        }
+        if (mode == GL_TILE_MODE_EMPTY) {
+            return -2;
+        }
+    }
+    if (grid->tile_ptrs == NULL || grid->tile_summary_masks == NULL) {
+        return -2;
+    }
+    const uint8_t* tile = grid->tile_ptrs[idx];
+    if (tile == NULL) {
+        return -2;
+    }
+    if ((grid->tile_summary_masks[idx] & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
+        return 0;
+    }
+    const uint8_t b = tile[v >> 1];
+    return (v & 1) == 0 ? (int32_t)(b & 0x0Fu) : (int32_t)(b >> 4);
+}
+
+static inline uint32_t gl_k5_eval_entity_voxel_flags(
+    const GlVoxelGridView* grid,
+    const GlEntityIn32 ei
+) {
+    if (grid == NULL || (grid->live_descs == NULL && (grid->tile_ptrs == NULL || grid->tile_summary_masks == NULL))
+        || grid->dim_x <= 0 || grid->dim_y <= 0 || grid->dim_z <= 0) {
+        return 0u;
+    }
+    const int32_t x0 = gl_floor_i32_inline(ei.pos_x - ei.half_w - 0.1f);
+    const int32_t y0 = gl_floor_i32_inline(ei.pos_y - ei.half_y - 0.1f);
+    const int32_t z0 = gl_floor_i32_inline(ei.pos_z - ei.half_z - 0.1f);
+    const int32_t x1 = gl_floor_i32_inline(ei.pos_x + ei.half_w + 0.1f);
+    const int32_t y1 = gl_floor_i32_inline(ei.pos_y + ei.half_y + 0.1f);
+    const int32_t z1 = gl_floor_i32_inline(ei.pos_z + ei.half_z + 0.1f);
+
+    const int32_t sx0 = (x0 >> 4) - grid->origin_sec_x;
+    const int32_t sy0 = (y0 >> 4) - grid->origin_sec_y;
+    const int32_t sz0 = (z0 >> 4) - grid->origin_sec_z;
+    const int32_t sx1 = (x1 >> 4) - grid->origin_sec_x;
+    const int32_t sy1 = (y1 >> 4) - grid->origin_sec_y;
+    const int32_t sz1 = (z1 >> 4) - grid->origin_sec_z;
+
+    if (sx0 < 0 || sy0 < 0 || sz0 < 0
+        || sx1 >= grid->dim_x || sy1 >= grid->dim_y || sz1 >= grid->dim_z) {
+        return 0u; /* fail-closed when out of local section grid bounds */
+    }
+
+    uint32_t union_nibble = 0u;
+    const int32_t stride_y = grid->dim_x * grid->dim_z;
+    for (int32_t sy = sy0; sy <= sy1; sy++) {
+        const int32_t sec_y_world = (sy + grid->origin_sec_y) << 4;
+        const int32_t ly0 = (y0 > sec_y_world ? y0 : sec_y_world) & 15;
+        const int32_t ly1 = (y1 < (sec_y_world + 15) ? y1 : (sec_y_world + 15)) & 15;
+        for (int32_t sz = sz0; sz <= sz1; sz++) {
+            const int32_t sec_z_world = (sz + grid->origin_sec_z) << 4;
+            const int32_t lz0 = (z0 > sec_z_world ? z0 : sec_z_world) & 15;
+            const int32_t lz1 = (z1 < (sec_z_world + 15) ? z1 : (sec_z_world + 15)) & 15;
+            for (int32_t sx = sx0; sx <= sx1; sx++) {
+                const int32_t idx = sy * stride_y + sz * grid->dim_x + sx;
+                if (grid->live_descs != NULL) {
+                    const GlLiveSectionDesc* d = &grid->live_descs[idx];
+                    if (d->mode == GL_TILE_MODE_UNIFORM) {
+                        union_nibble |= (uint32_t)(d->summary_mask & 0x0Fu);
+                        continue;
+                    }
+                    if (d->mode == GL_TILE_MODE_EMPTY) {
+                        return 0u;
+                    }
+                    if (d->mode == GL_TILE_MODE_LIVE_FLAT_BITPACK) {
+                        if (d->dirty_count == 0u && (d->summary_mask & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
+                            continue;
+                        }
+                        const int32_t sec_x_world = (sx + grid->origin_sec_x) << 4;
+                        const int32_t lx0 = (x0 > sec_x_world ? x0 : sec_x_world) & 15;
+                        const int32_t lx1 = (x1 < (sec_x_world + 15) ? x1 : (sec_x_world + 15)) & 15;
+                        for (int32_t ly = ly0; ly <= ly1; ly++) {
+                            const int32_t y_off = ly << 8;
+                            for (int32_t lz = lz0; lz <= lz1; lz++) {
+                                const int32_t yz_off = y_off | (lz << 4);
+                                for (int32_t lx = lx0; lx <= lx1; lx++) {
+                                    const int32_t nib = gl_sample_live_flat_voxel_flags(d, yz_off | lx);
+                                    if (nib < 0) {
+                                        return 0u;
+                                    }
+                                    union_nibble |= (uint32_t)nib;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if (grid->tile_ptrs == NULL || grid->tile_summary_masks == NULL) {
+                    return 0u;
+                }
+                const uint8_t summary = grid->tile_summary_masks[idx];
+                const uint8_t* tile = grid->tile_ptrs[idx];
+                if (tile == NULL) {
+                    return 0u; /* fail-closed on missing/evicted section tile */
+                }
+                if ((summary & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
+                    continue;
+                }
+                const int32_t sec_x_world = (sx + grid->origin_sec_x) << 4;
+                const int32_t lx0 = (x0 > sec_x_world ? x0 : sec_x_world) & 15;
+                const int32_t lx1 = (x1 < (sec_x_world + 15) ? x1 : (sec_x_world + 15)) & 15;
+                for (int32_t ly = ly0; ly <= ly1; ly++) {
+                    const int32_t y_off = ly << 8;
+                    for (int32_t lz = lz0; lz <= lz1; lz++) {
+                        const int32_t yz_off = y_off | (lz << 4);
+                        for (int32_t lx = lx0; lx <= lx1; lx++) {
+                            const int32_t v = yz_off | lx;
+                            const uint8_t b = tile[v >> 1];
+                            const uint32_t nib = (v & 1) == 0 ? (uint32_t)(b & 0x0Fu) : (uint32_t)(b >> 4);
+                            union_nibble |= nib;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint32_t out_flags = 0u;
+    if ((union_nibble & GL_VOXEL_FLUID) == 0u) {
+        out_flags |= GL_K5_OUT_FLUID_FREE;
+    }
+    if ((union_nibble & (GL_VOXEL_SOLID_FULL | GL_VOXEL_NON_EMPTY_COL | GL_VOXEL_HAZARD_SPECIAL)) == 0u) {
+        out_flags |= GL_K5_OUT_COLLISION_FREE;
+    }
+    if ((union_nibble & GL_VOXEL_HAZARD_SPECIAL) == 0u) {
+        out_flags |= GL_K5_OUT_SPECIAL_FREE;
+    }
+    return out_flags;
+}
+
+GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3_range(
     const uint8_t* in_buf,
     uint8_t* out_buf,
     int32_t cap,
     int32_t n_entities,
+    int32_t start_idx,
+    int32_t end_idx,
     int32_t n_players,
     int32_t n_archetypes,
-    int32_t mode_flags
+    int32_t mode_flags,
+    const int32_t* ext_cell_head,
+    const int32_t* ext_cell_next,
+    uint32_t ext_bucket_mask,
+    const GlVoxelGridView* opt_voxel_grid
 ) {
     if (in_buf == NULL || out_buf == NULL) {
         return GL_ERR_NULL;
     }
     if (cap <= 0 || cap > 65536 || (cap & 63) != 0 || n_entities < 0 || n_entities > cap
+        || start_idx < 0 || end_idx < start_idx || end_idx > n_entities
         || n_players < 0 || n_players > GL_ENTITY_SLAB_MAX_PLAYERS
         || n_archetypes < 0 || n_archetypes > GL_ENTITY_SLAB_MAX_ARCHETYPES) {
         return GL_ERR_INVALID_ARG;
@@ -1472,6 +1828,8 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
     const int do_k1 = (mode_flags & GL_ENTITY_MODE_K1) != 0;
     const int do_k2 = (mode_flags & GL_ENTITY_MODE_K2) != 0;
     const int do_k3 = (mode_flags & GL_ENTITY_MODE_K3) != 0;
+    const int do_k5 = (mode_flags & GL_ENTITY_MODE_K5_VOXEL) != 0 && opt_voxel_grid != NULL;
+    const int filter_k3_mobs = (mode_flags & GL_ENTITY_MODE_K3_FILTER_MOBS) != 0;
     const int region_has_oversized = (mode_flags & GL_ENTITY_MODE_REGION_HAS_OVERSIZED) != 0;
     int32_t max_collisions = (mode_flags >> 16) & 0xFF;
     if (max_collisions <= 0) {
@@ -1503,29 +1861,29 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
 
     GlEntityOut32* out_ent = (GlEntityOut32*)out_buf;
 
-    int32_t cell_head[GL_ENTITY_SLAB_CELL_BUCKETS];
-    int32_t* cell_next = NULL;
+    const int32_t* cell_head = NULL;
+    const int32_t* cell_next = NULL;
+    uint32_t bucket_mask = (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
     if (do_k2 && !region_has_oversized && n_entities > 0) {
-        for (int32_t h = 0; h < GL_ENTITY_SLAB_CELL_BUCKETS; h++) {
-            cell_head[h] = -1;
-        }
-        cell_next = g_entity_cell_next;
-        for (int32_t i = 0; i < n_entities; i++) {
-            const uint32_t f = in_ent[i].flags;
-            if ((f & GL_ENTITY_FLAG_PUSHABLE) != 0u && (f & GL_ENTITY_FLAG_OVERSIZED) == 0u) {
-                const int32_t cx = gl_floor_i32_inline(in_ent[i].pos_x * 0.25f);
-                const int32_t cz = gl_floor_i32_inline(in_ent[i].pos_z * 0.25f);
-                const uint32_t h = (((uint32_t)cx * 73856093u) ^ ((uint32_t)cz * 19349663u))
-                    & (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
-                cell_next[i] = cell_head[h];
-                cell_head[h] = i;
-            } else {
-                cell_next[i] = -1;
+        if (ext_cell_head != NULL && ext_cell_next != NULL && ext_bucket_mask > 0u) {
+            cell_head = ext_cell_head;
+            cell_next = ext_cell_next;
+            bucket_mask = ext_bucket_mask;
+        } else {
+            int32_t built_mask = 0;
+            const int32_t brc = gl_entity_slab_build_cells(
+                in_buf, cap, n_entities, mode_flags, g_entity_cell_head, g_entity_cell_next, &built_mask
+            );
+            if (brc != GL_OK) {
+                return brc;
             }
+            cell_head = g_entity_cell_head;
+            cell_next = g_entity_cell_next;
+            bucket_mask = (uint32_t)built_mask;
         }
     }
 
-    for (int32_t i = 0; i < n_entities; i++) {
+    for (int32_t i = start_idx; i < end_idx; i++) {
         const GlEntityIn32 ei = in_ent[i];
         const uint32_t f = ei.flags;
         GlEntityOut32 o;
@@ -1534,7 +1892,7 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
         o.cram_count = -1;
         o.np_idx = -1;
         o.np_d2 = 3.402823466e+38f;
-        o.pad = 0u;
+        o.pad = do_k5 ? gl_k5_eval_entity_voxel_flags(opt_voxel_grid, ei) : 0u;
         o.beh_mask = 0ULL;
 
         /* K1: Exact Brain 128-bit precondition gate */
@@ -1576,9 +1934,13 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
                 uint32_t seen_buckets[9];
                 int32_t seen_count = 0;
                 for (int32_t dz = -1; dz <= 1 && !fallback; dz++) {
+                    const uint32_t hz = (uint32_t)(cz + dz) * 19349663u;
                     for (int32_t dx = -1; dx <= 1 && !fallback; dx++) {
-                        const uint32_t h = (((uint32_t)(cx + dx) * 73856093u)
-                            ^ ((uint32_t)(cz + dz) * 19349663u)) & (uint32_t)(GL_ENTITY_SLAB_CELL_BUCKETS - 1);
+                        const uint32_t h = (((uint32_t)(cx + dx) * 73856093u) ^ hz) & bucket_mask;
+                        int32_t j = cell_head[h];
+                        if (j < 0 || (j == i && cell_next[j] < 0)) {
+                            continue;
+                        }
                         int dup = 0;
                         for (int32_t s = 0; s < seen_count; s++) {
                             if (seen_buckets[s] == h) {
@@ -1590,7 +1952,6 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
                             continue;
                         }
                         seen_buckets[seen_count++] = h;
-                        int32_t j = cell_head[h];
                         int32_t guard = 0;
                         while (j >= 0 && guard < 256) {
                             if (j != i) {
@@ -1644,14 +2005,40 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
             }
         }
 
-        /* K3: Exact N x P nearest-player 3D squared distance */
-        if (do_k3) {
+        /* K3: Exact N x P nearest-player 3D squared distance (4-way unrolled, Mob-filtered) */
+        if (do_k3 && (!filter_k3_mobs || (f & GL_ENTITY_FLAG_DESPAWN_ELIGIBLE) != 0u)) {
             int32_t best_p = -1;
             float best_d2 = 3.402823466e+38f;
-            for (int32_t p = 0; p < n_players; p++) {
-                const float dx = ei.pos_x - pl[p].x;
-                const float dy = ei.pos_y - pl[p].y;
-                const float dz = ei.pos_z - pl[p].z;
+            const float ex = ei.pos_x;
+            const float ey = ei.pos_y;
+            const float ez = ei.pos_z;
+            int32_t p = 0;
+            for (; p + 3 < n_players; p += 4) {
+                const float dx0 = ex - pl[p].x;
+                const float dy0 = ey - pl[p].y;
+                const float dz0 = ez - pl[p].z;
+                const float dx1 = ex - pl[p + 1].x;
+                const float dy1 = ey - pl[p + 1].y;
+                const float dz1 = ez - pl[p + 1].z;
+                const float dx2 = ex - pl[p + 2].x;
+                const float dy2 = ey - pl[p + 2].y;
+                const float dz2 = ez - pl[p + 2].z;
+                const float dx3 = ex - pl[p + 3].x;
+                const float dy3 = ey - pl[p + 3].y;
+                const float dz3 = ez - pl[p + 3].z;
+                const float d0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+                const float d1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+                const float d2 = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
+                const float d3 = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
+                if (d0 < best_d2) { best_d2 = d0; best_p = p; }
+                if (d1 < best_d2) { best_d2 = d1; best_p = p + 1; }
+                if (d2 < best_d2) { best_d2 = d2; best_p = p + 2; }
+                if (d3 < best_d2) { best_d2 = d3; best_p = p + 3; }
+            }
+            for (; p < n_players; p++) {
+                const float dx = ex - pl[p].x;
+                const float dy = ey - pl[p].y;
+                const float dz = ez - pl[p].z;
                 const float d2 = dx * dx + dy * dy + dz * dz;
                 if (d2 < best_d2) {
                     best_d2 = d2;
@@ -1666,6 +2053,22 @@ GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
     }
 
     return GL_OK;
+}
+
+GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
+    const uint8_t* in_buf,
+    uint8_t* out_buf,
+    int32_t cap,
+    int32_t n_entities,
+    int32_t n_players,
+    int32_t n_archetypes,
+    int32_t mode_flags
+) {
+    return gl_entity_slab_eval_k1k2k3_range(
+        in_buf, out_buf, cap, n_entities, 0, n_entities,
+        n_players, n_archetypes, mode_flags,
+        NULL, NULL, 0u, NULL
+    );
 }
 
 GL_EXPORT int32_t gl_entity_k4_mlp_eval_batch(
@@ -1832,5 +2235,986 @@ GL_EXPORT int32_t gl_entity_tracker_eval_batch(
         }
         out_flags[i] = flags;
     }
+    return GL_OK;
+}
+
+/* ============================================================================
+ * Persistent Off-Heap C11 Voxel Arena: Whole WalkNodeEvaluator A* (goldleaf-ADR-039 Pillar 4)
+ * ============================================================================ */
+#define GL_ASTAR_ARENA_NODES 2048
+#define GL_ASTAR_HASH_CAP    4096
+#define GL_ASTAR_HASH_MASK   (GL_ASTAR_HASH_CAP - 1)
+
+typedef struct {
+    int32_t x, y, z;
+    int32_t parent;
+    int32_t heap_idx;
+    float g;
+    float f;
+    uint8_t closed;
+} GlAStarNode;
+
+typedef struct {
+    uint64_t key;
+    int32_t node_idx;
+    uint32_t gen;
+} GlAStarHashEntry;
+
+#if defined(_MSC_VER)
+static __declspec(thread) GlAStarNode g_astar_nodes[GL_ASTAR_ARENA_NODES];
+static __declspec(thread) int32_t g_astar_heap[GL_ASTAR_ARENA_NODES];
+static __declspec(thread) GlAStarHashEntry g_astar_hash[GL_ASTAR_HASH_CAP];
+static __declspec(thread) uint32_t g_astar_gen = 0u;
+#else
+static _Thread_local GlAStarNode g_astar_nodes[GL_ASTAR_ARENA_NODES];
+static _Thread_local int32_t g_astar_heap[GL_ASTAR_ARENA_NODES];
+static _Thread_local GlAStarHashEntry g_astar_hash[GL_ASTAR_HASH_CAP];
+static _Thread_local uint32_t g_astar_gen = 0u;
+#endif
+
+static inline uint64_t gl_astar_pack_key(const int32_t x, const int32_t y, const int32_t z) {
+    return (((uint64_t)(uint32_t)x & 0x3FFFFFFULL) << 38)
+         | (((uint64_t)(uint32_t)z & 0x3FFFFFFULL) << 12)
+         | ((uint64_t)(uint32_t)(y + 2048) & 0xFFFULL);
+}
+
+static inline int32_t gl_astar_voxel_get(const GlVoxelGridView* grid, const int32_t x, const int32_t y, const int32_t z) {
+    const int32_t sx = (x >> 4) - grid->origin_sec_x;
+    const int32_t sy = (y >> 4) - grid->origin_sec_y;
+    const int32_t sz = (z >> 4) - grid->origin_sec_z;
+    if (sx < 0 || sy < 0 || sz < 0 || sx >= grid->dim_x || sy >= grid->dim_y || sz >= grid->dim_z) {
+        return -1; /* out of local grid bounds */
+    }
+    const int32_t idx = sy * (grid->dim_x * grid->dim_z) + sz * grid->dim_x + sx;
+    const int32_t v = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
+    return gl_sample_voxel_flags(grid, idx, v);
+}
+
+/* Returns: 0 = passable empty air, 1 = blocked solid, 2 = special/fluid/missing fallback, 3 = bounds fallback */
+static inline int32_t gl_astar_body_clear(
+    const GlVoxelGridView* grid,
+    const int32_t x, const int32_t y, const int32_t z,
+    const int32_t w_blocks, const int32_t h_blocks
+) {
+    for (int32_t dy = 0; dy < h_blocks; dy++) {
+        for (int32_t dz = 0; dz < w_blocks; dz++) {
+            for (int32_t dx = 0; dx < w_blocks; dx++) {
+                const int32_t nib = gl_astar_voxel_get(grid, x + dx, y + dy, z + dz);
+                if (nib == -1) return 3;
+                if (nib == -2) return 2;
+                if ((nib & (GL_VOXEL_HAZARD_SPECIAL | GL_VOXEL_FLUID)) != 0) return 2;
+                if ((nib & (GL_VOXEL_SOLID_FULL | GL_VOXEL_NON_EMPTY_COL)) != 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Returns: 0 = air floor (can drop), 1 = solid walkable floor, 2 = special/fluid/missing fallback, 3 = bounds fallback */
+static inline int32_t gl_astar_floor_state(
+    const GlVoxelGridView* grid,
+    const int32_t x, const int32_t y, const int32_t z,
+    const int32_t w_blocks
+) {
+    int32_t any_solid = 0;
+    for (int32_t dz = 0; dz < w_blocks; dz++) {
+        for (int32_t dx = 0; dx < w_blocks; dx++) {
+            const int32_t nib = gl_astar_voxel_get(grid, x + dx, y - 1, z + dz);
+            if (nib == -1) return 3;
+            if (nib == -2) return 2;
+            if ((nib & (GL_VOXEL_HAZARD_SPECIAL | GL_VOXEL_FLUID)) != 0) return 2;
+            if ((nib & GL_VOXEL_SOLID_FULL) != 0) {
+                any_solid = 1;
+            } else if ((nib & GL_VOXEL_NON_EMPTY_COL) != 0) {
+                return 2;
+            }
+        }
+    }
+    return any_solid ? 1 : 0;
+}
+
+static inline void gl_astar_heap_up(int32_t idx) {
+    const int32_t node_id = g_astar_heap[idx];
+    const float f = g_astar_nodes[node_id].f;
+    while (idx > 0) {
+        const int32_t parent_idx = (idx - 1) >> 1;
+        const int32_t parent_id = g_astar_heap[parent_idx];
+        if (f >= g_astar_nodes[parent_id].f) {
+            break;
+        }
+        g_astar_heap[idx] = parent_id;
+        g_astar_nodes[parent_id].heap_idx = idx;
+        idx = parent_idx;
+    }
+    g_astar_heap[idx] = node_id;
+    g_astar_nodes[node_id].heap_idx = idx;
+}
+
+static inline void gl_astar_heap_down(int32_t idx, const int32_t heap_size) {
+    const int32_t node_id = g_astar_heap[idx];
+    const float f = g_astar_nodes[node_id].f;
+    while (1) {
+        const int32_t left = (idx << 1) + 1;
+        if (left >= heap_size) {
+            break;
+        }
+        int32_t best = left;
+        float best_f = g_astar_nodes[g_astar_heap[left]].f;
+        const int32_t right = left + 1;
+        if (right < heap_size) {
+            const float rf = g_astar_nodes[g_astar_heap[right]].f;
+            if (rf < best_f) {
+                best = right;
+                best_f = rf;
+            }
+        }
+        if (f <= best_f) {
+            break;
+        }
+        const int32_t child_id = g_astar_heap[best];
+        g_astar_heap[idx] = child_id;
+        g_astar_nodes[child_id].heap_idx = idx;
+        idx = best;
+    }
+    g_astar_heap[idx] = node_id;
+    g_astar_nodes[node_id].heap_idx = idx;
+}
+
+static inline int32_t gl_astar_get_or_create_node(
+    const int32_t x, const int32_t y, const int32_t z,
+    int32_t* node_count, const uint32_t gen
+) {
+    const uint64_t key = gl_astar_pack_key(x, y, z);
+    uint32_t slot = (uint32_t)((key ^ (key >> 17) ^ (key >> 33)) * 11400714819323198485ULL >> 52) & GL_ASTAR_HASH_MASK;
+    for (int32_t probe = 0; probe < GL_ASTAR_HASH_CAP; probe++) {
+        GlAStarHashEntry* e = &g_astar_hash[slot];
+        if (e->gen != gen) {
+            if (*node_count >= GL_ASTAR_ARENA_NODES) {
+                return -1;
+            }
+            const int32_t nid = (*node_count)++;
+            e->key = key;
+            e->node_idx = nid;
+            e->gen = gen;
+            GlAStarNode* n = &g_astar_nodes[nid];
+            n->x = x;
+            n->y = y;
+            n->z = z;
+            n->parent = -1;
+            n->heap_idx = -1;
+            n->g = 1.0e30f;
+            n->f = 1.0e30f;
+            n->closed = 0u;
+            return nid;
+        }
+        if (e->key == key) {
+            return e->node_idx;
+        }
+        slot = (slot + 1u) & GL_ASTAR_HASH_MASK;
+    }
+    return -1;
+}
+
+static inline float gl_astar_heuristic(const int32_t x, const int32_t y, const int32_t z,
+                                       const int32_t gx, const int32_t gy, const int32_t gz) {
+    const float dx = (float)(gx - x);
+    const float dy = (float)(gy - y);
+    const float dz = (float)(gz - z);
+    return sqrtf(dx * dx + dy * dy + dz * dz) * 1.5f;
+}
+
+/* Resolves step target Y from (cx, cy, cz) to (nx, nz):
+ * Returns: 0 = blocked, 1 = found valid standable *out_ny, 2 = special/missing fallback, 3 = bounds fallback */
+static inline int32_t gl_astar_find_step_y(
+    const GlVoxelGridView* grid,
+    const int32_t cx, const int32_t cy, const int32_t cz,
+    const int32_t nx, const int32_t nz,
+    const int32_t w_blocks, const int32_t h_blocks, const int32_t max_fall,
+    int32_t* out_ny
+) {
+    const int32_t body_same = gl_astar_body_clear(grid, nx, cy, nz, w_blocks, h_blocks);
+    if (body_same >= 2) {
+        return body_same;
+    }
+    if (body_same == 0) {
+        const int32_t floor_same = gl_astar_floor_state(grid, nx, cy, nz, w_blocks);
+        if (floor_same >= 2) {
+            return floor_same;
+        }
+        if (floor_same == 1) {
+            *out_ny = cy;
+            return 1;
+        }
+        /* Air below: scan downward up to max_fall */
+        for (int32_t drop = 1; drop <= max_fall; drop++) {
+            const int32_t ty = cy - drop;
+            /* Only check the newly entered bottom voxel slice at ty */
+            const int32_t bottom = gl_astar_body_clear(grid, nx, ty, nz, w_blocks, 1);
+            if (bottom >= 2) {
+                return bottom;
+            }
+            if (bottom == 1) {
+                return 0;
+            }
+            const int32_t fl = gl_astar_floor_state(grid, nx, ty, nz, w_blocks);
+            if (fl >= 2) {
+                return fl;
+            }
+            if (fl == 1) {
+                *out_ny = ty;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /* Blocked at same Y: try 1-block step-up if headroom at current pos is clear */
+    const int32_t headroom = gl_astar_body_clear(grid, cx, cy + h_blocks, cz, w_blocks, 1);
+    if (headroom >= 2) {
+        return headroom;
+    }
+    if (headroom == 1) {
+        return 0;
+    }
+    const int32_t body_up = gl_astar_body_clear(grid, nx, cy + 1, nz, w_blocks, h_blocks);
+    if (body_up >= 2) {
+        return body_up;
+    }
+    if (body_up == 0) {
+        const int32_t fl_up = gl_astar_floor_state(grid, nx, cy + 1, nz, w_blocks);
+        if (fl_up >= 2) {
+            return fl_up;
+        }
+        if (fl_up == 1) {
+            *out_ny = cy + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+GL_EXPORT int32_t gl_voxel_astar_walk(
+    const GlVoxelGridView* grid,
+    const int32_t start_x, const int32_t start_y, const int32_t start_z,
+    const int32_t goal_x, const int32_t goal_y, const int32_t goal_z,
+    const float mob_width, const float mob_height, const int32_t max_fall,
+    const int32_t max_nodes, const int32_t reach_dist,
+    int32_t* out_xyz, const int32_t max_out_nodes, int32_t* out_len
+) {
+    if (grid == NULL || (grid->live_descs == NULL && (grid->tile_ptrs == NULL || grid->tile_summary_masks == NULL))
+        || out_xyz == NULL || out_len == NULL) {
+        return GL_ERR_NULL;
+    }
+    *out_len = 0;
+    if (grid->dim_x <= 0 || grid->dim_y <= 0 || grid->dim_z <= 0
+        || max_out_nodes <= 0 || max_nodes <= 0 || mob_width <= 0.0f || mob_height <= 0.0f) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    const int32_t w_blocks = (int32_t)floorf(mob_width) + 1;
+    const int32_t h_blocks = (int32_t)floorf(mob_height) + 1;
+    const int32_t clamped_fall = max_fall < 0 ? 0 : (max_fall > 16 ? 16 : max_fall);
+    const int32_t node_budget = max_nodes > GL_ASTAR_ARENA_NODES ? GL_ASTAR_ARENA_NODES : max_nodes;
+    const int32_t eff_reach = reach_dist < 0 ? 0 : reach_dist;
+
+    /* Validate start voxel standability before entering A* */
+    const int32_t start_body = gl_astar_body_clear(grid, start_x, start_y, start_z, w_blocks, h_blocks);
+    if (start_body == 2) return GL_ASTAR_FALLBACK_SPECIAL;
+    if (start_body == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+    if (start_body == 1) return GL_ASTAR_FALLBACK_SPECIAL;
+    const int32_t start_fl = gl_astar_floor_state(grid, start_x, start_y, start_z, w_blocks);
+    if (start_fl == 2) return GL_ASTAR_FALLBACK_SPECIAL;
+    if (start_fl == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+
+    g_astar_gen++;
+    if (g_astar_gen == 0u) {
+        memset(g_astar_hash, 0, sizeof(g_astar_hash));
+        g_astar_gen = 1u;
+    }
+    const uint32_t gen = g_astar_gen;
+
+    int32_t node_count = 0;
+    int32_t heap_size = 0;
+
+    const int32_t start_id = gl_astar_get_or_create_node(start_x, start_y, start_z, &node_count, gen);
+    if (start_id < 0) {
+        return GL_ASTAR_FALLBACK_BOUNDS;
+    }
+    g_astar_nodes[start_id].g = 0.0f;
+    g_astar_nodes[start_id].f = gl_astar_heuristic(start_x, start_y, start_z, goal_x, goal_y, goal_z);
+    g_astar_heap[heap_size] = start_id;
+    g_astar_nodes[start_id].heap_idx = heap_size;
+    gl_astar_heap_up(heap_size++);
+
+    static const int32_t k_card_dx[4] = { 0, -1, 1, 0 };
+    static const int32_t k_card_dz[4] = { 1, 0, 0, -1 };
+    static const int32_t k_diag_dx[4] = { -1, 1, -1, 1 };
+    static const int32_t k_diag_dz[4] = { 1, 1, -1, -1 };
+    static const int32_t k_diag_c1[4] = { 0, 0, 3, 3 };
+    static const int32_t k_diag_c2[4] = { 1, 2, 1, 2 };
+
+    int32_t reached_id = -1;
+    int32_t expanded = 0;
+
+    while (heap_size > 0 && expanded < node_budget) {
+        const int32_t cur_id = g_astar_heap[0];
+        heap_size--;
+        if (heap_size > 0) {
+            g_astar_heap[0] = g_astar_heap[heap_size];
+            g_astar_nodes[g_astar_heap[0]].heap_idx = 0;
+            gl_astar_heap_down(0, heap_size);
+        }
+        GlAStarNode* cur = &g_astar_nodes[cur_id];
+        cur->heap_idx = -1;
+        cur->closed = 1u;
+        expanded++;
+
+        const int32_t manhattan =
+            (cur->x > goal_x ? cur->x - goal_x : goal_x - cur->x) +
+            (cur->y > goal_y ? cur->y - goal_y : goal_y - cur->y) +
+            (cur->z > goal_z ? cur->z - goal_z : goal_z - cur->z);
+        if (manhattan <= eff_reach) {
+            reached_id = cur_id;
+            break;
+        }
+
+        const int32_t cx = cur->x;
+        const int32_t cy = cur->y;
+        const int32_t cz = cur->z;
+        const float cur_g = cur->g;
+
+        int32_t card_ok[4] = { 0, 0, 0, 0 };
+        int32_t card_ny[4] = { cy, cy, cy, cy };
+
+        /* 4 cardinal neighbors */
+        for (int32_t d = 0; d < 4; d++) {
+            const int32_t nx = cx + k_card_dx[d];
+            const int32_t nz = cz + k_card_dz[d];
+            int32_t ny = cy;
+            const int32_t st = gl_astar_find_step_y(grid, cx, cy, cz, nx, nz, w_blocks, h_blocks, clamped_fall, &ny);
+            if (st == 2) return GL_ASTAR_FALLBACK_SPECIAL;
+            if (st == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+            if (st == 1) {
+                card_ok[d] = 1;
+                card_ny[d] = ny;
+                const int32_t nid = gl_astar_get_or_create_node(nx, ny, nz, &node_count, gen);
+                if (nid >= 0 && !g_astar_nodes[nid].closed) {
+                    const float dy = (float)(ny - cy);
+                    const float step_cost = dy == 0.0f ? 1.0f : sqrtf(1.0f + dy * dy);
+                    const float ng = cur_g + step_cost;
+                    GlAStarNode* nb = &g_astar_nodes[nid];
+                    if (ng < nb->g) {
+                        nb->parent = cur_id;
+                        nb->g = ng;
+                        nb->f = ng + gl_astar_heuristic(nx, ny, nz, goal_x, goal_y, goal_z);
+                        if (nb->heap_idx >= 0) {
+                            gl_astar_heap_up(nb->heap_idx);
+                        } else {
+                            g_astar_heap[heap_size] = nid;
+                            nb->heap_idx = heap_size;
+                            gl_astar_heap_up(heap_size++);
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 4 diagonal neighbors (strictly guarded by both adjacent same-level cardinals) */
+        for (int32_t d = 0; d < 4; d++) {
+            const int32_t c1 = k_diag_c1[d];
+            const int32_t c2 = k_diag_c2[d];
+            if (!card_ok[c1] || !card_ok[c2] || card_ny[c1] > cy || card_ny[c2] > cy) {
+                continue;
+            }
+            const int32_t nx = cx + k_diag_dx[d];
+            const int32_t nz = cz + k_diag_dz[d];
+            int32_t ny = cy;
+            const int32_t st = gl_astar_find_step_y(grid, cx, cy, cz, nx, nz, w_blocks, h_blocks, clamped_fall, &ny);
+            if (st == 2) return GL_ASTAR_FALLBACK_SPECIAL;
+            if (st == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+            if (st == 1 && ny <= cy) {
+                const int32_t nid = gl_astar_get_or_create_node(nx, ny, nz, &node_count, gen);
+                if (nid >= 0 && !g_astar_nodes[nid].closed) {
+                    const float dy = (float)(ny - cy);
+                    const float step_cost = sqrtf(2.0f + dy * dy);
+                    const float ng = cur_g + step_cost;
+                    GlAStarNode* nb = &g_astar_nodes[nid];
+                    if (ng < nb->g) {
+                        nb->parent = cur_id;
+                        nb->g = ng;
+                        nb->f = ng + gl_astar_heuristic(nx, ny, nz, goal_x, goal_y, goal_z);
+                        if (nb->heap_idx >= 0) {
+                            gl_astar_heap_up(nb->heap_idx);
+                        } else {
+                            g_astar_heap[heap_size] = nid;
+                            nb->heap_idx = heap_size;
+                            gl_astar_heap_up(heap_size++);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (reached_id < 0) {
+        return GL_ASTAR_NO_PATH;
+    }
+
+    /* Count path length and reconstruct in forward order [start .. reached] */
+    int32_t len = 0;
+    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
+        len++;
+        if (len > GL_ASTAR_ARENA_NODES) {
+            return GL_ASTAR_FALLBACK_BOUNDS;
+        }
+    }
+    if (len > max_out_nodes) {
+        return GL_ASTAR_FALLBACK_BOUNDS;
+    }
+    int32_t idx = len - 1;
+    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
+        out_xyz[idx * 3]     = g_astar_nodes[p].x;
+        out_xyz[idx * 3 + 1] = g_astar_nodes[p].y;
+        out_xyz[idx * 3 + 2] = g_astar_nodes[p].z;
+        idx--;
+    }
+    *out_len = len;
+    return GL_ASTAR_OK;
+}
+
+/* =========================================================================
+ * Track 3: Region-wide GlSparseVoxelGrid & Parallel Mob Step Engine
+ * (goldleaf-ADR-041)
+ * ========================================================================= */
+
+static inline int32_t gl_floor_i32_f64(const double v) {
+    const int32_t i = (int32_t)v;
+    return (v < (double)i) ? (i - 1) : i;
+}
+
+static inline int64_t gl_pack_section_key(const int32_t sec_x, const int32_t sec_y, const int32_t sec_z) {
+    const uint64_t ux = ((uint64_t)(uint32_t)sec_x) & 0x3FFFFFULL;
+    const uint64_t uz = ((uint64_t)(uint32_t)sec_z) & 0x3FFFFFULL;
+    const uint64_t uy = ((uint64_t)(uint32_t)sec_y) & 0xFFFFFULL;
+    int64_t k = (int64_t)((ux << 42u) | (uz << 20u) | uy);
+    if (k == GL_SPARSE_KEY_EMPTY) {
+        k ^= 1LL;
+    }
+    return k;
+}
+
+static inline int32_t gl_sample_desc_voxel_flags(const GlLiveSectionDesc* d, const int32_t v) {
+    const uint8_t mode = d->mode;
+    if (mode == GL_TILE_MODE_UNIFORM) {
+        return (int32_t)(d->summary_mask & 0x0Fu);
+    }
+    if (mode == GL_TILE_MODE_LIVE_FLAT_BITPACK) {
+        return gl_sample_live_flat_voxel_flags(d, v);
+    }
+    if (mode == GL_TILE_MODE_NIBBLE_2KIB) {
+        if ((d->summary_mask & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
+            return 0;
+        }
+        if (d->payload_ptr == NULL) {
+            return -2;
+        }
+        const uint8_t b = d->payload_ptr[v >> 1];
+        return (v & 1) == 0 ? (int32_t)(b & 0x0Fu) : (int32_t)(b >> 4);
+    }
+    return -2;
+}
+
+static inline int32_t gl_sparse_sample_voxel_flags(
+    const GlSparseVoxelGrid* grid,
+    const int32_t bx,
+    const int32_t by,
+    const int32_t bz
+) {
+    if (grid == NULL || grid->keys == NULL || grid->descs == NULL || grid->table_mask == 0u) {
+        return -2;
+    }
+    const int32_t sec_x = bx >> 4;
+    const int32_t sec_y = by >> 4;
+    const int32_t sec_z = bz >> 4;
+    const int64_t key = gl_pack_section_key(sec_x, sec_y, sec_z);
+    const uint32_t mask = grid->table_mask;
+    uint32_t slot = (uint32_t)(((uint64_t)key * 11400714819323198485ULL) >> 32u) & mask;
+    for (uint32_t probes = 0u; probes <= mask; probes++) {
+        const int64_t k = grid->keys[slot];
+        if (k == key) {
+            const int32_t v = ((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15);
+            return gl_sample_desc_voxel_flags(&grid->descs[slot], v);
+        }
+        if (k == GL_SPARSE_KEY_EMPTY) {
+            return -2;
+        }
+        slot = (slot + 1u) & mask;
+    }
+    return -2;
+}
+
+static inline uint32_t gl_xorshift32(uint32_t* state) {
+    uint32_t x = *state;
+    if (x == 0u) {
+        x = 0x9E3779B9u;
+    }
+    x ^= x << 13u;
+    x ^= x >> 17u;
+    x ^= x << 5u;
+    *state = x;
+    return x;
+}
+
+static inline int32_t gl_voxel_is_complex_or_hazard(const int32_t vf) {
+    if (vf < 0) {
+        return 1;
+    }
+    if ((vf & (int32_t)(GL_VOXEL_FLUID | GL_VOXEL_HAZARD_SPECIAL)) != 0) {
+        return 1;
+    }
+    if ((vf & (int32_t)GL_VOXEL_NON_EMPTY_COL) != 0 && (vf & (int32_t)GL_VOXEL_SOLID_FULL) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Returns 1 if LOS is clear or uncertain (unmapped -> fail-safe defer), 0 if blocked by a full solid voxel. */
+static int32_t gl_mob_has_clear_los(
+    const GlSparseVoxelGrid* grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y,
+    const double x0, const double y0, const double z0,
+    const double x1, const double y1, const double z1
+) {
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    const double dz = z1 - z0;
+    const double dist = sqrt(dx * dx + dy * dy + dz * dz);
+    if (dist < 0.25) {
+        return 1;
+    }
+    int32_t steps = (int32_t)ceil(dist * 2.0);
+    if (steps > 128) {
+        steps = 128;
+    }
+    const double inv = 1.0 / (double)steps;
+    const double sx = dx * inv;
+    const double sy = dy * inv;
+    const double sz = dz * inv;
+    int32_t prev_bx = gl_floor_i32_f64(x0);
+    int32_t prev_by = gl_floor_i32_f64(y0);
+    int32_t prev_bz = gl_floor_i32_f64(z0);
+    for (int32_t s = 1; s < steps; s++) {
+        const double px = x0 + sx * (double)s;
+        const double py = y0 + sy * (double)s;
+        const double pz = z0 + sz * (double)s;
+        const int32_t bx = gl_floor_i32_f64(px);
+        const int32_t by = gl_floor_i32_f64(py);
+        const int32_t bz = gl_floor_i32_f64(pz);
+        if (bx == prev_bx && by == prev_by && bz == prev_bz) {
+            continue;
+        }
+        prev_bx = bx;
+        prev_by = by;
+        prev_bz = bz;
+        if (by < world_min_y || by >= world_max_y) {
+            return 1;
+        }
+        const int32_t vf = gl_sparse_sample_voxel_flags(grid, bx, by, bz);
+        if (vf < 0) {
+            return 1; /* unmapped -> fail-safe defer to serial LOS */
+        }
+        if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+            return 0; /* solid full block occludes line of sight */
+        }
+    }
+    return 1;
+}
+
+GL_EXPORT int32_t gl_parallel_mob_step_range(
+    const GlParallelMobIn96* in_mobs,
+    GlParallelMobOut80* out_mobs,
+    const int32_t start_idx,
+    const int32_t end_idx,
+    const GlParallelPlayer32* players,
+    const int32_t n_players,
+    const GlSparseVoxelGrid* sparse_grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y,
+    const int32_t daytime_sun_flag
+) {
+    if (in_mobs == NULL || out_mobs == NULL || sparse_grid == NULL
+        || start_idx < 0 || end_idx < start_idx || world_max_y <= world_min_y) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    for (int32_t i = start_idx; i < end_idx; i++) {
+        const GlParallelMobIn96 m = in_mobs[i];
+        GlParallelMobOut80 out;
+        out.out_x = m.x;
+        out.out_y = m.y;
+        out.out_z = m.z;
+        out.out_vx = m.vx;
+        out.out_vy = m.vy;
+        out.out_vz = m.vz;
+        out.out_y_rot = m.y_rot;
+        out.out_x_rot = m.x_rot;
+        out.out_goal_x = m.goal_x;
+        out.out_goal_y = m.goal_y;
+        out.out_goal_z = m.goal_z;
+        out.out_wander_cooldown = m.wander_cooldown;
+        out.out_target_player_idx = -1;
+        out.out_status_flags = 0u;
+        out.out_rng_seed = m.rng_seed;
+        out.reserved = 0ULL;
+
+        const uint32_t flags = m.flags;
+        /* Step 1: Sun-sensitive undead during daytime defer to vanilla shade/helmet/ignite logic */
+        if ((flags & GL_MOB_FLAG_SUN_SENSITIVE) != 0u && daytime_sun_flag != 0) {
+            out.out_status_flags = GL_MOB_OUT_DEFER_TO_SERIAL;
+            out_mobs[i] = out;
+            continue;
+        }
+
+        const double hw = (double)m.width * 0.5;
+        const double mh = (double)m.height;
+        if (hw <= 0.0 || mh <= 0.0 || !isfinite(m.x) || !isfinite(m.y) || !isfinite(m.z)) {
+            out.out_status_flags = GL_MOB_OUT_DEFER_TO_SERIAL;
+            out_mobs[i] = out;
+            continue;
+        }
+
+        /* Step 2: Check current AABB + support voxel band for fluid, hazard, non-full-cube, or unmapped section */
+        const int32_t bx0 = gl_floor_i32_f64(m.x - hw);
+        const int32_t bx1 = gl_floor_i32_f64(m.x + hw);
+        const int32_t by0 = gl_floor_i32_f64(m.y - 0.05);
+        const int32_t by1 = gl_floor_i32_f64(m.y + mh);
+        const int32_t bz0 = gl_floor_i32_f64(m.z - hw);
+        const int32_t bz1 = gl_floor_i32_f64(m.z + hw);
+        int32_t defer = 0;
+        if (by0 < world_min_y || by1 >= world_max_y) {
+            defer = 1;
+        } else {
+            for (int32_t by = by0; by <= by1 && !defer; by++) {
+                for (int32_t bz = bz0; bz <= bz1 && !defer; bz++) {
+                    for (int32_t bx = bx0; bx <= bx1; bx++) {
+                        const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                        if (gl_voxel_is_complex_or_hazard(vf)) {
+                            defer = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (defer) {
+            out.out_status_flags = GL_MOB_OUT_DEFER_TO_SERIAL;
+            out_mobs[i] = out;
+            continue;
+        }
+
+        /* Step 3: Hostile player target scan with DDA voxel LOS raymarch */
+        if ((flags & GL_MOB_FLAG_HOSTILE) != 0u && players != NULL && n_players > 0 && m.follow_range > 0.0f) {
+            const double fr2 = (double)m.follow_range * (double)m.follow_range;
+            const double eye_y = m.y + mh * 0.85;
+            int32_t best_player = -1;
+            double best_d2 = fr2 + 1.0;
+            for (int32_t p = 0; p < n_players; p++) {
+                if ((players[p].flags & GL_PLAYER_FLAG_TARGETABLE) == 0u) {
+                    continue;
+                }
+                const double pdx = players[p].x - m.x;
+                const double pdy = players[p].y - m.y;
+                const double pdz = players[p].z - m.z;
+                const double d2 = pdx * pdx + pdy * pdy + pdz * pdz;
+                if (d2 <= fr2 && d2 < best_d2) {
+                    if (gl_mob_has_clear_los(
+                            sparse_grid, world_min_y, world_max_y,
+                            m.x, eye_y, m.z,
+                            players[p].x, players[p].y + 1.62, players[p].z)) {
+                        best_d2 = d2;
+                        best_player = p;
+                    }
+                }
+            }
+            if (best_player >= 0) {
+                out.out_target_player_idx = best_player;
+                out.out_status_flags = GL_MOB_OUT_ACQUIRED_TARGET | GL_MOB_OUT_DEFER_TO_SERIAL;
+                out_mobs[i] = out;
+                continue;
+            }
+        }
+
+        /* Step 4: Deterministic xorshift32 wander/idle steering */
+        uint32_t rng = m.rng_seed != 0u ? m.rng_seed : ((uint32_t)m.entity_id ^ 0x9E3779B9u);
+        int32_t has_goal = (flags & GL_MOB_FLAG_HAS_GOAL_POS) != 0u ? 1 : 0;
+        int32_t cooldown = m.wander_cooldown;
+        float gx = m.goal_x;
+        float gy = m.goal_y;
+        float gz = m.goal_z;
+        float vx = m.vx;
+        float vy = m.vy;
+        float vz = m.vz;
+        float y_rot = m.y_rot;
+        int32_t goal_updated = 0;
+        const int32_t was_on_ground = (flags & GL_MOB_FLAG_ON_GROUND) != 0u ? 1 : 0;
+
+        if (has_goal) {
+            const double gdx = (double)gx - m.x;
+            const double gdz = (double)gz - m.z;
+            const double gd2 = gdx * gdx + gdz * gdz;
+            if (gd2 < 0.75 || cooldown <= 0) {
+                has_goal = 0;
+                cooldown = 40 + (int32_t)(gl_xorshift32(&rng) % 80u);
+                goal_updated = 1;
+            } else {
+                cooldown--;
+                if (was_on_ground) {
+                    const double inv_d = 1.0 / sqrt(gd2);
+                    const float spd = m.move_speed > 0.0f ? (m.move_speed * 0.45f) : 0.1f;
+                    vx = (float)(gdx * inv_d) * spd;
+                    vz = (float)(gdz * inv_d) * spd;
+                    y_rot = (float)(atan2(-gdx, gdz) * (180.0 / 3.14159265358979323846));
+                }
+            }
+        } else {
+            if (cooldown > 0) {
+                cooldown--;
+            } else if (m.no_action_time < 100 && (gl_xorshift32(&rng) % 120u) == 0u) {
+                const int32_t rx = (int32_t)(gl_xorshift32(&rng) % 15u) - 7;
+                const int32_t rz = (int32_t)(gl_xorshift32(&rng) % 15u) - 7;
+                const int32_t tx = gl_floor_i32_f64(m.x) + rx;
+                const int32_t ty = gl_floor_i32_f64(m.y);
+                const int32_t tz = gl_floor_i32_f64(m.z) + rz;
+                if (ty > world_min_y && ty < world_max_y) {
+                    const int32_t vf_here = gl_sparse_sample_voxel_flags(sparse_grid, tx, ty, tz);
+                    const int32_t vf_below = gl_sparse_sample_voxel_flags(sparse_grid, tx, ty - 1, tz);
+                    if (vf_here == 0 && (vf_below & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                        gx = (float)tx + 0.5f;
+                        gy = (float)ty;
+                        gz = (float)tz + 0.5f;
+                        has_goal = 1;
+                        cooldown = 80 + (int32_t)(gl_xorshift32(&rng) % 80u);
+                        goal_updated = 1;
+                    }
+                }
+            }
+        }
+
+        /* Step 5: Vanilla gravity & full-cube Y-then-X-then-Z AABB sweep */
+        if (!was_on_ground) {
+            vy = (vy - 0.08f) * 0.98f;
+        } else if (vy >= 0.0f) {
+            vy = -0.08f;
+        }
+
+        double nx = m.x;
+        double ny = m.y + (double)vy;
+        double nz = m.z;
+        int32_t new_on_ground = 0;
+
+        /* Y sweep */
+        {
+            const double min_y = (ny < m.y ? ny : m.y);
+            const double max_y = (ny > m.y ? ny : m.y) + mh;
+            const int32_t y0 = gl_floor_i32_f64(min_y);
+            const int32_t y1 = gl_floor_i32_f64(max_y - 1e-5);
+            if (y0 < world_min_y || y1 >= world_max_y) {
+                defer = 1;
+            } else {
+                const int32_t x0 = gl_floor_i32_f64(m.x - hw + 1e-5);
+                const int32_t x1 = gl_floor_i32_f64(m.x + hw - 1e-5);
+                const int32_t z0 = gl_floor_i32_f64(m.z - hw + 1e-5);
+                const int32_t z1 = gl_floor_i32_f64(m.z + hw - 1e-5);
+                int32_t hit_solid_y = 0;
+                int32_t clamp_by = 0;
+                for (int32_t by = y0; by <= y1 && !defer; by++) {
+                    for (int32_t bz = z0; bz <= z1 && !defer; bz++) {
+                        for (int32_t bx = x0; bx <= x1; bx++) {
+                            const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                            if (gl_voxel_is_complex_or_hazard(vf)) {
+                                defer = 1;
+                                break;
+                            }
+                            if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                                if (!hit_solid_y) {
+                                    hit_solid_y = 1;
+                                    clamp_by = by;
+                                } else if (vy < 0.0f && by > clamp_by) {
+                                    clamp_by = by;
+                                } else if (vy > 0.0f && by < clamp_by) {
+                                    clamp_by = by;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!defer && hit_solid_y) {
+                    if (vy < 0.0f) {
+                        ny = (double)(clamp_by + 1);
+                        vy = 0.0f;
+                        new_on_ground = 1;
+                    } else if (vy > 0.0f) {
+                        ny = (double)clamp_by - mh - 1e-4;
+                        vy = 0.0f;
+                    }
+                }
+            }
+        }
+        if (defer) {
+            out.out_status_flags = GL_MOB_OUT_DEFER_TO_SERIAL;
+            out_mobs[i] = out;
+            continue;
+        }
+
+        /* X sweep */
+        if (vx != 0.0f) {
+            const double target_x = nx + (double)vx;
+            const double min_x = (target_x < nx ? target_x : nx) - hw + 1e-5;
+            const double max_x = (target_x > nx ? target_x : nx) + hw - 1e-5;
+            const int32_t x0 = gl_floor_i32_f64(min_x);
+            const int32_t x1 = gl_floor_i32_f64(max_x);
+            const int32_t y0 = gl_floor_i32_f64(ny + 1e-4);
+            const int32_t y1 = gl_floor_i32_f64(ny + mh - 1e-4);
+            const int32_t z0 = gl_floor_i32_f64(nz - hw + 1e-5);
+            const int32_t z1 = gl_floor_i32_f64(nz + hw - 1e-5);
+            int32_t hit_x = 0;
+            int32_t step_up_candidate = 0;
+            const int32_t feet_y = gl_floor_i32_f64(ny);
+            if (y0 < world_min_y || y1 >= world_max_y) {
+                defer = 1;
+            } else {
+                for (int32_t by = y0; by <= y1 && !defer; by++) {
+                    for (int32_t bz = z0; bz <= z1 && !defer; bz++) {
+                        for (int32_t bx = x0; bx <= x1; bx++) {
+                            const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                            if (gl_voxel_is_complex_or_hazard(vf)) {
+                                defer = 1;
+                                break;
+                            }
+                            if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                                hit_x = 1;
+                                if (new_on_ground && by == feet_y && by + 2 < world_max_y) {
+                                    const int32_t vf1 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 1, bz);
+                                    const int32_t vf2 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 2, bz);
+                                    if (vf1 == 0 && vf2 == 0) {
+                                        step_up_candidate = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (defer || step_up_candidate) {
+                out.out_status_flags = GL_MOB_OUT_DEFER_TO_SERIAL;
+                out_mobs[i] = out;
+                continue;
+            }
+            if (hit_x) {
+                vx = 0.0f;
+                if (has_goal) {
+                    has_goal = 0;
+                    cooldown = 30;
+                    goal_updated = 1;
+                }
+            } else {
+                nx = target_x;
+            }
+        }
+
+        /* Z sweep */
+        if (vz != 0.0f) {
+            const double target_z = nz + (double)vz;
+            const double min_z = (target_z < nz ? target_z : nz) - hw + 1e-5;
+            const double max_z = (target_z > nz ? target_z : nz) + hw - 1e-5;
+            const int32_t x0 = gl_floor_i32_f64(nx - hw + 1e-5);
+            const int32_t x1 = gl_floor_i32_f64(nx + hw - 1e-5);
+            const int32_t y0 = gl_floor_i32_f64(ny + 1e-4);
+            const int32_t y1 = gl_floor_i32_f64(ny + mh - 1e-4);
+            const int32_t z0 = gl_floor_i32_f64(min_z);
+            const int32_t z1 = gl_floor_i32_f64(max_z);
+            int32_t hit_z = 0;
+            int32_t step_up_candidate = 0;
+            const int32_t feet_y = gl_floor_i32_f64(ny);
+            if (y0 < world_min_y || y1 >= world_max_y) {
+                defer = 1;
+            } else {
+                for (int32_t by = y0; by <= y1 && !defer; by++) {
+                    for (int32_t bz = z0; bz <= z1 && !defer; bz++) {
+                        for (int32_t bx = x0; bx <= x1; bx++) {
+                            const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                            if (gl_voxel_is_complex_or_hazard(vf)) {
+                                defer = 1;
+                                break;
+                            }
+                            if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                                hit_z = 1;
+                                if (new_on_ground && by == feet_y && by + 2 < world_max_y) {
+                                    const int32_t vf1 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 1, bz);
+                                    const int32_t vf2 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 2, bz);
+                                    if (vf1 == 0 && vf2 == 0) {
+                                        step_up_candidate = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (defer || step_up_candidate) {
+                out.out_status_flags = GL_MOB_OUT_DEFER_TO_SERIAL;
+                out_mobs[i] = out;
+                continue;
+            }
+            if (hit_z) {
+                vz = 0.0f;
+                if (has_goal) {
+                    has_goal = 0;
+                    cooldown = 30;
+                    goal_updated = 1;
+                }
+            } else {
+                nz = target_z;
+            }
+        }
+
+        /* Vanilla horizontal drag */
+        const float drag = new_on_ground ? (0.91f * 0.6f) : 0.91f;
+        vx *= drag;
+        vz *= drag;
+        if (fabsf(vx) < 0.003f) vx = 0.0f;
+        if (fabsf(vz) < 0.003f) vz = 0.0f;
+
+        uint32_t status = GL_MOB_OUT_COMMIT_OK;
+        if (new_on_ground) {
+            status |= GL_MOB_OUT_ON_GROUND;
+        }
+        if (goal_updated) {
+            status |= GL_MOB_OUT_GOAL_UPDATED;
+        }
+        if (((gl_floor_i32_f64(nx) >> 4) != (gl_floor_i32_f64(m.x) >> 4))
+            || ((gl_floor_i32_f64(nz) >> 4) != (gl_floor_i32_f64(m.z) >> 4))) {
+            status |= GL_MOB_OUT_CROSSED_CHUNK;
+        }
+
+        out.out_x = nx;
+        out.out_y = ny;
+        out.out_z = nz;
+        out.out_vx = vx;
+        out.out_vy = vy;
+        out.out_vz = vz;
+        out.out_y_rot = y_rot;
+        out.out_x_rot = m.x_rot;
+        out.out_goal_x = gx;
+        out.out_goal_y = gy;
+        out.out_goal_z = gz;
+        out.out_wander_cooldown = has_goal ? cooldown : -cooldown;
+        out.out_target_player_idx = -1;
+        out.out_status_flags = status;
+        out.out_rng_seed = rng;
+        out_mobs[i] = out;
+    }
+
     return GL_OK;
 }

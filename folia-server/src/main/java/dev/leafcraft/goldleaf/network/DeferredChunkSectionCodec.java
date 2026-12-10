@@ -21,23 +21,61 @@ public final class DeferredChunkSectionCodec {
     }
 
     public static ClientboundLevelChunkPacketData.SectionEncodeSnapshot[] captureSections(final LevelChunk levelChunk) {
-        final LevelChunkSection[] sections = levelChunk.getSections();
+        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = levelChunk.paper$getSparseDescriptor();
+        final int count = levelChunk.paper$getSectionCountRaw();
         final ClientboundLevelChunkPacketData.SectionEncodeSnapshot[] snapshots =
-            new ClientboundLevelChunkPacketData.SectionEncodeSnapshot[sections.length];
-        for (int i = 0; i < sections.length; i++) {
-            final LevelChunkSection section = sections[i];
-            final PalettedContainer<BlockState> states = section.getStates();
-            final ColdSectionBackingSpi<BlockState> cold = states.paper$getColdBacking();
-            final ColdSectionBackingSpi<BlockState> coldSnap = cold != null ? cold.snapshotCopy() : null;
-            final PalettedContainer<BlockState> hotSnap = coldSnap == null ? states.copy() : null;
-            snapshots[i] = new ClientboundLevelChunkPacketData.SectionEncodeSnapshot(
-                section.goldleaf$getNonEmptyBlockCount(),
-                section.goldleaf$getFluidCount(),
-                coldSnap,
-                coldSnap != null ? states.strategy.globalMap() : null,
-                hotSnap,
-                section.getBiomes().copy()
-            );
+            new ClientboundLevelChunkPacketData.SectionEncodeSnapshot[count];
+        final net.minecraft.world.level.chunk.PalettedContainerFactory factory =
+            desc != null ? levelChunk.getLevel().palettedContainerFactory() : null;
+        for (int i = 0; i < count; i++) {
+            final LevelChunkSection section = levelChunk.paper$getSectionIfMaterialized(i);
+            if (section != null) {
+                final ColdSectionBackingSpi<BlockState> directCold = section.paper$getDirectBacking();
+                final ColdSectionBackingSpi<BlockState> coldSnap = directCold != null ? directCold.snapshotCopy() : null;
+                final BlockState uniformState = (coldSnap == null && !section.paper$hasMaterializedStates())
+                    ? section.paper$getUniformState()
+                    : null;
+                final PalettedContainer<BlockState> hotSnap = (coldSnap == null && uniformState == null)
+                    ? section.getStates().copy()
+                    : null;
+                snapshots[i] = new ClientboundLevelChunkPacketData.SectionEncodeSnapshot(
+                    section.goldleaf$getNonEmptyBlockCount(),
+                    section.goldleaf$getFluidCount(),
+                    coldSnap,
+                    coldSnap != null || uniformState != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY : null,
+                    hotSnap,
+                    section.getBiomes().copy(),
+                    uniformState
+                );
+            } else if (desc != null) {
+                final ColdSectionBackingSpi<BlockState> cold = desc.getDirectBacking(i);
+                final ColdSectionBackingSpi<BlockState> coldSnap = cold != null ? cold.snapshotCopy() : null;
+                final BlockState uniformState = coldSnap == null ? desc.getUniformState(i) : null;
+                snapshots[i] = new ClientboundLevelChunkPacketData.SectionEncodeSnapshot(
+                    desc.getNonEmptyBlockCount(i),
+                    desc.getFluidCount(i),
+                    coldSnap,
+                    net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY,
+                    null,
+                    desc.createBiomeContainer(i, factory),
+                    uniformState
+                );
+            } else {
+                final LevelChunkSection fallback = levelChunk.getSection(i);
+                final PalettedContainer<BlockState> states = fallback.getStates();
+                final ColdSectionBackingSpi<BlockState> cold = states.paper$getColdBacking();
+                final ColdSectionBackingSpi<BlockState> coldSnap = cold != null ? cold.snapshotCopy() : null;
+                final PalettedContainer<BlockState> hotSnap = coldSnap == null ? states.copy() : null;
+                snapshots[i] = new ClientboundLevelChunkPacketData.SectionEncodeSnapshot(
+                    fallback.goldleaf$getNonEmptyBlockCount(),
+                    fallback.goldleaf$getFluidCount(),
+                    coldSnap,
+                    coldSnap != null ? states.strategy.globalMap() : null,
+                    hotSnap,
+                    fallback.getBiomes().copy(),
+                    null
+                );
+            }
         }
         return snapshots;
     }

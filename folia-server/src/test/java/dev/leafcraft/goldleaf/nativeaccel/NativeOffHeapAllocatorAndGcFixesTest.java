@@ -108,6 +108,74 @@ class NativeOffHeapAllocatorAndGcFixesTest {
     }
 
     @Test
+    void nativeOffHeapAllocatorTracksFreedBytesAndRateLimitsMallocTrim() {
+        // Fail-closed validation (S-004)
+        boolean threwMinBytes = false;
+        try {
+            NativeOffHeapAllocator.maybeTrimNativeHeap(-1L, 0L, System.nanoTime());
+        } catch (final IllegalArgumentException expected) {
+            threwMinBytes = true;
+        }
+        assertTrue(threwMinBytes, "Negative minFreedBytes must fail closed");
+
+        boolean threwMinInterval = false;
+        try {
+            NativeOffHeapAllocator.maybeTrimNativeHeap(0L, -1L, System.nanoTime());
+        } catch (final IllegalArgumentException expected) {
+            threwMinInterval = true;
+        }
+        assertTrue(threwMinInterval, "Negative minIntervalNanos must fail closed");
+
+        // Allocate and free a 64 KiB block to bump freedBytesSinceLastTrim
+        final long baseTime = System.nanoTime() + TimeUnit.SECONDS.toNanos(60L);
+        NativeOffHeapAllocator.trimNativeHeapNow();
+        assertEquals(0L, NativeOffHeapAllocator.freedBytesSinceLastTrim());
+
+        final NativeOffHeapAllocator.NativeBlock blk =
+            NativeOffHeapAllocator.allocateZeroed(65_536L, 64L, false);
+        blk.freeNow();
+        assertTrue(
+            NativeOffHeapAllocator.freedBytesSinceLastTrim() >= 65_536L,
+            "freeNow() must accumulate freedBytesSinceLastTrim"
+        );
+
+        final long trimsBefore = NativeOffHeapAllocator.totalNativeTrims();
+        // Below freed-byte threshold -> must not trim
+        assertFalse(
+            NativeOffHeapAllocator.maybeTrimNativeHeap(16L * 1024L * 1024L, 0L, baseTime),
+            "Trim must not fire below minFreedBytes threshold"
+        );
+        assertEquals(trimsBefore, NativeOffHeapAllocator.totalNativeTrims());
+
+        if (NativeOffHeapAllocator.isNativeTrimSupported()) {
+            assertTrue(
+                NativeOffHeapAllocator.maybeTrimNativeHeap(32_768L, TimeUnit.SECONDS.toNanos(5L), baseTime),
+                "Trim must fire once freed bytes and interval thresholds are met"
+            );
+            assertEquals(trimsBefore + 1L, NativeOffHeapAllocator.totalNativeTrims());
+            assertEquals(0L, NativeOffHeapAllocator.freedBytesSinceLastTrim());
+
+            // Free again and verify interval rate-limiting suppresses immediate repeat trim
+            final NativeOffHeapAllocator.NativeBlock blk2 =
+                NativeOffHeapAllocator.allocateZeroed(65_536L, 64L, false);
+            blk2.freeNow();
+            assertFalse(
+                NativeOffHeapAllocator.maybeTrimNativeHeap(
+                    32_768L, TimeUnit.SECONDS.toNanos(5L), baseTime + TimeUnit.SECONDS.toNanos(1L)
+                ),
+                "Trim must respect minIntervalNanos rate limit"
+            );
+            assertTrue(
+                NativeOffHeapAllocator.maybeTrimNativeHeap(
+                    32_768L, TimeUnit.SECONDS.toNanos(5L), baseTime + TimeUnit.SECONDS.toNanos(6L)
+                ),
+                "Trim must fire once minIntervalNanos elapses"
+            );
+            assertEquals(trimsBefore + 2L, NativeOffHeapAllocator.totalNativeTrims());
+        }
+    }
+
+    @Test
     void activePinnedArenaCpuFallbackBypassesJvmDirectPoolAndFreesDeterministically() {
         final long directBefore = directPoolUsedBytes();
         final long nativeBefore = NativeOffHeapAllocator.liveAllocatedBytes();

@@ -453,16 +453,52 @@ class AutosaveLcaModeAPackTest {
             assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, disabledCompute));
         }
 
-        // GPU-capable host: active iff arbiter + autosave flag + compute + GPU are all enabled
+        // GPU-capable host: active iff arbiter + autosave flag + compute + already-initialized GPU are all enabled
         try (GoldLeafComputeServiceImpl gpuService = new GoldLeafComputeServiceImpl(
             AutosaveLcaModeAPackTest::computePolicy, cacheDir.resolve("gpu"), false, enabledArbiter
         )) {
+            final boolean wasInitialized = dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.isInitializedAndAvailable();
             assertEquals(
-                gpuService.isGpuAvailable(),
+                gpuService.isGpuInitializedAndAvailable(),
+                AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, gpuService),
+                "isGpuPackingActive must consult non-initializing isGpuInitializedAndAvailable()"
+            );
+            if (!wasInitialized) {
+                assertFalse(
+                    dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.isInitializedAndAvailable(),
+                    "isGpuPackingActive must not eagerly initialize OpenCL"
+                );
+                final GoldLeafActivePinnedArena lazyArena = new GoldLeafActivePinnedArena(64 * 1024, 256 * 1024L, 1);
+                final GoldLeafActivePinnedArena.ActiveSlab lazySlab = lazyArena.checkoutWriterSlab(0, 64 * 1024);
+                try {
+                    assertFalse(lazySlab.isPinned(), "ActiveSlab must use NativeOffHeapAllocator while OpenCL is uninitialized");
+                    assertFalse(
+                        dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.isInitializedAndAvailable(),
+                        "checkoutWriterSlab must not eagerly initialize OpenCL"
+                    );
+                } finally {
+                    lazyArena.returnWriterSlab(lazySlab);
+                    lazySlab.retire();
+                }
+            }
+
+            // Once an explicit GPU caller initializes OpenCL via isGpuAvailable(), background GPU packing activates automatically
+            final boolean availableAfterInit = gpuService.isGpuAvailable();
+            assertEquals(availableAfterInit, gpuService.isGpuInitializedAndAvailable());
+            assertEquals(
+                availableAfterInit,
                 AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, gpuService)
             );
             assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(disabledFlagArbiter, gpuService));
             assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(disabledArbiter, gpuService));
+        }
+
+        // forceCpuFallback=true must report false for both isGpuAvailable() and isGpuInitializedAndAvailable()
+        try (GoldLeafComputeServiceImpl cpuOnly = new GoldLeafComputeServiceImpl(
+            AutosaveLcaModeAPackTest::computePolicy, cacheDir.resolve("cpuonly"), true, enabledArbiter
+        )) {
+            assertFalse(cpuOnly.isGpuInitializedAndAvailable());
+            assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, cpuOnly));
         }
     }
 

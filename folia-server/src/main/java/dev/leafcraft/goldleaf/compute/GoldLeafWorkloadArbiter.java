@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -499,10 +500,24 @@ public final class GoldLeafWorkloadArbiter {
     ) {
     }
 
+    private record CachedConfigPolicy(@Nullable GoldLeafConfig config, ArbiterPolicy policy) {}
+
+    private static final AtomicReference<@Nullable CachedConfigPolicy> CACHED_GLOBAL_POLICY = new AtomicReference<>();
+
     private static final GoldLeafWorkloadArbiter GLOBAL = new GoldLeafWorkloadArbiter(() -> {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
-        return ArbiterPolicy.fromGlobalConfig(cfg);
+        final CachedConfigPolicy cached = CACHED_GLOBAL_POLICY.get();
+        if (cached != null && cached.config() == cfg) {
+            return cached.policy();
+        }
+        final ArbiterPolicy rebuilt = ArbiterPolicy.fromGlobalConfig(cfg);
+        CACHED_GLOBAL_POLICY.compareAndSet(cached, new CachedConfigPolicy(cfg, rebuilt));
+        return rebuilt;
     });
+
+    public static void invalidateGlobalPolicyCache() {
+        CACHED_GLOBAL_POLICY.set(null);
+    }
 
     private final Supplier<ArbiterPolicy> policySupplier;
 

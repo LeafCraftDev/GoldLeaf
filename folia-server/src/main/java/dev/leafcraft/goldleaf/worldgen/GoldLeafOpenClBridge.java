@@ -88,6 +88,16 @@ public final class GoldLeafOpenClBridge {
         return initialize() > 0;
     }
 
+    /**
+     * Non-initializing availability query for background consumers (such as {@code .lca} autosave
+     * packing and pinned off-heap slabs). Returns {@code true} only if an explicitly enabled GPU
+     * feature has already initialized OpenCL and discovered at least one usable GPU device,
+     * avoiding eager {@code libOpenCL.so} driver RSS overhead on CPU-mode servers.
+     */
+    public static boolean isInitializedAndAvailable() {
+        return loadCompleted && nativeLoaded && initResult > 0;
+    }
+
     public static int deviceCount() {
         return isAvailable() ? nativeDeviceCount() : 0;
     }

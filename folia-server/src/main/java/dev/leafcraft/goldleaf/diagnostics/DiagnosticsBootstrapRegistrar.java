@@ -153,6 +153,7 @@ public final class DiagnosticsBootstrapRegistrar {
                     lcaNetEngine.close();
                 }
                 SyntheticPlayerService.global().shutdownAll();
+                dev.leafcraft.goldleaf.GoldLeafBootstrap.shutdown();
                 BootShutdownTelemetry.global().logShutdownSummaryAndAudit();
             }
 

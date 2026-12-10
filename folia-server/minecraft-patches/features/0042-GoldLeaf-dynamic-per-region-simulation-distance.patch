@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:17:00 -0600
+Subject: [PATCH] GoldLeaf: dynamic per-region simulation distance
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 00030b031260614f6ad269b9d9b9d43281da93c3..b02e49847d6d9abb2660a6e3083cab507e523722 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -314,6 +314,27 @@ public final class RegionizedPlayerChunkLoader {
+         > currentRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+         final dev.leafcraft.goldleaf.scheduler.RegionChunkPacer pacer =
+             currentRegion != null ? currentRegion.getData().getRegionChunkPacer() : null;
++        // GoldLeaf start - per-region dynamic simulation distance sample (goldleaf-ADR-038)
++        int dynamicSimCap = Integer.MAX_VALUE;
++        if (pacer != null && dev.leafcraft.goldleaf.config.GoldLeafConfig.get().threading.dynamicSimulationDistanceEnabled) {
++            final Runtime runtime = Runtime.getRuntime();
++            final long maxMem = runtime.maxMemory();
++            final double heapUsedRatio = maxMem > 0L
++                ? Math.max(0.0D, Math.min(1.0D, (double) (runtime.totalMemory() - runtime.freeMemory()) / (double) maxMem))
++                : 0.0D;
++            final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena arena =
++                dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
++            final long maxOffHeap = arena.effectiveMaxTotalOffHeapBytes();
++            final double slabUsedRatio = (maxOffHeap > 0L && maxOffHeap < Long.MAX_VALUE)
++                ? Math.max(0.0D, Math.min(1.0D, (double) arena.liveOffHeapBytes() / (double) maxOffHeap))
++                : 0.0D;
++            dynamicSimCap = pacer.sampleEffectiveSimulationDistance(this.getAPITickDistance(), heapUsedRatio, slabUsedRatio);
++            final long gameTime = this.world.getGameTime();
++            if ((gameTime & 31L) == 0L) {
++                pacer.farmPinEvaluator().pruneExpired(gameTime);
++            }
++        }
++        // GoldLeaf end - per-region dynamic simulation distance sample (goldleaf-ADR-038)
+ 
+         if (pacer == null || !pacer.isPacingActive()) {
+             for (final ServerPlayer player : localPlayers) {
+@@ -322,7 +343,7 @@ public final class RegionizedPlayerChunkLoader {
+                     // not our problem anymore
+                     continue;
+                 }
+-                loader.update(); // can't invoke plugin logic
++                loader.update(dynamicSimCap, pacer); // can't invoke plugin logic
+                 loader.updateQueues(currTime, Long.MAX_VALUE, Integer.MAX_VALUE);
+             }
+             return;
+@@ -342,7 +363,7 @@ public final class RegionizedPlayerChunkLoader {
+                 // not our problem anymore
+                 continue;
+             }
+-            loader.update(); // can't invoke plugin logic
++            loader.update(dynamicSimCap, pacer); // can't invoke plugin logic
+             if (loader.removed || loader.world != this.world) {
+                 continue;
+             }
+@@ -1283,6 +1304,10 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         void update() {
++            this.update(Integer.MAX_VALUE, null);
++        }
++
++        void update(final int dynamicSimCap, final dev.leafcraft.goldleaf.scheduler.@Nullable RegionChunkPacer pacer) {
+             TickThread.ensureTickThread(this.player, "Cannot update player asynchronously");
+             if (this.removed) {
+                 throw new IllegalStateException("Updating removed player chunk loader");
+@@ -1290,12 +1315,15 @@ public final class RegionizedPlayerChunkLoader {
+             final ViewDistances playerDistances = ((ChunkSystemServerPlayer)this.player).moonrise$getViewDistanceHolder().getViewDistances();
+             final ViewDistances worldDistances = ((ChunkSystemServerLevel)this.world).moonrise$getViewDistanceHolder().getViewDistances();
+ 
+-            final int tickViewDistance = getTickDistance(
++            final int configuredTickDistance = getTickDistance(
+                     playerDistances.tickViewDistance, worldDistances.tickViewDistance,
+                     playerDistances.loadViewDistance, worldDistances.loadViewDistance
+             );
+-            // load view cannot be less-than tick view + 1
+-            final int loadViewDistance = getLoadViewDistance(tickViewDistance, playerDistances.loadViewDistance, worldDistances.loadViewDistance);
++            final int tickViewDistance = (dynamicSimCap < configuredTickDistance)
++                ? Math.max(2, dynamicSimCap)
++                : configuredTickDistance;
++            // load view cannot be less-than configured tick view + 1 (send/load never shrink when dynamic sim shrinks)
++            final int loadViewDistance = getLoadViewDistance(configuredTickDistance, playerDistances.loadViewDistance, worldDistances.loadViewDistance);
+             // send view cannot be greater-than load view
+             final int clientViewDistance = getClientViewDistance(this.player);
+             final int sendViewDistance = getSendViewDistance(loadViewDistance, clientViewDistance, playerDistances.sendViewDistance, worldDistances.sendViewDistance);
+@@ -1325,7 +1353,9 @@ public final class RegionizedPlayerChunkLoader {
+ 
+                     // can we still generate chunks?
+                     && this.canGenerateChunks == canGenerateChunks;
+-            if (unchanged) {
++            final boolean periodicDynamicSimRefresh =
++                tickViewDistance < configuredTickDistance && (this.world.getGameTime() % 20L) == 0L;
++            if (unchanged && !periodicDynamicSimRefresh) {
+                 final boolean hasPendingWork = !this.loadQueue.isEmpty()
+                     || !this.loadingQueue.isEmpty()
+                     || !this.genQueue.isEmpty()
+@@ -1339,10 +1369,10 @@ public final class RegionizedPlayerChunkLoader {
+             // GoldLeaf end - ADR-020 velocity & facing-direction chunk prioritization
+ 
+             if (!unchanged) {
+-                // update distance maps
++                // update distance maps (tickMap tracks configuredTickDistance so disconnect/move cleanup always releases pinned tickets, S-002)
+                 this.broadcastMap.update(currentChunkX, currentChunkZ, sendViewDistance + 1);
+                 this.loadTicketCleanup.update(currentChunkX, currentChunkZ, loadViewDistance + 1);
+-                this.tickMap.update(currentChunkX, currentChunkZ, tickViewDistance);
++                this.tickMap.update(currentChunkX, currentChunkZ, configuredTickDistance);
+                 if (sendViewDistance > loadViewDistance || tickViewDistance > loadViewDistance) {
+                     throw new IllegalStateException();
+                 }
+@@ -1376,6 +1406,13 @@ public final class RegionizedPlayerChunkLoader {
+ 
+             // +1 since we need to load chunks +1 around the load view distance...
+             final long[] toIterate = ParallelSearchRadiusIteration.getEuclideanIteration(loadViewDistance + 1);
++            final boolean dynamicSimShrunk = tickViewDistance < configuredTickDistance && pacer != null;
++            final long dynamicSimGameTime = dynamicSimShrunk ? this.world.getGameTime() : 0L;
++            final double dynamicSimEwmaMspt = dynamicSimShrunk ? pacer.regionEwmaMsptMs() : 0.0D;
++            final double dynamicDirX = dynamicSimShrunk ? this.headingSnapshot.dirX() : 0.0D;
++            final double dynamicDirZ = dynamicSimShrunk ? this.headingSnapshot.dirZ() : 0.0D;
++            final boolean dynamicMovingFast = dynamicSimShrunk
++                && this.player.getDeltaMovement().horizontalDistanceSqr() >= 0.04D;
+             // the iteration order is by increasing manhattan distance - so, we do NOT need to
+             // sort anything in the queue!
+             for (final long deltaChunk : toIterate) {
+@@ -1426,7 +1463,18 @@ public final class RegionizedPlayerChunkLoader {
+                         if (sendChunk && !sentChunk) {
+                             this.sendQueue.enqueue(chunk);
+                         }
+-                        if (squareDistance <= tickViewDistance) {
++                        boolean wantTick = squareDistance <= tickViewDistance;
++                        if (!wantTick && dynamicSimShrunk && squareDistance <= configuredTickDistance) {
++                            wantTick = pacer.dynamicSimController().isWithinAsymmetricSimRing(
++                                dx, dz, tickViewDistance, configuredTickDistance, dynamicDirX, dynamicDirZ, dynamicMovingFast
++                            ) || pacer.farmPinEvaluator().shouldPinChunk(
++                                chunk,
++                                dynamicSimGameTime,
++                                ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ),
++                                dynamicSimEwmaMspt
++                            );
++                        }
++                        if (wantTick) {
+                             this.tickingQueue.enqueue(chunk);
+                         }
+                         break;
+@@ -1435,6 +1483,26 @@ public final class RegionizedPlayerChunkLoader {
+                         if (sendChunk && !sentChunk) {
+                             this.sendQueue.enqueue(chunk);
+                         }
++                        if (dynamicSimShrunk && squareDistance > tickViewDistance && squareDistance <= configuredTickDistance) {
++                            final boolean keepTick = pacer.dynamicSimController().isWithinAsymmetricSimRing(
++                                dx, dz, tickViewDistance, configuredTickDistance, dynamicDirX, dynamicDirZ, dynamicMovingFast
++                            ) || pacer.farmPinEvaluator().shouldPinChunk(
++                                chunk,
++                                dynamicSimGameTime,
++                                ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ),
++                                dynamicSimEwmaMspt
++                            );
++                            if (!keepTick && this.chunkTicketStage.replace(chunk, CHUNK_TICKET_STAGE_TICK, CHUNK_TICKET_STAGE_GENERATED)) {
++                                this.pushDelayedTicketOp(ChunkHolderManager.TicketOperation.addAndRemove(
++                                    chunk,
++                                    PLAYER_TICKET_DELAYED, TICK_TICKET_LEVEL, this.idBoxed,
++                                    PLAYER_TICKET, TICK_TICKET_LEVEL, this.idBoxed
++                                ));
++                                this.pushDelayedTicketOp(ChunkHolderManager.TicketOperation.addOp(
++                                    chunk, PLAYER_TICKET, GENERATED_TICKET_LEVEL, this.idBoxed
++                                ));
++                            }
++                        }
+                         break;
+                     }
+                     default: {

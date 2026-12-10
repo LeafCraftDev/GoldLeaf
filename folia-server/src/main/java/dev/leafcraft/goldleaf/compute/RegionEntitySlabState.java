@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ambient.Bat;
 import net.minecraft.world.entity.animal.golem.IronGolem;
 import net.minecraft.world.entity.animal.parrot.Parrot;
@@ -133,10 +134,11 @@ public final class RegionEntitySlabState implements AutoCloseable {
     }
 
     public static int computeFlags(final Entity entity, final float halfW, final float halfZ) {
+        int flags = (entity instanceof Mob) ? EntityComputeSlab.FLAG_DESPAWN_ELIGIBLE : 0;
         if (!entity.isPushable()) {
-            return 0;
+            return flags;
         }
-        int flags = EntityComputeSlab.FLAG_PUSHABLE;
+        flags |= EntityComputeSlab.FLAG_PUSHABLE;
         if (halfW > MAX_SAFE_HALF_EXTENT || halfZ > MAX_SAFE_HALF_EXTENT) {
             flags |= EntityComputeSlab.FLAG_OVERSIZED;
         } else if (isSimplePushableCandidate(entity)) {
@@ -222,20 +224,22 @@ public final class RegionEntitySlabState implements AutoCloseable {
         this.liveIn.set(FLOAT_LE, base + 16L, hy);
         this.liveIn.set(FLOAT_LE, base + 20L, hz);
 
-        final int oldFlags = this.liveIn.get(INT_LE, base + 28L);
-        if ((oldFlags & EntityComputeSlab.FLAG_PUSHABLE) != 0) {
-            final boolean wasOversized = (oldFlags & EntityComputeSlab.FLAG_OVERSIZED) != 0;
-            final boolean nowOversized = hw > MAX_SAFE_HALF_EXTENT || hz > MAX_SAFE_HALF_EXTENT;
-            if (wasOversized != nowOversized) {
-                int newFlags = oldFlags;
-                if (nowOversized) {
-                    newFlags = (newFlags | EntityComputeSlab.FLAG_OVERSIZED) & ~EntityComputeSlab.FLAG_SIMPLE_PUSHABLE;
-                    this.oversizedCount++;
-                } else {
-                    newFlags &= ~EntityComputeSlab.FLAG_OVERSIZED;
-                    this.oversizedCount = Math.max(0, this.oversizedCount - 1);
+        final boolean nowOversized = hw > MAX_SAFE_HALF_EXTENT || hz > MAX_SAFE_HALF_EXTENT;
+        if (nowOversized || this.oversizedCount > 0) {
+            final int oldFlags = this.liveIn.get(INT_LE, base + 28L);
+            if ((oldFlags & EntityComputeSlab.FLAG_PUSHABLE) != 0) {
+                final boolean wasOversized = (oldFlags & EntityComputeSlab.FLAG_OVERSIZED) != 0;
+                if (wasOversized != nowOversized) {
+                    int newFlags = oldFlags;
+                    if (nowOversized) {
+                        newFlags = (newFlags | EntityComputeSlab.FLAG_OVERSIZED) & ~EntityComputeSlab.FLAG_SIMPLE_PUSHABLE;
+                        this.oversizedCount++;
+                    } else {
+                        newFlags &= ~EntityComputeSlab.FLAG_OVERSIZED;
+                        this.oversizedCount = Math.max(0, this.oversizedCount - 1);
+                    }
+                    this.liveIn.set(INT_LE, base + 28L, newFlags);
                 }
-                this.liveIn.set(INT_LE, base + 28L, newFlags);
             }
         }
     }

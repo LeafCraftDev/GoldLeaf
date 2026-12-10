@@ -37,9 +37,13 @@ public final class NativeOffHeapAllocator {
     private static final AtomicLong LIVE_ALLOCATED_BYTES = new AtomicLong();
     private static final AtomicLong TOTAL_ALLOCATIONS = new AtomicLong();
     private static final AtomicLong TOTAL_FREES = new AtomicLong();
+    private static final AtomicLong FREED_BYTES_SINCE_TRIM = new AtomicLong();
+    private static final AtomicLong LAST_TRIM_NANOS = new AtomicLong(Long.MIN_VALUE);
+    private static final AtomicLong TOTAL_NATIVE_TRIMS = new AtomicLong();
 
     private static final MethodHandle CALLOC;
     private static final MethodHandle FREE;
+    private static final @Nullable MethodHandle MALLOC_TRIM;
 
     static {
         final Linker linker = Linker.nativeLinker();
@@ -56,6 +60,12 @@ public final class NativeOffHeapAllocator {
             freeSym,
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS)
         );
+        MALLOC_TRIM = stdlib.find("malloc_trim")
+            .map(sym -> linker.downcallHandle(
+                sym,
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG)
+            ))
+            .orElse(null);
     }
 
     private NativeOffHeapAllocator() {
@@ -74,6 +84,74 @@ public final class NativeOffHeapAllocator {
 
     public static long totalFrees() {
         return TOTAL_FREES.get();
+    }
+
+    /**
+     * Returns {@code true} when glibc {@code malloc_trim(0)} is available on the current OS.
+     */
+    public static boolean isNativeTrimSupported() {
+        return MALLOC_TRIM != null;
+    }
+
+    public static long totalNativeTrims() {
+        return TOTAL_NATIVE_TRIMS.get();
+    }
+
+    public static long freedBytesSinceLastTrim() {
+        return FREED_BYTES_SINCE_TRIM.get();
+    }
+
+    /**
+     * Requests the native allocator to return unused free-list pages to the OS ({@code S-002}).
+     * Call strictly off Folia region tick threads ({@code S-005}).
+     *
+     * @return {@code true} if {@code malloc_trim(0)} ran and reported pages released to the OS
+     */
+    public static boolean trimNativeHeapNow() {
+        if (MALLOC_TRIM == null) {
+            return false;
+        }
+        FREED_BYTES_SINCE_TRIM.set(0L);
+        LAST_TRIM_NANOS.set(System.nanoTime());
+        TOTAL_NATIVE_TRIMS.incrementAndGet();
+        return callMallocTrim(0L) != 0;
+    }
+
+    /**
+     * Lock-free rate-limited native heap trim triggered off-tick after freeing off-heap slabs or
+     * chunk light blocks ({@code S-002}, {@code S-005}).
+     *
+     * @return {@code true} when a trim ran (regardless of whether glibc reclaimed additional pages)
+     */
+    public static boolean maybeTrimNativeHeap(
+        final long minFreedBytes,
+        final long minIntervalNanos,
+        final long nowNanos
+    ) {
+        if (minFreedBytes < 0L) {
+            throw new IllegalArgumentException("minFreedBytes must be >= 0, got " + minFreedBytes);
+        }
+        if (minIntervalNanos < 0L) {
+            throw new IllegalArgumentException("minIntervalNanos must be >= 0, got " + minIntervalNanos);
+        }
+        if (MALLOC_TRIM == null) {
+            return false;
+        }
+        if (FREED_BYTES_SINCE_TRIM.get() < minFreedBytes) {
+            return false;
+        }
+        while (true) {
+            final long last = LAST_TRIM_NANOS.get();
+            if (last != Long.MIN_VALUE && (nowNanos - last) < minIntervalNanos) {
+                return false;
+            }
+            if (LAST_TRIM_NANOS.compareAndSet(last, nowNanos)) {
+                FREED_BYTES_SINCE_TRIM.set(0L);
+                TOTAL_NATIVE_TRIMS.incrementAndGet();
+                callMallocTrim(0L);
+                return true;
+            }
+        }
     }
 
     /**
@@ -176,6 +254,18 @@ public final class NativeOffHeapAllocator {
         }
     }
 
+    private static int callMallocTrim(final long padBytes) {
+        final MethodHandle handle = MALLOC_TRIM;
+        if (handle == null) {
+            return 0;
+        }
+        try {
+            return (int) handle.invokeExact(padBytes);
+        } catch (final Throwable t) {
+            throw new IllegalStateException("Native malloc_trim(" + padBytes + ") invocation failed", t);
+        }
+    }
+
     private static final class FreeAction implements Runnable {
         private final long rawAddress;
         private final long allocatedBytes;
@@ -192,6 +282,7 @@ public final class NativeOffHeapAllocator {
             if (this.freed.compareAndSet(false, true)) {
                 LIVE_ALLOCATED_BYTES.addAndGet(-this.allocatedBytes);
                 TOTAL_FREES.incrementAndGet();
+                FREED_BYTES_SINCE_TRIM.addAndGet(this.allocatedBytes);
                 callFree(this.rawAddress);
             }
         }
@@ -291,6 +382,7 @@ public final class NativeOffHeapAllocator {
             if (this.freed.compareAndSet(false, true)) {
                 LIVE_ALLOCATED_BYTES.addAndGet(-this.allocatedBytes);
                 TOTAL_FREES.incrementAndGet();
+                FREED_BYTES_SINCE_TRIM.addAndGet(this.allocatedBytes);
                 callFree(this.rawAddress);
             }
             if (this.cleanable != null) {

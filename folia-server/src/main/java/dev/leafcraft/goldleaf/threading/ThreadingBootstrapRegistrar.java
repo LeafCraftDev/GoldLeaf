@@ -1,11 +1,17 @@
 package dev.leafcraft.goldleaf.threading;
 
+import dev.leafcraft.goldleaf.compute.ParallelMobEngineCoordinator;
+import dev.leafcraft.goldleaf.compute.SectionVoxelTileArena;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.config.HardwareEnvelope;
 import dev.leafcraft.goldleaf.worldgen.WorldgenWorkerPacer;
 import io.papermc.paper.spi.PaperThreadingSpi;
+import io.papermc.paper.spi.PaperVoxelArenaSpi;
+import io.papermc.paper.spi.ParallelMobEngineSpi;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.TickRegions;
+import io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi;
+import io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi;
 import io.papermc.paper.threadedregions.spi.TickThreadScratchPool;
 import net.minecraft.server.level.ServerLevel;
 import org.jspecify.annotations.Nullable;
@@ -23,6 +29,59 @@ public final class ThreadingBootstrapRegistrar {
         if (config != null && config.threading != null) {
             TickThreadScratchPool.setEnabled(config.threading.scratchPoolEnabled);
             TickThreadScratchPool.setShrinkIntervalTicks(config.threading.scratchPoolShrinkIntervalTicks);
+            PaperThreadingSpi.setDeferUnloadedRegionizerStubsEnabled(config.threading.deferUnloadedRegionizerStubs);
+            final RegionReadFanOutSpi.Provider existingFanOut = RegionReadFanOutSpi.get();
+            if (existingFanOut instanceof RegionReadOnlyFanOut fanOut) {
+                fanOut.reconfigure(
+                    config.threading.intraRegionReadFanoutEnabled,
+                    config.threading.intraRegionReadFanoutEnterMspt,
+                    config.threading.intraRegionReadFanoutExitMspt,
+                    config.threading.intraRegionReadFanoutMaxWorkers
+                );
+            } else {
+                RegionReadFanOutSpi.register(new RegionReadOnlyFanOut(
+                    config.threading.intraRegionReadFanoutEnabled,
+                    config.threading.intraRegionReadFanoutEnterMspt,
+                    config.threading.intraRegionReadFanoutExitMspt,
+                    config.threading.intraRegionReadFanoutMaxWorkers
+                ));
+            }
+            if (config.threading.contextualRegionSplittingEnabled) {
+                final ContextualRegionSplitSpi.Provider existingSplit = ContextualRegionSplitSpi.get();
+                if (existingSplit instanceof GoldLeafContextualRegionSplitPolicy splitPolicy) {
+                    splitPolicy.reconfigure(
+                        true,
+                        config.threading.contextualRegionSplitEnterMspt,
+                        config.threading.contextualRegionSplitCooldownSeconds
+                    );
+                } else {
+                    ContextualRegionSplitSpi.register(new GoldLeafContextualRegionSplitPolicy(
+                        true,
+                        config.threading.contextualRegionSplitEnterMspt,
+                        config.threading.contextualRegionSplitCooldownSeconds
+                    ));
+                }
+            } else {
+                ContextualRegionSplitSpi.resetDefault();
+            }
+        }
+        if (config != null && config.entities != null) {
+            final SectionVoxelTileArena arena = SectionVoxelTileArena.global();
+            arena.reconfigure(config.entities.voxelArenaEnabled, config.entities.voxelArenaMaxMib);
+            PaperVoxelArenaSpi.register(arena);
+            final ParallelMobEngineCoordinator mobEngine = ParallelMobEngineCoordinator.global();
+            mobEngine.reconfigure(
+                config.entities.parallelMobEngineEnabled,
+                config.entities.parallelMobEngineEnterMspt,
+                config.entities.parallelMobEngineExitMspt,
+                config.entities.parallelMobEngineMinMobs,
+                config.entities.parallelMobEngineMaxWorkers
+            );
+            if (config.entities.parallelMobEngineEnabled) {
+                ParallelMobEngineSpi.register(mobEngine);
+            } else {
+                ParallelMobEngineSpi.resetDefault();
+            }
         }
         PaperThreadingSpi.register(new PaperThreadingSpi.Provider() {
             @Override

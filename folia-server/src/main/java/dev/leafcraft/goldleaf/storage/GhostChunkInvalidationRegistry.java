@@ -1,0 +1,246 @@
+package dev.leafcraft.goldleaf.storage;
+
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * Thread-safe, non-blocking cross-region registry tracking which viewers currently hold a chunk in
+ * ghost view-ring state and propagating chunk mutations across Folia regions without mutating any
+ * viewer's region-owned {@link GhostViewRingTracker} ({@code goldleaf-ADR-038}).
+ *
+ * <p>Region threads mutating a chunk invoke {@link #onChunkMutated(long)} via a lock-free fast path
+ * that returns immediately when zero viewers hold the chunk in ghost state ({@code S-005},
+ * {@code F-001}..{@code F-003}). Viewers consume invalidation flags synchronously on their own
+ * owning region tick thread during recall. Removing the last viewer for a chunk or unregistering a
+ * viewer removes empty entries completely so no per-chunk or per-viewer state leaks
+ * ({@code S-002}).</p>
+ *
+ * @governedBy goldleaf-ADR-038, goldleaf-ADR-036
+ * @trace S-002, S-004, S-005, F-001, F-002, F-003
+ */
+public final class GhostChunkInvalidationRegistry {
+
+    private static final GhostChunkInvalidationRegistry GLOBAL = new GhostChunkInvalidationRegistry();
+
+    private final ConcurrentHashMap<Long, ChunkGhostState> trackedChunks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Set<Long>> trackedViewers = new ConcurrentHashMap<>();
+    private final LongAdder totalMutationSignals = new LongAdder();
+    private final LongAdder totalInvalidations = new LongAdder();
+
+    private static final class ChunkGhostState {
+        final AtomicLong mutationEpoch = new AtomicLong();
+        final ConcurrentHashMap<Long, AtomicBoolean> viewers = new ConcurrentHashMap<>();
+    }
+
+    /**
+     * Returns the process-wide shared registry instance.
+     */
+    public static GhostChunkInvalidationRegistry global() {
+        return GLOBAL;
+    }
+
+    /**
+     * Creates an isolated registry instance (e.g., per-world or per-test).
+     */
+    public GhostChunkInvalidationRegistry() {
+    }
+
+    /**
+     * Registers {@code (viewerId, chunkKey)} as actively ghosted with a fresh valid digest flag.
+     * Re-registering an existing pair resets its invalidation flag to {@code false}.
+     */
+    public void registerGhost(final long viewerId, final long chunkKey) {
+        final Long viewerBox = Long.valueOf(viewerId);
+        final Long chunkBox = Long.valueOf(chunkKey);
+        // Lock hierarchy: trackedViewers -> trackedChunks (never reversed) to prevent deadlock and orphans.
+        this.trackedViewers.compute(viewerBox, (v, chunkSet) -> {
+            final Set<Long> targetSet = chunkSet != null ? chunkSet : ConcurrentHashMap.newKeySet();
+            targetSet.add(chunkBox);
+            this.trackedChunks.compute(chunkBox, (k, state) -> {
+                final ChunkGhostState target = state != null ? state : new ChunkGhostState();
+                target.viewers.put(viewerBox, new AtomicBoolean(false));
+                return target;
+            });
+            return targetSet;
+        });
+    }
+
+    /**
+     * Unregisters {@code (viewerId, chunkKey)} and removes empty chunk/viewer buckets immediately
+     * ({@code S-002}).
+     *
+     * @return {@code true} if the pair was registered; {@code false} otherwise
+     */
+    public boolean unregisterGhost(final long viewerId, final long chunkKey) {
+        final Long viewerBox = Long.valueOf(viewerId);
+        final Long chunkBox = Long.valueOf(chunkKey);
+        final boolean[] removed = new boolean[1];
+        this.trackedViewers.computeIfPresent(viewerBox, (v, chunkSet) -> {
+            if (chunkSet.remove(chunkBox)) {
+                removed[0] = true;
+                removeViewerFromChunk(viewerBox, chunkBox, null);
+            }
+            return chunkSet.isEmpty() ? null : chunkSet;
+        });
+        return removed[0];
+    }
+
+    /**
+     * Atomically unregisters {@code (viewerId, chunkKey)} and returns {@code true} if and only if
+     * the pair was registered and had been invalidated by {@link #onChunkMutated(long)}.
+     */
+    public boolean unregisterGhostAndPollInvalidated(final long viewerId, final long chunkKey) {
+        final Long viewerBox = Long.valueOf(viewerId);
+        final Long chunkBox = Long.valueOf(chunkKey);
+        final boolean[] wasInvalidated = new boolean[1];
+        this.trackedViewers.computeIfPresent(viewerBox, (v, chunkSet) -> {
+            if (chunkSet.remove(chunkBox)) {
+                removeViewerFromChunk(viewerBox, chunkBox, wasInvalidated);
+            }
+            return chunkSet.isEmpty() ? null : chunkSet;
+        });
+        return wasInvalidated[0];
+    }
+
+    /**
+     * Unregisters all ghosted chunks held by {@code viewerId} (e.g., on disconnect, dimension
+     * change, or halo transfer) and deletes every chunk entry whose last viewer was removed
+     * ({@code S-002}).
+     *
+     * @return number of chunk registrations removed for {@code viewerId}
+     */
+    public int unregisterViewer(final long viewerId) {
+        final Long viewerBox = Long.valueOf(viewerId);
+        final int[] removedCount = new int[1];
+        this.trackedViewers.computeIfPresent(viewerBox, (v, chunkSet) -> {
+            for (final Long chunkBox : chunkSet) {
+                removeViewerFromChunk(viewerBox, chunkBox, null);
+                removedCount[0]++;
+            }
+            chunkSet.clear();
+            return null;
+        });
+        return removedCount[0];
+    }
+
+    /**
+     * Notifies the registry that {@code chunkKey} was mutated (e.g., block edit, light change, or
+     * {@code LevelChunk#markUnsaved()}).
+     *
+     * <p>Lock-free O(1) fast path when zero viewers currently ghost {@code chunkKey}; never blocks
+     * any tick thread and never mutates any viewer's region-owned {@link GhostViewRingTracker}
+     * ({@code S-005}, {@code F-001}..{@code F-003}).</p>
+     *
+     * @return number of viewers whose ghost digest was newly marked stale by this mutation
+     */
+    public int onChunkMutated(final long chunkKey) {
+        if (this.trackedChunks.isEmpty()) {
+            return 0;
+        }
+        final ChunkGhostState state = this.trackedChunks.get(Long.valueOf(chunkKey));
+        if (state == null) {
+            return 0;
+        }
+        state.mutationEpoch.incrementAndGet();
+        int newlyInvalidated = 0;
+        for (final Map.Entry<Long, AtomicBoolean> entry : state.viewers.entrySet()) {
+            if (entry.getValue().compareAndSet(false, true)) {
+                newlyInvalidated++;
+            }
+        }
+        this.totalMutationSignals.increment();
+        if (newlyInvalidated > 0) {
+            this.totalInvalidations.add(newlyInvalidated);
+        }
+        return newlyInvalidated;
+    }
+
+    /**
+     * Returns {@code true} if {@code (viewerId, chunkKey)} is currently registered and marked
+     * invalidated by a cross-region mutation.
+     */
+    public boolean isInvalidated(final long viewerId, final long chunkKey) {
+        if (this.trackedChunks.isEmpty()) {
+            return false;
+        }
+        final ChunkGhostState state = this.trackedChunks.get(Long.valueOf(chunkKey));
+        if (state == null) {
+            return false;
+        }
+        final AtomicBoolean flag = state.viewers.get(Long.valueOf(viewerId));
+        return flag != null && flag.get();
+    }
+
+    /**
+     * Returns {@code true} if at least one viewer currently holds {@code chunkKey} in ghost state.
+     */
+    public boolean isChunkTracked(final long chunkKey) {
+        return !this.trackedChunks.isEmpty() && this.trackedChunks.containsKey(Long.valueOf(chunkKey));
+    }
+
+    /**
+     * Returns the number of viewers currently holding {@code chunkKey} in ghost state.
+     */
+    public int viewerCountForChunk(final long chunkKey) {
+        if (this.trackedChunks.isEmpty()) {
+            return 0;
+        }
+        final ChunkGhostState state = this.trackedChunks.get(Long.valueOf(chunkKey));
+        return state != null ? state.viewers.size() : 0;
+    }
+
+    /**
+     * Returns the number of distinct chunks currently tracked by at least one ghost viewer.
+     */
+    public int trackedChunkCount() {
+        return this.trackedChunks.size();
+    }
+
+    /**
+     * Returns the number of distinct viewers currently tracking at least one ghost chunk.
+     */
+    public int trackedViewerCount() {
+        return this.trackedViewers.size();
+    }
+
+    /**
+     * Returns the total number of {@link #onChunkMutated(long)} calls that hit an actively ghosted
+     * chunk.
+     */
+    public long totalMutationSignals() {
+        return this.totalMutationSignals.sum();
+    }
+
+    /**
+     * Returns the total number of viewer-chunk ghost entries marked stale across all mutations.
+     */
+    public long totalInvalidations() {
+        return this.totalInvalidations.sum();
+    }
+
+    /**
+     * Clears all viewer and chunk registrations (for world shutdown or test teardown).
+     */
+    public void clear() {
+        this.trackedViewers.clear();
+        this.trackedChunks.clear();
+    }
+
+    private void removeViewerFromChunk(
+        final Long viewerBox,
+        final Long chunkBox,
+        final boolean[] outWasInvalidated
+    ) {
+        this.trackedChunks.computeIfPresent(chunkBox, (k, state) -> {
+            final AtomicBoolean flag = state.viewers.remove(viewerBox);
+            if (outWasInvalidated != null && flag != null && flag.get()) {
+                outWasInvalidated[0] = true;
+            }
+            return state.viewers.isEmpty() ? null : state;
+        });
+    }
+}

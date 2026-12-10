@@ -1,11 +1,13 @@
 package dev.leafcraft.goldleaf.storage;
 
 import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
+import ca.spottedleaf.moonrise.common.util.TickThread;
 import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
 import ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser;
 import ca.spottedleaf.moonrise.spi.ChunkResidencySpi;
 import ca.spottedleaf.moonrise.spi.DirectSectionSerializationSpi;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.nativeaccel.LinuxPageCacheAdvisor;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardLeaseTable;
 import dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar;
@@ -48,6 +50,9 @@ import org.slf4j.LoggerFactory;
  * <p>Handles {@code region/}, {@code entities/}, and {@code poi/} folders transparently by
  * inferring the {@code storageKind} from the target directory path, with zero references to
  * {@code ServerLevel} or tick-thread state ({@code DSN-3}, {@code S-005}).</p>
+ *
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-030, goldleaf-ADR-038, goldleaf-ADR-040, anvil-api-ADR-007
+ * @trace S-002, S-004, S-005
  */
 public final class LcaRegionStorageProvider implements RegionStorageProvider {
 
@@ -68,7 +73,36 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     private final Object prioritizedDictSyncLock = new Object();
     private final AtomicInteger lastBoundPrioritizedDictVersion = new AtomicInteger(-1);
     private final Set<Long> subscribedRemoteRegions = ConcurrentHashMap.newKeySet();
+    private final Set<Path> pendingPageCacheEvictions = ConcurrentHashMap.newKeySet();
+    private final LinuxPageCacheAdvisor pageCacheAdvisor = new LinuxPageCacheAdvisor(LcaRegionStorageProvider::pageCacheAdvisorConfig);
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static LinuxPageCacheAdvisor.Config pageCacheAdvisorConfig() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.nativeAccel == null) {
+            return LinuxPageCacheAdvisor.Config.defaults();
+        }
+        return new LinuxPageCacheAdvisor.Config(
+            cfg.nativeAccel.pageCacheAdvisorEnabled,
+            cfg.nativeAccel.pageCacheAdvisorAutoDetectCgroupV2,
+            Math.max(0L, cfg.nativeAccel.pageCacheAdvisorMinFileBytes)
+        );
+    }
+
+    public LinuxPageCacheAdvisor pageCacheAdvisor() {
+        return this.pageCacheAdvisor;
+    }
+
+    /**
+     * Advises the Linux kernel to drop OS page-cache pages for the region file containing
+     * {@code (chunkX, chunkZ)} when invoked off tick threads ({@code S-005}, {@code goldleaf-ADR-038}).
+     */
+    public boolean adviseRegionPageCacheOffThread(final int chunkX, final int chunkZ) {
+        if (TickThread.isTickThread() || !this.pageCacheAdvisor.isActive()) {
+            return false;
+        }
+        return this.pageCacheAdvisor.adviseEvictedRegion(regionFilePath(chunkX, chunkZ));
+    }
 
     public LcaRegionStorageProvider(final Path folder, final LcaRegionFileStorage storage) {
         this(folder, storage, inferWorldId(folder), LcaRegionFileStorage.inferStorageKindFromPath(folder) == 0);
@@ -293,6 +327,50 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
 
     public LcaRegionFileStorage delegate() {
         return this.storage;
+    }
+
+    /**
+     * Strictly non-blocking in-memory chunk presence check safe for Folia region tick threads
+     * ({@code goldleaf-ADR-040}, {@code S-005}).
+     */
+    public LcaRegionFileStorage.PresenceState tryCheckPresenceNonBlocking(final int chunkX, final int chunkZ) {
+        if (this.closed.get() || !this.isRegionVoxelStorage) {
+            return LcaRegionFileStorage.PresenceState.ABSENT;
+        }
+        return this.storage.tryCheckPresenceNonBlocking(chunkX, chunkZ);
+    }
+
+    /**
+     * Bound off-heap {@code .lca} view paired with decoded metadata for zero-hydration visual
+     * streaming ({@code goldleaf-ADR-040}). Must be called strictly on off-tick I/O workers
+     * ({@code S-005}).
+     */
+    public record VisualStreamReadPayload(
+        LcaRegionReader.DirectOffHeapChunkView view,
+        LcaDecodedChunkMeta meta
+    ) {
+    }
+
+    public @Nullable VisualStreamReadPayload readDirectOffHeapForVisualStream(
+        final int chunkX,
+        final int chunkZ
+    ) throws IOException {
+        if (this.closed.get() || !this.isRegionVoxelStorage) {
+            return null;
+        }
+        final LcaRegionReader.DirectOffHeapChunkView raw = this.storage.readDirectOffHeapChunkView(
+            chunkX,
+            chunkZ,
+            LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+        );
+        if (raw == null) {
+            return null;
+        }
+        final LcaRegionReader.DirectOffHeapChunkView bound = raw.bind();
+        if (bound == null || bound.directMeta() == null) {
+            return null;
+        }
+        return new VisualStreamReadPayload(bound, bound.directMeta());
     }
 
     @Override
@@ -877,6 +955,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                 } else {
                     installColdFrameIfResidencyActive(chunkX, chunkZ);
                 }
+                trackWrittenRegionForPageCacheEviction(chunkX, chunkZ);
             } catch (final Throwable t) {
                 freshPayload.releaseResources();
                 throw t;
@@ -891,6 +970,15 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
         notifyDirtyRegionForColdSync(chunkX, chunkZ);
         installOrEvictColdFrameForStatus(chunkX, chunkZ, compound);
+        trackWrittenRegionForPageCacheEviction(chunkX, chunkZ);
+    }
+
+    private void trackWrittenRegionForPageCacheEviction(final int chunkX, final int chunkZ) {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg != null && cfg.nativeAccel != null && cfg.nativeAccel.pageCacheAdvisorEnabled
+            && this.pendingPageCacheEvictions.size() < 256) {
+            this.pendingPageCacheEvictions.add(regionFilePath(chunkX, chunkZ));
+        }
     }
 
     private void syncPrioritizedDictionaryIfNeeded() {
@@ -959,6 +1047,14 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     @Override
     public void flush() throws IOException {
         this.storage.flush();
+        if (!this.pendingPageCacheEvictions.isEmpty() && !TickThread.isTickThread() && this.pageCacheAdvisor.isActive()) {
+            final java.util.Iterator<Path> it = this.pendingPageCacheEvictions.iterator();
+            while (it.hasNext()) {
+                final Path regionPath = it.next();
+                it.remove();
+                this.pageCacheAdvisor.adviseEvictedRegion(regionPath);
+            }
+        }
     }
 
     @Override

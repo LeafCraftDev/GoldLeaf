@@ -97,6 +97,19 @@ GL_EXPORT int32_t gl_lca_encode_flat_bitpack(
     uint64_t* out_octree_mask64
 );
 
+GL_EXPORT int32_t gl_lca_pack_ordinals_flat_bitpack(
+    const int32_t* yzx_ordinals,
+    int32_t len,
+    int32_t flat_bits,
+    int32_t pal_len,
+    const int32_t* yzx_to_octant6,
+    int32_t yzx_lut_len,
+    uint8_t* out_buf,
+    int32_t out_offset,
+    int32_t out_buf_len,
+    uint64_t* out_octree_mask64
+);
+
 GL_EXPORT int32_t gl_lca_unpack_flat_ordinals(
     const uint8_t* flat_payload,
     int32_t payload_len,
@@ -147,19 +160,106 @@ GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
 
 /* Persistent 4096B/64B DMA EntityComputeSlab fused K1+K2+K3 kernel (goldleaf-ADR-027/028). */
 #define GL_ENTITY_SLAB_CELL_BUCKETS 4096
+#define GL_ENTITY_SLAB_MAX_CELL_BUCKETS 32768
 #define GL_ENTITY_SLAB_MAX_ARCHETYPES 64
 #define GL_ENTITY_SLAB_MAX_BEHAVIORS 64
 #define GL_ENTITY_SLAB_MAX_PLAYERS 128
 
-#define GL_ENTITY_FLAG_PUSHABLE        1u
-#define GL_ENTITY_FLAG_SIMPLE_PUSHABLE 2u
-#define GL_ENTITY_FLAG_OVERSIZED       4u
-#define GL_ENTITY_FLAG_HAS_BRAIN       8u
+#define GL_ENTITY_FLAG_PUSHABLE         1u
+#define GL_ENTITY_FLAG_SIMPLE_PUSHABLE  2u
+#define GL_ENTITY_FLAG_OVERSIZED        4u
+#define GL_ENTITY_FLAG_HAS_BRAIN        8u
+#define GL_ENTITY_FLAG_DESPAWN_ELIGIBLE 16u
 
 #define GL_ENTITY_MODE_K1 1
 #define GL_ENTITY_MODE_K2 2
 #define GL_ENTITY_MODE_K3 4
 #define GL_ENTITY_MODE_REGION_HAS_OVERSIZED 8
+#define GL_ENTITY_MODE_K3_FILTER_MOBS 16
+#define GL_ENTITY_MODE_K5_VOXEL 32
+
+/* Persistent off-heap 2 KiB per-section voxel tile flags (goldleaf-ADR-039 Pillar 4). */
+#define GL_VOXEL_SOLID_FULL      0x1u
+#define GL_VOXEL_FLUID           0x2u
+#define GL_VOXEL_HAZARD_SPECIAL  0x4u
+#define GL_VOXEL_NON_EMPTY_COL   0x8u
+
+#define GL_TILE_SUMMARY_ALL_AIR     0x1u
+#define GL_TILE_SUMMARY_HAS_FLUID   0x2u
+#define GL_TILE_SUMMARY_HAS_SPECIAL 0x4u
+
+#define GL_K5_OUT_FLUID_FREE     0x1u
+#define GL_K5_OUT_COLLISION_FREE 0x2u
+#define GL_K5_OUT_SPECIAL_FREE   0x4u
+
+#define GL_ASTAR_OK               0
+#define GL_ASTAR_NO_PATH          1
+#define GL_ASTAR_FALLBACK_SPECIAL 2
+#define GL_ASTAR_FALLBACK_BOUNDS  3
+
+#define GL_TILE_MODE_EMPTY             0u
+#define GL_TILE_MODE_NIBBLE_2KIB       1u
+#define GL_TILE_MODE_LIVE_FLAT_BITPACK 2u
+#define GL_TILE_MODE_UNIFORM           3u
+
+typedef struct {
+    const uint8_t*  payload_ptr;      /* ActiveSlab FLAT_BITPACK slice (pinned via tryPinForGatherWrite) */
+    const uint8_t*  palette_flags;    /* 256 B LUT: palette ordinal -> 4-bit GL_VOXEL_* flags */
+    const uint32_t* dirty_entries;    /* Optional off-heap dirty overrides: pos12 | (flags4 << 12) */
+    uint16_t        dirty_count;      /* 0 when clean */
+    uint16_t        pal_len;          /* palette length (<= 256) */
+    uint8_t         flat_bits;        /* 1, 2, 4, or 8 */
+    uint8_t         mode;             /* GL_TILE_MODE_* */
+    uint8_t         summary_mask;     /* GL_TILE_SUMMARY_* (or uniform 4-bit flag in UNIFORM mode) */
+    uint8_t         reserved;
+} GlLiveSectionDesc;
+
+typedef struct {
+    int32_t origin_sec_x;
+    int32_t origin_sec_y;
+    int32_t origin_sec_z;
+    int32_t dim_x;
+    int32_t dim_y;
+    int32_t dim_z;
+    const uint8_t* const* tile_ptrs;
+    const uint8_t* tile_summary_masks;
+    const GlLiveSectionDesc* live_descs; /* Optional per-section live descriptors (NULL when unused) */
+} GlVoxelGridView;
+
+GL_EXPORT int32_t gl_voxel_astar_walk(
+    const GlVoxelGridView* grid,
+    int32_t start_x, int32_t start_y, int32_t start_z,
+    int32_t goal_x, int32_t goal_y, int32_t goal_z,
+    float mob_width, float mob_height, int32_t max_fall,
+    int32_t max_nodes, int32_t reach_dist,
+    int32_t* out_xyz, int32_t max_out_nodes, int32_t* out_len
+);
+
+GL_EXPORT int32_t gl_entity_slab_build_cells(
+    const uint8_t* in_buf,
+    int32_t cap,
+    int32_t n_entities,
+    int32_t mode_flags,
+    int32_t* out_cell_head,
+    int32_t* out_cell_next,
+    int32_t* out_bucket_mask
+);
+
+GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3_range(
+    const uint8_t* in_buf,
+    uint8_t* out_buf,
+    int32_t cap,
+    int32_t n_entities,
+    int32_t start_idx,
+    int32_t end_idx,
+    int32_t n_players,
+    int32_t n_archetypes,
+    int32_t mode_flags,
+    const int32_t* ext_cell_head,
+    const int32_t* ext_cell_next,
+    uint32_t ext_bucket_mask,
+    const GlVoxelGridView* opt_voxel_grid
+);
 
 GL_EXPORT int32_t gl_entity_slab_eval_k1k2k3(
     const uint8_t* in_buf,
@@ -202,6 +302,81 @@ GL_EXPORT int32_t gl_entity_tracker_eval_batch(
     const uint8_t* in_records64,
     uint8_t* out_flags,
     int32_t count
+);
+
+/* Track 3: Region-wide open-addressed GlSparseVoxelGrid & Parallel Mob Engine ABI (goldleaf-ADR-041). */
+#define GL_SPARSE_KEY_EMPTY         INT64_MIN
+
+#define GL_MOB_FLAG_HOSTILE         (1u << 0)
+#define GL_MOB_FLAG_ON_GROUND       (1u << 1)
+#define GL_MOB_FLAG_SUN_SENSITIVE   (1u << 2)
+#define GL_MOB_FLAG_HAS_GOAL_POS    (1u << 3)
+
+#define GL_MOB_OUT_COMMIT_OK        (1u << 0)
+#define GL_MOB_OUT_DEFER_TO_SERIAL  (1u << 1)
+#define GL_MOB_OUT_ON_GROUND        (1u << 2)
+#define GL_MOB_OUT_ACQUIRED_TARGET  (1u << 3)
+#define GL_MOB_OUT_CROSSED_CHUNK    (1u << 4)
+#define GL_MOB_OUT_GOAL_UPDATED     (1u << 5)
+
+#define GL_PLAYER_FLAG_TARGETABLE   (1u << 0)
+
+typedef struct {
+    const int64_t*           keys;        /* packed (secX, secY, secZ), GL_SPARSE_KEY_EMPTY = empty */
+    const GlLiveSectionDesc* descs;       /* parallel descriptors (LIVE_FLAT_BITPACK / UNIFORM / NIBBLE_2KIB) */
+    uint32_t                 table_mask;  /* power-of-2 table size - 1 */
+    uint32_t                 reserved;
+} GlSparseVoxelGrid;
+
+typedef struct {
+    double   x, y, z;                     /* 24 B */
+    float    vx, vy, vz;                  /* 12 B */
+    float    y_rot, x_rot, width, height; /* 16 B */
+    float    move_speed, follow_range;    /*  8 B */
+    float    goal_x, goal_y, goal_z;      /* 12 B */
+    int32_t  entity_id;                   /*  4 B */
+    int32_t  no_action_time;              /*  4 B */
+    int32_t  wander_cooldown;             /*  4 B */
+    uint32_t flags;                       /*  4 B */
+    uint32_t rng_seed;                    /*  4 B */
+    uint32_t reserved;                    /*  4 B -> total 96 B */
+} GlParallelMobIn96;
+
+typedef struct {
+    double   out_x, out_y, out_z;                 /* 24 B */
+    float    out_vx, out_vy, out_vz;              /* 12 B */
+    float    out_y_rot, out_x_rot;                /*  8 B */
+    float    out_goal_x, out_goal_y, out_goal_z;  /* 12 B */
+    int32_t  out_wander_cooldown;                 /*  4 B */
+    int32_t  out_target_player_idx;               /*  4 B */
+    uint32_t out_status_flags;                    /*  4 B */
+    uint32_t out_rng_seed;                        /*  4 B */
+    uint64_t reserved;                            /*  8 B -> total 80 B */
+} GlParallelMobOut80;
+
+typedef struct {
+    double   x, y, z;                     /* 24 B */
+    uint32_t flags;                       /*  4 B (bit 0 = targetable survival/adventure) */
+    uint32_t reserved;                    /*  4 B -> total 32 B */
+} GlParallelPlayer32;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(GlParallelMobIn96) == 96, "GlParallelMobIn96 must be 96 bytes");
+_Static_assert(sizeof(GlParallelMobOut80) == 80, "GlParallelMobOut80 must be 80 bytes");
+_Static_assert(sizeof(GlParallelPlayer32) == 32, "GlParallelPlayer32 must be 32 bytes");
+#endif
+
+GL_EXPORT int32_t gl_parallel_mob_step_range(
+    const GlParallelMobIn96* in_mobs,
+    GlParallelMobOut80* out_mobs,
+    int32_t start_idx,
+    int32_t end_idx,
+    const GlParallelPlayer32* players,
+    int32_t n_players,
+    const GlSparseVoxelGrid* sparse_grid,
+    int32_t world_min_y,
+    int32_t world_max_y,
+    int32_t daytime_sun_flag
 );
 
 /* Internal scalar / AVX2 implementations wired by goldleaf_native_core.c. */

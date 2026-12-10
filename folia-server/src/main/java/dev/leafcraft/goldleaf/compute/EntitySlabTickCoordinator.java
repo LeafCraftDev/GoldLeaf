@@ -38,6 +38,7 @@ public final class EntitySlabTickCoordinator {
 
     private static final ConcurrentHashMap<Thread, RegionSlabContext> ALL_CONTEXTS = new ConcurrentHashMap<>();
     private static final AtomicBoolean SHUTDOWN_HOOK_REGISTERED = new AtomicBoolean(false);
+    private static final AtomicBoolean EVER_ACTIVATED = new AtomicBoolean(false);
     private static final ThreadLocal<RegionSlabContext> THREAD_CONTEXT = ThreadLocal.withInitial(() -> {
         final RegionSlabContext ctx = new RegionSlabContext();
         ALL_CONTEXTS.put(Thread.currentThread(), ctx);
@@ -84,8 +85,52 @@ public final class EntitySlabTickCoordinator {
         int overflowMaxTickInterval = 8;
         @Nullable List<ServerPlayer> activePlayers;
         final GoldLeafWorkloadArbiter.@Nullable Lease[] bufferLeases = new GoldLeafWorkloadArbiter.Lease[2];
+        // Strictly thread-confined (ThreadLocal) per-tick counters flushed once per tick to static AtomicLongs (DSN-1).
+        long tickK2PushChecks;
+        long tickK2PushSkips;
+        long tickK2GpuPushApplied;
+        long tickK3aDespawnSkips;
+        long tickOverflowAiChecks;
+        long tickOverflowAiSkips;
+        long tickOverflowFarmExempts;
+        long tickOverflowK3aHits;
 
         RegionSlabContext() {
+        }
+
+        void flushTickCounters() {
+            if (this.tickK2PushChecks != 0L) {
+                TOTAL_K2_PUSH_CHECKS.addAndGet(this.tickK2PushChecks);
+                this.tickK2PushChecks = 0L;
+            }
+            if (this.tickK2PushSkips != 0L) {
+                TOTAL_K2_PUSH_SKIPS.addAndGet(this.tickK2PushSkips);
+                this.tickK2PushSkips = 0L;
+            }
+            if (this.tickK2GpuPushApplied != 0L) {
+                TOTAL_K2_GPU_PUSH_APPLIED.addAndGet(this.tickK2GpuPushApplied);
+                this.tickK2GpuPushApplied = 0L;
+            }
+            if (this.tickK3aDespawnSkips != 0L) {
+                TOTAL_K3A_DESPAWN_SKIPS.addAndGet(this.tickK3aDespawnSkips);
+                this.tickK3aDespawnSkips = 0L;
+            }
+            if (this.tickOverflowAiChecks != 0L) {
+                TOTAL_OVERFLOW_AI_CHECKS.addAndGet(this.tickOverflowAiChecks);
+                this.tickOverflowAiChecks = 0L;
+            }
+            if (this.tickOverflowAiSkips != 0L) {
+                TOTAL_OVERFLOW_AI_SKIPS.addAndGet(this.tickOverflowAiSkips);
+                this.tickOverflowAiSkips = 0L;
+            }
+            if (this.tickOverflowFarmExempts != 0L) {
+                TOTAL_OVERFLOW_FARM_EXEMPTS.addAndGet(this.tickOverflowFarmExempts);
+                this.tickOverflowFarmExempts = 0L;
+            }
+            if (this.tickOverflowK3aHits != 0L) {
+                TOTAL_OVERFLOW_K3A_HITS.addAndGet(this.tickOverflowK3aHits);
+                this.tickOverflowK3aHits = 0L;
+            }
         }
 
         void releaseLease(final int bufIdx) {
@@ -172,9 +217,18 @@ public final class EntitySlabTickCoordinator {
         }
         ALL_CONTEXTS.clear();
         THREAD_CONTEXT.remove();
+        EVER_ACTIVATED.set(false);
         RegionEntitySlabState.shutdownAll();
         RegionEntityTrackerSlab.shutdownAll();
         K4PathPlanner.shutdownAll();
+    }
+
+    static int activeContextCountForTest() {
+        return ALL_CONTEXTS.size();
+    }
+
+    static boolean isEverActivatedForTest() {
+        return EVER_ACTIVATED.get();
     }
 
     public static long totalGpuDispatches() {
@@ -200,6 +254,9 @@ public final class EntitySlabTickCoordinator {
      * non-blocking async GPU dispatch (or Tier-1 C11 CPU fallback).
      */
     public static boolean isRegionK4OverflowActive() {
+        if (!EVER_ACTIVATED.get()) {
+            return false;
+        }
         return THREAD_CONTEXT.get().k4OverflowActive;
     }
 
@@ -214,6 +271,7 @@ public final class EntitySlabTickCoordinator {
         if (!slabEnabled && !overflowEnabled && !k4Enabled) {
             return;
         }
+        EVER_ACTIVATED.compareAndSet(false, true);
         final RegionSlabContext ctx = THREAD_CONTEXT.get();
         ctx.resultsReady = false;
         ctx.activeBuf = -1;
@@ -320,7 +378,7 @@ public final class EntitySlabTickCoordinator {
         final boolean onlyPlayersCollide = level.paperConfig().collisions.onlyPlayersCollide;
         ctx.canUseGpuPush = !hasCollideEventListeners && !onlyPlayersCollide;
 
-        int baseMode = EntityComputeSlab.MODE_K3;
+        int baseMode = EntityComputeSlab.MODE_K3 | EntityComputeSlab.MODE_K3_FILTER_MOBS;
         if (ctx.canUseGpuPush) {
             baseMode |= EntityComputeSlab.MODE_K2;
         }
@@ -370,14 +428,29 @@ public final class EntitySlabTickCoordinator {
                 allowGpu, slab.isGpuBacked());
         }
 
-        // Tier-1 C11 native / Java fallback on the exact same 4096B slab
-        if (slab.evalCpu(buf, nEntities, nPlayers, 0, modeFlags)) {
-            ctx.activeBuf = buf;
-            ctx.resultsReady = true;
-            TOTAL_CPU_DISPATCHES.incrementAndGet();
-        } else {
-            slab.releaseBufferToIdle(buf);
-            ctx.activeSlabState = null;
+        // Tier-1 C11 native / Java fallback on the exact same 4096B slab (with optional RAII-pinned live K5 voxel pre-pass)
+        final SectionVoxelTileArena voxelArena = SectionVoxelTileArena.global();
+        final boolean tryK5 = voxelArena.isEnabled() && nPlayers > 0 && !localPlayers.isEmpty();
+        try (SectionVoxelTileArena.LiveGridPinScope k5PinScope = tryK5
+            ? voxelArena.openCenteredK5Grid(
+                level,
+                localPlayers.get(0).getBlockX() >> 4,
+                localPlayers.get(0).getBlockY() >> 4,
+                localPlayers.get(0).getBlockZ() >> 4
+            )
+            : null) {
+            final java.lang.foreign.MemorySegment optVoxelGrid = k5PinScope != null ? k5PinScope.gridView() : null;
+            final int cpuModeFlags = optVoxelGrid != null
+                ? EntityComputeSlab.packModeFlags(baseMode | EntityComputeSlab.MODE_K5_VOXEL, maxCollisions)
+                : modeFlags;
+            if (slab.evalCpu(buf, nEntities, nPlayers, 0, cpuModeFlags, optVoxelGrid, true)) {
+                ctx.activeBuf = buf;
+                ctx.resultsReady = true;
+                TOTAL_CPU_DISPATCHES.incrementAndGet();
+            } else {
+                slab.releaseBufferToIdle(buf);
+                ctx.activeSlabState = null;
+            }
         }
     }
 
@@ -385,6 +458,9 @@ public final class EntitySlabTickCoordinator {
      * Non-blocking poll right before {@code forEachTickingEntity} ({@code S-005}).
      */
     public static void pollBeforeEntityTick(final ServerLevel level) {
+        if (!EVER_ACTIVATED.get()) {
+            return;
+        }
         final RegionSlabContext ctx = THREAD_CONTEXT.get();
         if (ctx.activeBuf < 0 || ctx.slab == null || ctx.resultsReady) {
             return;
@@ -407,7 +483,11 @@ public final class EntitySlabTickCoordinator {
      * Called in {@code finally} after {@code forEachTickingEntity} to release the consumed buffer.
      */
     public static void endEntityTick(final ServerLevel level) {
+        if (!EVER_ACTIVATED.get()) {
+            return;
+        }
         final RegionSlabContext ctx = THREAD_CONTEXT.get();
+        ctx.flushTickCounters();
         if (ctx.activeBuf >= 0 && ctx.slab != null && ctx.resultsReady) {
             ctx.releaseLease(ctx.activeBuf);
             ctx.slab.releaseBufferToIdle(ctx.activeBuf);
@@ -432,6 +512,9 @@ public final class EntitySlabTickCoordinator {
         final int maxCramming,
         final net.minecraft.world.scores.@Nullable Team team
     ) {
+        if (!EVER_ACTIVATED.get()) {
+            return false;
+        }
         final RegionSlabContext ctx = THREAD_CONTEXT.get();
         final RegionEntitySlabState slabState = ctx.activeSlabState;
         if (!ctx.resultsReady || !ctx.canUseGpuPush || ctx.activeBuf < 0 || ctx.slab == null
@@ -442,33 +525,44 @@ public final class EntitySlabTickCoordinator {
         if (slot < 0 || slot >= ctx.entityCount) {
             return false;
         }
-        TOTAL_K2_PUSH_CHECKS.incrementAndGet();
-
-        // Fast O(1) eligibility check reusing caller's already-verified isPushable() and team.
-        final boolean simpleNow = team == null
-            && !(entity instanceof net.minecraft.world.entity.player.Player)
-            && !entity.isVehicle()
-            && !entity.isPassenger()
-            && !entity.noPhysics
-            && !entity.isSleeping()
-            && entity.collides
-            && entity.collidableExemptions.isEmpty()
-            && RegionEntitySlabState.isStandardPushEntityType(entity);
-        if (!simpleNow) {
-            final int liveFlags = slabState.readLiveFlags(slot);
-            if ((liveFlags & EntityComputeSlab.FLAG_SIMPLE_PUSHABLE) != 0) {
-                slabState.updateLiveFlags(slot, liveFlags & ~EntityComputeSlab.FLAG_SIMPLE_PUSHABLE);
-            }
-            return false;
-        }
+        ctx.tickK2PushChecks++;
 
         final int cramCount = ctx.slab.readOutCramCount(ctx.activeBuf, slot);
         if (cramCount < 0) {
             // Self-heal if entity became simple-pushable since last tick (e.g. stopped climbing/sleeping).
+            if (team == null
+                && !(entity instanceof net.minecraft.world.entity.player.Player)
+                && !entity.isVehicle()
+                && !entity.isPassenger()
+                && !entity.noPhysics
+                && !entity.isSleeping()
+                && entity.collides
+                && entity.collidableExemptions.isEmpty()
+                && RegionEntitySlabState.isStandardPushEntityType(entity)) {
+                final int liveFlags = slabState.readLiveFlags(slot);
+                if ((liveFlags & EntityComputeSlab.FLAG_OVERSIZED) == 0
+                    && (liveFlags & EntityComputeSlab.FLAG_SIMPLE_PUSHABLE) == 0) {
+                    slabState.updateLiveFlags(
+                        slot,
+                        liveFlags | EntityComputeSlab.FLAG_PUSHABLE | EntityComputeSlab.FLAG_SIMPLE_PUSHABLE
+                    );
+                }
+            }
+            return false;
+        }
+
+        // cramCount >= 0 guarantees FLAG_SIMPLE_PUSHABLE was set at tick start (so !Player && isStandardPushEntityType);
+        // verify only cheap mutable state to detect mid-tick vehicle/sleeping/team/collision changes.
+        if (team != null
+            || entity.isVehicle()
+            || entity.isPassenger()
+            || entity.noPhysics
+            || entity.isSleeping()
+            || !entity.collides
+            || !entity.collidableExemptions.isEmpty()) {
             final int liveFlags = slabState.readLiveFlags(slot);
-            if ((liveFlags & EntityComputeSlab.FLAG_OVERSIZED) == 0
-                && (liveFlags & EntityComputeSlab.FLAG_SIMPLE_PUSHABLE) == 0) {
-                slabState.updateLiveFlags(slot, EntityComputeSlab.FLAG_PUSHABLE | EntityComputeSlab.FLAG_SIMPLE_PUSHABLE);
+            if ((liveFlags & EntityComputeSlab.FLAG_SIMPLE_PUSHABLE) != 0) {
+                slabState.updateLiveFlags(slot, liveFlags & ~EntityComputeSlab.FLAG_SIMPLE_PUSHABLE);
             }
             return false;
         }
@@ -482,7 +576,7 @@ public final class EntitySlabTickCoordinator {
         }
 
         if (cramCount == 0) {
-            TOTAL_K2_PUSH_SKIPS.incrementAndGet();
+            ctx.tickK2PushSkips++;
             return true;
         }
 
@@ -504,7 +598,7 @@ public final class EntitySlabTickCoordinator {
                 entity.needsSync = true;
             }
         }
-        TOTAL_K2_GPU_PUSH_APPLIED.incrementAndGet();
+        ctx.tickK2GpuPushApplied++;
         return true;
     }
 
@@ -513,12 +607,60 @@ public final class EntitySlabTickCoordinator {
      * or {@code -1.0f} when unavailable (caller falls back to vanilla {@code getNearestPlayer}).
      */
     public static float lookupNearestPlayerDist2(final Entity entity) {
-        final RegionSlabContext ctx = THREAD_CONTEXT.get();
-        final float d2 = lookupNearestPlayerDist2Internal(ctx, entity);
-        if (d2 >= 0.0F && d2 < 900.0F) {
-            TOTAL_K3A_DESPAWN_SKIPS.incrementAndGet();
+        if (!EVER_ACTIVATED.get()) {
+            return -1.0f;
         }
-        return d2;
+        return lookupNearestPlayerDist2Internal(THREAD_CONTEXT.get(), entity);
+    }
+
+    public static final int K3A_DESPAWN_FALLBACK = 0;
+    public static final int K3A_DESPAWN_INSIDE_SOFT = 1;
+    public static final int K3A_DESPAWN_SOFT_ANNULUS = 2;
+
+    /**
+     * Classifies a mob's {@code K3a} squared distance into a provably safe despawn zone using a
+     * 2-block mid-tick movement margin: {@link #K3A_DESPAWN_INSIDE_SOFT} (always resets
+     * {@code noActionTime}), {@link #K3A_DESPAWN_SOFT_ANNULUS} (always outside {@code soft} and
+     * inside {@code hard} for {@code ELLIPSOID}), or {@link #K3A_DESPAWN_FALLBACK}.
+     */
+    public static int classifyK3aDespawnZone(
+        final float dist2,
+        final io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair rangePair,
+        final io.papermc.paper.configuration.type.DespawnRange.Shape shape
+    ) {
+        if (dist2 < 0.0F) {
+            return K3A_DESPAWN_FALLBACK;
+        }
+        final double dist = Math.sqrt(dist2);
+        final double distPlus = dist + 2.0D;
+        final double distPlusSq = distPlus * distPlus;
+        if (!rangePair.soft().shouldDespawn(shape, distPlusSq, 0.0D, 0.0D, distPlus)
+            && !rangePair.soft().shouldDespawn(shape, 0.0D, distPlusSq, 0.0D, distPlus)) {
+            return K3A_DESPAWN_INSIDE_SOFT;
+        }
+        if (shape == io.papermc.paper.configuration.type.DespawnRange.Shape.ELLIPSOID
+            && dist > 2.0D
+            && !rangePair.hard().shouldDespawn(shape, distPlusSq, 0.0D, 0.0D, distPlus)
+            && !rangePair.hard().shouldDespawn(shape, 0.0D, distPlusSq, 0.0D, distPlus)) {
+            final double distMinus = dist - 2.0D;
+            final double distMinusSq = distMinus * distMinus;
+            if (rangePair.soft().shouldDespawn(shape, distMinusSq, 0.0D, 0.0D, 0.0D)
+                && rangePair.soft().shouldDespawn(shape, 0.0D, distMinusSq, 0.0D, 0.0D)) {
+                return K3A_DESPAWN_SOFT_ANNULUS;
+            }
+        }
+        return K3A_DESPAWN_FALLBACK;
+    }
+
+    /**
+     * Records a {@code K3a} despawn fast-path skip in the thread-confined tick accumulator
+     * (flushed once per tick in {@link #endEntityTick}).
+     */
+    public static void recordK3aDespawnSkip() {
+        if (!EVER_ACTIVATED.get()) {
+            return;
+        }
+        THREAD_CONTEXT.get().tickK3aDespawnSkips++;
     }
 
     private static float lookupNearestPlayerDist2Internal(final RegionSlabContext ctx, final Entity entity) {
@@ -531,7 +673,52 @@ public final class EntitySlabTickCoordinator {
         if (slot < 0 || slot >= ctx.entityCount) {
             return -1.0f;
         }
-        return ctx.slab.readOutNearestPlayerDist2(ctx.activeBuf, slot);
+        final float d2 = ctx.slab.readOutNearestPlayerDist2(ctx.activeBuf, slot);
+        return (d2 >= 0.0F && d2 < Float.MAX_VALUE * 0.5F) ? d2 : -1.0f;
+    }
+
+    public static boolean isEntityK5FluidFree(final Entity entity) {
+        if (!EVER_ACTIVATED.get() || entity == null) {
+            return false;
+        }
+        final RegionSlabContext ctx = THREAD_CONTEXT.get();
+        final RegionEntitySlabState slabState = ctx.activeSlabState;
+        if (!ctx.resultsReady || ctx.activeBuf < 0 || ctx.slab == null
+            || slabState == null || entity.goldleafSlabState != slabState) {
+            return false;
+        }
+        final int slot = entity.goldleafSlabSlot;
+        if (slot < 0 || slot >= ctx.entityCount) {
+            return false;
+        }
+        final float snapX = ctx.slab.readInPosX(ctx.activeBuf, slot);
+        final float snapZ = ctx.slab.readInPosZ(ctx.activeBuf, slot);
+        if (Math.abs((float) entity.getX() - snapX) > 0.05f || Math.abs((float) entity.getZ() - snapZ) > 0.05f) {
+            return false;
+        }
+        return (ctx.slab.readOutK5Flags(ctx.activeBuf, slot) & EntityComputeSlab.K5_OUT_FLUID_FREE) != 0;
+    }
+
+    public static boolean isEntityK5CollisionFree(final Entity entity) {
+        if (!EVER_ACTIVATED.get() || entity == null) {
+            return false;
+        }
+        final RegionSlabContext ctx = THREAD_CONTEXT.get();
+        final RegionEntitySlabState slabState = ctx.activeSlabState;
+        if (!ctx.resultsReady || ctx.activeBuf < 0 || ctx.slab == null
+            || slabState == null || entity.goldleafSlabState != slabState) {
+            return false;
+        }
+        final int slot = entity.goldleafSlabSlot;
+        if (slot < 0 || slot >= ctx.entityCount) {
+            return false;
+        }
+        final float snapX = ctx.slab.readInPosX(ctx.activeBuf, slot);
+        final float snapZ = ctx.slab.readInPosZ(ctx.activeBuf, slot);
+        if (Math.abs((float) entity.getX() - snapX) > 0.05f || Math.abs((float) entity.getZ() - snapZ) > 0.05f) {
+            return false;
+        }
+        return (ctx.slab.readOutK5Flags(ctx.activeBuf, slot) & EntityComputeSlab.K5_OUT_COLLISION_FREE) != 0;
     }
 
     /**
@@ -542,6 +729,9 @@ public final class EntitySlabTickCoordinator {
         final ServerLevel level,
         final io.papermc.paper.threadedregions.RegionizedWorldData regionizedWorldData
     ) {
+        if (!EVER_ACTIVATED.get()) {
+            return;
+        }
         final GoldLeafWorkloadArbiter.ArbiterPolicy policy = GoldLeafWorkloadArbiter.global().currentPolicy();
         final boolean overflowEnabled = policy.entityOverflowDabEnabled();
         final boolean k4Enabled = policy.entityK4PathEnabled();
@@ -566,6 +756,7 @@ public final class EntitySlabTickCoordinator {
             );
             ctx.tickStartNanos = 0L;
         }
+        ctx.flushTickCounters();
         ctx.overflowDabActive = false;
         ctx.k4OverflowActive = false;
         ctx.activePlayers = null;
@@ -580,6 +771,9 @@ public final class EntitySlabTickCoordinator {
      * if the slab is inactive or skipped.</p>
      */
     public static boolean shouldSkipMobAiStep(final Mob mob) {
+        if (!EVER_ACTIVATED.get()) {
+            return false;
+        }
         if (!GoldLeafWorkloadArbiter.global().currentPolicy().entityOverflowDabEnabled()) {
             return false;
         }
@@ -587,14 +781,14 @@ public final class EntitySlabTickCoordinator {
         if (!ctx.overflowDabActive) {
             return false;
         }
-        TOTAL_OVERFLOW_AI_CHECKS.incrementAndGet();
+        ctx.tickOverflowAiChecks++;
         if (EntityOverflowGovernor.isFarmExempt(mob)) {
-            TOTAL_OVERFLOW_FARM_EXEMPTS.incrementAndGet();
+            ctx.tickOverflowFarmExempts++;
             return false;
         }
         float distSq = lookupNearestPlayerDist2Internal(ctx, mob);
         if (distSq >= 0.0f) {
-            TOTAL_OVERFLOW_K3A_HITS.incrementAndGet();
+            ctx.tickOverflowK3aHits++;
         } else {
             distSq = computeLocalNearestPlayerDistSq(ctx.activePlayers, mob);
         }
@@ -606,7 +800,7 @@ public final class EntitySlabTickCoordinator {
         );
         final boolean skip = EntityOverflowGovernor.shouldSkipTick(mob.level().getGameTime(), mob.getId(), interval);
         if (skip) {
-            TOTAL_OVERFLOW_AI_SKIPS.incrementAndGet();
+            ctx.tickOverflowAiSkips++;
         }
         return skip;
     }

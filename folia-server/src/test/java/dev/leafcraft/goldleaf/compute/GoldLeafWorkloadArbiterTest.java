@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -399,6 +401,41 @@ class GoldLeafWorkloadArbiterTest {
             );
             assertFalse(res1.dispatchedGpu());
             assertEquals(GoldLeafWorkloadArbiter.SpillReason.BELOW_BATCH_THRESHOLD, res1.spillReason());
+        }
+    }
+
+    @Test
+    void testGlobalPolicyCacheReusesIdentityAndInvalidatesOnReload(@TempDir final Path tempDir) throws Exception {
+        final Path defaultDir = tempDir.resolve("defaults");
+        final Path enabledDir = tempDir.resolve("enabled");
+        java.nio.file.Files.createDirectories(defaultDir);
+        java.nio.file.Files.createDirectories(enabledDir);
+        try {
+            GoldLeafConfig.init(defaultDir);
+            final GoldLeafWorkloadArbiter.ArbiterPolicy first = GoldLeafWorkloadArbiter.global().currentPolicy();
+            final GoldLeafWorkloadArbiter.ArbiterPolicy second = GoldLeafWorkloadArbiter.global().currentPolicy();
+            assertSame(first, second, "Steady-state currentPolicy() must reuse the cached ArbiterPolicy instance");
+            assertFalse(first.entitySlabOffloadEnabled());
+
+            GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
+            final GoldLeafWorkloadArbiter.ArbiterPolicy rebuilt = GoldLeafWorkloadArbiter.global().currentPolicy();
+            assertNotSame(first, rebuilt, "invalidateGlobalPolicyCache() must force a fresh policy snapshot");
+            assertEquals(first, rebuilt);
+
+            java.nio.file.Files.writeString(
+                enabledDir.resolve(GoldLeafConfig.FILE_NAME),
+                """
+                entities:
+                  gpu-acceleration: true
+                """,
+                java.nio.charset.StandardCharsets.UTF_8
+            );
+            GoldLeafConfig.init(enabledDir);
+            final GoldLeafWorkloadArbiter.ArbiterPolicy reloaded = GoldLeafWorkloadArbiter.global().currentPolicy();
+            assertTrue(reloaded.entitySlabOffloadEnabled(), "GoldLeafConfig.init() must publish updated ArbiterPolicy");
+            assertSame(reloaded, GoldLeafWorkloadArbiter.global().currentPolicy());
+        } finally {
+            GoldLeafConfig.init(defaultDir);
         }
     }
 }

@@ -34,6 +34,7 @@ public final class PaperThreadingSpi {
     }
 
     private static volatile @Nullable Provider provider;
+    private static volatile boolean deferUnloadedRegionizerStubs;
 
     private PaperThreadingSpi() {
     }
@@ -48,6 +49,15 @@ public final class PaperThreadingSpi {
 
     public static void resetDefault() {
         provider = null;
+        deferUnloadedRegionizerStubs = false;
+    }
+
+    public static boolean isDeferUnloadedRegionizerStubsEnabled() {
+        return deferUnloadedRegionizerStubs;
+    }
+
+    public static void setDeferUnloadedRegionizerStubsEnabled(final boolean enabled) {
+        deferUnloadedRegionizerStubs = enabled;
     }
 
     public static int resolveTickThreads(final int configuredThreads) {

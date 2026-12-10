@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:03:33 -0600
+Subject: [PATCH] Paper Layer 1: Register direct-ticket chunks in regionizer
+ under stub deferral
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index a904202f1a1e0041e0115cc6aefaabcec5fe96d7..5fb674fd3d2bc3040aac97cc08898e351fc0019e 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -496,6 +496,10 @@ public final class ChunkHolderManager {
+                 } else {
+                     current.updateTicketLevel(newLevel);
+                 }
++                if (!current.paper$isInRegioniser()
++                    && (newLevel <= FULL_LOADED_TICKET_LEVEL || ChunkHolderManager.this.tickets.get(key) != null)) {
++                    current.paper$ensureInRegioniser();
++                }
+             }
+         }
+ 
+@@ -772,6 +776,12 @@ public final class ChunkHolderManager {
+             if (levelBefore != levelAfter) {
+                 this.updateTicketLevel(chunk, levelAfter);
+             }
++            if (io.papermc.paper.spi.PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled()) {
++                final NewChunkHolder existingHolder = this.chunkHolders.get(chunk);
++                if (existingHolder != null && !existingHolder.paper$isInRegioniser()) {
++                    existingHolder.paper$ensureInRegioniser();
++                }
++            }
+ 
+             return current == ticket;
+         } finally {
+@@ -1415,7 +1425,8 @@ public final class ChunkHolderManager {
+                         if (holder.isSafeToUnload() != null) {
+                             continue;
+                         }
+-                        if (holder.getCurrentChunk() != null || holder.getEntityChunk() != null || holder.getPoiChunk() != null) {
++                        if (holder.getCurrentChunk() != null || holder.getEntityChunk() != null || holder.getPoiChunk() != null
++                            || this.tickets.get(chunkKey) != null) {
+                             // Defensive fail-closed: register in regionizer so owning region runs full stage1/stage2/stage3 save
+                             holder.paper$ensureInRegioniser();
+                             continue;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index fb6159c19447171f1c8ae709eb7cdd5cca009738..87b094a35f81bdcd56e0d45ed5a8a54c63816caa 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -69,15 +69,16 @@ public final class NewChunkHolder {
+     public final ChunkTaskScheduler scheduler;
+ 
+     // Paper start - opt-in level 34..44 regionizer stub deferral (goldleaf-ADR-039)
+-    private volatile boolean paper$inRegioniser;
++    private static final java.util.concurrent.atomic.AtomicIntegerFieldUpdater<NewChunkHolder> PAPER_IN_REGIONISER_UPDATER =
++        java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater(NewChunkHolder.class, "paper$inRegioniser");
++    private volatile int paper$inRegioniser;
+ 
+     public boolean paper$isInRegioniser() {
+-        return this.paper$inRegioniser;
++        return this.paper$inRegioniser != 0;
+     }
+ 
+     public void paper$ensureInRegioniser() {
+-        if (!this.paper$inRegioniser) {
+-            this.paper$inRegioniser = true;
++        if (this.paper$inRegioniser == 0 && PAPER_IN_REGIONISER_UPDATER.compareAndSet(this, 0, 1)) {
+             PlatformHooks.get().onChunkHolderCreate(this.world, this.vanillaChunkHolder);
+         }
+     }
