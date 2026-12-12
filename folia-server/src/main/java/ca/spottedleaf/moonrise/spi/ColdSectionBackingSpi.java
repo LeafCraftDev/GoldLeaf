@@ -1,5 +1,6 @@
 package ca.spottedleaf.moonrise.spi;
 
+import io.papermc.paper.antixray.ChunkPacketInfo;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.Predicate;
@@ -43,9 +44,13 @@ public interface ColdSectionBackingSpi<T> {
     /**
      * Returns the exact Vanilla wire serialized byte size when Paper Anti-Xray
      * {@code presetValues} are present on the owning {@link PalettedContainer}.
+     *
+     * @param globalMap    global state-to-ID registry map
+     * @param presetValues optional Paper Anti-Xray preset values array
+     * @return exact Vanilla wire serialized byte size
      */
     default int getSerializedSize(final IdMap<T> globalMap, final T @Nullable [] presetValues) {
-        return getSerializedSize(globalMap);
+        return this.getSerializedSize(globalMap);
     }
 
     void writeVanilla(FriendlyByteBuf buffer, IdMap<T> globalMap);
@@ -54,6 +59,8 @@ public interface ColdSectionBackingSpi<T> {
      * Returns {@code true} if {@link #writeVanillaWithPresets} handles Paper Anti-Xray
      * {@code presetValues} directly with size matching {@link #getSerializedSize(IdMap, Object[])},
      * or {@code false} if {@link PalettedContainer} must fall back to an ephemeral materialized copy.
+     *
+     * @return {@code true} if direct preset wire serialization is supported
      */
     default boolean supportsWriteVanillaWithPresets() {
         return false;
@@ -64,12 +71,17 @@ public interface ColdSectionBackingSpi<T> {
      * Paper Anti-Xray {@code chunkPacketInfo} without materializing an ephemeral
      * {@link PalettedContainer}.
      *
+     * @param buffer            destination packet byte buffer
+     * @param globalMap         global state-to-ID registry map
+     * @param chunkPacketInfo   optional Paper Anti-Xray packet info receiver
+     * @param chunkSectionIndex 0-based section index within the chunk
+     * @param presetValues      optional Paper Anti-Xray preset values array
      * @return {@code true} if handled directly, or {@code false} to fall back to ephemeral copy
      */
     default boolean writeVanillaWithPresets(
         final FriendlyByteBuf buffer,
         final IdMap<T> globalMap,
-        final io.papermc.paper.antixray.@Nullable ChunkPacketInfo<T> chunkPacketInfo,
+        final @Nullable ChunkPacketInfo<T> chunkPacketInfo,
         final int chunkSectionIndex,
         final T @Nullable [] presetValues
     ) {
@@ -131,6 +143,8 @@ public interface ColdSectionBackingSpi<T> {
     /**
      * Returns {@code true} when this cold section backing is already stored in O(1) direct-indexed
      * {@code BLOCK_MODE_FLAT_BITPACK} format ({@code goldleaf-ADR-040}).
+     *
+     * @return {@code true} if backed by flat bitpacked off-heap storage
      */
     default boolean isFlatBitPack() {
         return false;
@@ -140,6 +154,8 @@ public interface ColdSectionBackingSpi<T> {
      * Returns {@code true} when sustained read density on a non-FlatBitPack cold section warrants
      * off-tick promotion into an off-heap {@code ActiveSlab} {@code BLOCK_MODE_FLAT_BITPACK} slice
      * under {@code storage.lca-active-mode-a-strict} ({@code goldleaf-ADR-040}).
+     *
+     * @return {@code true} if this section should promote to off-heap flat bitpack
      */
     default boolean shouldPromoteToOffHeapFlatBitPack() {
         return false;
@@ -150,6 +166,8 @@ public interface ColdSectionBackingSpi<T> {
      * threshold and should compact off-tick into an off-heap {@code ActiveSlab}
      * {@code BLOCK_MODE_FLAT_BITPACK} slice rather than unpacking to Java-heap
      * {@code SimpleBitStorage} ({@code goldleaf-ADR-040}).
+     *
+     * @return {@code true} if the active dirty overlay should compact off-tick
      */
     default boolean shouldCompactActiveDirtyOverlay() {
         return false;
@@ -219,6 +237,8 @@ public interface ColdSectionBackingSpi<T> {
      * Bulk-packs 4,096 Starlight voxel light descriptors ({@code (emission << 4) | opacity}) into
      * {@code outVoxelInfo[secBase .. secBase + 4095]} without per-voxel random lookups.
      *
+     * @param outVoxelInfo destination packed voxel light descriptor array
+     * @param secBase      starting element offset for this section's 4,096 voxels
      * @return {@code -2} if unsupported (caller uses scalar {@link #getByIndex}), {@code -1} if any
      *         block is conditionally full-opaque (caller must fall back to Starlight), {@code 0} if
      *         packed with zero emitting blocks, or {@code 1} if packed with at least one emitting block

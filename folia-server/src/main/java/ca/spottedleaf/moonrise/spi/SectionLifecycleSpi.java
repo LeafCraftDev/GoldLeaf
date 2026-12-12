@@ -72,6 +72,8 @@ public interface SectionLifecycleSpi {
      * Returns {@code true} when strict active off-heap Mode A residency
      * ({@code storage.lca-active-mode-a-strict}) is enabled, preventing active sections from
      * unpacking to Java-heap {@code SimpleBitStorage} ({@code goldleaf-ADR-040}).
+     *
+     * @return {@code true} if strict active Mode A residency is enabled
      */
     default boolean isStrictActiveModeAEnabled() {
         return false;
@@ -88,8 +90,7 @@ public interface SectionLifecycleSpi {
      * @param sectionIdx      0-based section index
      * @param expectedEpoch   section mutation epoch observed at enqueue time
      * @param currentBacking  current cold section backing
-     * @param dirtyCompaction {@code true} if triggered by active dirty-overlay threshold,
-     *                        {@code false} if triggered by hot-read promotion
+     * @param dirtyCompaction true if triggered by active dirty-overlay threshold, or false for hot-read promotion
      * @return {@code true} if accepted for off-tick repack, {@code false} if rejected/over-budget
      */
     default boolean enqueueActiveOffHeapRepack(

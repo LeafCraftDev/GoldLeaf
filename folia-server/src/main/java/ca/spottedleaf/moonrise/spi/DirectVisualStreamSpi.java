@@ -28,12 +28,21 @@ public interface DirectVisualStreamSpi {
         UNKNOWN_COLD_REGION
     }
 
-    /** Returns {@code true} when opt-in zero-hydration outer-ring streaming is enabled. */
+    /**
+     * Returns {@code true} when opt-in zero-hydration outer-ring streaming is enabled.
+     *
+     * @return {@code true} if direct visual streaming is enabled
+     */
     boolean isEnabled();
 
     /**
      * Strictly non-blocking in-memory presence check safe for Folia region tick threads
      * ({@code S-005}).
+     *
+     * @param level  owning server level
+     * @param chunkX chunk X coordinate
+     * @param chunkZ chunk Z coordinate
+     * @return in-memory chunk persistence presence state
      */
     Presence checkPresenceNonBlocking(ServerLevel level, int chunkX, int chunkZ);
 
@@ -43,6 +52,15 @@ public interface DirectVisualStreamSpi {
      * {@code onSentDigest} or {@code onFallbackMoonrise} on the player's owning region thread
      * unless superseded by {@code sessionGen}), or {@code false} if rejected due to in-flight caps
      * or ineligible state.
+     *
+     * @param level              owning server level
+     * @param player             receiving player
+     * @param chunkX             chunk X coordinate
+     * @param chunkZ             chunk Z coordinate
+     * @param sessionGen         monotonic player streaming session generation
+     * @param onSentDigest       callback receiving {@code (chunkKey, contentDigest)} on send completion
+     * @param onFallbackMoonrise callback receiving {@code chunkKey} if Moonrise fallback is required
+     * @return {@code true} if accepted for off-tick visual streaming
      */
     boolean trySubmitVisualStream(
         ServerLevel level,
@@ -54,7 +72,11 @@ public interface DirectVisualStreamSpi {
         LongConsumer onFallbackMoonrise
     );
 
-    /** Cancels/clears any per-player tracking state on disconnect or dimension change ({@code S-002}). */
+    /**
+     * Cancels and clears any per-player tracking state on disconnect or dimension change ({@code S-002}).
+     *
+     * @param playerId UUID of the player whose streams are being cancelled
+     */
     void cancelPlayerStreams(UUID playerId);
 
     /**
@@ -62,6 +84,8 @@ public interface DirectVisualStreamSpi {
      * so any viewer holding {@code chunkKey} in ghost/direct-streamed visual state invalidates its
      * recall digest and receives an updated chunk packet on recall ({@code goldleaf-ADR-040},
      * {@code S-005}, {@code F-001}).
+     *
+     * @param chunkKey packed chunk coordinate key
      */
     default void onChunkMutated(final long chunkKey) {
     }

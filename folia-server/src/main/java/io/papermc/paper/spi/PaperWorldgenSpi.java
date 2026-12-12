@@ -13,6 +13,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.CarvingMask;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.status.WorldGenContext;
@@ -20,8 +21,10 @@ import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.WorldGenerationContext;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.levelgen.carver.WorldCarver;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
 import net.minecraft.world.level.levelgen.feature.Feature;
@@ -198,12 +201,12 @@ public final class PaperWorldgenSpi {
         }
 
         default boolean tryComputeCarverMask(
-            final List<net.minecraft.world.level.levelgen.carver.WorldCarver> uniformCarvers,
-            final net.minecraft.world.level.levelgen.WorldGenerationContext context,
+            final List<WorldCarver> uniformCarvers,
+            final WorldGenerationContext context,
             final long baseSeed,
             final int chunkX,
             final int chunkZ,
-            final net.minecraft.world.level.chunk.CarvingMask mask
+            final CarvingMask mask
         ) {
             return false;
         }
@@ -376,12 +379,12 @@ public final class PaperWorldgenSpi {
     }
 
     public static boolean tryComputeCarverMask(
-        final List<net.minecraft.world.level.levelgen.carver.WorldCarver> uniformCarvers,
-        final net.minecraft.world.level.levelgen.WorldGenerationContext context,
+        final List<WorldCarver> uniformCarvers,
+        final WorldGenerationContext context,
         final long baseSeed,
         final int chunkX,
         final int chunkZ,
-        final net.minecraft.world.level.chunk.CarvingMask mask
+        final CarvingMask mask
     ) {
         final Provider p = provider;
         return p != null && p.tryComputeCarverMask(uniformCarvers, context, baseSeed, chunkX, chunkZ, mask);
