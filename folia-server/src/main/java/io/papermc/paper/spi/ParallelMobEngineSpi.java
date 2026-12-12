@@ -18,6 +18,8 @@ public final class ParallelMobEngineSpi {
          * in the current Folia region and commits {@code GL_MOB_OUT_COMMIT_OK} updates serially
          * on the owning {@code TickThread}.
          *
+         * @param level     owning server level
+         * @param worldData current Folia region world data
          * @return number of mobs committed by C11 in this tick (each marked via
          *     {@code Mob#paper$setParallelC11Ticked(true)}); {@code 0} when inactive or failed closed
          */
@@ -28,6 +30,8 @@ public final class ParallelMobEngineSpi {
          * pathfinding) for the current region tick, installing 1-tick-valid results on the
          * owning {@code TickThread}.
          *
+         * @param level     owning server level
+         * @param worldData current Folia region world data
          * @return total pre-solved sensor/pathfinding entries installed for this tick
          */
         default int runParallelEntityPrePasses(final ServerLevel level, final RegionizedWorldData worldData) {

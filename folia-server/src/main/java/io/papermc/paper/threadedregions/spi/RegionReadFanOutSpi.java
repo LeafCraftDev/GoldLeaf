@@ -27,6 +27,9 @@ public final class RegionReadFanOutSpi {
          * using up to {@link #availableIdleWorkers()} background workers plus the calling
          * {@code TickThread}.
          *
+         * @param totalItems        total number of items in the range {@code [0, totalItems)}
+         * @param minChunkPerWorker minimum slice size per participating worker
+         * @param rangeAction       read-only range callback executed on each disjoint slice
          * @return {@code true} if parallel execution completed without errors; {@code false} if
          *     fan-out was not engaged or failed closed (caller must execute serially).
          */

@@ -108,6 +108,8 @@ public final class TickThreadScratchPool {
     /**
      * Returns the scratch pool bound to the current {@link TickThread}, or {@code null} when
      * invoked from a non-tick thread or while pooling is disabled.
+     *
+     * @return the current tick thread's scratch pool, or {@code null} if unavailable or disabled
      */
     public static @Nullable TickThreadScratchPool current() {
         if (!enabled) {

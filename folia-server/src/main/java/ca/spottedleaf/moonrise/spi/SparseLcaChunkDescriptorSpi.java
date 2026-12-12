@@ -2,6 +2,7 @@ package ca.spottedleaf.moonrise.spi;
 
 import ca.spottedleaf.moonrise.common.list.ShortList;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
+import io.papermc.paper.antixray.ChunkPacketInfo;
 import java.util.Set;
 import net.minecraft.core.Holder;
 import net.minecraft.core.IdMap;
@@ -80,6 +81,13 @@ public interface SparseLcaChunkDescriptorSpi {
      * epoch. Returns the previous {@link BlockState} if handled without section materialization,
      * or {@code null} if the caller should materialize the single target section (e.g., mutating a
      * uniform section to a distinct state).
+     *
+     * @param sectionIdx 0-based section index
+     * @param localX     section-local X coordinate ({@code 0..15})
+     * @param localY     section-local Y coordinate ({@code 0..15})
+     * @param localZ     section-local Z coordinate ({@code 0..15})
+     * @param state      new block state to write
+     * @return previous block state if mutated in-place, or {@code null} to materialize the section
      */
     @Nullable BlockState setBlockStateInPlace(int sectionIdx, int localX, int localY, int localZ, BlockState state);
 
@@ -103,6 +111,11 @@ public interface SparseLcaChunkDescriptorSpi {
     /**
      * Returns the exact Vanilla wire serialized byte size of section {@code sectionIdx} without
      * materializing a {@link LevelChunkSection} or {@link PalettedContainer}.
+     *
+     * @param sectionIdx     0-based section index
+     * @param blockGlobalMap global block-state registry map
+     * @param biomeGlobalMap global biome registry map
+     * @return exact Vanilla wire serialized byte size of the section
      */
     int getSectionSerializedSize(
         int sectionIdx,
@@ -113,31 +126,47 @@ public interface SparseLcaChunkDescriptorSpi {
     /**
      * Writes section {@code sectionIdx} directly into {@code buffer} in Vanilla wire format
      * without materializing a {@link LevelChunkSection} or {@link PalettedContainer}.
+     *
+     * @param sectionIdx        0-based section index
+     * @param buffer            destination packet byte buffer
+     * @param blockGlobalMap    global block-state registry map
+     * @param biomeGlobalMap    global biome registry map
+     * @param chunkPacketInfo   optional Paper Anti-Xray packet info receiver
+     * @param chunkSectionIndex 0-based chunk section index for Anti-Xray metadata
      */
     void writeSectionVanilla(
         int sectionIdx,
         FriendlyByteBuf buffer,
         IdMap<BlockState> blockGlobalMap,
         IdMap<Holder<Biome>> biomeGlobalMap,
-        io.papermc.paper.antixray.@Nullable ChunkPacketInfo<BlockState> chunkPacketInfo,
+        @Nullable ChunkPacketInfo<BlockState> chunkPacketInfo,
         int chunkSectionIndex
     );
 
     /**
      * Returns a newly constructed ephemeral {@link PalettedContainer} for the biome cells of
      * section {@code sectionIdx}, used by lazy section materialization and snapshot capture.
+     *
+     * @param sectionIdx 0-based section index
+     * @param factory    paletted container factory
+     * @return ephemeral biome paletted container for the section
      */
     PalettedContainer<Holder<Biome>> createBiomeContainer(int sectionIdx, PalettedContainerFactory factory);
 
     /**
      * Collects every unique biome present in section {@code sectionIdx} into {@code output}
      * without materializing a {@link LevelChunkSection}.
+     *
+     * @param sectionIdx 0-based section index
+     * @param output     target set receiving each distinct biome in the section
      */
     void collectBiomesInPalette(int sectionIdx, Set<Holder<Biome>> output);
 
     /**
      * Returns {@code true} if compact off-heap light storage is currently active for at least one
      * light channel on this chunk.
+     *
+     * @return {@code true} if compact off-heap light storage is active
      */
     boolean hasCompactLight();
 
@@ -151,12 +180,24 @@ public interface SparseLcaChunkDescriptorSpi {
      * Reads sky light from compact off-heap storage without materializing {@link SWMRNibbleArray}.
      * Returns {@code 0..15}, {@link #LIGHT_NULL_VISIBLE} if the section's sky nibble is NULL
      * visible, or {@link #LIGHT_MATERIALIZED} if sky nibbles were already materialized.
+     *
+     * @param lightSectionIdx 0-based light section index
+     * @param localX          section-local X coordinate ({@code 0..15})
+     * @param localY          section-local Y coordinate ({@code 0..15})
+     * @param localZ          section-local Z coordinate ({@code 0..15})
+     * @return sky light value ({@code 0..15}), {@link #LIGHT_NULL_VISIBLE}, or {@link #LIGHT_MATERIALIZED}
      */
     int getSkyLightValue(int lightSectionIdx, int localX, int localY, int localZ);
 
     /**
      * Reads block light from compact off-heap storage without materializing {@link SWMRNibbleArray}.
      * Returns {@code 0..15}, or {@link #LIGHT_MATERIALIZED} if block nibbles were already materialized.
+     *
+     * @param lightSectionIdx 0-based light section index
+     * @param localX          section-local X coordinate ({@code 0..15})
+     * @param localY          section-local Y coordinate ({@code 0..15})
+     * @param localZ          section-local Z coordinate ({@code 0..15})
+     * @return block light value ({@code 0..15}) or {@link #LIGHT_MATERIALIZED}
      */
     int getBlockLightValue(int lightSectionIdx, int localX, int localY, int localZ);
 
@@ -170,6 +211,10 @@ public interface SparseLcaChunkDescriptorSpi {
      * Converts compact light storage for section {@code lightSectionIdx} directly to a Vanilla
      * {@link DataLayer} (matching {@link SWMRNibbleArray#toVanillaNibble()}) without materializing
      * {@link SWMRNibbleArray}. Returns {@code null} when the section is NULL or HIDDEN.
+     *
+     * @param sky             true for sky light, or false for block light
+     * @param lightSectionIdx 0-based light section index
+     * @return Vanilla light data layer, or {@code null} if the section is NULL or HIDDEN
      */
     @Nullable DataLayer toVanillaLightLayer(boolean sky, int lightSectionIdx);
 
@@ -177,12 +222,19 @@ public interface SparseLcaChunkDescriptorSpi {
      * Lazily materializes the {@link SWMRNibbleArray} array for the requested channel ({@code sky}
      * or block light) and deterministically frees the compact off-heap light block once both
      * channels have been materialized ({@code S-002}).
+     *
+     * @param sky true for sky light, or false for block light
+     * @return materialized Starlight nibble array for the requested channel
      */
     SWMRNibbleArray[] materializeLightNibbles(boolean sky);
 
     /**
      * Builds a Starlight {@link SWMRNibbleArray.SaveState} directly from compact light storage
      * for {@code SerializableChunkData.copyOf} without materializing {@link SWMRNibbleArray}.
+     *
+     * @param sky             true for sky light, or false for block light
+     * @param lightSectionIdx 0-based light section index
+     * @return Starlight save state, or {@code null} if uninitialized
      */
     SWMRNibbleArray.@Nullable SaveState getLightSaveState(boolean sky, int lightSectionIdx);
 
@@ -190,6 +242,13 @@ public interface SparseLcaChunkDescriptorSpi {
      * Lazily materializes a single {@link LevelChunkSection} bound directly to this descriptor's
      * backing / uniform state / ticking list / biome view ({@code states == null} until
      * {@code getStates()} is invoked).
+     *
+     * @param sectionIdx 0-based section index
+     * @param factory    paletted container factory
+     * @param level      owning level, if available
+     * @param pos        chunk coordinates
+     * @param sectionY   world section Y coordinate
+     * @return materialized chunk section bound to this descriptor
      */
     LevelChunkSection materializeSection(
         int sectionIdx,

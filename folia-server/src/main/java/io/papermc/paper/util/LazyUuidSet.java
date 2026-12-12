@@ -4,6 +4,7 @@ import java.util.AbstractSet;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Set;
 import java.util.UUID;
 import org.jspecify.annotations.Nullable;
 
@@ -19,7 +20,7 @@ public final class LazyUuidSet extends AbstractSet<UUID> {
 
     private static final int INITIAL_CAPACITY = 4;
 
-    private @Nullable HashSet<UUID> delegate;
+    private @Nullable Set<UUID> delegate;
 
     @Override
     public int size() {
@@ -43,7 +44,7 @@ public final class LazyUuidSet extends AbstractSet<UUID> {
 
     @Override
     public boolean add(final UUID uuid) {
-        HashSet<UUID> set = this.delegate;
+        Set<UUID> set = this.delegate;
         if (set == null) {
             set = new HashSet<>(INITIAL_CAPACITY);
             this.delegate = set;
@@ -65,6 +66,8 @@ public final class LazyUuidSet extends AbstractSet<UUID> {
 
     /**
      * Returns whether the internal backing {@link HashSet} has been materialized.
+     *
+     * @return {@code true} if the internal backing set has been allocated
      */
     public boolean isMaterialized() {
         return this.delegate != null;
