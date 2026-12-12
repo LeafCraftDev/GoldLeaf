@@ -1,6 +1,6 @@
 # goldleaf-ADR-032 — VRAM-Before-DMA Tiered Section Residency and Multi-Consumer Compute Chaining
 
-**Status:** Proposed
+**Status:** Partially Implemented (Stage 1 `hostApply` Heightmaps & Stage 2 Light Edge-Check Done; Pre-DMA `PathType` Intentionally Skipped per `0.18x` PCIe Evidence)
 **Date:** 2026-11-28
 **Applies To:** GoldLeaf `:folia-server` (`dev.leafcraft.goldleaf.compute`, `dev.leafcraft.goldleaf.worldgen`, `dev.leafcraft.goldleaf.storage`, `dev.leafcraft.goldleaf.network`, `dev.leafcraft.goldleaf.config`, `ca.spottedleaf.moonrise.patches.starlight.light`, `native/goldleaf_opencl.c`) + `:anvil-api` (`.lca` `LCA-ICD-3.0` / Mode A)
 **Related ADRs:** [`goldleaf-ADR-005`](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md), [`goldleaf-ADR-017`](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md), [`goldleaf-ADR-020`](goldleaf-ADR-020-velocity-and-direction-aware-player-chunk-prioritization.md), [`goldleaf-ADR-026`](goldleaf-ADR-026-worldgen-gpu-pipelining-priming-and-inline-continuation.md), [`goldleaf-ADR-027`](goldleaf-ADR-027-steady-state-gpu-cpu-workload-arbiter-and-non-worldgen-offload.md), [`goldleaf-ADR-029`](goldleaf-ADR-029-ir-generated-native-cpu-worldgen-and-heterogeneous-accelerator-roadmap.md), [`goldleaf-ADR-030`](goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md), [`goldleaf-ADR-031`](goldleaf-ADR-031-bidirectional-cpu-gpu-section-codec-and-unified-ram-disk-sinks.md)

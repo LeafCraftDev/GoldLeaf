@@ -1,6 +1,6 @@
 # goldleaf-ADR-033 — Per-Region `predict-api` Closed-Loop Chunk Pacing, First-Tick Simultaneity Damping, and Multi-Player Water-Filling Fairness
 
-**Status:** Accepted (In Implementation)
+**Status:** Accepted (Implemented)
 **Date:** 2026-11-28
 
 ## Context

@@ -1,6 +1,6 @@
 # goldleaf-ADR-035 — Write-Through DMA `EntityComputeSlab`, Exact `K1+K2+K3a` Offload, and Heterogeneous Entity Compute Boundary
 
-**Status:** Accepted (`K1+K2+K3a` Implemented Opt-In; `K4` Hybrid `INT8` MLP Offline-Verified Prototype)
+**Status:** Accepted (Implemented Opt-In — `K1+K2+K3a`, `K4` CPU/AVX-512 `VNNI`/`SDOT`/OpenCL/Vulkan & `NpuInt8Executor` SPI Wired; Vendor NPU Runtimes Pending Silicon)
 **Date:** 2026-11-30
 **Related:** `goldleaf-ADR-008`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-027`, `goldleaf-ADR-028`, `goldleaf-ADR-029`, `ADR-131`, `F-001`..`F-003`, `S-001`, `S-002`, `S-004`, `S-005`
 

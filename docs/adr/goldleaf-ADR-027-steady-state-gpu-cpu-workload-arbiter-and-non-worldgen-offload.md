@@ -1,6 +1,6 @@
 # goldleaf-ADR-027 — Unified Steady-State GPU/CPU Workload Arbiter and Non-Worldgen Offload Routing
 
-**Status:** Partially Implemented (Core Arbiter, Pacer Lending, Disjoint Explosions & Autosave/Compaction Mode A Packing Wired; Autosave Mode A Packing Default-On for GPU-Capable Hosts, Other Offloads Opt-In)
+**Status:** Accepted (Implemented — Arbiter, Pacer Lending, Disjoint Explosions, Autosave Mode A & `34.46x` GPU Tracker Broad-Phase Promoted; Anti-Xray/PathType Held Opt-In per Gate 10)
 **Date:** 2026-11-28
 
 ## Context

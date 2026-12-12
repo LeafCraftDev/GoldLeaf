@@ -1,6 +1,6 @@
 # goldleaf-ADR-031 — Bidirectional CPU/GPU `.lca` Mode A Section Codec and Unified RAM/Disk Sinks
 
-**Status:** Accepted (Stages A & B Implemented; Stages C & D Deferred)
+**Status:** Accepted (Stages A–C Implemented — `CompressedWireSliceCache` + `2.44x` `libdeflate` Default-On)
 **Date:** 2026-11-28
 **Applies To:** GoldLeaf `:folia-server` (`dev.leafcraft.goldleaf.compute`, `dev.leafcraft.goldleaf.storage`, `dev.leafcraft.goldleaf.network`, `dev.leafcraft.goldleaf.nativeaccel`, `dev.leafcraft.goldleaf.config`, `net.minecraft.network.protocol.game`) + `:anvil-api` (`.lca` `LCA-ICD-3.0` / Mode A)
 **Related ADRs:** [`goldleaf-ADR-005`](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md), [`goldleaf-ADR-009`](goldleaf-ADR-009-entity-tracker-scaling-off-tick-packet-encoding-and-lca-anti-xray-spi.md), [`goldleaf-ADR-017`](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md), [`goldleaf-ADR-027`](goldleaf-ADR-027-steady-state-gpu-cpu-workload-arbiter-and-non-worldgen-offload.md), [`goldleaf-ADR-028`](goldleaf-ADR-028-native-c11-simd-accelerator-boundary-via-jdk25-ffm.md), [`goldleaf-ADR-029`](goldleaf-ADR-029-ir-generated-native-cpu-worldgen-and-heterogeneous-accelerator-roadmap.md), [`goldleaf-ADR-030`](goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md), [`goldleaf-ADR-032`](goldleaf-ADR-032-vram-before-dma-tiered-section-residency-and-compute-chaining.md)

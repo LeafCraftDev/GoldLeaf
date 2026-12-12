@@ -1,6 +1,6 @@
 # goldleaf-ADR-029 — IR-Generated Native CPU Worldgen Backend (C11/SIMD & ISPC) and Heterogeneous Accelerator Roadmap
 
-**Status:** Partially Implemented (Direct IR-to-C/AVX2 Backend, Hardened AOT & Hybrid Dispatch Verified; Opt-In)
+**Status:** Accepted (Implemented — Default-On C11/SIMD `AVX2`/`AVX-512`/`NEON` + `Beardifier`/Carvers, Unified-iGPU Zero-Copy, & Vulkan SPIR-V Worldgen Verified)
 **Date:** 2026-11-28
 
 ## Context
@@ -66,7 +66,7 @@ GoldLeaf classifies non-dGPU accelerators into four explicit architectural tiers
 ### 4. Configuration Surface (`config/goldleaf.yml`) & Mandatory Verification Gates
 
 All new knobs under `worldgen.*` **shall** validate bounds fail-closed at startup (`S-004`) and obey `goldleaf-ADR-027`'s canonical three-tier routing precedence:
-- `worldgen.native-cpu-enabled` (default `true` when bundled Vanilla library passes ABI check), `worldgen.smt-headroom-pacing` (default `true`).
+- `worldgen.native-cpu-enabled` (default `true` when bundled Vanilla library passes ABI check), `worldgen.smt-headroom-pacing` (default `false`).
 - `worldgen.gpu-min-wave-size` (`>= 1`, default `4`), `worldgen.igpu-min-wave-size` (`>= 1`, default `2`), `worldgen.hybrid-cpu-spillover` (default `false` until profiled).
 - `worldgen.native-cpu-aot-compile` (default `false`), `worldgen.native-cpu-aot-timeout-sec` (`[5, 120]`, default `30`), `worldgen.native-cpu-aot-max-mem-mb` (`[128, 2048]`, default `512`), `worldgen.native-cpu-aot-max-loaded-libs` (`[1, 32]`, default `8`).
 

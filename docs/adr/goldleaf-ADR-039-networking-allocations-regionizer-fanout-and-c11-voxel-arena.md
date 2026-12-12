@@ -1,6 +1,6 @@
-# goldleaf-ADR-039: Networking & Hot-Loop Allocation Overhaul, Opt-In Level 34–44 Regionizer Stub Deferral, Phase-Split Read-Only Fan-Out, and Persistent C11 Voxel Arena
+# goldleaf-ADR-039: Networking & Hot-Loop Allocation Overhaul, Level 34–44 Regionizer Stub Deferral, Phase-Split Read-Only Fan-Out, and Persistent C11 Voxel Arena
 
-- **Status:** Accepted (In Implementation)
+- **Status:** Accepted (Implemented — Allocation Overhaul, Stub Deferral & Read-Only Fan-Out Default-On; C11 Voxel Arena Opt-In)
 - **Date:** 2026-12-09
 - **Deciders:** LeafCraft Engineering (`GoldLeaf`)
 - **Related ADRs:** `goldleaf-ADR-001`, `goldleaf-ADR-003`, `goldleaf-ADR-008`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-014`, `goldleaf-ADR-028`, `goldleaf-ADR-035`, `goldleaf-ADR-037`, `goldleaf-ADR-038`
@@ -34,14 +34,14 @@ We adopt a four-pillar architecture preserving strict Layer 1 Thin-SPI separatio
 - **`TickThreadScratchPool` extensions:** Add re-entrancy-guarded `BlockStepScratch` (`LongOpenHashSet` + `MutableBlockPos`), reusable `LazyEntityCollisionContext` + `MutableBlockPos`, and a 16-slot direct-mapped 4×4 `LevelChunk` cache (`world == cachedWorld && chunk.isLoaded()`, wiped unconditionally in `onTickEnd()`).
 - **Zero-allocation movement & fluid paths:** Scalar-inline `BlockGetter#forEachBlockIntersectedBetween` (with an exact same-block-box fast-path when integer bounds match and `tX > 1 && tY > 1 && tZ > 1`), add a `dirty` skip flag and primitive bounds/cached chunk reads to `EntityFluidInteraction#update`, and route `CollisionUtil#getCollisionsForBlocksOrWorldBorder` (`!loadChunks`) through the 4×4 cache and reusable collision context.
 
-### Pillar 2 — Opt-In `Level 34..44` Regionizer Stub Deferral
-- Controlled by `threading.defer-unloaded-regionizer-stubs` (default `false`), bridged to Layer 1 via `PaperThreadingSpi`.
+### Pillar 2 — `Level 34..44` Regionizer Stub Deferral (Default-On)
+- Controlled by `threading.defer-unloaded-regionizer-stubs` (default `true`), bridged to Layer 1 via `PaperThreadingSpi`.
 - When enabled, `ChunkHolderManager#createChunkHolder` defers `onChunkHolderCreate` (`regioniser.addChunk`) for empty `INACCESSIBLE` level `34..44` stubs. `NewChunkHolder#paper$ensureInRegioniser()` registers the holder atomically under ticket/scheduling locks as soon as `ticketLevel <= 33` (`FULL_LOADED_TICKET_LEVEL`) or generation/entity/POI state attaches.
 - `ChunkHolderManager#removeChunkHolder` guards `autoSaveQueue.remove` and `onChunkHolderDelete` on `holder.paper$isInRegioniser()`.
 - Unowned (`regioniser.getRegionAtUnsynchronised == null`) pure-stub unload sections in `ChunkUnloadQueue` are drained single-threaded from the Global Region tick (`ChunkHolderManager#processUnownedStubUnloads()`) under `ticketLockArea` + `schedulingLockArea`, preventing stub leaks (`S-002`).
 
-### Pillar 3 — Phase-Split Read-Only Dynamic Intra-Region Parallelism (Opt-In)
-- Controlled by `threading.intra-region-read-fanout-{enabled,enter-mspt,exit-mspt,max-workers}` (default `enabled: false`, `enter-mspt: 35.0`, `exit-mspt: 25.0`, `max-workers: 4`, fail-closed bounds validation).
+### Pillar 3 — Phase-Split Read-Only Dynamic Intra-Region Parallelism (Default-On)
+- Controlled by `threading.intra-region-read-fanout-{enabled,enter-mspt,exit-mspt,max-workers}` (default `enabled: true`, `enter-mspt: 35.0`, `exit-mspt: 25.0`, `max-workers: 0` [auto-scale to idle tick threads up to `16`], fail-closed bounds validation).
 - `TickRegionScheduler` tracks live `activeTickingRegions` and exposes `getAvailableIdleTickThreads(int maxWorkers)` and current region 5s rolling MSPT; Layer 1 invokes Layer 2 via `RegionReadFanOutSpi`.
 - `RegionReadOnlyFanOut` manages bounded daemon workers (`GoldLeaf-ReadFanOut-N`, shut down cleanly in `GoldLeafBootstrap`, `S-002`), engages with MSPT hysteresis only when `idleTickThreads >= 1`, and fails closed to serial execution on any worker exception (`S-004`):
   - **Read-only `NaturalSpawner` candidate fan-out:** Owning `TickThread` snapshots chunks and pre-draws deterministic per-chunk probe coordinates/seeds; workers evaluate read-only block/fluid/distance/biome/structure eligibility into disjoint candidate arrays; owning `TickThread` instantiates mobs and dispatches `PreCreatureSpawnEvent`/`CreatureSpawnEvent` serially in exact chunk order.
@@ -59,11 +59,11 @@ We adopt a four-pillar architecture preserving strict Layer 1 Thin-SPI separatio
 
 | Key (`config/goldleaf.yml`) | Type | Default | Valid Range |
 |---|---|---:|---|
-| `threading.defer-unloaded-regionizer-stubs` | `boolean` | `false` | `true` / `false` |
-| `threading.intra-region-read-fanout-enabled` | `boolean` | `false` | `true` / `false` |
+| `threading.defer-unloaded-regionizer-stubs` | `boolean` | `true` | `true` / `false` |
+| `threading.intra-region-read-fanout-enabled` | `boolean` | `true` | `true` / `false` |
 | `threading.intra-region-read-fanout-enter-mspt` | `double` | `35.0` | `[5.0, 200.0]` |
 | `threading.intra-region-read-fanout-exit-mspt` | `double` | `25.0` | `[1.0, enter-mspt]` |
-| `threading.intra-region-read-fanout-max-workers` | `int` | `4` | `[1, 16]` |
+| `threading.intra-region-read-fanout-max-workers` | `int` | `0` (`auto`, up to `16`) | `[0, 32]` |
 | `entities.voxel-arena-enabled` | `boolean` | `false` | `true` / `false` |
 | `entities.voxel-arena-max-mib` | `int` | `64` | `[8, 512]` |
 

@@ -1,6 +1,6 @@
 # goldleaf-ADR-030: True Zero-Copy GPU DMA and Symmetric Disk-to-Active-Memory `.lca` Activation
 
-- **Status:** Accepted
+- **Status:** Accepted (Implemented — Strict Mode A & Direct C11 `DELTA_ROARING` Verified)
 - **Date:** 2026-11-27
 - **Applies To:** GoldLeaf `:folia-server` (`dev.leafcraft.goldleaf.worldgen`, `dev.leafcraft.goldleaf.storage`, `dev.leafcraft.goldleaf.network`, `net.minecraft.world.level.chunk.LevelChunkSection`) + `:anvil-api` `1.0.1`+ (ICD `0x0003` / v3)
 - **Related ADRs:** [`goldleaf-ADR-005`](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md), [`goldleaf-ADR-017`](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md), [`goldleaf-ADR-019`](goldleaf-ADR-019-reproducible-multi-fork-benchmark-harness-and-vanilla-parity-gate.md), `anvil-api-ADR-007`

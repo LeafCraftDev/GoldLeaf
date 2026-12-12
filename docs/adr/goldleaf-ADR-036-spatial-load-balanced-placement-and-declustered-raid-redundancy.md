@@ -1,6 +1,6 @@
 # goldleaf-ADR-036: Spatially-Aware Load-Balanced Placement, Live Lease Transfers, Crowd Offload & Declustered RAID Redundancy
 
-- **Status:** Accepted (Core Implemented)
+- **Status:** Accepted (Implemented — Live Folia MSPT/P95/NVMe Heartbeats, `0x1E` Crowd Offload, `0x20` Auto-Rebalance & Cross-Seam Fencing Verified)
 - **Date:** 2026-11-30 (Updated 2026-12-02)
 - **Context:** GoldLeaf (`LeafCraftDev/GoldLeaf`), Quicksilver (`LeafCraftDev/Quicksilver`), `goldleaf-ADR-001` (Stage 4 Native Sharding), `goldleaf-ADR-034` (Disaggregated Sharded World Storage), `quicksilver-ADR-001` (Zero-Loading-Screen Seamless Proxy Routing), `leafshard-ADR-004`, `leafshard-ADR-005`, `S-002`, `S-004`, `S-005`.
 

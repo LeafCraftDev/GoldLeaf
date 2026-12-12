@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (Implemented; Lossless CPU Fast Paths, cgroup-v2 Page-Cache Advisor, `ConfinedMobEpochFolder`, and Tier-2 Ghost View-Ring Enabled by Default; Dynamic Simulation Distance Opt-In)
+Accepted (Implemented — Lossless CPU Fast Paths, cgroup-v2 Page-Cache Advisor, `ConfinedMobEpochFolder` & Tier-2 Ghost View-Ring Default-On; Dynamic Simulation Distance Opt-In)
 
 ## Date
 
@@ -48,7 +48,7 @@ Introduce four composable, Folia-region-safe subsystems backed by four numbered 
 ### 4. Confined-Mob Epoch Folding & Stationary Floor Collision Guard (Patch `0044`)
 
 - **`StationaryFloorCollisionGuard` (`dev.leafcraft.goldleaf.compute.StationaryFloorCollisionGuard`, default `true`):** Short-circuits `Entity#collide` to `Vec3.ZERO` if and only if `xZero && zZero && movement.y < 0.0`, `currentBox.minY == (double) floorY`, the supporting block at `(supportBlockX, floorY - 1, supportBlockZ)` strictly overlaps `currentBox` by `> 1.0E-7`, has a verified non-dynamic full-cube `Shapes.block()` collision shape, and `LevelChunkSection#paper$getSectionEpoch()` matches the cached epoch (`S-001`, `S-005`). Config: `entities.stationary-floor-collision-guard: true`.
-- **`ConfinedMobEpochFolder` (`dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder`, default `false`):** Implements `ADR-131` Regime 2 quiet-window folding for strictly confined vanilla mobs with `3x3x3` `sectionEpoch` watches, exact scheduled wakeups, and `0`-tick fail-open wakeups on `LivingEntity#hurtServer`, `LivingEntity#knockback`, `LivingEntity#push`, `Mob#interact`, player proximity, or any watched `sectionEpoch++`. Custom plugin `Mob` and `Goal` subclasses fail closed. Config: `entities.confined-mob-epoch-folding: false`.
+- **`ConfinedMobEpochFolder` (`dev.leafcraft.goldleaf.compute.ConfinedMobEpochFolder`, default `true`):** Implements `ADR-131` Regime 2 quiet-window folding for strictly confined vanilla mobs with `3x3x3` `sectionEpoch` watches, exact scheduled wakeups, and `0`-tick fail-open wakeups on `LivingEntity#hurtServer`, `LivingEntity#knockback`, `LivingEntity#push`, `Mob#interact`, player proximity, or any watched `sectionEpoch++`. Custom plugin `Mob` and `Goal` subclasses fail closed. Config: `entities.confined-mob-epoch-folding: true`.
 
 ## Invariants & Governance
 

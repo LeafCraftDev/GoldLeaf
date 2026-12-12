@@ -1,6 +1,6 @@
 # goldleaf-ADR-041: Contextual Parallelism — Full Read-Only `NaturalSpawner` Proposals, Empty-Halo Region Breaking, and Hybrid C11 Slab Parallel Mob Engine
 
-- **Status:** Accepted (In Implementation)
+- **Status:** Accepted (Implemented — Track 1 Contextual Splitting & Track 2 Read-Only Fan-Out Default-On; Track 3 C11 Parallel Mob + Kinematic Engine Opt-In)
 - **Date:** 2026-12-09
 - **Supersedes / Amends:** Extends `goldleaf-ADR-001` (Hybrid Engine Fork Charter), `goldleaf-ADR-008`, `goldleaf-ADR-028`, `goldleaf-ADR-035`, `goldleaf-ADR-037`, `goldleaf-ADR-039`, and `goldleaf-ADR-040`.
 
@@ -21,7 +21,7 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
 ## 2. Architectural Decisions
 
 ### 2.1 Baseline Hygiene — G1 Uncommit Ratio Tuning (`goldleaf-launch.py`)
-- Raise the default G1 `-XX:MaxHeapFreeRatio` from `35` to `50` while retaining `-XX:MinHeapFreeRatio=15` and `-XX:G1PeriodicGCInterval=15000`.
+- Raise the default G1 `-XX:MaxHeapFreeRatio` from `35` to `50` (`35` retained on tight `<= 2 GiB` heaps) while retaining `-XX:MinHeapFreeRatio=15` and `-XX:G1PeriodicGCInterval=15000`.
 - Explicit operator `--jvm-arg -XX:MaxHeapFreeRatio=...` always takes precedence and feeds into `compute_cache_key(...)`.
 
 ### 2.2 Track 2 — Full Read-Only Parallel `NaturalSpawner` Proposal Engine (`100%` Vanilla & Bukkit Parity)
@@ -35,8 +35,8 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
 - **Phase 3 (Owning `TickThread` Serial Commit):** Walks slots in deterministic order `0..workCount-1`, re-checks live per-player and global mobcaps, executes deferred slots serially, and commits surviving `SpawnProposal` records through exact vanilla `PreCreatureSpawnEvent`, `SpawnPlacements.isSpawnPositionOk`, `SpawnPlacements.checkSpawnRules`, `level.noCollision`, `getMobForSpawn`, `isValidPositionForMob`, `finalizeSpawn`, `addFreshEntityWithPassengers`, `afterSpawn`, `trackEntity`, and `updateFailurePlayerMobTypeMap`.
 - **Fail-Closed (`S-004`):** Any worker exception or `dispatchRange == false` falls back to exact serial `spawnCategoryForPositionInternal` for all eligible slots.
 
-### 2.3 Track 1 — Contextual Region-Breaking Heuristics (`Empty-Halo Seam Split`, Opt-In)
-- Gated behind `threading.contextual-region-splitting-enabled` (default `false`), `threading.contextual-region-split-enter-mspt` (default `35.0`), and `threading.contextual-region-split-cooldown-seconds` (default `20`).
+### 2.3 Track 1 — Contextual Region-Breaking Heuristics (`Empty-Halo Seam Split`, Default-On)
+- Gated behind `threading.contextual-region-splitting-enabled` (default `true`), `threading.contextual-region-split-enter-mspt` (default `35.0`), and `threading.contextual-region-split-cooldown-seconds` (default `20`).
 - Implemented via Layer 1 `io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi` and Layer 2 `dev.leafcraft.goldleaf.threading.GoldLeafContextualRegionSplitPolicy` registered in `ThreadingBootstrapRegistrar`.
 - **Folia Regionizer Halo Invariant Proof:**
   - Every non-empty `ThreadedRegionSection` (`chunkCount > 0`) MUST retain its complete `emptySectionCreateRadius` halo inside its own region so `CollisionUtil#isTickThreadFor(..., 4)` and `nonEmptyNeighbourBits` remain exact.
@@ -45,11 +45,11 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
   - At `grid-exponent: 4`, two non-empty clusters separated by `2` empty sections (`32` chunks / `512` blocks, e.g. `x=0` and `x=3`) split cleanly into `{0, 1}` and `{2, 3}` while keeping every active section's `16`-chunk halo; clusters separated by `1` empty section (`x=0` and `x=2`, sharing `x=1`) never split; activating a chunk inside `x=1` or `x=2` merges the two regions automatically on `addChunk`.
   - Per-region cooldown timestamps are stored in a bounded `ConcurrentHashMap<Long, Long>` evicted via `recordRegionRemoved(regionId)` (`S-002`).
 
-### 2.4 Track 3 — Hybrid C11 Slab Parallel Mob Engine (Opt-In for `!isFarmExempt` Mobs)
-- Gated behind `entities.parallel-mob-engine-enabled` (default `false`), `entities.parallel-mob-engine-enter-mspt` (default `35.0`), `entities.parallel-mob-engine-exit-mspt` (default `25.0`), `entities.parallel-mob-engine-min-mobs` (default `128`), and `entities.parallel-mob-engine-max-workers` (default `4`).
+### 2.4 Track 3 — Hybrid C11 Slab Parallel Mob & Kinematic Engine (Opt-In for `!isFarmExempt` Mobs)
+- Gated behind `entities.parallel-mob-engine-enabled` (default `false`), `entities.parallel-mob-engine-enter-mspt` (default `35.0`), `entities.parallel-mob-engine-exit-mspt` (default `25.0`), `entities.parallel-mob-engine-min-mobs` (default `128`), and `entities.parallel-mob-engine-max-workers` (default `0`, auto-scaling to idle tick threads up to `16`, valid range `[0, 32]`).
 - **Native C11 ABI (`goldleaf_native.h` / `goldleaf_native_core.c`):**
-  - Open-addressed Fibonacci-hash `GlSparseVoxelGrid` mapping 64-bit packed `(secX, secY, secZ)` keys (`INT64_MIN` = empty) to `GlLiveSectionDesc` (`GL_TILE_MODE_LIVE_FLAT_BITPACK`, `GL_TILE_MODE_UNIFORM`, `GL_TILE_MODE_NIBBLE_2KIB`), supporting arbitrarily large merged regions at signed `±30,000,000` coordinates.
-  - `_Static_assert`-verified `GlParallelMobIn96` (`96 B`), `GlParallelMobOut80` (`80 B`), and `GlParallelPlayer32` (`32 B`) structs.
+  - Open-addressed Fibonacci-hash `GlSparseVoxelGrid` mapping 64-bit packed `(secX, secY, secZ)` keys (`INT64_MIN` = empty) to `GlLiveSectionDesc` (`GL_TILE_MODE_LIVE_FLAT_BITPACK`, `GL_TILE_MODE_UNIFORM`, `GL_TILE_MODE_NIBBLE_2KIB`, `GL_TILE_MODE_LIVE_DELTA_ROARING`), supporting arbitrarily large merged regions at signed `±30,000,000` coordinates.
+  - `_Static_assert`-verified `GlParallelMobIn96` (`96 B`), `GlParallelMobOut80` (`80 B`), and `GlParallelPlayer32` (`32 B`) structs, alongside `gl_parallel_kinematic_step_range(...)` for eligible kinematic entities (`ItemEntity`, `ExperienceOrb`, in-ground `AbstractArrow`).
   - `gl_parallel_mob_step_range(...)` executes strictly read-only over inputs, players, and `GlSparseVoxelGrid` and writes only `out_mobs[i]`. Immediately emits `GL_MOB_OUT_DEFER_TO_SERIAL` on any fluid, hazard/special block, non-full-cube collision block, unmapped section boundary, sunlit sun-sensitive mob, complex step-up collision, or clear-LOS survival player within `followRange` (`GL_MOB_OUT_ACQUIRED_TARGET | GL_MOB_OUT_DEFER_TO_SERIAL`). Otherwise computes deterministic xorshift32 wander/idle steering, vanilla gravity (`-0.08`, `* 0.98`), ground drag (`0.91 * 0.6`), and exact full-cube AABB sweeps, emitting `GL_MOB_OUT_COMMIT_OK` (`+ ON_GROUND`, `CROSSED_CHUNK`, `GOAL_UPDATED`).
 - **Java Coordinator & Layer 1 Hook (`ParallelMobEngineSpi`, `ParallelMobEligibility`, `ParallelMobEngineCoordinator`, `ServerLevel`, `Mob`):**
   - Eligibility requires `!EntityOverflowGovernor.isFarmExempt(mob)`, strict vanilla ground-mob allowlist (`Zombie`, `Husk`, `Skeleton`, `Stray`, `Creeper`, `Spider`, `CaveSpider`, `Cow`, `Sheep`, `Pig`, `Chicken`), dry/not-burning/no-effects/no-vehicle/no-passenger/no-target/no-hurt state, and zero registered `EntityMoveEvent` listeners.
@@ -61,10 +61,10 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
 
 ## 3. Rollout Policy & Verification Gates
 
-- **Default Rollout (`Spawner On, Rest Opt-In`):**
-  - `goldleaf-launch.py` G1 `-XX:MaxHeapFreeRatio=50` active immediately.
-  - Track 2 full parallel `NaturalSpawner` proposals active whenever `threading.intra-region-read-fanout-enabled: true`.
-  - Track 1 (`threading.contextual-region-splitting-enabled: false`) and Track 3 (`entities.parallel-mob-engine-enabled: false`) opt-in by default until live `bamboo` soak and benchmark evidence validates promotion.
+- **Default Rollout (`Tracks 1 & 2 Default-On; Track 3 Opt-In`):**
+  - `goldleaf-launch.py` G1 `-XX:MaxHeapFreeRatio=50` (`35` on `<= 2 GiB` heaps) active immediately.
+  - Track 1 (`threading.contextual-region-splitting-enabled: true`) and Track 2 (`threading.intra-region-read-fanout-enabled: true`) are enabled by default.
+  - Track 3 (`entities.parallel-mob-engine-enabled: false`) remains opt-in by default.
 - **Verification Gates:**
   - `python3 -m unittest GoldLeaf/scripts/test_goldleaf_launch.py`
   - `./gradlew :folia-server:testGoldLeafNativeSanitizers` (ASan + UBSan over `GlSparseVoxelGrid` and `gl_parallel_mob_step_range`)
