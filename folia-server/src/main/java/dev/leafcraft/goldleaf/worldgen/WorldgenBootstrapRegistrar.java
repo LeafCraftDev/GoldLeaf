@@ -193,6 +193,29 @@ public final class WorldgenBootstrapRegistrar {
             }
 
             @Override
+            public boolean tryComputeCarverMask(
+                final List<net.minecraft.world.level.levelgen.carver.WorldCarver> uniformCarvers,
+                final net.minecraft.world.level.levelgen.WorldGenerationContext context,
+                final long baseSeed,
+                final int chunkX,
+                final int chunkZ,
+                final net.minecraft.world.level.chunk.CarvingMask mask
+            ) {
+                return NativeCpuCarverAccelerator.tryComputeCarverMask(
+                    uniformCarvers, context, baseSeed, chunkX, chunkZ, mask
+                );
+            }
+
+            @Override
+            public boolean tryPrimePostCarverHeightmaps(final ChunkAccess chunk, final boolean carvedMotionDiff) {
+                final TerrainGenerationAccelerator accel = TerrainGenerationAccelerator.get();
+                if (accel instanceof NativeCpuTerrainAccelerator nativeCpu) {
+                    return nativeCpu.tryPrimePostCarverHeightmaps(chunk, carvedMotionDiff);
+                }
+                return false;
+            }
+
+            @Override
             public PaperWorldgenSpi.@Nullable PrecomputedChunkLight tryComputeChunkLight(
                 final ChunkAccess chunk,
                 final Boolean[] emptySections,

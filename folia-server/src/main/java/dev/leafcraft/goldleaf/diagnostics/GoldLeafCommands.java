@@ -2,6 +2,7 @@ package dev.leafcraft.goldleaf.diagnostics;
 
 import dev.leafcraft.goldleaf.bot.SyntheticPlayerHandle;
 import dev.leafcraft.goldleaf.bot.SyntheticPlayerService;
+import dev.leafcraft.goldleaf.lifecycle.HibernationLifecycleSpi;
 import dev.leafcraft.goldleaf.security.DecodeTimePacketGuard;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine;
 import dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar;
@@ -28,6 +29,9 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code /goldleaf status} — prints a lock-free operational summary ({@code S-005}).</li>
  *   <li>{@code /goldleaf tp <x> <y> <z> [world]} — region-safe async cross-region teleport
  *       via {@link Player#teleportAsync(Location)} ({@code F-001..F-003}, {@code goldleaf-ADR-011}).</li>
+ *   <li>{@code /goldleaf hibernate <prepare [--force] [--no-gc]|resume|status>} — coordinates
+ *       plugin hibernation hooks and off-tick idle heap compaction ({@code goldleaf-ADR-016},
+ *       {@code goldleaf-ADR-037}, {@code S-004}, {@code S-005}).</li>
  *   <li>{@code /bot <spawn|despawn|list>} — manages opt-in region-safe synthetic players
  *       ({@code goldleaf-ADR-015}).</li>
  * </ul>
@@ -37,6 +41,7 @@ public final class GoldLeafCommands {
     private static final Logger LOGGER = LoggerFactory.getLogger(GoldLeafCommands.class);
     public static final String PERM_HUD = "goldleaf.hud";
     public static final String PERM_BOT = "goldleaf.bot";
+    public static final String PERM_HIBERNATE = "goldleaf.hibernate";
 
     private GoldLeafCommands() {
     }
@@ -51,11 +56,16 @@ public final class GoldLeafCommands {
 
     private static final class GoldLeafAdminCommand extends Command {
 
+        private static final String USAGE_GOLDLEAF =
+            "Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>|hibernate <prepare|resume|status>>";
+        private static final String USAGE_HIBERNATE =
+            "Usage: /goldleaf hibernate <prepare [--force] [--no-gc]|resume|status>";
+
         GoldLeafAdminCommand() {
             super(
                 "goldleaf",
                 "GoldLeaf diagnostics, live region HUD, and region-safe async teleport",
-                "/goldleaf <hud|status|tp <x> <y> <z> [world]>",
+                USAGE_GOLDLEAF,
                 List.of()
             );
             setPermission(PERM_HUD);
@@ -69,7 +79,7 @@ public final class GoldLeafCommands {
                 return true;
             }
             if (args.length == 0) {
-                sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>>");
+                sender.sendMessage(USAGE_GOLDLEAF);
                 return true;
             }
             final String sub = args[0].toLowerCase(Locale.ROOT);
@@ -78,7 +88,8 @@ public final class GoldLeafCommands {
                 case "status" -> handleStatus(sender);
                 case "tp" -> handleAsyncTeleport(sender, args);
                 case "shard" -> handleShard(sender, args);
-                default -> sender.sendMessage("Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>>");
+                case "hibernate" -> handleHibernate(sender, args);
+                default -> sender.sendMessage(USAGE_GOLDLEAF);
             }
             return true;
         }
@@ -89,10 +100,16 @@ public final class GoldLeafCommands {
                 return List.of();
             }
             if (args.length == 1) {
-                return filterPrefix(List.of("hud", "status", "tp", "shard"), args[0]);
+                return filterPrefix(List.of("hud", "status", "tp", "shard", "hibernate"), args[0]);
             }
             if (args.length == 2 && "shard".equalsIgnoreCase(args[0])) {
                 return filterPrefix(List.of("drain", "status"), args[1]);
+            }
+            if (args.length == 2 && "hibernate".equalsIgnoreCase(args[0])) {
+                return filterPrefix(List.of("prepare", "resume", "status"), args[1]);
+            }
+            if (args.length >= 3 && "hibernate".equalsIgnoreCase(args[0]) && "prepare".equalsIgnoreCase(args[1])) {
+                return filterPrefix(List.of("--force", "--no-gc"), args[args.length - 1]);
             }
             if (args.length == 3 && "shard".equalsIgnoreCase(args[0]) && "drain".equalsIgnoreCase(args[1])) {
                 final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
@@ -274,6 +291,77 @@ public final class GoldLeafCommands {
             }
         }
 
+        private static void handleHibernate(final CommandSender sender, final String[] args) {
+            if (!sender.hasPermission(PERM_HIBERNATE) && !sender.isOp()) {
+                sender.sendMessage("You lack permission '" + PERM_HIBERNATE + "' to control hibernation lifecycle.");
+                return;
+            }
+            if (args.length < 2) {
+                sender.sendMessage(USAGE_HIBERNATE);
+                return;
+            }
+            final HibernationLifecycleSpi.Registry registry = HibernationLifecycleSpi.Registry.global();
+            final String action = args[1].toLowerCase(Locale.ROOT);
+            switch (action) {
+                case "status" -> {
+                    final List<String> ids = registry.registeredIds();
+                    sender.sendMessage(
+                        "GoldLeaf Hibernate STATUS state=" + registry.state()
+                            + " hooks=" + ids.size()
+                            + " ids=" + ids
+                            + " players=" + currentOnlinePlayerCount()
+                    );
+                }
+                case "prepare" -> {
+                    boolean force = false;
+                    boolean runGc = true;
+                    for (int i = 2; i < args.length; i++) {
+                        if ("--force".equalsIgnoreCase(args[i])) {
+                            force = true;
+                        } else if ("--no-gc".equalsIgnoreCase(args[i])) {
+                            runGc = false;
+                        } else {
+                            sender.sendMessage("Unknown option '" + args[i] + "'. Usage: /goldleaf hibernate prepare [--force] [--no-gc]");
+                            return;
+                        }
+                    }
+                    final HibernationLifecycleSpi.PrepareResult result =
+                        registry.prepare(GoldLeafAdminCommand::currentOnlinePlayerCount, force, runGc);
+                    sender.sendMessage(
+                        String.format(
+                            Locale.ROOT,
+                            "GoldLeaf Hibernate PREPARE ok=%s reason=%s hooksRun=%d hooksFailed=%d gc=%s gcMs=%d heapBeforeMiB=%.1f heapAfterMiB=%.1f",
+                            result.allowed(),
+                            result.reason(),
+                            result.hooksRun(),
+                            result.hooksFailed(),
+                            result.gcExecuted(),
+                            result.gcDurationMs(),
+                            result.usedHeapBeforeBytes() / (1024.0 * 1024.0),
+                            result.usedHeapAfterBytes() / (1024.0 * 1024.0)
+                        )
+                    );
+                }
+                case "resume" -> {
+                    final HibernationLifecycleSpi.ResumeResult result = registry.resume();
+                    sender.sendMessage(
+                        "GoldLeaf Hibernate RESUME wasPrepared=" + result.wasPrepared()
+                            + " hooksRun=" + result.hooksRun()
+                            + " hooksFailed=" + result.hooksFailed()
+                            + " failedIds=" + result.failedHookIds()
+                    );
+                }
+                default -> sender.sendMessage(USAGE_HIBERNATE);
+            }
+        }
+
+        private static int currentOnlinePlayerCount() {
+            if (Bukkit.getServer() != null) {
+                return Bukkit.getOnlinePlayers().size();
+            }
+            return 0;
+        }
+
         private static byte[] capturePlayerDrainSnapshot(
             final net.minecraft.server.level.ServerPlayer player,
             final String targetShard,
@@ -362,7 +450,7 @@ public final class GoldLeafCommands {
     private static final class BotAdminCommand extends Command {
 
         BotAdminCommand() {
-            super("bot", "Manage GoldLeaf region-safe synthetic players (ADR-015)", "/bot <spawn|despawn|list> [name]", List.of());
+            super("bot", "Manage GoldLeaf region-safe synthetic players (ADR-015)", "/bot <spawn|action|despawn|list> [name]", List.of());
             setPermission(PERM_BOT);
         }
 
@@ -374,7 +462,7 @@ public final class GoldLeafCommands {
                 return true;
             }
             if (args.length == 0) {
-                sender.sendMessage("Usage: /bot <spawn <name>|despawn <name>|list>");
+                sender.sendMessage("Usage: /bot <spawn <name>|action <name> <attack|use|sneak|sprint|drop|look|move>|despawn <name>|list>");
                 return true;
             }
             final String sub = args[0].toLowerCase(Locale.ROOT);
@@ -432,6 +520,89 @@ public final class GoldLeafCommands {
                     }
                     return true;
                 }
+                case "action" -> {
+                    if (args.length < 3) {
+                        sender.sendMessage("Usage: /bot action <name> <attack|use|drop|sneak|sprint|look|move|stop> [once|continuous|interval <ticks>|stop|args]");
+                        return true;
+                    }
+                    final String name = args[1];
+                    final UUID uuid = SyntheticPlayerService.deterministicUuid(name);
+                    final String actionToken = args[2].toLowerCase(Locale.ROOT);
+                    if ("stop".equals(actionToken)) {
+                        final dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind stopKind;
+                        if (args.length < 4 || "all".equalsIgnoreCase(args[3])) {
+                            stopKind = null;
+                        } else {
+                            stopKind = parseRepeatableKind(args[3]);
+                            if (stopKind == null) {
+                                sender.sendMessage("Invalid stop target '" + args[3] + "'. Expected: attack, use, drop, or all.");
+                                return true;
+                            }
+                        }
+                        try {
+                            service.stopAction(uuid, stopKind).whenComplete((stopped, err) -> {
+                                if (err != null) {
+                                    final Throwable cause = err instanceof java.util.concurrent.CompletionException && err.getCause() != null
+                                        ? err.getCause()
+                                        : err;
+                                    LOGGER.warn("[GoldLeaf-Commands S-004] /bot action stop '{}' failed", name, cause);
+                                    sender.sendMessage("Failed stopping bot action for '" + name + "': "
+                                        + (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName()));
+                                } else {
+                                    sender.sendMessage("Stopped " + stopped + " repeating action(s) on synthetic player '" + name + "'.");
+                                }
+                            });
+                        } catch (final RuntimeException ex) {
+                            sender.sendMessage("Cannot stop action on bot '" + name + "': " + ex.getMessage());
+                        }
+                        return true;
+                    }
+                    final dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind repeatableKind = parseRepeatableKind(actionToken);
+                    if (repeatableKind != null && args.length >= 4 && "stop".equalsIgnoreCase(args[3])) {
+                        try {
+                            service.stopAction(uuid, repeatableKind).whenComplete((stopped, err) -> {
+                                if (err != null) {
+                                    final Throwable cause = err instanceof java.util.concurrent.CompletionException && err.getCause() != null
+                                        ? err.getCause()
+                                        : err;
+                                    LOGGER.warn("[GoldLeaf-Commands S-004] /bot action '{}' stop failed", name, cause);
+                                    sender.sendMessage("Failed stopping " + repeatableKind + " for '" + name + "': "
+                                        + (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName()));
+                                } else {
+                                    sender.sendMessage("Stopped " + repeatableKind + " (" + stopped + ") on synthetic player '" + name + "'.");
+                                }
+                            });
+                        } catch (final RuntimeException ex) {
+                            sender.sendMessage("Cannot stop action on bot '" + name + "': " + ex.getMessage());
+                        }
+                        return true;
+                    }
+                    final dev.leafcraft.goldleaf.bot.SyntheticPlayerAction action = parseBotAction(args);
+                    if (action == null) {
+                        sender.sendMessage("Invalid bot action '" + args[2] + "'. Expected: attack|use|drop [once|continuous|interval <1..72000>|stop], stop [attack|use|drop|all], sneak [true|false], sprint [true|false], look <yaw> <pitch>, move <dx> <dy> <dz>.");
+                        return true;
+                    }
+                    try {
+                        service.dispatchAction(uuid, action).whenComplete((drained, err) -> {
+                            if (err != null) {
+                                final Throwable cause = err instanceof java.util.concurrent.CompletionException && err.getCause() != null
+                                    ? err.getCause()
+                                    : err;
+                                LOGGER.warn("[GoldLeaf-Commands S-004] /bot action '{}' failed", name, cause);
+                                sender.sendMessage("Failed bot action for '" + name + "': "
+                                    + (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName()));
+                            } else if (action.isRepeating()) {
+                                sender.sendMessage("Scheduled repeating " + action.kind()
+                                    + " (interval=" + action.effectiveIntervalTicks() + "t) on synthetic player '" + name + "'.");
+                            } else {
+                                sender.sendMessage("Dispatched " + action.kind() + " to synthetic player '" + name + "'.");
+                            }
+                        });
+                    } catch (final RuntimeException ex) {
+                        sender.sendMessage("Cannot run action on bot '" + name + "': " + ex.getMessage());
+                    }
+                    return true;
+                }
                 case "despawn" -> {
                     if (args.length < 2) {
                         sender.sendMessage("Usage: /bot despawn <name>");
@@ -447,9 +618,99 @@ public final class GoldLeafCommands {
                     return true;
                 }
                 default -> {
-                    sender.sendMessage("Usage: /bot <spawn <name>|despawn <name>|list>");
+                    sender.sendMessage("Usage: /bot <spawn <name>|action <name> <kind>|despawn <name>|list>");
                     return true;
                 }
+            }
+        }
+
+        private static dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.@org.jspecify.annotations.Nullable Kind parseRepeatableKind(
+            final String token
+        ) {
+            return switch (token.toLowerCase(Locale.ROOT)) {
+                case "attack" -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind.ATTACK;
+                case "use" -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind.USE_ITEM;
+                case "drop" -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind.DROP_STACK;
+                default -> null;
+            };
+        }
+
+        private static dev.leafcraft.goldleaf.bot.@org.jspecify.annotations.Nullable SyntheticPlayerAction parseRepeatableAction(
+            final dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind kind,
+            final String[] args
+        ) {
+            int intervalTicks = 0;
+            boolean continuous = false;
+            if (args.length >= 4) {
+                final String mode = args[3].toLowerCase(Locale.ROOT);
+                switch (mode) {
+                    case "once" -> {
+                        intervalTicks = 0;
+                        continuous = false;
+                    }
+                    case "continuous" -> {
+                        intervalTicks = 1;
+                        continuous = true;
+                    }
+                    case "interval" -> {
+                        if (args.length < 5) {
+                            return null;
+                        }
+                        final int parsed = Integer.parseInt(args[4]);
+                        if (parsed < 1 || parsed > dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.MAX_INTERVAL_TICKS) {
+                            return null;
+                        }
+                        intervalTicks = parsed;
+                        continuous = false;
+                    }
+                    default -> {
+                        return null;
+                    }
+                }
+            }
+            return switch (kind) {
+                case ATTACK -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.attack(intervalTicks, continuous);
+                case USE_ITEM -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.useItem(intervalTicks, continuous);
+                case DROP_STACK -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.dropStack(intervalTicks, continuous);
+                default -> null;
+            };
+        }
+
+        private static dev.leafcraft.goldleaf.bot.@org.jspecify.annotations.Nullable SyntheticPlayerAction parseBotAction(
+            final String[] args
+        ) {
+            final String kind = args[2].toLowerCase(Locale.ROOT);
+            try {
+                return switch (kind) {
+                    case "attack" -> parseRepeatableAction(
+                        dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind.ATTACK, args
+                    );
+                    case "use" -> parseRepeatableAction(
+                        dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind.USE_ITEM, args
+                    );
+                    case "drop" -> parseRepeatableAction(
+                        dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.Kind.DROP_STACK, args
+                    );
+                    case "sneak" -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.sneak(
+                        args.length < 4 || Boolean.parseBoolean(args[3])
+                    );
+                    case "sprint" -> dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.sprint(
+                        args.length < 4 || Boolean.parseBoolean(args[3])
+                    );
+                    case "look" -> args.length >= 5
+                        ? dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.look(
+                            Float.parseFloat(args[3]), Float.parseFloat(args[4])
+                        )
+                        : null;
+                    case "move" -> args.length >= 6
+                        ? dev.leafcraft.goldleaf.bot.SyntheticPlayerAction.move(
+                            Double.parseDouble(args[3]), Double.parseDouble(args[4]), Double.parseDouble(args[5])
+                        )
+                        : null;
+                    default -> null;
+                };
+            } catch (final NumberFormatException ignored) {
+                return null;
             }
         }
 
@@ -460,16 +721,35 @@ public final class GoldLeafCommands {
             }
             if (args.length == 1) {
                 final String prefix = args[0] == null ? "" : args[0].toLowerCase(Locale.ROOT);
-                return List.of("spawn", "despawn", "list").stream()
+                return List.of("spawn", "action", "despawn", "list").stream()
                     .filter(s -> s.startsWith(prefix))
                     .toList();
             }
-            if (args.length == 2 && "despawn".equalsIgnoreCase(args[0])) {
+            if (args.length == 2 && ("despawn".equalsIgnoreCase(args[0]) || "action".equalsIgnoreCase(args[0]))) {
                 final String prefix = args[1] == null ? "" : args[1].toLowerCase(Locale.ROOT);
                 return SyntheticPlayerService.global().activeHandles().stream()
                     .map(SyntheticPlayerHandle::name)
                     .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(prefix))
                     .toList();
+            }
+            if (args.length == 3 && "action".equalsIgnoreCase(args[0])) {
+                final String prefix = args[2] == null ? "" : args[2].toLowerCase(Locale.ROOT);
+                return List.of("attack", "use", "drop", "sneak", "sprint", "look", "move", "stop").stream()
+                    .filter(s -> s.startsWith(prefix))
+                    .toList();
+            }
+            if (args.length == 4 && "action".equalsIgnoreCase(args[0])) {
+                final String prefix = args[3] == null ? "" : args[3].toLowerCase(Locale.ROOT);
+                if ("stop".equalsIgnoreCase(args[2])) {
+                    return List.of("all", "attack", "use", "drop").stream()
+                        .filter(s -> s.startsWith(prefix))
+                        .toList();
+                }
+                if (parseRepeatableKind(args[2]) != null) {
+                    return List.of("once", "continuous", "interval", "stop").stream()
+                        .filter(s -> s.startsWith(prefix))
+                        .toList();
+                }
             }
             return List.of();
         }

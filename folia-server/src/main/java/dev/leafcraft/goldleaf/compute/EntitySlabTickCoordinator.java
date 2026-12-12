@@ -187,7 +187,7 @@ public final class EntitySlabTickCoordinator {
         final long trackerSkips = RegionEntityTrackerSlab.totalFastPathSkips();
         if (gpu > 0L || cpu > 0L || ovfTicks > 0L || k4Calls > 0L || poiNegHits > 0L || poiNegStores > 0L || trackerEval > 0L) {
             LOGGER.info(
-                "[GoldLeaf-EntitySlab] shutdown summary: gpuDispatches={} cpuDispatches={} gpuInFlightSkips={} k2ZeroSkips={} k2GpuPushApplied={} k2TotalChecks={} k3aDespawnSkips={} overflowTicks={} overflowAiChecks={} overflowAiSkips={} overflowFarmExempts={} overflowK3aHits={} k4Calls={} k4Hits={} k4FarmExempts={} k4StuckFallbacks={} k4BlockedFallbacks={} k4Steps={} poiNegCacheHits={} poiNegCacheStores={} trackerBatchEval={} trackerFastSkips={}",
+                "[GoldLeaf-EntitySlab] shutdown summary: gpuDispatches={} cpuDispatches={} gpuInFlightSkips={} k2ZeroSkips={} k2GpuPushApplied={} k2TotalChecks={} k3aDespawnSkips={} overflowTicks={} overflowAiChecks={} overflowAiSkips={} overflowFarmExempts={} overflowK3aHits={} k4Calls={} k4Hits={} k4FarmExempts={} k4StuckFallbacks={} k4BlockedFallbacks={} k4Steps={} k4Int8Tier={} k4CpuSimd={} k4Gpu={} k4Npu={} k4Java={} poiNegCacheHits={} poiNegCacheStores={} trackerBatchEval={} trackerFastSkips={}",
                 gpu,
                 cpu,
                 TOTAL_GPU_IN_FLIGHT_SKIPS.get(),
@@ -206,6 +206,11 @@ public final class EntitySlabTickCoordinator {
                 K4PathPlanner.totalStuckFallbacks(),
                 K4PathPlanner.totalBlockedFallbacks(),
                 K4PathPlanner.totalStepsEmitted(),
+                K4PathPlanner.activeInt8TierName(),
+                K4PathPlanner.totalCpuSimdEvals(),
+                K4PathPlanner.totalGpuEvals(),
+                K4PathPlanner.totalNpuEvals(),
+                K4PathPlanner.totalJavaEvals(),
                 poiNegHits,
                 poiNegStores,
                 trackerEval,

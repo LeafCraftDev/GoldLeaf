@@ -225,6 +225,9 @@ public final class GoldLeafShardEngine implements
     private record StoredPendingHandoff(RegionMigrationHook.PendingPlayerHandoff target, long expiresAtMs) {
     }
 
+    private record StoredPendingClientEntityId(int entityId, long expiresAtMs) {
+    }
+
     private record StoredPendingPlayerState(
         String sourceShardId,
         long transferId,
@@ -446,6 +449,7 @@ public final class GoldLeafShardEngine implements
     private final ConcurrentHashMap<UUID, Long> disconnectSaveSuppressUntilMs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, StoredPendingHandoff> pendingInboundHandoffs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, StoredPendingPlayerState> pendingInboundPlayerStates = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, StoredPendingClientEntityId> pendingProxyTagEntityIds = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, FragmentAssembly> inboundFragmentAssemblies = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, OutboundPlayerStateTransfer> unackedOutboundTransfers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, OutboundTransferRef> latestOutboundTransferByPlayer = new ConcurrentHashMap<>();
@@ -484,6 +488,7 @@ public final class GoldLeafShardEngine implements
     private final LongAdder loadRebalancesInitiated = new LongAdder();
     private volatile double lastLocalMsptMean = 0.0D;
     private volatile int lastLocalActivePlayers = 0;
+    private volatile long lastLocalNvmeFreeMb = 0L;
     private final LongAdder membershipSyncsReceived = new LongAdder();
     private final ConcurrentHashMap<UUID, ActiveOutboundTransfer> outboundTransfers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, LeaseTransferStatus> completedTransferStatuses = new ConcurrentHashMap<>();
@@ -589,6 +594,15 @@ public final class GoldLeafShardEngine implements
         this.residencyManager = Objects.requireNonNull(residencyManager, "residencyManager");
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.leaseTable.setHandoffHysteresisBlocks(this.config.handoffHysteresisBlocks);
+        this.leaseTable.setCrowdOffloadMembershipCheck((worldId, sectionX, sectionZ) -> {
+            final var roster = this.crowdOffloadCoordinator.getActiveRoster(
+                worldId,
+                sectionX,
+                sectionZ,
+                this.clockMs.getAsLong()
+            );
+            return roster != null && roster.offloadShardIds().contains(this.leaseTable.localNodeId());
+        });
         final boolean hasSecret = this.config.clusterSecret != null && !this.config.clusterSecret.isBlank();
         this.transport.configurePeerAuthentication(hasSecret ? this.config.clusterSecret : "", this::isProxyPeerId);
         final boolean hasJoinSeeds = this.config.join != null && !this.config.join.isEmpty();
@@ -1815,6 +1829,36 @@ public final class GoldLeafShardEngine implements
         return entry != null && this.clockMs.getAsLong() < entry.expiresAtMs();
     }
 
+    @Override
+    public int consumePendingClientEntityId(final UUID playerId) {
+        if (this.closed.get() || playerId == null) {
+            return GoldLeafProxyTagCodec.NO_ORIGIN_ENTITY_ID;
+        }
+        final StoredPendingClientEntityId entry = this.pendingProxyTagEntityIds.remove(playerId);
+        if (entry == null || this.clockMs.getAsLong() >= entry.expiresAtMs() || entry.entityId() <= 0) {
+            return GoldLeafProxyTagCodec.NO_ORIGIN_ENTITY_ID;
+        }
+        return entry.entityId();
+    }
+
+    @Override
+    public boolean hasPendingCrossShardHandoff(final UUID playerId) {
+        if (this.closed.get() || playerId == null) {
+            return false;
+        }
+        final long now = this.clockMs.getAsLong();
+        final StoredPendingHandoff handoff = this.pendingInboundHandoffs.get(playerId);
+        if (handoff != null && now < handoff.expiresAtMs()) {
+            return true;
+        }
+        final StoredPendingPlayerState state = this.pendingInboundPlayerStates.get(playerId);
+        if (state != null && now < state.expiresAtMs()) {
+            return true;
+        }
+        final StoredPendingClientEntityId proxyEntity = this.pendingProxyTagEntityIds.get(playerId);
+        return proxyEntity != null && now < proxyEntity.expiresAtMs() && proxyEntity.entityId() > 0;
+    }
+
     // =========================================================================
     // Layer 1 SPI: RegionShardArbitrator
     // =========================================================================
@@ -2609,6 +2653,7 @@ public final class GoldLeafShardEngine implements
         final GoldLeafConfig.Sharding.Placement placement = effectivePlacement();
         this.lastLocalMsptMean = Math.max(0, msptMeanMicros) / 1_000.0D;
         this.lastLocalActivePlayers = Math.max(0, activePlayers);
+        this.lastLocalNvmeFreeMb = Math.max(0L, nvmeFreeMb);
         final String mcHost = (this.config.mcAdvertiseHost != null && !this.config.mcAdvertiseHost.isBlank())
             ? this.config.mcAdvertiseHost
             : this.config.bindHost;
@@ -3827,14 +3872,27 @@ public final class GoldLeafShardEngine implements
             return false;
         }
         try {
+            final long now = this.clockMs.getAsLong();
             final GoldLeafProxyTagCodec.ProxyTag tag = GoldLeafProxyTagCodec.decodeAndVerify(
                 payload,
                 playerId,
                 this.config.clusterSecret,
-                this.clockMs.getAsLong(),
+                now,
                 this.config.clockSkewMaxMs
             );
             bindPlayerProxy(playerId, tag.proxyId(), tag.localeGroup());
+            if (tag.originEntityId() > 0) {
+                if (this.pendingProxyTagEntityIds.size() >= 64) {
+                    this.pendingProxyTagEntityIds.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs());
+                }
+                final long ttlMs = Math.max(10_000L, this.config.clockSkewMaxMs);
+                this.pendingProxyTagEntityIds.put(
+                    playerId,
+                    new StoredPendingClientEntityId(tag.originEntityId(), now + ttlMs)
+                );
+            } else {
+                this.pendingProxyTagEntityIds.remove(playerId);
+            }
             return true;
         } catch (final IOException ex) {
             LOGGER.warn(
@@ -3862,6 +3920,7 @@ public final class GoldLeafShardEngine implements
     public void unbindPlayerProxy(final UUID playerId) {
         if (playerId != null) {
             this.playerProxyBindings.remove(playerId);
+            this.pendingProxyTagEntityIds.remove(playerId);
         }
     }
 
@@ -4387,7 +4446,7 @@ public final class GoldLeafShardEngine implements
     // =========================================================================
 
     public int localCapacityWeightMilli() {
-        return this.resolveLocalCapacityWeightMilli(0L);
+        return this.resolveLocalCapacityWeightMilli(this.lastLocalNvmeFreeMb);
     }
 
     public long backupRegionsSynced() {
@@ -4838,9 +4897,9 @@ public final class GoldLeafShardEngine implements
                 new ShardPlacementPolicy.ShardCandidate(
                     localId,
                     normalizeLocaleGroup(this.config.localeGroup),
-                    this.resolveLocalCapacityWeightMilli(0L),
-                    0,
-                    0.0D,
+                    this.resolveLocalCapacityWeightMilli(this.lastLocalNvmeFreeMb),
+                    this.lastLocalActivePlayers,
+                    this.lastLocalMsptMean,
                     true
                 )
             );
@@ -5298,6 +5357,8 @@ public final class GoldLeafShardEngine implements
         this.regionSubscribers.clear();
         this.inFlightHandoffUntilMs.clear();
         this.pendingInboundHandoffs.clear();
+        this.pendingInboundPlayerStates.clear();
+        this.pendingProxyTagEntityIds.clear();
         this.latestOutboundTransferByPlayer.clear();
         this.deferredHandoffsByTransferId.clear();
         this.outboundTransfers.clear();

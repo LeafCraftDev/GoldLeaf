@@ -9,6 +9,8 @@ import org.jspecify.annotations.Nullable;
  * <p>When registered by a multi-node sharding engine, records 4-byte packed voxel mutations
  * {@code ((localPos12 + 1) << 19) | (runtimeStateId & 0x7FFFF)} on the owning region thread and
  * receives end-of-tick halo delta flushes. Idle cost when unregistered is a single volatile read.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-034
  */
 public interface DirtyVoxelHaloSink {
 

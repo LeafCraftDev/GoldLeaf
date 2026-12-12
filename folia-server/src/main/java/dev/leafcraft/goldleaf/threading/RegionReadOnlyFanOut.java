@@ -36,11 +36,26 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
 
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final int MAX_HYSTERESIS_REGIONS = 4096;
+    private static final int AUTO_SCALE_MAX_WORKERS_CAP = 16;
 
     private volatile boolean enabled;
     private volatile double enterMspt;
     private volatile double exitMspt;
     private volatile int maxWorkers;
+
+    /**
+     * Resolves configured {@code maxWorkers} ({@code 0} = auto-scale to configured tick threads
+     * minus 1, capped at {@value #AUTO_SCALE_MAX_WORKERS_CAP}; explicit {@code 1..32} honored).
+     */
+    public static int resolveEffectiveMaxWorkers(final int configuredMaxWorkers) {
+        if (configuredMaxWorkers <= 0) {
+            return Math.min(
+                AUTO_SCALE_MAX_WORKERS_CAP,
+                Math.max(1, TickRegionScheduler.getConfiguredTickThreads() - 1)
+            );
+        }
+        return Math.min(32, configuredMaxWorkers);
+    }
 
     private final IntUnaryOperator idleWorkersSupplier;
     private final DoubleSupplier regionMsptSupplier;
@@ -95,7 +110,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
         this.enabled = enabled;
         this.enterMspt = enterMspt;
         this.exitMspt = exitMspt;
-        this.maxWorkers = Math.max(1, Math.min(16, maxWorkers));
+        this.maxWorkers = Math.max(0, Math.min(32, maxWorkers));
         if (!enabled) {
             this.regionActiveState.clear();
             this.shutdownPool();
@@ -113,7 +128,8 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
         if (!this.enabled) {
             return 0;
         }
-        return Math.max(0, Math.min(this.maxWorkers, this.idleWorkersSupplier.applyAsInt(this.maxWorkers)));
+        final int effectiveMax = resolveEffectiveMaxWorkers(this.maxWorkers);
+        return Math.max(0, Math.min(effectiveMax, this.idleWorkersSupplier.applyAsInt(effectiveMax)));
     }
 
     @Override
@@ -170,7 +186,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
             return false;
         }
 
-        final ExecutorService pool = this.ensurePool(this.maxWorkers);
+        final ExecutorService pool = this.ensurePool(resolveEffectiveMaxWorkers(this.maxWorkers));
         if (pool == null || pool.isShutdown()) {
             return false;
         }

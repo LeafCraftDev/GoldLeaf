@@ -159,4 +159,71 @@ public final class CrossShardPlayerReplicaTest {
             assertEquals(0, mgrA.remoteSnapshotCount());
         }
     }
+
+    @Test
+    void testJoiningAndLocalAuthorityGuardsBlockStaleReplicaAndAwaitPendingRemoval() {
+        final AtomicLong clock = new AtomicLong(20_000L);
+        final GoldLeafConfig.Sharding cfg = new GoldLeafConfig.Sharding();
+        cfg.enabled = true;
+        cfg.nodeId = "shard-b";
+        final GoldLeafShardPeerTransport transport = GoldLeafShardPeerTransport.createLoopback(
+            "shard-b",
+            java.util.Set.of("shard-c"),
+            (target, bytes) -> {
+            }
+        );
+        try (GoldLeafShardEngine engine = new GoldLeafShardEngine(
+                cfg, new GoldLeafShardLeaseTable("shard-b", clock::get), transport, new LcaResidencyManager(64), clock::get);
+            CrossShardPlayerReplicaManager mgr = new CrossShardPlayerReplicaManager(engine, cfg.visibility, clock::get, false)) {
+            final UUID playerId = UUID.randomUUID();
+            final var staleKinematic = new GoldLeafShardPeerTransport.PlayerKinematicEntry(
+                playerId,
+                "SeamBouncer",
+                516.84D,
+                72.0D,
+                -8.5D,
+                0.0F,
+                0.0F,
+                0.0F,
+                GoldLeafShardPeerTransport.KINEMATIC_FLAG_ON_GROUND
+            );
+            final var batch = new GoldLeafShardPeerTransport.PlayerKinematicBatch(
+                "shard-c",
+                "minecraft:overworld",
+                List.of(staleKinematic)
+            );
+
+            // 1. While joining guard is active, stale 0x1C kinematics must be rejected.
+            mgr.markJoiningPlayerGuard(playerId);
+            assertTrue(mgr.hasJoiningPlayerGuard(playerId));
+            mgr.onInboundKinematicBatch(batch);
+            assertNull(mgr.getRemoteSnapshot(playerId), "Joining guard must suppress stale remote snapshots");
+
+            // 2. After guard release, active local authority (online or mid-teleportAsync) still suppresses replicas.
+            mgr.releaseJoiningPlayerGuard(playerId);
+            assertFalse(mgr.hasJoiningPlayerGuard(playerId));
+            mgr.setLocalAuthorityCheckForTest(id -> playerId.equals(id));
+            mgr.onInboundKinematicBatch(batch);
+            assertNull(mgr.getRemoteSnapshot(playerId), "Active/mid-teleport local authority must suppress replicas");
+
+            // 3. Once no longer local, kinematics are accepted normally.
+            mgr.setLocalAuthorityCheckForTest(id -> false);
+            mgr.onInboundKinematicBatch(batch);
+            assertNotNull(mgr.getRemoteSnapshot(playerId), "Remote player kinematics should be tracked once non-local");
+
+            // 4. ensureNoCrossRegionReplicaConflict must await tracked pending async removals and clean up map (S-002).
+            final java.util.concurrent.CompletableFuture<Void> pendingRemoval = new java.util.concurrent.CompletableFuture<>();
+            mgr.trackPendingRemovalForTest(playerId, pendingRemoval);
+            assertEquals(1, mgr.pendingReplicaRemovalCount());
+            final java.util.concurrent.CompletableFuture<Void> barrier =
+                mgr.ensureNoCrossRegionReplicaConflict(null, playerId, new net.minecraft.world.level.ChunkPos(32, -1), 7007);
+            assertTrue(mgr.hasJoiningPlayerGuard(playerId));
+            assertNull(mgr.getRemoteSnapshot(playerId), "ensureNoCrossRegionReplicaConflict must evict stale remote snapshot");
+            assertFalse(barrier.isDone(), "PrepareSpawnTask barrier must wait for in-flight async replica removal");
+
+            pendingRemoval.complete(null);
+            assertTrue(barrier.isDone(), "Barrier must complete once async replica removal completes");
+            assertEquals(0, mgr.pendingReplicaRemovalCount(), "Completed pending removal must be evicted from map (S-002)");
+        }
+    }
 }

@@ -22,6 +22,7 @@ import os
 import pathlib
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,13 +35,43 @@ MIN_LEYDEN_JAVA_MAJOR = 25
 DEFAULT_UNCOMMIT_DELAY_SEC = 30
 DEFAULT_MIN_HEAP_BYTES = 256 * 1024 * 1024
 DEFAULT_CODE_CACHE_SIZE = "128m"
+TIGHT_1G_CODE_CACHE_SIZE = "64m"
+TIGHT_2G_CODE_CACHE_SIZE = "96m"
 DEFAULT_NETTY_DIRECT_ARENAS = 4
+TIGHT_1G_NETTY_DIRECT_ARENAS = 1
+TIGHT_2G_NETTY_DIRECT_ARENAS = 2
 DEFAULT_NETTY_MAX_ORDER = 9
+TIGHT_2G_NETTY_MAX_ORDER = 8
+TIGHT_HEAP_1G_BYTES = 1024 * 1024 * 1024
+TIGHT_HEAP_2G_BYTES = 2 * 1024 * 1024 * 1024
 HIGH_CORE_CAP_THRESHOLD = 8
 LINUX_MALLOC_ENV_DEFAULTS = (
     ("MALLOC_ARENA_MAX", "2"),
     ("MALLOC_MMAP_THRESHOLD_", "131072"),
 )
+TIGHT_2G_MALLOC_MMAP_THRESHOLD = "65536"
+ALLOCATOR_LIB_CANDIDATES = {
+    "mimalloc": (
+        "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2",
+        "/usr/lib/aarch64-linux-gnu/libmimalloc.so.2",
+        "/usr/lib64/libmimalloc.so.2",
+        "/usr/lib/libmimalloc.so.2",
+        "/usr/lib/x86_64-linux-gnu/libmimalloc.so",
+        "/usr/lib/aarch64-linux-gnu/libmimalloc.so",
+        "/usr/lib64/libmimalloc.so",
+        "/usr/lib/libmimalloc.so",
+    ),
+    "jemalloc": (
+        "/usr/lib/x86_64-linux-gnu/libjemalloc.so.2",
+        "/usr/lib/aarch64-linux-gnu/libjemalloc.so.2",
+        "/usr/lib64/libjemalloc.so.2",
+        "/usr/lib/libjemalloc.so.2",
+        "/usr/lib/x86_64-linux-gnu/libjemalloc.so",
+        "/usr/lib/aarch64-linux-gnu/libjemalloc.so",
+        "/usr/lib64/libjemalloc.so",
+        "/usr/lib/libjemalloc.so",
+    ),
+}
 ZGC_MIN_LOGICAL_CORES = 6
 ZGC_MIN_MAX_HEAP_BYTES = 4 * 1024 * 1024 * 1024
 DISPOSABLE_SERVER_ARGS = ("--nogui", "--nojline")
@@ -204,21 +235,88 @@ def format_ram_flag_value(num_bytes: int) -> str:
     return str(num_bytes)
 
 
+def detect_allocator_library(
+    allocator: str,
+    *,
+    search_paths: dict[str, tuple[str, ...]] | None = None,
+) -> str | None:
+    if allocator not in ("mimalloc", "jemalloc"):
+        return None
+    table = ALLOCATOR_LIB_CANDIDATES if search_paths is None else search_paths
+    for candidate in table.get(allocator, ()):
+        if pathlib.Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def resolve_effective_max_heap_bytes(
+    user_jvm_args: list[str],
+    *,
+    max_ram: str | None = None,
+    host_ram_bytes: int | None = None,
+) -> int:
+    user_xmx_spec: str | None = None
+    for arg in user_jvm_args:
+        if arg.startswith("-Xmx") and len(arg) > 4:
+            user_xmx_spec = arg[4:]
+    if user_xmx_spec is not None:
+        try:
+            return parse_ram_bytes(user_xmx_spec)
+        except ValueError:
+            return 0
+    if max_ram is not None:
+        return parse_ram_bytes(max_ram)
+    detected_ram = detect_host_ram_bytes() if host_ram_bytes is None else max(0, host_ram_bytes)
+    return detected_ram // 4
+
+
 def resolve_launch_env(
     base_env: dict[str, str] | None = None,
     *,
     gc_profile: str = "auto",
     no_native_caps: bool = False,
     platform_name: str | None = None,
+    max_heap_bytes: int | None = None,
+    allocator: str = "glibc",
+    allocator_search_paths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
+    if allocator not in ("glibc", "auto", "jemalloc", "mimalloc"):
+        raise ValueError(f"Unsupported --allocator value: {allocator!r}")
     env = dict(os.environ if base_env is None else base_env)
     injected: dict[str, str] = {}
     plat = sys.platform if platform_name is None else platform_name
-    if gc_profile != "none" and not no_native_caps and plat.startswith("linux"):
-        for key, value in LINUX_MALLOC_ENV_DEFAULTS:
-            if key not in env:
-                env[key] = value
-                injected[key] = value
+    if plat.startswith("linux"):
+        preload_lib: str | None = None
+        if allocator in ("jemalloc", "mimalloc"):
+            preload_lib = detect_allocator_library(allocator, search_paths=allocator_search_paths)
+            if preload_lib is None:
+                raise ValueError(
+                    f"Requested --allocator={allocator}, but no shared library was found on this host"
+                )
+        elif allocator == "auto":
+            preload_lib = (
+                detect_allocator_library("mimalloc", search_paths=allocator_search_paths)
+                or detect_allocator_library("jemalloc", search_paths=allocator_search_paths)
+            )
+
+        if preload_lib is not None:
+            existing_preload = env.get("LD_PRELOAD", "").strip()
+            existing_parts = [p for p in re.split(r"[:\s]+", existing_preload) if p]
+            if preload_lib not in existing_parts:
+                new_preload = f"{preload_lib}:{existing_preload}" if existing_preload else preload_lib
+                env["LD_PRELOAD"] = new_preload
+                injected["LD_PRELOAD"] = new_preload
+        elif gc_profile != "none" and not no_native_caps:
+            tight_2g = max_heap_bytes is not None and 0 < max_heap_bytes <= TIGHT_HEAP_2G_BYTES
+            for key, default_value in LINUX_MALLOC_ENV_DEFAULTS:
+                value = (
+                    TIGHT_2G_MALLOC_MMAP_THRESHOLD
+                    if (key == "MALLOC_MMAP_THRESHOLD_" and tight_2g)
+                    else default_value
+                )
+                if key not in env:
+                    env[key] = value
+                    injected[key] = value
     return env, injected
 
 
@@ -288,6 +386,9 @@ def resolve_jvm_args(
     has_user_g1_reserve = any(arg.startswith("-XX:G1ReservePercent=") for arg in user_args)
     has_user_ihop = any(arg.startswith("-XX:InitiatingHeapOccupancyPercent=") for arg in user_args)
     has_user_g1_periodic = any(arg.startswith("-XX:G1PeriodicGCInterval=") for arg in user_args)
+    has_user_g1_periodic_load = any(
+        arg.startswith("-XX:G1PeriodicGCSystemLoadThreshold=") for arg in user_args
+    )
     has_user_max_heap_free = any(arg.startswith("-XX:MaxHeapFreeRatio=") for arg in user_args)
     has_user_min_heap_free = any(arg.startswith("-XX:MinHeapFreeRatio=") for arg in user_args)
     has_user_code_cache = any(arg.startswith("-XX:ReservedCodeCacheSize=") for arg in user_args)
@@ -360,16 +461,26 @@ def resolve_jvm_args(
                 injected.append("-XX:InitiatingHeapOccupancyPercent=25")
             if not has_user_g1_periodic:
                 injected.append("-XX:G1PeriodicGCInterval=15000")
+            if not has_user_g1_periodic_load:
+                injected.append("-XX:G1PeriodicGCSystemLoadThreshold=0")
             if not has_user_max_heap_free:
-                injected.append("-XX:MaxHeapFreeRatio=50")
+                tight_heap_2g = 0 < resolved_max_heap_bytes <= TIGHT_HEAP_2G_BYTES
+                injected.append(f"-XX:MaxHeapFreeRatio={35 if tight_heap_2g else 50}")
             if not has_user_min_heap_free:
                 injected.append("-XX:MinHeapFreeRatio=15")
             if soft_max_ram is not None and not has_user_soft_max:
                 injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
 
     if gc_profile != "none" and not no_native_caps:
+        tight_1g = 0 < resolved_max_heap_bytes <= TIGHT_HEAP_1G_BYTES
+        tight_2g = 0 < resolved_max_heap_bytes <= TIGHT_HEAP_2G_BYTES
         if not has_user_code_cache:
-            injected.append(f"-XX:ReservedCodeCacheSize={DEFAULT_CODE_CACHE_SIZE}")
+            code_cache = (
+                TIGHT_1G_CODE_CACHE_SIZE
+                if tight_1g
+                else (TIGHT_2G_CODE_CACHE_SIZE if tight_2g else DEFAULT_CODE_CACHE_SIZE)
+            )
+            injected.append(f"-XX:ReservedCodeCacheSize={code_cache}")
         if cores > HIGH_CORE_CAP_THRESHOLD:
             if selected_profile in ("g1", "zgc"):
                 if not has_user_parallel_gc_threads:
@@ -381,9 +492,15 @@ def resolve_jvm_args(
             if not has_user_ci_compiler:
                 injected.append(f"-XX:CICompilerCount={min(max(2, cores // 2), 4)}")
         if not has_user_netty_arenas:
-            injected.append(f"-Dio.netty.allocator.numDirectArenas={DEFAULT_NETTY_DIRECT_ARENAS}")
+            netty_arenas = (
+                TIGHT_1G_NETTY_DIRECT_ARENAS
+                if tight_1g
+                else (TIGHT_2G_NETTY_DIRECT_ARENAS if tight_2g else DEFAULT_NETTY_DIRECT_ARENAS)
+            )
+            injected.append(f"-Dio.netty.allocator.numDirectArenas={netty_arenas}")
         if not has_user_netty_max_order:
-            injected.append(f"-Dio.netty.allocator.maxOrder={DEFAULT_NETTY_MAX_ORDER}")
+            netty_max_order = TIGHT_2G_NETTY_MAX_ORDER if tight_2g else DEFAULT_NETTY_MAX_ORDER
+            injected.append(f"-Dio.netty.allocator.maxOrder={netty_max_order}")
 
     return [*injected, *user_args], selected_profile
 
@@ -1080,6 +1197,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Disable automatic Netty arena, code-cache, high-core GC/JIT thread, and Linux glibc malloc caps",
     )
+    parser.add_argument(
+        "--allocator",
+        choices=("glibc", "auto", "jemalloc", "mimalloc"),
+        default="glibc",
+        help=(
+            "Linux native C allocator strategy (default: glibc with MALLOC_ARENA_MAX/MALLOC_MMAP_THRESHOLD_). "
+            "auto probes system mimalloc/jemalloc for LD_PRELOAD and falls back to glibc; "
+            "jemalloc/mimalloc require the shared library to be installed."
+        ),
+    )
     parser.add_argument("--no-aot", action="store_true", help="Disable Leyden AOTCache (still uses direct classpath)")
     parser.add_argument("--retrain", action="store_true", help="Force retraining the AOTCache archive")
     parser.add_argument(
@@ -1110,6 +1237,56 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Arguments passed to GoldLeaf (prefix with --, e.g. -- --nogui)",
     )
     return parser.parse_args(argv)
+
+
+def run_server_subprocess(
+    cmd: list[str],
+    workdir: pathlib.Path,
+    env: dict[str, str],
+) -> int:
+    """Runs the GoldLeaf JVM child process and forwards SIGTERM/SIGINT so terminating the
+    launcher never orphans a live JVM child (S-002)."""
+    proc = subprocess.Popen(cmd, cwd=str(workdir), env=env)
+    prev_handlers: dict[int, object] = {}
+
+    def _forward_signal(signum: int, _frame: object) -> None:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    signals_to_hook = [signal.SIGINT]
+    if hasattr(signal, "SIGTERM"):
+        signals_to_hook.append(signal.SIGTERM)
+    for sig in signals_to_hook:
+        try:
+            prev_handlers[sig] = signal.signal(sig, _forward_signal)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        while True:
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                _forward_signal(signal.SIGINT, None)
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (ValueError, OSError):
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1154,13 +1331,19 @@ def main(argv: list[str] | None = None) -> int:
             no_compact_headers=args.no_compact_headers,
             no_native_caps=args.no_native_caps,
         )
+        resolved_max_heap_bytes = resolve_effective_max_heap_bytes(
+            list(args.jvm_arg),
+            max_ram=args.max_ram,
+        )
+        launch_env, injected_env = resolve_launch_env(
+            gc_profile=args.gc_profile,
+            no_native_caps=args.no_native_caps,
+            max_heap_bytes=resolved_max_heap_bytes,
+            allocator=args.allocator,
+        )
     except ValueError as exc:
         print(f"[GoldLeaf Launcher] ERROR: {exc}", file=sys.stderr)
         return 2
-    launch_env, injected_env = resolve_launch_env(
-        gc_profile=args.gc_profile,
-        no_native_caps=args.no_native_caps,
-    )
     cache_key = compute_cache_key(bundler_sha, java_version_line, jvm_args, manifest.main_class)
     final_aot = aot_dir / f"goldleaf-{cache_key}.aot"
     meta_path = aot_dir / f"goldleaf-{cache_key}.meta.json"
@@ -1249,7 +1432,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.print_cmd:
             print(format_cmd_for_print(cmd, injected_env))
             return 0
-        return subprocess.run(cmd, cwd=str(workdir), env=launch_env, check=False).returncode
+        return run_server_subprocess(cmd, workdir, launch_env)
 
     if has_cache:
         cmd = [args.java, *jvm_args, f"-XX:AOTCache={final_aot}", "-cp", classpath, manifest.main_class, *server_args]
@@ -1264,7 +1447,7 @@ def main(argv: list[str] | None = None) -> int:
             f"({cached_mib:.1f} MiB, mode={cached_mode}).",
             file=sys.stderr,
         )
-        return subprocess.run(cmd, cwd=str(workdir), env=launch_env, check=False).returncode
+        return run_server_subprocess(cmd, workdir, launch_env)
 
     # Live-run training (2-step): serve normally under AOTMode=record and assemble AOTCache on clean /stop
     aot_dir.mkdir(parents=True, exist_ok=True)
@@ -1289,7 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     try:
-        rc = subprocess.run(cmd, cwd=str(workdir), env=launch_env, check=False).returncode
+        rc = run_server_subprocess(cmd, workdir, launch_env)
         if rc == 0:
             outcome = finalize_recorded_aot_config(
                 java_bin=args.java,

@@ -28,10 +28,16 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
         }
     }
 
+    @FunctionalInterface
+    public interface CrowdOffloadMembershipCheck {
+        boolean isLocalActiveOffloadMember(String worldId, int sectionX, int sectionZ);
+    }
+
     private final String localNodeId;
     private final LongSupplier clockMs;
     private final ConcurrentHashMap<SectionKey, RegionLeaseRecord> leases = new ConcurrentHashMap<>();
     private volatile int handoffHysteresisBlocks = 0;
+    private volatile @Nullable CrowdOffloadMembershipCheck crowdOffloadMembershipCheck;
 
     public GoldLeafShardLeaseTable(final String localNodeId) {
         this(localNodeId, System::currentTimeMillis);
@@ -56,6 +62,10 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
 
     public void setHandoffHysteresisBlocks(final int blocks) {
         this.handoffHysteresisBlocks = Math.max(0, Math.min(128, blocks));
+    }
+
+    public void setCrowdOffloadMembershipCheck(final @Nullable CrowdOffloadMembershipCheck check) {
+        this.crowdOffloadMembershipCheck = check;
     }
 
     /**
@@ -237,6 +247,12 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
     ) {
         final String targetShard = this.resolveRemoteShardIdForWorld(worldId, sectionX, sectionZ);
         if (targetShard == null) {
+            return false;
+        }
+        final CrowdOffloadMembershipCheck offloadCheck = this.crowdOffloadMembershipCheck;
+        if (offloadCheck != null
+            && worldId != null
+            && offloadCheck.isLocalActiveOffloadMember(worldId, sectionX, sectionZ)) {
             return false;
         }
         final int configuredHysteresis = this.handoffHysteresisBlocks;

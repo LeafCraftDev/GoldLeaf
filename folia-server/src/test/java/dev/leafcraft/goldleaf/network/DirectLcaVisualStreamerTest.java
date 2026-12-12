@@ -196,10 +196,15 @@ class DirectLcaVisualStreamerTest {
             storage.writeChunkCompound(7, -3, buildFullLitChunkNbt(7, -3, "minecraft:features", true));
             storage.flush();
 
-            // 1. Presence probe is strictly non-blocking and accurate
+            // 1. Presence probe is strictly non-blocking and accurate (seeded empty regions fast-absent)
             assertEquals(LcaRegionFileStorage.PresenceState.PRESENT, storage.tryCheckPresenceNonBlocking(5, -3));
             assertEquals(LcaRegionFileStorage.PresenceState.ABSENT, storage.tryCheckPresenceNonBlocking(9, -3));
-            assertEquals(LcaRegionFileStorage.PresenceState.UNKNOWN_COLD_REGION, storage.tryCheckPresenceNonBlocking(9, 9));
+            assertEquals(LcaRegionFileStorage.PresenceState.ABSENT, storage.tryCheckPresenceNonBlocking(9, 9));
+            try (LcaRegionFileStorage coldStorage = new LcaRegionFileStorage(regionDir, false)) {
+                LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.-1.lca"));
+                assertEquals(LcaRegionFileStorage.PresenceState.UNKNOWN_COLD_REGION, coldStorage.tryCheckPresenceNonBlocking(5, -3));
+                assertEquals(LcaRegionFileStorage.PresenceState.ABSENT, coldStorage.tryCheckPresenceNonBlocking(9, 9));
+            }
 
             // 2. Direct stream encoding of FULL + lit chunk produces exact Vanilla wire sections & light masks
             final LcaRegionReader.DirectOffHeapChunkView rawView = storage.readDirectOffHeapChunkView(
@@ -386,6 +391,210 @@ class DirectLcaVisualStreamerTest {
             assertNotNull(signTag, "Sign must retain client-visible update NBT");
             assertFalse(signTag.contains("x"));
             assertFalse(signTag.contains("id"));
+        }
+    }
+
+    @Test
+    void nonBlockingPresenceDistinguishesFreshAbsentChunksFromPersistedLcaChunks(@TempDir final Path tempDir) throws Exception {
+        final Path regionDir = tempDir.resolve("region_presence");
+        Files.createDirectories(regionDir);
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+            assertEquals(
+                LcaRegionFileStorage.PresenceState.ABSENT,
+                storage.tryCheckPresenceNonBlocking(16, 16),
+                "Fresh unpersisted outer-halo chunk must report ABSENT so RegionizedPlayerChunkLoader keeps Moonrise loadQueue halo"
+            );
+            storage.writeChunkCompound(16, 16, buildFullLitChunkNbt(16, 16, "minecraft:full", true));
+            storage.flush();
+            assertEquals(
+                LcaRegionFileStorage.PresenceState.PRESENT,
+                storage.tryCheckPresenceNonBlocking(16, 16),
+                "Persisted .lca chunk must report PRESENT so RegionizedPlayerChunkLoader can skip load-only halo and direct-stream"
+            );
+            assertEquals(
+                LcaRegionFileStorage.PresenceState.ABSENT,
+                storage.tryCheckPresenceNonBlocking(17, 16),
+                "Unwritten neighbour chunk in same region must remain ABSENT"
+            );
+        }
+    }
+
+    @Test
+    void blockEntityAllowlistPreventsServerNbtLeaksAndFallsBackForStatefulTypes(@TempDir final Path tempDir) throws Exception {
+        final Path regionDir = tempDir.resolve("region_be_allowlist");
+        Files.createDirectories(regionDir);
+
+        // 1. Chunk containing privacy-sensitive no-update-tag BEs + sanitized visual BEs
+        final LinkedHashMap<String, Object> chunkA = buildFullLitChunkNbt(20, 0, "minecraft:full", true);
+        final List<Object> besA = new ArrayList<>();
+
+        final LinkedHashMap<String, Object> cmd = new LinkedHashMap<>();
+        cmd.put("id", "minecraft:command_block");
+        cmd.put("x", 320);
+        cmd.put("y", 100);
+        cmd.put("z", 0);
+        cmd.put("Command", "/op secret_admin");
+        cmd.put("LastOutput", "{\"text\":\"secret\"}");
+        besA.add(cmd);
+
+        final LinkedHashMap<String, Object> lectern = new LinkedHashMap<>();
+        lectern.put("id", "minecraft:lectern");
+        lectern.put("x", 321);
+        lectern.put("y", 100);
+        lectern.put("z", 0);
+        final LinkedHashMap<String, Object> book = new LinkedHashMap<>();
+        book.put("id", "minecraft:written_book");
+        book.put("count", 1);
+        lectern.put("Book", book);
+        besA.add(lectern);
+
+        final LinkedHashMap<String, Object> bookshelf = new LinkedHashMap<>();
+        bookshelf.put("id", "minecraft:chiseled_bookshelf");
+        bookshelf.put("x", 322);
+        bookshelf.put("y", 100);
+        bookshelf.put("z", 0);
+        bookshelf.put("Items", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(book)));
+        besA.add(bookshelf);
+
+        final LinkedHashMap<String, Object> jukebox = new LinkedHashMap<>();
+        jukebox.put("id", "minecraft:jukebox");
+        jukebox.put("x", 323);
+        jukebox.put("y", 100);
+        jukebox.put("z", 0);
+        jukebox.put("RecordItem", book);
+        besA.add(jukebox);
+
+        final LinkedHashMap<String, Object> beehive = new LinkedHashMap<>();
+        beehive.put("id", "minecraft:beehive");
+        beehive.put("x", 324);
+        beehive.put("y", 100);
+        beehive.put("z", 0);
+        beehive.put("bees", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(book)));
+        besA.add(beehive);
+
+        final LinkedHashMap<String, Object> pot = new LinkedHashMap<>();
+        pot.put("id", "minecraft:decorated_pot");
+        pot.put("x", 325);
+        pot.put("y", 100);
+        pot.put("z", 0);
+        pot.put("sherds", new Nbt.NbtList(Nbt.TAG_STRING, List.of("minecraft:brick", "minecraft:brick", "minecraft:brick", "minecraft:brick")));
+        pot.put("item", book);
+        pot.put("LootTable", "minecraft:chests/secret");
+        besA.add(pot);
+
+        final LinkedHashMap<String, Object> campfire = new LinkedHashMap<>();
+        campfire.put("id", "minecraft:campfire");
+        campfire.put("x", 326);
+        campfire.put("y", 100);
+        campfire.put("z", 0);
+        campfire.put("Items", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(book)));
+        campfire.put("CookingTimes", new int[] { 10, 20, 30, 40 });
+        besA.add(campfire);
+
+        final LinkedHashMap<String, Object> spawner = new LinkedHashMap<>();
+        spawner.put("id", "minecraft:mob_spawner");
+        spawner.put("x", 327);
+        spawner.put("y", 100);
+        spawner.put("z", 0);
+        spawner.put("SpawnData", book);
+        spawner.put("SpawnPotentials", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(book)));
+        besA.add(spawner);
+
+        final LinkedHashMap<String, Object> sign = new LinkedHashMap<>();
+        sign.put("id", "minecraft:sign");
+        sign.put("x", 328);
+        sign.put("y", 100);
+        sign.put("z", 0);
+        sign.put("is_waxed", (byte) 1);
+        final LinkedHashMap<String, Object> pdc = new LinkedHashMap<>();
+        pdc.put("plugin:secret", "do-not-leak");
+        sign.put("PublicBukkitValues", pdc);
+        besA.add(sign);
+
+        chunkA.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, besA));
+
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+            storage.writeChunkCompound(20, 0, chunkA);
+            // 2. Complex stateful BEs must fail closed (return null -> Moonrise hydration)
+            final String[] fallbackTypes = {
+                "minecraft:vault",
+                "minecraft:trial_spawner",
+                "minecraft:brushable_block",
+                "minecraft:shelf"
+            };
+            for (int idx = 0; idx < fallbackTypes.length; idx++) {
+                final int cx = 21 + idx;
+                final LinkedHashMap<String, Object> chunkFb = buildFullLitChunkNbt(cx, 0, "minecraft:full", true);
+                final LinkedHashMap<String, Object> be = new LinkedHashMap<>();
+                be.put("id", fallbackTypes[idx]);
+                be.put("x", cx * 16);
+                be.put("y", 100);
+                be.put("z", 0);
+                be.put("LootTable", "minecraft:chests/secret");
+                chunkFb.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, List.of(be)));
+                storage.writeChunkCompound(cx, 0, chunkFb);
+            }
+            storage.flush();
+
+            final LcaRegionReader.DirectOffHeapChunkView boundA = storage.readDirectOffHeapChunkView(
+                20, 0, LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+            ).bind();
+            assertNotNull(boundA);
+            final DirectLcaVisualStreamer.EncodedDirectPacket encodedA = DirectLcaVisualStreamer.encodeDirectVanillaPacket(
+                20, 0, "minecraft:overworld", boundA, boundA.directMeta(), biomeRegistry, plainsBiome, -4, 19, -5, 26, true
+            );
+            assertNotNull(encodedA);
+            assertEquals(
+                GhostViewRingTracker.computeSectionEpochDigest(new int[24]),
+                encodedA.digest(),
+                "Direct-streamed recall digest must match clean section-epoch digest for zero-epoch recall skip"
+            );
+
+            final Map<String, net.minecraft.nbt.CompoundTag> tags = new LinkedHashMap<>();
+            encodedA.packet().chunkData().forEachBlockEntityTag(20, 0, (pos, type, tag) -> {
+                final String keyName = net.minecraft.core.registries.BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type).toString();
+                tags.put(keyName, tag);
+            });
+            assertNull(tags.get("minecraft:command_block"), "command_block must never leak Command/LastOutput");
+            assertNull(tags.get("minecraft:lectern"), "lectern must never leak private Book NBT");
+            assertNull(tags.get("minecraft:chiseled_bookshelf"), "chiseled_bookshelf must never leak Items");
+            assertNull(tags.get("minecraft:jukebox"), "jukebox must never leak RecordItem");
+            assertNull(tags.get("minecraft:beehive"), "beehive must never leak bees NBT");
+
+            final net.minecraft.nbt.CompoundTag potTag = tags.get("minecraft:decorated_pot");
+            assertNotNull(potTag);
+            assertTrue(potTag.contains("sherds"), "decorated_pot must keep visible sherds");
+            assertFalse(potTag.contains("item"), "decorated_pot must strip hidden item");
+            assertFalse(potTag.contains("LootTable"), "decorated_pot must strip LootTable");
+
+            final net.minecraft.nbt.CompoundTag campfireTag = tags.get("minecraft:campfire");
+            assertNotNull(campfireTag);
+            assertTrue(campfireTag.contains("Items"), "campfire must keep visible cooking Items");
+            assertFalse(campfireTag.contains("CookingTimes"), "campfire must strip CookingTimes");
+
+            final net.minecraft.nbt.CompoundTag spawnerTag = tags.get("minecraft:mob_spawner");
+            assertNotNull(spawnerTag);
+            assertTrue(spawnerTag.contains("SpawnData"), "mob_spawner must keep SpawnData");
+            assertFalse(spawnerTag.contains("SpawnPotentials"), "mob_spawner must strip SpawnPotentials");
+
+            final net.minecraft.nbt.CompoundTag signTag = tags.get("minecraft:sign");
+            assertNotNull(signTag);
+            assertTrue(signTag.contains("is_waxed"));
+            assertFalse(signTag.contains("PublicBukkitValues"), "Bukkit PDC must never leak on wire");
+
+            for (int idx = 0; idx < fallbackTypes.length; idx++) {
+                final int cx = 21 + idx;
+                final LcaRegionReader.DirectOffHeapChunkView boundFb = storage.readDirectOffHeapChunkView(
+                    cx, 0, LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+                ).bind();
+                assertNotNull(boundFb);
+                assertNull(
+                    DirectLcaVisualStreamer.encodeDirectVanillaPacket(
+                        cx, 0, "minecraft:overworld", boundFb, boundFb.directMeta(), biomeRegistry, plainsBiome, -4, 19, -5, 26, true
+                    ),
+                    "Complex stateful block entity " + fallbackTypes[idx] + " must fall back cleanly to Moonrise (S-004)"
+                );
+            }
         }
     }
 }

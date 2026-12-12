@@ -18,6 +18,7 @@ import org.jspecify.annotations.Nullable;
  * delegate through this SPI without inflating {@code SimpleBitStorage} onto the live section.</p>
  *
  * @param <T> the container element type (e.g. {@code BlockState})
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-031, goldleaf-ADR-037, goldleaf-ADR-040
  */
 public interface ColdSectionBackingSpi<T> {
 
@@ -212,5 +213,17 @@ public interface ColdSectionBackingSpi<T> {
      */
     default byte lightOpacityHint() {
         return 0;
+    }
+
+    /**
+     * Bulk-packs 4,096 Starlight voxel light descriptors ({@code (emission << 4) | opacity}) into
+     * {@code outVoxelInfo[secBase .. secBase + 4095]} without per-voxel random lookups.
+     *
+     * @return {@code -2} if unsupported (caller uses scalar {@link #getByIndex}), {@code -1} if any
+     *         block is conditionally full-opaque (caller must fall back to Starlight), {@code 0} if
+     *         packed with zero emitting blocks, or {@code 1} if packed with at least one emitting block
+     */
+    default int packLightVoxels(final byte[] outVoxelInfo, final int secBase) {
+        return -2;
     }
 }

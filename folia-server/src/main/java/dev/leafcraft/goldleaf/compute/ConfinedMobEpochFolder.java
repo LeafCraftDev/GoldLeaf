@@ -278,31 +278,37 @@ public final class ConfinedMobEpochFolder {
             final int chunkX,
             final int chunkZ,
             final int sectionY,
-            final int[] epochs
+            final int[] epochs,
+            final int epochCount
         ) {
             this.centerChunkX = chunkX;
             this.centerChunkZ = chunkZ;
             this.centerSectionY = sectionY;
-            this.watchedSectionCount = epochs.length;
-            System.arraycopy(epochs, 0, this.watchedSectionEpochs, 0, epochs.length);
+            this.watchedSectionCount = epochCount;
+            System.arraycopy(epochs, 0, this.watchedSectionEpochs, 0, epochCount);
         }
 
         boolean matchesCenterAndEpochs(
             final int chunkX,
             final int chunkZ,
             final int sectionY,
-            final int[] epochs
+            final int[] epochs,
+            final int epochCount
         ) {
             if (this.centerChunkX != chunkX
                 || this.centerChunkZ != chunkZ
                 || this.centerSectionY != sectionY) {
                 return false;
             }
-            return this.matchesWatchedEpochs(epochs);
+            return this.matchesWatchedEpochs(epochs, epochCount);
         }
 
         boolean matchesWatchedEpochs(final int[] currentSectionEpochs) {
-            if (currentSectionEpochs.length != this.watchedSectionCount) {
+            return this.matchesWatchedEpochs(currentSectionEpochs, currentSectionEpochs.length);
+        }
+
+        boolean matchesWatchedEpochs(final int[] currentSectionEpochs, final int epochCount) {
+            if (epochCount != this.watchedSectionCount) {
                 return false;
             }
             for (int i = 0; i < this.watchedSectionCount; i++) {
@@ -441,22 +447,61 @@ public final class ConfinedMobEpochFolder {
     ) {
         Objects.requireNonNull(state, "state");
         Objects.requireNonNull(input, "input");
+        final int[] epochs = input.watchedSectionEpochs();
+        return this.evaluateAndMaybeFoldZeroAlloc(
+            state,
+            input.vanillaMobAndGoals(),
+            input.zeroReachableMovementDegree(),
+            input.noHostilePlayerRedstoneOrMinecartTaint(),
+            input.noActiveDamageFireOrEffects(),
+            input.centerChunkX(),
+            input.centerChunkZ(),
+            input.centerSectionY(),
+            epochs,
+            epochs != null ? epochs.length : 0,
+            input.nextScheduledWakeupTick(),
+            gameTime
+        );
+    }
+
+    /**
+     * Zero-allocation overload of {@link #evaluateAndMaybeFold(FoldState, MobEligibilityInput, long)}
+     * accepting a caller-owned scratch epoch array ({@code goldleaf-ADR-038}, {@code S-005}).
+     */
+    public boolean evaluateAndMaybeFoldZeroAlloc(
+        final FoldState state,
+        final boolean vanillaMobAndGoals,
+        final boolean zeroReachableMovementDegree,
+        final boolean noHostilePlayerRedstoneOrMinecartTaint,
+        final boolean noActiveDamageFireOrEffects,
+        final int centerChunkX,
+        final int centerChunkZ,
+        final int centerSectionY,
+        final int @Nullable [] epochs,
+        final int epochCount,
+        final long nextScheduledWakeupTick,
+        final long gameTime
+    ) {
+        Objects.requireNonNull(state, "state");
 
         if (!this.config.enabled()) {
             state.reset();
             return false;
         }
-        final int[] epochs = input.watchedSectionEpochs();
-        if (!input.allPreconditionsMet()
+        if (!(vanillaMobAndGoals
+            && zeroReachableMovementDegree
+            && noHostilePlayerRedstoneOrMinecartTaint
+            && noActiveDamageFireOrEffects)
             || epochs == null
-            || epochs.length == 0
-            || epochs.length > MAX_WATCHED_SECTIONS) {
+            || epochCount <= 0
+            || epochCount > MAX_WATCHED_SECTIONS
+            || epochCount > epochs.length) {
             state.reset();
             return false;
         }
 
         final long maxAuditTick = addClamped(gameTime, this.config.maxFoldedTicksBeforeAudit());
-        final long effectiveWakeup = Math.min(input.nextScheduledWakeupTick(), maxAuditTick);
+        final long effectiveWakeup = Math.min(nextScheduledWakeupTick, maxAuditTick);
         if (effectiveWakeup <= gameTime) {
             state.reset();
             return false;
@@ -469,10 +514,11 @@ public final class ConfinedMobEpochFolder {
                 return false;
             }
             if (!state.matchesCenterAndEpochs(
-                input.centerChunkX(),
-                input.centerChunkZ(),
-                input.centerSectionY(),
-                epochs
+                centerChunkX,
+                centerChunkZ,
+                centerSectionY,
+                epochs,
+                epochCount
             )) {
                 state.reset();
                 this.epochMutationWakeups.incrementAndGet();
@@ -486,17 +532,19 @@ public final class ConfinedMobEpochFolder {
 
         if (state.quietTicks == 0) {
             state.captureBaseline(
-                input.centerChunkX(),
-                input.centerChunkZ(),
-                input.centerSectionY(),
-                epochs
+                centerChunkX,
+                centerChunkZ,
+                centerSectionY,
+                epochs,
+                epochCount
             );
             state.quietTicks = 1;
         } else if (!state.matchesCenterAndEpochs(
-            input.centerChunkX(),
-            input.centerChunkZ(),
-            input.centerSectionY(),
-            epochs
+            centerChunkX,
+            centerChunkZ,
+            centerSectionY,
+            epochs,
+            epochCount
         )) {
             state.reset();
             return false;

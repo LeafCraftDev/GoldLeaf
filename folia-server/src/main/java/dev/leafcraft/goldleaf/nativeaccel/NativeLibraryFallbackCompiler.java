@@ -165,6 +165,8 @@ public final class NativeLibraryFallbackCompiler {
         final List<String> headers = new ArrayList<>();
         final List<String> commonSources = new ArrayList<>();
         final List<String> avx2Sources = new ArrayList<>();
+        final List<String> avx512Sources = new ArrayList<>();
+        final List<String> neonSources = new ArrayList<>();
         final List<String> dualIsaSources = new ArrayList<>();
         final Map<String, byte[]> files = new LinkedHashMap<>();
 
@@ -193,6 +195,8 @@ public final class NativeLibraryFallbackCompiler {
                 case "header" -> headers.add(relPath);
                 case "common" -> commonSources.add(relPath);
                 case "avx2" -> avx2Sources.add(relPath);
+                case "avx512" -> avx512Sources.add(relPath);
+                case "neon" -> neonSources.add(relPath);
                 case "dual_isa" -> dualIsaSources.add(relPath);
                 default -> {
                     // Ignore unknown manifest tag
@@ -207,6 +211,7 @@ public final class NativeLibraryFallbackCompiler {
         final String normArch = normalizeArch(osArch);
         final boolean isWindows = "windows".equals(normOs);
         final boolean isX86_64 = "x86_64".equals(normArch);
+        final boolean isAarch64 = "aarch64".equals(normArch);
         final String libFileName = sharedLibraryFileName(libraryBaseName, osName);
 
         final String cacheHash = computeBuildHash(libraryBaseName, normOs, normArch, compiler, files);
@@ -235,7 +240,7 @@ public final class NativeLibraryFallbackCompiler {
 
             for (final String rel : commonSources) {
                 final Path obj = workDir.resolve("obj_" + (objSeq++) + ".o");
-                if (!compileTranslationUnit(compiler, workDir.resolve(rel), obj, isWindows, false, null)) {
+                if (!compileTranslationUnit(compiler, workDir.resolve(rel), obj, isWindows, SIMD_PORTABLE, List.of())) {
                     return null;
                 }
                 objectFiles.add(obj);
@@ -244,7 +249,22 @@ public final class NativeLibraryFallbackCompiler {
             if (isX86_64) {
                 for (final String rel : avx2Sources) {
                     final Path obj = workDir.resolve("obj_" + (objSeq++) + ".o");
-                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), obj, isWindows, true, null)) {
+                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), obj, isWindows, SIMD_AVX2, List.of())) {
+                        return null;
+                    }
+                    objectFiles.add(obj);
+                }
+                for (final String rel : avx512Sources) {
+                    final Path obj = workDir.resolve("obj_" + (objSeq++) + ".o");
+                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), obj, isWindows, SIMD_AVX512, List.of())) {
+                        return null;
+                    }
+                    objectFiles.add(obj);
+                }
+            } else if (isAarch64) {
+                for (final String rel : neonSources) {
+                    final Path obj = workDir.resolve("obj_" + (objSeq++) + ".o");
+                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), obj, isWindows, SIMD_PORTABLE, List.of())) {
                         return null;
                     }
                     objectFiles.add(obj);
@@ -253,17 +273,32 @@ public final class NativeLibraryFallbackCompiler {
 
             for (final String rel : dualIsaSources) {
                 final Path scalarObj = workDir.resolve("obj_" + (objSeq++) + "_scalar.o");
-                if (!compileTranslationUnit(compiler, workDir.resolve(rel), scalarObj, isWindows, false, "-DGL_VANILLA_ISA_SUFFIX=_scalar")) {
+                final List<String> scalarDefs = isAarch64
+                    ? List.of("-DGL_VANILLA_ISA_SUFFIX=_scalar", "-DGL_FORCE_SCALAR")
+                    : List.of("-DGL_VANILLA_ISA_SUFFIX=_scalar");
+                if (!compileTranslationUnit(compiler, workDir.resolve(rel), scalarObj, isWindows, SIMD_PORTABLE, scalarDefs)) {
                     return null;
                 }
                 objectFiles.add(scalarObj);
 
                 if (isX86_64) {
                     final Path avx2Obj = workDir.resolve("obj_" + (objSeq++) + "_avx2.o");
-                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), avx2Obj, isWindows, true, "-DGL_VANILLA_ISA_SUFFIX=_avx2")) {
+                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), avx2Obj, isWindows, SIMD_AVX2, List.of("-DGL_VANILLA_ISA_SUFFIX=_avx2"))) {
                         return null;
                     }
                     objectFiles.add(avx2Obj);
+
+                    final Path avx512Obj = workDir.resolve("obj_" + (objSeq++) + "_avx512.o");
+                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), avx512Obj, isWindows, SIMD_AVX512, List.of("-DGL_VANILLA_ISA_SUFFIX=_avx512"))) {
+                        return null;
+                    }
+                    objectFiles.add(avx512Obj);
+                } else if (isAarch64) {
+                    final Path neonObj = workDir.resolve("obj_" + (objSeq++) + "_neon.o");
+                    if (!compileTranslationUnit(compiler, workDir.resolve(rel), neonObj, isWindows, SIMD_PORTABLE, List.of("-DGL_VANILLA_ISA_SUFFIX=_neon"))) {
+                        return null;
+                    }
+                    objectFiles.add(neonObj);
                 }
             }
 
@@ -317,19 +352,24 @@ public final class NativeLibraryFallbackCompiler {
         }
     }
 
+    private static final int SIMD_PORTABLE = 0;
+    private static final int SIMD_AVX2 = 1;
+    private static final int SIMD_AVX512 = 2;
+
     private static boolean compileTranslationUnit(
         final String compiler,
         final Path srcPath,
         final Path objPath,
         final boolean isWindows,
-        final boolean enableAvx2,
-        final String extraDefine
+        final int simdMode,
+        final List<String> extraDefines
     ) throws IOException {
-        final List<String> cmd = buildCompileArgs(compiler, srcPath, objPath, isWindows, enableAvx2, extraDefine, !enableAvx2);
+        final boolean isPortable = simdMode == SIMD_PORTABLE;
+        final List<String> cmd = buildCompileArgs(compiler, srcPath, objPath, isWindows, simdMode, extraDefines, isPortable);
         ProcessResult res = runProcess(cmd, srcPath.getParent());
-        if (res.exitCode != 0 && !enableAvx2) {
+        if (res.exitCode != 0 && isPortable) {
             // Some cross/embedded gcc/clang toolchains (e.g. certain riscv64/arm64 builds) reject -march=native.
-            final List<String> portableCmd = buildCompileArgs(compiler, srcPath, objPath, isWindows, false, extraDefine, false);
+            final List<String> portableCmd = buildCompileArgs(compiler, srcPath, objPath, isWindows, SIMD_PORTABLE, extraDefines, false);
             res = runProcess(portableCmd, srcPath.getParent());
         }
         if (res.exitCode != 0) {
@@ -347,8 +387,8 @@ public final class NativeLibraryFallbackCompiler {
         final Path srcPath,
         final Path objPath,
         final boolean isWindows,
-        final boolean enableAvx2,
-        final String extraDefine,
+        final int simdMode,
+        final List<String> extraDefines,
         final boolean useMarchNative
     ) {
         final List<String> cmd = new ArrayList<>();
@@ -363,15 +403,27 @@ public final class NativeLibraryFallbackCompiler {
             cmd.add("-fPIC");
             cmd.add("-fvisibility=hidden");
         }
-        if (enableAvx2) {
+        if (simdMode == SIMD_AVX512) {
+            cmd.add("-mavx512f");
+            cmd.add("-mavx512bw");
+            cmd.add("-mavx512dq");
+            cmd.add("-mavx512vl");
+            cmd.add("-mavx512cd");
+            cmd.add("-mbmi2");
+            cmd.add("-mfma");
+        } else if (simdMode == SIMD_AVX2) {
             cmd.add("-mavx2");
             cmd.add("-mbmi2");
             cmd.add("-mfma");
         } else if (useMarchNative) {
             cmd.add("-march=native");
         }
-        if (extraDefine != null && !extraDefine.isBlank()) {
-            cmd.add(extraDefine);
+        if (extraDefines != null) {
+            for (final String def : extraDefines) {
+                if (def != null && !def.isBlank()) {
+                    cmd.add(def);
+                }
+            }
         }
         cmd.add("-c");
         cmd.add(srcPath.toString());

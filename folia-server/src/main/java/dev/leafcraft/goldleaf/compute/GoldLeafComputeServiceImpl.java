@@ -191,6 +191,10 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
         final Map<String, Function<String, KernelDescriptor>> builtIns = new HashMap<>();
         builtIns.put(BuiltInKernels.MASS_EXPLOSION_RAYCAST, MassExplosionRaycastKernel::builtInDescriptor);
         builtIns.put(LcaModeAPackKernel.KERNEL_ID, LcaModeAPackKernel::builtInDescriptor);
+        builtIns.put(GpuAntiXrayCoordinator.KERNEL_ID, GpuAntiXrayCoordinator::builtInDescriptor);
+        builtIns.put(GpuPathTypeBakeCoordinator.KERNEL_ID, GpuPathTypeBakeCoordinator::builtInDescriptor);
+        builtIns.put(GpuTrackerBroadPhaseCoordinator.KERNEL_ID, GpuTrackerBroadPhaseCoordinator::builtInDescriptor);
+        builtIns.put(GpuChunkWirePipeline.KERNEL_ID, GpuChunkWirePipeline::builtInDescriptor);
         this.builtInFactories = Collections.unmodifiableMap(builtIns);
 
         final int threads = Math.max(1, Math.min(16, this.policySupplier.get().workerThreads()));
@@ -581,7 +585,11 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
             if (BuiltInKernels.MASS_EXPLOSION_RAYCAST.equals(kernelId)) {
                 return GoldLeafWorkloadArbiter.PriorityLane.P0_CRITICAL_BURST;
             }
-            if (LcaModeAPackKernel.KERNEL_ID.equals(kernelId)) {
+            if (LcaModeAPackKernel.KERNEL_ID.equals(kernelId)
+                || GpuAntiXrayCoordinator.KERNEL_ID.equals(kernelId)
+                || GpuPathTypeBakeCoordinator.KERNEL_ID.equals(kernelId)
+                || GpuTrackerBroadPhaseCoordinator.KERNEL_ID.equals(kernelId)
+                || GpuChunkWirePipeline.KERNEL_ID.equals(kernelId)) {
                 return GoldLeafWorkloadArbiter.PriorityLane.P2_STEADY_STATE_IO_NET;
             }
             return GoldLeafWorkloadArbiter.PriorityLane.P3_PACED_ECOSYSTEM;

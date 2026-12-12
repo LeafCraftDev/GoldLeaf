@@ -95,5 +95,7 @@ public final class GoldLeafBootstrap {
     public static void shutdown() {
         dev.leafcraft.goldleaf.network.DirectLcaVisualStreamer.global().shutdown();
         dev.leafcraft.goldleaf.compute.ParallelMobEngineCoordinator.global().shutdown();
+        dev.leafcraft.goldleaf.compute.ParallelBrainSensorCoordinator.global().shutdown();
+        dev.leafcraft.goldleaf.compute.ParallelPathfindingCoordinator.global().shutdown();
     }
 }

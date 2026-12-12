@@ -61,9 +61,10 @@ public final class GoldLeafOpenClBridge {
                             nativeLoaded = true;
                             if (res > 0) {
                                 LOGGER.info(
-                                    "[GoldLeaf-OpenCL] Initialized {} OpenCL GPU device(s); primary='{}'",
+                                    "[GoldLeaf-OpenCL] Initialized {} OpenCL GPU device(s); primary='{}' unifiedMemory={}",
                                     res,
-                                    nativeDeviceName(0)
+                                    nativeDeviceName(0),
+                                    nativeDeviceIsUnifiedMemory(0)
                                 );
                             } else {
                                 LOGGER.info("[GoldLeaf-OpenCL] No usable OpenCL GPU devices found (initResult={}).", res);
@@ -98,6 +99,20 @@ public final class GoldLeafOpenClBridge {
         return loadCompleted && nativeLoaded && initResult > 0;
     }
 
+    /**
+     * Wraps a caller-managed native pointer as a session-free JNI {@link ByteBuffer}
+     * ({@code NewDirectByteBuffer}) when {@code libgoldleaf_opencl.so} is already loaded,
+     * eliminating FFM {@code MemorySessionImpl.checkValidStateRaw()} overhead on hot reads without
+     * eagerly initializing OpenCL on CPU-only hosts. Returns {@code null} if the JNI library is not
+     * loaded or {@code sizeBytes < 0}.
+     */
+    public static @Nullable ByteBuffer wrapNativeAddress(final long address, final int sizeBytes) {
+        if (!loadCompleted || !nativeLoaded || address == 0L || sizeBytes < 0) {
+            return null;
+        }
+        return nativeWrapNativeAddress(address, sizeBytes);
+    }
+
     public static int deviceCount() {
         return isAvailable() ? nativeDeviceCount() : 0;
     }
@@ -112,6 +127,68 @@ public final class GoldLeafOpenClBridge {
 
     public static boolean deviceSupportsFp64(final int deviceIndex) {
         return isAvailable() && nativeDeviceSupportsFp64(deviceIndex);
+    }
+
+    /**
+     * Returns {@code true} when {@code deviceIndex} is a unified-memory iGPU detected via
+     * {@code CL_DEVICE_HOST_UNIFIED_MEMORY} or iGPU vendor/device heuristics
+     * ({@code goldleaf-ADR-029} §3), enabling zero-copy {@code CL_MEM_ALLOC_HOST_PTR} map/unmap
+     * buffer reuse and low {@code igpu-min-wave-size} dispatch.
+     */
+    public static boolean deviceIsUnifiedMemory(final int deviceIndex) {
+        return isAvailable() && nativeDeviceIsUnifiedMemory(deviceIndex);
+    }
+
+    public static boolean isPrimaryUnifiedMemoryDevice() {
+        return isInitializedAndAvailable() && nativeDeviceIsUnifiedMemory(0);
+    }
+
+    public static long deviceZeroCopyDispatchCount(final int deviceIndex) {
+        return isAvailable() ? nativeDeviceZeroCopyDispatchCount(deviceIndex) : 0L;
+    }
+
+    static void setUnifiedMemoryOverrideForTest(final int deviceIndex, final int overrideVal) {
+        if (isAvailable()) {
+            nativeSetUnifiedMemoryOverrideForTest(deviceIndex, overrideVal);
+        }
+    }
+
+    /**
+     * Pure-Java mirror of the native unified-memory iGPU classification heuristic
+     * ({@code goldleaf-ADR-029} §3) for deterministic verification across vendor/device strings.
+     */
+    public static boolean classifyUnifiedMemoryHeuristic(
+        final @Nullable String vendor,
+        final @Nullable String deviceName,
+        final boolean clReportedUnified
+    ) {
+        if (clReportedUnified) {
+            return true;
+        }
+        final String v = vendor == null ? "" : vendor.toLowerCase(java.util.Locale.ROOT);
+        final String n = deviceName == null ? "" : deviceName.toLowerCase(java.util.Locale.ROOT);
+        if (v.contains("apple") || n.contains("apple")) {
+            return true;
+        }
+        if (v.contains("intel") || n.contains("intel")) {
+            final boolean discreteArc = n.contains("a380") || n.contains("a580")
+                || n.contains("a750") || n.contains("a770")
+                || n.contains("b570") || n.contains("b580");
+            if (!discreteArc && (n.contains("iris") || n.contains("uhd") || n.contains("hd graphics")
+                || n.contains("xe") || (n.contains("arc") && n.contains("graphics")))) {
+                return true;
+            }
+        }
+        if (v.contains("amd") || v.contains("advanced micro") || n.contains("radeon")) {
+            if (n.contains("780m") || n.contains("890m") || n.contains("880m")
+                || n.contains("760m") || n.contains("680m") || n.contains("660m")
+                || n.contains("radeon(tm) graphics") || n.contains("radeon graphics")
+                || n.contains("phoenix") || n.contains("strix") || n.contains("rembrandt")
+                || n.contains("renoir") || n.contains("cezanne") || n.contains("van gogh")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static String lastBuildLog() {
@@ -850,6 +927,12 @@ public final class GoldLeafOpenClBridge {
 
     private static native boolean nativeDeviceSupportsFp64(int deviceIndex);
 
+    private static native boolean nativeDeviceIsUnifiedMemory(int deviceIndex);
+
+    private static native void nativeSetUnifiedMemoryOverrideForTest(int deviceIndex, int overrideVal);
+
+    private static native long nativeDeviceZeroCopyDispatchCount(int deviceIndex);
+
     private static native @Nullable String nativeLastBuildLog();
 
     private static native long nativeCompileFromSource(int deviceIndex, String source, String kernelName, String buildOpts);
@@ -1561,6 +1644,8 @@ public final class GoldLeafOpenClBridge {
     private static native int nativePollEntitySlabComplete(long queueHandle, int bufIdx);
 
     private static native void nativeDestroyEntitySlabQueue(long queueHandle);
+
+    private static native @Nullable ByteBuffer nativeWrapNativeAddress(long address, int sizeBytes);
 
     private static native void nativeReleaseProgram(long handle);
 

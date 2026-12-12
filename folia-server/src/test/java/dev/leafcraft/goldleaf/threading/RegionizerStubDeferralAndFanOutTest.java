@@ -53,11 +53,15 @@ class RegionizerStubDeferralAndFanOutTest {
     }
 
     @Test
-    void deferUnloadedRegionizerStubsDefaultsFalseAndBridgesThroughPaperThreadingSpi() {
+    void deferUnloadedRegionizerStubsDefaultsTrueAndBridgesThroughPaperThreadingSpi() {
         final GoldLeafConfig cfg = new GoldLeafConfig();
-        assertFalse(cfg.threading.deferUnloadedRegionizerStubs,
-            "threading.defer-unloaded-regionizer-stubs must default to false");
+        assertTrue(cfg.threading.deferUnloadedRegionizerStubs,
+            "threading.defer-unloaded-regionizer-stubs must default to true");
 
+        ThreadingBootstrapRegistrar.register(cfg);
+        assertTrue(PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled());
+
+        cfg.threading.deferUnloadedRegionizerStubs = false;
         ThreadingBootstrapRegistrar.register(cfg);
         assertFalse(PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled());
 
@@ -230,10 +234,10 @@ class RegionizerStubDeferralAndFanOutTest {
     @Test
     void fanOutConfigBoundsFailClosedOnInvalidValues() {
         final GoldLeafConfig cfg = new GoldLeafConfig();
-        assertFalse(cfg.threading.intraRegionReadFanoutEnabled);
+        assertTrue(cfg.threading.intraRegionReadFanoutEnabled);
         assertEquals(35.0D, cfg.threading.intraRegionReadFanoutEnterMspt);
         assertEquals(25.0D, cfg.threading.intraRegionReadFanoutExitMspt);
-        assertEquals(4, cfg.threading.intraRegionReadFanoutMaxWorkers);
+        assertEquals(0, cfg.threading.intraRegionReadFanoutMaxWorkers);
 
         cfg.threading.intraRegionReadFanoutExitMspt = 40.0D; // > enterMspt (35.0)
         boolean threw = false;

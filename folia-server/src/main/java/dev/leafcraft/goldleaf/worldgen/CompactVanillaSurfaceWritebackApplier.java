@@ -104,6 +104,20 @@ public final class CompactVanillaSurfaceWritebackApplier {
         final BlockState[] blockPalette,
         final boolean primePostTerrainHeightmaps
     ) {
+        applyToChunkReturningMotionDiff(
+            chunk, buffer, batchIndex, bottomSectionIndex, sectionCount, blockPalette, primePostTerrainHeightmaps
+        );
+    }
+
+    public static boolean applyToChunkReturningMotionDiff(
+        final ChunkAccess chunk,
+        final CompactVanillaSurfaceWritebackBuffer buffer,
+        final int batchIndex,
+        final int bottomSectionIndex,
+        final int sectionCount,
+        final BlockState[] blockPalette,
+        final boolean primePostTerrainHeightmaps
+    ) {
         Objects.requireNonNull(chunk, "chunk");
         Objects.requireNonNull(buffer, "buffer");
         Objects.requireNonNull(blockPalette, "blockPalette");
@@ -680,6 +694,7 @@ public final class CompactVanillaSurfaceWritebackApplier {
                 chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).goldleaf$copyFrom(worldSurface);
             }
         }
+        return chunkHasMotionDiff;
     }
 
     private static boolean isDirectFlatColdBackingEnabled() {

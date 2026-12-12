@@ -509,8 +509,8 @@ public final class GoldLeafConfig {
         public boolean explosionRaycast = true;
 
         @Setting("page-cache-advisor-enabled")
-        @Comment("Opt-in JDK 25 FFM posix_fadvise(POSIX_FADV_DONTNEED) off-thread page-cache eviction for flushed .lca region files (default false; goldleaf-ADR-038).")
-        public boolean pageCacheAdvisorEnabled = false;
+        @Comment("JDK 25 FFM posix_fadvise(POSIX_FADV_DONTNEED) off-thread page-cache eviction for flushed .lca region files, auto-gated to Linux cgroup v2 containers when page-cache-advisor-auto-detect-cgroup-v2 is true (default true; goldleaf-ADR-038).")
+        public boolean pageCacheAdvisorEnabled = true;
 
         @Setting("page-cache-advisor-auto-detect-cgroup-v2")
         @Comment("When page-cache-advisor-enabled is true, inspects /sys/fs/cgroup/memory.max so page-cache eviction targets memory-capped containers (default true; goldleaf-ADR-038).")
@@ -612,12 +612,12 @@ public final class GoldLeafConfig {
         public int dynamicSimMaxPinnedChunks = 64;
 
         @Setting("defer-unloaded-regionizer-stubs")
-        @Comment("Opt-in deferral of empty INACCESSIBLE level 34..44 NewChunkHolder stubs from ThreadedRegionizer until ticketLevel <= 33 or chunk/entity/POI data attaches, with Global Region stub drain (default false; goldleaf-ADR-039).")
-        public boolean deferUnloadedRegionizerStubs = false;
+        @Comment("Defers empty INACCESSIBLE level 34..44 NewChunkHolder stubs from ThreadedRegionizer until ticketLevel <= 33 or chunk/entity/POI data attaches, with Global Region stub drain (default true; goldleaf-ADR-039).")
+        public boolean deferUnloadedRegionizerStubs = true;
 
         @Setting("intra-region-read-fanout-enabled")
-        @Comment("Opt-in Phase-Split Read-Only dynamic intra-region parallelism borrowing idle tick threads for zero-event NaturalSpawner pre-filtering and parallel off-heap EntityComputeSlab slices (default false; goldleaf-ADR-039).")
-        public boolean intraRegionReadFanoutEnabled = false;
+        @Comment("Phase-Split Read-Only dynamic intra-region parallelism borrowing idle tick threads for zero-event NaturalSpawner pre-filtering and parallel off-heap EntityComputeSlab slices (default true; goldleaf-ADR-039, goldleaf-ADR-041).")
+        public boolean intraRegionReadFanoutEnabled = true;
 
         @Setting("intra-region-read-fanout-enter-mspt")
         @Comment("Region rolling 5s MSPT threshold (ms) to engage read-only intra-region fan-out ([5.0, 200.0], default 35.0; goldleaf-ADR-039).")
@@ -628,12 +628,12 @@ public final class GoldLeafConfig {
         public double intraRegionReadFanoutExitMspt = 25.0D;
 
         @Setting("intra-region-read-fanout-max-workers")
-        @Comment("Maximum background daemon workers borrowed from idle tick-thread headroom for read-only intra-region fan-out ([1, 16], default 4; goldleaf-ADR-039).")
-        public int intraRegionReadFanoutMaxWorkers = 4;
+        @Comment("Maximum background daemon workers borrowed from idle tick-thread headroom for read-only intra-region fan-out (0 = auto-scale to idle tick threads up to 16, [0, 32], default 0; goldleaf-ADR-039).")
+        public int intraRegionReadFanoutMaxWorkers = 0;
 
         @Setting("contextual-region-splitting-enabled")
-        @Comment("Opt-in load- and idle-thread-gated Empty-Halo Seam Split heuristics in ThreadedRegionizer (default false; goldleaf-ADR-041).")
-        public boolean contextualRegionSplittingEnabled = false;
+        @Comment("Load- and idle-thread-gated Empty-Halo Seam Split heuristics in ThreadedRegionizer (default true; goldleaf-ADR-041).")
+        public boolean contextualRegionSplittingEnabled = true;
 
         @Setting("contextual-region-split-enter-mspt")
         @Comment("Region rolling 5s MSPT threshold (ms) to engage contextual Empty-Halo Seam Split ([5.0, 200.0], default 35.0; goldleaf-ADR-041).")
@@ -1058,14 +1058,50 @@ public final class GoldLeafConfig {
         @Setting("anti-xray-lca-fast-path")
         @Comment("Uses .lca palette and octreeOccupancyMask64 coarse skips for uniform/occluded sections during Anti-Xray (ADR-009).")
         public boolean antiXrayLcaFastPath = true;
+
+        @Setting("wire-slice-cache-enabled")
+        @Comment("Caches epoch-fenced encoded and zlib-compressed chunk wire slices across hub viewers (goldleaf-ADR-031).")
+        public boolean wireSliceCacheEnabled = true;
+
+        @Setting("wire-slice-cache-max-entries")
+        @Comment("Maximum cached chunk wire-slice entries before bounded FIFO eviction ([64, 65536], default 4096; goldleaf-ADR-031).")
+        public int wireSliceCacheMaxEntries = 4096;
+
+        @Setting("wire-slice-cache-max-bytes")
+        @Comment("Maximum total bytes retained by CompressedWireSliceCache ([1048576, 536870912], default 67108864; goldleaf-ADR-031).")
+        public long wireSliceCacheMaxBytes = 64L * 1024L * 1024L;
+
+        @Setting("wire-slice-native-deflate-enabled")
+        @Comment("Uses libdeflate via libgoldleaf_native FFM for wire-slice zlib compression with automatic JDK Deflater fallback (goldleaf-ADR-031).")
+        public boolean wireSliceNativeDeflateEnabled = true;
+
+        @Setting("wire-slice-deflate-level")
+        @Comment("Zlib compression level for cached wire slices ([1, 12], default 4; goldleaf-ADR-031).")
+        public int wireSliceDeflateLevel = 4;
+
+        @Setting("gpu-chunk-wire-pipeline-enabled")
+        @Comment("Opt-in fire-and-forget fused OpenCL GPU Anti-Xray + MC 26.3 wire packet emission pipeline (goldleaf-ADR-027/ADR-031).")
+        public boolean gpuChunkWirePipelineEnabled = false;
+
+        @Setting("gpu-chunk-wire-batch-window-ms")
+        @Comment("Coalescing micro-batch window in milliseconds for the fire-and-forget GPU chunk wire pipeline ([1, 10], default 2).")
+        public int gpuChunkWireBatchWindowMs = 2;
+
+        @Setting("gpu-chunk-wire-min-sections")
+        @Comment("Minimum coalesced sections before firing an immediate GPU chunk wire wave ([1, 256], default 16).")
+        public int gpuChunkWireMinSections = 16;
     }
 
     @ConfigSerializable
     public static final class Worldgen {
 
         @Setting("opencl-gpu-enabled")
-        @Comment("Enables GoldLeaf's native :bytecode-api IR-to-OpenCL GPU terrain accelerator (ADR-004/ADR-017).")
+        @Comment("Enables GoldLeaf's native :bytecode-api IR-to-GPU terrain accelerator (OpenCL or Vulkan SPIR-V; ADR-004/ADR-017/ADR-029).")
         public boolean openclGpuEnabled = false;
+
+        @Setting("gpu-backend")
+        @Comment("Preferred GPU compute backend for worldgen: 'auto' (OpenCL -> Vulkan SPIR-V -> Native CPU), 'opencl', or 'vulkan' (goldleaf-ADR-029 §3).")
+        public String gpuBackend = "auto";
 
         @Setting("opencl-multi-gpu-enabled")
         @Comment("Stripes OpenCL worldgen waves across all detected GPUs when opencl-device-index is -1 (default true).")
@@ -1303,7 +1339,7 @@ public final class GoldLeafConfig {
             public int wireUnpackIgpuMinSections = 8;
 
             @Setting("anti-xray-enabled")
-            @Comment("Enables batched GPU off-tick Anti-Xray obfuscation (default false until Gate 10 proof).")
+            @Comment("Opt-in batched GPU off-tick Anti-Xray obfuscation (Gate 10 measured 1.96x standalone vs C11 AVX2; 15.11x when fused with MC 26.3 wire packing in GpuChunkWirePipeline).")
             public boolean antiXrayEnabled = false;
 
             @Setting("anti-xray-min-sections")
@@ -1327,8 +1363,8 @@ public final class GoldLeafConfig {
             public int massExplosionMinBatch = 4;
 
             @Setting("tracker-broadphase-enabled")
-            @Comment("Enables crowded-hub GPU entity-tracker broad-phase sweeps (default false until Gate 10 proof).")
-            public boolean trackerBroadphaseEnabled = false;
+            @Comment("Enables crowded-hub GPU entity-tracker broad-phase sweeps (default true; Gate 10 verified 46.22x at >= 10,000 pairs; goldleaf-ADR-027).")
+            public boolean trackerBroadphaseEnabled = true;
 
             @Setting("tracker-broadphase-min-pairs")
             @Comment("Minimum entity-player pairs per region before GPU broad-phase activates (>= 1, default 10000).")
@@ -1384,8 +1420,8 @@ public final class GoldLeafConfig {
         public boolean stationaryFloorCollisionGuard = true;
 
         @Setting("confined-mob-epoch-folding")
-        @Comment("Opt-in ADR-131 Regime 2 confined-mob epoch folding with 0-tick fail-open wakeup on block, entity, damage, or interaction events (default false; goldleaf-ADR-038).")
-        public boolean confinedMobEpochFolding = false;
+        @Comment("ADR-131 Regime 2 zero-alloc, farm-safe confined-mob epoch folding with 0-tick fail-open wakeup on block, entity, damage, or interaction events (default true; goldleaf-ADR-038).")
+        public boolean confinedMobEpochFolding = true;
 
         @Setting("confined-mob-quiet-window-ticks")
         @Comment("Consecutive quiet ticks required before an eligible confined vanilla mob folds (>= 1, default 40; goldleaf-ADR-038).")
@@ -1412,8 +1448,60 @@ public final class GoldLeafConfig {
         public int parallelMobEngineMinMobs = 128;
 
         @Setting("parallel-mob-engine-max-workers")
-        @Comment("Maximum idle-core worker slices for the parallel C11 mob engine ([1, 16], default 4; goldleaf-ADR-041).")
-        public int parallelMobEngineMaxWorkers = 4;
+        @Comment("Maximum idle-core worker slices for the parallel C11 mob engine (0 = auto-scale to idle tick threads up to 16, [0, 32], default 0; goldleaf-ADR-041).")
+        public int parallelMobEngineMaxWorkers = 0;
+
+        @Setting("parallel-entity-sensors-enabled")
+        @Comment("Phase-Split Read-Only parallel pre-pass for vanilla Brain sensors (NearestLivingEntitySensor, PlayerSensor, SecondaryPoiSensor) borrowing idle tick threads when region MSPT crosses fan-out hysteresis (default true; goldleaf-ADR-039, goldleaf-ADR-041).")
+        public boolean parallelEntitySensorsEnabled = true;
+
+        @Setting("parallel-entity-sensors-min-mobs")
+        @Comment("Minimum Brain-driven mobs with due sensors in a region tick before fanning out read-only sensor scans ([4, 4096], default 16; goldleaf-ADR-041).")
+        public int parallelEntitySensorsMinMobs = 16;
+
+        @Setting("parallel-pathfinding-enabled")
+        @Comment("Phase-Split Read-Only parallel C11 GlSparseVoxelGrid A* pre-pass for standard GroundPathNavigation delayed recomputations and active target pursuits, committing 1-tick paths after EntityPathfindEvent on TickThread (default true; goldleaf-ADR-039, goldleaf-ADR-041).")
+        public boolean parallelPathfindingEnabled = true;
+
+        @Setting("parallel-pathfinding-min-mobs")
+        @Comment("Minimum eligible GroundPathNavigation requests in a region tick before fanning out C11 parallel pathfinding ([2, 4096], default 8; goldleaf-ADR-041).")
+        public int parallelPathfindingMinMobs = 8;
+
+        @Setting("parallel-pathfinding-max-nodes")
+        @Comment("Maximum A* node expansions per mob in the parallel C11 pathfinding pre-pass ([32, 2048], default 256; goldleaf-ADR-041).")
+        public int parallelPathfindingMaxNodes = 256;
+
+        @Setting("travel-spawn-damping-enabled")
+        @Comment("Suppresses transient natural mob spawns in chunks where every non-spectator player within 128 blocks is sustained fast-traveling (sprint-jump, boat, horse, elytra); any stationary/walking/AFK player preserves 100% vanilla spawning (default true; goldleaf-ADR-008).")
+        public boolean travelSpawnDampingEnabled = true;
+
+        @Setting("travel-spawn-damping-speed-bps")
+        @Comment("Horizontal speed EMA threshold (blocks/second) classifying a player as fast-traveling ([2.0, 100.0], default 7.0; walking is ~4.3, sprinting ~5.6, elytra 20-33).")
+        public double travelSpawnDampingSpeedBps = 7.0D;
+
+        @Setting("travel-spawn-damping-sustain-ticks")
+        @Comment("Consecutive fast-travel ticks required before travel spawn damping engages for a player ([1, 400], default 20 = 1.0 s).")
+        public int travelSpawnDampingSustainTicks = 20;
+
+        @Setting("travel-spawn-damping-animals")
+        @Comment("When true, also damps persistent CREATURE animal spawns around sustained fast-traveling players (default false: only damps transient monsters/ambient).")
+        public boolean travelSpawnDampingAnimals = false;
+
+        @Setting("region-spawn-rate-limit-enabled")
+        @Comment("MSPT-gated short-term per-region natural mob spawn rate limiter smoothing burst spawns when region 5s rolling MSPT >= enter-mspt; 0% effect on healthy regions (default true; goldleaf-ADR-008, goldleaf-ADR-033).")
+        public boolean regionSpawnRateLimitEnabled = true;
+
+        @Setting("region-spawn-rate-limit-enter-mspt")
+        @Comment("Region rolling 5s MSPT threshold (ms) above which the short-term natural spawn rate limiter engages ([5.0, 200.0], default 30.0).")
+        public double regionSpawnRateLimitEnterMspt = 30.0D;
+
+        @Setting("region-spawn-rate-limit-max-per-tick")
+        @Comment("Maximum natural mob spawns committed per region tick when above enter-mspt ([1, 1024], default 16).")
+        public int regionSpawnRateLimitMaxPerTick = 16;
+
+        @Setting("region-spawn-rate-limit-max-per-second")
+        @Comment("Maximum natural mob spawns committed per 20-tick rolling window per region when above enter-mspt ([1, 4096], default 64).")
+        public int regionSpawnRateLimitMaxPerSecond = 64;
 
         @Setting("advanced")
         @Comment("Optional power-user tuning for entity acceleration, fast pathfinding, and overload throttling.")
@@ -1453,6 +1541,10 @@ public final class GoldLeafConfig {
             @Setting("fast-path-weights-file")
             @Comment("Optional external pathfinding weight file; leave empty to use the built-in weights.")
             public String fastPathWeightsFile = "";
+
+            @Setting("k4-backend")
+            @Comment("Dense INT8 K4 MLP backend ('auto', 'npu', 'vnni', 'cpu', 'gpu', 'vulkan', 'java'; default 'auto').")
+            public String k4Backend = "auto";
 
             @Setting("throttle-enter-mspt")
             @Comment("Region MSPT threshold to start throttling distant non-farm mob AI ([1.0, 200.0], default 42.0).")
@@ -1498,7 +1590,17 @@ public final class GoldLeafConfig {
     ) {
     }
 
+    private record ActiveVulkanKey(
+        Path cacheDir,
+        int applyPoolThreads,
+        int waveMaxSize,
+        int waveFlushDeadlineMs,
+        int deviceIndex
+    ) {
+    }
+
     private static volatile @org.jspecify.annotations.Nullable ActiveOpenClKey activeOpenClKey;
+    private static volatile @org.jspecify.annotations.Nullable ActiveVulkanKey activeVulkanKey;
     private static volatile boolean hardwareEnvelopeLogged;
 
     public static GoldLeafConfig init(final Path configDirectory) throws ConfigurateException {
@@ -1517,15 +1619,28 @@ public final class GoldLeafConfig {
     private static void refreshTerrainAccelerator(final Path configDirectory, final GoldLeafConfig loaded) throws ConfigurateException {
         final dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator current =
             dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.get();
+        final String gpuBackend = loaded.worldgen.gpuBackend != null
+            ? loaded.worldgen.gpuBackend.trim().toLowerCase(java.util.Locale.ROOT)
+            : "auto";
+        if ("vulkan".equals(gpuBackend)) {
+            activeOpenClKey = null;
+            if (tryRegisterVulkanAccelerator(configDirectory, loaded, current, true)) {
+                return;
+            }
+            registerOrResetNativeCpuAccelerator(configDirectory, loaded);
+            return;
+        }
         if (!loaded.worldgen.openclGpuEnabled) {
             activeOpenClKey = null;
+            activeVulkanKey = null;
             if (current instanceof dev.leafcraft.goldleaf.worldgen.IrOpenClTerrainAccelerator
-                || current instanceof dev.leafcraft.goldleaf.worldgen.MultiGpuTerrainAccelerator) {
+                || current instanceof dev.leafcraft.goldleaf.worldgen.MultiGpuTerrainAccelerator
+                || current instanceof dev.leafcraft.goldleaf.worldgen.IrVulkanTerrainAccelerator) {
                 dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
                 try {
                     ((AutoCloseable) current).close();
                 } catch (final Exception ex) {
-                    LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous OpenCL TerrainGenerationAccelerator", ex);
+                    LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous GPU TerrainGenerationAccelerator", ex);
                 }
             }
             registerOrResetNativeCpuAccelerator(configDirectory, loaded);
@@ -1533,18 +1648,22 @@ public final class GoldLeafConfig {
         }
         if (!dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.isAvailable()) {
             activeOpenClKey = null;
+            if ("auto".equals(gpuBackend) && tryRegisterVulkanAccelerator(configDirectory, loaded, current, false)) {
+                return;
+            }
             if (loaded.worldgen.requireAccelerator) {
                 throw new ConfigurateException(
                     "goldleaf.yml worldgen.opencl-gpu-enabled and worldgen.require-accelerator are true, "
-                        + "but no usable OpenCL GPU device is available"
+                        + "but no usable OpenCL or Vulkan GPU device is available"
                 );
             }
             LOGGER.warn(
-                "[GoldLeaf-OpenCL] worldgen.opencl-gpu-enabled is true, but no usable OpenCL GPU device was found; falling back to CPU."
+                "[GoldLeaf-OpenCL] worldgen.opencl-gpu-enabled is true, but no usable OpenCL (or Vulkan) GPU device was found; falling back to CPU."
             );
             registerOrResetNativeCpuAccelerator(configDirectory, loaded);
             return;
         }
+        activeVulkanKey = null;
         final int detectedDevices = dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.deviceCount();
         final int requestedDevice = loaded.worldgen.openclDeviceIndex;
         if (requestedDevice >= detectedDevices) {
@@ -1640,6 +1759,82 @@ public final class GoldLeafConfig {
             loaded.worldgen.waveFlushDeadlineMs,
             cacheDir
         );
+    }
+
+    private static boolean tryRegisterVulkanAccelerator(
+        final Path configDirectory,
+        final GoldLeafConfig loaded,
+        final dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator current,
+        final boolean explicitVulkan
+    ) throws ConfigurateException {
+        final boolean vkAvail = dev.leafcraft.goldleaf.worldgen.GoldLeafVulkanBridge.isAvailable()
+            && io.github.dailystruggle.bytecode.transpile.VulkanSpirvBackendEmitter.isSpirvCompilerAvailable();
+        if (!vkAvail) {
+            activeVulkanKey = null;
+            if (explicitVulkan) {
+                if (loaded.worldgen.requireAccelerator) {
+                    throw new ConfigurateException(
+                        "goldleaf.yml worldgen.gpu-backend='vulkan' and worldgen.require-accelerator=true, "
+                            + "but no usable Vulkan compute device or SPIR-V compiler (glslc/glslangValidator) is available"
+                    );
+                }
+                LOGGER.warn(
+                    "[GoldLeaf-Vulkan] worldgen.gpu-backend='vulkan', but Vulkan compute or SPIR-V compiler is unavailable; falling back to CPU."
+                );
+                if (current instanceof AutoCloseable existing) {
+                    dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
+                    try {
+                        existing.close();
+                    } catch (final Exception ex) {
+                        LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous TerrainGenerationAccelerator", ex);
+                    }
+                }
+            }
+            return false;
+        }
+        final int detectedDevices = dev.leafcraft.goldleaf.worldgen.GoldLeafVulkanBridge.deviceCount();
+        final int requestedDevice = loaded.worldgen.openclDeviceIndex;
+        final int targetDeviceIndex = requestedDevice >= 0 && requestedDevice < detectedDevices ? requestedDevice : 0;
+        final Path cacheDir = configDirectory.toAbsolutePath().normalize().getParent() != null
+            ? configDirectory.toAbsolutePath().normalize().getParent().resolve("cache").resolve("goldleaf-vulkan")
+            : configDirectory.resolve("cache").resolve("goldleaf-vulkan");
+        final ActiveVulkanKey desiredKey = new ActiveVulkanKey(
+            cacheDir,
+            loaded.worldgen.applyPoolThreads,
+            loaded.worldgen.waveMaxSize,
+            loaded.worldgen.waveFlushDeadlineMs,
+            targetDeviceIndex
+        );
+        if (current instanceof dev.leafcraft.goldleaf.worldgen.IrVulkanTerrainAccelerator existingVk
+            && existingVk.isGpuReady()
+            && desiredKey.equals(activeVulkanKey)) {
+            return true;
+        }
+        if (current instanceof AutoCloseable existing) {
+            dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.resetDefault();
+            try {
+                existing.close();
+            } catch (final Exception ex) {
+                LOGGER.warn("[GoldLeaf-Worldgen S-004] Failed closing previous TerrainGenerationAccelerator", ex);
+            }
+        }
+        final dev.leafcraft.goldleaf.worldgen.IrVulkanTerrainAccelerator vkAccel =
+            new dev.leafcraft.goldleaf.worldgen.IrVulkanTerrainAccelerator(
+                new dev.leafcraft.goldleaf.worldgen.VulkanSpirvKernelCache(cacheDir),
+                targetDeviceIndex
+            );
+        dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.register(vkAccel);
+        activeVulkanKey = desiredKey;
+        LOGGER.info(
+            "[GoldLeaf-Vulkan] Registered native IR-Vulkan SPIR-V TerrainGenerationAccelerator (deviceIndex={}, device='{}', unifiedMemory={}, parityMode={}, waveMaxSize={}, cacheDir={})",
+            targetDeviceIndex,
+            dev.leafcraft.goldleaf.worldgen.GoldLeafVulkanBridge.deviceName(targetDeviceIndex),
+            dev.leafcraft.goldleaf.worldgen.GoldLeafVulkanBridge.deviceIsUnifiedMemory(targetDeviceIndex),
+            loaded.worldgen.parityMode,
+            loaded.worldgen.waveMaxSize,
+            cacheDir
+        );
+        return true;
     }
 
     private static void registerOrResetNativeCpuAccelerator(final Path configDirectory, final GoldLeafConfig loaded) {
@@ -1925,10 +2120,10 @@ public final class GoldLeafConfig {
                     + this.threading.intraRegionReadFanoutExitMspt
             );
         }
-        if (this.threading.intraRegionReadFanoutMaxWorkers < 1
-            || this.threading.intraRegionReadFanoutMaxWorkers > 16) {
+        if (this.threading.intraRegionReadFanoutMaxWorkers < 0
+            || this.threading.intraRegionReadFanoutMaxWorkers > 32) {
             throw new ConfigurateException(
-                "goldleaf.yml threading.intra-region-read-fanout-max-workers must be in [1, 16], got "
+                "goldleaf.yml threading.intra-region-read-fanout-max-workers must be in [0, 32], got "
                     + this.threading.intraRegionReadFanoutMaxWorkers
             );
         }
@@ -2009,6 +2204,17 @@ public final class GoldLeafConfig {
                     + this.worldgen.igpuMinWaveSize
             );
         }
+        this.worldgen.gpuBackend = this.worldgen.gpuBackend == null
+            ? "auto"
+            : this.worldgen.gpuBackend.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"auto".equals(this.worldgen.gpuBackend)
+            && !"opencl".equals(this.worldgen.gpuBackend)
+            && !"vulkan".equals(this.worldgen.gpuBackend)) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.gpu-backend must be 'auto', 'opencl', or 'vulkan', got '"
+                    + this.worldgen.gpuBackend + "'"
+            );
+        }
         if (this.worldgen.nativeCpuAotTimeoutSec < 5 || this.worldgen.nativeCpuAotTimeoutSec > 120) {
             throw new ConfigurateException(
                 "goldleaf.yml worldgen.native-cpu-aot-timeout-sec must be in [5, 120], got "
@@ -2075,6 +2281,25 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml network.entity-tracker-shared-broadcast-threshold must be 0 (disabled) or >= 2, got "
                     + this.network.entityTrackerSharedBroadcastThreshold
+            );
+        }
+        if (this.network.wireSliceCacheMaxEntries < 64 || this.network.wireSliceCacheMaxEntries > 65536) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.wire-slice-cache-max-entries must be in [64, 65536], got "
+                    + this.network.wireSliceCacheMaxEntries
+            );
+        }
+        if (this.network.wireSliceCacheMaxBytes < 1024L * 1024L
+            || this.network.wireSliceCacheMaxBytes > 512L * 1024L * 1024L) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.wire-slice-cache-max-bytes must be in [1048576, 536870912], got "
+                    + this.network.wireSliceCacheMaxBytes
+            );
+        }
+        if (this.network.wireSliceDeflateLevel < 1 || this.network.wireSliceDeflateLevel > 12) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.wire-slice-deflate-level must be in [1, 12], got "
+                    + this.network.wireSliceDeflateLevel
             );
         }
         if (this.diagnostics.watchdogMaxPlayers < 1) {
@@ -2318,6 +2543,18 @@ public final class GoldLeafConfig {
                     + this.compute.arbiter.trackerBroadphaseMinPairs
             );
         }
+        if (this.network.gpuChunkWireBatchWindowMs < 1 || this.network.gpuChunkWireBatchWindowMs > 10) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.gpu-chunk-wire-batch-window-ms must be in [1, 10], got "
+                    + this.network.gpuChunkWireBatchWindowMs
+            );
+        }
+        if (this.network.gpuChunkWireMinSections < 1 || this.network.gpuChunkWireMinSections > 256) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.gpu-chunk-wire-min-sections must be in [1, 256], got "
+                    + this.network.gpuChunkWireMinSections
+            );
+        }
         if (this.entities == null) {
             this.entities = new Entities();
         }
@@ -2397,6 +2634,21 @@ public final class GoldLeafConfig {
         if (entAdv.fastPathWeightsFile == null) {
             entAdv.fastPathWeightsFile = "";
         }
+        entAdv.k4Backend = entAdv.k4Backend == null
+            ? "auto"
+            : entAdv.k4Backend.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"auto".equals(entAdv.k4Backend)
+            && !"npu".equals(entAdv.k4Backend)
+            && !"vnni".equals(entAdv.k4Backend)
+            && !"cpu".equals(entAdv.k4Backend)
+            && !"gpu".equals(entAdv.k4Backend)
+            && !"vulkan".equals(entAdv.k4Backend)
+            && !"java".equals(entAdv.k4Backend)) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.advanced.k4-backend must be one of auto|npu|vnni|cpu|gpu|vulkan|java, got '"
+                    + entAdv.k4Backend + "'"
+            );
+        }
         if (!Double.isFinite(entAdv.throttleEnterMspt)
             || entAdv.throttleEnterMspt < 1.0D
             || entAdv.throttleEnterMspt > 200.0D) {
@@ -2433,10 +2685,62 @@ public final class GoldLeafConfig {
                     + this.entities.parallelMobEngineMinMobs
             );
         }
-        if (this.entities.parallelMobEngineMaxWorkers < 1 || this.entities.parallelMobEngineMaxWorkers > 16) {
+        if (this.entities.parallelMobEngineMaxWorkers < 0 || this.entities.parallelMobEngineMaxWorkers > 32) {
             throw new ConfigurateException(
-                "goldleaf.yml entities.parallel-mob-engine-max-workers must be in [1, 16], got "
+                "goldleaf.yml entities.parallel-mob-engine-max-workers must be in [0, 32], got "
                     + this.entities.parallelMobEngineMaxWorkers
+            );
+        }
+        if (this.entities.parallelEntitySensorsMinMobs < 4 || this.entities.parallelEntitySensorsMinMobs > 4096) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.parallel-entity-sensors-min-mobs must be in [4, 4096], got "
+                    + this.entities.parallelEntitySensorsMinMobs
+            );
+        }
+        if (this.entities.parallelPathfindingMinMobs < 2 || this.entities.parallelPathfindingMinMobs > 4096) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.parallel-pathfinding-min-mobs must be in [2, 4096], got "
+                    + this.entities.parallelPathfindingMinMobs
+            );
+        }
+        if (this.entities.parallelPathfindingMaxNodes < 32 || this.entities.parallelPathfindingMaxNodes > 2048) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.parallel-pathfinding-max-nodes must be in [32, 2048], got "
+                    + this.entities.parallelPathfindingMaxNodes
+            );
+        }
+        if (!Double.isFinite(this.entities.travelSpawnDampingSpeedBps)
+            || this.entities.travelSpawnDampingSpeedBps < 2.0D
+            || this.entities.travelSpawnDampingSpeedBps > 100.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.travel-spawn-damping-speed-bps must be in [2.0, 100.0], got "
+                    + this.entities.travelSpawnDampingSpeedBps
+            );
+        }
+        if (this.entities.travelSpawnDampingSustainTicks < 1 || this.entities.travelSpawnDampingSustainTicks > 400) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.travel-spawn-damping-sustain-ticks must be in [1, 400], got "
+                    + this.entities.travelSpawnDampingSustainTicks
+            );
+        }
+        if (!Double.isFinite(this.entities.regionSpawnRateLimitEnterMspt)
+            || this.entities.regionSpawnRateLimitEnterMspt < 5.0D
+            || this.entities.regionSpawnRateLimitEnterMspt > 200.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.region-spawn-rate-limit-enter-mspt must be in [5.0, 200.0], got "
+                    + this.entities.regionSpawnRateLimitEnterMspt
+            );
+        }
+        if (this.entities.regionSpawnRateLimitMaxPerTick < 1 || this.entities.regionSpawnRateLimitMaxPerTick > 1024) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.region-spawn-rate-limit-max-per-tick must be in [1, 1024], got "
+                    + this.entities.regionSpawnRateLimitMaxPerTick
+            );
+        }
+        if (this.entities.regionSpawnRateLimitMaxPerSecond < 1 || this.entities.regionSpawnRateLimitMaxPerSecond > 4096) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.region-spawn-rate-limit-max-per-second must be in [1, 4096], got "
+                    + this.entities.regionSpawnRateLimitMaxPerSecond
             );
         }
         if (!Double.isFinite(entAdv.throttleExitMspt)

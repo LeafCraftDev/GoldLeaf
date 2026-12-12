@@ -29,6 +29,7 @@ final class TechnicalProtocolRegistryTest {
         BuiltInTechnicalProtocolHandlers.setPayloadSender(null);
         BuiltInTechnicalProtocolHandlers.setPlayerStateProvider(null);
         BuiltInTechnicalProtocolHandlers.setServuxResponder(null);
+        BuiltInTechnicalProtocolHandlers.setServuxNbtResponder(null);
         BuiltInTechnicalProtocolHandlers.setSyncmaticaResponder(null);
         BuiltInTechnicalProtocolHandlers.setJadeResponder(null);
     }
@@ -187,8 +188,12 @@ final class TechnicalProtocolRegistryTest {
                 TechnicalProtocolCodecs.decodeFloat(buf);
                 TechnicalProtocolCodecs.decodeXaeroWorldId(buf);
                 TechnicalProtocolCodecs.decodeServuxStructureQuery(buf, 128);
+                TechnicalProtocolCodecs.decodeServuxStructureResponse(buf);
+                TechnicalProtocolCodecs.decodeServuxNbtPacket(buf);
                 TechnicalProtocolCodecs.decodeJadeInspectRequest(buf);
+                TechnicalProtocolCodecs.decodeJadeInspectResponse(buf);
                 TechnicalProtocolCodecs.decodeSyncmaticaHeader(buf, 65536);
+                TechnicalProtocolCodecs.decodeSyncmaticaAck(buf);
             }
         });
     }
@@ -352,5 +357,129 @@ final class TechnicalProtocolRegistryTest {
             OutOfMemoryError.class,
             () -> registry.dispatchIncoming(UUID.randomUUID(), "error-test:boom", new byte[1], (u, p) -> true, 1L)
         );
+    }
+
+    @Test
+    void responseCodecsAndServuxNbtFramingRoundTripCleanly() {
+        final var structure = new TechnicalProtocolCodecs.ServuxStructureEntry(
+            "minecraft:fortress",
+            3, -4,
+            40, 48, -70,
+            88, 72, -20,
+            java.util.List.of(new int[] {42, 48, -68, 60, 64, -40})
+        );
+        final var servuxResp = new TechnicalProtocolCodecs.ServuxStructureResponse(
+            2, 3, -4, 8, java.util.List.of(structure)
+        );
+        final var decodedServux = TechnicalProtocolCodecs.decodeServuxStructureResponse(
+            TechnicalProtocolCodecs.encodeServuxStructureResponse(servuxResp)
+        );
+        assertNotNull(decodedServux);
+        assertEquals(1, decodedServux.structures().size());
+        assertEquals("minecraft:fortress", decodedServux.structures().get(0).structureId());
+        assertEquals(1, decodedServux.structures().get(0).pieceBoxes().size());
+
+        final net.minecraft.nbt.CompoundTag meta = new net.minecraft.nbt.CompoundTag();
+        meta.putString("id", TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES);
+        meta.putInt("version", 2);
+        final var nbtPkt = new TechnicalProtocolCodecs.ServuxNbtPacket(
+            TechnicalProtocolCodecs.SERVUX_PACKET_S2C_METADATA, meta
+        );
+        final var decodedNbt = TechnicalProtocolCodecs.decodeServuxNbtPacket(
+            TechnicalProtocolCodecs.encodeServuxNbtPacket(nbtPkt)
+        );
+        assertNotNull(decodedNbt);
+        assertEquals(TechnicalProtocolCodecs.SERVUX_PACKET_S2C_METADATA, decodedNbt.packetType());
+        assertEquals(2, decodedNbt.payload().getIntOr("version", -1));
+
+        final var jadeResp = new TechnicalProtocolCodecs.JadeInspectResponse(
+            12, 65, -8, -1, "minecraft:furnace", false,
+            java.util.Map.of("lit_time", 200, "cook_progress", 45, "cook_total", 200)
+        );
+        final var decodedJade = TechnicalProtocolCodecs.decodeJadeInspectResponse(
+            TechnicalProtocolCodecs.encodeJadeInspectResponse(jadeResp)
+        );
+        assertNotNull(decodedJade);
+        assertEquals("minecraft:furnace", decodedJade.targetId());
+        assertFalse(decodedJade.locked());
+        assertEquals(45, decodedJade.metrics().get("cook_progress"));
+
+        final UUID placementId = UUID.randomUUID();
+        final var ack = new TechnicalProtocolCodecs.SyncmaticaPlacementAck(placementId, true, 3, "ACCEPTED");
+        final var decodedAck = TechnicalProtocolCodecs.decodeSyncmaticaAck(
+            TechnicalProtocolCodecs.encodeSyncmaticaAck(ack)
+        );
+        assertEquals(ack, decodedAck);
+    }
+
+    @Test
+    void realRespondersPersistSyncmaticaAsyncRejectTraversalAndHandleServuxNbt(
+        @org.junit.jupiter.api.io.TempDir final java.nio.file.Path tempDir
+    ) throws Exception {
+        final GoldLeafTechnicalProtocolResponders responders =
+            GoldLeafTechnicalProtocolResponders.createForTesting(tempDir);
+        try {
+            final UUID playerId = UUID.randomUUID();
+            final UUID placementId = UUID.randomUUID();
+
+            // Valid placement persists asynchronously to placements.json (S-005)
+            final byte[] okWire = responders.respondSyncmatica(
+                playerId,
+                new TechnicalProtocolCodecs.SyncmaticaPlacementHeader(placementId, "witch-farm.litematic", 8192)
+            );
+            final var okAck = TechnicalProtocolCodecs.decodeSyncmaticaAck(okWire);
+            assertNotNull(okAck);
+            assertTrue(okAck.accepted());
+            assertEquals("ACCEPTED", okAck.status());
+            assertEquals(1, okAck.storedCount());
+
+            responders.flushSyncmaticaAsyncForTest().get(5, java.util.concurrent.TimeUnit.SECONDS);
+            final java.nio.file.Path indexFile = tempDir.resolve("placements.json");
+            assertTrue(java.nio.file.Files.isRegularFile(indexFile));
+            final String json = java.nio.file.Files.readString(indexFile);
+            assertTrue(json.contains("witch-farm.litematic"));
+            assertTrue(json.contains(placementId.toString()));
+
+            // Path traversal attempt must fail closed with INVALID_NAME (ADR-102, S-004)
+            final byte[] badWire = responders.respondSyncmatica(
+                playerId,
+                new TechnicalProtocolCodecs.SyncmaticaPlacementHeader(UUID.randomUUID(), "../evil.litematic", 1024)
+            );
+            final var badAck = TechnicalProtocolCodecs.decodeSyncmaticaAck(badWire);
+            assertNotNull(badAck);
+            assertFalse(badAck.accepted());
+            assertEquals("INVALID_NAME", badAck.status());
+            assertEquals(1, responders.syncmaticaPlacementCount());
+
+            // ServuxHandler must accept real Servux VarInt+NBT metadata requests
+            final java.util.List<byte[]> outbound = new java.util.ArrayList<>();
+            BuiltInTechnicalProtocolHandlers.setPayloadSender((id, ch, payload) -> {
+                outbound.add(payload);
+                return true;
+            });
+            BuiltInTechnicalProtocolHandlers.setServuxNbtResponder((id, pkt) -> {
+                final net.minecraft.nbt.CompoundTag meta = new net.minecraft.nbt.CompoundTag();
+                meta.putString("servux", "GoldLeaf");
+                return TechnicalProtocolCodecs.encodeServuxNbtPacket(
+                    new TechnicalProtocolCodecs.ServuxNbtPacket(TechnicalProtocolCodecs.SERVUX_PACKET_S2C_METADATA, meta)
+                );
+            });
+            final byte[] metaReq = TechnicalProtocolCodecs.encodeServuxNbtPacket(
+                new TechnicalProtocolCodecs.ServuxNbtPacket(
+                    TechnicalProtocolCodecs.SERVUX_PACKET_C2S_METADATA_REQUEST,
+                    new net.minecraft.nbt.CompoundTag()
+                )
+            );
+            assertTrue(BuiltInTechnicalProtocolHandlers.servux().onCustomPayload(
+                playerId, TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES, metaReq
+            ));
+            assertEquals(1, outbound.size());
+            final var metaResp = TechnicalProtocolCodecs.decodeServuxNbtPacket(outbound.get(0));
+            assertNotNull(metaResp);
+            assertEquals(TechnicalProtocolCodecs.SERVUX_PACKET_S2C_METADATA, metaResp.packetType());
+            assertEquals("GoldLeaf", metaResp.payload().getStringOr("servux", ""));
+        } finally {
+            responders.shutdown();
+        }
     }
 }

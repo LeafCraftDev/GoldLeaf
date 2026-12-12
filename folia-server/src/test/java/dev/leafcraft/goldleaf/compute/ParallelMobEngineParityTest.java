@@ -44,6 +44,7 @@ import org.spongepowered.configurate.ConfigurateException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -417,13 +418,284 @@ class ParallelMobEngineParityTest {
     }
 
     @Test
+    void liveDeltaRoaringAndUniformFlagCollapseMatchJavaBitExactlyAcross4096Voxels() {
+        assertTrue(GoldLeafNativeBridge.isAvailable());
+        final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+        final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+        final int graniteId = Block.getId(Blocks.GRANITE.defaultBlockState());
+        final int ironOreId = Block.getId(Blocks.IRON_ORE.defaultBlockState());
+        final int waterId = Block.getId(Blocks.WATER.defaultBlockState());
+        final int magmaId = Block.getId(Blocks.MAGMA_BLOCK.defaultBlockState());
+        final int stairId = Block.getId(Blocks.OAK_STAIRS.defaultBlockState());
+
+        // Pattern 1: Sparse floor + mixed fluid/hazard/stair (exercises YZX/H3/Y_H2 octree compaction)
+        final int[] mixedFloor = new int[4096];
+        java.util.Arrays.fill(mixedFloor, airId);
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                mixedFloor[(z << 4) | x] = ((x + z) % 3 == 0) ? graniteId : stoneId;
+            }
+        }
+        mixedFloor[(1 << 8) | (2 << 4) | 3] = waterId;
+        mixedFloor[(1 << 8) | (5 << 4) | 7] = magmaId;
+        mixedFloor[(1 << 8) | (9 << 4) | 11] = stairId;
+        mixedFloor[(12 << 8) | (14 << 4) | 15] = stoneId;
+
+        // Pattern 2: Compact single-octant minority (exercises H3 & Y-slab active compaction)
+        final int[] singleOctant = new int[4096];
+        java.util.Arrays.fill(singleOctant, airId);
+        for (int y = 0; y < 4; y++) {
+            for (int z = 0; z < 4; z++) {
+                for (int x = 0; x < 4; x++) {
+                    singleOctant[(y << 8) | (z << 4) | x] = (x == y) ? waterId : stoneId;
+                }
+            }
+        }
+
+        // Pattern 3: Vertical columns (favors XZY / Y_H2)
+        final int[] verticalCols = new int[4096];
+        java.util.Arrays.fill(verticalCols, airId);
+        for (int y = 0; y < 16; y++) {
+            verticalCols[(y << 8) | (3 << 4) | 2] = stoneId;
+            verticalCols[(y << 8) | (3 << 4) | 3] = waterId;
+            if ((y & 1) == 0) {
+                verticalCols[(y << 8) | (10 << 4) | 12] = magmaId;
+            }
+        }
+
+        // Pattern 4: All-solid underground multi-block section -> must collapse to TILE_MODE_UNIFORM when clean!
+        final int[] allSolid = new int[4096];
+        java.util.Arrays.fill(allSolid, stoneId);
+        for (int i = 0; i < 4096; i += 17) {
+            allSolid[i] = (i % 34 == 0) ? graniteId : ironOreId;
+        }
+
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+            1 << 20, 16L << 20, 2, 16L << 20
+        );
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.checkoutWriterSlab(0, 65536);
+        try (java.lang.foreign.Arena ffi = java.lang.foreign.Arena.ofConfined()) {
+            final java.lang.foreign.MemorySegment descSeg = ffi.allocate(32L, 8L);
+            final java.lang.foreign.MemorySegment outFlags = ffi.allocate(4096L, 8L);
+            final java.lang.foreign.ValueLayout.OfLong longLe =
+                java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN);
+            final java.lang.foreign.ValueLayout.OfShort shortLe =
+                java.lang.foreign.ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN);
+
+            for (final int[] pattern : new int[][]{mixedFloor, singleOctant, verticalCols}) {
+                final io.github.dailystruggle.anvil.LcaModeABlockSection encoded =
+                    io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(pattern);
+                assertNotNull(encoded);
+                assertEquals(0, encoded.flatBits(),
+                    "Test pattern should encode as DELTA_ROARING* (not FLAT_BITPACK)");
+
+                final int payLen = encoded.payloadByteLength();
+                final byte[] wireFrame = encoded.toWireSectionFrameBytes();
+                final int payOff = wireFrame.length - payLen;
+                final int[] palIds = encoded.paletteRuntimeIds();
+                final BlockState[] palStates = new BlockState[palIds.length];
+                for (int i = 0; i < palIds.length; i++) {
+                    palStates[i] = Block.stateById(palIds[i]);
+                }
+                final int off = slab.commitBytes(Math.max(1, payLen));
+                slab.buffer().put(off, wireFrame, payOff, payLen);
+                final GoldLeafOffHeapModeABlockSectionBacking backing =
+                    GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                        slab, slab.buffer(), off, payLen,
+                        encoded.curveId(), encoded.blockMode(), encoded.octreeMask64(),
+                        palStates, palIds, "minecraft:overworld"
+                    );
+                assertNotNull(backing);
+                try {
+                    final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view =
+                        new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView();
+                    assertTrue(backing.tryPinForNativeRead(view), "DELTA_ROARING must pin directly for native read");
+                    try {
+                        assertEquals(SectionVoxelTileArena.TILE_MODE_LIVE_DELTA_ROARING, view.tileMode);
+                        writeDesc(descSeg, longLe, shortLe, view);
+                        assertEquals(GoldLeafNativeBridge.GL_OK, GoldLeafNativeBridge.sampleLiveDescBatch(descSeg, outFlags));
+                        for (int v = 0; v < 4096; v++) {
+                            final byte expected = SectionVoxelTileArena.classifyBlockState(backing.getByIndex(v));
+                            final byte actual = outFlags.get(java.lang.foreign.ValueLayout.JAVA_BYTE, v);
+                            assertEquals(expected, actual, "Clean DELTA_ROARING mismatch at v=" + v + " curve=" + encoded.curveId());
+                        }
+                    } finally {
+                        backing.releaseGatherWritePin();
+                    }
+                    assertEquals(0, backing.gatherWritePinCount(), "Pin count must return to 0 (S-002)");
+
+                    // Apply dirty edits and verify immediate override parity
+                    backing.set(1, 0, 1, Blocks.AIR.defaultBlockState());
+                    backing.set(4, 2, 4, Blocks.LAVA.defaultBlockState());
+                    assertTrue(backing.tryPinForNativeRead(view));
+                    try {
+                        assertEquals(SectionVoxelTileArena.TILE_MODE_LIVE_DELTA_ROARING, view.tileMode);
+                        assertEquals(2, view.dirtyCount);
+                        writeDesc(descSeg, longLe, shortLe, view);
+                        assertEquals(GoldLeafNativeBridge.GL_OK, GoldLeafNativeBridge.sampleLiveDescBatch(descSeg, outFlags));
+                        for (int v = 0; v < 4096; v++) {
+                            final byte expected = SectionVoxelTileArena.classifyBlockState(backing.getByIndex(v));
+                            final byte actual = outFlags.get(java.lang.foreign.ValueLayout.JAVA_BYTE, v);
+                            assertEquals(expected, actual, "Dirty DELTA_ROARING mismatch at v=" + v);
+                        }
+                    } finally {
+                        backing.releaseGatherWritePin();
+                    }
+                } finally {
+                    backing.releaseSnapshotLease();
+                }
+            }
+
+            // Verify UNIFORM flag collapse on all-solid multi-block DELTA_ROARING section -> reverts on dirty AIR edit
+            final io.github.dailystruggle.anvil.LcaModeABlockSection encSolid =
+                io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(allSolid);
+            assertNotNull(encSolid);
+            final int sPayLen = encSolid.payloadByteLength();
+            final byte[] sWire = encSolid.toWireSectionFrameBytes();
+            final int sOff = slab.commitBytes(Math.max(1, sPayLen));
+            slab.buffer().put(sOff, sWire, sWire.length - sPayLen, sPayLen);
+            final int[] sPalIds = encSolid.paletteRuntimeIds();
+            final BlockState[] sPalStates = new BlockState[sPalIds.length];
+            for (int i = 0; i < sPalIds.length; i++) {
+                sPalStates[i] = Block.stateById(sPalIds[i]);
+            }
+            final GoldLeafOffHeapModeABlockSectionBacking solidBacking =
+                GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                    slab, slab.buffer(), sOff, sPayLen,
+                    encSolid.curveId(), encSolid.blockMode(), encSolid.octreeMask64(),
+                    sPalStates, sPalIds, "minecraft:overworld"
+                );
+            assertNotNull(solidBacking);
+            try {
+                final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view =
+                    new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView();
+                assertTrue(solidBacking.tryPinForNativeRead(view));
+                try {
+                    assertEquals(SectionVoxelTileArena.TILE_MODE_UNIFORM, view.tileMode,
+                        "All-solid multi-block DELTA_ROARING section must collapse to TILE_MODE_UNIFORM");
+                    assertEquals(0L, view.payloadAddr);
+                    assertEquals(SectionVoxelTileArena.classifyBlockState(Blocks.STONE.defaultBlockState()), view.summaryMask);
+                    writeDesc(descSeg, longLe, shortLe, view);
+                    assertEquals(GoldLeafNativeBridge.GL_OK, GoldLeafNativeBridge.sampleLiveDescBatch(descSeg, outFlags));
+                    for (int v = 0; v < 4096; v++) {
+                        assertEquals(SectionVoxelTileArena.classifyBlockState(Blocks.STONE.defaultBlockState()),
+                            outFlags.get(java.lang.foreign.ValueLayout.JAVA_BYTE, v));
+                    }
+                } finally {
+                    solidBacking.releaseGatherWritePin();
+                }
+
+                // Dirty AIR edit breaks uniform collapse and switches cleanly to TILE_MODE_LIVE_DELTA_ROARING
+                solidBacking.set(3, 4, 5, Blocks.AIR.defaultBlockState());
+                assertTrue(solidBacking.tryPinForNativeRead(view));
+                try {
+                    assertEquals(SectionVoxelTileArena.TILE_MODE_LIVE_DELTA_ROARING, view.tileMode);
+                    assertEquals(1, view.dirtyCount);
+                    writeDesc(descSeg, longLe, shortLe, view);
+                    assertEquals(GoldLeafNativeBridge.GL_OK, GoldLeafNativeBridge.sampleLiveDescBatch(descSeg, outFlags));
+                    for (int v = 0; v < 4096; v++) {
+                        final byte expected = SectionVoxelTileArena.classifyBlockState(solidBacking.getByIndex(v));
+                        assertEquals(expected, outFlags.get(java.lang.foreign.ValueLayout.JAVA_BYTE, v));
+                    }
+                } finally {
+                    solidBacking.releaseGatherWritePin();
+                }
+            } finally {
+                solidBacking.releaseSnapshotLease();
+            }
+
+            // End-to-end ParallelMobEngineCoordinator execution over pinned DELTA_ROARING floor (0 fallback tiles)
+            final int[] cleanFloor = new int[4096];
+            java.util.Arrays.fill(cleanFloor, airId);
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    cleanFloor[(z << 4) | x] = stoneId;
+                }
+            }
+            final io.github.dailystruggle.anvil.LcaModeABlockSection floorEnc =
+                io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(cleanFloor);
+            assertNotNull(floorEnc);
+            final int fPayLen = floorEnc.payloadByteLength();
+            final byte[] fWire = floorEnc.toWireSectionFrameBytes();
+            final int fOff = slab.commitBytes(Math.max(1, fPayLen));
+            slab.buffer().put(fOff, fWire, fWire.length - fPayLen, fPayLen);
+            final int[] fPalIds = floorEnc.paletteRuntimeIds();
+            final BlockState[] fPalStates = new BlockState[fPalIds.length];
+            for (int i = 0; i < fPalIds.length; i++) {
+                fPalStates[i] = Block.stateById(fPalIds[i]);
+            }
+            final GoldLeafOffHeapModeABlockSectionBacking floorBacking =
+                GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                    slab, slab.buffer(), fOff, fPayLen,
+                    floorEnc.curveId(), floorEnc.blockMode(), floorEnc.octreeMask64(),
+                    fPalStates, fPalIds, "minecraft:overworld"
+                );
+            assertNotNull(floorBacking);
+            try {
+                final LevelChunk chunk = mock(LevelChunk.class);
+                when(chunk.getSectionIndexFromSectionY(anyInt())).thenAnswer(inv -> inv.getArgument(0));
+                when(chunk.paper$getSectionCountRaw()).thenReturn(8);
+                when(chunk.paper$isSectionEmpty(anyInt())).thenAnswer(inv -> (int) inv.getArgument(0) > 4);
+                when(chunk.paper$getDirectBacking(anyInt())).thenAnswer(inv -> (int) inv.getArgument(0) == 4 ? floorBacking : null);
+                when(chunk.paper$getUniformState(anyInt())).thenAnswer(inv -> (int) inv.getArgument(0) < 4 ? Blocks.STONE.defaultBlockState() : null);
+
+                final ServerLevel level = mock(ServerLevel.class);
+                when(level.getMinY()).thenReturn(0);
+                when(level.getHeight()).thenReturn(128);
+                when(level.getMinSectionY()).thenReturn(0);
+                when(level.getMaxSectionY()).thenReturn(7);
+                when(level.isDarkOutside()).thenReturn(true);
+                when(level.isRaining()).thenReturn(false);
+                when(level.getChunkIfLoadedImmediately(anyInt(), anyInt())).thenReturn(chunk);
+
+                final Mob cow = mockEligibleMob(Cow.class, 777, 8.5D, 65.0D, 8.5D, true);
+                final ParallelMobEngineCoordinator coord = new ParallelMobEngineCoordinator(
+                    true, 35.0D, 25.0D, 1, 2, max -> max, () -> 50.0D, () -> false, null
+                );
+                try {
+                    final int committed = coord.executeBatchOnMobs(level, List.of(cow), List.of(), null, 2);
+                    assertEquals(1, committed);
+                    assertTrue(coord.totalLiveDeltaRoaringReads() >= 1L,
+                        "ParallelMobEngineCoordinator must read DELTA_ROARING section directly");
+                    assertEquals(0L, coord.totalFailedClosed());
+                    assertEquals(0, floorBacking.gatherWritePinCount(), "Pin count must be 0 after pass (S-002)");
+                } finally {
+                    coord.shutdown();
+                }
+            } finally {
+                floorBacking.releaseSnapshotLease();
+            }
+        } finally {
+            arena.returnWriterSlab(slab);
+            arena.evictIdlePooledSlabs(1L, System.nanoTime() + 1_000_000_000L);
+        }
+    }
+
+    private static void writeDesc(
+        final java.lang.foreign.MemorySegment seg,
+        final java.lang.foreign.ValueLayout.OfLong longLe,
+        final java.lang.foreign.ValueLayout.OfShort shortLe,
+        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view
+    ) {
+        seg.set(longLe, 0L, view.payloadAddr);
+        seg.set(longLe, 8L, view.paletteFlagsAddr);
+        seg.set(longLe, 16L, view.dirtyEntriesAddr);
+        seg.set(shortLe, 24L, (short) view.dirtyCount);
+        seg.set(shortLe, 26L, (short) view.palLen);
+        seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, 28L, (byte) view.flatBits);
+        seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, 29L, view.tileMode);
+        seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, 30L, view.summaryMask);
+        seg.set(java.lang.foreign.ValueLayout.JAVA_BYTE, 31L, (byte) 0);
+    }
+
+    @Test
     void configValidationFailsClosedOnInvalidParallelMobEngineBounds() {
         final GoldLeafConfig cfg = new GoldLeafConfig();
         assertFalse(cfg.entities.parallelMobEngineEnabled, "Parallel mob engine must default to opt-in false");
         assertEquals(35.0D, cfg.entities.parallelMobEngineEnterMspt);
         assertEquals(25.0D, cfg.entities.parallelMobEngineExitMspt);
         assertEquals(128, cfg.entities.parallelMobEngineMinMobs);
-        assertEquals(4, cfg.entities.parallelMobEngineMaxWorkers);
+        assertEquals(0, cfg.entities.parallelMobEngineMaxWorkers);
 
         cfg.entities.parallelMobEngineExitMspt = 40.0D; // > enterMspt
         assertThrows(ConfigurateException.class, cfg::validate);
@@ -433,7 +705,150 @@ class ParallelMobEngineParityTest {
         assertThrows(ConfigurateException.class, cfg::validate);
 
         cfg.entities.parallelMobEngineMinMobs = 128;
-        cfg.entities.parallelMobEngineMaxWorkers = 32; // > 16
+        cfg.entities.parallelMobEngineMaxWorkers = 33; // > 32
         assertThrows(ConfigurateException.class, cfg::validate);
+    }
+
+    @Test
+    void parallelKinematicEntitiesRespectIceSlimeAndPlayerProximityDeferral() {
+        assertTrue(GoldLeafNativeBridge.isAvailable());
+        // Verify ice and slime blocks classify as VOXEL_HAZARD_SPECIAL so C11 always defers to vanilla friction/bounce
+        assertTrue((SectionVoxelTileArena.classifyBlockState(Blocks.ICE.defaultBlockState()) & SectionVoxelTileArena.VOXEL_HAZARD_SPECIAL) != 0);
+        assertTrue((SectionVoxelTileArena.classifyBlockState(Blocks.PACKED_ICE.defaultBlockState()) & SectionVoxelTileArena.VOXEL_HAZARD_SPECIAL) != 0);
+        assertTrue((SectionVoxelTileArena.classifyBlockState(Blocks.BLUE_ICE.defaultBlockState()) & SectionVoxelTileArena.VOXEL_HAZARD_SPECIAL) != 0);
+        assertTrue((SectionVoxelTileArena.classifyBlockState(Blocks.SLIME_BLOCK.defaultBlockState()) & SectionVoxelTileArena.VOXEL_HAZARD_SPECIAL) != 0);
+
+        final net.minecraft.world.level.chunk.LevelChunkSection sec =
+            mock(net.minecraft.world.level.chunk.LevelChunkSection.class);
+        final net.minecraft.world.level.chunk.PalettedContainer<BlockState> states =
+            new net.minecraft.world.level.chunk.PalettedContainer<>(
+                Blocks.AIR.defaultBlockState(),
+                net.minecraft.world.level.chunk.Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY)
+            );
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                states.set(x, 0, z, Blocks.STONE.defaultBlockState());
+            }
+        }
+        states.set(10, 0, 10, Blocks.BLUE_ICE.defaultBlockState());
+        when(sec.hasOnlyAir()).thenReturn(false);
+        when(sec.paper$getSectionEpoch()).thenReturn(1);
+        when(sec.getStates()).thenReturn(states);
+        when(sec.getBlockState(anyInt(), anyInt(), anyInt())).thenAnswer(inv ->
+            states.get(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2))
+        );
+
+        final LevelChunk chunk = mock(LevelChunk.class);
+        when(chunk.getSectionIndexFromSectionY(anyInt())).thenAnswer(inv -> inv.getArgument(0));
+        when(chunk.paper$getSectionCountRaw()).thenReturn(8);
+        when(chunk.paper$isSectionEmpty(anyInt())).thenAnswer(inv -> (int) inv.getArgument(0) > 4);
+        when(chunk.paper$getUniformState(anyInt())).thenAnswer(inv -> (int) inv.getArgument(0) < 4 ? Blocks.STONE.defaultBlockState() : null);
+        when(chunk.paper$getSectionIfMaterialized(4)).thenReturn(sec);
+        when(chunk.getSection(4)).thenReturn(sec);
+
+        final ServerLevel level = mock(ServerLevel.class);
+        when(level.getMinY()).thenReturn(0);
+        when(level.getHeight()).thenReturn(128);
+        when(level.getMinSectionY()).thenReturn(0);
+        when(level.getMaxSectionY()).thenReturn(7);
+        when(level.isDarkOutside()).thenReturn(true);
+        when(level.isRaining()).thenReturn(false);
+        when(level.getChunkIfLoadedImmediately(anyInt(), anyInt())).thenReturn(chunk);
+
+        final net.minecraft.world.entity.item.ItemEntity fallingItem = mock(net.minecraft.world.entity.item.ItemEntity.class);
+        final java.util.concurrent.atomic.AtomicBoolean itemTicked = new java.util.concurrent.atomic.AtomicBoolean();
+        when(fallingItem.getX()).thenReturn(4.5D);
+        when(fallingItem.getY()).thenReturn(65.02D);
+        when(fallingItem.getZ()).thenReturn(4.5D);
+        when(fallingItem.getDeltaMovement()).thenReturn(new Vec3(0.05D, -0.05D, 0.0D));
+        when(fallingItem.getBbWidth()).thenReturn(0.25F);
+        when(fallingItem.getBbHeight()).thenReturn(0.25F);
+        when(fallingItem.getDefaultGravity()).thenReturn(0.04D);
+        when(fallingItem.onGround()).thenReturn(false);
+        when(fallingItem.getId()).thenReturn(101);
+        org.mockito.Mockito.doAnswer(inv -> {
+            itemTicked.set(inv.getArgument(0));
+            return null;
+        }).when(fallingItem).paper$setParallelC11Ticked(anyBoolean());
+
+        final net.minecraft.world.entity.item.ItemEntity iceItem = mock(net.minecraft.world.entity.item.ItemEntity.class);
+        final java.util.concurrent.atomic.AtomicBoolean iceTicked = new java.util.concurrent.atomic.AtomicBoolean();
+        when(iceItem.getX()).thenReturn(10.5D);
+        when(iceItem.getY()).thenReturn(65.0D);
+        when(iceItem.getZ()).thenReturn(10.5D);
+        when(iceItem.getDeltaMovement()).thenReturn(new Vec3(0.2D, 0.0D, 0.0D));
+        when(iceItem.getBbWidth()).thenReturn(0.25F);
+        when(iceItem.getBbHeight()).thenReturn(0.25F);
+        when(iceItem.getDefaultGravity()).thenReturn(0.04D);
+        when(iceItem.onGround()).thenReturn(true);
+        when(iceItem.getId()).thenReturn(102);
+        org.mockito.Mockito.doAnswer(inv -> {
+            iceTicked.set(inv.getArgument(0));
+            return null;
+        }).when(iceItem).paper$setParallelC11Ticked(anyBoolean());
+
+        final net.minecraft.world.entity.ExperienceOrb xpOrb = mock(net.minecraft.world.entity.ExperienceOrb.class);
+        final java.util.concurrent.atomic.AtomicBoolean orbTicked = new java.util.concurrent.atomic.AtomicBoolean();
+        when(xpOrb.getX()).thenReturn(2.5D);
+        when(xpOrb.getY()).thenReturn(65.05D);
+        when(xpOrb.getZ()).thenReturn(2.5D);
+        when(xpOrb.getDeltaMovement()).thenReturn(new Vec3(0.0D, -0.10D, 0.0D));
+        when(xpOrb.getBbWidth()).thenReturn(0.5F);
+        when(xpOrb.getBbHeight()).thenReturn(0.5F);
+        when(xpOrb.getDefaultGravity()).thenReturn(0.03D);
+        when(xpOrb.getAirDrag()).thenReturn(0.98F);
+        when(xpOrb.onGround()).thenReturn(false);
+        org.mockito.Mockito.doAnswer(inv -> {
+            orbTicked.set(inv.getArgument(0));
+            return null;
+        }).when(xpOrb).paper$setParallelC11Ticked(anyBoolean());
+
+        final ServerPlayer nearPlayer = mock(ServerPlayer.class);
+        when(nearPlayer.getX()).thenReturn(14.5D);
+        when(nearPlayer.getY()).thenReturn(65.0D);
+        when(nearPlayer.getZ()).thenReturn(14.5D);
+        when(nearPlayer.isAlive()).thenReturn(true);
+        when(nearPlayer.isRemoved()).thenReturn(false);
+        when(nearPlayer.isSpectator()).thenReturn(false);
+        when(nearPlayer.isCreative()).thenReturn(false);
+
+        final net.minecraft.world.entity.item.ItemEntity nearPlayerItem = mock(net.minecraft.world.entity.item.ItemEntity.class);
+        final java.util.concurrent.atomic.AtomicBoolean nearTicked = new java.util.concurrent.atomic.AtomicBoolean();
+        when(nearPlayerItem.getX()).thenReturn(14.0D);
+        when(nearPlayerItem.getY()).thenReturn(65.0D);
+        when(nearPlayerItem.getZ()).thenReturn(14.0D);
+        when(nearPlayerItem.getDeltaMovement()).thenReturn(Vec3.ZERO);
+        when(nearPlayerItem.getBbWidth()).thenReturn(0.25F);
+        when(nearPlayerItem.getBbHeight()).thenReturn(0.25F);
+        when(nearPlayerItem.getDefaultGravity()).thenReturn(0.04D);
+        when(nearPlayerItem.onGround()).thenReturn(true);
+        when(nearPlayerItem.getId()).thenReturn(103);
+        org.mockito.Mockito.doAnswer(inv -> {
+            nearTicked.set(inv.getArgument(0));
+            return null;
+        }).when(nearPlayerItem).paper$setParallelC11Ticked(anyBoolean());
+
+        final ParallelMobEngineCoordinator coord = new ParallelMobEngineCoordinator(
+            true, 35.0D, 25.0D, 1, 2, max -> max, () -> 50.0D, () -> false, null
+        );
+        try {
+            final int committed = coord.executeBatch(
+                level,
+                List.of(),
+                List.of(fallingItem, iceItem, xpOrb, nearPlayerItem),
+                List.of(nearPlayer),
+                null,
+                2
+            );
+            assertEquals(2, committed, "Only clean fallingItem and distant xpOrb should commit; iceItem & nearPlayerItem must defer");
+            assertEquals(2L, coord.totalKinematicCommitted());
+            assertEquals(2L, coord.totalKinematicDeferred());
+            assertTrue(itemTicked.get());
+            assertFalse(iceTicked.get());
+            assertTrue(orbTicked.get());
+            assertFalse(nearTicked.get());
+        } finally {
+            coord.shutdown();
+        }
     }
 }

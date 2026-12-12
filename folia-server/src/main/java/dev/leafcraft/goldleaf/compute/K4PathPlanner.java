@@ -67,6 +67,10 @@ public final class K4PathPlanner {
     private static final AtomicLong TOTAL_K4_STUCK_FALLBACKS = new AtomicLong(0L);
     private static final AtomicLong TOTAL_K4_BLOCKED_FALLBACKS = new AtomicLong(0L);
     private static final AtomicLong TOTAL_K4_STEPS_EMITTED = new AtomicLong(0L);
+    private static final AtomicLong TOTAL_K4_CPU_SIMD_EVALS = new AtomicLong(0L);
+    private static final AtomicLong TOTAL_K4_GPU_EVALS = new AtomicLong(0L);
+    private static final AtomicLong TOTAL_K4_NPU_EVALS = new AtomicLong(0L);
+    private static final AtomicLong TOTAL_K4_JAVA_EVALS = new AtomicLong(0L);
 
     private static final ConcurrentHashMap<Thread, ThreadScratch> ALL_SCRATCH = new ConcurrentHashMap<>();
     private static final ThreadLocal<ThreadScratch> SCRATCH = ThreadLocal.withInitial(() -> {
@@ -84,6 +88,7 @@ public final class K4PathPlanner {
         final byte[] patchFloor = new byte[9];
         final byte[] patchType = new byte[9];
         final BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+        @Nullable K4Int8BatchDispatcher batchDispatcher;
         boolean closed;
 
         ThreadScratch() {
@@ -92,10 +97,26 @@ public final class K4PathPlanner {
             this.outPacked1Seg = this.arena.allocate(4L, 4L);
         }
 
+        K4Int8BatchDispatcher getOrCreateDispatcher(final int minSamples, final int dIn, final int dOut) {
+            if (this.batchDispatcher == null || this.batchDispatcher.isClosed()
+                || minSamples > this.batchDispatcher.maxSamples()) {
+                if (this.batchDispatcher != null) {
+                    this.batchDispatcher.close();
+                }
+                final int cap = Math.max(256, minSamples);
+                this.batchDispatcher = new K4Int8BatchDispatcher(cap, Math.max(32, dIn), Math.max(64, dOut));
+            }
+            return this.batchDispatcher;
+        }
+
         @Override
         public void close() {
             if (!this.closed) {
                 this.closed = true;
+                if (this.batchDispatcher != null) {
+                    this.batchDispatcher.close();
+                    this.batchDispatcher = null;
+                }
                 this.arena.close();
             }
         }
@@ -126,6 +147,101 @@ public final class K4PathPlanner {
 
     public static long totalStepsEmitted() {
         return TOTAL_K4_STEPS_EMITTED.get();
+    }
+
+    public static long totalCpuSimdEvals() {
+        return TOTAL_K4_CPU_SIMD_EVALS.get();
+    }
+
+    public static long totalGpuEvals() {
+        return TOTAL_K4_GPU_EVALS.get();
+    }
+
+    public static long totalNpuEvals() {
+        return TOTAL_K4_NPU_EVALS.get();
+    }
+
+    public static long totalJavaEvals() {
+        return TOTAL_K4_JAVA_EVALS.get();
+    }
+
+    public static String activeInt8TierName() {
+        if (K4Int8BatchDispatcher.hasExecutableNpuBackend()) {
+            return K4Int8BatchDispatcher.ResolvedTier.NPU_XDNA_OR_INTEL_OR_COREML.name();
+        }
+        return K4Int8BatchDispatcher.detectNativeCpuInt8Tier().name();
+    }
+
+    /**
+     * Evaluates a region-level batch of {@code sampleCount} {@code K4} feature vectors through the
+     * thread-confined {@link K4Int8BatchDispatcher}, honoring {@code entities.advanced.k4-backend}
+     * (or an explicit {@code backendOverride}) and recording per-tier telemetry ({@code S-002}).
+     */
+    public static K4Int8BatchDispatcher.DispatchResult evalBatchForRegion(
+        final K4PathMlpModel model,
+        final byte[] xIn,
+        final int sampleCount,
+        final boolean packedMode,
+        final int[] outInts,
+        final @Nullable String backendOverride
+    ) {
+        final String pref = backendOverride != null && !backendOverride.isBlank()
+            ? backendOverride
+            : GoldLeafWorkloadArbiter.global().currentPolicy().entityK4Backend();
+        final ThreadScratch sc = SCRATCH.get();
+        final K4Int8BatchDispatcher dispatcher = sc.getOrCreateDispatcher(sampleCount, model.dIn(), model.dOut());
+        final K4Int8BatchDispatcher.DispatchResult res = dispatcher.evalBatch(
+            K4Int8BatchDispatcher.WorkloadClass.DENSE_INT8_K4_MLP,
+            model,
+            xIn,
+            sampleCount,
+            packedMode,
+            outInts,
+            pref
+        );
+        recordTierTelemetry(res.executedTier(), sampleCount);
+        return res;
+    }
+
+    private static void recordTierTelemetry(final K4Int8BatchDispatcher.ResolvedTier tier, final int count) {
+        switch (tier) {
+            case NPU_XDNA_OR_INTEL_OR_COREML -> TOTAL_K4_NPU_EVALS.addAndGet(count);
+            case GPU_OPENCL, GPU_VULKAN -> TOTAL_K4_GPU_EVALS.addAndGet(count);
+            case JAVA_FALLBACK -> TOTAL_K4_JAVA_EVALS.addAndGet(count);
+            default -> TOTAL_K4_CPU_SIMD_EVALS.addAndGet(count);
+        }
+    }
+
+    static int evalStepPacked(
+        final K4PathMlpModel model,
+        final ThreadScratch sc,
+        final String k4Backend
+    ) {
+        // Fast zero-copy FFM path for single-step CPU/auto evaluation (zero extra copy or dispatch overhead).
+        if ("auto".equals(k4Backend) || "cpu".equals(k4Backend) || "vnni".equals(k4Backend)) {
+            if (!model.isClosed() && model.evalNativeC11(sc.x32Seg, null, sc.outPacked1Seg, 1)) {
+                TOTAL_K4_CPU_SIMD_EVALS.incrementAndGet();
+                return sc.outPacked1Seg.get(ValueLayout.JAVA_INT_UNALIGNED, 0L);
+            }
+            MemorySegment.copy(sc.x32Seg, ValueLayout.JAVA_BYTE, 0L, sc.fallbackX32, 0, model.dIn());
+            model.evalJava(sc.fallbackX32, 1, null, sc.fallbackOut1);
+            TOTAL_K4_JAVA_EVALS.incrementAndGet();
+            return sc.fallbackOut1[0];
+        }
+        // Explicit backend routing (vulkan | gpu | npu | java) via K4Int8BatchDispatcher.
+        MemorySegment.copy(sc.x32Seg, ValueLayout.JAVA_BYTE, 0L, sc.fallbackX32, 0, model.dIn());
+        final K4Int8BatchDispatcher dispatcher = sc.getOrCreateDispatcher(1, model.dIn(), model.dOut());
+        final K4Int8BatchDispatcher.DispatchResult res = dispatcher.evalBatch(
+            K4Int8BatchDispatcher.WorkloadClass.DENSE_INT8_K4_MLP,
+            model,
+            sc.fallbackX32,
+            1,
+            true,
+            sc.fallbackOut1,
+            k4Backend
+        );
+        recordTierTelemetry(res.executedTier(), 1);
+        return sc.fallbackOut1[0];
     }
 
     public static void shutdownAll() {
@@ -364,7 +480,7 @@ public final class K4PathPlanner {
                 xSeg.set(ValueLayout.JAVA_BYTE, 23L + i, PT_I8_LUT[Math.min(4, pt)]);
             }
 
-            final int packed = model.evalSinglePacked(xSeg, sc.outPacked1Seg, sc.fallbackX32, sc.fallbackOut1);
+            final int packed = evalStepPacked(model, sc, policy.entityK4Backend());
             if (step == 0 && !K4PathMlpModel.unpackCanReach(packed)) {
                 nav.goldleafK4FallbackUntilTick = navTick + policy.entityK4StuckCooldownTicks();
                 TOTAL_K4_BLOCKED_FALLBACKS.incrementAndGet();

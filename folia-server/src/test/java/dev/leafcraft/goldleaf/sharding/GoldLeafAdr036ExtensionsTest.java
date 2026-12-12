@@ -34,8 +34,24 @@ class GoldLeafAdr036ExtensionsTest {
 
         final GoldLeafProxyTagCodec.ProxyTag tag = GoldLeafProxyTagCodec.decodeAndVerify(
             encoded, playerId, "secret-123", clock.get() + 200L, 30_000L);
+        assertEquals(GoldLeafProxyTagCodec.VERSION, tag.version());
         assertEquals("proxy-eu-1", tag.proxyId());
         assertEquals("eu-central", tag.localeGroup());
+        assertEquals(GoldLeafProxyTagCodec.NO_ORIGIN_ENTITY_ID, tag.originEntityId());
+
+        // v2 carries HMAC-bound originEntityId for abrupt SIGKILL failover
+        final int preservedEntityId = 0x42AB_CD12;
+        final byte[] encodedV2 = GoldLeafProxyTagCodec.encode(
+            "proxy-eu-1", "EU-Central", playerId, clock.get(), preservedEntityId, "secret-123");
+        final GoldLeafProxyTagCodec.ProxyTag tagV2 = GoldLeafProxyTagCodec.decodeAndVerify(
+            encodedV2, playerId, "secret-123", clock.get() + 200L, 30_000L);
+        assertEquals(GoldLeafProxyTagCodec.VERSION_2, tagV2.version());
+        assertEquals(preservedEntityId, tagV2.originEntityId());
+
+        final byte[] tamperedV2 = encodedV2.clone();
+        tamperedV2[tamperedV2.length - GoldLeafProxyTagCodec.HMAC_TAG_LENGTH - 1] ^= 0x04;
+        assertThrows(IOException.class, () -> GoldLeafProxyTagCodec.decodeAndVerify(
+            tamperedV2, playerId, "secret-123", clock.get() + 200L, 30_000L));
 
         assertThrows(IOException.class, () -> GoldLeafProxyTagCodec.decodeAndVerify(
             encoded, playerId, "bad-secret", clock.get() + 200L, 30_000L));
@@ -71,6 +87,26 @@ class GoldLeafAdr036ExtensionsTest {
                      cfg, leaseTable, localTransport, new LcaResidencyManager(64), clock::get)) {
 
                 assertFalse(engine.handleInboundProxyTag(playerId, new byte[]{1, 2, 3}));
+                assertTrue(engine.handleInboundProxyTag(playerId, encoded));
+                assertEquals(GoldLeafProxyTagCodec.NO_ORIGIN_ENTITY_ID, engine.consumePendingClientEntityId(playerId));
+                assertFalse(engine.hasPendingCrossShardHandoff(playerId));
+
+                // Inbound v2 proxy tag populates pending client entityId & counts as cross-shard handoff
+                assertTrue(engine.handleInboundProxyTag(playerId, encodedV2));
+                assertTrue(engine.hasPendingCrossShardHandoff(playerId));
+                assertEquals(preservedEntityId, engine.consumePendingClientEntityId(playerId));
+                assertEquals(
+                    GoldLeafProxyTagCodec.NO_ORIGIN_ENTITY_ID,
+                    engine.consumePendingClientEntityId(playerId),
+                    "Pending client entityId must be single-use (S-002)"
+                );
+
+                // Unbind clears unconsumed pending entityId (S-002)
+                assertTrue(engine.handleInboundProxyTag(playerId, encodedV2));
+                engine.unbindPlayerProxy(playerId);
+                assertEquals(GoldLeafProxyTagCodec.NO_ORIGIN_ENTITY_ID, engine.consumePendingClientEntityId(playerId));
+
+                // Re-bind for unicast 0x14 handoff test
                 assertTrue(engine.handleInboundProxyTag(playerId, encoded));
                 final GoldLeafShardEngine.PlayerProxyBinding binding = engine.getPlayerProxyBinding(playerId);
                 assertNotNull(binding);
@@ -363,6 +399,79 @@ class GoldLeafAdr036ExtensionsTest {
             assertEquals(3, manager.ring2VirtualReplicaCount(),
                 "runMaintenanceTick must automatically drive 3-ring LOD and spawn Ring 2 virtual entities");
             assertEquals(3L, manager.ring2VirtualSpawns());
+        }
+    }
+
+    @Test
+    void ring3CulledIdsAndSaturatedLocalCrowdPrevent10HzRing1RespawnStorm() throws Exception {
+        final AtomicLong clock = new AtomicLong(1_700_000_650_000L);
+        final GoldLeafConfig.Sharding cfg = new GoldLeafConfig.Sharding();
+        cfg.enabled = true;
+        cfg.nodeId = "shard-a";
+        cfg.crowdOffload.enabled = true;
+        cfg.crowdOffload.ring1MaxLiveReplicas = 2;
+        cfg.crowdOffload.ring2MaxDecimatedPlayers = 2;
+        cfg.crowdOffload.ring2UpdateHz = 4;
+        cfg.visibility.enabled = true;
+        cfg.visibility.viewDistanceBlocks = 128;
+
+        try (GoldLeafShardPeerTransport transport = GoldLeafShardPeerTransport.openUdp(
+                 "shard-a", "127.0.0.1", 0, Map.of(), (from, bytes) -> { });
+             GoldLeafShardEngine engine = new GoldLeafShardEngine(
+                 cfg, new GoldLeafShardLeaseTable("shard-a", clock::get), transport, new LcaResidencyManager(32), clock::get);
+             CrossShardPlayerReplicaManager manager = new CrossShardPlayerReplicaManager(
+                 engine, cfg.visibility, clock::get, false)) {
+
+            // Two local observers saturate ring1MaxLiveReplicas=2 -> effectiveRing1Cap = 0.
+            manager.recordLocalSampleForTest(
+                "minecraft:overworld",
+                new GoldLeafShardPeerTransport.PlayerKinematicEntry(
+                    UUID.randomUUID(), "Local1", 0.0, 64.0, 0.0, 0f, 0f, 0f, (byte) 0
+                )
+            );
+            manager.recordLocalSampleForTest(
+                "minecraft:overworld",
+                new GoldLeafShardPeerTransport.PlayerKinematicEntry(
+                    UUID.randomUUID(), "Local2", 1.0, 64.0, 0.0, 0f, 0f, 0f, (byte) 0
+                )
+            );
+
+            final UUID r1 = UUID.randomUUID();
+            final UUID r2 = UUID.randomUUID();
+            final UUID r3 = UUID.randomUUID();
+            final UUID r4 = UUID.randomUUID();
+            final List<GoldLeafShardPeerTransport.PlayerKinematicEntry> remotes = List.of(
+                new GoldLeafShardPeerTransport.PlayerKinematicEntry(r1, "R1", 5.0, 64.0, 0.0, 0f, 0f, 0f, (byte) 0),
+                new GoldLeafShardPeerTransport.PlayerKinematicEntry(r2, "R2", 10.0, 64.0, 0.0, 0f, 0f, 0f, (byte) 0),
+                new GoldLeafShardPeerTransport.PlayerKinematicEntry(r3, "R3", 30.0, 64.0, 0.0, 0f, 0f, 0f, (byte) 0),
+                new GoldLeafShardPeerTransport.PlayerKinematicEntry(r4, "R4", 45.0, 64.0, 0.0, 0f, 0f, 0f, (byte) 0)
+            );
+            manager.onInboundKinematicBatch(new GoldLeafShardPeerTransport.PlayerKinematicBatch(
+                "shard-b", "minecraft:overworld", remotes
+            ));
+            manager.runMaintenanceTick();
+
+            assertEquals(2, manager.ring2VirtualReplicaCount(), "Nearest 2 remotes occupy Ring 2");
+            assertEquals(2, manager.ring3CulledCount(), "Farthest 2 remotes must be tracked in Ring 3");
+            assertTrue(manager.isRing3Culled(r3));
+            assertTrue(manager.isRing3Culled(r4));
+
+            // Subsequent inbound 0x1C batch must keep Ring 3 IDs culled; removal tombstone clears them (S-002).
+            manager.onInboundKinematicBatch(new GoldLeafShardPeerTransport.PlayerKinematicBatch(
+                "shard-b", "minecraft:overworld", remotes
+            ));
+            assertTrue(manager.isRing3Culled(r3));
+            assertTrue(manager.isRing3Culled(r4));
+
+            manager.onInboundKinematicBatch(new GoldLeafShardPeerTransport.PlayerKinematicBatch(
+                "shard-b",
+                "minecraft:overworld",
+                List.of(new GoldLeafShardPeerTransport.PlayerKinematicEntry(
+                    r4, "R4", 45.0, 64.0, 0.0, 0f, 0f, 0f, GoldLeafShardPeerTransport.KINEMATIC_FLAG_REMOVED
+                ))
+            ));
+            assertFalse(manager.isRing3Culled(r4), "Removal tombstone must clear ring3CulledIds (S-002)");
+            assertEquals(1, manager.ring3CulledCount());
         }
     }
 

@@ -19,6 +19,8 @@ extern "C" {
 #define GL_WG_ISA_AUTO -1
 #define GL_WG_ISA_SCALAR 0
 #define GL_WG_ISA_AVX2 1
+#define GL_WG_ISA_NEON 2
+#define GL_WG_ISA_AVX512 4
 
 #define GL_WG_DIM_OVERWORLD 0
 #define GL_WG_DIM_NETHER 1
@@ -131,6 +133,89 @@ GL_WG_EXPORT int32_t gl_wg_vanilla_terrain_u8_chunk(
     uint8_t* GL_WG_RESTRICT out_voxels,
     const int32_t* GL_WG_RESTRICT gl_perlin_padj_all,
     const double* GL_WG_RESTRICT gl_perlin_origins
+);
+
+/**
+ * Evaluates a seed-independent Vanilla 26.3 chunk u8 terrain voxel grid with exact Mojang
+ * {@code Beardifier} structure contributions ({@code beard_items8} = {@code beard_count * 8} ints:
+ * {@code [minX, minY, minZ, maxX, maxY, maxZ, groundY, mode]} where mode 1=BURY, 2=BEARD_THIN,
+ * 3=BEARD_BOX, 4=ENCAPSULATE, 5=JUNCTION).
+ */
+GL_WG_EXPORT int32_t gl_wg_vanilla_terrain_u8_chunk_beard(
+    int32_t dimension_id,
+    int32_t origin_bx,
+    int32_t origin_by,
+    int32_t origin_bz,
+    int32_t section_count,
+    int32_t sea_level,
+    int32_t deep_fluid_y,
+    int32_t default_fluid_is_air,
+    uint8_t* GL_WG_RESTRICT out_voxels,
+    const int32_t* GL_WG_RESTRICT beard_items8,
+    int32_t beard_count,
+    const int32_t* GL_WG_RESTRICT gl_perlin_padj_all,
+    const double* GL_WG_RESTRICT gl_perlin_origins
+);
+
+#define GL_CARVER_KIND_CAVE   0
+#define GL_CARVER_KIND_CANYON 1
+
+#define GL_INT_PROV_CONST       0
+#define GL_INT_PROV_UNIFORM     1
+#define GL_INT_PROV_VERY_BIASED 2
+
+#define GL_FLT_PROV_CONST          0
+#define GL_FLT_PROV_UNIFORM        1
+#define GL_FLT_PROV_TRAPEZOID      2
+#define GL_FLT_PROV_CLAMPED_NORMAL 3
+
+#define GL_CARVER_FLAG_WEIRD_THICKNESS_BIAS 1
+
+typedef struct GlFloatProv {
+    int32_t kind;
+    float p0;
+    float p1;
+    float p2;
+    float p3;
+} GlFloatProv;
+
+typedef struct GlCarverSpec {
+    int64_t base_seed;
+    int64_t x_scale;
+    int64_t z_scale;
+    int32_t kind;
+    int32_t max_dist;
+    float probability;
+    int32_t y_min;
+    int32_t y_max;
+    int32_t flags;
+    int32_t count_kind;
+    int32_t count_p0;
+    int32_t count_p1;
+    int32_t width_smoothness;
+    float vrad_default_factor;
+    float vrad_center_factor;
+    GlFloatProv fp[6];
+} GlCarverSpec;
+
+/**
+ * Evaluates Mojang vanilla-exact {@code CaveWorldCarver} and {@code CanyonWorldCarver} masks across
+ * the 17x17 source-chunk neighborhood using 48-bit Java LCG {@code LegacyRandomSource} math into a
+ * column-major {@code uint32_t} bitset ({@code 256 * words_per_col} words; column {@code (z<<4)|x},
+ * bit {@code wy - min_gen_y}).
+ */
+GL_WG_EXPORT int32_t gl_wg_carver_mask_chunk(
+    const GlCarverSpec* GL_WG_RESTRICT specs,
+    int32_t spec_count,
+    int32_t chunk_x,
+    int32_t chunk_z,
+    int32_t min_gen_y,
+    int32_t gen_depth,
+    int32_t min_carve_y,
+    int32_t max_carve_y,
+    int32_t words_per_col,
+    uint32_t* GL_WG_RESTRICT out_col_masks,
+    int32_t* GL_WG_RESTRICT out_any_carved
 );
 
 /**

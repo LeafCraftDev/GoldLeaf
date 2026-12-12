@@ -8,6 +8,8 @@ import org.jspecify.annotations.Nullable;
  * <p>Receives O(1) notifications on block-state edits, region tick-end snapshot freezes, and
  * chunk unloads so a registered storage engine can keep cold unmodified sections backed by its
  * compact on-disk representation while maintaining unload-fenced eviction safety.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-005, goldleaf-ADR-030
  */
 public interface ChunkResidencySpi {
 

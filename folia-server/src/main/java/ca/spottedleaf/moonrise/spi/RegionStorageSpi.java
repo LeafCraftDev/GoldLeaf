@@ -16,6 +16,8 @@ import org.jspecify.annotations.Nullable;
  * <p>Zero external-engine or product-config coupling: external storage engines register a
  * {@link Factory} at boot. When no factory is registered, {@link #createFor} returns {@code null}
  * and vanilla {@code .mca} storage executes untouched.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-023
  */
 public interface RegionStorageSpi extends Closeable {
 

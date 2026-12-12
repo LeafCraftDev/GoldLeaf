@@ -7,7 +7,20 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+static inline int32_t gl_x86_isa_rank(int32_t isa) {
+    switch (isa) {
+        case GL_ISA_SCALAR: return 0;
+        case GL_ISA_AVX2: return 1;
+        case GL_ISA_AVX512: return 2;
+        case GL_ISA_AVX512_VNNI: return 3;
+        default: return -1;
+    }
+}
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -36,10 +49,23 @@ static int32_t gl_detect_hw_isa_impl(void) {
             const uint64_t xcr0 = _xgetbv(0);
             if ((xcr0 & 0x6ULL) == 0x6ULL) {
                 __cpuidex(info, 7, 0);
-                const int has_avx2 = (info[1] & (1 << 5)) != 0;
-                const int has_bmi2 = (info[1] & (1 << 8)) != 0;
+                const uint32_t ebx = (uint32_t)info[1];
+                const uint32_t ecx = (uint32_t)info[2];
+                const int has_avx2 = (ebx & (1u << 5)) != 0u;
+                const int has_bmi2 = (ebx & (1u << 8)) != 0u;
                 if (has_avx2 && has_bmi2) {
                     detected = GL_ISA_AVX2;
+                    /* OS ZMM/opmask state: XCR0 bits 1(XMM)|2(YMM)|5(opmask)|6(ZMM_Hi256)|7(Hi16_ZMM) = 0xE6. */
+                    if ((xcr0 & 0xE6ULL) == 0xE6ULL) {
+                        const uint32_t avx512_base = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+                        if ((ebx & avx512_base) == avx512_base) {
+                            detected = GL_ISA_AVX512;
+                            const uint32_t avx512_ext = (1u << 6) | (1u << 11) | (1u << 14);
+                            if ((ecx & avx512_ext) == avx512_ext) {
+                                detected = GL_ISA_AVX512_VNNI;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -48,22 +74,34 @@ static int32_t gl_detect_hw_isa_impl(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (__get_cpuid_max(0, NULL) >= 7) {
         __cpuid_count(1, 0, eax, ebx, ecx, edx);
-        const int has_osxsave = (ecx & (1u << 27)) != 0;
-        const int has_avx = (ecx & (1u << 28)) != 0;
-        const int has_fma = (ecx & (1u << 12)) != 0;
+        const int has_osxsave = (ecx & (1u << 27)) != 0u;
+        const int has_avx = (ecx & (1u << 28)) != 0u;
+        const int has_fma = (ecx & (1u << 12)) != 0u;
         if (has_osxsave && has_avx && has_fma) {
             unsigned int xcr0_lo = 0, xcr0_hi = 0;
             __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
             if ((xcr0_lo & 0x6u) == 0x6u) {
                 __cpuid_count(7, 0, eax, ebx, ecx, edx);
-                const int has_avx2 = (ebx & (1u << 5)) != 0;
-                const int has_bmi2 = (ebx & (1u << 8)) != 0;
+                const int has_avx2 = (ebx & (1u << 5)) != 0u;
+                const int has_bmi2 = (ebx & (1u << 8)) != 0u;
                 if (has_avx2 && has_bmi2) {
                     detected = GL_ISA_AVX2;
+                    if ((xcr0_lo & 0xE6u) == 0xE6u) {
+                        const unsigned int avx512_base = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+                        if ((ebx & avx512_base) == avx512_base) {
+                            detected = GL_ISA_AVX512;
+                            const unsigned int avx512_ext = (1u << 6) | (1u << 11) | (1u << 14);
+                            if ((ecx & avx512_ext) == avx512_ext) {
+                                detected = GL_ISA_AVX512_VNNI;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    detected = GL_ISA_NEON;
 #endif
     return detected;
 }
@@ -92,18 +130,35 @@ GL_EXPORT int32_t goldleaf_native_set_isa_override(int32_t isa) {
         InterlockedExchange(&g_active_isa, (LONG)GL_ISA_SCALAR);
         return GL_ISA_SCALAR;
     }
-    if (isa == GL_ISA_AVX2) {
-        if (hw < GL_ISA_AVX2) {
+#if defined(__x86_64__) || defined(_M_X64)
+    {
+        const int32_t req_rank = gl_x86_isa_rank(isa);
+        const int32_t hw_rank = gl_x86_isa_rank(hw);
+        if (req_rank > 0 && req_rank <= hw_rank) {
+            InterlockedExchange(&g_active_isa, (LONG)isa);
+            return isa;
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (isa == GL_ISA_NEON || isa == GL_ISA_NEON_DOTPROD) {
+        if (hw < isa) {
             return GL_ERR_INVALID_ARG;
         }
-        InterlockedExchange(&g_active_isa, (LONG)GL_ISA_AVX2);
-        return GL_ISA_AVX2;
+        InterlockedExchange(&g_active_isa, (LONG)isa);
+        return isa;
     }
+#endif
     return GL_ERR_INVALID_ARG;
 }
 #else
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#elif defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
 
 static pthread_once_t g_isa_init_once = PTHREAD_ONCE_INIT;
 static _Atomic int32_t g_hw_isa = GL_ISA_SCALAR;
@@ -111,11 +166,55 @@ static _Atomic int32_t g_active_isa = GL_ISA_SCALAR;
 
 static void gl_detect_hw_isa(void) {
     int32_t detected = GL_ISA_SCALAR;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
-        detected = GL_ISA_AVX2;
+#if defined(__x86_64__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, NULL) >= 7) {
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        const int has_osxsave = (ecx & (1u << 27)) != 0u;
+        const int has_avx = (ecx & (1u << 28)) != 0u;
+        const int has_fma = (ecx & (1u << 12)) != 0u;
+        if (has_osxsave && has_avx && has_fma) {
+            unsigned int xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            if ((xcr0_lo & 0x6u) == 0x6u) {
+                __cpuid_count(7, 0, eax, ebx, ecx, edx);
+                const int has_avx2 = (ebx & (1u << 5)) != 0u;
+                const int has_bmi2 = (ebx & (1u << 8)) != 0u;
+                if (has_avx2 && has_bmi2) {
+                    detected = GL_ISA_AVX2;
+                    /* OS ZMM/opmask state: XCR0 bits 1(XMM)|2(YMM)|5(opmask)|6(ZMM_Hi256)|7(Hi16_ZMM) = 0xE6. */
+                    if ((xcr0_lo & 0xE6u) == 0xE6u) {
+                        /* Leaf 7.0 EBX: F(16), DQ(17), CD(28), BW(30), VL(31). */
+                        const unsigned int avx512_base = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+                        if ((ebx & avx512_base) == avx512_base) {
+                            detected = GL_ISA_AVX512;
+                            /* Leaf 7.0 ECX: VBMI2(6), VNNI(11), VPOPCNTDQ(14). */
+                            const unsigned int avx512_ext = (1u << 6) | (1u << 11) | (1u << 14);
+                            if ((ecx & avx512_ext) == avx512_ext) {
+                                detected = GL_ISA_AVX512_VNNI;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+#elif defined(__aarch64__)
+#if defined(__linux__)
+    const unsigned long hwcap = getauxval(AT_HWCAP);
+    /* Linux AArch64 AT_HWCAP ABI bits: HWCAP_ASIMD = (1UL << 1), HWCAP_ASIMDDP = (1UL << 20). */
+    if ((hwcap & (1UL << 1)) != 0UL) {
+        detected = GL_ISA_NEON;
+#if defined(__GNUC__) || defined(__clang__)
+        if ((hwcap & (1UL << 20)) != 0UL) {
+            detected = GL_ISA_NEON_DOTPROD;
+        }
+#endif
+    }
+#else
+    /* ARMv8-A AArch64 mandates ASIMD/NEON on Darwin/BSD/other POSIX platforms. */
+    detected = GL_ISA_NEON;
+#endif
 #endif
     atomic_store_explicit(&g_hw_isa, detected, memory_order_release);
     atomic_store_explicit(&g_active_isa, detected, memory_order_release);
@@ -137,13 +236,24 @@ GL_EXPORT int32_t goldleaf_native_set_isa_override(int32_t isa) {
         atomic_store_explicit(&g_active_isa, GL_ISA_SCALAR, memory_order_release);
         return GL_ISA_SCALAR;
     }
-    if (isa == GL_ISA_AVX2) {
-        if (hw < GL_ISA_AVX2) {
+#if defined(__x86_64__) || defined(_M_X64)
+    {
+        const int32_t req_rank = gl_x86_isa_rank(isa);
+        const int32_t hw_rank = gl_x86_isa_rank(hw);
+        if (req_rank > 0 && req_rank <= hw_rank) {
+            atomic_store_explicit(&g_active_isa, isa, memory_order_release);
+            return isa;
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (isa == GL_ISA_NEON || isa == GL_ISA_NEON_DOTPROD) {
+        if (hw < isa) {
             return GL_ERR_INVALID_ARG;
         }
-        atomic_store_explicit(&g_active_isa, GL_ISA_AVX2, memory_order_release);
-        return GL_ISA_AVX2;
+        atomic_store_explicit(&g_active_isa, isa, memory_order_release);
+        return isa;
     }
+#endif
     return GL_ERR_INVALID_ARG;
 }
 #endif
@@ -545,8 +655,18 @@ GL_EXPORT int32_t gl_antixray_octree_mask64(
     uint64_t* out_mask
 ) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (gl_get_active_isa() >= GL_ISA_AVX2) {
-        return gl_antixray_octree_mask64_avx2(block_ids, len, air_id, out_mask);
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_AVX512) {
+            return gl_antixray_octree_mask64_avx512(block_ids, len, air_id, out_mask);
+        }
+        if (active_isa >= GL_ISA_AVX2) {
+            return gl_antixray_octree_mask64_avx2(block_ids, len, air_id, out_mask);
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (gl_get_active_isa() >= GL_ISA_NEON) {
+        return gl_antixray_octree_mask64_neon(block_ids, len, air_id, out_mask);
     }
 #endif
     return gl_antixray_octree_mask64_scalar(block_ids, len, air_id, out_mask);
@@ -566,8 +686,28 @@ GL_EXPORT int32_t gl_antixray_obfuscate_mode1(
     int32_t* out_stats3
 ) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (gl_get_active_isa() >= GL_ISA_AVX2) {
-        return gl_antixray_obfuscate_mode1_avx2(
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_AVX512) {
+            return gl_antixray_obfuscate_mode1_avx512(
+                src_ids, dst_ids, len, octree_mask64,
+                hidden_ore_mask, hidden_ore_mask_len,
+                opaque_mask, opaque_mask_len,
+                replacement_id, assume_boundary_opaque, out_stats3
+            );
+        }
+        if (active_isa >= GL_ISA_AVX2) {
+            return gl_antixray_obfuscate_mode1_avx2(
+                src_ids, dst_ids, len, octree_mask64,
+                hidden_ore_mask, hidden_ore_mask_len,
+                opaque_mask, opaque_mask_len,
+                replacement_id, assume_boundary_opaque, out_stats3
+            );
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (gl_get_active_isa() >= GL_ISA_NEON) {
+        return gl_antixray_obfuscate_mode1_neon(
             src_ids, dst_ids, len, octree_mask64,
             hidden_ore_mask, hidden_ore_mask_len,
             opaque_mask, opaque_mask_len,
@@ -596,8 +736,28 @@ GL_EXPORT int32_t gl_antixray_obfuscate_mode2(
     int32_t* out_stats3
 ) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (gl_get_active_isa() >= GL_ISA_AVX2) {
-        return gl_antixray_obfuscate_mode2_avx2(
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_AVX512) {
+            return gl_antixray_obfuscate_mode2_avx512(
+                src_ids, dst_ids, len, octree_mask64,
+                opaque_mask, opaque_mask_len,
+                replacement_ids, replacement_len,
+                assume_boundary_opaque, out_stats3
+            );
+        }
+        if (active_isa >= GL_ISA_AVX2) {
+            return gl_antixray_obfuscate_mode2_avx2(
+                src_ids, dst_ids, len, octree_mask64,
+                opaque_mask, opaque_mask_len,
+                replacement_ids, replacement_len,
+                assume_boundary_opaque, out_stats3
+            );
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (gl_get_active_isa() >= GL_ISA_NEON) {
+        return gl_antixray_obfuscate_mode2_neon(
             src_ids, dst_ids, len, octree_mask64,
             opaque_mask, opaque_mask_len,
             replacement_ids, replacement_len,
@@ -627,8 +787,24 @@ GL_EXPORT int32_t gl_lca_encode_flat_bitpack(
     uint64_t* out_octree_mask64
 ) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (gl_get_active_isa() >= GL_ISA_AVX2) {
-        return gl_lca_encode_flat_bitpack_avx2(
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_AVX512) {
+            return gl_lca_encode_flat_bitpack_avx512(
+                storage_raw, storage_raw_len, storage_bits, flat_bits, pal_len,
+                yzx_to_octant6, yzx_lut_len, out_buf, out_offset, out_buf_len, out_octree_mask64
+            );
+        }
+        if (active_isa >= GL_ISA_AVX2) {
+            return gl_lca_encode_flat_bitpack_avx2(
+                storage_raw, storage_raw_len, storage_bits, flat_bits, pal_len,
+                yzx_to_octant6, yzx_lut_len, out_buf, out_offset, out_buf_len, out_octree_mask64
+            );
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (gl_get_active_isa() >= GL_ISA_NEON) {
+        return gl_lca_encode_flat_bitpack_neon(
             storage_raw, storage_raw_len, storage_bits, flat_bits, pal_len,
             yzx_to_octant6, yzx_lut_len, out_buf, out_offset, out_buf_len, out_octree_mask64
         );
@@ -770,8 +946,21 @@ GL_EXPORT int32_t gl_lca_unpack_flat_ordinals(
     int32_t out_len
 ) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (gl_get_active_isa() >= GL_ISA_AVX2) {
-        return gl_lca_unpack_flat_ordinals_avx2(flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len);
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_AVX512) {
+            return gl_lca_unpack_flat_ordinals_avx512(
+                flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len,
+                active_isa >= GL_ISA_AVX512_VNNI ? 1 : 0
+            );
+        }
+        if (active_isa >= GL_ISA_AVX2) {
+            return gl_lca_unpack_flat_ordinals_avx2(flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len);
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (gl_get_active_isa() >= GL_ISA_NEON) {
+        return gl_lca_unpack_flat_ordinals_neon(flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len);
     }
 #endif
     return gl_lca_unpack_flat_ordinals_scalar(flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len);
@@ -1002,6 +1191,21 @@ GL_EXPORT int32_t gl_light_compute_chunk(
     uint8_t* out_blk_nibbles,
     uint8_t* out_sec_flags
 ) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (gl_get_active_isa() >= GL_ISA_AVX512) {
+        return gl_light_compute_chunk_avx512(
+            voxel_info, active_secs, has_blk, scratch_light_grid, scratch_len,
+            out_sky_nibbles, out_blk_nibbles, out_sec_flags
+        );
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (gl_get_active_isa() >= GL_ISA_NEON) {
+        return gl_light_compute_chunk_neon(
+            voxel_info, active_secs, has_blk, scratch_light_grid, scratch_len,
+            out_sky_nibbles, out_blk_nibbles, out_sec_flags
+        );
+    }
+#endif
     if (voxel_info == NULL || scratch_light_grid == NULL
         || out_sky_nibbles == NULL || out_sec_flags == NULL) {
         return GL_ERR_NULL;
@@ -1298,6 +1502,18 @@ GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
     int32_t* out_yzx,
     int32_t out_len
 ) {
+#if defined(__x86_64__) || defined(_M_X64)
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_AVX512) {
+            return gl_lca_unpack_delta_roaring_avx512(
+                payload, payload_len, container_offsets, container_count,
+                curve_id, octree_mask64, curve_to_yzx, curve_lut_len,
+                out_yzx, out_len, active_isa >= GL_ISA_AVX512_VNNI ? 1 : 0
+            );
+        }
+    }
+#endif
     if (payload == NULL || curve_to_yzx == NULL || out_yzx == NULL) {
         return GL_ERR_NULL;
     }
@@ -1618,6 +1834,274 @@ GL_EXPORT int32_t gl_entity_slab_build_cells(
     return GL_OK;
 }
 
+static inline int32_t gl_xy_to_hilbert2d_4(int32_t x, int32_t z) {
+    int32_t d = 0;
+    for (int32_t s = 2; s > 0; s >>= 1) {
+        const int32_t rx = (((uint32_t)x & (uint32_t)s) != 0u) ? 1 : 0;
+        const int32_t rz = (((uint32_t)z & (uint32_t)s) != 0u) ? 1 : 0;
+        d += s * s * ((3 * rx) ^ rz);
+        if (rz == 0) {
+            if (rx == 1) {
+                x = s - 1 - x;
+                z = s - 1 - z;
+            }
+            const int32_t t = x;
+            x = z;
+            z = t;
+        }
+    }
+    return d;
+}
+
+static inline int32_t gl_xy_to_hilbert2d_16(int32_t x, int32_t z) {
+    int32_t d = 0;
+    for (int32_t s = 8; s > 0; s >>= 1) {
+        const int32_t rx = (((uint32_t)x & (uint32_t)s) != 0u) ? 1 : 0;
+        const int32_t rz = (((uint32_t)z & (uint32_t)s) != 0u) ? 1 : 0;
+        d += s * s * ((3 * rx) ^ rz);
+        if (rz == 0) {
+            if (rx == 1) {
+                x = s - 1 - x;
+                z = s - 1 - z;
+            }
+            const int32_t t = x;
+            x = z;
+            z = t;
+        }
+    }
+    return d;
+}
+
+/* Maps YZX voxel index [0..4095] to active-domain curve index matching
+ * GoldLeafOffHeapModeABlockSectionBacking#mapYzxToActiveCurveIdx, returning -1 if the voxel
+ * falls in a pure-majority octant/slab. */
+static inline int32_t gl_map_yzx_to_active_curve_idx(
+    const int32_t v,
+    const uint8_t curve_id,
+    const uint64_t octree_mask64,
+    const uint8_t active_slab_mask4
+) {
+    const int32_t x = v & 15;
+    const int32_t z = (v >> 4) & 15;
+    const int32_t y = (v >> 8) & 15;
+    const int32_t octant6 = ((y >> 2) << 4) | gl_xy_to_hilbert2d_4(x >> 2, z >> 2);
+    if (((octree_mask64 >> (uint32_t)octant6) & 1ULL) == 0ULL) {
+        return -1;
+    }
+    int32_t curve_pos;
+    switch (curve_id & 3u) {
+        case 0u: /* CURVE_YZX */
+            curve_pos = v;
+            break;
+        case 1u: /* CURVE_H3 */
+            curve_pos = (octant6 << 6) | ((y & 3) << 4) | gl_xy_to_hilbert2d_4(x & 3, z & 3);
+            break;
+        case 2u: /* CURVE_Y_H2 */
+            curve_pos = (y << 8) | gl_xy_to_hilbert2d_16(x, z);
+            break;
+        default: /* CURVE_XZY (3) */
+            curve_pos = (x << 8) | (z << 4) | y;
+            break;
+    }
+    if (octree_mask64 == ~0ULL || octree_mask64 == 0ULL || (curve_id & 3u) == 3u) {
+        return curve_pos;
+    }
+    if ((curve_id & 3u) == 1u) { /* CURVE_H3 */
+        const uint32_t oct = (uint32_t)(curve_pos >> 6);
+        const uint64_t lower_mask = (oct == 0u) ? 0ULL : ((1ULL << oct) - 1ULL);
+        return (gl_popcount64(octree_mask64 & lower_mask) << 6) | (curve_pos & 63);
+    }
+    const uint32_t slab_mask = (uint32_t)(active_slab_mask4 & 0x0Fu);
+    if (slab_mask == 0x0Fu) {
+        return curve_pos;
+    }
+    const uint32_t oct_y = (uint32_t)(curve_pos >> 10);
+    if ((slab_mask & (1u << oct_y)) == 0u) {
+        return -1;
+    }
+    const int32_t slab_rank = gl_popcount64((uint64_t)(slab_mask & ((1u << oct_y) - 1u)));
+    return (slab_rank << 10) | (curve_pos & 1023);
+}
+
+/* Zero-decode point-membership test for a single Mode A DELTA_ROARING container.
+ * Returns 1 if target is present, 0 if absent, or -1 on out-of-bounds/malformed payload (S-004). */
+static inline int32_t gl_delta_roaring_container_contains(
+    const uint8_t* payload,
+    const int32_t payload_len,
+    int32_t pos,
+    const int32_t target
+) {
+    if (pos < 0 || pos + 2 > payload_len) {
+        return -1;
+    }
+    const int32_t word16 = ((int32_t)payload[pos] << 8) | (int32_t)payload[pos + 1];
+    pos += 2;
+    const int32_t tag = (word16 >> 14) & 3;
+    const int32_t count_or_idx = word16 & 0x3FFF;
+
+    if (tag == 0) { /* TAG_SINGLETON */
+        const int32_t sub_tag = (count_or_idx >> 12) & 3;
+        const int32_t idx12 = count_or_idx & 0x0FFF;
+        if (sub_tag == 0) {
+            return target == idx12 ? 1 : 0;
+        }
+        if (sub_tag == 1 || sub_tag == 2) {
+            int32_t run_len;
+            if (sub_tag == 1) {
+                if (pos >= payload_len) return -1;
+                run_len = (int32_t)payload[pos] + 2;
+            } else {
+                if (pos + 2 > payload_len) return -1;
+                run_len = (((int32_t)payload[pos] << 8) | (int32_t)payload[pos + 1]) + 2;
+            }
+            return (target >= idx12 && target < idx12 + run_len) ? 1 : 0;
+        }
+        if (pos + 2 > payload_len) return -1;
+        const int32_t lens = (int32_t)payload[pos++];
+        const int32_t run_len0 = (lens >> 4) + 1;
+        const int32_t run_len1 = (lens & 0x0F) + 1;
+        int32_t adj_gap = (int32_t)payload[pos++];
+        if (adj_gap >= 240) {
+            if (pos >= payload_len) return -1;
+            adj_gap = ((adj_gap & 0x0F) << 8) | (int32_t)payload[pos++];
+        }
+        const int32_t end0 = idx12 + run_len0;
+        if (target >= idx12 && target < end0) {
+            return 1;
+        }
+        const int32_t start1 = end0 + 1 + adj_gap;
+        return (target >= start1 && target < start1 + run_len1) ? 1 : 0;
+    }
+
+    if (tag == 3) { /* TAG_BITMAP */
+        const int32_t w = target >> 6;
+        const uint32_t bit = (uint32_t)(target & 63);
+        if (count_or_idx == 512 || (count_or_idx & 0x1000) != 0) {
+            const int32_t byte_len = (count_or_idx == 512) ? 512 : (count_or_idx & 0x0FFF);
+            const int32_t word_count = byte_len >> 3;
+            if (pos + word_count * 8 > payload_len) return -1;
+            if (w < 0 || w >= word_count) return 0;
+            const uint64_t bits64 = gl_read_u64_be(payload + pos + (w << 3));
+            return ((bits64 >> bit) & 1ULL) != 0ULL ? 1 : 0;
+        }
+        if (pos + 8 > payload_len) return -1;
+        const uint64_t word_mask64 = gl_read_u64_be(payload + pos);
+        pos += 8;
+        if (w < 0 || w >= 64) return 0;
+        if (((word_mask64 >> (uint32_t)w) & 1ULL) == 0ULL) return 0;
+        const uint64_t lower = (w == 0) ? 0ULL : ((1ULL << (uint32_t)w) - 1ULL);
+        const int32_t rank = gl_popcount64(word_mask64 & lower);
+        if (pos + (rank + 1) * 8 > payload_len) return -1;
+        const uint64_t bits64 = gl_read_u64_be(payload + pos + (rank << 3));
+        return ((bits64 >> bit) & 1ULL) != 0ULL ? 1 : 0;
+    }
+
+    if (tag == 2) { /* TAG_DELTA_ARRAY */
+        int32_t cursor = 0;
+        for (int32_t r = 0; r < count_or_idx; r++) {
+            if (pos >= payload_len) return -1;
+            int32_t adj_gap = (int32_t)payload[pos++];
+            if (adj_gap >= 240) {
+                if (pos >= payload_len) return -1;
+                adj_gap = ((adj_gap & 0x0F) << 8) | (int32_t)payload[pos++];
+            }
+            cursor += (r == 0) ? adj_gap : (adj_gap + 1);
+            if (cursor == target) return 1;
+            if (cursor > target) return 0;
+            cursor++;
+        }
+        return 0;
+    }
+
+    /* tag == 1: TAG_DELTA_RUN */
+    const int32_t sub_mode = (count_or_idx >> 12) & 3;
+    const int32_t run_count = count_or_idx & 0x0FFF;
+    const int32_t l_bits = 4 - sub_mode;
+    const int32_t g_max = (1 << (4 + sub_mode)) - 1;
+    const int32_t l_max = (1 << l_bits) - 1;
+    int32_t cursor = 0;
+    for (int32_t r = 0; r < run_count; r++) {
+        if (pos >= payload_len) return -1;
+        const int32_t tok = (int32_t)payload[pos++];
+        int32_t adj_gap = (tok >> l_bits) & g_max;
+        int32_t len_m1 = tok & l_max;
+        if (adj_gap == g_max) {
+            if (pos >= payload_len) return -1;
+            const int32_t b0 = (int32_t)payload[pos++];
+            if (b0 < 240) {
+                adj_gap += b0;
+            } else {
+                if (pos >= payload_len) return -1;
+                adj_gap += ((b0 & 0x0F) << 8) | (int32_t)payload[pos++];
+            }
+        }
+        if (len_m1 == l_max) {
+            int32_t extra = 0;
+            int32_t shift = 0;
+            for (;;) {
+                if (pos >= payload_len || shift >= 28) return -1;
+                const uint8_t b = payload[pos++];
+                extra |= ((int32_t)(b & 0x7Fu)) << shift;
+                if ((b & 0x80u) == 0u) break;
+                shift += 7;
+            }
+            len_m1 += extra;
+        }
+        cursor += (r == 0) ? adj_gap : (adj_gap + 1);
+        if (target < cursor) return 0;
+        const int32_t run_end = cursor + len_m1 + 1;
+        if (target < run_end) return 1;
+        cursor = run_end;
+    }
+    return 0;
+}
+
+static inline int32_t gl_sample_live_delta_roaring_voxel_flags(const GlLiveSectionDesc* d, const int32_t v) {
+    if (d->dirty_count > 0u && d->dirty_entries != NULL) {
+        const uint32_t target = (uint32_t)v;
+        for (uint16_t i = 0u; i < d->dirty_count; i++) {
+            const uint32_t e = d->dirty_entries[i];
+            if ((e & 0xFFFu) == target) {
+                return (int32_t)((e >> 12u) & 0x0Fu);
+            }
+        }
+    }
+    if (d->palette_flags == NULL) {
+        return -2;
+    }
+    const GlDeltaRoaringAuxHeader* aux = (const GlDeltaRoaringAuxHeader*)(const void*)d->palette_flags;
+    const int32_t maj_flags = (int32_t)(aux->palette_flags[0] & 0x0Fu);
+    if (aux->diff_container_count == 0u) {
+        return maj_flags;
+    }
+    if (d->payload_ptr == NULL || aux->curve_id > 3u || aux->diff_container_count > 255u) {
+        return -2;
+    }
+    const int32_t active_idx = gl_map_yzx_to_active_curve_idx(
+        v, aux->curve_id, aux->octree_mask64, aux->active_slab_mask4
+    );
+    if (active_idx < 0) {
+        return maj_flags;
+    }
+    const uint32_t* diff_entries = (const uint32_t*)(const void*)(d->palette_flags + sizeof(GlDeltaRoaringAuxHeader));
+    const int32_t payload_len = (int32_t)aux->payload_len;
+    if (payload_len < 0) {
+        return -2;
+    }
+    for (uint16_t i = 0u; i < aux->diff_container_count; i++) {
+        const uint32_t de = diff_entries[i];
+        const int32_t off = (int32_t)(de & 0x7FFFu);
+        const int32_t hit = gl_delta_roaring_container_contains(d->payload_ptr, payload_len, off, active_idx);
+        if (hit > 0) {
+            return (int32_t)((de >> 24u) & 0x0Fu);
+        }
+        if (hit < 0) {
+            return -2;
+        }
+    }
+    return maj_flags;
+}
+
 static inline int32_t gl_sample_live_flat_voxel_flags(const GlLiveSectionDesc* d, const int32_t v) {
     if (d->dirty_count > 0u && d->dirty_entries != NULL) {
         const uint32_t target = (uint32_t)v;
@@ -1663,6 +2147,9 @@ static inline int32_t gl_sample_voxel_flags(const GlVoxelGridView* grid, const i
         }
         if (mode == GL_TILE_MODE_LIVE_FLAT_BITPACK) {
             return gl_sample_live_flat_voxel_flags(d, v);
+        }
+        if (mode == GL_TILE_MODE_LIVE_DELTA_ROARING) {
+            return gl_sample_live_delta_roaring_voxel_flags(d, v);
         }
         if (mode == GL_TILE_MODE_EMPTY) {
             return -2;
@@ -1730,7 +2217,7 @@ static inline uint32_t gl_k5_eval_entity_voxel_flags(
                     if (d->mode == GL_TILE_MODE_EMPTY) {
                         return 0u;
                     }
-                    if (d->mode == GL_TILE_MODE_LIVE_FLAT_BITPACK) {
+                    if (d->mode == GL_TILE_MODE_LIVE_FLAT_BITPACK || d->mode == GL_TILE_MODE_LIVE_DELTA_ROARING) {
                         if (d->dirty_count == 0u && (d->summary_mask & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
                             continue;
                         }
@@ -1742,7 +2229,9 @@ static inline uint32_t gl_k5_eval_entity_voxel_flags(
                             for (int32_t lz = lz0; lz <= lz1; lz++) {
                                 const int32_t yz_off = y_off | (lz << 4);
                                 for (int32_t lx = lx0; lx <= lx1; lx++) {
-                                    const int32_t nib = gl_sample_live_flat_voxel_flags(d, yz_off | lx);
+                                    const int32_t nib = (d->mode == GL_TILE_MODE_LIVE_FLAT_BITPACK)
+                                        ? gl_sample_live_flat_voxel_flags(d, yz_off | lx)
+                                        : gl_sample_live_delta_roaring_voxel_flags(d, yz_off | lx);
                                     if (nib < 0) {
                                         return 0u;
                                     }
@@ -2091,6 +2580,35 @@ GL_EXPORT int32_t gl_entity_k4_mlp_eval_batch(
     int32_t m2,
     int32_t sh2
 ) {
+#if defined(__x86_64__) || defined(_M_X64)
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_AVX512) {
+            return gl_entity_k4_mlp_eval_batch_avx512(
+                x_in, w1, b1, w2, b2, w3, b3, out_logits, out_packed,
+                n, d_in, h1, h2, d_out, m1, sh1, m2, sh2,
+                active_isa >= GL_ISA_AVX512_VNNI ? 1 : 0
+            );
+        }
+        if (active_isa >= GL_ISA_AVX2) {
+            return gl_entity_k4_mlp_eval_batch_avx2(
+                x_in, w1, b1, w2, b2, w3, b3, out_logits, out_packed,
+                n, d_in, h1, h2, d_out, m1, sh1, m2, sh2
+            );
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    {
+        const int32_t active_isa = gl_get_active_isa();
+        if (active_isa >= GL_ISA_NEON) {
+            return gl_entity_k4_mlp_eval_batch_neon(
+                x_in, w1, b1, w2, b2, w3, b3, out_logits, out_packed,
+                n, d_in, h1, h2, d_out, m1, sh1, m2, sh2,
+                active_isa >= GL_ISA_NEON_DOTPROD ? 1 : 0
+            );
+        }
+    }
+#endif
     if (n == 0) {
         return GL_OK;
     }
@@ -2199,6 +2717,15 @@ GL_EXPORT int32_t gl_entity_tracker_eval_batch(
     uint8_t* out_flags,
     int32_t count
 ) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (gl_get_active_isa() >= GL_ISA_AVX512) {
+        return gl_entity_tracker_eval_batch_avx512(in_records64, out_flags, count);
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (gl_get_active_isa() >= GL_ISA_NEON) {
+        return gl_entity_tracker_eval_batch_neon(in_records64, out_flags, count);
+    }
+#endif
     if (count == 0) {
         return GL_OK;
     }
@@ -2711,6 +3238,9 @@ static inline int32_t gl_sample_desc_voxel_flags(const GlLiveSectionDesc* d, con
     if (mode == GL_TILE_MODE_LIVE_FLAT_BITPACK) {
         return gl_sample_live_flat_voxel_flags(d, v);
     }
+    if (mode == GL_TILE_MODE_LIVE_DELTA_ROARING) {
+        return gl_sample_live_delta_roaring_voxel_flags(d, v);
+    }
     if (mode == GL_TILE_MODE_NIBBLE_2KIB) {
         if ((d->summary_mask & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
             return 0;
@@ -2722,6 +3252,23 @@ static inline int32_t gl_sample_desc_voxel_flags(const GlLiveSectionDesc* d, con
         return (v & 1) == 0 ? (int32_t)(b & 0x0Fu) : (int32_t)(b >> 4);
     }
     return -2;
+}
+
+GL_EXPORT int32_t gl_sample_live_desc_batch(
+    const GlLiveSectionDesc* desc,
+    uint8_t* out_flags4096
+) {
+    if (desc == NULL || out_flags4096 == NULL) {
+        return GL_ERR_NULL;
+    }
+    for (int32_t v = 0; v < GOLDLEAF_SECTION_VOXELS; v++) {
+        const int32_t f = gl_sample_desc_voxel_flags(desc, v);
+        if (f < 0) {
+            return GL_ERR_BOUNDS;
+        }
+        out_flags4096[v] = (uint8_t)(f & 0x0Fu);
+    }
+    return GL_OK;
 }
 
 static inline int32_t gl_sparse_sample_voxel_flags(
@@ -2751,6 +3298,343 @@ static inline int32_t gl_sparse_sample_voxel_flags(
         slot = (slot + 1u) & mask;
     }
     return -2;
+}
+
+static inline int32_t gl_sparse_astar_body_clear(
+    const GlSparseVoxelGrid* grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y,
+    const int32_t x, const int32_t y, const int32_t z,
+    const int32_t w_blocks, const int32_t h_blocks
+) {
+    for (int32_t dy = 0; dy < h_blocks; dy++) {
+        const int32_t yy = y + dy;
+        if (yy < world_min_y || yy >= world_max_y) {
+            return 3;
+        }
+        for (int32_t dz = 0; dz < w_blocks; dz++) {
+            for (int32_t dx = 0; dx < w_blocks; dx++) {
+                const int32_t nib = gl_sparse_sample_voxel_flags(grid, x + dx, yy, z + dz);
+                if (nib < 0) return 3;
+                if ((nib & (int32_t)(GL_VOXEL_HAZARD_SPECIAL | GL_VOXEL_FLUID)) != 0) return 2;
+                if ((nib & (int32_t)(GL_VOXEL_SOLID_FULL | GL_VOXEL_NON_EMPTY_COL)) != 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int32_t gl_sparse_astar_floor_state(
+    const GlSparseVoxelGrid* grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y,
+    const int32_t x, const int32_t y, const int32_t z,
+    const int32_t w_blocks
+) {
+    const int32_t fy = y - 1;
+    if (fy < world_min_y || fy >= world_max_y) {
+        return 3;
+    }
+    int32_t any_solid = 0;
+    for (int32_t dz = 0; dz < w_blocks; dz++) {
+        for (int32_t dx = 0; dx < w_blocks; dx++) {
+            const int32_t nib = gl_sparse_sample_voxel_flags(grid, x + dx, fy, z + dz);
+            if (nib < 0) return 3;
+            if ((nib & (int32_t)(GL_VOXEL_HAZARD_SPECIAL | GL_VOXEL_FLUID)) != 0) return 2;
+            if ((nib & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                any_solid = 1;
+            } else if ((nib & (int32_t)GL_VOXEL_NON_EMPTY_COL) != 0) {
+                return 2;
+            }
+        }
+    }
+    return any_solid ? 1 : 0;
+}
+
+static int32_t gl_sparse_astar_find_step_y(
+    const GlSparseVoxelGrid* grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y,
+    const int32_t cx, const int32_t cy, const int32_t cz,
+    const int32_t nx, const int32_t nz,
+    const int32_t w_blocks, const int32_t h_blocks,
+    const int32_t max_fall,
+    int32_t* out_ny
+) {
+    const int32_t body_same = gl_sparse_astar_body_clear(grid, world_min_y, world_max_y, nx, cy, nz, w_blocks, h_blocks);
+    if (body_same >= 2) {
+        return body_same;
+    }
+    if (body_same == 0) {
+        const int32_t fl = gl_sparse_astar_floor_state(grid, world_min_y, world_max_y, nx, cy, nz, w_blocks);
+        if (fl >= 2) {
+            return fl;
+        }
+        if (fl == 1) {
+            *out_ny = cy;
+            return 1;
+        }
+        for (int32_t drop = 1; drop <= max_fall; drop++) {
+            const int32_t ty = cy - drop;
+            const int32_t b_drop = gl_sparse_astar_body_clear(grid, world_min_y, world_max_y, nx, ty, nz, w_blocks, h_blocks);
+            if (b_drop >= 2) {
+                return b_drop;
+            }
+            if (b_drop == 1) {
+                return 0;
+            }
+            const int32_t f_drop = gl_sparse_astar_floor_state(grid, world_min_y, world_max_y, nx, ty, nz, w_blocks);
+            if (f_drop >= 2) {
+                return f_drop;
+            }
+            if (f_drop == 1) {
+                *out_ny = ty;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    const int32_t head_up = gl_sparse_astar_body_clear(grid, world_min_y, world_max_y, cx, cy + 1, cz, w_blocks, h_blocks);
+    if (head_up >= 2) {
+        return head_up;
+    }
+    if (head_up == 1) {
+        return 0;
+    }
+    const int32_t body_up = gl_sparse_astar_body_clear(grid, world_min_y, world_max_y, nx, cy + 1, nz, w_blocks, h_blocks);
+    if (body_up >= 2) {
+        return body_up;
+    }
+    if (body_up == 0) {
+        const int32_t fl_up = gl_sparse_astar_floor_state(grid, world_min_y, world_max_y, nx, cy + 1, nz, w_blocks);
+        if (fl_up >= 2) {
+            return fl_up;
+        }
+        if (fl_up == 1) {
+            *out_ny = cy + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t gl_sparse_voxel_astar_single(
+    const GlSparseVoxelGrid* grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y,
+    const GlSparsePathReq48* req,
+    int32_t* out_xyz,
+    const int32_t max_out_nodes,
+    int32_t* out_len
+) {
+    *out_len = 0;
+    if (req->max_nodes <= 0 || max_out_nodes <= 0 || req->mob_width <= 0.0f || req->mob_height <= 0.0f) {
+        return GL_ASTAR_FALLBACK_SPECIAL;
+    }
+    const int32_t start_x = req->start_x;
+    const int32_t start_y = req->start_y;
+    const int32_t start_z = req->start_z;
+    const int32_t goal_x = req->goal_x;
+    const int32_t goal_y = req->goal_y;
+    const int32_t goal_z = req->goal_z;
+    if (start_y < world_min_y || start_y >= world_max_y || goal_y < world_min_y || goal_y >= world_max_y) {
+        return GL_ASTAR_FALLBACK_BOUNDS;
+    }
+
+    const int32_t w_blocks = (int32_t)floorf(req->mob_width) + 1;
+    const int32_t h_blocks = (int32_t)floorf(req->mob_height) + 1;
+    const int32_t clamped_fall = req->max_fall < 0 ? 0 : (req->max_fall > 16 ? 16 : req->max_fall);
+    const int32_t node_budget = req->max_nodes > GL_ASTAR_ARENA_NODES ? GL_ASTAR_ARENA_NODES : req->max_nodes;
+    const int32_t eff_reach = req->reach_dist < 0 ? 0 : req->reach_dist;
+
+    const int32_t start_body = gl_sparse_astar_body_clear(grid, world_min_y, world_max_y, start_x, start_y, start_z, w_blocks, h_blocks);
+    if (start_body == 2 || start_body == 1) return GL_ASTAR_FALLBACK_SPECIAL;
+    if (start_body == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+    const int32_t start_fl = gl_sparse_astar_floor_state(grid, world_min_y, world_max_y, start_x, start_y, start_z, w_blocks);
+    if (start_fl == 2) return GL_ASTAR_FALLBACK_SPECIAL;
+    if (start_fl == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+
+    g_astar_gen++;
+    if (g_astar_gen == 0u) {
+        memset(g_astar_hash, 0, sizeof(g_astar_hash));
+        g_astar_gen = 1u;
+    }
+    const uint32_t gen = g_astar_gen;
+
+    int32_t node_count = 0;
+    int32_t heap_size = 0;
+    const int32_t start_id = gl_astar_get_or_create_node(start_x, start_y, start_z, &node_count, gen);
+    if (start_id < 0) {
+        return GL_ASTAR_FALLBACK_BOUNDS;
+    }
+    g_astar_nodes[start_id].g = 0.0f;
+    g_astar_nodes[start_id].f = gl_astar_heuristic(start_x, start_y, start_z, goal_x, goal_y, goal_z);
+    g_astar_heap[heap_size] = start_id;
+    g_astar_nodes[start_id].heap_idx = heap_size;
+    gl_astar_heap_up(heap_size++);
+
+    static const int32_t k_card_dx[4] = { 0, -1, 1, 0 };
+    static const int32_t k_card_dz[4] = { 1, 0, 0, -1 };
+    static const int32_t k_diag_dx[4] = { -1, 1, -1, 1 };
+    static const int32_t k_diag_dz[4] = { 1, 1, -1, -1 };
+    static const int32_t k_diag_c1[4] = { 0, 0, 3, 3 };
+    static const int32_t k_diag_c2[4] = { 1, 2, 1, 2 };
+
+    int32_t reached_id = -1;
+    int32_t expanded = 0;
+
+    while (heap_size > 0 && expanded < node_budget) {
+        const int32_t cur_id = g_astar_heap[0];
+        heap_size--;
+        if (heap_size > 0) {
+            g_astar_heap[0] = g_astar_heap[heap_size];
+            g_astar_nodes[g_astar_heap[0]].heap_idx = 0;
+            gl_astar_heap_down(0, heap_size);
+        }
+        GlAStarNode* cur = &g_astar_nodes[cur_id];
+        cur->heap_idx = -1;
+        cur->closed = 1u;
+        expanded++;
+
+        const int32_t manhattan =
+            (cur->x > goal_x ? cur->x - goal_x : goal_x - cur->x) +
+            (cur->y > goal_y ? cur->y - goal_y : goal_y - cur->y) +
+            (cur->z > goal_z ? cur->z - goal_z : goal_z - cur->z);
+        if (manhattan <= eff_reach) {
+            reached_id = cur_id;
+            break;
+        }
+
+        const int32_t cx = cur->x;
+        const int32_t cy = cur->y;
+        const int32_t cz = cur->z;
+        const float cur_g = cur->g;
+
+        int32_t card_ok[4] = { 0, 0, 0, 0 };
+        int32_t card_ny[4] = { cy, cy, cy, cy };
+
+        for (int32_t d = 0; d < 4; d++) {
+            const int32_t nx = cx + k_card_dx[d];
+            const int32_t nz = cz + k_card_dz[d];
+            int32_t ny = cy;
+            const int32_t st = gl_sparse_astar_find_step_y(grid, world_min_y, world_max_y, cx, cy, cz, nx, nz, w_blocks, h_blocks, clamped_fall, &ny);
+            if (st == 2) return GL_ASTAR_FALLBACK_SPECIAL;
+            if (st == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+            if (st == 1) {
+                card_ok[d] = 1;
+                card_ny[d] = ny;
+                const int32_t nid = gl_astar_get_or_create_node(nx, ny, nz, &node_count, gen);
+                if (nid >= 0 && !g_astar_nodes[nid].closed) {
+                    const float dy = (float)(ny - cy);
+                    const float step_cost = dy == 0.0f ? 1.0f : sqrtf(1.0f + dy * dy);
+                    const float ng = cur_g + step_cost;
+                    GlAStarNode* nb = &g_astar_nodes[nid];
+                    if (ng < nb->g) {
+                        nb->parent = cur_id;
+                        nb->g = ng;
+                        nb->f = ng + gl_astar_heuristic(nx, ny, nz, goal_x, goal_y, goal_z);
+                        if (nb->heap_idx >= 0) {
+                            gl_astar_heap_up(nb->heap_idx);
+                        } else {
+                            g_astar_heap[heap_size] = nid;
+                            nb->heap_idx = heap_size;
+                            gl_astar_heap_up(heap_size++);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int32_t d = 0; d < 4; d++) {
+            const int32_t c1 = k_diag_c1[d];
+            const int32_t c2 = k_diag_c2[d];
+            if (!card_ok[c1] || !card_ok[c2] || card_ny[c1] > cy || card_ny[c2] > cy) {
+                continue;
+            }
+            const int32_t nx = cx + k_diag_dx[d];
+            const int32_t nz = cz + k_diag_dz[d];
+            int32_t ny = cy;
+            const int32_t st = gl_sparse_astar_find_step_y(grid, world_min_y, world_max_y, cx, cy, cz, nx, nz, w_blocks, h_blocks, clamped_fall, &ny);
+            if (st == 2) return GL_ASTAR_FALLBACK_SPECIAL;
+            if (st == 3) return GL_ASTAR_FALLBACK_BOUNDS;
+            if (st == 1 && ny <= cy) {
+                const int32_t nid = gl_astar_get_or_create_node(nx, ny, nz, &node_count, gen);
+                if (nid >= 0 && !g_astar_nodes[nid].closed) {
+                    const float dy = (float)(ny - cy);
+                    const float step_cost = sqrtf(2.0f + dy * dy);
+                    const float ng = cur_g + step_cost;
+                    GlAStarNode* nb = &g_astar_nodes[nid];
+                    if (ng < nb->g) {
+                        nb->parent = cur_id;
+                        nb->g = ng;
+                        nb->f = ng + gl_astar_heuristic(nx, ny, nz, goal_x, goal_y, goal_z);
+                        if (nb->heap_idx >= 0) {
+                            gl_astar_heap_up(nb->heap_idx);
+                        } else {
+                            g_astar_heap[heap_size] = nid;
+                            nb->heap_idx = heap_size;
+                            gl_astar_heap_up(heap_size++);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (reached_id < 0) {
+        return GL_ASTAR_NO_PATH;
+    }
+
+    int32_t len = 0;
+    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
+        len++;
+        if (len > GL_ASTAR_ARENA_NODES) {
+            return GL_ASTAR_FALLBACK_BOUNDS;
+        }
+    }
+    if (len > max_out_nodes) {
+        return GL_ASTAR_FALLBACK_BOUNDS;
+    }
+    int32_t idx = len - 1;
+    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
+        out_xyz[idx * 3]     = g_astar_nodes[p].x;
+        out_xyz[idx * 3 + 1] = g_astar_nodes[p].y;
+        out_xyz[idx * 3 + 2] = g_astar_nodes[p].z;
+        idx--;
+    }
+    *out_len = len;
+    return GL_ASTAR_OK;
+}
+
+GL_EXPORT int32_t gl_sparse_voxel_astar_walk_range(
+    const GlSparseVoxelGrid* sparse_grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y,
+    const GlSparsePathReq48* reqs,
+    GlSparsePathRes8* results,
+    int32_t* out_xyz_pool,
+    const int32_t stride_nodes,
+    const int32_t start_idx,
+    const int32_t end_idx
+) {
+    if (sparse_grid == NULL || reqs == NULL || results == NULL || out_xyz_pool == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (stride_nodes <= 0 || start_idx < 0 || end_idx < start_idx || world_max_y <= world_min_y) {
+        return GL_ERR_INVALID_ARG;
+    }
+    for (int32_t i = start_idx; i < end_idx; i++) {
+        const int32_t cap = reqs[i].max_out_nodes < stride_nodes ? reqs[i].max_out_nodes : stride_nodes;
+        int32_t* slot_xyz = out_xyz_pool + ((size_t)i * (size_t)stride_nodes * 3u);
+        int32_t len = 0;
+        const int32_t st = gl_sparse_voxel_astar_single(
+            sparse_grid, world_min_y, world_max_y, &reqs[i], slot_xyz, cap, &len
+        );
+        results[i].status = st;
+        results[i].path_len = len;
+    }
+    return GL_OK;
 }
 
 static inline uint32_t gl_xorshift32(uint32_t* state) {
@@ -3079,6 +3963,7 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
             const int32_t z0 = gl_floor_i32_f64(nz - hw + 1e-5);
             const int32_t z1 = gl_floor_i32_f64(nz + hw - 1e-5);
             int32_t hit_x = 0;
+            int32_t clamp_bx = 0;
             int32_t step_up_candidate = 0;
             const int32_t feet_y = gl_floor_i32_f64(ny);
             if (y0 < world_min_y || y1 >= world_max_y) {
@@ -3093,7 +3978,14 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                hit_x = 1;
+                                if (!hit_x) {
+                                    hit_x = 1;
+                                    clamp_bx = bx;
+                                } else if (vx > 0.0f && bx < clamp_bx) {
+                                    clamp_bx = bx;
+                                } else if (vx < 0.0f && bx > clamp_bx) {
+                                    clamp_bx = bx;
+                                }
                                 if (new_on_ground && by == feet_y && by + 2 < world_max_y) {
                                     const int32_t vf1 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 1, bz);
                                     const int32_t vf2 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 2, bz);
@@ -3112,6 +4004,13 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
                 continue;
             }
             if (hit_x) {
+                if (vx > 0.0f) {
+                    const double clamped = (double)clamp_bx - hw - 1e-5;
+                    if (clamped > nx) nx = clamped;
+                } else {
+                    const double clamped = (double)(clamp_bx + 1) + hw + 1e-5;
+                    if (clamped < nx) nx = clamped;
+                }
                 vx = 0.0f;
                 if (has_goal) {
                     has_goal = 0;
@@ -3135,6 +4034,7 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
             const int32_t z0 = gl_floor_i32_f64(min_z);
             const int32_t z1 = gl_floor_i32_f64(max_z);
             int32_t hit_z = 0;
+            int32_t clamp_bz = 0;
             int32_t step_up_candidate = 0;
             const int32_t feet_y = gl_floor_i32_f64(ny);
             if (y0 < world_min_y || y1 >= world_max_y) {
@@ -3149,7 +4049,14 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                hit_z = 1;
+                                if (!hit_z) {
+                                    hit_z = 1;
+                                    clamp_bz = bz;
+                                } else if (vz > 0.0f && bz < clamp_bz) {
+                                    clamp_bz = bz;
+                                } else if (vz < 0.0f && bz > clamp_bz) {
+                                    clamp_bz = bz;
+                                }
                                 if (new_on_ground && by == feet_y && by + 2 < world_max_y) {
                                     const int32_t vf1 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 1, bz);
                                     const int32_t vf2 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 2, bz);
@@ -3168,6 +4075,13 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
                 continue;
             }
             if (hit_z) {
+                if (vz > 0.0f) {
+                    const double clamped = (double)clamp_bz - hw - 1e-5;
+                    if (clamped > nz) nz = clamped;
+                } else {
+                    const double clamped = (double)(clamp_bz + 1) + hw + 1e-5;
+                    if (clamped < nz) nz = clamped;
+                }
                 vz = 0.0f;
                 if (has_goal) {
                     has_goal = 0;
@@ -3217,4 +4131,879 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
     }
 
     return GL_OK;
+}
+
+GL_EXPORT int32_t gl_parallel_kinematic_step_range(
+    const GlParallelKinematicIn64* in_entities,
+    GlParallelKinematicOut48* out_entities,
+    const int32_t start_idx,
+    const int32_t end_idx,
+    const GlParallelPlayer32* players,
+    const int32_t n_players,
+    const GlSparseVoxelGrid* sparse_grid,
+    const int32_t world_min_y,
+    const int32_t world_max_y
+) {
+    if (in_entities == NULL || out_entities == NULL || sparse_grid == NULL
+        || start_idx < 0 || end_idx < start_idx || world_max_y <= world_min_y) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    for (int32_t i = start_idx; i < end_idx; i++) {
+        const GlParallelKinematicIn64 e = in_entities[i];
+        GlParallelKinematicOut48 out;
+        out.out_x = e.x;
+        out.out_y = e.y;
+        out.out_z = e.z;
+        out.out_vx = e.vx;
+        out.out_vy = e.vy;
+        out.out_vz = e.vz;
+        out.out_status_flags = 0u;
+        out.reserved0 = 0u;
+        out.reserved1 = 0u;
+
+        if (!isfinite(e.x) || !isfinite(e.y) || !isfinite(e.z)
+            || !isfinite(e.vx) || !isfinite(e.vy) || !isfinite(e.vz)) {
+            out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+            out_entities[i] = out;
+            continue;
+        }
+
+        if (e.kind == GL_KIN_KIND_ARROW_IN_GROUND) {
+            const int32_t bx = gl_floor_i32_f64(e.x);
+            const int32_t by = gl_floor_i32_f64(e.y);
+            const int32_t bz = gl_floor_i32_f64(e.z);
+            if (by < world_min_y || by >= world_max_y) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+            const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+            if (gl_voxel_is_complex_or_hazard(vf) || (vf & (int32_t)GL_VOXEL_SOLID_FULL) == 0) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+            out.out_status_flags = GL_KIN_OUT_COMMIT_OK | GL_KIN_OUT_ON_GROUND;
+            out_entities[i] = out;
+            continue;
+        }
+
+        if (e.kind != GL_KIN_KIND_ITEM && e.kind != GL_KIN_KIND_XP_ORB) {
+            out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+            out_entities[i] = out;
+            continue;
+        }
+
+        const double hw = (double)e.width * 0.5;
+        const double eh = (double)e.height;
+        if (hw <= 0.0 || eh <= 0.0) {
+            out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+            out_entities[i] = out;
+            continue;
+        }
+
+        /* Defer immediately if any non-spectator player is within pickup / XP-follow radius */
+        if (players != NULL && n_players > 0) {
+            const double prox_sq = (e.kind == GL_KIN_KIND_XP_ORB) ? 72.25 : 7.5625;
+            int32_t near_player = 0;
+            for (int32_t p = 0; p < n_players; p++) {
+                if ((players[p].flags & GL_PLAYER_FLAG_TARGETABLE) == 0u) {
+                    continue;
+                }
+                const double pdx = players[p].x - e.x;
+                const double pdy = players[p].y - e.y;
+                const double pdz = players[p].z - e.z;
+                if (pdx * pdx + pdy * pdy + pdz * pdz <= prox_sq) {
+                    near_player = 1;
+                    break;
+                }
+            }
+            if (near_player) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+        }
+
+        /* Verify current AABB + support band has zero fluids, hazards, special blocks (ice/slime/hopper),
+         * unmapped sections, or embedded solid-block penetration (noPhysics / unstuckIfPossible). */
+        const int32_t bx0 = gl_floor_i32_f64(e.x - hw);
+        const int32_t bx1 = gl_floor_i32_f64(e.x + hw);
+        const int32_t by0 = gl_floor_i32_f64(e.y - 0.05);
+        const int32_t by1 = gl_floor_i32_f64(e.y + eh);
+        const int32_t bz0 = gl_floor_i32_f64(e.z - hw);
+        const int32_t bz1 = gl_floor_i32_f64(e.z + hw);
+        int32_t defer = 0;
+        if (by0 < world_min_y || by1 >= world_max_y) {
+            defer = 1;
+        } else {
+            const int32_t ix0 = gl_floor_i32_f64(e.x - hw + 1e-5);
+            const int32_t ix1 = gl_floor_i32_f64(e.x + hw - 1e-5);
+            const int32_t iy0 = gl_floor_i32_f64(e.y + 1e-5);
+            const int32_t iy1 = gl_floor_i32_f64(e.y + eh - 1e-5);
+            const int32_t iz0 = gl_floor_i32_f64(e.z - hw + 1e-5);
+            const int32_t iz1 = gl_floor_i32_f64(e.z + hw - 1e-5);
+            for (int32_t by = by0; by <= by1 && !defer; by++) {
+                for (int32_t bz = bz0; bz <= bz1 && !defer; bz++) {
+                    for (int32_t bx = bx0; bx <= bx1; bx++) {
+                        const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                        if (gl_voxel_is_complex_or_hazard(vf)) {
+                            defer = 1;
+                            break;
+                        }
+                        if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0
+                            && bx >= ix0 && bx <= ix1 && by >= iy0 && by <= iy1 && bz >= iz0 && bz <= iz1) {
+                            defer = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (defer) {
+            out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+            out_entities[i] = out;
+            continue;
+        }
+
+        /* Resting ItemEntity fast-path: (tickCount + id) % 4 != 0 on clean solid full floor */
+        if (e.kind == GL_KIN_KIND_ITEM && (e.flags & GL_KIN_FLAG_STATIONARY_ITEM) != 0u) {
+            const int32_t sup_y = gl_floor_i32_f64(e.y - 0.05);
+            const int32_t sx0 = gl_floor_i32_f64(e.x - hw + 1e-5);
+            const int32_t sx1 = gl_floor_i32_f64(e.x + hw - 1e-5);
+            const int32_t sz0 = gl_floor_i32_f64(e.z - hw + 1e-5);
+            const int32_t sz1 = gl_floor_i32_f64(e.z + hw - 1e-5);
+            int32_t supported = 0;
+            for (int32_t bz = sz0; bz <= sz1 && !supported; bz++) {
+                for (int32_t bx = sx0; bx <= sx1; bx++) {
+                    const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, sup_y, bz);
+                    if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                        supported = 1;
+                        break;
+                    }
+                }
+            }
+            if (!supported) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+            out.out_vy = e.vy - e.gravity;
+            out.out_status_flags = GL_KIN_OUT_COMMIT_OK | GL_KIN_OUT_ON_GROUND;
+            out_entities[i] = out;
+            continue;
+        }
+
+        /* Moving / falling ItemEntity or ExperienceOrb: exact vanilla gravity + Y/X/Z full-cube sweep */
+        float vx = e.vx;
+        float vy = e.vy - e.gravity;
+        float vz = e.vz;
+        const float fall_speed = vy;
+
+        double nx = e.x;
+        double ny = e.y + (double)vy;
+        double nz = e.z;
+        int32_t new_on_ground = 0;
+        int32_t vert_below = 0;
+
+        /* Y sweep */
+        {
+            const double min_y = (ny < e.y ? ny : e.y);
+            const double max_y = (ny > e.y ? ny : e.y) + eh;
+            const int32_t y0 = gl_floor_i32_f64(min_y);
+            const int32_t y1 = gl_floor_i32_f64(max_y - 1e-5);
+            if (y0 < world_min_y || y1 >= world_max_y) {
+                defer = 1;
+            } else {
+                const int32_t x0 = gl_floor_i32_f64(e.x - hw + 1e-5);
+                const int32_t x1 = gl_floor_i32_f64(e.x + hw - 1e-5);
+                const int32_t z0 = gl_floor_i32_f64(e.z - hw + 1e-5);
+                const int32_t z1 = gl_floor_i32_f64(e.z + hw - 1e-5);
+                int32_t hit_y = 0;
+                int32_t clamp_by = 0;
+                for (int32_t by = y0; by <= y1 && !defer; by++) {
+                    for (int32_t bz = z0; bz <= z1 && !defer; bz++) {
+                        for (int32_t bx = x0; bx <= x1; bx++) {
+                            const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                            if (gl_voxel_is_complex_or_hazard(vf)) {
+                                defer = 1;
+                                break;
+                            }
+                            if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                                if (!hit_y) {
+                                    hit_y = 1;
+                                    clamp_by = by;
+                                } else if (vy < 0.0f && by > clamp_by) {
+                                    clamp_by = by;
+                                } else if (vy > 0.0f && by < clamp_by) {
+                                    clamp_by = by;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!defer && hit_y) {
+                    if (vy < 0.0f) {
+                        ny = (double)(clamp_by + 1);
+                        vy = 0.0f;
+                        new_on_ground = 1;
+                        vert_below = 1;
+                    } else if (vy > 0.0f) {
+                        ny = (double)clamp_by - eh - 1e-5;
+                        vy = 0.0f;
+                    }
+                }
+            }
+        }
+        if (defer) {
+            out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+            out_entities[i] = out;
+            continue;
+        }
+
+        /* X sweep */
+        if (vx != 0.0f) {
+            const double target_x = nx + (double)vx;
+            const double min_x = (target_x < nx ? target_x : nx) - hw + 1e-5;
+            const double max_x = (target_x > nx ? target_x : nx) + hw - 1e-5;
+            const int32_t x0 = gl_floor_i32_f64(min_x);
+            const int32_t x1 = gl_floor_i32_f64(max_x);
+            const int32_t y0 = gl_floor_i32_f64(ny + 1e-5);
+            const int32_t y1 = gl_floor_i32_f64(ny + eh - 1e-5);
+            const int32_t z0 = gl_floor_i32_f64(nz - hw + 1e-5);
+            const int32_t z1 = gl_floor_i32_f64(nz + hw - 1e-5);
+            int32_t hit_x = 0;
+            int32_t clamp_bx = 0;
+            if (y0 < world_min_y || y1 >= world_max_y) {
+                defer = 1;
+            } else {
+                for (int32_t by = y0; by <= y1 && !defer; by++) {
+                    for (int32_t bz = z0; bz <= z1 && !defer; bz++) {
+                        for (int32_t bx = x0; bx <= x1; bx++) {
+                            const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                            if (gl_voxel_is_complex_or_hazard(vf)) {
+                                defer = 1;
+                                break;
+                            }
+                            if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                                if (!hit_x) {
+                                    hit_x = 1;
+                                    clamp_bx = bx;
+                                } else if (vx > 0.0f && bx < clamp_bx) {
+                                    clamp_bx = bx;
+                                } else if (vx < 0.0f && bx > clamp_bx) {
+                                    clamp_bx = bx;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (defer) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+            if (hit_x) {
+                if (vx > 0.0f) {
+                    const double clamped = (double)clamp_bx - hw - 1e-5;
+                    if (clamped > nx) nx = clamped;
+                } else {
+                    const double clamped = (double)(clamp_bx + 1) + hw + 1e-5;
+                    if (clamped < nx) nx = clamped;
+                }
+                vx = 0.0f;
+            } else {
+                nx = target_x;
+            }
+        }
+
+        /* Z sweep */
+        if (vz != 0.0f) {
+            const double target_z = nz + (double)vz;
+            const double min_z = (target_z < nz ? target_z : nz) - hw + 1e-5;
+            const double max_z = (target_z > nz ? target_z : nz) + hw - 1e-5;
+            const int32_t x0 = gl_floor_i32_f64(nx - hw + 1e-5);
+            const int32_t x1 = gl_floor_i32_f64(nx + hw - 1e-5);
+            const int32_t y0 = gl_floor_i32_f64(ny + 1e-5);
+            const int32_t y1 = gl_floor_i32_f64(ny + eh - 1e-5);
+            const int32_t z0 = gl_floor_i32_f64(min_z);
+            const int32_t z1 = gl_floor_i32_f64(max_z);
+            int32_t hit_z = 0;
+            int32_t clamp_bz = 0;
+            if (y0 < world_min_y || y1 >= world_max_y) {
+                defer = 1;
+            } else {
+                for (int32_t by = y0; by <= y1 && !defer; by++) {
+                    for (int32_t bz = z0; bz <= z1 && !defer; bz++) {
+                        for (int32_t bx = x0; bx <= x1; bx++) {
+                            const int32_t vf = gl_sparse_sample_voxel_flags(sparse_grid, bx, by, bz);
+                            if (gl_voxel_is_complex_or_hazard(vf)) {
+                                defer = 1;
+                                break;
+                            }
+                            if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
+                                if (!hit_z) {
+                                    hit_z = 1;
+                                    clamp_bz = bz;
+                                } else if (vz > 0.0f && bz < clamp_bz) {
+                                    clamp_bz = bz;
+                                } else if (vz < 0.0f && bz > clamp_bz) {
+                                    clamp_bz = bz;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (defer) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+            if (hit_z) {
+                if (vz > 0.0f) {
+                    const double clamped = (double)clamp_bz - hw - 1e-5;
+                    if (clamped > nz) nz = clamped;
+                } else {
+                    const double clamped = (double)(clamp_bz + 1) + hw + 1e-5;
+                    if (clamped < nz) nz = clamped;
+                }
+                vz = 0.0f;
+            } else {
+                nz = target_z;
+            }
+        }
+
+        /* Verify destination support block below is not ice/slime/hazard/unmapped before committing */
+        if (new_on_ground) {
+            const int32_t sup_y = gl_floor_i32_f64(ny - 0.500001);
+            if (sup_y < world_min_y || sup_y >= world_max_y) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+            const int32_t vf_sup = gl_sparse_sample_voxel_flags(
+                sparse_grid, gl_floor_i32_f64(nx), sup_y, gl_floor_i32_f64(nz));
+            if (gl_voxel_is_complex_or_hazard(vf_sup)) {
+                out.out_status_flags = GL_KIN_OUT_DEFER_TO_SERIAL;
+                out_entities[i] = out;
+                continue;
+            }
+        }
+
+        /* Vanilla drag & ground bounce */
+        if (e.kind == GL_KIN_KIND_ITEM) {
+            const float ground_friction = new_on_ground ? (e.air_drag * 0.6f) : e.air_drag;
+            vx *= ground_friction;
+            vy *= e.air_drag;
+            vz *= ground_friction;
+            if (new_on_ground && vy < 0.0f) {
+                vy *= -0.5f;
+            }
+        } else {
+            const float friction = new_on_ground ? (e.air_drag * 0.6f) : e.air_drag;
+            vx *= friction;
+            vy *= friction;
+            vz *= friction;
+            if (vert_below && fall_speed < -e.gravity) {
+                vy = -fall_speed * 0.4f;
+            }
+        }
+
+        uint32_t status = GL_KIN_OUT_COMMIT_OK;
+        if (new_on_ground) {
+            status |= GL_KIN_OUT_ON_GROUND;
+        }
+        if (vert_below) {
+            status |= GL_KIN_OUT_VERTICAL_BELOW;
+        }
+        if (((gl_floor_i32_f64(nx) >> 4) != (gl_floor_i32_f64(e.x) >> 4))
+            || ((gl_floor_i32_f64(nz) >> 4) != (gl_floor_i32_f64(e.z) >> 4))) {
+            status |= GL_KIN_OUT_CROSSED_CHUNK;
+        }
+
+        out.out_x = nx;
+        out.out_y = ny;
+        out.out_z = nz;
+        out.out_vx = vx;
+        out.out_vy = vy;
+        out.out_vz = vz;
+        out.out_status_flags = status;
+        out_entities[i] = out;
+    }
+
+    return GL_OK;
+}
+
+/* =========================================================================
+ * Runtime-loaded libdeflate zlib acceleration (goldleaf-ADR-031, S-002, S-004)
+ * ========================================================================= */
+
+typedef struct libdeflate_compressor GlLibdeflateCompressor;
+typedef struct libdeflate_decompressor GlLibdeflateDecompressor;
+
+typedef GlLibdeflateCompressor* (*gl_ld_alloc_comp_fn)(int);
+typedef void (*gl_ld_free_comp_fn)(GlLibdeflateCompressor*);
+typedef size_t (*gl_ld_zlib_comp_fn)(GlLibdeflateCompressor*, const void*, size_t, void*, size_t);
+typedef size_t (*gl_ld_zlib_bound_fn)(GlLibdeflateCompressor*, size_t);
+typedef GlLibdeflateDecompressor* (*gl_ld_alloc_decomp_fn)(void);
+typedef void (*gl_ld_free_decomp_fn)(GlLibdeflateDecompressor*);
+typedef int (*gl_ld_zlib_decomp_fn)(GlLibdeflateDecompressor*, const void*, size_t, void*, size_t, size_t*);
+
+typedef struct {
+    int32_t available;
+    gl_ld_alloc_comp_fn alloc_comp;
+    gl_ld_free_comp_fn free_comp;
+    gl_ld_zlib_comp_fn zlib_comp;
+    gl_ld_zlib_bound_fn zlib_bound;
+    gl_ld_alloc_decomp_fn alloc_decomp;
+    gl_ld_free_decomp_fn free_decomp;
+    gl_ld_zlib_decomp_fn zlib_decomp;
+} GlDeflateApi;
+
+static GlDeflateApi g_deflate_api;
+
+#if defined(_WIN32)
+static INIT_ONCE g_deflate_init_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK gl_deflate_init_win(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    memset(&g_deflate_api, 0, sizeof(g_deflate_api));
+    HMODULE mod = LoadLibraryA("libdeflate.dll");
+    if (mod == NULL) {
+        mod = LoadLibraryA("deflate.dll");
+    }
+    if (mod == NULL) {
+        return TRUE;
+    }
+    FARPROC p_ac = GetProcAddress(mod, "libdeflate_alloc_compressor");
+    FARPROC p_fc = GetProcAddress(mod, "libdeflate_free_compressor");
+    FARPROC p_zc = GetProcAddress(mod, "libdeflate_zlib_compress");
+    FARPROC p_zb = GetProcAddress(mod, "libdeflate_zlib_compress_bound");
+    FARPROC p_ad = GetProcAddress(mod, "libdeflate_alloc_decompressor");
+    FARPROC p_fd = GetProcAddress(mod, "libdeflate_free_decompressor");
+    FARPROC p_zd = GetProcAddress(mod, "libdeflate_zlib_decompress");
+    if (!p_ac || !p_fc || !p_zc || !p_zb || !p_ad || !p_fd || !p_zd) {
+        FreeLibrary(mod);
+        return TRUE;
+    }
+    memcpy(&g_deflate_api.alloc_comp, &p_ac, sizeof(p_ac));
+    memcpy(&g_deflate_api.free_comp, &p_fc, sizeof(p_fc));
+    memcpy(&g_deflate_api.zlib_comp, &p_zc, sizeof(p_zc));
+    memcpy(&g_deflate_api.zlib_bound, &p_zb, sizeof(p_zb));
+    memcpy(&g_deflate_api.alloc_decomp, &p_ad, sizeof(p_ad));
+    memcpy(&g_deflate_api.free_decomp, &p_fd, sizeof(p_fd));
+    memcpy(&g_deflate_api.zlib_decomp, &p_zd, sizeof(p_zd));
+    g_deflate_api.available = 1;
+    return TRUE;
+}
+
+static inline void gl_deflate_ensure_init(void) {
+    InitOnceExecuteOnce(&g_deflate_init_once, gl_deflate_init_win, NULL, NULL);
+}
+
+static GlLibdeflateCompressor* gl_deflate_acquire_comp(int32_t level, int* must_free) {
+    *must_free = 1;
+    return g_deflate_api.alloc_comp((int)level);
+}
+
+static void gl_deflate_release_comp(GlLibdeflateCompressor* comp, int must_free) {
+    if (must_free && comp != NULL) {
+        g_deflate_api.free_comp(comp);
+    }
+}
+
+static GlLibdeflateDecompressor* gl_deflate_acquire_decomp(int* must_free) {
+    *must_free = 1;
+    return g_deflate_api.alloc_decomp();
+}
+
+static void gl_deflate_release_decomp(GlLibdeflateDecompressor* decomp, int must_free) {
+    if (must_free && decomp != NULL) {
+        g_deflate_api.free_decomp(decomp);
+    }
+}
+#else
+typedef struct GlDeflateTlsNode {
+    GlLibdeflateCompressor* comp;
+    int32_t comp_level;
+    GlLibdeflateDecompressor* decomp;
+    struct GlDeflateTlsNode* prev;
+    struct GlDeflateTlsNode* next;
+} GlDeflateTlsNode;
+
+static pthread_once_t g_deflate_init_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_deflate_tls_key;
+static int g_deflate_tls_ready = 0;
+static pthread_mutex_t g_deflate_list_mu = PTHREAD_MUTEX_INITIALIZER;
+static GlDeflateTlsNode* g_deflate_list_head = NULL;
+
+static void gl_deflate_free_node_unlocked(GlDeflateTlsNode* node) {
+    if (node == NULL) {
+        return;
+    }
+    if (node->comp != NULL && g_deflate_api.free_comp != NULL) {
+        g_deflate_api.free_comp(node->comp);
+        node->comp = NULL;
+    }
+    if (node->decomp != NULL && g_deflate_api.free_decomp != NULL) {
+        g_deflate_api.free_decomp(node->decomp);
+        node->decomp = NULL;
+    }
+    free(node);
+}
+
+static void gl_deflate_tls_destructor(void* ptr) {
+    GlDeflateTlsNode* node = (GlDeflateTlsNode*)ptr;
+    if (node == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&g_deflate_list_mu);
+    if (node->prev != NULL) {
+        node->prev->next = node->next;
+    } else if (g_deflate_list_head == node) {
+        g_deflate_list_head = node->next;
+    }
+    if (node->next != NULL) {
+        node->next->prev = node->prev;
+    }
+    node->prev = NULL;
+    node->next = NULL;
+    pthread_mutex_unlock(&g_deflate_list_mu);
+    gl_deflate_free_node_unlocked(node);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+#endif
+static void gl_deflate_process_cleanup(void) {
+    if (!g_deflate_tls_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_deflate_list_mu);
+    GlDeflateTlsNode* cur = g_deflate_list_head;
+    g_deflate_list_head = NULL;
+    while (cur != NULL) {
+        GlDeflateTlsNode* next = cur->next;
+        cur->prev = NULL;
+        cur->next = NULL;
+        gl_deflate_free_node_unlocked(cur);
+        cur = next;
+    }
+    pthread_mutex_unlock(&g_deflate_list_mu);
+    pthread_key_delete(g_deflate_tls_key);
+    g_deflate_tls_ready = 0;
+}
+
+static void gl_deflate_init_posix(void) {
+    memset(&g_deflate_api, 0, sizeof(g_deflate_api));
+    static const char* const kCandidates[] = {
+        "libdeflate.so.0",
+        "libdeflate.so",
+        "libdeflate.0.dylib",
+        "libdeflate.dylib"
+    };
+    void* handle = NULL;
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
+        handle = dlopen(kCandidates[i], RTLD_LAZY | RTLD_LOCAL);
+        if (handle != NULL) {
+            break;
+        }
+    }
+    if (handle == NULL) {
+        return;
+    }
+    void* p_ac = dlsym(handle, "libdeflate_alloc_compressor");
+    void* p_fc = dlsym(handle, "libdeflate_free_compressor");
+    void* p_zc = dlsym(handle, "libdeflate_zlib_compress");
+    void* p_zb = dlsym(handle, "libdeflate_zlib_compress_bound");
+    void* p_ad = dlsym(handle, "libdeflate_alloc_decompressor");
+    void* p_fd = dlsym(handle, "libdeflate_free_decompressor");
+    void* p_zd = dlsym(handle, "libdeflate_zlib_decompress");
+    if (!p_ac || !p_fc || !p_zc || !p_zb || !p_ad || !p_fd || !p_zd) {
+        dlclose(handle);
+        return;
+    }
+    memcpy(&g_deflate_api.alloc_comp, &p_ac, sizeof(p_ac));
+    memcpy(&g_deflate_api.free_comp, &p_fc, sizeof(p_fc));
+    memcpy(&g_deflate_api.zlib_comp, &p_zc, sizeof(p_zc));
+    memcpy(&g_deflate_api.zlib_bound, &p_zb, sizeof(p_zb));
+    memcpy(&g_deflate_api.alloc_decomp, &p_ad, sizeof(p_ad));
+    memcpy(&g_deflate_api.free_decomp, &p_fd, sizeof(p_fd));
+    memcpy(&g_deflate_api.zlib_decomp, &p_zd, sizeof(p_zd));
+    if (pthread_key_create(&g_deflate_tls_key, gl_deflate_tls_destructor) == 0) {
+        g_deflate_tls_ready = 1;
+    }
+    g_deflate_api.available = 1;
+}
+
+static inline void gl_deflate_ensure_init(void) {
+    pthread_once(&g_deflate_init_once, gl_deflate_init_posix);
+}
+
+static GlDeflateTlsNode* gl_deflate_get_or_create_tls(void) {
+    if (!g_deflate_tls_ready) {
+        return NULL;
+    }
+    GlDeflateTlsNode* node = (GlDeflateTlsNode*)pthread_getspecific(g_deflate_tls_key);
+    if (node != NULL) {
+        return node;
+    }
+    node = (GlDeflateTlsNode*)calloc(1u, sizeof(GlDeflateTlsNode));
+    if (node == NULL) {
+        return NULL;
+    }
+    node->comp_level = -1;
+    if (pthread_setspecific(g_deflate_tls_key, node) != 0) {
+        free(node);
+        return NULL;
+    }
+    pthread_mutex_lock(&g_deflate_list_mu);
+    node->next = g_deflate_list_head;
+    if (g_deflate_list_head != NULL) {
+        g_deflate_list_head->prev = node;
+    }
+    g_deflate_list_head = node;
+    pthread_mutex_unlock(&g_deflate_list_mu);
+    return node;
+}
+
+static GlLibdeflateCompressor* gl_deflate_acquire_comp(int32_t level, int* must_free) {
+    GlDeflateTlsNode* node = gl_deflate_get_or_create_tls();
+    if (node != NULL) {
+        if (node->comp == NULL || node->comp_level != level) {
+            if (node->comp != NULL) {
+                g_deflate_api.free_comp(node->comp);
+                node->comp = NULL;
+                node->comp_level = -1;
+            }
+            node->comp = g_deflate_api.alloc_comp((int)level);
+            if (node->comp != NULL) {
+                node->comp_level = level;
+            }
+        }
+        *must_free = 0;
+        return node->comp;
+    }
+    *must_free = 1;
+    return g_deflate_api.alloc_comp((int)level);
+}
+
+static void gl_deflate_release_comp(GlLibdeflateCompressor* comp, int must_free) {
+    if (must_free && comp != NULL) {
+        g_deflate_api.free_comp(comp);
+    }
+}
+
+static GlLibdeflateDecompressor* gl_deflate_acquire_decomp(int* must_free) {
+    GlDeflateTlsNode* node = gl_deflate_get_or_create_tls();
+    if (node != NULL) {
+        if (node->decomp == NULL) {
+            node->decomp = g_deflate_api.alloc_decomp();
+        }
+        *must_free = 0;
+        return node->decomp;
+    }
+    *must_free = 1;
+    return g_deflate_api.alloc_decomp();
+}
+
+static void gl_deflate_release_decomp(GlLibdeflateDecompressor* decomp, int must_free) {
+    if (must_free && decomp != NULL) {
+        g_deflate_api.free_decomp(decomp);
+    }
+}
+#endif
+
+GL_EXPORT int32_t gl_deflate_available(void) {
+    gl_deflate_ensure_init();
+    return g_deflate_api.available;
+}
+
+GL_EXPORT uint32_t gl_deflate_compress_bound(uint32_t src_len, int32_t level) {
+    gl_deflate_ensure_init();
+    if (level < 0 || level > 12) {
+        return 0u;
+    }
+    if (g_deflate_api.available) {
+        const size_t bound = g_deflate_api.zlib_bound(NULL, (size_t)src_len);
+        if (bound > 0u && bound <= (size_t)UINT32_MAX) {
+            return (uint32_t)bound;
+        }
+    }
+    /* Conservative RFC 1950 zlib worst-case upper bound when libdeflate is absent. */
+    const uint64_t blocks = ((uint64_t)src_len / 65535ULL) + 1ULL;
+    const uint64_t conservative = (uint64_t)src_len + (blocks * 5ULL) + 18ULL;
+    return conservative > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)conservative;
+}
+
+GL_EXPORT int32_t gl_deflate_compress(
+    const uint8_t* src,
+    uint32_t src_len,
+    uint8_t* dst,
+    uint32_t dst_cap,
+    int32_t level,
+    uint32_t* out_len
+) {
+    if (dst == NULL || out_len == NULL || (src_len > 0u && src == NULL)) {
+        return GL_ERR_NULL;
+    }
+    *out_len = 0u;
+    if (level < 0 || level > 12) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (dst_cap == 0u) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    gl_deflate_ensure_init();
+    if (!g_deflate_api.available) {
+        return GL_ERR_UNAVAILABLE;
+    }
+    int must_free = 0;
+    GlLibdeflateCompressor* comp = gl_deflate_acquire_comp(level, &must_free);
+    if (comp == NULL) {
+        return GL_ERR_UNAVAILABLE;
+    }
+    static const uint8_t kEmpty = 0u;
+    const void* in_ptr = (src_len == 0u) ? (const void*)&kEmpty : (const void*)src;
+    const size_t written = g_deflate_api.zlib_comp(comp, in_ptr, (size_t)src_len, dst, (size_t)dst_cap);
+    gl_deflate_release_comp(comp, must_free);
+    if (written == 0u) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    if (written > (size_t)dst_cap || written > (size_t)UINT32_MAX) {
+        return GL_ERR_BOUNDS;
+    }
+    *out_len = (uint32_t)written;
+    return GL_OK;
+}
+
+GL_EXPORT int32_t gl_deflate_decompress(
+    const uint8_t* src,
+    uint32_t src_len,
+    uint8_t* dst,
+    uint32_t dst_cap,
+    uint32_t* out_len
+) {
+    if (src == NULL || out_len == NULL || (dst_cap > 0u && dst == NULL)) {
+        return GL_ERR_NULL;
+    }
+    *out_len = 0u;
+    if (src_len == 0u) {
+        return GL_ERR_CORRUPT;
+    }
+    gl_deflate_ensure_init();
+    if (!g_deflate_api.available) {
+        return GL_ERR_UNAVAILABLE;
+    }
+    int must_free = 0;
+    GlLibdeflateDecompressor* decomp = gl_deflate_acquire_decomp(&must_free);
+    if (decomp == NULL) {
+        return GL_ERR_UNAVAILABLE;
+    }
+    static uint8_t kEmptyDst = 0u;
+    void* out_ptr = (dst_cap == 0u) ? (void*)&kEmptyDst : (void*)dst;
+    size_t actual_out = 0u;
+    const int rc = g_deflate_api.zlib_decomp(decomp, src, (size_t)src_len, out_ptr, (size_t)dst_cap, &actual_out);
+    gl_deflate_release_decomp(decomp, must_free);
+    if (rc == 0) {
+        if (actual_out > (size_t)dst_cap || actual_out > (size_t)UINT32_MAX) {
+            return GL_ERR_BOUNDS;
+        }
+        *out_len = (uint32_t)actual_out;
+        return GL_OK;
+    }
+    if (rc == 3) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    return GL_ERR_CORRUPT;
+}
+
+static uint32_t gl_probe_npu_caps_once_impl(void) {
+    uint32_t caps = 0u;
+#if defined(__APPLE__) && defined(__aarch64__)
+    caps |= GL_INT8_CAP_COREML;
+#elif defined(__linux__)
+    /* Non-blocking runtime probe of optional NPU runtimes (S-002: immediately dlclose; S-004: fail-open). */
+    void* xrt = dlopen("libxrt_coreutil.so.2", RTLD_LAZY | RTLD_LOCAL);
+    if (xrt == NULL) {
+        xrt = dlopen("libxrt_coreutil.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (xrt != NULL) {
+        caps |= GL_INT8_CAP_XDNA_XRT;
+        dlclose(xrt);
+    }
+    void* intel_npu = dlopen("libze_intel_vpu.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (intel_npu == NULL) {
+        intel_npu = dlopen("libze_intel_vpu.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (intel_npu != NULL) {
+        caps |= GL_INT8_CAP_INTEL_NPU;
+        dlclose(intel_npu);
+    }
+#elif defined(_WIN32)
+    HMODULE xrt = LoadLibraryA("xrt_coreutil.dll");
+    if (xrt != NULL) {
+        caps |= GL_INT8_CAP_XDNA_XRT;
+        FreeLibrary(xrt);
+    }
+    HMODULE intel_npu = LoadLibraryA("ze_intel_vpu.dll");
+    if (intel_npu != NULL) {
+        caps |= GL_INT8_CAP_INTEL_NPU;
+        FreeLibrary(intel_npu);
+    }
+#endif
+    return caps;
+}
+
+#if defined(_WIN32)
+static INIT_ONCE g_npu_probe_once = INIT_ONCE_STATIC_INIT;
+static volatile LONG g_npu_caps = 0;
+static BOOL CALLBACK gl_npu_probe_win(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    InterlockedExchange(&g_npu_caps, (LONG)gl_probe_npu_caps_once_impl());
+    return TRUE;
+}
+static uint32_t gl_get_npu_caps_cached(void) {
+    InitOnceExecuteOnce(&g_npu_probe_once, gl_npu_probe_win, NULL, NULL);
+    return (uint32_t)InterlockedCompareExchange(&g_npu_caps, 0, 0);
+}
+#else
+static pthread_once_t g_npu_probe_once = PTHREAD_ONCE_INIT;
+static uint32_t g_npu_caps = 0u;
+static void gl_npu_probe_posix(void) {
+    g_npu_caps = gl_probe_npu_caps_once_impl();
+}
+static uint32_t gl_get_npu_caps_cached(void) {
+    pthread_once(&g_npu_probe_once, gl_npu_probe_posix);
+    return g_npu_caps;
+}
+#endif
+
+GL_EXPORT uint32_t gl_int8_accel_probe(void) {
+    uint32_t caps = GL_INT8_CAP_SCALAR | gl_get_npu_caps_cached();
+    const int32_t isa = gl_get_active_isa();
+#if defined(__x86_64__) || defined(_M_X64)
+    if (isa >= GL_ISA_AVX2) {
+        caps |= GL_INT8_CAP_AVX2;
+    }
+    if (isa >= GL_ISA_AVX512) {
+        caps |= GL_INT8_CAP_AVX512;
+    }
+    if (isa >= GL_ISA_AVX512_VNNI) {
+        caps |= GL_INT8_CAP_AVX512_VNNI;
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (isa >= GL_ISA_NEON) {
+        caps |= GL_INT8_CAP_NEON;
+    }
+    if (isa >= GL_ISA_NEON_DOTPROD) {
+        caps |= GL_INT8_CAP_NEON_SDOT;
+    }
+#else
+    (void)isa;
+#endif
+    return caps;
 }

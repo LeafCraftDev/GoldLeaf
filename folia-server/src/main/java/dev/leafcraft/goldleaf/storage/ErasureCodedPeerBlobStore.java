@@ -351,6 +351,7 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
     private final @Nullable GoldLeafShardEngine attachedEngine;
 
     private final AtomicLong generationClock = new AtomicLong();
+    private final AtomicLong activeParityBytes = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ConcurrentHashMap<UUID, CompletableFuture<Integer>> pendingPutAcks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, CompletableFuture<FetchResult>> pendingGets = new ConcurrentHashMap<>();
@@ -452,6 +453,10 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         return this.shardStorageDir;
     }
 
+    long activeParityBytes() {
+        return this.activeParityBytes.get();
+    }
+
     @Override
     public void uploadRegionAtomic(
         final String worldId,
@@ -498,6 +503,7 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
             } else {
                 for (int p = 0; p < this.parityShards; p++) {
                     parityBlocks[p] = NativeOffHeapAllocator.allocateZeroed(shardSize, 64L, false);
+                    this.activeParityBytes.addAndGet(parityBlocks[p].allocatedBytes());
                 }
                 final int stripeCap = Math.min(STRIPE_BYTES, shardSize);
                 final byte[][] dataStripes = new byte[this.dataShards][stripeCap];
@@ -588,7 +594,12 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         } finally {
             for (final NativeOffHeapAllocator.NativeBlock block : parityBlocks) {
                 if (block != null) {
-                    block.freeNow();
+                    final long allocated = block.allocatedBytes();
+                    try {
+                        block.freeNow();
+                    } finally {
+                        this.activeParityBytes.addAndGet(-allocated);
+                    }
                 }
             }
         }

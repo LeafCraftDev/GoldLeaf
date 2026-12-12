@@ -59,6 +59,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     private static final int DEFRAG_MAX_SECTIONS_PER_PASS = 256;
     private static final long NATIVE_TRIM_MIN_FREED_BYTES = 4L * 1024L * 1024L;
     private static final long NATIVE_TRIM_MIN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    private static final long PERIODIC_NATIVE_TRIM_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30L);
     private static final long GIB = 1024L * 1024L * 1024L;
     private static final boolean BENCH_COMPACTION_TELEMETRY = Boolean.getBoolean("goldleaf.bench.compactionTelemetry");
 
@@ -468,12 +469,13 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         }
         if (evictedSlabs > 0) {
             NativeOffHeapAllocator.maybeTrimNativeHeap(1L, 0L, nowNanos);
-        } else {
-            NativeOffHeapAllocator.maybeTrimNativeHeap(
-                NATIVE_TRIM_MIN_FREED_BYTES,
-                NATIVE_TRIM_MIN_INTERVAL_NANOS,
-                nowNanos
-            );
+        } else if (!NativeOffHeapAllocator.maybeTrimNativeHeap(
+            NATIVE_TRIM_MIN_FREED_BYTES,
+            NATIVE_TRIM_MIN_INTERVAL_NANOS,
+            nowNanos
+        )) {
+            // Reclaim glibc arena pages freed outside NativeOffHeapAllocator (OpenCL, Zstd, Netty, HotSpot, C11)
+            NativeOffHeapAllocator.maybeTrimNativeHeap(0L, PERIODIC_NATIVE_TRIM_INTERVAL_NANOS, nowNanos);
         }
     }
 

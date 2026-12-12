@@ -1147,9 +1147,11 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("}\n\n");
 
         sb.append("static inline ulong gl_mth_get_seed(const int x, const int y, const int z) {\n");
-        sb.append("    ").append(i64).append(" seed = (").append(i64).append(")(x * 3129871) ^ ((").append(i64).append(")z * 116129781").append(i64Sfx).append(") ^ (").append(i64).append(")y;\n");
-        sb.append("    seed = seed * seed * 42317861").append(i64Sfx).append(" + seed * 11").append(i64Sfx).append(";\n");
-        sb.append("    return (ulong)(seed >> 16);\n");
+        sb.append("    const ulong ux = (ulong)(").append(i64).append(")(int)((uint)x * 3129871u);\n");
+        sb.append("    const ulong uz = (ulong)(").append(i64).append(")z * 116129781").append(u64Sfx).append(";\n");
+        sb.append("    const ulong seed = ux ^ uz ^ (ulong)(").append(i64).append(")y;\n");
+        sb.append("    const ").append(i64).append(" mixed = (").append(i64).append(")(seed * seed * 42317861").append(u64Sfx).append(" + seed * 11").append(u64Sfx).append(");\n");
+        sb.append("    return (ulong)(mixed >> 16);\n");
         sb.append("}\n\n");
 
         sb.append("static inline ulong gl_xoroshiro_next(ulong* s0_p, ulong* s1_p) {\n");
@@ -1249,7 +1251,8 @@ public final class GpuVanillaSurfaceCompiler {
         sb.append("}\n\n");
 
         sb.append("static inline ").append(i64).append(" gl_lcg_next(const ").append(i64).append(" seed, const ").append(i64).append(" salt) {\n");
-        sb.append("    return seed * (seed * 6364136223846793005").append(i64Sfx).append(" + 1442695040888963407").append(i64Sfx).append(") + salt;\n");
+        sb.append("    const ulong s = (ulong)seed;\n");
+        sb.append("    return (").append(i64).append(")(s * (s * 6364136223846793005").append(u64Sfx).append(" + 1442695040888963407").append(u64Sfx).append(") + (ulong)salt);\n");
         sb.append("}\n\n");
 
         sb.append("static inline float gl_biome_fiddle(const ").append(i64).append(" rval) {\n");
@@ -2834,7 +2837,7 @@ public final class GpuVanillaSurfaceCompiler {
             && (!ctx.usesSurfaceSecondary || !surfSecV8.isEmpty())
             && (!ctx.usesClayBands || !clayOffV8.isEmpty());
         if (canVec8Cols) {
-            sb.append("#if defined(__AVX2__)\n")
+            sb.append("#if defined(GL_HAS_VEC8)\n")
                 .append("        {\n")
                 .append("            const __m256i by_v8 = _mm256_setzero_si256();\n")
                 .append("            const __m256i lx_lo = _mm256_add_epi32(_mm256_set1_epi32(origin_bx), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));\n")
@@ -2893,7 +2896,7 @@ public final class GpuVanillaSurfaceCompiler {
                 .append("        GL_ALIGNAS(32) float ore_vein_a[400];\n")
                 .append("        GL_ALIGNAS(32) float ore_vein_b[400];\n");
             if (canVec8Ore) {
-                sb.append("#if defined(__AVX2__)\n")
+                sb.append("#if defined(GL_HAS_VEC8)\n")
                     .append("        {\n")
                     .append("            const __m256i ox_v8 = _mm256_set1_epi32(origin_bx);\n")
                     .append("            const __m256i oz_v8 = _mm256_set1_epi32(origin_bz);\n")

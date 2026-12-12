@@ -398,4 +398,241 @@ class ShardingProductionHooksTest {
             assertEquals(222, read1.getIntOr("GoldLeafMarker", -1));
         }
     }
+
+    @Test
+    void heartbeatTickPropagatesLiveMsptNvmeAndTriggersLoadRebalanceWithPlayerSnapshots() throws Exception {
+        final AtomicLong clock = new AtomicLong(500_000L);
+        final AtomicReference<GoldLeafShardEngine> refHot = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> refCool = new AtomicReference<>();
+
+        final GoldLeafConfig.Sharding hotCfg = shardingConfig("shard-hot");
+        hotCfg.placement.rebalanceEnabled = true;
+        hotCfg.placement.rebalanceMsptDelta = 15.0D;
+        hotCfg.placement.rebalanceHoldSec = 2;
+        hotCfg.placement.rebalanceCooldownSec = 1;
+        hotCfg.placement.heartbeatIntervalMs = 2_000L;
+        hotCfg.placement.heartbeatMissThreshold = 5;
+        hotCfg.crowdOffload.enabled = true;
+        hotCfg.crowdOffload.playerThreshold = 20;
+        hotCfg.crowdOffload.msptThreshold = 30.0D;
+        hotCfg.crowdOffload.holdSec = 1;
+        hotCfg.crowdOffload.cooldownSec = 1;
+
+        final GoldLeafConfig.Sharding coolCfg = shardingConfig("shard-cool");
+        coolCfg.placement.rebalanceEnabled = true;
+        coolCfg.placement.heartbeatIntervalMs = 2_000L;
+        coolCfg.placement.heartbeatMissThreshold = 5;
+
+        final GoldLeafShardPeerTransport transportHot = GoldLeafShardPeerTransport.createLoopback(
+            "shard-hot",
+            Set.of("shard-cool"),
+            (target, bytes) -> {
+                if ("shard-cool".equals(target) && refCool.get() != null) {
+                    refCool.get().onInboundFrame("shard-hot", bytes);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportCool = GoldLeafShardPeerTransport.createLoopback(
+            "shard-cool",
+            Set.of("shard-hot"),
+            (target, bytes) -> {
+                if ("shard-hot".equals(target) && refHot.get() != null) {
+                    refHot.get().onInboundFrame("shard-cool", bytes);
+                }
+            }
+        );
+
+        final GoldLeafShardLeaseTable.SectionKey hotSection =
+            new GoldLeafShardLeaseTable.SectionKey(LcaResidencyManager.DEFAULT_WORLD_ID, 2, 0);
+        final GoldLeafShardLeaseTable.SectionKey hotSection2 =
+            new GoldLeafShardLeaseTable.SectionKey(LcaResidencyManager.DEFAULT_WORLD_ID, 3, 0);
+        final UUID residentPlayerId = UUID.randomUUID();
+        final AtomicBoolean playersCaptured = new AtomicBoolean(false);
+
+        try (
+            GoldLeafShardEngine hotEngine = new GoldLeafShardEngine(
+                hotCfg,
+                new GoldLeafShardLeaseTable("shard-hot", clock::get),
+                transportHot,
+                new LcaResidencyManager(64),
+                clock::get
+            );
+            GoldLeafShardEngine coolEngine = new GoldLeafShardEngine(
+                coolCfg,
+                new GoldLeafShardLeaseTable("shard-cool", clock::get),
+                transportCool,
+                new LcaResidencyManager(64),
+                clock::get
+            );
+            ShardingProductionHooks hotHooks = ShardingProductionHooks.attachForTestingWithTelemetry(
+                hotEngine,
+                null,
+                (w, c) -> null,
+                () -> new ShardingProductionHooks.NodeTelemetrySnapshot(
+                    42_500,
+                    48_250,
+                    25,
+                    120_000L,
+                    List.of(hotSection, hotSection2),
+                    java.util.Map.of(hotSection, 25, hotSection2, 2),
+                    java.util.Map.of(hotSection, 42.5D, hotSection2, 12.0D)
+                ),
+                (worldId, sx, sz) -> {
+                    playersCaptured.set(true);
+                    return List.of(new GoldLeafShardEngine.ResidentPlayerDrainSnapshot(
+                        residentPlayerId,
+                        worldId,
+                        sx << 4,
+                        sz << 4,
+                        new byte[] {1, 2, 3, 4}
+                    ));
+                }
+            )
+        ) {
+            refHot.set(hotEngine);
+            refCool.set(coolEngine);
+
+            assertNotNull(hotEngine.claimLocalSectionLease(LcaResidencyManager.DEFAULT_WORLD_ID, 2, 0));
+            assertNotNull(hotEngine.claimLocalSectionLease(LcaResidencyManager.DEFAULT_WORLD_ID, 3, 0));
+            assertNotNull(coolEngine.claimLocalSectionLease(LcaResidencyManager.DEFAULT_WORLD_ID, 1, 0));
+
+            // Cool peer broadcasts low MSPT (8.0 ms) and plentiful NVMe
+            coolEngine.broadcastHeartbeat(8_000, 10_000, 2, 200_000L);
+
+            // Tick 1: starts rebalance hold timer and broadcasts live 42.5ms / 48.25ms / 25p / 120 GiB heartbeat
+            hotHooks.runHeartbeatTickNow();
+            final var observedOnCool = coolEngine.getPeerHeartbeat("shard-hot");
+            assertNotNull(observedOnCool, "Cool shard must receive live 0x1D heartbeat from hot shard");
+            assertEquals(42_500, observedOnCool.heartbeat().msptMeanMicros());
+            assertEquals(48_250, observedOnCool.heartbeat().msptP95Micros());
+            assertEquals(25, observedOnCool.heartbeat().activePlayers());
+            assertEquals(120_000L, observedOnCool.heartbeat().nvmeFreeMb());
+
+            // Local candidate in collectHealthyPlacementCandidates must reflect live MSPT & players
+            final var localCandidate = hotEngine.collectHealthyPlacementCandidates().stream()
+                .filter(c -> "shard-hot".equals(c.shardId()))
+                .findFirst()
+                .orElseThrow();
+            assertEquals(25, localCandidate.activePlayers());
+            assertEquals(42.5D, localCandidate.msptMean(), 0.01D);
+
+            // Advance past hold window (2s) and refresh cool heartbeat -> triggers 0x20 rebalance + crowd offload
+            clock.addAndGet(3_000L);
+            coolEngine.broadcastHeartbeat(8_000, 10_000, 2, 200_000L);
+            hotHooks.runHeartbeatTickNow();
+
+            assertTrue(
+                hotEngine.loadRebalancesInitiated() >= 1L,
+                "Live MSPT telemetry must initiate automatic load rebalancing once hold window elapses"
+            );
+            assertNotNull(
+                hotEngine.crowdOffloadCoordinator().getActiveRoster(
+                    LcaResidencyManager.DEFAULT_WORLD_ID, 2, 0, clock.get()
+                ),
+                "Live section MSPT + player count must activate crowd offload 0x1E roster"
+            );
+
+            assertTrue(
+                playersCaptured.get(),
+                "Automated load rebalance must invoke live ResidentPlayersProvider during 0x20 cutover"
+            );
+            assertEquals(
+                1L,
+                hotEngine.leaseTransfersCompleted(),
+                "Loopback 0x20 cutover must complete end-to-end and transfer one section lease to cool shard"
+            );
+        }
+    }
+
+    @Test
+    void activeCrowdOffloadMemberSuppressesHandoffReboundWhilePreservingRemoteFence() throws Exception {
+        final AtomicLong clock = new AtomicLong(600_000L);
+        final AtomicReference<GoldLeafShardEngine> refPrimary = new AtomicReference<>();
+        final AtomicReference<GoldLeafShardEngine> refOffload = new AtomicReference<>();
+
+        final GoldLeafConfig.Sharding primaryCfg = shardingConfig("shard-a");
+        primaryCfg.crowdOffload.enabled = true;
+        primaryCfg.crowdOffload.playerThreshold = 10;
+        primaryCfg.crowdOffload.msptThreshold = 30.0D;
+        primaryCfg.crowdOffload.holdSec = 1;
+        primaryCfg.crowdOffload.cooldownSec = 1;
+        primaryCfg.placement.heartbeatIntervalMs = 2_000L;
+        primaryCfg.placement.heartbeatMissThreshold = 5;
+
+        final GoldLeafConfig.Sharding offloadCfg = shardingConfig("shard-c");
+        offloadCfg.crowdOffload.enabled = true;
+        offloadCfg.handoffHysteresisBlocks = 4;
+        offloadCfg.placement.heartbeatIntervalMs = 2_000L;
+        offloadCfg.placement.heartbeatMissThreshold = 5;
+
+        final GoldLeafShardPeerTransport transportPrimary = GoldLeafShardPeerTransport.createLoopback(
+            "shard-a",
+            Set.of("shard-c"),
+            (target, bytes) -> {
+                if ("shard-c".equals(target) && refOffload.get() != null) {
+                    refOffload.get().onInboundFrame("shard-a", bytes);
+                }
+            }
+        );
+        final GoldLeafShardPeerTransport transportOffload = GoldLeafShardPeerTransport.createLoopback(
+            "shard-c",
+            Set.of("shard-a"),
+            (target, bytes) -> {
+                if ("shard-a".equals(target) && refPrimary.get() != null) {
+                    refPrimary.get().onInboundFrame("shard-c", bytes);
+                }
+            }
+        );
+
+        try (
+            GoldLeafShardEngine primary = new GoldLeafShardEngine(
+                primaryCfg,
+                new GoldLeafShardLeaseTable("shard-a", clock::get),
+                transportPrimary,
+                new LcaResidencyManager(64),
+                clock::get
+            );
+            GoldLeafShardEngine offload = new GoldLeafShardEngine(
+                offloadCfg,
+                new GoldLeafShardLeaseTable("shard-c", clock::get),
+                transportOffload,
+                new LcaResidencyManager(64),
+                clock::get
+            )
+        ) {
+            refPrimary.set(primary);
+            refOffload.set(offload);
+
+            assertNotNull(primary.claimLocalSectionLease(LcaResidencyManager.DEFAULT_WORLD_ID, -1, -1));
+            offload.broadcastHeartbeat(6_000, 8_000, 1, 100_000L);
+
+            // Before 0x1E activation, shard-c treats (-1, -1) as a remote-leased section that triggers handoff back to shard-a
+            assertEquals(
+                "shard-a",
+                offload.leaseTable().resolveRemoteShardIdForWorld(LcaResidencyManager.DEFAULT_WORLD_ID, -1, -1)
+            );
+            assertTrue(
+                offload.leaseTable().shouldTriggerHandoffForWorld(LcaResidencyManager.DEFAULT_WORLD_ID, -1, -1, -128.0D, -128.0D, 4),
+                "Non-offload remote section must trigger normal border handoff"
+            );
+
+            // Primary activates 0x1E crowd offload to shard-c
+            primary.evaluateCrowdOffloadForSection(LcaResidencyManager.DEFAULT_WORLD_ID, -1, -1, 30, 40.0D);
+            clock.addAndGet(1_500L);
+            offload.broadcastHeartbeat(6_000, 8_000, 1, 100_000L);
+            assertNotNull(primary.evaluateCrowdOffloadForSection(LcaResidencyManager.DEFAULT_WORLD_ID, -1, -1, 30, 40.0D));
+
+            // After 0x1E activation, shard-c still fences writes (resolveRemoteShardId != null),
+            // but MUST NOT bounce offloaded guests back to overloaded shard-a
+            assertEquals(
+                "shard-a",
+                offload.leaseTable().resolveRemoteShardIdForWorld(LcaResidencyManager.DEFAULT_WORLD_ID, -1, -1),
+                "Offload shard must keep remote-lease write fencing active (F-001)"
+            );
+            assertFalse(
+                offload.leaseTable().shouldTriggerHandoffForWorld(LcaResidencyManager.DEFAULT_WORLD_ID, -1, -1, -128.0D, -128.0D, 4),
+                "Active 0x1E crowd-offload shard must not bounce offloaded guests back to overloaded primary"
+            );
+        }
+    }
 }

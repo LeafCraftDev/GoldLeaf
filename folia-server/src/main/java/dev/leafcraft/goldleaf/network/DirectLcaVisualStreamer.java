@@ -238,10 +238,17 @@ public final class DirectLcaVisualStreamer implements DirectVisualStreamSpi {
                         this.totalStaleDiscards.incrementAndGet();
                         return;
                     }
-                    player.connection.send(encoded.packet());
-                    this.totalStreamedChunks.incrementAndGet();
+                    final ClientboundLevelChunkWithLightPacket packet = encoded.packet();
                     final long digest = encoded.digest();
-                    dispatchToPlayerRegion(player, () -> onSentDigest.accept(chunkKey, digest));
+                    dispatchToPlayerRegion(player, () -> {
+                        if (isSessionStale(playerId, sessionGen) || player.hasDisconnected()) {
+                            this.totalStaleDiscards.incrementAndGet();
+                            return;
+                        }
+                        player.connection.send(packet);
+                        this.totalStreamedChunks.incrementAndGet();
+                        onSentDigest.accept(chunkKey, digest);
+                    });
                 } catch (final Throwable t) {
                     this.totalFallbackFaults.incrementAndGet();
                     LOGGER.warn(
@@ -399,8 +406,13 @@ public final class DirectLcaVisualStreamer implements DirectVisualStreamSpi {
                 final int by = beTag.getIntOr("y", 0);
                 final int bz = beTag.getIntOr("z", 0);
                 final byte packedXZ = (byte) (((bx & 15) << 4) | (bz & 15));
-                final CompoundTag clientTag = sanitizeBlockEntityUpdateTag(idStr, beTag);
-                blockEntities.add(ClientboundLevelChunkPacketData.createBlockEntityInfo(packedXZ, (short) by, beType, clientTag));
+                final SanitizedBlockEntityResult sanitized = sanitizeBlockEntityUpdateTag(idStr, beTag);
+                if (sanitized.requiresMoonriseFallback()) {
+                    return null;
+                }
+                blockEntities.add(ClientboundLevelChunkPacketData.createBlockEntityInfo(
+                    packedXZ, (short) by, beType, sanitized.updateTag()
+                ));
             }
         }
 
@@ -542,7 +554,12 @@ public final class DirectLcaVisualStreamer implements DirectVisualStreamSpi {
         final ClientboundLightUpdatePacketData lightData = new ClientboundLightUpdatePacketData(
             skyYMask, blockYMask, emptySkyYMask, emptyBlockYMask, skyUpdates, blockUpdates
         );
-        final long normalizedDigest = GhostViewRingTracker.normalizeDigest(digest);
+        // Clean .lca-loaded chunks start with all sectionEpochs == 0 (LcaNativeChunkDescriptor /
+        // LevelChunkSection). Aligning the direct-streamed recall digest with
+        // GhostViewRingTracker#computeSectionEpochDigest(int[]) allows unmutated recalls to skip
+        // redundant wire resends while any mutation invalidates via GhostChunkInvalidationRegistry
+        // and/or increments sectionEpoch (goldleaf-ADR-038, goldleaf-ADR-040).
+        final long normalizedDigest = GhostViewRingTracker.computeSectionEpochDigest(new int[sectionCount]);
         return new EncodedDirectPacket(
             new ClientboundLevelChunkWithLightPacket(chunkX, chunkZ, chunkData, lightData),
             normalizedDigest
@@ -688,44 +705,120 @@ public final class DirectLcaVisualStreamer implements DirectVisualStreamSpi {
         return defaultBiome;
     }
 
-    private static @Nullable CompoundTag sanitizeBlockEntityUpdateTag(
+    private record SanitizedBlockEntityResult(boolean requiresMoonriseFallback, @Nullable CompoundTag updateTag) {
+        private static final SanitizedBlockEntityResult EMPTY_TAG = new SanitizedBlockEntityResult(false, null);
+        private static final SanitizedBlockEntityResult FALLBACK_MOONRISE = new SanitizedBlockEntityResult(true, null);
+
+        private static SanitizedBlockEntityResult withTag(final @Nullable CompoundTag tag) {
+            return tag == null || tag.isEmpty() ? EMPTY_TAG : new SanitizedBlockEntityResult(false, tag);
+        }
+    }
+
+    /**
+     * Classifies and sanitizes on-disk block-entity NBT to match Vanilla/Paper
+     * {@code BlockEntity#getUpdateTag()} using a strict fail-closed allowlist ({@code S-004}).
+     *
+     * <p>Container and server-only block entities emit empty ({@code null}) update tags so private
+     * inventories, commands, books, bees, and loot tables never leak onto the wire. Complex
+     * stateful block entities ({@code vault}, {@code trial_spawner}, {@code brushable_block},
+     * {@code shelf}, {@code structure_block}, {@code jigsaw}, {@code creaking_heart}, test blocks)
+     * and any unrecognized/custom IDs fail closed to Moonrise hydration so Vanilla
+     * {@code getUpdateTag()} runs authoritatively.</p>
+     */
+    private static SanitizedBlockEntityResult sanitizeBlockEntityUpdateTag(
         final String idStr,
         final CompoundTag diskTag
     ) {
-        // Container/inventory block entities emit empty update tags in Vanilla (BlockEntity#getUpdateTag)
-        // so private inventory items and loot tables are never sent in chunk packets.
         switch (idStr) {
+            // Vanilla MC 26.3 block entities that do NOT override BlockEntity#getUpdateTag()
+            // (Vanilla sends an empty CompoundTag; disk NBT must never be forwarded to clients).
+            case "minecraft:furnace":
             case "minecraft:chest":
             case "minecraft:trapped_chest":
-            case "minecraft:barrel":
-            case "minecraft:furnace":
-            case "minecraft:blast_furnace":
-            case "minecraft:smoker":
-            case "minecraft:hopper":
-            case "minecraft:dropper":
-            case "minecraft:dispenser":
-            case "minecraft:shulker_box":
-            case "minecraft:brewing_stand":
-            case "minecraft:crafter":
             case "minecraft:ender_chest":
-            case "minecraft:calibrated_sculk_sensor":
-            case "minecraft:sculk_sensor":
-            case "minecraft:sculk_shrieker":
-            case "minecraft:sculk_catalyst":
-            case "minecraft:daylight_detector":
-            case "minecraft:comparator":
+            case "minecraft:jukebox":
+            case "minecraft:dispenser":
+            case "minecraft:dropper":
             case "minecraft:piston":
-                return null;
+            case "minecraft:brewing_stand":
+            case "minecraft:enchanting_table":
+            case "minecraft:end_portal":
+            case "minecraft:daylight_detector":
+            case "minecraft:hopper":
+            case "minecraft:comparator":
+            case "minecraft:command_block":
+            case "minecraft:shulker_box":
+            case "minecraft:barrel":
+            case "minecraft:smoker":
+            case "minecraft:blast_furnace":
+            case "minecraft:lectern":
+            case "minecraft:bell":
+            case "minecraft:beehive":
+            case "minecraft:bee_nest":
+            case "minecraft:sculk_sensor":
+            case "minecraft:calibrated_sculk_sensor":
+            case "minecraft:sculk_catalyst":
+            case "minecraft:sculk_shrieker":
+            case "minecraft:chiseled_bookshelf":
+            case "minecraft:crafter":
+            case "minecraft:copper_golem_statue":
+            case "minecraft:potent_sulfur":
+                return SanitizedBlockEntityResult.EMPTY_TAG;
+
+            // Paper DecoratedPotBlockEntity#getUpdateTag: send ONLY "sherds" (never "item" or "LootTable").
+            case "minecraft:decorated_pot": {
+                final CompoundTag potTag = new CompoundTag();
+                final net.minecraft.nbt.Tag sherds = diskTag.get("sherds");
+                if (sherds != null) {
+                    potTag.put("sherds", sherds.copy());
+                }
+                return SanitizedBlockEntityResult.withTag(potTag);
+            }
+
+            // CampfireBlockEntity#getUpdateTag: send ONLY "Items" (strip CookingTimes/CookingTotalTimes).
+            case "minecraft:campfire": {
+                final CompoundTag campfireTag = new CompoundTag();
+                final net.minecraft.nbt.Tag items = diskTag.get("Items");
+                if (items != null) {
+                    campfireTag.put("Items", items.copy());
+                }
+                return SanitizedBlockEntityResult.withTag(campfireTag);
+            }
+
+            // SpawnerBlockEntity#getUpdateTag: saveCustomOnly minus SpawnPotentials (and Bukkit PDC).
+            case "minecraft:mob_spawner": {
+                final CompoundTag copy = stripMetadataAndPdc(diskTag);
+                copy.remove("SpawnPotentials");
+                return SanitizedBlockEntityResult.withTag(copy);
+            }
+
+            // Purely visual saveCustomOnly / saveWithoutMetadata block entities (no private inventory/loot).
+            case "minecraft:sign":
+            case "minecraft:hanging_sign":
+            case "minecraft:banner":
+            case "minecraft:skull":
+            case "minecraft:beacon":
+            case "minecraft:conduit":
+            case "minecraft:end_gateway":
+                return SanitizedBlockEntityResult.withTag(stripMetadataAndPdc(diskTag));
+
+            // Complex/stateful/item-obfuscated or unknown block entities (vault, trial_spawner,
+            // brushable_block, shelf, creaking_heart, structure_block, jigsaw, test_*, modded):
+            // fail closed to Moonrise hydration so Vanilla getUpdateTag() runs authoritatively (S-004).
             default:
-                break;
+                return SanitizedBlockEntityResult.FALLBACK_MOONRISE;
         }
+    }
+
+    private static CompoundTag stripMetadataAndPdc(final CompoundTag diskTag) {
         final CompoundTag copy = diskTag.copy();
         copy.remove("x");
         copy.remove("y");
         copy.remove("z");
         copy.remove("id");
         copy.remove("keepPacked");
-        return copy.isEmpty() ? null : copy;
+        copy.remove("PublicBukkitValues");
+        return copy;
     }
 
     private static long mix64(long z) {

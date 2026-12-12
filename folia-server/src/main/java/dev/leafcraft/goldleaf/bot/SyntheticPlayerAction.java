@@ -16,6 +16,8 @@ public record SyntheticPlayerAction(
     int intervalTicks,
     boolean continuous
 ) {
+    public static final int MAX_INTERVAL_TICKS = 72_000;
+
     public enum Kind {
         LOOK,
         MOVE,
@@ -28,9 +30,26 @@ public record SyntheticPlayerAction(
 
     public SyntheticPlayerAction {
         Objects.requireNonNull(kind, "kind");
-        if (intervalTicks < 0) {
-            throw new IllegalArgumentException("intervalTicks must be >= 0, got " + intervalTicks);
+        if (intervalTicks < 0 || intervalTicks > MAX_INTERVAL_TICKS) {
+            throw new IllegalArgumentException(
+                "intervalTicks must be in [0, " + MAX_INTERVAL_TICKS + "], got " + intervalTicks
+            );
         }
+    }
+
+    public boolean isRepeatableKind() {
+        return this.kind == Kind.ATTACK || this.kind == Kind.USE_ITEM || this.kind == Kind.DROP_STACK;
+    }
+
+    public boolean isRepeating() {
+        return isRepeatableKind() && (this.continuous || this.intervalTicks > 0);
+    }
+
+    public int effectiveIntervalTicks() {
+        if (!isRepeating()) {
+            return 0;
+        }
+        return this.continuous ? 1 : this.intervalTicks;
     }
 
     public static SyntheticPlayerAction look(final float yaw, final float pitch) {
@@ -58,6 +77,10 @@ public record SyntheticPlayerAction(
     }
 
     public static SyntheticPlayerAction dropStack() {
-        return new SyntheticPlayerAction(Kind.DROP_STACK, 0.0f, 0.0f, 0.0, 0.0, 0.0, 0, false);
+        return dropStack(0, false);
+    }
+
+    public static SyntheticPlayerAction dropStack(final int intervalTicks, final boolean continuous) {
+        return new SyntheticPlayerAction(Kind.DROP_STACK, 0.0f, 0.0f, 0.0, 0.0, 0.0, intervalTicks, continuous);
     }
 }

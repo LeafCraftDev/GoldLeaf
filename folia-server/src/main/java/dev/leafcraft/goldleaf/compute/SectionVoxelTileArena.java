@@ -67,6 +67,7 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
     public static final byte TILE_MODE_NIBBLE_2KIB = 1;
     public static final byte TILE_MODE_LIVE_FLAT_BITPACK = 2;
     public static final byte TILE_MODE_UNIFORM = 3;
+    public static final byte TILE_MODE_LIVE_DELTA_ROARING = 4;
     public static final long LIVE_DESC_BYTES = 32L;
 
     // GlVoxelGridView C struct layout (64-bit LP64/LLP64):
@@ -212,6 +213,7 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
     private final AtomicLong astarHits = new AtomicLong();
     private final AtomicLong astarFallbacks = new AtomicLong();
     private final AtomicLong liveFlatSlabReads = new AtomicLong();
+    private final AtomicLong liveDeltaRoaringReads = new AtomicLong();
     private final AtomicLong liveUniformReads = new AtomicLong();
 
     private final List<ThreadScratch> allScratches = new ArrayList<>();
@@ -284,6 +286,10 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         return this.liveFlatSlabReads.get();
     }
 
+    public long liveDeltaRoaringReads() {
+        return this.liveDeltaRoaringReads.get();
+    }
+
     public long liveUniformReads() {
         return this.liveUniformReads.get();
     }
@@ -308,6 +314,11 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
             || state.is(Blocks.POWDER_SNOW)
             || state.is(Blocks.SOUL_SAND)
             || state.is(Blocks.HONEY_BLOCK)
+            || state.is(Blocks.SLIME_BLOCK)
+            || state.is(Blocks.ICE)
+            || state.is(Blocks.PACKED_ICE)
+            || state.is(Blocks.BLUE_ICE)
+            || state.is(Blocks.FROSTED_ICE)
             || state.is(Blocks.COBWEB)
             || state.is(Blocks.WITHER_ROSE)
             || state.is(Blocks.POINTED_DRIPSTONE)
@@ -652,7 +663,7 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         liveDescsSeg.set(SHORT_LE, base + 24L, (short) view.dirtyCount);
         liveDescsSeg.set(SHORT_LE, base + 26L, (short) view.palLen);
         liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 28L, (byte) view.flatBits);
-        liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 29L, TILE_MODE_LIVE_FLAT_BITPACK);
+        liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 29L, view.tileMode);
         liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 30L, view.summaryMask);
         liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, (byte) 0);
     }
@@ -698,7 +709,7 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
             this.liveUniformReads.incrementAndGet();
             return true;
         }
-        // 2. Direct live off-heap FLAT_BITPACK slab -> RAII pin with zero shadow tile & zero section materialization
+        // 2. Direct live off-heap Mode A slab (FLAT_BITPACK, DELTA_ROARING, or collapsed UNIFORM) -> RAII pin with zero shadow tile
         final ColdSectionBackingSpi<BlockState> directSpi = chunk.paper$getDirectBacking(secIdx);
         if (directSpi instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap
             && offHeap.tryPinForNativeRead(ts.liveViewTmp)) {
@@ -706,7 +717,13 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
             writeLiveFlatDesc(liveDescsSeg, gridIdx, ts.liveViewTmp);
             ptrsSeg.set(LONG_LE, (long) gridIdx * 8L, 0L);
             masksSeg.set(ValueLayout.JAVA_BYTE, gridIdx, ts.liveViewTmp.summaryMask);
-            this.liveFlatSlabReads.incrementAndGet();
+            if (ts.liveViewTmp.tileMode == TILE_MODE_LIVE_DELTA_ROARING) {
+                this.liveDeltaRoaringReads.incrementAndGet();
+            } else if (ts.liveViewTmp.tileMode == TILE_MODE_UNIFORM) {
+                this.liveUniformReads.incrementAndGet();
+            } else {
+                this.liveFlatSlabReads.incrementAndGet();
+            }
             return true;
         }
         // 3. Non-air uniform section -> zero shadow tile & zero section materialization

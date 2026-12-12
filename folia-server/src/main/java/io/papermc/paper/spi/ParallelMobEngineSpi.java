@@ -22,6 +22,24 @@ public final class ParallelMobEngineSpi {
          *     {@code Mob#paper$setParallelC11Ticked(true)}); {@code 0} when inactive or failed closed
          */
         int runParallelMobPass(ServerLevel level, RegionizedWorldData worldData);
+
+        /**
+         * Runs Phase-Split Read-Only parallel entity pre-passes (Brain sensors and C11 A*
+         * pathfinding) for the current region tick, installing 1-tick-valid results on the
+         * owning {@code TickThread}.
+         *
+         * @return total pre-solved sensor/pathfinding entries installed for this tick
+         */
+        default int runParallelEntityPrePasses(final ServerLevel level, final RegionizedWorldData worldData) {
+            return 0;
+        }
+
+        /**
+         * Unconditionally clears any unconsumed 1-tick pre-pass slots after
+         * {@code forEachTickingEntity} completes ({@code S-002}).
+         */
+        default void clearParallelEntityPrePasses() {
+        }
     }
 
     private static volatile @Nullable Provider provider;
@@ -44,5 +62,17 @@ public final class ParallelMobEngineSpi {
     public static int runParallelMobPass(final ServerLevel level, final RegionizedWorldData worldData) {
         final Provider p = provider;
         return p == null ? 0 : p.runParallelMobPass(level, worldData);
+    }
+
+    public static int runParallelEntityPrePasses(final ServerLevel level, final RegionizedWorldData worldData) {
+        final Provider p = provider;
+        return p == null ? 0 : p.runParallelEntityPrePasses(level, worldData);
+    }
+
+    public static void clearParallelEntityPrePasses() {
+        final Provider p = provider;
+        if (p != null) {
+            p.clearParallelEntityPrePasses();
+        }
     }
 }

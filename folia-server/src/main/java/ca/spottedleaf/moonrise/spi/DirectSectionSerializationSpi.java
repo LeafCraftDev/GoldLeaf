@@ -16,6 +16,8 @@ import org.jspecify.annotations.Nullable;
  * section serialization when the chunk {@code DataVersion} matches the current server version,
  * while preserving Folia {@code redstoneGameTime} ticks, Starlight light-state metadata, and
  * fallback to vanilla NBT for legacy upgrades.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-030
  */
 public interface DirectSectionSerializationSpi {
 
