@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:20:27 -0600
+Subject: [PATCH] GoldLeaf: cold-section Anti-Xray/unload hooks, WaveChunkArena
+ slot ownership, and feature fixes
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index a2b171b2f45f7f06579c7c4429b0a35197693366..f01346916b5969fdd328822c7599f0a54d6d9ce4 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -889,13 +889,19 @@ public final class NewChunkHolder {
+             if (chunk instanceof LevelChunk levelChunk) {
+                 this.world.unload(levelChunk);
+             }
+-            final long waveUnloadKey = CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ);
++            final int waveUnloadSlotId = chunk.goldleaf$takeWaveSlotId();
+             if (chunkWrite[0] != null) {
+-                chunkWrite[0].whenComplete((ignoredTag, ignoredEx) ->
+-                    dev.leafcraft.goldleaf.storage.WaveChunkArena.global().markUnloadedByChunkKey(waveUnloadKey)
+-                );
++                chunkWrite[0].whenComplete((ignoredTag, ignoredEx) -> {
++                    if (waveUnloadSlotId >= 0) {
++                        dev.leafcraft.goldleaf.storage.WaveChunkArena.global().markUnloaded(waveUnloadSlotId);
++                    }
++                    goldleaf$releaseUnloadedChunkColdBackings(chunk);
++                });
+             } else {
+-                dev.leafcraft.goldleaf.storage.WaveChunkArena.global().markUnloadedByChunkKey(waveUnloadKey);
++                if (waveUnloadSlotId >= 0) {
++                    dev.leafcraft.goldleaf.storage.WaveChunkArena.global().markUnloaded(waveUnloadSlotId);
++                }
++                goldleaf$releaseUnloadedChunkColdBackings(chunk);
+             }
+ 
+             this.asyncCompleteUnloadTask(MoonriseRegionFileIO.RegionFileType.CHUNK_DATA, chunkWrite[0]);
+@@ -1847,6 +1853,10 @@ public final class NewChunkHolder {
+ 
+                     completable.completeExceptionally(thr);
+                     return;
++                } finally {
++                    if (!unloading) {
++                        goldleaf$releaseSerializedSectionSnapshots(chunkData);
++                    }
+                 }
+ 
+                 completable.complete(data);
+@@ -1875,6 +1885,30 @@ public final class NewChunkHolder {
+         return true;
+     }
+ 
++    private static void goldleaf$releaseUnloadedChunkColdBackings(final ChunkAccess chunk) {
++        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++        if (sections == null) {
++            return;
++        }
++        for (final net.minecraft.world.level.chunk.LevelChunkSection section : sections) {
++            if (section != null) {
++                section.getStates().paper$releaseColdBackingOnUnload();
++            }
++        }
++    }
++
++    private static void goldleaf$releaseSerializedSectionSnapshots(final SerializableChunkData chunkData) {
++        final java.util.List<SerializableChunkData.SectionData> sections = chunkData.sectionData();
++        if (sections == null) {
++            return;
++        }
++        for (final SerializableChunkData.SectionData sectionData : sections) {
++            if (sectionData != null && sectionData.chunkSection() != null) {
++                sectionData.chunkSection().getStates().paper$releaseColdBackingOnUnload();
++            }
++        }
++    }
++
+     private boolean lastEntitySaveNull;
+     private boolean saveEntities(final ChunkEntitySlices entities, final boolean unloading, final Completable<CompoundTag>[] entitySave) {
+         try {
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 2386da1675f4df3c02d209c7ca09a6576826edf7..7678ce82f8f6a7306b2c7502bdcd45eb5a83fcdf 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -66,6 +66,7 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     private volatile boolean goldleaf$postGenModified;
+     private volatile boolean goldleaf$gpuFeaturesApplied;
+     protected volatile io.papermc.paper.spi.PaperWorldgenSpi.@Nullable PrecomputedChunkLight goldleaf$vramPrecomputedLight;
++    private final java.util.concurrent.atomic.AtomicInteger goldleaf$waveSlotId = new java.util.concurrent.atomic.AtomicInteger(-1);
+     private volatile boolean isLightCorrect;
+     protected final ChunkPos chunkPos; public final long coordinateKey; public final int locX; public final int locZ; // Paper - cache coordinate key
+     private long inhabitedTime;
+@@ -402,6 +403,18 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public void goldleaf$markPostGenModified() {
+         this.goldleaf$postGenModified = true;
+     }
++
++    public int goldleaf$getWaveSlotId() {
++        return this.goldleaf$waveSlotId.get();
++    }
++
++    public void goldleaf$setWaveSlotId(final int slotId) {
++        this.goldleaf$waveSlotId.set(slotId);
++    }
++
++    public int goldleaf$takeWaveSlotId() {
++        return this.goldleaf$waveSlotId.getAndSet(-1);
++    }
+     // GoldLeaf end - fresh/unmodified cold-chunk save tracking
+ 
+     public abstract ChunkStatus getPersistedStatus();
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 8fd90e978f96e4c3cd8c8d19d87b0312b78167d8..3f89688ca7026d716cc7bab9b71325db7ee7990e 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -302,6 +302,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this.starlight$setSkyEmptinessMap(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getSkyEmptinessMap());
+         this.starlight$setBlockEmptinessMap(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getBlockEmptinessMap());
+         // Paper end - rewrite chunk system
++        // GoldLeaf start - transfer direct WaveChunkArena slot ownership from ProtoChunk to LevelChunk
++        final int goldleafWaveSlot = protoChunk.goldleaf$takeWaveSlotId();
++        if (goldleafWaveSlot >= 0) {
++            this.goldleaf$setWaveSlotId(goldleafWaveSlot);
++        }
++        // GoldLeaf end - transfer direct WaveChunkArena slot ownership
+     }
+ 
+     public void setUnsavedListener(final LevelChunk.UnsavedListener unsavedListener) {
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index d6d49a0778330f12726e4958ba6d8275bccd1822..4b3a7eb4dd24fb611f1023578fb9c8993ffc0e53 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -185,6 +185,19 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         this.paper$coldBacking = null;
+     }
+ 
++    /**
++     * Detaches any active cold backing and deterministically releases its off-heap slab lease
++     * on chunk unload or completed autosave snapshot serialization ({@code goldleaf-ADR-031},
++     * {@code S-002}).
++     */
++    public synchronized void paper$releaseColdBackingOnUnload() {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
++        if (backing != null) {
++            this.paper$coldBacking = null;
++            backing.releaseSnapshotLease();
++        }
++    }
++
+     /**
+      * Promotes a cold-backed section to native mutable {@code SimpleBitStorage} ({@code HOT_MUTABLE})
+      * by materializing the complete post-write state into a fresh {@code Data<T>} and publishing it
+@@ -418,8 +431,10 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         // Paper end - Anti-Xray - add parameters
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+         if (backing != null) {
+-            if (chunkPacketInfo != null) {
+-                this.paper$materializeEphemeralCopy(backing).write(buffer, chunkPacketInfo, chunkSectionIndex);
++            if (chunkPacketInfo != null || this.presetValues != null) {
++                if (!backing.writeVanillaWithPresets(buffer, this.strategy.globalMap(), chunkPacketInfo, chunkSectionIndex, this.presetValues)) {
++                    this.paper$materializeEphemeralCopy(backing).write(buffer, chunkPacketInfo, chunkSectionIndex);
++                }
+             } else {
+                 backing.writeVanilla(buffer, this.strategy.globalMap());
+             }
+@@ -610,7 +625,9 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public int getSerializedSize() {
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+         if (backing != null) {
+-            return backing.getSerializedSize(this.strategy.globalMap());
++            return this.presetValues != null
++                ? backing.getSerializedSize(this.strategy.globalMap(), this.presetValues)
++                : backing.getSerializedSize(this.strategy.globalMap());
+         }
+         return this.data.getSerializedSize(this.strategy.globalMap());
+     }
+diff --git a/net/minecraft/world/level/levelgen/feature/GeodeFeature.java b/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
+index 9809f03941fe11db01902c2aa03b55af672c1b03..9ca6d9ee416bc012e75b1dde145cc4280c987347 100644
+--- a/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/GeodeFeature.java
+@@ -48,21 +48,20 @@ public record GeodeFeature(
+     int invalidBlocksThreshold
+ ) implements Feature {
+     private static final NormalNoise NOISE_PARAMETERS = NormalNoise.createParity(-4, 1.0);
+-    // GoldLeaf start - cache immutable seed-only GeodeFeature NormalNoise to eliminate per-geode allocations
+-    private static volatile long goldleaf$cachedNoiseSeed = Long.MIN_VALUE;
+-    private static volatile Noise goldleaf$cachedNoise = null;
++    // GoldLeaf start - cache immutable seed-only GeodeFeature NormalNoise atomically across multi-world threads
++    private record GoldLeafCachedNoise(long seed, Noise noise) {}
++    private static volatile @org.jspecify.annotations.Nullable GoldLeafCachedNoise goldleaf$cachedNoise = null;
+ 
+     private static Noise goldleaf$getNoiseForSeed(final long seed) {
+-        final Noise cached = goldleaf$cachedNoise;
+-        if (cached != null && goldleaf$cachedNoiseSeed == seed) {
+-            return cached;
++        final GoldLeafCachedNoise cached = goldleaf$cachedNoise;
++        if (cached != null && cached.seed() == seed) {
++            return cached.noise();
+         }
+         final Noise created = NOISE_PARAMETERS.create(new WorldgenRandom(new LegacyRandomSource(seed)));
+-        goldleaf$cachedNoise = created;
+-        goldleaf$cachedNoiseSeed = seed;
++        goldleaf$cachedNoise = new GoldLeafCachedNoise(seed, created);
+         return created;
+     }
+-    // GoldLeaf end - cache immutable seed-only GeodeFeature NormalNoise
++    // GoldLeaf end - cache immutable seed-only GeodeFeature NormalNoise atomically across multi-world threads
+     public static final Codec<Double> CHANCE_RANGE = Codec.doubleRange(0.0, 1.0);
+     public static final MapCodec<GeodeFeature> CODEC = RecordCodecBuilder.mapCodec(
+         i -> i.group(
+diff --git a/net/minecraft/world/level/levelgen/feature/OreFeature.java b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+index 6b0f85e612bc777a4371773155325c990dafb0fc..5b7fdf94e32d21bec018d167613807d60c2d4c32 100644
+--- a/net/minecraft/world/level/levelgen/feature/OreFeature.java
++++ b/net/minecraft/world/level/levelgen/feature/OreFeature.java
+@@ -151,58 +151,53 @@ public class OreFeature extends AbstractOreFeature {
+                         double xd = (x + 0.5 - xx) * invR;
+                         double xdSq = xd * xd;
+                         if (xdSq < 1.0) {
+-                            int xBitBase = x - xStart;
+-                            for (int z = zMin; z <= zMax; z++) {
+-                                double zd = (z + 0.5 - zz) * invR;
+-                                double xzdSq = xdSq + zd * zd;
+-                                if (xzdSq < 1.0) {
+-                                    orePos.set(x, yMin, z);
+-                                    if (!level.ensureCanWrite(orePos)) {
+-                                        continue;
+-                                    }
+-                                    final int xzBitBase = xBitBase + (z - zStart) * zStride;
+-                                    int cachedSecY = Integer.MIN_VALUE;
++                            final int xBitBase = x - xStart;
++                            for (int y = yMin; y <= yMax; y++) {
++                                double yd = (y + 0.5 - yy) * invR;
++                                double xydSq = xdSq + yd * yd;
++                                if (xydSq < 1.0 && !level.isOutsideBuildHeight(y)) {
++                                    final int xyBitBase = xBitBase + (y - yStart) * sizeXZ;
++                                    int cachedSecZ = Integer.MIN_VALUE;
+                                     LevelChunkSection section = null;
+-                                    for (int y = yMin; y <= yMax; y++) {
+-                                        if (level.isOutsideBuildHeight(y)) {
+-                                            continue;
+-                                        }
+-                                        double yd = (y + 0.5 - yy) * invR;
+-                                        if (xzdSq + yd * yd < 1.0) {
+-                                            final int bitSetIndex = xzBitBase + (y - yStart) * sizeXZ;
++                                    for (int z = zMin; z <= zMax; z++) {
++                                        double zd = (z + 0.5 - zz) * invR;
++                                        if (xydSq + zd * zd < 1.0) {
++                                            final int bitSetIndex = xyBitBase + (z - zStart) * zStride;
+                                             if (!tested.get(bitSetIndex)) {
+                                                 tested.set(bitSetIndex);
+                                                 orePos.set(x, y, z);
+-                                                final int secY = y >> 4;
+-                                                if (secY != cachedSecY) {
+-                                                    cachedSecY = secY;
+-                                                    section = sectionGetter.getSection(orePos);
+-                                                }
+-                                                if (section != null && !section.hasOnlyAir()) {
+-                                                    int sectionRelativeX = x & 15;
+-                                                    int sectionRelativeY = y & 15;
+-                                                    int sectionRelativeZ = z & 15;
+-                                                    BlockState blockState = section.getBlockState(sectionRelativeX, sectionRelativeY, sectionRelativeZ);
+-                                                    if (!blockState.isAir()) {
+-                                                        for (int t = 0; t < targetCount; t++) {
+-                                                            BlockReplacement targetState = targets[t];
+-                                                            if (this.canPlaceOreFast(
+-                                                                blockState,
+-                                                                section,
+-                                                                sectionRelativeX,
+-                                                                sectionRelativeY,
+-                                                                sectionRelativeZ,
+-                                                                sectionGetter,
+-                                                                random,
+-                                                                targetState,
+-                                                                orePos,
+-                                                                neighborPos
+-                                                            )) {
+-                                                                section.setBlockState(
+-                                                                    sectionRelativeX, sectionRelativeY, sectionRelativeZ, targetState.state(), false
+-                                                                );
+-                                                                placed++;
+-                                                                break;
++                                                if (level.ensureCanWrite(orePos)) {
++                                                    final int secZ = z >> 4;
++                                                    if (secZ != cachedSecZ) {
++                                                        cachedSecZ = secZ;
++                                                        section = sectionGetter.getSection(orePos);
++                                                    }
++                                                    if (section != null && !section.hasOnlyAir()) {
++                                                        int sectionRelativeX = x & 15;
++                                                        int sectionRelativeY = y & 15;
++                                                        int sectionRelativeZ = z & 15;
++                                                        BlockState blockState = section.getBlockState(sectionRelativeX, sectionRelativeY, sectionRelativeZ);
++                                                        if (!blockState.isAir()) {
++                                                            for (int t = 0; t < targetCount; t++) {
++                                                                BlockReplacement targetState = targets[t];
++                                                                if (this.canPlaceOreFast(
++                                                                    blockState,
++                                                                    section,
++                                                                    sectionRelativeX,
++                                                                    sectionRelativeY,
++                                                                    sectionRelativeZ,
++                                                                    sectionGetter,
++                                                                    random,
++                                                                    targetState,
++                                                                    orePos,
++                                                                    neighborPos
++                                                                )) {
++                                                                    section.setBlockState(
++                                                                        sectionRelativeX, sectionRelativeY, sectionRelativeZ, targetState.state(), false
++                                                                    );
++                                                                    placed++;
++                                                                    break;
++                                                                }
+                                                             }
+                                                         }
+                                                     }

@@ -1,0 +1,1232 @@
+/* Auto-generated seed-independent Vanilla 26.3 kernel (goldleaf-ADR-029). */
+#ifndef GL_VANILLA_ISA_SUFFIX
+#define GL_VANILLA_ISA_SUFFIX _scalar
+#endif
+#define GL_VANILLA_CAT2(a, b) a##b
+#define GL_VANILLA_CAT(a, b) GL_VANILLA_CAT2(a, b)
+#define GL_VANILLA_FN(name) GL_VANILLA_CAT(name, GL_VANILLA_ISA_SUFFIX)
+
+/* Auto-generated C11/SIMD module by CpuSimdCBackendEmitter (goldleaf-ADR-029) */
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+#if defined(_WIN32)
+#define GL_EXPORT __declspec(dllexport)
+#define GL_PURE
+#define GL_NOINLINE static
+#else
+#define GL_EXPORT __attribute__((visibility("default")))
+#define GL_PURE __attribute__((pure))
+#define GL_NOINLINE static __attribute__((noinline))
+#endif
+#if defined(_MSC_VER)
+#define GL_RESTRICT __restrict
+#define GL_ALIGNAS(n) __declspec(align(n))
+#else
+#define GL_RESTRICT __restrict__
+#define GL_ALIGNAS(n) _Alignas(n)
+#endif
+#define GL_INLINE static inline
+
+GL_INLINE int32_t gl_i32_add(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+GL_INLINE int32_t gl_i32_sub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
+GL_INLINE int32_t gl_i32_mul(int32_t a, int32_t b) { return (int32_t)((uint32_t)a * (uint32_t)b); }
+GL_INLINE int32_t gl_i32_neg(int32_t a) { return (int32_t)(0u - (uint32_t)a); }
+GL_INLINE int32_t gl_i32_shl(int32_t a, int32_t b) { return (int32_t)((uint32_t)a << ((uint32_t)b & 31u)); }
+GL_INLINE int32_t gl_i32_shr(int32_t a, int32_t b) { return a >> ((uint32_t)b & 31u); }
+GL_INLINE int32_t gl_i32_ushr(int32_t a, int32_t b) { return (int32_t)((uint32_t)a >> ((uint32_t)b & 31u)); }
+GL_INLINE int64_t gl_i64_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+GL_INLINE int64_t gl_i64_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+GL_INLINE int64_t gl_i64_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+GL_INLINE int64_t gl_i64_neg(int64_t a) { return (int64_t)(0ULL - (uint64_t)a); }
+GL_INLINE int64_t gl_i64_shl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a << ((uint32_t)b & 63u)); }
+GL_INLINE int64_t gl_i64_shr(int64_t a, int64_t b) { return a >> ((uint32_t)b & 63u); }
+GL_INLINE int64_t gl_i64_ushr(int64_t a, int64_t b) { return (int64_t)((uint64_t)a >> ((uint32_t)b & 63u)); }
+GL_INLINE int32_t gl_i32_abs(int32_t a) { return a < 0 ? gl_i32_neg(a) : a; }
+GL_INLINE int64_t gl_i64_abs(int64_t a) { return a < 0 ? gl_i64_neg(a) : a; }
+#if defined(_MSC_VER)
+GL_INLINE int32_t gl_popcount32(uint32_t v) { return (int32_t)__popcnt(v); }
+GL_INLINE int32_t gl_popcount64(int64_t v) { return (int32_t)__popcnt64((uint64_t)v); }
+GL_INLINE int32_t gl_clz64(int64_t v) { unsigned long idx = 0; return _BitScanReverse64(&idx, (uint64_t)v) ? (int32_t)(63u - idx) : 64; }
+GL_INLINE int32_t gl_ctz64(int64_t v) { unsigned long idx = 0; return _BitScanForward64(&idx, (uint64_t)v) ? (int32_t)idx : 64; }
+#else
+GL_INLINE int32_t gl_popcount32(uint32_t v) { return (int32_t)__builtin_popcount(v); }
+GL_INLINE int32_t gl_popcount64(int64_t v) { return (int32_t)__builtin_popcountll((unsigned long long)(uint64_t)v); }
+GL_INLINE int32_t gl_clz64(int64_t v) { uint64_t u = (uint64_t)v; return u == 0ULL ? 64 : (int32_t)__builtin_clzll((unsigned long long)u); }
+GL_INLINE int32_t gl_ctz64(int64_t v) { uint64_t u = (uint64_t)v; return u == 0ULL ? 64 : (int32_t)__builtin_ctzll((unsigned long long)u); }
+#endif
+
+#if defined(__AVX2__)
+#define GL_HAS_VEC8 1
+#include <immintrin.h>
+
+#if defined(__FMA__)
+#define GL_FMADD_PS(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#define GL_FMADD_PD(a, b, c) _mm256_fmadd_pd((a), (b), (c))
+#define GL_FMADD_PD512(a, b, c) _mm512_fmadd_pd((a), (b), (c))
+#else
+#define GL_FMADD_PS(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
+#define GL_FMADD_PD(a, b, c) _mm256_add_pd(_mm256_mul_pd((a), (b)), (c))
+#define GL_FMADD_PD512(a, b, c) _mm512_add_pd(_mm512_mul_pd((a), (b)), (c))
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
+typedef __m512d gl_f64x8;
+
+GL_INLINE gl_f64x8 gl_f64x8_zero(void) { return _mm512_setzero_pd(); }
+GL_INLINE gl_f64x8 gl_f64x8_set1(double v) { return _mm512_set1_pd(v); }
+GL_INLINE gl_f64x8 gl_f64x8_add(gl_f64x8 a, gl_f64x8 b) { return _mm512_add_pd(a, b); }
+GL_INLINE gl_f64x8 gl_f64x8_sub(gl_f64x8 a, gl_f64x8 b) { return _mm512_sub_pd(a, b); }
+GL_INLINE gl_f64x8 gl_f64x8_mul(gl_f64x8 a, gl_f64x8 b) { return _mm512_mul_pd(a, b); }
+GL_INLINE gl_f64x8 gl_f64x8_div(gl_f64x8 a, gl_f64x8 b) { return _mm512_div_pd(a, b); }
+GL_INLINE gl_f64x8 gl_f64x8_neg(gl_f64x8 a) { return _mm512_xor_pd(a, _mm512_set1_pd(-0.0)); }
+GL_INLINE gl_f64x8 gl_f64x8_abs(gl_f64x8 a) { return _mm512_andnot_pd(_mm512_set1_pd(-0.0), a); }
+GL_INLINE gl_f64x8 gl_f64x8_floor(gl_f64x8 a) { return _mm512_roundscale_pd(a, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC); }
+GL_INLINE gl_f64x8 gl_f64x8_ceil(gl_f64x8 a) { return _mm512_roundscale_pd(a, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC); }
+GL_INLINE gl_f64x8 gl_f64x8_round(gl_f64x8 a) { return _mm512_roundscale_pd(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC); }
+GL_INLINE gl_f64x8 gl_f64x8_sqrt(gl_f64x8 a) { return _mm512_sqrt_pd(a); }
+GL_INLINE gl_f64x8 gl_f64x8_min(gl_f64x8 a, gl_f64x8 b) { return _mm512_min_pd(a, b); }
+GL_INLINE gl_f64x8 gl_f64x8_max(gl_f64x8 a, gl_f64x8 b) { return _mm512_max_pd(a, b); }
+GL_INLINE gl_f64x8 gl_f64x8_fmadd(gl_f64x8 a, gl_f64x8 b, gl_f64x8 c) { return GL_FMADD_PD512(a, b, c); }
+GL_INLINE gl_f64x8 gl_f64x8_from_i32x8(__m256i v) { return _mm512_cvtepi32_pd(v); }
+GL_INLINE gl_f64x8 gl_f64x8_from_f32x8(__m256 v) { return _mm512_cvtps_pd(v); }
+GL_INLINE __m256 gl_f64x8_to_f32x8(gl_f64x8 v) { return _mm512_cvtpd_ps(v); }
+GL_INLINE __m256i gl_f64x8_to_i32x8(gl_f64x8 v) { return _mm512_cvttpd_epi32(v); }
+GL_INLINE __m256i gl_f64x8_cmp_eq(gl_f64x8 a, gl_f64x8 b) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(a, b, _CMP_EQ_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_ne(gl_f64x8 a, gl_f64x8 b) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(a, b, _CMP_NEQ_UQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_lt(gl_f64x8 a, gl_f64x8 b) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(a, b, _CMP_LT_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_le(gl_f64x8 a, gl_f64x8 b) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(a, b, _CMP_LE_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_gt(gl_f64x8 a, gl_f64x8 b) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(a, b, _CMP_GT_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_ge(gl_f64x8 a, gl_f64x8 b) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(a, b, _CMP_GE_OQ)); }
+GL_INLINE __m256i gl_f64x8_isnan(gl_f64x8 a) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(a, a, _CMP_UNORD_Q)); }
+GL_INLINE __m256i gl_f64x8_isfinite(gl_f64x8 a) { return _mm256_movm_epi32(_mm512_cmp_pd_mask(_mm512_sub_pd(a, a), _mm512_setzero_pd(), _CMP_EQ_OQ)); }
+GL_INLINE gl_f64x8 gl_f64x8_blendv(gl_f64x8 a, gl_f64x8 b, __m256i m) { return _mm512_mask_blend_pd(_mm256_movepi32_mask(m), a, b); }
+GL_INLINE gl_f64x8 gl_f64x8_gather(const double* base, __m256i idx) { return _mm512_i32gather_pd(idx, base, 8); }
+GL_INLINE gl_f64x8 gl_f64x8_pow(gl_f64x8 base, gl_f64x8 exp) {
+    _Alignas(64) double ba[8], ea[8], oa[8];
+    _mm512_store_pd(ba, base); _mm512_store_pd(ea, exp);
+    for (int i = 0; i < 8; ++i) { oa[i] = pow(ba[i], ea[i]); }
+    return _mm512_load_pd(oa);
+}
+#else
+typedef struct { __m256d lo; __m256d hi; } gl_f64x8;
+
+GL_INLINE gl_f64x8 gl_f64x8_zero(void) { gl_f64x8 r = { _mm256_setzero_pd(), _mm256_setzero_pd() }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_set1(double v) { __m256d s = _mm256_set1_pd(v); gl_f64x8 r = { s, s }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_add(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { _mm256_add_pd(a.lo, b.lo), _mm256_add_pd(a.hi, b.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_sub(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { _mm256_sub_pd(a.lo, b.lo), _mm256_sub_pd(a.hi, b.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_mul(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { _mm256_mul_pd(a.lo, b.lo), _mm256_mul_pd(a.hi, b.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_div(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { _mm256_div_pd(a.lo, b.lo), _mm256_div_pd(a.hi, b.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_neg(gl_f64x8 a) { __m256d s = _mm256_set1_pd(-0.0); gl_f64x8 r = { _mm256_xor_pd(a.lo, s), _mm256_xor_pd(a.hi, s) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_abs(gl_f64x8 a) { __m256d s = _mm256_set1_pd(-0.0); gl_f64x8 r = { _mm256_andnot_pd(s, a.lo), _mm256_andnot_pd(s, a.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_floor(gl_f64x8 a) { gl_f64x8 r = { _mm256_floor_pd(a.lo), _mm256_floor_pd(a.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_ceil(gl_f64x8 a) { gl_f64x8 r = { _mm256_ceil_pd(a.lo), _mm256_ceil_pd(a.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_round(gl_f64x8 a) { gl_f64x8 r = { _mm256_round_pd(a.lo, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _mm256_round_pd(a.hi, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_sqrt(gl_f64x8 a) { gl_f64x8 r = { _mm256_sqrt_pd(a.lo), _mm256_sqrt_pd(a.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_min(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { _mm256_min_pd(a.lo, b.lo), _mm256_min_pd(a.hi, b.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_max(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { _mm256_max_pd(a.lo, b.lo), _mm256_max_pd(a.hi, b.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_fmadd(gl_f64x8 a, gl_f64x8 b, gl_f64x8 c) { gl_f64x8 r = { GL_FMADD_PD(a.lo, b.lo, c.lo), GL_FMADD_PD(a.hi, b.hi, c.hi) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_from_i32x8(__m256i v) { gl_f64x8 r = { _mm256_cvtepi32_pd(_mm256_castsi256_si128(v)), _mm256_cvtepi32_pd(_mm256_extracti128_si256(v, 1)) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_from_f32x8(__m256 v) { gl_f64x8 r = { _mm256_cvtps_pd(_mm256_castps256_ps128(v)), _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)) }; return r; }
+GL_INLINE __m256 gl_f64x8_to_f32x8(gl_f64x8 v) { return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(v.lo)), _mm256_cvtpd_ps(v.hi), 1); }
+GL_INLINE __m256i gl_f64x8_to_i32x8(gl_f64x8 v) { return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_cvttpd_epi32(v.lo)), _mm256_cvttpd_epi32(v.hi), 1); }
+GL_INLINE __m256i gl_pd_masks_to_i32x8(__m256d mlo, __m256d mhi) {
+    __m256 p = _mm256_shuffle_ps(_mm256_castpd_ps(mlo), _mm256_castpd_ps(mhi), _MM_SHUFFLE(2, 0, 2, 0));
+    return _mm256_permute4x64_epi64(_mm256_castps_si256(p), 0xD8);
+}
+GL_INLINE __m256i gl_f64x8_cmp_eq(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(_mm256_cmp_pd(a.lo, b.lo, _CMP_EQ_OQ), _mm256_cmp_pd(a.hi, b.hi, _CMP_EQ_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_ne(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(_mm256_cmp_pd(a.lo, b.lo, _CMP_NEQ_UQ), _mm256_cmp_pd(a.hi, b.hi, _CMP_NEQ_UQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_lt(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(_mm256_cmp_pd(a.lo, b.lo, _CMP_LT_OQ), _mm256_cmp_pd(a.hi, b.hi, _CMP_LT_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_le(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(_mm256_cmp_pd(a.lo, b.lo, _CMP_LE_OQ), _mm256_cmp_pd(a.hi, b.hi, _CMP_LE_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_gt(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(_mm256_cmp_pd(a.lo, b.lo, _CMP_GT_OQ), _mm256_cmp_pd(a.hi, b.hi, _CMP_GT_OQ)); }
+GL_INLINE __m256i gl_f64x8_cmp_ge(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(_mm256_cmp_pd(a.lo, b.lo, _CMP_GE_OQ), _mm256_cmp_pd(a.hi, b.hi, _CMP_GE_OQ)); }
+GL_INLINE __m256i gl_f64x8_isnan(gl_f64x8 a) { return gl_pd_masks_to_i32x8(_mm256_cmp_pd(a.lo, a.lo, _CMP_UNORD_Q), _mm256_cmp_pd(a.hi, a.hi, _CMP_UNORD_Q)); }
+GL_INLINE __m256i gl_f64x8_isfinite(gl_f64x8 a) { __m256d z = _mm256_setzero_pd(); return gl_pd_masks_to_i32x8(_mm256_cmp_pd(_mm256_sub_pd(a.lo, a.lo), z, _CMP_EQ_OQ), _mm256_cmp_pd(_mm256_sub_pd(a.hi, a.hi), z, _CMP_EQ_OQ)); }
+GL_INLINE gl_f64x8 gl_f64x8_blendv(gl_f64x8 a, gl_f64x8 b, __m256i m) {
+    __m256d mlo = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(_mm256_castsi256_si128(m)));
+    __m256d mhi = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(_mm256_extracti128_si256(m, 1)));
+    gl_f64x8 r = { _mm256_blendv_pd(a.lo, b.lo, mlo), _mm256_blendv_pd(a.hi, b.hi, mhi) };
+    return r;
+}
+GL_INLINE gl_f64x8 gl_f64x8_gather(const double* base, __m256i idx) {
+    gl_f64x8 r = { _mm256_i32gather_pd(base, _mm256_castsi256_si128(idx), 8), _mm256_i32gather_pd(base, _mm256_extracti128_si256(idx, 1), 8) };
+    return r;
+}
+GL_INLINE gl_f64x8 gl_f64x8_pow(gl_f64x8 base, gl_f64x8 exp) {
+    _Alignas(32) double ba[8], ea[8], oa[8];
+    _mm256_store_pd(ba, base.lo); _mm256_store_pd(ba + 4, base.hi);
+    _mm256_store_pd(ea, exp.lo); _mm256_store_pd(ea + 4, exp.hi);
+    for (int i = 0; i < 8; ++i) { oa[i] = pow(ba[i], ea[i]); }
+    gl_f64x8 r = { _mm256_load_pd(oa), _mm256_load_pd(oa + 4) };
+    return r;
+}
+#endif
+GL_INLINE __m256 gl_f32x8_neg(__m256 a) { return _mm256_xor_ps(a, _mm256_set1_ps(-0.0f)); }
+GL_INLINE __m256 gl_f32x8_abs(__m256 a) { return _mm256_andnot_ps(_mm256_set1_ps(-0.0f), a); }
+GL_INLINE __m256 gl_f32x8_pow(__m256 base, __m256 exp) {
+    _Alignas(32) float ba[8], ea[8], oa[8];
+    _mm256_store_ps(ba, base); _mm256_store_ps(ea, exp);
+    for (int i = 0; i < 8; ++i) { oa[i] = powf(ba[i], ea[i]); }
+    return _mm256_load_ps(oa);
+}
+GL_INLINE __m256i gl_i32x8_neg(__m256i a) { return _mm256_sub_epi32(_mm256_setzero_si256(), a); }
+GL_INLINE __m256i gl_i32x8_shl(__m256i a, __m256i b) { return _mm256_sllv_epi32(a, _mm256_and_si256(b, _mm256_set1_epi32(31))); }
+GL_INLINE __m256i gl_i32x8_shr(__m256i a, __m256i b) { return _mm256_srav_epi32(a, _mm256_and_si256(b, _mm256_set1_epi32(31))); }
+GL_INLINE __m256i gl_i32x8_ushr(__m256i a, __m256i b) { return _mm256_srlv_epi32(a, _mm256_and_si256(b, _mm256_set1_epi32(31))); }
+GL_INLINE __m256i gl_i32x8_cmp_ne(__m256i a, __m256i b) { return _mm256_xor_si256(_mm256_cmpeq_epi32(a, b), _mm256_set1_epi32(-1)); }
+GL_INLINE __m256i gl_i32x8_cmp_ge(__m256i a, __m256i b) { return _mm256_xor_si256(_mm256_cmpgt_epi32(b, a), _mm256_set1_epi32(-1)); }
+GL_INLINE __m256i gl_i32x8_cmp_le(__m256i a, __m256i b) { return _mm256_xor_si256(_mm256_cmpgt_epi32(a, b), _mm256_set1_epi32(-1)); }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ARM_NEON) || defined(_M_ARM64)) && !defined(GL_FORCE_SCALAR)
+#define GL_HAS_VEC8 1
+#include <arm_neon.h>
+
+typedef struct { int32x4_t lo; int32x4_t hi; } gl_neon_i32x8;
+typedef struct { float32x4_t lo; float32x4_t hi; } gl_neon_f32x8;
+typedef struct { float64x2_t v0; float64x2_t v1; float64x2_t v2; float64x2_t v3; } gl_f64x8;
+#define __m256i gl_neon_i32x8
+#define __m256 gl_neon_f32x8
+#define _MM_FROUND_TO_NEAREST_INT 0
+#define _MM_FROUND_NO_EXC 0
+#define _CMP_EQ_OQ 0
+#define _CMP_NEQ_UQ 1
+#define _CMP_LT_OQ 2
+#define _CMP_LE_OQ 3
+#define _CMP_GT_OQ 4
+#define _CMP_GE_OQ 5
+#define _CMP_UNORD_Q 6
+
+GL_INLINE __m256i _mm256_setzero_si256(void) { int32x4_t z = vdupq_n_s32(0); __m256i r = { z, z }; return r; }
+GL_INLINE __m256i _mm256_set1_epi32(int32_t v) { int32x4_t s = vdupq_n_s32(v); __m256i r = { s, s }; return r; }
+GL_INLINE __m256i _mm256_setr_epi32(int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t a5, int32_t a6, int32_t a7) {
+    int32_t t0[4] = { a0, a1, a2, a3 }; int32_t t1[4] = { a4, a5, a6, a7 };
+    __m256i r = { vld1q_s32(t0), vld1q_s32(t1) }; return r;
+}
+GL_INLINE __m256i _mm256_loadu_si256(const __m256i* p) { const int32_t* q = (const int32_t*)p; __m256i r = { vld1q_s32(q), vld1q_s32(q + 4) }; return r; }
+GL_INLINE __m256i _mm256_add_epi32(__m256i a, __m256i b) { __m256i r = { vaddq_s32(a.lo, b.lo), vaddq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_sub_epi32(__m256i a, __m256i b) { __m256i r = { vsubq_s32(a.lo, b.lo), vsubq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_mullo_epi32(__m256i a, __m256i b) { __m256i r = { vmulq_s32(a.lo, b.lo), vmulq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_abs_epi32(__m256i a) { __m256i r = { vabsq_s32(a.lo), vabsq_s32(a.hi) }; return r; }
+GL_INLINE __m256i _mm256_min_epi32(__m256i a, __m256i b) { __m256i r = { vminq_s32(a.lo, b.lo), vminq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_max_epi32(__m256i a, __m256i b) { __m256i r = { vmaxq_s32(a.lo, b.lo), vmaxq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_and_si256(__m256i a, __m256i b) { __m256i r = { vandq_s32(a.lo, b.lo), vandq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_or_si256(__m256i a, __m256i b) { __m256i r = { vorrq_s32(a.lo, b.lo), vorrq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_xor_si256(__m256i a, __m256i b) { __m256i r = { veorq_s32(a.lo, b.lo), veorq_s32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_cmpeq_epi32(__m256i a, __m256i b) { __m256i r = { vreinterpretq_s32_u32(vceqq_s32(a.lo, b.lo)), vreinterpretq_s32_u32(vceqq_s32(a.hi, b.hi)) }; return r; }
+GL_INLINE __m256i _mm256_cmpgt_epi32(__m256i a, __m256i b) { __m256i r = { vreinterpretq_s32_u32(vcgtq_s32(a.lo, b.lo)), vreinterpretq_s32_u32(vcgtq_s32(a.hi, b.hi)) }; return r; }
+GL_INLINE __m256i _mm256_blendv_epi8(__m256i a, __m256i b, __m256i m) {
+    uint32x4_t mlo = vreinterpretq_u32_s32(vshrq_n_s32(m.lo, 31));
+    uint32x4_t mhi = vreinterpretq_u32_s32(vshrq_n_s32(m.hi, 31));
+    __m256i r = { vbslq_s32(mlo, b.lo, a.lo), vbslq_s32(mhi, b.hi, a.hi) }; return r;
+}
+GL_INLINE __m256i _mm256_i32gather_epi32(const int32_t* base, __m256i idx, int scale) {
+    (void)scale; int32_t ia[8]; vst1q_s32(ia, idx.lo); vst1q_s32(ia + 4, idx.hi);
+    int32_t o0[4] = { base[ia[0]], base[ia[1]], base[ia[2]], base[ia[3]] };
+    int32_t o1[4] = { base[ia[4]], base[ia[5]], base[ia[6]], base[ia[7]] };
+    __m256i r = { vld1q_s32(o0), vld1q_s32(o1) }; return r;
+}
+GL_INLINE __m256 _mm256_setzero_ps(void) { float32x4_t z = vdupq_n_f32(0.0f); __m256 r = { z, z }; return r; }
+GL_INLINE __m256 _mm256_set1_ps(float v) { float32x4_t s = vdupq_n_f32(v); __m256 r = { s, s }; return r; }
+GL_INLINE __m256 _mm256_load_ps(const float* p) { __m256 r = { vld1q_f32(p), vld1q_f32(p + 4) }; return r; }
+GL_INLINE void _mm256_store_ps(float* p, __m256 v) { vst1q_f32(p, v.lo); vst1q_f32(p + 4, v.hi); }
+GL_INLINE void _mm256_storeu_ps(float* p, __m256 v) { vst1q_f32(p, v.lo); vst1q_f32(p + 4, v.hi); }
+GL_INLINE __m256 _mm256_add_ps(__m256 a, __m256 b) { __m256 r = { vaddq_f32(a.lo, b.lo), vaddq_f32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256 _mm256_sub_ps(__m256 a, __m256 b) { __m256 r = { vsubq_f32(a.lo, b.lo), vsubq_f32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256 _mm256_mul_ps(__m256 a, __m256 b) { __m256 r = { vmulq_f32(a.lo, b.lo), vmulq_f32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256 _mm256_div_ps(__m256 a, __m256 b) { __m256 r = { vdivq_f32(a.lo, b.lo), vdivq_f32(a.hi, b.hi) }; return r; }
+#define GL_FMADD_PS(a, b, c) _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))
+GL_INLINE __m256 _mm256_floor_ps(__m256 a) { __m256 r = { vrndmq_f32(a.lo), vrndmq_f32(a.hi) }; return r; }
+GL_INLINE __m256 _mm256_ceil_ps(__m256 a) { __m256 r = { vrndpq_f32(a.lo), vrndpq_f32(a.hi) }; return r; }
+GL_INLINE __m256 _mm256_round_ps(__m256 a, int mode) { (void)mode; __m256 r = { vrndnq_f32(a.lo), vrndnq_f32(a.hi) }; return r; }
+GL_INLINE __m256 _mm256_sqrt_ps(__m256 a) { __m256 r = { vsqrtq_f32(a.lo), vsqrtq_f32(a.hi) }; return r; }
+GL_INLINE __m256 _mm256_min_ps(__m256 a, __m256 b) { __m256 r = { vminq_f32(a.lo, b.lo), vminq_f32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256 _mm256_max_ps(__m256 a, __m256 b) { __m256 r = { vmaxq_f32(a.lo, b.lo), vmaxq_f32(a.hi, b.hi) }; return r; }
+GL_INLINE __m256i _mm256_castps_si256(__m256 a) { __m256i r = { vreinterpretq_s32_f32(a.lo), vreinterpretq_s32_f32(a.hi) }; return r; }
+GL_INLINE __m256 _mm256_castsi256_ps(__m256i a) { __m256 r = { vreinterpretq_f32_s32(a.lo), vreinterpretq_f32_s32(a.hi) }; return r; }
+GL_INLINE __m256 _mm256_cvtepi32_ps(__m256i a) { __m256 r = { vcvtq_f32_s32(a.lo), vcvtq_f32_s32(a.hi) }; return r; }
+GL_INLINE __m256i _mm256_cvttps_epi32(__m256 a) { __m256i r = { vcvtq_s32_f32(a.lo), vcvtq_s32_f32(a.hi) }; return r; }
+GL_INLINE __m256 _mm256_blendv_ps(__m256 a, __m256 b, __m256 m) {
+    uint32x4_t mlo = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(m.lo), 31));
+    uint32x4_t mhi = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(m.hi), 31));
+    __m256 r = { vbslq_f32(mlo, b.lo, a.lo), vbslq_f32(mhi, b.hi, a.hi) }; return r;
+}
+GL_INLINE __m256 _mm256_cmp_ps(__m256 a, __m256 b, int pred) {
+    uint32x4_t mlo, mhi;
+    if (pred == _CMP_EQ_OQ) { mlo = vceqq_f32(a.lo, b.lo); mhi = vceqq_f32(a.hi, b.hi); }
+    else if (pred == _CMP_NEQ_UQ) { mlo = vmvnq_u32(vceqq_f32(a.lo, b.lo)); mhi = vmvnq_u32(vceqq_f32(a.hi, b.hi)); }
+    else if (pred == _CMP_LT_OQ) { mlo = vcltq_f32(a.lo, b.lo); mhi = vcltq_f32(a.hi, b.hi); }
+    else if (pred == _CMP_LE_OQ) { mlo = vcleq_f32(a.lo, b.lo); mhi = vcleq_f32(a.hi, b.hi); }
+    else if (pred == _CMP_GT_OQ) { mlo = vcgtq_f32(a.lo, b.lo); mhi = vcgtq_f32(a.hi, b.hi); }
+    else if (pred == _CMP_GE_OQ) { mlo = vcgeq_f32(a.lo, b.lo); mhi = vcgeq_f32(a.hi, b.hi); }
+    else { mlo = vmvnq_u32(vandq_u32(vceqq_f32(a.lo, a.lo), vceqq_f32(b.lo, b.lo))); mhi = vmvnq_u32(vandq_u32(vceqq_f32(a.hi, a.hi), vceqq_f32(b.hi, b.hi))); }
+    __m256 r = { vreinterpretq_f32_u32(mlo), vreinterpretq_f32_u32(mhi) }; return r;
+}
+GL_INLINE int _mm256_movemask_ps(__m256 v) {
+    static const uint32_t w_arr[4] = { 1u, 2u, 4u, 8u };
+    const uint32x4_t w = vld1q_u32(w_arr);
+    const uint32x4_t mlo = vandq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(v.lo), 31)), w);
+    const uint32x4_t mhi = vandq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(v.hi), 31)), w);
+    return (int)(vaddvq_u32(mlo) | (vaddvq_u32(mhi) << 4));
+}
+GL_INLINE __m256 _mm256_i32gather_ps(const float* base, __m256i idx, int scale) {
+    (void)scale; int32_t ia[8]; vst1q_s32(ia, idx.lo); vst1q_s32(ia + 4, idx.hi);
+    float o0[4] = { base[ia[0]], base[ia[1]], base[ia[2]], base[ia[3]] };
+    float o1[4] = { base[ia[4]], base[ia[5]], base[ia[6]], base[ia[7]] };
+    __m256 r = { vld1q_f32(o0), vld1q_f32(o1) }; return r;
+}
+GL_INLINE gl_f64x8 gl_f64x8_zero(void) { float64x2_t z = vdupq_n_f64(0.0); gl_f64x8 r = { z, z, z, z }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_set1(double v) { float64x2_t s = vdupq_n_f64(v); gl_f64x8 r = { s, s, s, s }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_add(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { vaddq_f64(a.v0, b.v0), vaddq_f64(a.v1, b.v1), vaddq_f64(a.v2, b.v2), vaddq_f64(a.v3, b.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_sub(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { vsubq_f64(a.v0, b.v0), vsubq_f64(a.v1, b.v1), vsubq_f64(a.v2, b.v2), vsubq_f64(a.v3, b.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_mul(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { vmulq_f64(a.v0, b.v0), vmulq_f64(a.v1, b.v1), vmulq_f64(a.v2, b.v2), vmulq_f64(a.v3, b.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_div(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { vdivq_f64(a.v0, b.v0), vdivq_f64(a.v1, b.v1), vdivq_f64(a.v2, b.v2), vdivq_f64(a.v3, b.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_neg(gl_f64x8 a) { gl_f64x8 r = { vnegq_f64(a.v0), vnegq_f64(a.v1), vnegq_f64(a.v2), vnegq_f64(a.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_abs(gl_f64x8 a) { gl_f64x8 r = { vabsq_f64(a.v0), vabsq_f64(a.v1), vabsq_f64(a.v2), vabsq_f64(a.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_floor(gl_f64x8 a) { gl_f64x8 r = { vrndmq_f64(a.v0), vrndmq_f64(a.v1), vrndmq_f64(a.v2), vrndmq_f64(a.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_ceil(gl_f64x8 a) { gl_f64x8 r = { vrndpq_f64(a.v0), vrndpq_f64(a.v1), vrndpq_f64(a.v2), vrndpq_f64(a.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_round(gl_f64x8 a) { gl_f64x8 r = { vrndnq_f64(a.v0), vrndnq_f64(a.v1), vrndnq_f64(a.v2), vrndnq_f64(a.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_sqrt(gl_f64x8 a) { gl_f64x8 r = { vsqrtq_f64(a.v0), vsqrtq_f64(a.v1), vsqrtq_f64(a.v2), vsqrtq_f64(a.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_min(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { vminq_f64(a.v0, b.v0), vminq_f64(a.v1, b.v1), vminq_f64(a.v2, b.v2), vminq_f64(a.v3, b.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_max(gl_f64x8 a, gl_f64x8 b) { gl_f64x8 r = { vmaxq_f64(a.v0, b.v0), vmaxq_f64(a.v1, b.v1), vmaxq_f64(a.v2, b.v2), vmaxq_f64(a.v3, b.v3) }; return r; }
+GL_INLINE gl_f64x8 gl_f64x8_fmadd(gl_f64x8 a, gl_f64x8 b, gl_f64x8 c) { return gl_f64x8_add(gl_f64x8_mul(a, b), c); }
+GL_INLINE gl_f64x8 gl_f64x8_from_i32x8(__m256i v) {
+    gl_f64x8 r = { vcvtq_f64_s64(vmovl_s32(vget_low_s32(v.lo))), vcvtq_f64_s64(vmovl_s32(vget_high_s32(v.lo))),
+                   vcvtq_f64_s64(vmovl_s32(vget_low_s32(v.hi))), vcvtq_f64_s64(vmovl_s32(vget_high_s32(v.hi))) }; return r;
+}
+GL_INLINE gl_f64x8 gl_f64x8_from_f32x8(__m256 v) {
+    gl_f64x8 r = { vcvt_f64_f32(vget_low_f32(v.lo)), vcvt_f64_f32(vget_high_f32(v.lo)),
+                   vcvt_f64_f32(vget_low_f32(v.hi)), vcvt_f64_f32(vget_high_f32(v.hi)) }; return r;
+}
+GL_INLINE __m256 gl_f64x8_to_f32x8(gl_f64x8 v) {
+    __m256 r = { vcombine_f32(vcvt_f32_f64(v.v0), vcvt_f32_f64(v.v1)), vcombine_f32(vcvt_f32_f64(v.v2), vcvt_f32_f64(v.v3)) }; return r;
+}
+GL_INLINE __m256i gl_f64x8_to_i32x8(gl_f64x8 v) {
+    __m256i r = { vcombine_s32(vqmovn_s64(vcvtq_s64_f64(v.v0)), vqmovn_s64(vcvtq_s64_f64(v.v1))),
+                  vcombine_s32(vqmovn_s64(vcvtq_s64_f64(v.v2)), vqmovn_s64(vcvtq_s64_f64(v.v3))) }; return r;
+}
+GL_INLINE __m256i gl_pd_masks_to_i32x8(uint64x2_t m0, uint64x2_t m1, uint64x2_t m2, uint64x2_t m3) {
+    __m256i r = { vcombine_s32(vreinterpret_s32_u32(vmovn_u64(m0)), vreinterpret_s32_u32(vmovn_u64(m1))),
+                  vcombine_s32(vreinterpret_s32_u32(vmovn_u64(m2)), vreinterpret_s32_u32(vmovn_u64(m3))) }; return r;
+}
+GL_INLINE __m256i gl_f64x8_cmp_eq(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(vceqq_f64(a.v0, b.v0), vceqq_f64(a.v1, b.v1), vceqq_f64(a.v2, b.v2), vceqq_f64(a.v3, b.v3)); }
+GL_INLINE __m256i gl_f64x8_cmp_ne(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a.v0, b.v0)))), vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a.v1, b.v1)))), vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a.v2, b.v2)))), vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a.v3, b.v3))))); }
+GL_INLINE __m256i gl_f64x8_cmp_lt(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(vcltq_f64(a.v0, b.v0), vcltq_f64(a.v1, b.v1), vcltq_f64(a.v2, b.v2), vcltq_f64(a.v3, b.v3)); }
+GL_INLINE __m256i gl_f64x8_cmp_le(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(vcleq_f64(a.v0, b.v0), vcleq_f64(a.v1, b.v1), vcleq_f64(a.v2, b.v2), vcleq_f64(a.v3, b.v3)); }
+GL_INLINE __m256i gl_f64x8_cmp_gt(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(vcgtq_f64(a.v0, b.v0), vcgtq_f64(a.v1, b.v1), vcgtq_f64(a.v2, b.v2), vcgtq_f64(a.v3, b.v3)); }
+GL_INLINE __m256i gl_f64x8_cmp_ge(gl_f64x8 a, gl_f64x8 b) { return gl_pd_masks_to_i32x8(vcgeq_f64(a.v0, b.v0), vcgeq_f64(a.v1, b.v1), vcgeq_f64(a.v2, b.v2), vcgeq_f64(a.v3, b.v3)); }
+GL_INLINE __m256i gl_f64x8_isnan(gl_f64x8 a) { return gl_f64x8_cmp_ne(a, a); }
+GL_INLINE __m256i gl_f64x8_isfinite(gl_f64x8 a) { gl_f64x8 z = gl_f64x8_zero(); return gl_f64x8_cmp_eq(gl_f64x8_sub(a, a), z); }
+GL_INLINE gl_f64x8 gl_f64x8_blendv(gl_f64x8 a, gl_f64x8 b, __m256i m) {
+    int32x4_t slo = vshrq_n_s32(m.lo, 31); int32x4_t shi = vshrq_n_s32(m.hi, 31);
+    uint64x2_t m0 = vreinterpretq_u64_s64(vmovl_s32(vget_low_s32(slo)));
+    uint64x2_t m1 = vreinterpretq_u64_s64(vmovl_s32(vget_high_s32(slo)));
+    uint64x2_t m2 = vreinterpretq_u64_s64(vmovl_s32(vget_low_s32(shi)));
+    uint64x2_t m3 = vreinterpretq_u64_s64(vmovl_s32(vget_high_s32(shi)));
+    gl_f64x8 r = { vbslq_f64(m0, b.v0, a.v0), vbslq_f64(m1, b.v1, a.v1), vbslq_f64(m2, b.v2, a.v2), vbslq_f64(m3, b.v3, a.v3) }; return r;
+}
+GL_INLINE gl_f64x8 gl_f64x8_gather(const double* base, __m256i idx) {
+    int32_t ia[8]; vst1q_s32(ia, idx.lo); vst1q_s32(ia + 4, idx.hi);
+    double d0[2] = { base[ia[0]], base[ia[1]] }; double d1[2] = { base[ia[2]], base[ia[3]] };
+    double d2[2] = { base[ia[4]], base[ia[5]] }; double d3[2] = { base[ia[6]], base[ia[7]] };
+    gl_f64x8 r = { vld1q_f64(d0), vld1q_f64(d1), vld1q_f64(d2), vld1q_f64(d3) }; return r;
+}
+GL_INLINE gl_f64x8 gl_f64x8_pow(gl_f64x8 base, gl_f64x8 exp) {
+    double ba[8], ea[8], oa[8];
+    vst1q_f64(ba, base.v0); vst1q_f64(ba + 2, base.v1); vst1q_f64(ba + 4, base.v2); vst1q_f64(ba + 6, base.v3);
+    vst1q_f64(ea, exp.v0); vst1q_f64(ea + 2, exp.v1); vst1q_f64(ea + 4, exp.v2); vst1q_f64(ea + 6, exp.v3);
+    for (int i = 0; i < 8; ++i) { oa[i] = pow(ba[i], ea[i]); }
+    gl_f64x8 r = { vld1q_f64(oa), vld1q_f64(oa + 2), vld1q_f64(oa + 4), vld1q_f64(oa + 6) }; return r;
+}
+GL_INLINE __m256 gl_f32x8_neg(__m256 a) { __m256 r = { vnegq_f32(a.lo), vnegq_f32(a.hi) }; return r; }
+GL_INLINE __m256 gl_f32x8_abs(__m256 a) { __m256 r = { vabsq_f32(a.lo), vabsq_f32(a.hi) }; return r; }
+GL_INLINE __m256 gl_f32x8_pow(__m256 base, __m256 exp) {
+    float ba[8], ea[8], oa[8];
+    vst1q_f32(ba, base.lo); vst1q_f32(ba + 4, base.hi);
+    vst1q_f32(ea, exp.lo); vst1q_f32(ea + 4, exp.hi);
+    for (int i = 0; i < 8; ++i) { oa[i] = powf(ba[i], ea[i]); }
+    __m256 r = { vld1q_f32(oa), vld1q_f32(oa + 4) }; return r;
+}
+GL_INLINE __m256i gl_i32x8_neg(__m256i a) { __m256i r = { vnegq_s32(a.lo), vnegq_s32(a.hi) }; return r; }
+GL_INLINE __m256i gl_i32x8_shl(__m256i a, __m256i b) {
+    int32x4_t m = vdupq_n_s32(31);
+    __m256i r = { vshlq_s32(a.lo, vandq_s32(b.lo, m)), vshlq_s32(a.hi, vandq_s32(b.hi, m)) }; return r;
+}
+GL_INLINE __m256i gl_i32x8_shr(__m256i a, __m256i b) {
+    int32x4_t m = vdupq_n_s32(31);
+    __m256i r = { vshlq_s32(a.lo, vnegq_s32(vandq_s32(b.lo, m))), vshlq_s32(a.hi, vnegq_s32(vandq_s32(b.hi, m))) }; return r;
+}
+GL_INLINE __m256i gl_i32x8_ushr(__m256i a, __m256i b) {
+    int32x4_t m = vdupq_n_s32(31);
+    __m256i r = { vreinterpretq_s32_u32(vshlq_u32(vreinterpretq_u32_s32(a.lo), vnegq_s32(vandq_s32(b.lo, m)))),
+                  vreinterpretq_s32_u32(vshlq_u32(vreinterpretq_u32_s32(a.hi), vnegq_s32(vandq_s32(b.hi, m)))) }; return r;
+}
+GL_INLINE __m256i gl_i32x8_cmp_ne(__m256i a, __m256i b) { __m256i r = { vreinterpretq_s32_u32(vmvnq_u32(vceqq_s32(a.lo, b.lo))), vreinterpretq_s32_u32(vmvnq_u32(vceqq_s32(a.hi, b.hi))) }; return r; }
+GL_INLINE __m256i gl_i32x8_cmp_ge(__m256i a, __m256i b) { __m256i r = { vreinterpretq_s32_u32(vcgeq_s32(a.lo, b.lo)), vreinterpretq_s32_u32(vcgeq_s32(a.hi, b.hi)) }; return r; }
+GL_INLINE __m256i gl_i32x8_cmp_le(__m256i a, __m256i b) { __m256i r = { vreinterpretq_s32_u32(vcleq_s32(a.lo, b.lo)), vreinterpretq_s32_u32(vcleq_s32(a.hi, b.hi)) }; return r; }
+#endif
+
+GL_NOINLINE GL_PURE float gl_perlin_3d(int32_t permOff, double x, double y, double z, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins);
+GL_NOINLINE GL_PURE float eval_root_0(int32_t bx, int32_t by, int32_t bz, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins);
+
+GL_NOINLINE GL_PURE float gl_perlin_3d(int32_t permOff, double x, double y, double z, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins) {
+    (void)permOff;
+    (void)x;
+    (void)y;
+    (void)z;
+    (void)gl_perlin_padj_all; (void)gl_perlin_origins;
+    double fxD = 0.0;
+    double fyD = 0.0;
+    double fzD = 0.0;
+    int32_t fx = 0;
+    int32_t fy = 0;
+    int32_t fz = 0;
+    float rx = 0.0f;
+    float ry = 0.0f;
+    float rz = 0.0f;
+    int32_t x0 = 0;
+    int32_t x1 = 0;
+    int32_t xy00 = 0;
+    int32_t xy01 = 0;
+    int32_t z000 = 0;
+    int32_t z001 = 0;
+    float rx1 = 0.0f;
+    float ry1 = 0.0f;
+    float rz1 = 0.0f;
+    float d000 = 0.0f;
+    float d001 = 0.0f;
+    float d010 = 0.0f;
+    float d011 = 0.0f;
+    int32_t xy10 = 0;
+    int32_t xy11 = 0;
+    int32_t z100 = 0;
+    int32_t z101 = 0;
+    float d100 = 0.0f;
+    float d101 = 0.0f;
+    float d110 = 0.0f;
+    float d111 = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    float w = 0.0f;
+    float x00 = 0.0f;
+    float x10 = 0.0f;
+    float x01 = 0.0f;
+    float x11 = 0.0f;
+    float y0 = 0.0f;
+    float y1 = 0.0f;
+    fxD = 0.0;
+    fyD = 0.0;
+    fzD = 0.0;
+    fx = 0;
+    fy = 0;
+    fz = 0;
+    rx = 0.00000000f;
+    ry = 0.00000000f;
+    rz = 0.00000000f;
+    x0 = 0;
+    x1 = 0;
+    xy00 = 0;
+    xy01 = 0;
+    z000 = 0;
+    z001 = 0;
+    rx1 = 0.00000000f;
+    ry1 = 0.00000000f;
+    rz1 = 0.00000000f;
+    d000 = 0.00000000f;
+    d001 = 0.00000000f;
+    d010 = 0.00000000f;
+    d011 = 0.00000000f;
+    xy10 = 0;
+    xy11 = 0;
+    z100 = 0;
+    z101 = 0;
+    d100 = 0.00000000f;
+    d101 = 0.00000000f;
+    d110 = 0.00000000f;
+    d111 = 0.00000000f;
+    u = 0.00000000f;
+    v = 0.00000000f;
+    w = 0.00000000f;
+    x00 = 0.00000000f;
+    x10 = 0.00000000f;
+    x01 = 0.00000000f;
+    x11 = 0.00000000f;
+    y0 = 0.00000000f;
+    y1 = 0.00000000f;
+    fxD = floor(x);
+    fyD = floor(y);
+    fzD = floor(z);
+    fx = ((int32_t)(fxD));
+    fy = ((int32_t)(fyD));
+    fz = ((int32_t)(fzD));
+    rx = ((float)((x - fxD)));
+    ry = ((float)((y - fyD)));
+    rz = ((float)((z - fzD)));
+    x0 = gl_perlin_padj_all[(size_t)(gl_i32_add(permOff, (fx & 255)))];
+    x1 = gl_i32_ushr((int32_t)(x0), (int32_t)(8));
+    xy00 = gl_perlin_padj_all[(size_t)(gl_i32_add(permOff, (gl_i32_add(x0, fy) & 255)))];
+    xy01 = gl_i32_ushr((int32_t)(xy00), (int32_t)(8));
+    z000 = gl_perlin_padj_all[(size_t)(gl_i32_add(permOff, (gl_i32_add(xy00, fz) & 255)))];
+    z001 = gl_perlin_padj_all[(size_t)(gl_i32_add(permOff, (gl_i32_add(xy01, fz) & 255)))];
+    rx1 = (rx - 1.00000000f);
+    ry1 = (ry - 1.00000000f);
+    rz1 = (rz - 1.00000000f);
+    d000 = ((((z000 & 15) < 8)) ? (((((z000 & 15) < 4)) ? ((((((z000 & 15) & 2) == 0)) ? ((((((z000 & 15) & 1) == 0)) ? ((rx + ry)) : ((ry - rx)))) : ((((((z000 & 15) & 1) == 0)) ? ((rx - ry)) : (((-rx) - ry)))))) : ((((((z000 & 15) & 2) == 0)) ? ((((((z000 & 15) & 1) == 0)) ? ((rx + rz)) : ((rz - rx)))) : ((((((z000 & 15) & 1) == 0)) ? ((rx - rz)) : (((-rx) - rz)))))))) : (((((z000 & 15) < 12)) ? ((((((z000 & 15) & 2) == 0)) ? ((((((z000 & 15) & 1) == 0)) ? ((ry + rz)) : ((rz - ry)))) : ((((((z000 & 15) & 1) == 0)) ? ((ry - rz)) : (((-ry) - rz)))))) : ((((((z000 & 15) & 2) == 0)) ? ((((((z000 & 15) & 1) == 0)) ? ((rx + ry)) : ((rz - ry)))) : ((((((z000 & 15) & 1) == 0)) ? ((ry - rx)) : (((-ry) - rz)))))))));
+    d001 = ((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) < 8)) ? (((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) < 4)) ? ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx + ry)) : ((ry - rx)))) : ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx - ry)) : (((-rx) - ry)))))) : ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx + rz1)) : ((rz1 - rx)))) : ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx - rz1)) : (((-rx) - rz1)))))))) : (((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) < 12)) ? ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry + rz1)) : ((rz1 - ry)))) : ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry - rz1)) : (((-ry) - rz1)))))) : ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx + ry)) : ((rz1 - ry)))) : ((((((gl_i32_ushr((int32_t)(z000), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry - rx)) : (((-ry) - rz1)))))))));
+    d010 = ((((z001 & 15) < 8)) ? (((((z001 & 15) < 4)) ? ((((((z001 & 15) & 2) == 0)) ? ((((((z001 & 15) & 1) == 0)) ? ((rx + ry1)) : ((ry1 - rx)))) : ((((((z001 & 15) & 1) == 0)) ? ((rx - ry1)) : (((-rx) - ry1)))))) : ((((((z001 & 15) & 2) == 0)) ? ((((((z001 & 15) & 1) == 0)) ? ((rx + rz)) : ((rz - rx)))) : ((((((z001 & 15) & 1) == 0)) ? ((rx - rz)) : (((-rx) - rz)))))))) : (((((z001 & 15) < 12)) ? ((((((z001 & 15) & 2) == 0)) ? ((((((z001 & 15) & 1) == 0)) ? ((ry1 + rz)) : ((rz - ry1)))) : ((((((z001 & 15) & 1) == 0)) ? ((ry1 - rz)) : (((-ry1) - rz)))))) : ((((((z001 & 15) & 2) == 0)) ? ((((((z001 & 15) & 1) == 0)) ? ((rx + ry1)) : ((rz - ry1)))) : ((((((z001 & 15) & 1) == 0)) ? ((ry1 - rx)) : (((-ry1) - rz)))))))));
+    d011 = ((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) < 8)) ? (((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) < 4)) ? ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx + ry1)) : ((ry1 - rx)))) : ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx - ry1)) : (((-rx) - ry1)))))) : ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx + rz1)) : ((rz1 - rx)))) : ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx - rz1)) : (((-rx) - rz1)))))))) : (((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) < 12)) ? ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry1 + rz1)) : ((rz1 - ry1)))) : ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry1 - rz1)) : (((-ry1) - rz1)))))) : ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx + ry1)) : ((rz1 - ry1)))) : ((((((gl_i32_ushr((int32_t)(z001), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry1 - rx)) : (((-ry1) - rz1)))))))));
+    xy10 = gl_perlin_padj_all[(size_t)(gl_i32_add(permOff, (gl_i32_add(x1, fy) & 255)))];
+    xy11 = gl_i32_ushr((int32_t)(xy10), (int32_t)(8));
+    z100 = gl_perlin_padj_all[(size_t)(gl_i32_add(permOff, (gl_i32_add(xy10, fz) & 255)))];
+    z101 = gl_perlin_padj_all[(size_t)(gl_i32_add(permOff, (gl_i32_add(xy11, fz) & 255)))];
+    d100 = ((((z100 & 15) < 8)) ? (((((z100 & 15) < 4)) ? ((((((z100 & 15) & 2) == 0)) ? ((((((z100 & 15) & 1) == 0)) ? ((rx1 + ry)) : ((ry - rx1)))) : ((((((z100 & 15) & 1) == 0)) ? ((rx1 - ry)) : (((-rx1) - ry)))))) : ((((((z100 & 15) & 2) == 0)) ? ((((((z100 & 15) & 1) == 0)) ? ((rx1 + rz)) : ((rz - rx1)))) : ((((((z100 & 15) & 1) == 0)) ? ((rx1 - rz)) : (((-rx1) - rz)))))))) : (((((z100 & 15) < 12)) ? ((((((z100 & 15) & 2) == 0)) ? ((((((z100 & 15) & 1) == 0)) ? ((ry + rz)) : ((rz - ry)))) : ((((((z100 & 15) & 1) == 0)) ? ((ry - rz)) : (((-ry) - rz)))))) : ((((((z100 & 15) & 2) == 0)) ? ((((((z100 & 15) & 1) == 0)) ? ((rx1 + ry)) : ((rz - ry)))) : ((((((z100 & 15) & 1) == 0)) ? ((ry - rx1)) : (((-ry) - rz)))))))));
+    d101 = ((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) < 8)) ? (((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) < 4)) ? ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 + ry)) : ((ry - rx1)))) : ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 - ry)) : (((-rx1) - ry)))))) : ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 + rz1)) : ((rz1 - rx1)))) : ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 - rz1)) : (((-rx1) - rz1)))))))) : (((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) < 12)) ? ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry + rz1)) : ((rz1 - ry)))) : ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry - rz1)) : (((-ry) - rz1)))))) : ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 + ry)) : ((rz1 - ry)))) : ((((((gl_i32_ushr((int32_t)(z100), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry - rx1)) : (((-ry) - rz1)))))))));
+    d110 = ((((z101 & 15) < 8)) ? (((((z101 & 15) < 4)) ? ((((((z101 & 15) & 2) == 0)) ? ((((((z101 & 15) & 1) == 0)) ? ((rx1 + ry1)) : ((ry1 - rx1)))) : ((((((z101 & 15) & 1) == 0)) ? ((rx1 - ry1)) : (((-rx1) - ry1)))))) : ((((((z101 & 15) & 2) == 0)) ? ((((((z101 & 15) & 1) == 0)) ? ((rx1 + rz)) : ((rz - rx1)))) : ((((((z101 & 15) & 1) == 0)) ? ((rx1 - rz)) : (((-rx1) - rz)))))))) : (((((z101 & 15) < 12)) ? ((((((z101 & 15) & 2) == 0)) ? ((((((z101 & 15) & 1) == 0)) ? ((ry1 + rz)) : ((rz - ry1)))) : ((((((z101 & 15) & 1) == 0)) ? ((ry1 - rz)) : (((-ry1) - rz)))))) : ((((((z101 & 15) & 2) == 0)) ? ((((((z101 & 15) & 1) == 0)) ? ((rx1 + ry1)) : ((rz - ry1)))) : ((((((z101 & 15) & 1) == 0)) ? ((ry1 - rx1)) : (((-ry1) - rz)))))))));
+    d111 = ((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) < 8)) ? (((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) < 4)) ? ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 + ry1)) : ((ry1 - rx1)))) : ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 - ry1)) : (((-rx1) - ry1)))))) : ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 + rz1)) : ((rz1 - rx1)))) : ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 - rz1)) : (((-rx1) - rz1)))))))) : (((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) < 12)) ? ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry1 + rz1)) : ((rz1 - ry1)))) : ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry1 - rz1)) : (((-ry1) - rz1)))))) : ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 2) == 0)) ? ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((rx1 + ry1)) : ((rz1 - ry1)))) : ((((((gl_i32_ushr((int32_t)(z101), (int32_t)(8)) & 15) & 1) == 0)) ? ((ry1 - rx1)) : (((-ry1) - rz1)))))))));
+    u = (((rx * rx) * rx) * ((rx * ((rx * 6.00000000f) - 15.0000000f)) + 10.0000000f));
+    v = (((ry * ry) * ry) * ((ry * ((ry * 6.00000000f) - 15.0000000f)) + 10.0000000f));
+    w = (((rz * rz) * rz) * ((rz * ((rz * 6.00000000f) - 15.0000000f)) + 10.0000000f));
+    x00 = (d000 + (u * (d100 - d000)));
+    x10 = (d010 + (u * (d110 - d010)));
+    x01 = (d001 + (u * (d101 - d001)));
+    x11 = (d011 + (u * (d111 - d011)));
+    y0 = (x00 + (v * (x10 - x00)));
+    y1 = (x01 + (v * (x11 - x01)));
+    return (y0 + (w * (y1 - y0)));
+}
+
+GL_NOINLINE GL_PURE float eval_root_0(int32_t bx, int32_t by, int32_t bz, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins) {
+    (void)bx;
+    (void)by;
+    (void)bz;
+    (void)gl_perlin_padj_all; (void)gl_perlin_origins;
+    double nx_0 = 0.0;
+    double ny_1 = 0.0;
+    double nz_2 = 0.0;
+    double wc_3 = 0.0;
+    double wc_4 = 0.0;
+    double wc_5 = 0.0;
+    double wc_6 = 0.0;
+    double wc_7 = 0.0;
+    double wc_8 = 0.0;
+    double wc_9 = 0.0;
+    double wc_10 = 0.0;
+    double wc_11 = 0.0;
+    double wc_12 = 0.0;
+    double wc_13 = 0.0;
+    double wc_14 = 0.0;
+    double wc_15 = 0.0;
+    double wc_16 = 0.0;
+    double wc_17 = 0.0;
+    double wc_18 = 0.0;
+    double wc_19 = 0.0;
+    double wc_20 = 0.0;
+    float n_21 = 0.0f;
+    float cse_1 = 0.0f;
+    float cse_2 = 0.0f;
+    float cse_3 = 0.0f;
+    float cse_4 = 0.0f;
+    float cse_5 = 0.0f;
+    float cse_6 = 0.0f;
+    nx_0 = 0.0;
+    ny_1 = 0.0;
+    nz_2 = 0.0;
+    wc_3 = 0.0;
+    wc_4 = 0.0;
+    wc_5 = 0.0;
+    wc_6 = 0.0;
+    wc_7 = 0.0;
+    wc_8 = 0.0;
+    wc_9 = 0.0;
+    wc_10 = 0.0;
+    wc_11 = 0.0;
+    wc_12 = 0.0;
+    wc_13 = 0.0;
+    wc_14 = 0.0;
+    wc_15 = 0.0;
+    wc_16 = 0.0;
+    wc_17 = 0.0;
+    wc_18 = 0.0;
+    wc_19 = 0.0;
+    wc_20 = 0.0;
+    n_21 = 0.00000000f;
+    cse_1 = 0.00000000f;
+    cse_2 = 0.00000000f;
+    cse_3 = 0.00000000f;
+    cse_4 = 0.00000000f;
+    cse_5 = 0.00000000f;
+    cse_6 = 0.00000000f;
+    nx_0 = ((double)(bx));
+    ny_1 = ((double)(by));
+    nz_2 = ((double)(bz));
+    wc_3 = (nx_0 * 0.015625);
+    wc_4 = (ny_1 * 0.015625);
+    wc_5 = (nz_2 * 0.015625);
+    wc_6 = (nx_0 * 0.015908232628398793);
+    wc_7 = (ny_1 * 0.015908232628398793);
+    wc_8 = (nz_2 * 0.015908232628398793);
+    wc_9 = (nx_0 * 0.03125);
+    wc_10 = (ny_1 * 0.03125);
+    wc_11 = (nz_2 * 0.03125);
+    wc_12 = (nx_0 * 0.031816465256797585);
+    wc_13 = (ny_1 * 0.031816465256797585);
+    wc_14 = (nz_2 * 0.031816465256797585);
+    wc_15 = (nx_0 * 0.0625);
+    wc_16 = (ny_1 * 0.0625);
+    wc_17 = (nz_2 * 0.0625);
+    wc_18 = (nx_0 * 0.06363293051359517);
+    wc_19 = (ny_1 * 0.06363293051359517);
+    wc_20 = (nz_2 * 0.06363293051359517);
+    cse_1 = gl_perlin_3d(0, (((((wc_3 >= -1.6777215999999998E7) && (wc_3 < 1.6777215999999998E7))) ? (wc_3) : ((wc_3 - (floor(((wc_3 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(0)]), (((((wc_4 >= -1.6777215999999998E7) && (wc_4 < 1.6777215999999998E7))) ? (wc_4) : ((wc_4 - (floor(((wc_4 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(1)]), (((((wc_5 >= -1.6777215999999998E7) && (wc_5 < 1.6777215999999998E7))) ? (wc_5) : ((wc_5 - (floor(((wc_5 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(2)]), gl_perlin_padj_all, gl_perlin_origins);
+    cse_2 = gl_perlin_3d(256, (((((wc_6 >= -1.6777215999999998E7) && (wc_6 < 1.6777215999999998E7))) ? (wc_6) : ((wc_6 - (floor(((wc_6 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(3)]), (((((wc_7 >= -1.6777215999999998E7) && (wc_7 < 1.6777215999999998E7))) ? (wc_7) : ((wc_7 - (floor(((wc_7 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(4)]), (((((wc_8 >= -1.6777215999999998E7) && (wc_8 < 1.6777215999999998E7))) ? (wc_8) : ((wc_8 - (floor(((wc_8 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(5)]), gl_perlin_padj_all, gl_perlin_origins);
+    cse_3 = gl_perlin_3d(512, (((((wc_9 >= -1.6777215999999998E7) && (wc_9 < 1.6777215999999998E7))) ? (wc_9) : ((wc_9 - (floor(((wc_9 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(6)]), (((((wc_10 >= -1.6777215999999998E7) && (wc_10 < 1.6777215999999998E7))) ? (wc_10) : ((wc_10 - (floor(((wc_10 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(7)]), (((((wc_11 >= -1.6777215999999998E7) && (wc_11 < 1.6777215999999998E7))) ? (wc_11) : ((wc_11 - (floor(((wc_11 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(8)]), gl_perlin_padj_all, gl_perlin_origins);
+    cse_4 = gl_perlin_3d(768, (((((wc_12 >= -1.6777215999999998E7) && (wc_12 < 1.6777215999999998E7))) ? (wc_12) : ((wc_12 - (floor(((wc_12 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(9)]), (((((wc_13 >= -1.6777215999999998E7) && (wc_13 < 1.6777215999999998E7))) ? (wc_13) : ((wc_13 - (floor(((wc_13 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(10)]), (((((wc_14 >= -1.6777215999999998E7) && (wc_14 < 1.6777215999999998E7))) ? (wc_14) : ((wc_14 - (floor(((wc_14 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(11)]), gl_perlin_padj_all, gl_perlin_origins);
+    cse_5 = gl_perlin_3d(1024, (((((wc_15 >= -1.6777215999999998E7) && (wc_15 < 1.6777215999999998E7))) ? (wc_15) : ((wc_15 - (floor(((wc_15 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(12)]), (((((wc_16 >= -1.6777215999999998E7) && (wc_16 < 1.6777215999999998E7))) ? (wc_16) : ((wc_16 - (floor(((wc_16 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(13)]), (((((wc_17 >= -1.6777215999999998E7) && (wc_17 < 1.6777215999999998E7))) ? (wc_17) : ((wc_17 - (floor(((wc_17 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(14)]), gl_perlin_padj_all, gl_perlin_origins);
+    cse_6 = gl_perlin_3d(1280, (((((wc_18 >= -1.6777215999999998E7) && (wc_18 < 1.6777215999999998E7))) ? (wc_18) : ((wc_18 - (floor(((wc_18 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(15)]), (((((wc_19 >= -1.6777215999999998E7) && (wc_19 < 1.6777215999999998E7))) ? (wc_19) : ((wc_19 - (floor(((wc_19 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(16)]), (((((wc_20 >= -1.6777215999999998E7) && (wc_20 < 1.6777215999999998E7))) ? (wc_20) : ((wc_20 - (floor(((wc_20 / 3.3554432E7) + 0.5)) * 3.3554432E7)))) + gl_perlin_origins[(size_t)(17)]), gl_perlin_padj_all, gl_perlin_origins);
+    n_21 = ((((((0.714285731f * cse_1) + (0.714285731f * cse_2)) + (0.357142866f * cse_3)) + (0.357142866f * cse_4)) + (0.178571433f * cse_5)) + (0.178571433f * cse_6));
+    return n_21;
+}
+
+#if defined(GL_HAS_VEC8)
+GL_NOINLINE __m256 gl_perlin_3d_v8(__m256i permOff, gl_f64x8 x, gl_f64x8 y, gl_f64x8 z, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins);
+GL_NOINLINE __m256 eval_root_0_v8(__m256i bx, __m256i by, __m256i bz, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins);
+
+GL_NOINLINE __m256 gl_perlin_3d_v8(__m256i permOff, gl_f64x8 x, gl_f64x8 y, gl_f64x8 z, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins) {
+    (void)permOff;
+    (void)x;
+    (void)y;
+    (void)z;
+    (void)gl_perlin_padj_all; (void)gl_perlin_origins;
+    gl_f64x8 fxD = gl_f64x8_zero();
+    gl_f64x8 fyD = gl_f64x8_zero();
+    gl_f64x8 fzD = gl_f64x8_zero();
+    __m256i fx = _mm256_setzero_si256();
+    __m256i fy = _mm256_setzero_si256();
+    __m256i fz = _mm256_setzero_si256();
+    __m256 rx = _mm256_setzero_ps();
+    __m256 ry = _mm256_setzero_ps();
+    __m256 rz = _mm256_setzero_ps();
+    __m256i x0 = _mm256_setzero_si256();
+    __m256i x1 = _mm256_setzero_si256();
+    __m256i xy00 = _mm256_setzero_si256();
+    __m256i xy01 = _mm256_setzero_si256();
+    __m256i z000 = _mm256_setzero_si256();
+    __m256i z001 = _mm256_setzero_si256();
+    __m256 rx1 = _mm256_setzero_ps();
+    __m256 ry1 = _mm256_setzero_ps();
+    __m256 rz1 = _mm256_setzero_ps();
+    __m256 d000 = _mm256_setzero_ps();
+    __m256 d001 = _mm256_setzero_ps();
+    __m256 d010 = _mm256_setzero_ps();
+    __m256 d011 = _mm256_setzero_ps();
+    __m256i xy10 = _mm256_setzero_si256();
+    __m256i xy11 = _mm256_setzero_si256();
+    __m256i z100 = _mm256_setzero_si256();
+    __m256i z101 = _mm256_setzero_si256();
+    __m256 d100 = _mm256_setzero_ps();
+    __m256 d101 = _mm256_setzero_ps();
+    __m256 d110 = _mm256_setzero_ps();
+    __m256 d111 = _mm256_setzero_ps();
+    __m256 u = _mm256_setzero_ps();
+    __m256 v = _mm256_setzero_ps();
+    __m256 w = _mm256_setzero_ps();
+    __m256 x00 = _mm256_setzero_ps();
+    __m256 x10 = _mm256_setzero_ps();
+    __m256 x01 = _mm256_setzero_ps();
+    __m256 x11 = _mm256_setzero_ps();
+    __m256 y0 = _mm256_setzero_ps();
+    __m256 y1 = _mm256_setzero_ps();
+    fxD = gl_f64x8_set1(0.0);
+    fyD = gl_f64x8_set1(0.0);
+    fzD = gl_f64x8_set1(0.0);
+    fx = _mm256_set1_epi32(0);
+    fy = _mm256_set1_epi32(0);
+    fz = _mm256_set1_epi32(0);
+    rx = _mm256_set1_ps(0.00000000f);
+    ry = _mm256_set1_ps(0.00000000f);
+    rz = _mm256_set1_ps(0.00000000f);
+    x0 = _mm256_set1_epi32(0);
+    x1 = _mm256_set1_epi32(0);
+    xy00 = _mm256_set1_epi32(0);
+    xy01 = _mm256_set1_epi32(0);
+    z000 = _mm256_set1_epi32(0);
+    z001 = _mm256_set1_epi32(0);
+    rx1 = _mm256_set1_ps(0.00000000f);
+    ry1 = _mm256_set1_ps(0.00000000f);
+    rz1 = _mm256_set1_ps(0.00000000f);
+    d000 = _mm256_set1_ps(0.00000000f);
+    d001 = _mm256_set1_ps(0.00000000f);
+    d010 = _mm256_set1_ps(0.00000000f);
+    d011 = _mm256_set1_ps(0.00000000f);
+    xy10 = _mm256_set1_epi32(0);
+    xy11 = _mm256_set1_epi32(0);
+    z100 = _mm256_set1_epi32(0);
+    z101 = _mm256_set1_epi32(0);
+    d100 = _mm256_set1_ps(0.00000000f);
+    d101 = _mm256_set1_ps(0.00000000f);
+    d110 = _mm256_set1_ps(0.00000000f);
+    d111 = _mm256_set1_ps(0.00000000f);
+    u = _mm256_set1_ps(0.00000000f);
+    v = _mm256_set1_ps(0.00000000f);
+    w = _mm256_set1_ps(0.00000000f);
+    x00 = _mm256_set1_ps(0.00000000f);
+    x10 = _mm256_set1_ps(0.00000000f);
+    x01 = _mm256_set1_ps(0.00000000f);
+    x11 = _mm256_set1_ps(0.00000000f);
+    y0 = _mm256_set1_ps(0.00000000f);
+    y1 = _mm256_set1_ps(0.00000000f);
+    fxD = gl_f64x8_floor(x);
+    fyD = gl_f64x8_floor(y);
+    fzD = gl_f64x8_floor(z);
+    fx = gl_f64x8_to_i32x8(fxD);
+    fy = gl_f64x8_to_i32x8(fyD);
+    fz = gl_f64x8_to_i32x8(fzD);
+    rx = gl_f64x8_to_f32x8(gl_f64x8_sub(x, fxD));
+    ry = gl_f64x8_to_f32x8(gl_f64x8_sub(y, fyD));
+    rz = gl_f64x8_to_f32x8(gl_f64x8_sub(z, fzD));
+    x0 = _mm256_i32gather_epi32(gl_perlin_padj_all, _mm256_add_epi32(permOff, _mm256_and_si256(fx, _mm256_set1_epi32(255))), 4);
+    x1 = gl_i32x8_ushr(x0, _mm256_set1_epi32(8));
+    xy00 = _mm256_i32gather_epi32(gl_perlin_padj_all, _mm256_add_epi32(permOff, _mm256_and_si256(_mm256_add_epi32(x0, fy), _mm256_set1_epi32(255))), 4);
+    xy01 = gl_i32x8_ushr(xy00, _mm256_set1_epi32(8));
+    z000 = _mm256_i32gather_epi32(gl_perlin_padj_all, _mm256_add_epi32(permOff, _mm256_and_si256(_mm256_add_epi32(xy00, fz), _mm256_set1_epi32(255))), 4);
+    z001 = _mm256_i32gather_epi32(gl_perlin_padj_all, _mm256_add_epi32(permOff, _mm256_and_si256(_mm256_add_epi32(xy01, fz), _mm256_set1_epi32(255))), 4);
+    rx1 = _mm256_sub_ps(rx, _mm256_set1_ps(1.00000000f));
+    ry1 = _mm256_sub_ps(ry, _mm256_set1_ps(1.00000000f));
+    rz1 = _mm256_sub_ps(rz, _mm256_set1_ps(1.00000000f));
+    d000 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz), _mm256_sub_ps(ry, rx), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry), _mm256_add_ps(rx, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz), _mm256_sub_ps(ry, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry), _mm256_add_ps(ry, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(z000, _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), rz), _mm256_sub_ps(rx, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, rx), _mm256_add_ps(rx, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), ry), _mm256_sub_ps(rx, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry, rx), _mm256_add_ps(rx, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z000, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(z000, _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(z000, _mm256_set1_epi32(15)))));
+    d001 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz1), _mm256_sub_ps(ry, rx), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry), _mm256_add_ps(rx, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz1), _mm256_sub_ps(ry, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry), _mm256_add_ps(ry, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), rz1), _mm256_sub_ps(rx, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, rx), _mm256_add_ps(rx, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), ry), _mm256_sub_ps(rx, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry, rx), _mm256_add_ps(rx, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(gl_i32x8_ushr(z000, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)))));
+    d010 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz), _mm256_sub_ps(ry1, rx), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry1), _mm256_add_ps(rx, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz), _mm256_sub_ps(ry1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry1), _mm256_add_ps(ry1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(z001, _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), rz), _mm256_sub_ps(rx, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, rx), _mm256_add_ps(rx, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), ry1), _mm256_sub_ps(rx, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry1, rx), _mm256_add_ps(rx, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z001, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(z001, _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(z001, _mm256_set1_epi32(15)))));
+    d011 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz1), _mm256_sub_ps(ry1, rx), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry1), _mm256_add_ps(rx, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz1), _mm256_sub_ps(ry1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry1), _mm256_add_ps(ry1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), rz1), _mm256_sub_ps(rx, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, rx), _mm256_add_ps(rx, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx), ry1), _mm256_sub_ps(rx, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry1, rx), _mm256_add_ps(rx, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(gl_i32x8_ushr(z001, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)))));
+    xy10 = _mm256_i32gather_epi32(gl_perlin_padj_all, _mm256_add_epi32(permOff, _mm256_and_si256(_mm256_add_epi32(x1, fy), _mm256_set1_epi32(255))), 4);
+    xy11 = gl_i32x8_ushr(xy10, _mm256_set1_epi32(8));
+    z100 = _mm256_i32gather_epi32(gl_perlin_padj_all, _mm256_add_epi32(permOff, _mm256_and_si256(_mm256_add_epi32(xy10, fz), _mm256_set1_epi32(255))), 4);
+    z101 = _mm256_i32gather_epi32(gl_perlin_padj_all, _mm256_add_epi32(permOff, _mm256_and_si256(_mm256_add_epi32(xy11, fz), _mm256_set1_epi32(255))), 4);
+    d100 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz), _mm256_sub_ps(ry, rx1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry), _mm256_add_ps(rx1, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz), _mm256_sub_ps(ry, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry), _mm256_add_ps(ry, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(z100, _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), rz), _mm256_sub_ps(rx1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, rx1), _mm256_add_ps(rx1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), ry), _mm256_sub_ps(rx1, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry, rx1), _mm256_add_ps(rx1, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z100, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(z100, _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(z100, _mm256_set1_epi32(15)))));
+    d101 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz1), _mm256_sub_ps(ry, rx1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry), _mm256_add_ps(rx1, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry), rz1), _mm256_sub_ps(ry, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry), _mm256_add_ps(ry, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), rz1), _mm256_sub_ps(rx1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, rx1), _mm256_add_ps(rx1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), ry), _mm256_sub_ps(rx1, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry, rx1), _mm256_add_ps(rx1, ry), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(gl_i32x8_ushr(z100, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)))));
+    d110 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz), _mm256_sub_ps(ry1, rx1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry1), _mm256_add_ps(rx1, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz), _mm256_sub_ps(ry1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, ry1), _mm256_add_ps(ry1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(z101, _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), rz), _mm256_sub_ps(rx1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz, rx1), _mm256_add_ps(rx1, rz), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), ry1), _mm256_sub_ps(rx1, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry1, rx1), _mm256_add_ps(rx1, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(z101, _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(z101, _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(z101, _mm256_set1_epi32(15)))));
+    d111 = _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz1), _mm256_sub_ps(ry1, rx1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry1), _mm256_add_ps(rx1, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(ry1), rz1), _mm256_sub_ps(ry1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, ry1), _mm256_add_ps(ry1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(12), _mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), rz1), _mm256_sub_ps(rx1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(rz1, rx1), _mm256_add_ps(rx1, rz1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_blendv_ps(_mm256_sub_ps(gl_f32x8_neg(rx1), ry1), _mm256_sub_ps(rx1, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_blendv_ps(_mm256_sub_ps(ry1, rx1), _mm256_add_ps(rx1, ry1), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(1)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(_mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)), _mm256_set1_epi32(2)), _mm256_set1_epi32(0)))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(4), _mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15))))), _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), _mm256_and_si256(gl_i32x8_ushr(z101, _mm256_set1_epi32(8)), _mm256_set1_epi32(15)))));
+    u = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(rx, rx), rx), _mm256_add_ps(_mm256_mul_ps(rx, _mm256_sub_ps(_mm256_mul_ps(rx, _mm256_set1_ps(6.00000000f)), _mm256_set1_ps(15.0000000f))), _mm256_set1_ps(10.0000000f)));
+    v = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(ry, ry), ry), _mm256_add_ps(_mm256_mul_ps(ry, _mm256_sub_ps(_mm256_mul_ps(ry, _mm256_set1_ps(6.00000000f)), _mm256_set1_ps(15.0000000f))), _mm256_set1_ps(10.0000000f)));
+    w = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(rz, rz), rz), _mm256_add_ps(_mm256_mul_ps(rz, _mm256_sub_ps(_mm256_mul_ps(rz, _mm256_set1_ps(6.00000000f)), _mm256_set1_ps(15.0000000f))), _mm256_set1_ps(10.0000000f)));
+    x00 = _mm256_add_ps(d000, _mm256_mul_ps(u, _mm256_sub_ps(d100, d000)));
+    x10 = _mm256_add_ps(d010, _mm256_mul_ps(u, _mm256_sub_ps(d110, d010)));
+    x01 = _mm256_add_ps(d001, _mm256_mul_ps(u, _mm256_sub_ps(d101, d001)));
+    x11 = _mm256_add_ps(d011, _mm256_mul_ps(u, _mm256_sub_ps(d111, d011)));
+    y0 = _mm256_add_ps(x00, _mm256_mul_ps(v, _mm256_sub_ps(x10, x00)));
+    y1 = _mm256_add_ps(x01, _mm256_mul_ps(v, _mm256_sub_ps(x11, x01)));
+    return _mm256_add_ps(y0, _mm256_mul_ps(w, _mm256_sub_ps(y1, y0)));
+}
+
+GL_NOINLINE __m256 eval_root_0_v8(__m256i bx, __m256i by, __m256i bz, const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins) {
+    (void)bx;
+    (void)by;
+    (void)bz;
+    (void)gl_perlin_padj_all; (void)gl_perlin_origins;
+    gl_f64x8 nx_0 = gl_f64x8_zero();
+    gl_f64x8 ny_1 = gl_f64x8_zero();
+    gl_f64x8 nz_2 = gl_f64x8_zero();
+    gl_f64x8 wc_3 = gl_f64x8_zero();
+    gl_f64x8 wc_4 = gl_f64x8_zero();
+    gl_f64x8 wc_5 = gl_f64x8_zero();
+    gl_f64x8 wc_6 = gl_f64x8_zero();
+    gl_f64x8 wc_7 = gl_f64x8_zero();
+    gl_f64x8 wc_8 = gl_f64x8_zero();
+    gl_f64x8 wc_9 = gl_f64x8_zero();
+    gl_f64x8 wc_10 = gl_f64x8_zero();
+    gl_f64x8 wc_11 = gl_f64x8_zero();
+    gl_f64x8 wc_12 = gl_f64x8_zero();
+    gl_f64x8 wc_13 = gl_f64x8_zero();
+    gl_f64x8 wc_14 = gl_f64x8_zero();
+    gl_f64x8 wc_15 = gl_f64x8_zero();
+    gl_f64x8 wc_16 = gl_f64x8_zero();
+    gl_f64x8 wc_17 = gl_f64x8_zero();
+    gl_f64x8 wc_18 = gl_f64x8_zero();
+    gl_f64x8 wc_19 = gl_f64x8_zero();
+    gl_f64x8 wc_20 = gl_f64x8_zero();
+    __m256 n_21 = _mm256_setzero_ps();
+    __m256 cse_1 = _mm256_setzero_ps();
+    __m256 cse_2 = _mm256_setzero_ps();
+    __m256 cse_3 = _mm256_setzero_ps();
+    __m256 cse_4 = _mm256_setzero_ps();
+    __m256 cse_5 = _mm256_setzero_ps();
+    __m256 cse_6 = _mm256_setzero_ps();
+    nx_0 = gl_f64x8_set1(0.0);
+    ny_1 = gl_f64x8_set1(0.0);
+    nz_2 = gl_f64x8_set1(0.0);
+    wc_3 = gl_f64x8_set1(0.0);
+    wc_4 = gl_f64x8_set1(0.0);
+    wc_5 = gl_f64x8_set1(0.0);
+    wc_6 = gl_f64x8_set1(0.0);
+    wc_7 = gl_f64x8_set1(0.0);
+    wc_8 = gl_f64x8_set1(0.0);
+    wc_9 = gl_f64x8_set1(0.0);
+    wc_10 = gl_f64x8_set1(0.0);
+    wc_11 = gl_f64x8_set1(0.0);
+    wc_12 = gl_f64x8_set1(0.0);
+    wc_13 = gl_f64x8_set1(0.0);
+    wc_14 = gl_f64x8_set1(0.0);
+    wc_15 = gl_f64x8_set1(0.0);
+    wc_16 = gl_f64x8_set1(0.0);
+    wc_17 = gl_f64x8_set1(0.0);
+    wc_18 = gl_f64x8_set1(0.0);
+    wc_19 = gl_f64x8_set1(0.0);
+    wc_20 = gl_f64x8_set1(0.0);
+    n_21 = _mm256_set1_ps(0.00000000f);
+    cse_1 = _mm256_set1_ps(0.00000000f);
+    cse_2 = _mm256_set1_ps(0.00000000f);
+    cse_3 = _mm256_set1_ps(0.00000000f);
+    cse_4 = _mm256_set1_ps(0.00000000f);
+    cse_5 = _mm256_set1_ps(0.00000000f);
+    cse_6 = _mm256_set1_ps(0.00000000f);
+    nx_0 = gl_f64x8_from_i32x8(bx);
+    ny_1 = gl_f64x8_from_i32x8(by);
+    nz_2 = gl_f64x8_from_i32x8(bz);
+    wc_3 = gl_f64x8_mul(nx_0, gl_f64x8_set1(0.015625));
+    wc_4 = gl_f64x8_mul(ny_1, gl_f64x8_set1(0.015625));
+    wc_5 = gl_f64x8_mul(nz_2, gl_f64x8_set1(0.015625));
+    wc_6 = gl_f64x8_mul(nx_0, gl_f64x8_set1(0.015908232628398793));
+    wc_7 = gl_f64x8_mul(ny_1, gl_f64x8_set1(0.015908232628398793));
+    wc_8 = gl_f64x8_mul(nz_2, gl_f64x8_set1(0.015908232628398793));
+    wc_9 = gl_f64x8_mul(nx_0, gl_f64x8_set1(0.03125));
+    wc_10 = gl_f64x8_mul(ny_1, gl_f64x8_set1(0.03125));
+    wc_11 = gl_f64x8_mul(nz_2, gl_f64x8_set1(0.03125));
+    wc_12 = gl_f64x8_mul(nx_0, gl_f64x8_set1(0.031816465256797585));
+    wc_13 = gl_f64x8_mul(ny_1, gl_f64x8_set1(0.031816465256797585));
+    wc_14 = gl_f64x8_mul(nz_2, gl_f64x8_set1(0.031816465256797585));
+    wc_15 = gl_f64x8_mul(nx_0, gl_f64x8_set1(0.0625));
+    wc_16 = gl_f64x8_mul(ny_1, gl_f64x8_set1(0.0625));
+    wc_17 = gl_f64x8_mul(nz_2, gl_f64x8_set1(0.0625));
+    wc_18 = gl_f64x8_mul(nx_0, gl_f64x8_set1(0.06363293051359517));
+    wc_19 = gl_f64x8_mul(ny_1, gl_f64x8_set1(0.06363293051359517));
+    wc_20 = gl_f64x8_mul(nz_2, gl_f64x8_set1(0.06363293051359517));
+    cse_1 = gl_perlin_3d_v8(_mm256_set1_epi32(0), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_3, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_3, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_3, _mm256_and_si256(gl_f64x8_cmp_ge(wc_3, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_3, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[0])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_4, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_4, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_4, _mm256_and_si256(gl_f64x8_cmp_ge(wc_4, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_4, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[1])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_5, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_5, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_5, _mm256_and_si256(gl_f64x8_cmp_ge(wc_5, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_5, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[2])), gl_perlin_padj_all, gl_perlin_origins);
+    cse_2 = gl_perlin_3d_v8(_mm256_set1_epi32(256), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_6, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_6, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_6, _mm256_and_si256(gl_f64x8_cmp_ge(wc_6, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_6, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[3])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_7, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_7, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_7, _mm256_and_si256(gl_f64x8_cmp_ge(wc_7, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_7, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[4])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_8, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_8, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_8, _mm256_and_si256(gl_f64x8_cmp_ge(wc_8, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_8, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[5])), gl_perlin_padj_all, gl_perlin_origins);
+    cse_3 = gl_perlin_3d_v8(_mm256_set1_epi32(512), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_9, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_9, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_9, _mm256_and_si256(gl_f64x8_cmp_ge(wc_9, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_9, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[6])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_10, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_10, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_10, _mm256_and_si256(gl_f64x8_cmp_ge(wc_10, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_10, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[7])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_11, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_11, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_11, _mm256_and_si256(gl_f64x8_cmp_ge(wc_11, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_11, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[8])), gl_perlin_padj_all, gl_perlin_origins);
+    cse_4 = gl_perlin_3d_v8(_mm256_set1_epi32(768), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_12, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_12, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_12, _mm256_and_si256(gl_f64x8_cmp_ge(wc_12, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_12, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[9])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_13, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_13, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_13, _mm256_and_si256(gl_f64x8_cmp_ge(wc_13, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_13, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[10])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_14, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_14, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_14, _mm256_and_si256(gl_f64x8_cmp_ge(wc_14, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_14, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[11])), gl_perlin_padj_all, gl_perlin_origins);
+    cse_5 = gl_perlin_3d_v8(_mm256_set1_epi32(1024), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_15, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_15, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_15, _mm256_and_si256(gl_f64x8_cmp_ge(wc_15, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_15, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[12])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_16, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_16, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_16, _mm256_and_si256(gl_f64x8_cmp_ge(wc_16, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_16, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[13])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_17, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_17, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_17, _mm256_and_si256(gl_f64x8_cmp_ge(wc_17, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_17, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[14])), gl_perlin_padj_all, gl_perlin_origins);
+    cse_6 = gl_perlin_3d_v8(_mm256_set1_epi32(1280), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_18, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_18, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_18, _mm256_and_si256(gl_f64x8_cmp_ge(wc_18, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_18, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[15])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_19, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_19, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_19, _mm256_and_si256(gl_f64x8_cmp_ge(wc_19, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_19, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[16])), gl_f64x8_add(gl_f64x8_blendv(gl_f64x8_sub(wc_20, gl_f64x8_mul(gl_f64x8_floor(gl_f64x8_add(gl_f64x8_div(wc_20, gl_f64x8_set1(3.3554432E7)), gl_f64x8_set1(0.5))), gl_f64x8_set1(3.3554432E7))), wc_20, _mm256_and_si256(gl_f64x8_cmp_ge(wc_20, gl_f64x8_set1(-1.6777215999999998E7)), gl_f64x8_cmp_lt(wc_20, gl_f64x8_set1(1.6777215999999998E7)))), gl_f64x8_set1(gl_perlin_origins[17])), gl_perlin_padj_all, gl_perlin_origins);
+    n_21 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.714285731f), cse_1), _mm256_mul_ps(_mm256_set1_ps(0.714285731f), cse_2)), _mm256_mul_ps(_mm256_set1_ps(0.357142866f), cse_3)), _mm256_mul_ps(_mm256_set1_ps(0.357142866f), cse_4)), _mm256_mul_ps(_mm256_set1_ps(0.178571433f), cse_5)), _mm256_mul_ps(_mm256_set1_ps(0.178571433f), cse_6));
+    return n_21;
+}
+
+#endif
+
+
+/* === Direct Host C MaterialRule Helpers (shared with GpuVanillaSurfaceCompiler) === */
+typedef uint8_t uchar;
+typedef uint16_t ushort;
+typedef uint32_t uint;
+typedef uint64_t ulong;
+static inline int gl_host_min_i(int a, int b) { return a < b ? a : b; }
+static inline int gl_host_max_i(int a, int b) { return a > b ? a : b; }
+static inline int gl_host_clamp_i(int x, int lo, int hi) { return x < lo ? lo : (x > hi ? hi : x); }
+static inline float gl_host_clamp_f(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+
+static inline ulong gl_rotl64(const ulong x, const int k) {
+    return (x << k) | (x >> (64 - k));
+}
+
+static inline ulong gl_mth_get_seed(const int x, const int y, const int z) {
+    const ulong ux = (ulong)(int64_t)(int)((uint)x * 3129871u);
+    const ulong uz = (ulong)(int64_t)z * 116129781ULL;
+    const ulong seed = ux ^ uz ^ (ulong)(int64_t)y;
+    const int64_t mixed = (int64_t)(seed * seed * 42317861ULL + seed * 11ULL);
+    return (ulong)(mixed >> 16);
+}
+
+static inline ulong gl_xoroshiro_next(ulong* s0_p, ulong* s1_p) {
+    ulong s0 = *s0_p;
+    ulong s1 = *s1_p;
+    if ((s0 | s1) == 0ULL) {
+        s0 = 0x9E3779B97F4A7C15ULL;
+        s1 = 0x6A09E667F3BCC909ULL;
+    }
+    ulong res = gl_rotl64(s0 + s1, 17) + s0;
+    s1 ^= s0;
+    *s0_p = gl_rotl64(s0, 49) ^ s1 ^ (s1 << 21);
+    *s1_p = gl_rotl64(s1, 28);
+    return res;
+}
+
+static inline float gl_xoroshiro_next_float(ulong* s0_p, ulong* s1_p) {
+    return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 40) * 5.9604645e-8f;
+}
+
+static inline int gl_xoroshiro_next_int(ulong* s0_p, ulong* s1_p, const uint bound) {
+    ulong random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);
+    ulong prod = random_bits * (ulong)bound;
+    uint frac = (uint)prod;
+    if (frac < bound) {
+        const uint threshold = (uint)(0u - bound) % bound;
+        while (frac < threshold) {
+            random_bits = (ulong)(uint)gl_xoroshiro_next(s0_p, s1_p);
+            prod = random_bits * (ulong)bound;
+            frac = (uint)prod;
+        }
+    }
+    return (int)(prod >> 32);
+}
+
+static inline float gl_xoroshiro_next_double_f32(ulong* s0_p, ulong* s1_p) {
+    return (float)(gl_xoroshiro_next(s0_p, s1_p) >> 11) * 1.11022302e-16f;
+}
+
+static inline int gl_vertical_gradient(
+    const int bx, const int by, const int bz,
+    const int true_y, const int false_y, const float inv_span,
+    const ulong seed_lo, const ulong seed_hi)
+{
+    if (by <= true_y) return 1;
+    if (by >= false_y) return 0;
+    ulong s0 = gl_mth_get_seed(bx, by, bz) ^ seed_lo;
+    ulong s1 = seed_hi;
+    const float prob = 1.0f - (float)(by - true_y) * inv_span;
+    return gl_xoroshiro_next_float(&s0, &s1) < prob ? 1 : 0;
+}
+
+static inline ulong gl_legacy_init(const int x, const int y, const int z, const ulong factory_seed) {
+    return ((gl_mth_get_seed(x, y, z) ^ factory_seed) ^ 25214903917ULL) & 281474976710655ULL;
+}
+
+static inline int gl_legacy_next(ulong* s_p, const int bits) {
+    const ulong next_s = ((*s_p) * 25214903917ULL + 11ULL) & 281474976710655ULL;
+    *s_p = next_s;
+    return (int)((int64_t)next_s >> (48 - bits));
+}
+
+static inline float gl_legacy_next_float(ulong* s_p) {
+    return (float)gl_legacy_next(s_p, 24) * 5.9604645e-8f;
+}
+
+static inline float gl_legacy_next_double_f32(ulong* s_p) {
+    const int upper = gl_legacy_next(s_p, 26);
+    const int lower = gl_legacy_next(s_p, 27);
+    return (float)upper * 1.4901161193847656e-8f + (float)lower * 1.1102230246251565e-16f;
+}
+
+static inline int gl_legacy_next_int(ulong* s_p, const int bound) {
+    if ((bound & (bound - 1)) == 0) {
+        return (int)(((int64_t)bound * (int64_t)gl_legacy_next(s_p, 31)) >> 31);
+    }
+    int sample;
+    int modulo;
+    do {
+        sample = gl_legacy_next(s_p, 31);
+        modulo = sample % bound;
+    } while (sample - modulo + (bound - 1) < 0);
+    return modulo;
+}
+
+static inline int gl_vertical_gradient_legacy(
+    const int bx, const int by, const int bz,
+    const int true_y, const int false_y, const float inv_span,
+    const ulong factory_seed)
+{
+    if (by <= true_y) return 1;
+    if (by >= false_y) return 0;
+    ulong s = gl_legacy_init(bx, by, bz, factory_seed);
+    const float prob = 1.0f - (float)(by - true_y) * inv_span;
+    return gl_legacy_next_float(&s) < prob ? 1 : 0;
+}
+
+static inline int64_t gl_lcg_next(const int64_t seed, const int64_t salt) {
+    const ulong s = (ulong)seed;
+    return (int64_t)(s * (s * 6364136223846793005ULL + 1442695040888963407ULL) + (ulong)salt);
+}
+
+static inline float gl_biome_fiddle(const int64_t rval) {
+    return (float)(((rval >> 24) & 1023LL) - 512LL) * (0.9f / 1024.0f);
+}
+
+static inline int gl_biome_manager_get(
+    const int x, const int y, const int z,
+    const int64_t zoom_seed,
+    const uchar* GL_RESTRICT chunk_biomes,
+    const int min_qx, const int min_qy, const int min_qz, const int q_size_y)
+{
+    const int abs_x = x - 2;
+    const int abs_y = y - 2;
+    const int abs_z = z - 2;
+    const int parent_x = abs_x >> 2;
+    const int parent_y = abs_y >> 2;
+    const int parent_z = abs_z >> 2;
+    const float fx = (float)(abs_x & 3) * 0.25f;
+    const float fy = (float)(abs_y & 3) * 0.25f;
+    const float fz = (float)(abs_z & 3) * 0.25f;
+    int min_i = 0;
+    float min_dist = 1.0e30f;
+    for (int i = 0; i < 8; i++) {
+        const int xe = (i & 4) == 0;
+        const int ye = (i & 2) == 0;
+        const int ze = (i & 1) == 0;
+        const int cx = xe ? parent_x : (parent_x + 1);
+        const int cy = ye ? parent_y : (parent_y + 1);
+        const int cz = ze ? parent_z : (parent_z + 1);
+        const float dx = xe ? fx : (fx - 1.0f);
+        const float dy = ye ? fy : (fy - 1.0f);
+        const float dz = ze ? fz : (fz - 1.0f);
+        int64_t rv = zoom_seed;
+        rv = gl_lcg_next(rv, (int64_t)cx);
+        rv = gl_lcg_next(rv, (int64_t)cy);
+        rv = gl_lcg_next(rv, (int64_t)cz);
+        rv = gl_lcg_next(rv, (int64_t)cx);
+        rv = gl_lcg_next(rv, (int64_t)cy);
+        rv = gl_lcg_next(rv, (int64_t)cz);
+        const float fidx = gl_biome_fiddle(rv); rv = gl_lcg_next(rv, zoom_seed);
+        const float fidy = gl_biome_fiddle(rv); rv = gl_lcg_next(rv, zoom_seed);
+        const float fidz = gl_biome_fiddle(rv);
+        const float sx = dx + fidx, sy = dy + fidy, sz = dz + fidz;
+        const float d = sz * sz + sy * sy + sx * sx;
+        if (d < min_dist) { min_dist = d; min_i = i; }
+    }
+    int qx = ((min_i & 4) == 0 ? parent_x : (parent_x + 1)) - min_qx + 1;
+    int qy = ((min_i & 2) == 0 ? parent_y : (parent_y + 1)) - min_qy;
+    int qz = ((min_i & 1) == 0 ? parent_z : (parent_z + 1)) - min_qz + 1;
+    qx = gl_host_clamp_i(qx, 0, 5);
+    qz = gl_host_clamp_i(qz, 0, 5);
+    qy = gl_host_clamp_i(qy, 0, q_size_y - 1);
+    return (int)chunk_biomes[(qx + qz * 6) * q_size_y + qy];
+}
+
+static inline int gl_biome_in_mask(
+    int* biome_id_p,
+    const int x, const int y, const int z,
+    const int64_t zoom_seed,
+    const uchar* GL_RESTRICT chunk_biomes,
+    const int min_qx, const int min_qy, const int min_qz, const int q_size_y,
+    const ulong m0, const ulong m1, const ulong m2, const ulong m3)
+{
+    int b = *biome_id_p;
+    if (b < 0) {
+        b = gl_biome_manager_get(x, y, z, zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y);
+        *biome_id_p = b;
+    }
+    if (b < 64) return (int)((m0 >> b) & 1ULL);
+    if (b < 128) return (int)((m1 >> (b - 64)) & 1ULL);
+    if (b < 192) return (int)((m2 >> (b - 128)) & 1ULL);
+    if (b < 254) return (int)((m3 >> (b - 192)) & 1ULL);
+    return 0;
+}
+
+#define GL_BIOME_ERODED_BADLANDS 0
+#define GL_BIOME_FROZEN_OCEAN 1
+#define GL_BIOME_DEEP_FROZEN_OCEAN 2
+
+static int gl_eval_material_rule(
+    const int bx, const int by, const int bz,
+    const int64_t biome_zoom_seed,
+    const uchar* GL_RESTRICT chunk_biomes,
+    const int min_qx, const int min_qy, const int min_qz, const int q_size_y,
+    const int surface_depth,
+    const float surface_secondary,
+    const int min_surface_level,
+    const int grad_x, const int grad_z,
+    const int stone_above, const int stone_below,
+    const int water_height,
+    const float clay_offset,
+    const int32_t* GL_RESTRICT gl_perlin_padj_all,
+    const double* GL_RESTRICT gl_perlin_origins,
+    const uint8_t* GL_RESTRICT gl_clay_bands,
+    const uint64_t* GL_RESTRICT gl_rng_seeds,
+    const int32_t generate_flat_bedrock)
+{
+    (void)bx; (void)by; (void)bz; (void)biome_zoom_seed; (void)chunk_biomes;
+    (void)min_qx; (void)min_qy; (void)min_qz; (void)q_size_y;
+    (void)surface_depth; (void)surface_secondary; (void)min_surface_level;
+    (void)grad_x; (void)grad_z; (void)stone_above; (void)stone_below;
+    (void)water_height; (void)clay_offset;
+    (void)gl_perlin_padj_all; (void)gl_perlin_origins; (void)gl_clay_bands; (void)gl_rng_seeds; (void)generate_flat_bedrock;
+    int biome_id = -1;
+    (void)biome_id;
+    return 1;
+    return -1;
+}
+
+int32_t GL_VANILLA_FN(gl_v_en_apply_surface_chunk)(
+    uint8_t* GL_RESTRICT out_voxels,
+    uint16_t* GL_RESTRICT out_meta,
+    uint8_t* GL_RESTRICT out_chunk_flag,
+    int32_t origin_bx,
+    int32_t origin_by,
+    int32_t origin_bz,
+    const uint8_t* GL_RESTRICT chunk_biomes,
+    const float* GL_RESTRICT prelim_corners4,
+    int32_t section_count,
+    int32_t min_block_y,
+    int64_t biome_zoom_seed,
+    uint16_t* GL_RESTRICT out_heightmaps,
+    const int32_t* GL_RESTRICT gl_perlin_padj_all,
+    const double* GL_RESTRICT gl_perlin_origins,
+    const uint8_t* GL_RESTRICT gl_clay_bands,
+    const uint64_t* GL_RESTRICT gl_rng_seeds,
+    int32_t generate_flat_bedrock
+) {
+    (void)origin_by;
+    (void)gl_perlin_padj_all; (void)gl_perlin_origins; (void)gl_clay_bands; (void)gl_rng_seeds; (void)generate_flat_bedrock;
+    if (out_voxels == NULL || out_meta == NULL || out_chunk_flag == NULL || chunk_biomes == NULL || prelim_corners4 == NULL || section_count <= 0 || section_count > 64) {
+        return -1;
+    }
+    const int q_size_y = section_count * 4;
+    const int min_qx = origin_bx >> 2;
+    const int min_qy = min_block_y >> 2;
+    const int min_qz = origin_bz >> 2;
+    const int max_block_y = min_block_y + section_count * 16 - 1;
+    int top_non_empty_sec = -1;
+    for (int s = section_count - 1; s >= 0; --s) {
+        const uint64_t* GL_RESTRICT w = (const uint64_t*)(out_voxels + ((size_t)s << 12));
+        uint64_t acc = 0ULL;
+        for (int i = 0; i < 512; ++i) { acc |= w[i]; }
+        if (acc != 0ULL) { top_non_empty_sec = s; break; }
+    }
+    const int scan_max_y = top_non_empty_sec >= 0 ? (min_block_y + top_non_empty_sec * 16 + 15) : (min_block_y - 1);
+    int max_written_y = scan_max_y;
+    int col_world_surface[256];
+    int col_surf_biome[256];
+    int chunk_special_flag = 0;
+    for (int lz = 0; lz < 16; ++lz) {
+        const int bz = origin_bz + lz;
+        for (int lx = 0; lx < 16; ++lx) {
+            const int bx = origin_bx + lx;
+            const int col_idx = (lz << 4) | lx;
+            int world_surf_y = min_block_y;
+            for (int y = scan_max_y; y >= min_block_y; --y) {
+                const int s_idx = (y - min_block_y) >> 4;
+                if (out_voxels[s_idx * 4096 + (((y & 15) << 8) | col_idx)] != 0) {
+                    world_surf_y = y + 1;
+                    break;
+                }
+            }
+            const int surf_biome = gl_biome_manager_get(bx, world_surf_y, bz, biome_zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y);
+            col_surf_biome[col_idx] = surf_biome;
+            if (surf_biome == GL_BIOME_ERODED_BADLANDS || surf_biome == GL_BIOME_FROZEN_OCEAN || surf_biome == GL_BIOME_DEEP_FROZEN_OCEAN) { chunk_special_flag = 1; }
+            col_world_surface[col_idx] = world_surf_y;
+            if (world_surf_y > max_written_y) max_written_y = world_surf_y;
+        }
+    }
+    if (chunk_special_flag == 0) {
+        GL_ALIGNAS(32) float col_surf_noise[256];
+#if defined(GL_HAS_VEC8)
+        {
+            const __m256i by_v8 = _mm256_setzero_si256();
+            const __m256i lx_lo = _mm256_add_epi32(_mm256_set1_epi32(origin_bx), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+            const __m256i lx_hi = _mm256_add_epi32(_mm256_set1_epi32(origin_bx), _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15));
+            (void)by_v8;
+            for (int lz = 0; lz < 16; ++lz) {
+                const __m256i bz_v8 = _mm256_set1_epi32(origin_bz + lz);
+                const int row = lz << 4;
+                __m256i bx_v8 = lx_lo;
+                _mm256_store_ps(col_surf_noise + row, eval_root_0_v8(bx_v8, by_v8, bz_v8, gl_perlin_padj_all, gl_perlin_origins));
+                bx_v8 = lx_hi;
+                _mm256_store_ps(col_surf_noise + row + 8, eval_root_0_v8(bx_v8, by_v8, bz_v8, gl_perlin_padj_all, gl_perlin_origins));
+            }
+        }
+#else
+        for (int lz = 0; lz < 16; ++lz) {
+            const int bz = origin_bz + lz;
+            const int by = 0; (void)by;
+            for (int lx = 0; lx < 16; ++lx) {
+                const int bx = origin_bx + lx;
+                const int ci = (lz << 4) | lx;
+                col_surf_noise[ci] = (float)(eval_root_0(bx, by, bz, gl_perlin_padj_all, gl_perlin_origins));
+            }
+        }
+#endif
+        for (int lz = 0; lz < 16; ++lz) {
+            const int bz = origin_bz + lz;
+            for (int lx = 0; lx < 16; ++lx) {
+                const int bx = origin_bx + lx;
+                const int col_idx = (lz << 4) | lx;
+                const int world_surf_y = col_world_surface[col_idx];
+                const int surf_biome = col_surf_biome[col_idx];
+                (void)surf_biome;
+                const int grad_x = col_world_surface[(lz << 4) | gl_host_min_i(lx + 1, 15)] - col_world_surface[(lz << 4) | gl_host_max_i(lx - 1, 0)];
+                const int grad_z = col_world_surface[(gl_host_min_i(lz + 1, 15) << 4) | lx] - col_world_surface[(gl_host_max_i(lz - 1, 0) << 4) | lx];
+                const int by = 0;
+                (void)by;
+                const float surf_noise_val = col_surf_noise[col_idx];
+                ulong ns = gl_legacy_init(bx, 0, bz, gl_rng_seeds[0]);
+                const int surface_depth = (int)(surf_noise_val * 2.75f + 3.0f + gl_legacy_next_double_f32(&ns) * 0.25f);
+                const float surface_secondary = 0.0f;
+                const float clay_offset = 0.0f;
+                    const int min_surface_level = min_block_y;
+                    int stone_above = 0;
+                    int water_height = -2147483648;
+                    int next_ceiling_y = 2147483647;
+                    const int start_y = gl_host_min_i(world_surf_y, max_block_y);
+                    for (int y = start_y; y >= min_block_y; --y) {
+                        const int s_idx = (y - min_block_y) >> 4;
+                        const int ly = y & 15;
+                        const int v_idx = s_idx * 4096 + ((ly << 8) | col_idx);
+                        const uchar old_code = out_voxels[v_idx];
+                        if (old_code == 0 || old_code == 2) {
+                            stone_above = 0;
+                            water_height = -2147483648;
+                        } else if (old_code == 3) {
+                            if (water_height == -2147483648) water_height = y + 1;
+                        } else {
+                            if (next_ceiling_y >= y) {
+                                next_ceiling_y = min_block_y;
+                                for (int look_y = y - 1; look_y >= min_block_y; --look_y) {
+                                    const int ls = (look_y - min_block_y) >> 4;
+                                    const uchar nc = out_voxels[ls * 4096 + (((look_y & 15) << 8) | col_idx)];
+                                    if (nc == 0 || nc == 2 || nc == 3) { next_ceiling_y = look_y + 1; break; }
+                                }
+                            }
+                            stone_above++;
+                            const int stone_below = y - next_ceiling_y + 1;
+                            const int mat = gl_eval_material_rule(
+                                bx, y, bz, biome_zoom_seed, chunk_biomes, min_qx, min_qy, min_qz, q_size_y,
+                                surface_depth, surface_secondary, min_surface_level,
+                                grad_x, grad_z, stone_above, stone_below, water_height, clay_offset,
+                                gl_perlin_padj_all, gl_perlin_origins, gl_clay_bands, gl_rng_seeds, generate_flat_bedrock);
+                            if (mat >= 0) { out_voxels[v_idx] = (uchar)mat; }
+                        }
+                    }
+            }
+        }
+    }
+    if (out_heightmaps != NULL) {
+        const int hm_start_ry = max_written_y >= min_block_y ? gl_host_min_i(section_count * 16 - 1, max_written_y - min_block_y) : -1;
+        for (int col_idx = 0; col_idx < 256; ++col_idx) {
+            int col_hm_surf = 0;
+            int col_hm_ocean = 0;
+            for (int ry = hm_start_ry; ry >= 0; --ry) {
+                const uint c = (uint)out_voxels[(ry >> 4) * 4096 + (((ry & 15) << 8) | col_idx)];
+                if (c != 0u) {
+                    const ulong c_bit = (1ULL << c);
+                    if (col_hm_surf == 0 && (0xAULL & c_bit) != 0ULL) col_hm_surf = ry + 1;
+                    if ((0x2ULL & c_bit) != 0ULL) {
+                        col_hm_ocean = ry + 1;
+                        if (col_hm_surf == 0) col_hm_surf = ry + 1;
+                        break;
+                    }
+                }
+            }
+            out_heightmaps[col_idx] = (ushort)col_hm_surf;
+            out_heightmaps[256 + col_idx] = (ushort)col_hm_ocean;
+        }
+    }
+    for (int s = 0; s < section_count; ++s) {
+        const uchar* __restrict__ sv = out_voxels + ((size_t)s << 12);
+        uint non_empty = 0u;
+        uint fluid_cnt = 0u;
+        uint first_c = (uint)sv[0];
+        uint uniform_flag = 1u;
+        for (int i = 0; i < 4096; ++i) {
+            const uint c = (uint)sv[i];
+            if (c != first_c) uniform_flag = 0u;
+            if (c != 0u && c != 2u) non_empty++;
+            if (c == 3u) fluid_cnt++;
+        }
+        out_meta[s * 4 + 0] = (ushort)non_empty;
+        out_meta[s * 4 + 1] = (ushort)uniform_flag;
+        out_meta[s * 4 + 2] = (ushort)first_c;
+        out_meta[s * 4 + 3] = (ushort)fluid_cnt;
+    }
+    *out_chunk_flag = (uchar)(chunk_special_flag != 0 ? 1 : 0);
+    return 0;
+}

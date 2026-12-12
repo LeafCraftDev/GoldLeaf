@@ -11,9 +11,15 @@ jobs:
     # Only run on PRs if the source branch is on someone else's repo
     if: ${{ github.event_name != 'pull_request' || github.repository != github.event.pull_request.head.repo.full_name }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout Git Repository
         uses: actions/checkout@v7
+        with:
+          # Full git history is required by SonarCloud for blame and PR new-code tracking.
+          fetch-depth: 0
       - name: JDK 25
         uses: actions/setup-java@v5
         with:
@@ -31,3 +37,42 @@ jobs:
 
       - name: Build
         run: ./gradlew build --stacktrace
+
+      - name: Generate Native Compile Commands & JaCoCo Coverage
+        run: ./gradlew generateGoldLeafNativeCompileCommands :folia-api:jacocoTestReport :folia-server:jacocoTestReport --stacktrace
+
+      - name: Test Python Tooling (Launcher & Patch Audit)
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Native C11 Static Analysis (clang-tidy)
+        run: |
+          mkdir -p build/reports/goldleaf-patch-audit
+          if command -v clang-tidy >/dev/null 2>&1; then
+            clang-tidy -p folia-server/build/native \
+              -checks='-*,bugprone-*,cert-*,clang-analyzer-*,-bugprone-casting-through-void,-bugprone-easily-swappable-parameters,-bugprone-multi-level-implicit-pointer-conversion,-bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,-cert-err33-c,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.performance.Padding' \
+              folia-server/native/goldleaf_opencl.c \
+              folia-server/native/goldleaf_native_core.c \
+              folia-server/native/goldleaf_native_avx2.c \
+              folia-server/native/goldleaf_worldgen_vanilla.c \
+              > build/reports/goldleaf-patch-audit/clang-tidy.log 2>&1 || true
+          else
+            echo "clang-tidy not installed on runner; skipping native clang-tidy pass."
+          fi
+
+      - name: Patch-Hunk Static Audit
+        run: ./gradlew patchStaticAudit --stacktrace
+
+      - name: Upload Patch Audit SARIF
+        if: always() && hashFiles('build/reports/goldleaf-patch-audit/patch-audit.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        continue-on-error: true
+        with:
+          sarif_file: build/reports/goldleaf-patch-audit/patch-audit.sarif
+          category: goldleaf-patch-audit
+
+      - name: SonarCloud Scan
+        if: env.SONAR_TOKEN != ''
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew sonar --stacktrace

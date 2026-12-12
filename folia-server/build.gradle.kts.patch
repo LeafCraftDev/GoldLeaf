@@ -70,25 +70,889 @@
      implementation("org.jline:jline-terminal-ffm:4.4.6")
      implementation("net.minecrell:terminalconsoleappender:1.3.0")
      implementation("net.kyori:adventure-text-serializer-ansi")
+@@ -139,6 +_,10 @@
+         isTransitive = false
+     }
+     implementation("io.netty:netty-codec-haproxy:4.2.16.Final") // Add support for proxy protocol
++    // GoldLeaf - native io_uring Netty 4.2 transport (ADR-001 Stage 5)
++    implementation("io.netty:netty-transport-classes-io_uring:4.2.16.Final")
++    runtimeOnly("io.netty:netty-transport-native-io_uring:4.2.16.Final:linux-x86_64")
++    runtimeOnly("io.netty:netty-transport-native-io_uring:4.2.16.Final:linux-aarch_64")
+     implementation("org.apache.logging.log4j:log4j-iostreams:2.26.0")
+     implementation("org.ow2.asm:asm-commons:9.11.1")
+     implementation("org.spongepowered:configurate-yaml:4.2.0")
+@@ -165,6 +_,16 @@
+     // Spark
+     implementation("me.lucko:spark-api:0.1-20240720.200737-2")
+     implementation("me.lucko:spark-paper:1.10.191")
++
++    // GoldLeaf - native .lca LCA-ICD-3.0 region storage codec (ADR-005)
++    implementation("io.github.leafcraftdev:anvil-api:1.0.5")
++
++    // GoldLeaf - Tier-1 JVM bytecode-to-IR lifter and OpenCL/Vulkan emitter (ADR-004, ADR-029)
++    implementation("io.github.leafcraftdev:bytecode-api:1.0.2")
++
++    // GoldLeaf - mechanics-neutral AIMD pacing & per-region telemetry (ADR-001 Stage 5)
++    implementation("io.github.leafcraftdev:predict-api:1.0.0")
++    implementation("io.github.leafcraftdev:metrics-api:1.0.0")
+ }
+ 
+ tasks.jar {
 @@ -179,14 +_,14 @@
          val gitBranch = git.exec(providers, "rev-parse", "--abbrev-ref", "HEAD").get().trim()
          attributes(
              "Main-Class" to "org.bukkit.craftbukkit.Main",
 -            "Implementation-Title" to "Paper",
-+            "Implementation-Title" to "Folia",
++            "Implementation-Title" to "GoldLeaf",
              "Implementation-Version" to implementationVersion,
              "Implementation-Vendor" to date,
 -            "Specification-Title" to "Paper",
-+            "Specification-Title" to "Folia",
++            "Specification-Title" to "GoldLeaf",
              "Specification-Version" to project.version,
-             "Specification-Vendor" to "Paper Team",
+-            "Specification-Vendor" to "Paper Team",
 -            "Brand-Id" to "papermc:paper",
 -            "Brand-Name" to "Paper",
-+            "Brand-Id" to "papermc:folia",
-+            "Brand-Name" to "Folia",
++            "Specification-Vendor" to "LeafCraftDev",
++            "Brand-Id" to "leafcraft:goldleaf",
++            "Brand-Name" to "GoldLeaf",
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
+@@ -240,7 +_,819 @@
+     })
+ }
+ 
++// GoldLeaf - [DSN-1] verify mavenLocal bytecode-api freshness against sibling monorepo sources
++val verifyBytecodeApiFreshness = tasks.register("verifyBytecodeApiFreshness") {
++    group = "verification"
++    description = "Verifies mavenLocal bytecode-api:1.0.2 is present and newer than parent api/bytecode-api sources."
++    val m2Jar = file("${System.getProperty("user.home")}/.m2/repository/io/github/leafcraftdev/bytecode-api/1.0.2/bytecode-api-1.0.2.jar")
++    val parentSrc = rootProject.layout.projectDirectory.file("../api/bytecode-api/src/main/java").asFile
++    doLast {
++        if (!parentSrc.isDirectory) return@doLast
++        if (!m2Jar.isFile) {
++            throw GradleException(
++                "Missing mavenLocal artifact ${m2Jar.absolutePath}. Run `./gradlew :bytecode-api:publishToMavenLocal` in the parent RTP repo first."
++            )
++        }
++        val newestSrc = parentSrc.walkTopDown()
++            .filter { it.isFile && it.extension == "java" }
++            .maxOfOrNull { it.lastModified() } ?: 0L
++        if (newestSrc > m2Jar.lastModified() + 1000L) {
++            throw GradleException(
++                "Stale mavenLocal bytecode-api:1.0.2 (${m2Jar.absolutePath}) is older than ../api/bytecode-api/src/main/java. " +
++                    "Run `./gradlew :bytecode-api:publishToMavenLocal` in the parent RTP repo first."
++            )
++        }
++    }
++}
++
++// GoldLeaf - native C11 JNI OpenCL bridge (dlopen libOpenCL.so.1, zero build-time OpenCL headers)
++val goldLeafNativeOutDir = layout.buildDirectory.dir("native")
++val goldLeafNativeLibFile = goldLeafNativeOutDir.map { it.file("libgoldleaf_opencl.so") }
++val goldLeafNativeSrcFile = layout.projectDirectory.file("native/goldleaf_opencl.c")
++val goldLeafVulkanLibFile = goldLeafNativeOutDir.map { it.file("libgoldleaf_vulkan.so") }
++val goldLeafVulkanSrcFile = layout.projectDirectory.file("native/goldleaf_vulkan.c")
++val goldLeafJava25Launcher = project.javaToolchains.launcherFor {
++    languageVersion.set(JavaLanguageVersion.of(25))
++}
++
++val compileGoldLeafOpenClNative = tasks.register("compileGoldLeafOpenClNative") {
++    group = "build"
++    description = "Compiles native/goldleaf_opencl.c into libgoldleaf_opencl.so when gcc is available on Linux."
++    inputs.file(goldLeafNativeSrcFile)
++    outputs.file(goldLeafNativeLibFile)
++    val srcFile = goldLeafNativeSrcFile.asFile
++    val outFileProvider = goldLeafNativeLibFile
++    val launcherProvider = goldLeafJava25Launcher
++    val gcc = file("/usr/bin/gcc")
++    doLast {
++        val osName = System.getProperty("os.name").lowercase()
++        if (!osName.contains("linux")) {
++            return@doLast
++        }
++        if (!gcc.canExecute()) {
++            return@doLast
++        }
++        val javaHome = launcherProvider.get().metadata.installationPath.asFile
++        val jniInclude = javaHome.resolve("include")
++        val jniLinuxInclude = jniInclude.resolve("linux")
++        val outFile = outFileProvider.get().asFile
++        outFile.parentFile.mkdirs()
++        val proc = ProcessBuilder(
++            gcc.absolutePath,
++            "-O2", "-shared", "-fPIC", "-Wall", "-Wextra",
++            "-I${jniInclude.absolutePath}",
++            "-I${jniLinuxInclude.absolutePath}",
++            srcFile.absolutePath,
++            "-ldl", "-lpthread",
++            "-o", outFile.absolutePath
++        ).redirectErrorStream(true).start()
++        val output = proc.inputStream.bufferedReader().readText()
++        val exitCode = proc.waitFor()
++        if (exitCode != 0) {
++            throw GradleException("gcc failed compiling goldleaf_opencl.c (exit=$exitCode):\n$output")
++        }
++    }
++}
++
++val compileGoldLeafVulkanNative = tasks.register("compileGoldLeafVulkanNative") {
++    group = "build"
++    description = "Compiles native/goldleaf_vulkan.c into libgoldleaf_vulkan.so when gcc and Vulkan headers are available on Linux."
++    inputs.file(goldLeafVulkanSrcFile)
++    outputs.file(goldLeafVulkanLibFile)
++    val srcFile = goldLeafVulkanSrcFile.asFile
++    val outFileProvider = goldLeafVulkanLibFile
++    val launcherProvider = goldLeafJava25Launcher
++    val gcc = file("/usr/bin/gcc")
++    val vkHeader = file("/usr/include/vulkan/vulkan.h")
++    doLast {
++        val osName = System.getProperty("os.name").lowercase()
++        if (!osName.contains("linux") || !gcc.canExecute() || !vkHeader.isFile) {
++            return@doLast
++        }
++        val javaHome = launcherProvider.get().metadata.installationPath.asFile
++        val jniInclude = javaHome.resolve("include")
++        val jniLinuxInclude = jniInclude.resolve("linux")
++        val outFile = outFileProvider.get().asFile
++        outFile.parentFile.mkdirs()
++        val proc = ProcessBuilder(
++            gcc.absolutePath,
++            "-O2", "-shared", "-fPIC", "-Wall", "-Wextra",
++            "-I${jniInclude.absolutePath}",
++            "-I${jniLinuxInclude.absolutePath}",
++            srcFile.absolutePath,
++            "-ldl", "-lpthread",
++            "-o", outFile.absolutePath
++        ).redirectErrorStream(true).start()
++        val output = proc.inputStream.bufferedReader().readText()
++        val exitCode = proc.waitFor()
++        if (exitCode != 0) {
++            throw GradleException("gcc failed compiling goldleaf_vulkan.c (exit=$exitCode):\n$output")
++        }
++    }
++}
++
++// GoldLeaf - Tier 1 native C11/SIMD accelerator library via JDK 25 FFM (goldleaf-ADR-028)
++val isWindowsBuildHost = System.getProperty("os.name").lowercase().contains("win")
++val hostArchNorm = when (System.getProperty("os.arch").lowercase()) {
++    "amd64", "x86_64" -> "x86_64"
++    "aarch64", "arm64" -> "aarch64"
++    "riscv64", "riscv" -> "riscv64"
++    else -> System.getProperty("os.arch").lowercase()
++}
++val isX86_64BuildHost = hostArchNorm == "x86_64"
++val isAarch64BuildHost = hostArchNorm == "aarch64"
++
++val goldLeafWinNativeOutDir = layout.buildDirectory.dir("goldleaf-native-win")
++val goldLeafAarch64NativeOutDir = layout.buildDirectory.dir("goldleaf-native-aarch64")
++val goldLeafSrcManifestOutDir = layout.buildDirectory.dir("goldleaf-native-src-manifests")
++
++val goldLeafTier1NativeLibFile = goldLeafNativeOutDir.map {
++    it.file(if (isWindowsBuildHost) "goldleaf_native.dll" else "libgoldleaf_native.so")
++}
++val goldLeafTier1NativeWinDllFile = goldLeafWinNativeOutDir.map { it.file("goldleaf_native.dll") }
++val goldLeafTier1NativeAarch64SoFile = goldLeafAarch64NativeOutDir.map { it.file("libgoldleaf_native.so") }
++val goldLeafTier1NativeHeader = layout.projectDirectory.file("native/goldleaf_native.h")
++val goldLeafTier1NativeCoreSrc = layout.projectDirectory.file("native/goldleaf_native_core.c")
++val goldLeafTier1NativeAvx2Src = layout.projectDirectory.file("native/goldleaf_native_avx2.c")
++val goldLeafTier1NativeAvx512Src = layout.projectDirectory.file("native/goldleaf_native_avx512.c")
++val goldLeafTier1NativeNeonSrc = layout.projectDirectory.file("native/goldleaf_native_neon.c")
++val goldLeafTier1NativeTestSrc = layout.projectDirectory.file("native/goldleaf_native_test.c")
++
++val compileGoldLeafNative = tasks.register("compileGoldLeafNative") {
++    group = "build"
++    description = "Compiles portable C11 baseline + isolated AVX2/AVX-512 or ARM64 NEON TUs into libgoldleaf_native.so / goldleaf_native.dll."
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc)
++    outputs.file(goldLeafTier1NativeLibFile)
++    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
++    val avx2Src = goldLeafTier1NativeAvx2Src.asFile
++    val avx512Src = goldLeafTier1NativeAvx512Src.asFile
++    val neonSrc = goldLeafTier1NativeNeonSrc.asFile
++    val outFileProvider = goldLeafTier1NativeLibFile
++    val outDirProvider = goldLeafNativeOutDir
++    val winHost = isWindowsBuildHost
++    val x86Host = isX86_64BuildHost
++    val arm64Host = isAarch64BuildHost
++    doLast {
++        val cc = if (winHost) {
++            listOf("clang.exe", "gcc.exe").firstOrNull { cand ->
++                runCatching { ProcessBuilder(cand, "--version").start().waitFor() == 0 }.getOrDefault(false)
++            }
++        } else {
++            listOf("/usr/bin/gcc", "/usr/bin/clang", "/usr/local/bin/gcc", "/usr/local/bin/clang")
++                .firstOrNull { File(it).canExecute() }
++        } ?: return@doLast
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        val coreObj = outDir.resolve("goldleaf_native_core.o")
++        val avx2Obj = outDir.resolve("goldleaf_native_avx2.o")
++        val avx512Obj = outDir.resolve("goldleaf_native_avx512.o")
++        val neonObj = outDir.resolve("goldleaf_native_neon.o")
++        val outFile = outFileProvider.get().asFile
++
++        fun runCc(args: List<String>, label: String) {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("$cc failed $label (exit=$exitCode):\n$output")
++            }
++        }
++
++        val baseFlags = mutableListOf(cc, "-std=c11", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror")
++        if (!winHost) {
++            baseFlags += listOf("-fPIC", "-fvisibility=hidden")
++        }
++        // Portable C11 baseline (no -march=native per goldleaf-ADR-028 §3.3)
++        runCc(baseFlags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_native_core.c")
++        val linkObjs = mutableListOf(coreObj.absolutePath)
++        if (x86Host) {
++            // Isolated AVX2/BMI2 and AVX-512F/BW/DQ/VL/CD translation units (dispatched only after CPUID+XGETBV check)
++            runCc(
++                baseFlags + listOf("-mavx2", "-mbmi2", "-mfma", "-c", avx2Src.absolutePath, "-o", avx2Obj.absolutePath),
++                "compiling goldleaf_native_avx2.c"
++            )
++            linkObjs += avx2Obj.absolutePath
++            runCc(
++                baseFlags + listOf("-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma", "-c", avx512Src.absolutePath, "-o", avx512Obj.absolutePath),
++                "compiling goldleaf_native_avx512.c"
++            )
++            linkObjs += avx512Obj.absolutePath
++        } else if (arm64Host) {
++            // Isolated ARM64 NEON + runtime-gated SDOT translation unit (dispatched after getauxval check)
++            runCc(
++                baseFlags + listOf("-c", neonSrc.absolutePath, "-o", neonObj.absolutePath),
++                "compiling goldleaf_native_neon.c"
++            )
++            linkObjs += neonObj.absolutePath
++        }
++        val linkArgs = mutableListOf(cc, "-shared")
++        if (winHost) {
++            linkArgs += "-static-libgcc"
++        } else {
++            linkArgs += "-fPIC"
++        }
++        linkArgs += linkObjs
++        if (!winHost) {
++            linkArgs += "-lpthread"
++        }
++        linkArgs += listOf("-lm", "-o", outFile.absolutePath)
++        runCc(linkArgs, "linking ${outFile.name}")
++    }
++}
++
++val compileGoldLeafNativeWindowsCross = tasks.register("compileGoldLeafNativeWindowsCross") {
++    group = "build"
++    description = "Cross-compiles goldleaf_native.dll for Windows x86_64 via x86_64-w64-mingw32-gcc when installed."
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src)
++    outputs.file(goldLeafTier1NativeWinDllFile)
++    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
++    val avx2Src = goldLeafTier1NativeAvx2Src.asFile
++    val avx512Src = goldLeafTier1NativeAvx512Src.asFile
++    val outFileProvider = goldLeafTier1NativeWinDllFile
++    val outDirProvider = goldLeafWinNativeOutDir
++    val mingw = file("/usr/bin/x86_64-w64-mingw32-gcc")
++    doLast {
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        if (System.getProperty("os.name").lowercase().contains("win") || !mingw.canExecute()) {
++            return@doLast
++        }
++        val coreObj = outDir.resolve("goldleaf_native_core_win.o")
++        val avx2Obj = outDir.resolve("goldleaf_native_avx2_win.o")
++        val avx512Obj = outDir.resolve("goldleaf_native_avx512_win.o")
++        val outFile = outFileProvider.get().asFile
++
++        fun runMingw(args: List<String>, label: String) {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("x86_64-w64-mingw32-gcc failed $label (exit=$exitCode):\n$output")
++            }
++        }
++
++        val flags = listOf(mingw.absolutePath, "-std=c11", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror")
++        runMingw(flags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_native_core.c (win64)")
++        runMingw(flags + listOf("-mavx2", "-mbmi2", "-mfma", "-c", avx2Src.absolutePath, "-o", avx2Obj.absolutePath), "compiling goldleaf_native_avx2.c (win64)")
++        runMingw(flags + listOf("-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma", "-c", avx512Src.absolutePath, "-o", avx512Obj.absolutePath), "compiling goldleaf_native_avx512.c (win64)")
++        runMingw(
++            listOf(mingw.absolutePath, "-shared", "-static-libgcc", coreObj.absolutePath, avx2Obj.absolutePath, avx512Obj.absolutePath, "-lm", "-o", outFile.absolutePath),
++            "linking goldleaf_native.dll"
++        )
++    }
++}
++
++val compileGoldLeafNativeLinuxAarch64Cross = tasks.register("compileGoldLeafNativeLinuxAarch64Cross") {
++    group = "build"
++    description = "Cross-compiles libgoldleaf_native.so for Linux aarch64 (ARM64 NEON) via aarch64-linux-gnu-gcc when installed."
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeNeonSrc)
++    outputs.file(goldLeafTier1NativeAarch64SoFile)
++    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
++    val neonSrc = goldLeafTier1NativeNeonSrc.asFile
++    val outFileProvider = goldLeafTier1NativeAarch64SoFile
++    val outDirProvider = goldLeafAarch64NativeOutDir
++    val arm64Host = isAarch64BuildHost
++    val aarch64Cc = listOf("/usr/bin/aarch64-linux-gnu-gcc", "/usr/local/bin/aarch64-linux-gnu-gcc")
++        .map { file(it) }
++        .firstOrNull { it.canExecute() }
++    doLast {
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        if (arm64Host || aarch64Cc == null || !aarch64Cc.canExecute()) {
++            return@doLast
++        }
++        val coreObj = outDir.resolve("goldleaf_native_core_aarch64.o")
++        val neonObj = outDir.resolve("goldleaf_native_neon_aarch64.o")
++        val outFile = outFileProvider.get().asFile
++
++        fun runArm64Cc(args: List<String>, label: String) {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("aarch64-linux-gnu-gcc failed $label (exit=$exitCode):\n$output")
++            }
++        }
++
++        val flags = listOf(aarch64Cc.absolutePath, "-std=c11", "-O3", "-ffp-contract=off", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror")
++        runArm64Cc(flags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_native_core.c (aarch64)")
++        runArm64Cc(flags + listOf("-c", neonSrc.absolutePath, "-o", neonObj.absolutePath), "compiling goldleaf_native_neon.c (aarch64)")
++        runArm64Cc(
++            listOf(aarch64Cc.absolutePath, "-shared", "-fPIC", coreObj.absolutePath, neonObj.absolutePath, "-lpthread", "-lm", "-o", outFile.absolutePath),
++            "linking libgoldleaf_native.so (aarch64)"
++        )
++    }
++}
++
++val testGoldLeafNativeSanitizers = tasks.register("testGoldLeafNativeSanitizers") {
++    group = "verification"
++    description = "Compiles and executes goldleaf_native_test with ASan + UBSan (goldleaf-ADR-028 §5 Gate 2)."
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc, goldLeafTier1NativeTestSrc)
++    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
++    val avx2Src = goldLeafTier1NativeAvx2Src.asFile
++    val avx512Src = goldLeafTier1NativeAvx512Src.asFile
++    val neonSrc = goldLeafTier1NativeNeonSrc.asFile
++    val testSrc = goldLeafTier1NativeTestSrc.asFile
++    val outDirProvider = goldLeafNativeOutDir
++    val x86Host = isX86_64BuildHost
++    val arm64Host = isAarch64BuildHost
++    val clang = file("/usr/bin/clang")
++    val gcc = file("/usr/bin/gcc")
++    doLast {
++        val osName = System.getProperty("os.name").lowercase()
++        val cc = when {
++            clang.canExecute() -> clang
++            gcc.canExecute() -> gcc
++            else -> null
++        }
++        if (!osName.contains("linux") || cc == null) {
++            return@doLast
++        }
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        val coreObj = outDir.resolve("goldleaf_native_core_asan.o")
++        val avx2Obj = outDir.resolve("goldleaf_native_avx2_asan.o")
++        val avx512Obj = outDir.resolve("goldleaf_native_avx512_asan.o")
++        val neonObj = outDir.resolve("goldleaf_native_neon_asan.o")
++        val testBin = outDir.resolve("goldleaf_native_test_asan")
++
++        fun runCmd(args: List<String>, label: String): String {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("$label failed (exit=$exitCode):\n$output")
++            }
++            return output
++        }
++
++        val sanFlags = listOf("-std=c11", "-O1", "-g", "-fno-omit-frame-pointer", "-ffp-contract=off", "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror")
++        runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "ASan compile core")
++        val objs = mutableListOf(coreObj.absolutePath)
++        if (x86Host) {
++            runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-mavx2", "-mbmi2", "-mfma", "-c", avx2Src.absolutePath, "-o", avx2Obj.absolutePath), "ASan compile avx2")
++            objs += avx2Obj.absolutePath
++            runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma", "-c", avx512Src.absolutePath, "-o", avx512Obj.absolutePath), "ASan compile avx512")
++            objs += avx512Obj.absolutePath
++        } else if (arm64Host) {
++            runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-c", neonSrc.absolutePath, "-o", neonObj.absolutePath), "ASan compile neon")
++            objs += neonObj.absolutePath
++        }
++        runCmd(listOf(cc.absolutePath) + sanFlags + listOf(testSrc.absolutePath) + objs + listOf("-lpthread", "-lm", "-o", testBin.absolutePath), "ASan link test")
++        val testOut = runCmd(listOf(testBin.absolutePath), "ASan/UBSan native harness")
++        logger.lifecycle(testOut.trim())
++    }
++}
++
++// GoldLeaf - Precompiled Vanilla native CPU SIMD worldgen bundle (goldleaf-ADR-029)
++val goldLeafWorldgenVanillaLibFile = goldLeafNativeOutDir.map {
++    it.file(if (isWindowsBuildHost) "goldleaf_worldgen_vanilla.dll" else "libgoldleaf_worldgen_vanilla.so")
++}
++val goldLeafWorldgenVanillaWinDllFile = goldLeafWinNativeOutDir.map { it.file("goldleaf_worldgen_vanilla.dll") }
++val goldLeafWorldgenVanillaAarch64SoFile = goldLeafAarch64NativeOutDir.map { it.file("libgoldleaf_worldgen_vanilla.so") }
++val goldLeafWorldgenVanillaHeader = layout.projectDirectory.file("native/goldleaf_worldgen_vanilla.h")
++val goldLeafWorldgenVanillaSrc = layout.projectDirectory.file("native/goldleaf_worldgen_vanilla.c")
++val goldLeafWorldgenVanillaTestSrc = layout.projectDirectory.file("native/goldleaf_worldgen_vanilla_test.c")
++val goldLeafWorldgenVanillaDir = layout.projectDirectory.dir("native/vanilla")
++
++val compileGoldLeafWorldgenVanillaNative = tasks.register("compileGoldLeafWorldgenVanillaNative") {
++    group = "build"
++    description = "Compiles portable C11 + isolated AVX2 Vanilla 26.3 worldgen bundle into libgoldleaf_worldgen_vanilla.so / .dll."
++    inputs.files(goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc)
++    inputs.dir(goldLeafWorldgenVanillaDir)
++    outputs.file(goldLeafWorldgenVanillaLibFile)
++    val srcFile = goldLeafWorldgenVanillaSrc.asFile
++    val vanillaDir = goldLeafWorldgenVanillaDir.asFile
++    val outFileProvider = goldLeafWorldgenVanillaLibFile
++    val outDirProvider = goldLeafNativeOutDir
++    val winHost = isWindowsBuildHost
++    val x86Host = isX86_64BuildHost
++    val arm64Host = isAarch64BuildHost
++    doLast {
++        val cc = if (winHost) {
++            listOf("clang.exe", "gcc.exe").firstOrNull { cand ->
++                runCatching { ProcessBuilder(cand, "--version").start().waitFor() == 0 }.getOrDefault(false)
++            }
++        } else {
++            listOf("/usr/bin/gcc", "/usr/bin/clang", "/usr/local/bin/gcc", "/usr/local/bin/clang")
++                .firstOrNull { File(it).canExecute() }
++        } ?: return@doLast
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        val objDir = outDir.resolve("wg-vanilla-obj")
++        objDir.mkdirs()
++        val outFile = outFileProvider.get().asFile
++
++        fun runCc(args: List<String>, label: String) {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("$cc failed $label (exit=$exitCode):\n$output")
++            }
++        }
++
++        val commonFlags = mutableListOf(
++            cc, "-std=c11", "-O3", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math",
++            "-Wall", "-Wextra", "-Werror",
++            "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare"
++        )
++        if (!winHost) {
++            commonFlags += listOf("-fPIC", "-fvisibility=hidden")
++        }
++
++        val objects = mutableListOf<String>()
++        val coreObj = objDir.resolve("goldleaf_worldgen_vanilla.o")
++        runCc(commonFlags + listOf("-c", srcFile.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_worldgen_vanilla.c")
++        objects += coreObj.absolutePath
++
++        val vanillaCSources = vanillaDir.listFiles { f -> f.isFile && f.name.endsWith(".c") }?.sortedBy { it.name } ?: emptyList()
++        for (cFile in vanillaCSources) {
++            val base = cFile.nameWithoutExtension
++            val scalarObj = objDir.resolve("${base}_scalar.o")
++            val scalarExtra = if (arm64Host) listOf("-DGL_VANILLA_ISA_SUFFIX=_scalar", "-DGL_FORCE_SCALAR") else listOf("-DGL_VANILLA_ISA_SUFFIX=_scalar")
++            runCc(
++                commonFlags + scalarExtra + listOf("-c", cFile.absolutePath, "-o", scalarObj.absolutePath),
++                "compiling ${cFile.name} (scalar)"
++            )
++            objects += scalarObj.absolutePath
++            if (x86Host) {
++                val avx2Obj = objDir.resolve("${base}_avx2.o")
++                runCc(
++                    commonFlags + listOf("-mavx2", "-mbmi2", "-mfma", "-DGL_VANILLA_ISA_SUFFIX=_avx2", "-c", cFile.absolutePath, "-o", avx2Obj.absolutePath),
++                    "compiling ${cFile.name} (avx2)"
++                )
++                objects += avx2Obj.absolutePath
++                val avx512Obj = objDir.resolve("${base}_avx512.o")
++                runCc(
++                    commonFlags + listOf("-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma", "-DGL_VANILLA_ISA_SUFFIX=_avx512", "-c", cFile.absolutePath, "-o", avx512Obj.absolutePath),
++                    "compiling ${cFile.name} (avx512)"
++                )
++                objects += avx512Obj.absolutePath
++            } else if (arm64Host) {
++                val neonObj = objDir.resolve("${base}_neon.o")
++                runCc(
++                    commonFlags + listOf("-DGL_VANILLA_ISA_SUFFIX=_neon", "-c", cFile.absolutePath, "-o", neonObj.absolutePath),
++                    "compiling ${cFile.name} (neon)"
++                )
++                objects += neonObj.absolutePath
++            }
++        }
++
++        val linkArgs = mutableListOf(cc, "-shared")
++        if (winHost) {
++            linkArgs += "-static-libgcc"
++        } else {
++            linkArgs += "-fPIC"
++        }
++        linkArgs += objects
++        linkArgs += "-lm"
++        if (!winHost) {
++            linkArgs += "-lpthread"
++        }
++        linkArgs += listOf("-o", outFile.absolutePath)
++        runCc(linkArgs, "linking ${outFile.name}")
++    }
++}
++
++val compileGoldLeafWorldgenVanillaWindowsCross = tasks.register("compileGoldLeafWorldgenVanillaWindowsCross") {
++    group = "build"
++    description = "Cross-compiles goldleaf_worldgen_vanilla.dll for Windows x86_64 via x86_64-w64-mingw32-gcc when installed."
++    inputs.files(goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc)
++    inputs.dir(goldLeafWorldgenVanillaDir)
++    outputs.file(goldLeafWorldgenVanillaWinDllFile)
++    val srcFile = goldLeafWorldgenVanillaSrc.asFile
++    val vanillaDir = goldLeafWorldgenVanillaDir.asFile
++    val outFileProvider = goldLeafWorldgenVanillaWinDllFile
++    val outDirProvider = goldLeafWinNativeOutDir
++    val mingw = file("/usr/bin/x86_64-w64-mingw32-gcc")
++    doLast {
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        if (System.getProperty("os.name").lowercase().contains("win") || !mingw.canExecute()) {
++            return@doLast
++        }
++        val objDir = outDir.resolve("wg-vanilla-win-obj")
++        objDir.mkdirs()
++        val outFile = outFileProvider.get().asFile
++
++        fun runMingw(args: List<String>, label: String) {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("x86_64-w64-mingw32-gcc failed $label (exit=$exitCode):\n$output")
++            }
++        }
++
++        val commonFlags = listOf(
++            mingw.absolutePath, "-std=c11", "-O3", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math",
++            "-Wall", "-Wextra", "-Werror",
++            "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare"
++        )
++
++        val objects = mutableListOf<String>()
++        val coreObj = objDir.resolve("goldleaf_worldgen_vanilla_win.o")
++        runMingw(commonFlags + listOf("-c", srcFile.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_worldgen_vanilla.c (win64)")
++        objects += coreObj.absolutePath
++
++        val vanillaCSources = vanillaDir.listFiles { f -> f.isFile && f.name.endsWith(".c") }?.sortedBy { it.name } ?: emptyList()
++        for (cFile in vanillaCSources) {
++            val base = cFile.nameWithoutExtension
++            val scalarObj = objDir.resolve("${base}_scalar_win.o")
++            runMingw(
++                commonFlags + listOf("-DGL_VANILLA_ISA_SUFFIX=_scalar", "-c", cFile.absolutePath, "-o", scalarObj.absolutePath),
++                "compiling ${cFile.name} (win64 scalar)"
++            )
++            objects += scalarObj.absolutePath
++            val avx2Obj = objDir.resolve("${base}_avx2_win.o")
++            runMingw(
++                commonFlags + listOf("-mavx2", "-mbmi2", "-mfma", "-DGL_VANILLA_ISA_SUFFIX=_avx2", "-c", cFile.absolutePath, "-o", avx2Obj.absolutePath),
++                "compiling ${cFile.name} (win64 avx2)"
++            )
++            objects += avx2Obj.absolutePath
++            val avx512Obj = objDir.resolve("${base}_avx512_win.o")
++            runMingw(
++                commonFlags + listOf("-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma", "-DGL_VANILLA_ISA_SUFFIX=_avx512", "-c", cFile.absolutePath, "-o", avx512Obj.absolutePath),
++                "compiling ${cFile.name} (win64 avx512)"
++            )
++            objects += avx512Obj.absolutePath
++        }
++
++        runMingw(
++            listOf(mingw.absolutePath, "-shared", "-static-libgcc") + objects + listOf("-lm", "-o", outFile.absolutePath),
++            "linking goldleaf_worldgen_vanilla.dll"
++        )
++    }
++}
++
++val compileGoldLeafWorldgenVanillaLinuxAarch64Cross = tasks.register("compileGoldLeafWorldgenVanillaLinuxAarch64Cross") {
++    group = "build"
++    description = "Cross-compiles libgoldleaf_worldgen_vanilla.so for Linux aarch64 (ARM64 NEON) via aarch64-linux-gnu-gcc when installed."
++    inputs.files(goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc)
++    inputs.dir(goldLeafWorldgenVanillaDir)
++    outputs.file(goldLeafWorldgenVanillaAarch64SoFile)
++    val srcFile = goldLeafWorldgenVanillaSrc.asFile
++    val vanillaDir = goldLeafWorldgenVanillaDir.asFile
++    val outFileProvider = goldLeafWorldgenVanillaAarch64SoFile
++    val outDirProvider = goldLeafAarch64NativeOutDir
++    val arm64Host = isAarch64BuildHost
++    val aarch64Cc = listOf("/usr/bin/aarch64-linux-gnu-gcc", "/usr/local/bin/aarch64-linux-gnu-gcc")
++        .map { file(it) }
++        .firstOrNull { it.canExecute() }
++    doLast {
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        if (arm64Host || aarch64Cc == null || !aarch64Cc.canExecute()) {
++            return@doLast
++        }
++        val objDir = outDir.resolve("wg-vanilla-aarch64-obj")
++        objDir.mkdirs()
++        val outFile = outFileProvider.get().asFile
++
++        fun runArm64Cc(args: List<String>, label: String) {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("aarch64-linux-gnu-gcc failed $label (exit=$exitCode):\n$output")
++            }
++        }
++
++        val commonFlags = listOf(
++            aarch64Cc.absolutePath, "-std=c11", "-O3", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math",
++            "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror",
++            "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare"
++        )
++
++        val objects = mutableListOf<String>()
++        val coreObj = objDir.resolve("goldleaf_worldgen_vanilla_aarch64.o")
++        runArm64Cc(commonFlags + listOf("-c", srcFile.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_worldgen_vanilla.c (aarch64)")
++        objects += coreObj.absolutePath
++
++        val vanillaCSources = vanillaDir.listFiles { f -> f.isFile && f.name.endsWith(".c") }?.sortedBy { it.name } ?: emptyList()
++        for (cFile in vanillaCSources) {
++            val base = cFile.nameWithoutExtension
++            val scalarObj = objDir.resolve("${base}_scalar_aarch64.o")
++            runArm64Cc(
++                commonFlags + listOf("-DGL_VANILLA_ISA_SUFFIX=_scalar", "-DGL_FORCE_SCALAR", "-c", cFile.absolutePath, "-o", scalarObj.absolutePath),
++                "compiling ${cFile.name} (aarch64 scalar)"
++            )
++            objects += scalarObj.absolutePath
++            val neonObj = objDir.resolve("${base}_neon_aarch64.o")
++            runArm64Cc(
++                commonFlags + listOf("-DGL_VANILLA_ISA_SUFFIX=_neon", "-c", cFile.absolutePath, "-o", neonObj.absolutePath),
++                "compiling ${cFile.name} (aarch64 neon)"
++            )
++            objects += neonObj.absolutePath
++        }
++
++        runArm64Cc(
++            listOf(aarch64Cc.absolutePath, "-shared", "-fPIC") + objects + listOf("-lm", "-lpthread", "-o", outFile.absolutePath),
++            "linking libgoldleaf_worldgen_vanilla.so (aarch64)"
++        )
++    }
++}
++
++val generateGoldLeafNativeSourceManifests = tasks.register("generateGoldLeafNativeSourceManifests") {
++    group = "build"
++    description = "Generates META-INF/native/src manifests for unrecognized-architecture gcc/clang fallback compilation."
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc, goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc)
++    inputs.dir(goldLeafWorldgenVanillaDir)
++    outputs.dir(goldLeafSrcManifestOutDir)
++    val vanillaDir = goldLeafWorldgenVanillaDir.asFile
++    val outDirProvider = goldLeafSrcManifestOutDir
++    doLast {
++        val outDir = outDirProvider.get().asFile
++        val nativeManifest = outDir.resolve("goldleaf_native/manifest.txt")
++        nativeManifest.parentFile.mkdirs()
++        nativeManifest.writeText(
++            """
++            header:goldleaf_native.h
++            common:goldleaf_native_core.c
++            avx2:goldleaf_native_avx2.c
++            avx512:goldleaf_native_avx512.c
++            neon:goldleaf_native_neon.c
++            """.trimIndent() + "\n"
++        )
++
++        val wgManifest = outDir.resolve("goldleaf_worldgen_vanilla/manifest.txt")
++        wgManifest.parentFile.mkdirs()
++        val lines = mutableListOf(
++            "header:goldleaf_worldgen_vanilla.h",
++            "header:vanilla/gl_vanilla_hashes.h",
++            "header:vanilla/gl_vanilla_bundle_decls.h",
++            "common:goldleaf_worldgen_vanilla.c"
++        )
++        val vanillaCSources = vanillaDir.listFiles { f -> f.isFile && f.name.endsWith(".c") }?.sortedBy { it.name } ?: emptyList()
++        for (cFile in vanillaCSources) {
++            lines += "dual_isa:vanilla/${cFile.name}"
++        }
++        wgManifest.writeText(lines.joinToString("\n") + "\n")
++    }
++}
++
++val testGoldLeafWorldgenVanillaSanitizers = tasks.register("testGoldLeafWorldgenVanillaSanitizers") {
++    group = "verification"
++    description = "Compiles and executes goldleaf_worldgen_vanilla_test with ASan + UBSan (goldleaf-ADR-029 §4 Gate 2)."
++    inputs.files(goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc, goldLeafWorldgenVanillaTestSrc)
++    inputs.dir(goldLeafWorldgenVanillaDir)
++    val srcFile = goldLeafWorldgenVanillaSrc.asFile
++    val testSrc = goldLeafWorldgenVanillaTestSrc.asFile
++    val vanillaDir = goldLeafWorldgenVanillaDir.asFile
++    val outDirProvider = goldLeafNativeOutDir
++    val x86Host = isX86_64BuildHost
++    val arm64Host = isAarch64BuildHost
++    val clang = file("/usr/bin/clang")
++    val gcc = file("/usr/bin/gcc")
++    doLast {
++        val osName = System.getProperty("os.name").lowercase()
++        val cc = when {
++            clang.canExecute() -> clang
++            gcc.canExecute() -> gcc
++            else -> null
++        }
++        if (!osName.contains("linux") || cc == null) {
++            return@doLast
++        }
++        val outDir = outDirProvider.get().asFile
++        outDir.mkdirs()
++        val objDir = outDir.resolve("wg-vanilla-asan-obj")
++        objDir.mkdirs()
++        val testBin = outDir.resolve("goldleaf_worldgen_vanilla_test_asan")
++
++        fun runCmd(args: List<String>, label: String): String {
++            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
++            val output = proc.inputStream.bufferedReader().readText()
++            val exitCode = proc.waitFor()
++            if (exitCode != 0) {
++                throw GradleException("$label failed (exit=$exitCode):\n$output")
++            }
++            return output
++        }
++
++        val sanFlags = listOf(
++            cc.absolutePath, "-std=c11", "-O1", "-g", "-fno-omit-frame-pointer",
++            "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror",
++            "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare"
++        )
++        val objs = mutableListOf<String>()
++        val coreObj = objDir.resolve("core_asan.o")
++        runCmd(sanFlags + listOf("-c", srcFile.absolutePath, "-o", coreObj.absolutePath), "ASan compile wg core")
++        objs += coreObj.absolutePath
++
++        val vanillaCSources = vanillaDir.listFiles { f -> f.isFile && f.name.endsWith(".c") }?.sortedBy { it.name } ?: emptyList()
++        for (cFile in vanillaCSources) {
++            val base = cFile.nameWithoutExtension
++            val scalarObj = objDir.resolve("${base}_scalar_asan.o")
++            val scalarExtra = if (arm64Host) listOf("-DGL_VANILLA_ISA_SUFFIX=_scalar", "-DGL_FORCE_SCALAR") else listOf("-DGL_VANILLA_ISA_SUFFIX=_scalar")
++            runCmd(
++                sanFlags + scalarExtra + listOf("-c", cFile.absolutePath, "-o", scalarObj.absolutePath),
++                "ASan compile ${cFile.name} (scalar)"
++            )
++            objs += scalarObj.absolutePath
++            if (x86Host) {
++                val avx2Obj = objDir.resolve("${base}_avx2_asan.o")
++                runCmd(
++                    sanFlags + listOf("-mavx2", "-mbmi2", "-mfma", "-DGL_VANILLA_ISA_SUFFIX=_avx2", "-c", cFile.absolutePath, "-o", avx2Obj.absolutePath),
++                    "ASan compile ${cFile.name} (avx2)"
++                )
++                objs += avx2Obj.absolutePath
++                val avx512Obj = objDir.resolve("${base}_avx512_asan.o")
++                runCmd(
++                    sanFlags + listOf("-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma", "-DGL_VANILLA_ISA_SUFFIX=_avx512", "-c", cFile.absolutePath, "-o", avx512Obj.absolutePath),
++                    "ASan compile ${cFile.name} (avx512)"
++                )
++                objs += avx512Obj.absolutePath
++            } else if (arm64Host) {
++                val neonObj = objDir.resolve("${base}_neon_asan.o")
++                runCmd(
++                    sanFlags + listOf("-DGL_VANILLA_ISA_SUFFIX=_neon", "-c", cFile.absolutePath, "-o", neonObj.absolutePath),
++                    "ASan compile ${cFile.name} (neon)"
++                )
++                objs += neonObj.absolutePath
++            }
++        }
++
++        runCmd(
++            sanFlags + listOf(testSrc.absolutePath) + objs + listOf("-lm", "-lpthread", "-o", testBin.absolutePath),
++            "ASan link goldleaf_worldgen_vanilla_test"
++        )
++        val runOut = runCmd(listOf(testBin.absolutePath), "ASan run goldleaf_worldgen_vanilla_test")
++        logger.lifecycle(runOut.trim())
++    }
++}
++
++val generateVanillaWorldgenBundle = tasks.register<JavaExec>("generateVanillaWorldgenBundle") {
++    group = "build"
++    description = "Generates seed-independent Vanilla 26.3 C kernels and 64-bit structural hashes into native/vanilla/."
++    classpath = sourceSets.test.get().runtimeClasspath
++    mainClass.set("dev.leafcraft.goldleaf.worldgen.VanillaWorldgenBundleGenerator")
++    args(layout.projectDirectory.dir("native/vanilla").asFile.absolutePath)
++    jvmArgs("--enable-native-access=ALL-UNNAMED")
++}
++
++tasks.named("compileJava") {
++    dependsOn(verifyBytecodeApiFreshness)
++}
++
++tasks.named<Copy>("processResources") {
++    dependsOn(
++        compileGoldLeafOpenClNative,
++        compileGoldLeafVulkanNative,
++        compileGoldLeafNative,
++        compileGoldLeafWorldgenVanillaNative,
++        compileGoldLeafNativeWindowsCross,
++        compileGoldLeafWorldgenVanillaWindowsCross,
++        compileGoldLeafNativeLinuxAarch64Cross,
++        compileGoldLeafWorldgenVanillaLinuxAarch64Cross,
++        generateGoldLeafNativeSourceManifests
++    )
++    from(goldLeafNativeOutDir) {
++        include("libgoldleaf_opencl.so", "libgoldleaf_vulkan.so", "libgoldleaf_native.so", "libgoldleaf_worldgen_vanilla.so")
++        into("META-INF/native/linux-$hostArchNorm")
++    }
++    from(goldLeafAarch64NativeOutDir) {
++        include("libgoldleaf_native.so", "libgoldleaf_worldgen_vanilla.so")
++        into("META-INF/native/linux-aarch64")
++    }
++    from(layout.projectDirectory.dir("native/prebuilt/linux-aarch64")) {
++        include("*.so")
++        into("META-INF/native/linux-aarch64")
++    }
++    from(goldLeafNativeOutDir) {
++        include("goldleaf_native.dll", "goldleaf_worldgen_vanilla.dll")
++        into("META-INF/native/windows-x86_64")
++    }
++    from(goldLeafWinNativeOutDir) {
++        include("goldleaf_native.dll", "goldleaf_worldgen_vanilla.dll")
++        into("META-INF/native/windows-x86_64")
++    }
++    from(layout.projectDirectory.dir("native/prebuilt/windows-x86_64")) {
++        include("*.dll")
++        into("META-INF/native/windows-x86_64")
++    }
++    // Bundle portable C11 sources so unrecognized architectures (arm64, riscv64, macOS) can compile on first launch.
++    from(layout.projectDirectory.dir("native")) {
++        include("goldleaf_native.h", "goldleaf_native_core.c", "goldleaf_native_avx2.c", "goldleaf_native_avx512.c", "goldleaf_native_neon.c")
++        into("META-INF/native/src/goldleaf_native")
++    }
++    from(goldLeafSrcManifestOutDir.map { it.dir("goldleaf_native") }) {
++        include("manifest.txt")
++        into("META-INF/native/src/goldleaf_native")
++    }
++    from(layout.projectDirectory.dir("native")) {
++        include("goldleaf_worldgen_vanilla.h", "goldleaf_worldgen_vanilla.c", "vanilla/*.h", "vanilla/*.c")
++        into("META-INF/native/src/goldleaf_worldgen_vanilla")
++    }
++    from(goldLeafSrcManifestOutDir.map { it.dir("goldleaf_worldgen_vanilla") }) {
++        include("manifest.txt")
++        into("META-INF/native/src/goldleaf_worldgen_vanilla")
++    }
++}
++
+ tasks.test {
++    dependsOn(compileGoldLeafOpenClNative, compileGoldLeafVulkanNative, compileGoldLeafNative, compileGoldLeafWorldgenVanillaNative)
+     include("**/**TestSuite.class")
+     workingDir = temporaryDir
+     useJUnitPlatform {
+@@ -256,6 +_,14 @@
+     // Hides repeated jline/joml warnings due to forking
+     jvmArgs("--enable-native-access=ALL-UNNAMED")
+     systemProperty("joml.nounsafe", true)
++    systemProperty("goldleaf.opencl.lib", goldLeafNativeLibFile.get().asFile.absolutePath)
++    systemProperty("goldleaf.vulkan.lib", goldLeafVulkanLibFile.get().asFile.absolutePath)
++    systemProperty("goldleaf.native.lib", goldLeafTier1NativeLibFile.get().asFile.absolutePath)
++    systemProperty("goldleaf.worldgen.native.lib", goldLeafWorldgenVanillaLibFile.get().asFile.absolutePath)
++    if (providers.systemProperty("goldleaf.bench.native").getOrElse("false") == "true") {
++        systemProperty("goldleaf.bench.native", "true")
++        testLogging.showStandardStreams = true
++    }
+ }
+ 
+ tasks.withType<io.papermc.paperweight.tasks.CreateBundlerJar>().configureEach {
 @@ -264,7 +_,7 @@
      )
  }

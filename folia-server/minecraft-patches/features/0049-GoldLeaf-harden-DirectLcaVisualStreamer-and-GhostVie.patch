@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:11:44 -0600
+Subject: [PATCH] GoldLeaf: harden DirectLcaVisualStreamer and GhostViewRing
+ guards and live invalidation recall
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index f79f33450a71613e71a7ba7123662465227a2a6c..63f9d5fc3c2782c42307270fdc398b2039d9da6c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -1547,7 +1547,8 @@ public final class RegionizedPlayerChunkLoader {
+             final boolean periodicDynamicSimRefresh =
+                 (tickViewDistance < configuredTickDistance || ghostViewEnabled)
+                     && (this.world.getGameTime() % 20L) == 0L;
+-            if (unchanged && !periodicDynamicSimRefresh) {
++            final boolean hasInvalidatedGhost = this.goldleaf$ghostViewRingTracker.hasAnyInvalidated();
++            if (unchanged && !periodicDynamicSimRefresh && !hasInvalidatedGhost) {
+                 final boolean hasPendingWork = !this.loadQueue.isEmpty()
+                     || !this.loadingQueue.isEmpty()
+                     || !this.genQueue.isEmpty()

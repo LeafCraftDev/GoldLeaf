@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:49:43 -0600
+Subject: [PATCH] GoldLeaf: raise default chunk-loading-basic send/load rates
+ to 250/300
+
+
+diff --git a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+index 4494faf9d916815b21e9021dba7c15c6387aad21..dd3cac8d7c8fab5e71247d0a2c5350b143f86d54 100644
+--- a/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java
+@@ -38,15 +38,15 @@ public class GlobalConfiguration extends ConfigurationPart {
+     public ChunkLoadingBasic chunkLoadingBasic;
+ 
+     public class ChunkLoadingBasic extends ConfigurationPart {
+-        @Comment("The maximum rate in chunks per second that the server will send to any individual player. Set to -1 to disable this limit.")
+-        public double playerMaxChunkSendRate = 75.0;
++        @Comment("The maximum rate in chunks per second that the server will send to any individual player. Set to -1 to disable this limit. GoldLeaf defaults to 250.0 (up from 75.0) for high view-distance .lca/SIMD/GPU streaming without mutating existing configs.")
++        public double playerMaxChunkSendRate = 250.0;
+ 
+         @Comment(
+             "The maximum rate at which chunks will load for any individual player. " +
+             "Note that this setting also affects chunk generations, since a chunk load is always first issued to test if a" +
+-            "chunk is already generated. Set to -1 to disable this limit."
++            "chunk is already generated. Set to -1 to disable this limit. GoldLeaf defaults to 300.0 (up from 100.0)."
+         )
+-        public double playerMaxChunkLoadRate = 100.0;
++        public double playerMaxChunkLoadRate = 300.0;
+ 
+         @Comment("The maximum rate at which chunks will generate for any individual player. Set to -1 to disable this limit.")
+         public double playerMaxChunkGenerateRate = -1.0;

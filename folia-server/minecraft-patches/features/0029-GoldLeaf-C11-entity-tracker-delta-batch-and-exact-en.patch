@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 15:35:38 -0600
+Subject: [PATCH] GoldLeaf: C11 entity tracker delta batch and exact entity
+ tick fast-paths
+
+Co-authored-by: Junie <junie@jetbrains.com>
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index 1e016ed4f6f85e1858c83d9ddae9e8994efac345..83af2b1547842f59f9b94ab4dd8e42b8f08ad59d 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -102,6 +102,10 @@ public final class RegionizedWorldData {
+                 from.goldleafSlabState.detachAll();
+                 from.goldleafSlabState = null;
+             }
++            if (from.goldleafTrackerSlab != null) {
++                from.goldleafTrackerSlab.close();
++                from.goldleafTrackerSlab = null;
++            }
+             if (into.goldleafSlabState != null) {
+                 into.goldleafSlabState.markNeedsFullSync();
+             }
+@@ -216,6 +220,10 @@ public final class RegionizedWorldData {
+                 from.goldleafSlabState.detachAll();
+                 from.goldleafSlabState = null;
+             }
++            if (from.goldleafTrackerSlab != null) {
++                from.goldleafTrackerSlab.close();
++                from.goldleafTrackerSlab = null;
++            }
+             // block ticking
+             for (final BlockEventData blockEventData : from.blockEvents) {
+                 final BlockPos pos = blockEventData.pos();
+@@ -440,6 +448,8 @@ public final class RegionizedWorldData {
+     public dev.leafcraft.goldleaf.compute.RegionEntitySlabState goldleafSlabState; // GoldLeaf - write-through DMA entity slab (ADR-027)
+     public final dev.leafcraft.goldleaf.compute.EntityOverflowGovernor goldleafOverflowGovernor = new dev.leafcraft.goldleaf.compute.EntityOverflowGovernor(); // GoldLeaf - per-region Tier 3 overflow governor (ADR-035)
+     public final dev.leafcraft.goldleaf.compute.AcquirePoiReachabilityCache goldleafPoiNegCache = new dev.leafcraft.goldleaf.compute.AcquirePoiReachabilityCache(); // GoldLeaf - per-region AcquirePoi negative reachability cache (ADR-035)
++    @Nullable
++    public dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab goldleafTrackerSlab; // GoldLeaf - per-region C11 tracker delta slab (ADR-035)
+     // GoldLeaf end - lazy RegionizedWorldData heavy subsystems (ADR-003)
+     public final List<LevelChunk> temporaryChunkTickList = new java.util.ArrayList<>();
+     public final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceLinkedOpenHashSet<>();
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 5685914d4340e7dde1047a4f9642962efaa26068..93062fabbbbdb56d06fad7156c882db2ba0f79ad 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1111,7 +1111,39 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         try {
+             final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.world.entity.Entity> trackerEntities = worldData.trackerEntities; // Folia - region threading
+             final Entity[] trackerEntitiesRaw = trackerEntities.getRawDataUnchecked();
+-            for (int i = 0, len = totalEntities = trackerEntities.size(); i < len; ++i) { // Folia - region profiler
++            final int len = totalEntities = trackerEntities.size();
++            // GoldLeaf start - batched C11 tracker delta evaluation (ADR-035)
++            dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab trackerSlab = null;
++            int[] batchIndices = null;
++            int batchCount = 0;
++            if (len >= 64 && dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.isEnabled()) {
++                trackerSlab = worldData.goldleafTrackerSlab;
++                if (trackerSlab == null || trackerSlab.isClosed()) {
++                    trackerSlab = new dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab();
++                    worldData.goldleafTrackerSlab = trackerSlab;
++                }
++                final int cap = trackerSlab.ensureCapacity(len);
++                if (cap > 0) {
++                    batchIndices = trackerSlab.scratchBatchIndices(len);
++                    for (int i = 0; i < len; ++i) {
++                        final Entity entity = trackerEntitiesRaw[i];
++                        final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity) entity).moonrise$getTrackedEntity();
++                        if (tracker != null && batchCount < cap
++                            && (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity) tracker).moonrise$hasPlayers()
++                                || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING))
++                            && tracker.serverEntity.goldleaf$prepareBatchDelta(trackerSlab, batchCount)) {
++                            batchIndices[i] = batchCount++;
++                        } else {
++                            batchIndices[i] = -1;
++                        }
++                    }
++                    if (batchCount > 0 && !trackerSlab.evaluateBatch(batchCount)) {
++                        batchIndices = null;
++                    }
++                }
++            }
++            // GoldLeaf end - batched C11 tracker delta evaluation (ADR-035)
++            for (int i = 0; i < len; ++i) { // Folia - region profiler
+                 final Entity entity = trackerEntitiesRaw[i];
+                 final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
+                 if (tracker == null) {
+@@ -1120,7 +1152,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                 ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$tick(nearbyPlayers.getChunk(entity.chunkPosition())); // Folia - region threading
+                 if (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$hasPlayers()
+                     || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING)) {
+-                    tracker.serverEntity.sendChanges();
++                    final int bIdx = (batchIndices != null) ? batchIndices[i] : -1;
++                    if (bIdx < 0 || !tracker.serverEntity.goldleaf$tryCompleteStationaryBatch(trackerSlab.readFlags(bIdx))) {
++                        tracker.serverEntity.sendChanges();
++                    }
+                 }
+             }
+         } finally {
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 48eaad3bf8093d921812a126a9414b23d1fd5bf8..e66ccbb0ddb2c7fee3dea566a6555aa595fa3ae9 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -113,6 +113,76 @@ public class ServerEntity {
+     }
+     // Paper end - fix desync when a player is added to the tracker
+ 
++    // GoldLeaf start - exact C11 batched tracker stationary fast-path (ADR-035)
++    public boolean goldleaf$prepareBatchDelta(
++        final dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab slab,
++        final int idx
++    ) {
++        if (this.forceStateResync
++            || this.entity.needsSync
++            || this.entity.syncPosition
++            || this.entity.syncVelocity
++            || this.wasRiding
++            || (this.trackDelta && !this.entity.getDeltaMovement().equals(this.lastSentMovement))
++            || this.teleportDelay >= 400
++            || (this.tickCount % 60) == 0
++            || this.wasOnGround != this.entity.onGround()
++            || !this.updateInterval.test(this.tickCount)
++            || this.entity.isPassenger()
++            || this.entity.getRequiresPrecisePosition()
++            || this.entity instanceof ItemFrame
++            || this.entity instanceof AbstractMinecart
++            || this.entity instanceof AbstractArrow
++            || this.entity instanceof ServerPlayer
++            || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity) this.entity).moonrise$isHardColliding()
++            || !this.entity.getPassengers().equals(this.lastPassengers)
++            || this.entity.getEntityData().isDirty()) {
++            return false;
++        }
++        if (this.entity instanceof LivingEntity living
++            && (living.isFallFlying() || !living.getAttributes().getAttributesToSync().isEmpty())) {
++            return false;
++        }
++        final Vec3 currentPosition = this.entity.trackingPosition();
++        final Vec3 base = this.positionCodec.base;
++        slab.writeRecord(
++            idx,
++            currentPosition.x,
++            currentPosition.y,
++            currentPosition.z,
++            base.x,
++            base.y,
++            base.z,
++            this.entity.getYRot(),
++            this.entity.getXRot(),
++            this.entity.getYHeadRot(),
++            this.lastSentYRot,
++            this.lastSentXRot,
++            this.lastSentYHeadRot
++        );
++        return true;
++    }
++
++    public boolean goldleaf$tryCompleteStationaryBatch(final byte deltaFlags) {
++        if (deltaFlags != 0) {
++            return false;
++        }
++        this.entity.updateDataBeforeSync();
++        if (this.entity.getEntityData().isDirty()
++            || this.entity.needsSync
++            || this.entity.syncPosition
++            || this.entity.syncVelocity) {
++            return false;
++        }
++        this.teleportDelay++;
++        this.interpolationTracker.clear();
++        this.wasRiding = false;
++        this.tickCount++;
++        dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab.recordFastPathSkip();
++        return true;
++    }
++    // GoldLeaf end - exact C11 batched tracker stationary fast-path (ADR-035)
++
+     public void sendChanges() {
+         // Paper start - optimise collisions
+         if (((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)this.entity).moonrise$isHardColliding()) {
+@@ -124,7 +194,7 @@ public class ServerEntity {
+         if (!passengers.equals(this.lastPassengers)) {
+             this.synchronizer.sendToTrackingPlayers(new ClientboundSetPassengersPacket(this.entity));
+             // Paper start - Allow riding players
+-            if (this.entity instanceof ServerPlayer player) {
++            if (this.entity instanceof ServerPlayer player && !player.isShardReplica && player.connection != null) {
+                 player.connection.send(new ClientboundSetPassengersPacket(this.entity));
+             }
+             // Paper end - Allow riding players
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 3bb781ed2bf85cc6245ba45362303ba98aa4e2dd..41b404d81afe64a34084e6ac621b174ed88249b0 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1898,6 +1898,32 @@ public abstract class Entity
+         boolean movedFar = from.distanceToSqr(to) > Mth.square(0.9999900000002526);
+         boolean debugEntityBlockIntersections = this.level instanceof ServerLevel serverLevel
+             && serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS);
++        // GoldLeaf start - O(1) single-section hasOnlyAir early-out (100% exact vanilla parity)
++        if (!debugEntityBlockIntersections && this.level instanceof ServerLevel airCheckLevel) {
++            final double dxMove = to.x - from.x;
++            final double dyMove = to.y - from.y;
++            final double dzMove = to.z - from.z;
++            final int minBx = Mth.floor(Math.min(deflatedBoundingBoxAtTarget.minX, deflatedBoundingBoxAtTarget.minX - dxMove));
++            final int maxBx = Mth.floor(Math.max(deflatedBoundingBoxAtTarget.maxX, deflatedBoundingBoxAtTarget.maxX - dxMove));
++            final int minBy = Mth.floor(Math.min(deflatedBoundingBoxAtTarget.minY, deflatedBoundingBoxAtTarget.minY - dyMove));
++            final int maxBy = Mth.floor(Math.max(deflatedBoundingBoxAtTarget.maxY, deflatedBoundingBoxAtTarget.maxY - dyMove));
++            final int minBz = Mth.floor(Math.min(deflatedBoundingBoxAtTarget.minZ, deflatedBoundingBoxAtTarget.minZ - dzMove));
++            final int maxBz = Mth.floor(Math.max(deflatedBoundingBoxAtTarget.maxZ, deflatedBoundingBoxAtTarget.maxZ - dzMove));
++            final int cx = minBx >> 4;
++            final int cy = minBy >> 4;
++            final int cz = minBz >> 4;
++            if (cx == (maxBx >> 4) && cy == (maxBy >> 4) && cz == (maxBz >> 4)) {
++                final net.minecraft.world.level.chunk.LevelChunk chunk = airCheckLevel.getChunkIfLoaded(cx, cz);
++                if (chunk != null) {
++                    final int secIdx = chunk.getSectionIndex(minBy);
++                    final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                    if (secIdx >= 0 && secIdx < sections.length && sections[secIdx].hasOnlyAir()) {
++                        return 0;
++                    }
++                }
++            }
++        }
++        // GoldLeaf end - O(1) single-section hasOnlyAir early-out
+         AtomicInteger iterations = new AtomicInteger();
+         BlockGetter.forEachBlockIntersectedBetween(
+             from,
+@@ -3904,10 +3930,9 @@ public abstract class Entity
+ 
+     public void setSharedFlag(final @Entity.Flags int flag, final boolean value) {
+         byte currentValue = this.entityData.get(DATA_SHARED_FLAGS_ID);
+-        if (value) {
+-            this.entityData.set(DATA_SHARED_FLAGS_ID, (byte)(currentValue | 1 << flag));
+-        } else {
+-            this.entityData.set(DATA_SHARED_FLAGS_ID, (byte)(currentValue & ~(1 << flag)));
++        byte newValue = value ? (byte) (currentValue | (1 << flag)) : (byte) (currentValue & ~(1 << flag));
++        if (newValue != currentValue) { // GoldLeaf - skip redundant SynchedEntityData.set on unchanged flag
++            this.entityData.set(DATA_SHARED_FLAGS_ID, newValue);
+         }
+     }
+ 
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index e33952eef4b0f1e82ea21e0ccbd41065ed4fe041..32bef4b9d6bf1837da5c23fc6da1f9bec9c53739 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3824,7 +3824,10 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+         if (this.level() instanceof ServerLevel serverLevel) {
+             profiler.push("freezing");
+             if ((!this.isInPowderSnow || !this.canFreeze()) && !this.freezeLocked) { // Paper - Freeze Tick Lock API
+-                this.setTicksFrozen(Math.max(0, this.getTicksFrozen() - 2));
++                final int ticksFrozen = this.getTicksFrozen();
++                if (ticksFrozen > 0) { // GoldLeaf - skip redundant SynchedEntityData.set(0) for unfrozen mobs
++                    this.setTicksFrozen(Math.max(0, ticksFrozen - 2));
++                }
+             }
+ 
+             this.removeFrost();

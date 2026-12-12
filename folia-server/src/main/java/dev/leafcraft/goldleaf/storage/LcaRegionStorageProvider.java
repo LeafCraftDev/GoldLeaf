@@ -1,0 +1,1226 @@
+package dev.leafcraft.goldleaf.storage;
+
+import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
+import ca.spottedleaf.moonrise.common.util.TickThread;
+import ca.spottedleaf.moonrise.patches.chunk_system.io.MoonriseRegionFileIO;
+import ca.spottedleaf.moonrise.patches.nbt_rw.FastNBTParser;
+import ca.spottedleaf.moonrise.spi.ChunkResidencySpi;
+import ca.spottedleaf.moonrise.spi.DirectSectionSerializationSpi;
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.nativeaccel.LinuxPageCacheAdvisor;
+import dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine;
+import dev.leafcraft.goldleaf.sharding.GoldLeafShardLeaseTable;
+import dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar;
+import io.github.dailystruggle.anvil.LcaDecodedChunkMeta;
+import io.github.dailystruggle.anvil.LcaRegionFileStorage;
+import io.github.dailystruggle.anvil.LcaRegionReader;
+import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
+import io.papermc.paper.threadedregions.TickRegions;
+import io.papermc.paper.threadedregions.spi.RegionShardFence;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Function;
+import java.util.function.IntFunction;
+import net.minecraft.SharedConstants;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.StreamTagVisitor;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Layer 2 {@code .lca} ({@code LCA-ICD-3.0}) disk storage provider backed by
+ * {@link LcaRegionFileStorage} ({@code goldleaf-ADR-005} Stage 1).
+ *
+ * <p>Handles {@code region/}, {@code entities/}, and {@code poi/} folders transparently by
+ * inferring the {@code storageKind} from the target directory path, with zero references to
+ * {@code ServerLevel} or tick-thread state ({@code DSN-3}, {@code S-005}).</p>
+ *
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-030, goldleaf-ADR-038, goldleaf-ADR-040, anvil-api-ADR-007
+ * @trace S-002, S-004, S-005
+ */
+public final class LcaRegionStorageProvider implements RegionStorageProvider {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(LcaRegionStorageProvider.class);
+    private static final int DEFAULT_MIN_SECTION_Y = -4;
+    private static final int DEFAULT_SECTION_COUNT = 24;
+    private static final int DEFAULT_DATA_VERSION = 4189;
+    private static final double DEFAULT_COMPACT_THRESHOLD = 0.35;
+
+    private final Path folder;
+    private final LcaRegionFileStorage storage;
+    private final String worldId;
+    private final boolean isRegionVoxelStorage;
+    private final AtomicLong directCoWWriteBypasses = new AtomicLong();
+    private final AtomicLong postWriteResidencyReadBacks = new AtomicLong();
+    private final LongAdder fencedRemoteWritesSkipped = new LongAdder();
+    private final LongAdder overlapDeltasApplied = new LongAdder();
+    private final Object prioritizedDictSyncLock = new Object();
+    private final AtomicInteger lastBoundPrioritizedDictVersion = new AtomicInteger(-1);
+    private final Set<Long> subscribedRemoteRegions = ConcurrentHashMap.newKeySet();
+    private final Set<Path> pendingPageCacheEvictions = ConcurrentHashMap.newKeySet();
+    private final LinuxPageCacheAdvisor pageCacheAdvisor = new LinuxPageCacheAdvisor(LcaRegionStorageProvider::pageCacheAdvisorConfig);
+    private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static LinuxPageCacheAdvisor.Config pageCacheAdvisorConfig() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.nativeAccel == null) {
+            return LinuxPageCacheAdvisor.Config.defaults();
+        }
+        return new LinuxPageCacheAdvisor.Config(
+            cfg.nativeAccel.pageCacheAdvisorEnabled,
+            cfg.nativeAccel.pageCacheAdvisorAutoDetectCgroupV2,
+            Math.max(0L, cfg.nativeAccel.pageCacheAdvisorMinFileBytes)
+        );
+    }
+
+    public LinuxPageCacheAdvisor pageCacheAdvisor() {
+        return this.pageCacheAdvisor;
+    }
+
+    /**
+     * Advises the Linux kernel to drop OS page-cache pages for the region file containing
+     * {@code (chunkX, chunkZ)} when invoked off tick threads ({@code S-005}, {@code goldleaf-ADR-038}).
+     */
+    public boolean adviseRegionPageCacheOffThread(final int chunkX, final int chunkZ) {
+        if (TickThread.isTickThread() || !this.pageCacheAdvisor.isActive()) {
+            return false;
+        }
+        return this.pageCacheAdvisor.adviseEvictedRegion(regionFilePath(chunkX, chunkZ));
+    }
+
+    public LcaRegionStorageProvider(final Path folder, final LcaRegionFileStorage storage) {
+        this(folder, storage, inferWorldId(folder), LcaRegionFileStorage.inferStorageKindFromPath(folder) == 0);
+    }
+
+    public LcaRegionStorageProvider(
+        final Path folder,
+        final LcaRegionFileStorage storage,
+        final @Nullable String worldId,
+        final boolean isRegionVoxelStorage
+    ) {
+        this.folder = Objects.requireNonNull(folder, "folder");
+        this.storage = Objects.requireNonNull(storage, "storage");
+        this.worldId = (worldId != null && !worldId.isBlank()) ? worldId : inferWorldId(folder);
+        this.isRegionVoxelStorage = isRegionVoxelStorage;
+        if (this.isRegionVoxelStorage) {
+            if (this.storage.storageKind() == 0 && net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.size() > 0) {
+                this.lastBoundPrioritizedDictVersion.set(
+                    GoldLeafPrioritizedLcaDictionary.get().syncTo(
+                        this.storage, this.lastBoundPrioritizedDictVersion.get()
+                    )
+                );
+            }
+            LcaResidencyManager.global().registerStorageProvider(this.worldId, this);
+        }
+    }
+
+    public static LcaRegionStorageProvider open(
+        final Path folder,
+        final GoldLeafConfig.Storage storageConfig
+    ) {
+        return open(folder, storageConfig, null);
+    }
+
+    public static LcaRegionStorageProvider open(
+        final Path folder,
+        final GoldLeafConfig.Storage storageConfig,
+        final @Nullable String worldId
+    ) {
+        Objects.requireNonNull(folder, "folder");
+        Objects.requireNonNull(storageConfig, "storageConfig");
+        final int storageKind = LcaRegionFileStorage.inferStorageKindFromPath(folder);
+        final boolean useLcd2 = "mode-b".equalsIgnoreCase(storageConfig.lcaMode)
+            || "archival".equalsIgnoreCase(storageConfig.lcaMode)
+            || storageConfig.lcaModeBLcd2;
+        final LcaRegionFileStorage lca = new LcaRegionFileStorage(
+            folder,
+            storageKind,
+            DEFAULT_MIN_SECTION_Y,
+            DEFAULT_SECTION_COUNT,
+            DEFAULT_DATA_VERSION,
+            useLcd2,
+            storageConfig.autoMigrateMca,
+            storageConfig.backupMigratedMca,
+            Math.max(1, storageConfig.maxOpenRegions),
+            DEFAULT_COMPACT_THRESHOLD
+        );
+        try {
+            // Commit each chunk immediately to the OS page cache via CoW positional FileChannel.write
+            // (matching vanilla .mca durability and preventing data loss when Folia's RegionShutdownThread
+            // exits with 0 active regions), while avoiding 6+ MiB G1GC humongous read-ahead arrays.
+            lca.configureBufferedIo(false, 1, 4096, false, 4);
+        } catch (final IOException ex) {
+            LOGGER.warn("Failed to configure buffered I/O on .lca storage {}", folder, ex);
+        }
+        // Match vanilla Paper/Folia .mca shutdown behavior: flush all pending writes to OS page cache
+        // on close, and only issue per-file channel.force(false) fdatasync when explicitly requested.
+        lca.setForceSyncOnClose(Boolean.getBoolean("leafanvil.fsync.onClose"));
+        return new LcaRegionStorageProvider(folder, lca, worldId, storageKind == 0);
+    }
+
+    static String inferWorldId(final Path folder) {
+        final Path parent = folder.getParent();
+        if (parent != null && parent.getFileName() != null) {
+            final String name = parent.getFileName().toString();
+            final Path grandParent = parent.getParent();
+            final Path greatGrandParent = grandParent != null ? grandParent.getParent() : null;
+            if (grandParent != null && grandParent.getFileName() != null
+                && greatGrandParent != null && greatGrandParent.getFileName() != null
+                && "dimensions".equalsIgnoreCase(greatGrandParent.getFileName().toString())) {
+                return grandParent.getFileName().toString() + ":" + name;
+            }
+            if ("DIM-1".equalsIgnoreCase(name)) {
+                return "minecraft:the_nether";
+            }
+            if ("DIM1".equalsIgnoreCase(name)) {
+                return "minecraft:the_end";
+            }
+            if ("world".equalsIgnoreCase(name)) {
+                return LcaResidencyManager.DEFAULT_WORLD_ID;
+            }
+        }
+        return parent != null ? parent.toAbsolutePath().normalize().toString() : folder.toAbsolutePath().normalize().toString();
+    }
+
+    public String worldId() {
+        return this.worldId;
+    }
+
+    public long directCoWWriteBypasses() {
+        return this.directCoWWriteBypasses.get();
+    }
+
+    public long postWriteResidencyReadBacks() {
+        return this.postWriteResidencyReadBacks.get();
+    }
+
+    public long fencedRemoteWritesSkipped() {
+        return this.fencedRemoteWritesSkipped.sum();
+    }
+
+    public String storageCategory() {
+        final Path name = this.folder.getFileName();
+        return name != null ? name.toString() : "region";
+    }
+
+    private Path regionFilePath(final int chunkX, final int chunkZ) {
+        return this.folder.resolve("r." + (chunkX >> 5) + "." + (chunkZ >> 5) + ".lca");
+    }
+
+    private boolean isRemotelyLeasedForWriteFence(final int chunkX, final int chunkZ) {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.sharding == null || !cfg.sharding.enabled
+            || cfg.sharding.storage == null || !cfg.sharding.storage.enforceLeaseWriteFence) {
+            return false;
+        }
+        final RegionShardFence fence = RegionShardFence.get();
+        if (fence == null) {
+            return false;
+        }
+        final int rawShift = TickRegions.getRegionChunkShift();
+        final int sectionShift = rawShift >= 31 ? 4 : rawShift;
+        final int sectionX = chunkX >> sectionShift;
+        final int sectionZ = chunkZ >> sectionShift;
+        if (fence instanceof GoldLeafShardLeaseTable table) {
+            return table.resolveRemoteShardIdForWorld(this.worldId, sectionX, sectionZ) != null;
+        }
+        return fence.isRemoteLeasedSection(null, sectionX, sectionZ);
+    }
+
+    private void notifyDirtyRegionForColdSync(final int chunkX, final int chunkZ) {
+        final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
+        if (coordinator == null) {
+            return;
+        }
+        coordinator.markDirtyRegion(
+            this.worldId,
+            storageCategory(),
+            chunkX >> 5,
+            chunkZ >> 5,
+            regionFilePath(chunkX, chunkZ),
+            this
+        );
+    }
+
+    private void hydrateFromColdStoreIfMissing(final int chunkX, final int chunkZ) throws IOException {
+        notifyRemoteRegionSubscriptionIfNeeded(chunkX, chunkZ);
+        final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
+        if (coordinator == null || isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            return;
+        }
+        coordinator.hydrateIfMissingLocally(
+            this.worldId,
+            storageCategory(),
+            chunkX >> 5,
+            chunkZ >> 5,
+            regionFilePath(chunkX, chunkZ),
+            this
+        );
+    }
+
+    private void notifyRemoteRegionSubscriptionIfNeeded(final int chunkX, final int chunkZ) {
+        if (!this.isRegionVoxelStorage) {
+            return;
+        }
+        final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+        if (engine == null) {
+            return;
+        }
+        final int rawShift = TickRegions.getRegionChunkShift();
+        final int sectionShift = rawShift >= 31 ? 4 : rawShift;
+        final String remoteOwner = engine.leaseTable().resolveRemoteShardIdForWorld(
+            this.worldId,
+            chunkX >> sectionShift,
+            chunkZ >> sectionShift
+        );
+        if (remoteOwner == null) {
+            return;
+        }
+        final int regionX = chunkX >> 5;
+        final int regionZ = chunkZ >> 5;
+        final long regionKey = CoordinateUtils.getChunkKey(regionX, regionZ);
+        if (this.subscribedRemoteRegions.add(regionKey)) {
+            engine.subscribeToRegion(
+                this.worldId,
+                regionX,
+                regionZ,
+                remoteOwner,
+                GoldLeafShardEngine.DEFAULT_REGION_SUBSCRIPTION_TTL_MS
+            );
+        }
+    }
+
+    /**
+     * Unsubscribes this storage provider from packed {@code 0x10} updates for a non-owned region
+     * when it is unloaded or evicted from local memory/NVMe ({@code S-002}).
+     */
+    public void unsubscribeRemoteRegion(final int regionX, final int regionZ) {
+        final long regionKey = CoordinateUtils.getChunkKey(regionX, regionZ);
+        if (!this.subscribedRemoteRegions.remove(regionKey)) {
+            return;
+        }
+        final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+        if (engine != null) {
+            engine.unsubscribeFromRegion(this.worldId, regionX, regionZ);
+        }
+    }
+
+    public Path folder() {
+        return this.folder;
+    }
+
+    public LcaRegionFileStorage delegate() {
+        return this.storage;
+    }
+
+    /**
+     * Strictly non-blocking in-memory chunk presence check safe for Folia region tick threads
+     * ({@code goldleaf-ADR-040}, {@code S-005}).
+     */
+    public LcaRegionFileStorage.PresenceState tryCheckPresenceNonBlocking(final int chunkX, final int chunkZ) {
+        if (this.closed.get() || !this.isRegionVoxelStorage) {
+            return LcaRegionFileStorage.PresenceState.ABSENT;
+        }
+        return this.storage.tryCheckPresenceNonBlocking(chunkX, chunkZ);
+    }
+
+    /**
+     * Bound off-heap {@code .lca} view paired with decoded metadata for zero-hydration visual
+     * streaming ({@code goldleaf-ADR-040}). Must be called strictly on off-tick I/O workers
+     * ({@code S-005}).
+     */
+    public record VisualStreamReadPayload(
+        LcaRegionReader.DirectOffHeapChunkView view,
+        LcaDecodedChunkMeta meta
+    ) {
+    }
+
+    public @Nullable VisualStreamReadPayload readDirectOffHeapForVisualStream(
+        final int chunkX,
+        final int chunkZ
+    ) throws IOException {
+        if (this.closed.get() || !this.isRegionVoxelStorage) {
+            return null;
+        }
+        final LcaRegionReader.DirectOffHeapChunkView raw = this.storage.readDirectOffHeapChunkView(
+            chunkX,
+            chunkZ,
+            LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+        );
+        if (raw == null) {
+            return null;
+        }
+        final LcaRegionReader.DirectOffHeapChunkView bound = raw.bind();
+        if (bound == null || bound.directMeta() == null) {
+            return null;
+        }
+        return new VisualStreamReadPayload(bound, bound.directMeta());
+    }
+
+    @Override
+    public boolean doesRegionFileNotExistNoIO(final int chunkX, final int chunkZ) {
+        // Defer to readData() on Moonrise I/O threads so .lca / legacy .mca lookup stays authoritative
+        return false;
+    }
+
+    @Override
+    public MoonriseRegionFileIO.RegionDataController.WriteData startWrite(
+        final int chunkX,
+        final int chunkZ,
+        final @Nullable CompoundTag compound
+    ) throws IOException {
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            if (compound != null
+                && compound.paper$getDirectLoadAttachment() instanceof LcaDirectSectionSerializer.DirectFreshLcaWritePayload freshPayload) {
+                freshPayload.releaseResources();
+            }
+            this.fencedRemoteWritesSkipped.increment();
+            return new MoonriseRegionFileIO.RegionDataController.WriteData(
+                compound,
+                MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
+                null,
+                ignoredRegionFile -> {
+                }
+            );
+        }
+
+        if (compound == null) {
+            return new MoonriseRegionFileIO.RegionDataController.WriteData(
+                null,
+                MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.DELETE,
+                null,
+                null
+            );
+        }
+
+        if (compound.getBooleanOr(LcaRegionFileStorage.DIRECT_COW_COMMITTED_TAG, false)) {
+            this.directCoWWriteBypasses.incrementAndGet();
+            return new MoonriseRegionFileIO.RegionDataController.WriteData(
+                compound,
+                MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
+                null,
+                ignoredRegionFile -> {
+                }
+            );
+        }
+
+        final Object directAttachment = compound.paper$getDirectLoadAttachment();
+        if (directAttachment instanceof LcaDirectSectionSerializer.DirectFreshLcaWritePayload freshPayload) {
+            final boolean isFullStatus = isFullChunkStatus(freshPayload.statusName());
+            return new MoonriseRegionFileIO.RegionDataController.WriteData(
+                compound,
+                MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
+                null,
+                ignoredRegionFile -> {
+                    try {
+                        syncPrioritizedDictionaryIfNeeded();
+                        this.storage.writeFreshChunkDirectOffHeapModeA(
+                            chunkX,
+                            chunkZ,
+                            freshPayload.dataVersion(),
+                            freshPayload.lastUpdate(),
+                            freshPayload.inhabitedTime(),
+                            freshPayload.statusName(),
+                            freshPayload.blockPalettes(),
+                            freshPayload.offHeapModeA(),
+                            freshPayload.preEncodedModeA(),
+                            freshPayload.preEncodedFlatBytes(),
+                            freshPayload.preEncodedFlatBits(),
+                            freshPayload.preResolvedDictIds(),
+                            freshPayload.precomputedOctreeMasks(),
+                            freshPayload.hasPrecomputedOctreeMask(),
+                            freshPayload.blockData(),
+                            freshPayload.biomePalettes(),
+                            freshPayload.preResolvedBiomeDictIds(),
+                            freshPayload.biomeData(),
+                            freshPayload.skyLights(),
+                            freshPayload.blockLights(),
+                            freshPayload.residualTail(),
+                            freshPayload.onFlushComplete()
+                        );
+                        this.directCoWWriteBypasses.incrementAndGet();
+                        notifyDirtyRegionForColdSync(chunkX, chunkZ);
+                        if (!isFullStatus || !shouldPopulateResidencyOnIo()) {
+                            LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                        } else {
+                            installColdFrameIfResidencyActive(chunkX, chunkZ);
+                        }
+                    } catch (final Throwable t) {
+                        freshPayload.releaseResources();
+                        throw t;
+                    }
+                }
+            );
+        }
+
+        final ByteArrayOutputStream rawOut = new ByteArrayOutputStream(8192);
+        try (DataOutputStream dataOut = new DataOutputStream(rawOut)) {
+            NbtIo.write(compound, dataOut);
+        }
+        final byte[] nbtBytes = rawOut.toByteArray();
+
+        final boolean isFullStatus = isFullChunkStatus(compound.getStringOr("Status", ""));
+        return new MoonriseRegionFileIO.RegionDataController.WriteData(
+            compound,
+            MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
+            null,
+            ignoredRegionFile -> {
+                this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
+                notifyDirtyRegionForColdSync(chunkX, chunkZ);
+                if (!isFullStatus || !shouldPopulateResidencyOnIo()) {
+                    // Never pin incomplete ProtoChunk frames into residency, and skip post-write disk
+                    // read-back when native cold backing is active with zero connected LCA_NET_V1 clients.
+                    LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                } else {
+                    installColdFrameIfResidencyActive(chunkX, chunkZ);
+                }
+            }
+        );
+    }
+
+    @Override
+    public void finishWrite(
+        final int chunkX,
+        final int chunkZ,
+        final MoonriseRegionFileIO.RegionDataController.WriteData writeData
+    ) throws IOException {
+        if (writeData.result() == MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.DELETE) {
+            this.storage.removeChunk(chunkX, chunkZ);
+            LcaResidencyManager.global().evictResidencyCacheOnly(worldId(), chunkX, chunkZ);
+            return;
+        }
+        writeData.write().run(null);
+    }
+
+    @Override
+    public MoonriseRegionFileIO.RegionDataController.ReadData readData(
+        final int chunkX,
+        final int chunkZ
+    ) throws IOException {
+        hydrateFromColdStoreIfMissing(chunkX, chunkZ);
+        if (isNativeColdBackingReadEligible()) {
+            final LcaRegionReader.DirectOffHeapChunkView directOffHeapView =
+                this.storage.readDirectOffHeapChunkView(
+                    chunkX,
+                    chunkZ,
+                    LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+                );
+            if (directOffHeapView != null) {
+                return new MoonriseRegionFileIO.RegionDataController.ReadData(
+                    MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA,
+                    new DirectOffHeapViewReadStream(directOffHeapView),
+                    null,
+                    0
+                );
+            }
+            final LcaRegionReader.DeferredChunkSlab deferred = this.storage.readDeferredChunkSlab(
+                chunkX,
+                chunkZ,
+                LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+            );
+            if (deferred == null) {
+                return new MoonriseRegionFileIO.RegionDataController.ReadData(
+                    MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.NO_DATA,
+                    null,
+                    null,
+                    0
+                );
+            }
+            return new MoonriseRegionFileIO.RegionDataController.ReadData(
+                MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA,
+                new DeferredSlabReadStream(deferred),
+                null,
+                0
+            );
+        }
+        final DataInputStream input = this.storage.getChunkDataInputStream(chunkX, chunkZ);
+        if (input == null) {
+            return new MoonriseRegionFileIO.RegionDataController.ReadData(
+                MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.NO_DATA,
+                null,
+                null,
+                0
+            );
+        }
+        return new MoonriseRegionFileIO.RegionDataController.ReadData(
+            MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA,
+            input,
+            null,
+            0
+        );
+    }
+
+    @Override
+    public @Nullable CompoundTag finishRead(
+        final int chunkX,
+        final int chunkZ,
+        final MoonriseRegionFileIO.RegionDataController.ReadData readData
+    ) throws IOException {
+        if (readData.input() == null) {
+            return null;
+        }
+        if (readData.input() instanceof DirectOffHeapViewReadStream offHeapStream) {
+            LcaRegionReader.DirectOffHeapChunkView decodedView = null;
+            final long bindStart = System.nanoTime();
+            try {
+                decodedView = offHeapStream.view.bind();
+            } catch (final io.github.dailystruggle.anvil.CorruptRegionEntryException raceOrCorrupt) {
+                LOGGER.warn(
+                    "[GoldLeaf-LCA S-004] Direct off-heap view bind failed for {} ({}, {}); falling back to standard read",
+                    this.worldId,
+                    chunkX,
+                    chunkZ,
+                    raceOrCorrupt
+                );
+            }
+            DIRECT_OFFHEAP_BIND_NANOS.addAndGet(System.nanoTime() - bindStart);
+            if (decodedView != null && decodedView.directMeta() != null && isDirectViewDeserializeReady(decodedView)) {
+                DIRECT_OFFHEAP_READ_CHUNKS.incrementAndGet();
+                final LcaDecodedChunkMeta directMeta = decodedView.directMeta();
+                if (shouldPopulateResidencyOnIo()) {
+                    if (isFullChunkStatus(directMeta.statusName())) {
+                        LcaResidencyManager.global().installBaseFrame(
+                            this.worldId, chunkX, chunkZ, decodedView.materializeSnapshot()
+                        );
+                    } else {
+                        LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                    }
+                }
+                return buildDirectOffHeapLoadCompoundTag(chunkX, chunkZ, decodedView, directMeta);
+            }
+            final LcaRegionReader.RawChunkFrameWithDirectMeta paired = this.storage.readRawChunkFrameWithDirectMeta(
+                chunkX,
+                chunkZ,
+                LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+            );
+            if (paired != null && paired.frame() != null && paired.directMeta() != null
+                && isFrameDirectDeserializeReady(paired.frame())) {
+                if (shouldPopulateResidencyOnIo()) {
+                    if (isFullChunkStatus(paired.directMeta().statusName())) {
+                        LcaResidencyManager.global().installBaseFrame(this.worldId, chunkX, chunkZ, paired.frame());
+                    } else {
+                        LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                    }
+                }
+                return buildDirectLoadCompoundTag(chunkX, chunkZ, paired.frame(), paired.directMeta());
+            }
+            try (DataInputStream fallbackIn = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
+                if (fallbackIn == null) {
+                    return null;
+                }
+                final CompoundTag tag = FastNBTParser.nbtIoRead(fallbackIn);
+                if (tag != null && shouldPopulateResidencyOnIo()) {
+                    installOrEvictColdFrameForStatus(chunkX, chunkZ, tag);
+                }
+                return tag;
+            }
+        }
+        if (readData.input() instanceof DeferredSlabReadStream deferredStream) {
+            LcaRegionReader.RawChunkFrameWithDirectMeta paired;
+            try {
+                paired = deferredStream.slab.decodeToDirectMeta();
+            } catch (final io.github.dailystruggle.anvil.CorruptRegionEntryException raceOrCorrupt) {
+                LOGGER.warn(
+                    "[GoldLeaf-LCA S-004] Deferred slab decode failed for {} ({}, {}); retrying direct read from storage",
+                    this.worldId,
+                    chunkX,
+                    chunkZ,
+                    raceOrCorrupt
+                );
+                paired = this.storage.readRawChunkFrameWithDirectMeta(
+                    chunkX,
+                    chunkZ,
+                    LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+                );
+            }
+            if (paired != null) {
+                final RawChunkFrameSnapshot frame = paired.frame();
+                final LcaDecodedChunkMeta directMeta = paired.directMeta();
+                if (frame != null && directMeta != null && isFrameDirectDeserializeReady(frame)) {
+                    if (shouldPopulateResidencyOnIo()) {
+                        if (isFullChunkStatus(directMeta.statusName())) {
+                            LcaResidencyManager.global().installBaseFrame(this.worldId, chunkX, chunkZ, frame);
+                        } else {
+                            // Never cache incomplete ProtoChunk frames into residency; they would shadow promoted LevelChunks.
+                            LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                        }
+                    }
+                    return buildDirectLoadCompoundTag(chunkX, chunkZ, frame, directMeta);
+                }
+            }
+            try (DataInputStream fallbackIn = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
+                if (fallbackIn == null) {
+                    return null;
+                }
+                final CompoundTag tag = FastNBTParser.nbtIoRead(fallbackIn);
+                if (tag != null && shouldPopulateResidencyOnIo()) {
+                    installOrEvictColdFrameForStatus(chunkX, chunkZ, tag);
+                }
+                return tag;
+            }
+        }
+        if (readData.input() instanceof DirectMetaReadStream directStream) {
+            return buildDirectLoadCompoundTag(chunkX, chunkZ, directStream.frame, directStream.directMeta);
+        }
+        final boolean alreadyInstalled = readData.input() instanceof PreInstalledFrameDataInputStream;
+        try (DataInputStream input = readData.input()) {
+            final CompoundTag tag = FastNBTParser.nbtIoRead(input);
+            if (tag != null && !alreadyInstalled && shouldPopulateResidencyOnIo()) {
+                installOrEvictColdFrameForStatus(chunkX, chunkZ, tag);
+            }
+            return tag;
+        }
+    }
+
+    @Override
+    public @Nullable CompoundTag read(final int chunkX, final int chunkZ) throws IOException {
+        hydrateFromColdStoreIfMissing(chunkX, chunkZ);
+        try (DataInputStream input = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
+            if (input == null) {
+                return null;
+            }
+            final CompoundTag tag = FastNBTParser.nbtIoRead(input);
+            if (tag != null) {
+                installOrEvictColdFrameForStatus(chunkX, chunkZ, tag);
+            }
+            return tag;
+        }
+    }
+
+    private boolean isNativeColdBackingReadEligible() {
+        if (!this.isRegionVoxelStorage
+            || !ChunkResidencySpi.isActive()
+            || DirectSectionSerializationSpi.get() == null) {
+            return false;
+        }
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        return cfg != null && cfg.storage != null && cfg.storage.lcaNativeSectionBacking;
+    }
+
+    private static boolean isFrameDirectDeserializeReady(final RawChunkFrameSnapshot frame) {
+        final DirectSectionSerializationSpi directSpi = DirectSectionSerializationSpi.get();
+        if (directSpi == null || !directSpi.supportsDataVersion(frame.dataVersion())) {
+            return false;
+        }
+        final int[] dictToRuntime = frame.dictIdToRuntimeId();
+        if (dictToRuntime == null || dictToRuntime.length == 0) {
+            return false;
+        }
+        for (final int runtimeId : dictToRuntime) {
+            if (runtimeId < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static final class PreInstalledFrameDataInputStream extends DataInputStream {
+        PreInstalledFrameDataInputStream(final InputStream in) {
+            super(in);
+        }
+    }
+
+    private CompoundTag buildDirectLoadCompoundTag(
+        final int chunkX,
+        final int chunkZ,
+        final RawChunkFrameSnapshot frame,
+        final LcaDecodedChunkMeta meta
+    ) throws IOException {
+        final CompoundTag tag;
+        if (meta.hasResidualNbt()) {
+            try (DataInputStream residualIn = new DataInputStream(new ByteArrayInputStream(meta.residualNbtBytes()))) {
+                final CompoundTag parsed = FastNBTParser.nbtIoRead(residualIn);
+                tag = parsed != null ? parsed : new CompoundTag();
+            }
+        } else {
+            tag = new CompoundTag();
+        }
+        tag.putInt("DataVersion", meta.dataVersion());
+        tag.putInt("xPos", chunkX);
+        tag.putInt("zPos", chunkZ);
+        if (meta.statusName() != null && !meta.statusName().isEmpty()) {
+            tag.putString("Status", meta.statusName());
+        }
+        tag.paper$setDirectLoadAttachment(new DirectLcaLoadPayload(
+            frame,
+            meta,
+            this.storage,
+            chunkX,
+            chunkZ
+        ));
+        return tag;
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong DIRECT_OFFHEAP_READ_CHUNKS =
+        new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong DIRECT_OFFHEAP_BIND_NANOS =
+        new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong DIRECT_OFFHEAP_FAST_NBT_BYPASSED =
+        new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong DIRECT_OFFHEAP_FAST_NBT_PARSED =
+        new java.util.concurrent.atomic.AtomicLong();
+
+    public static long directOffHeapReadChunks() {
+        return DIRECT_OFFHEAP_READ_CHUNKS.get();
+    }
+
+    public static long directOffHeapBindNanos() {
+        return DIRECT_OFFHEAP_BIND_NANOS.get();
+    }
+
+    public static long directOffHeapFastNbtBypassed() {
+        return DIRECT_OFFHEAP_FAST_NBT_BYPASSED.get();
+    }
+
+    public static long directOffHeapFastNbtParsed() {
+        return DIRECT_OFFHEAP_FAST_NBT_PARSED.get();
+    }
+
+    private static boolean isDirectViewDeserializeReady(final LcaRegionReader.DirectOffHeapChunkView view) {
+        final DirectSectionSerializationSpi directSpi = DirectSectionSerializationSpi.get();
+        return directSpi != null && directSpi.supportsDataVersion(view.dataVersion());
+    }
+
+    private CompoundTag buildDirectOffHeapLoadCompoundTag(
+        final int chunkX,
+        final int chunkZ,
+        final LcaRegionReader.DirectOffHeapChunkView view,
+        final LcaDecodedChunkMeta meta
+    ) throws IOException {
+        final CompoundTag tag;
+        final byte[] residualBytes = meta.hasResidualNbt() ? meta.residualNbtBytes() : null;
+        if (residualBytes != null && residualBytes.length > 4) {
+            DIRECT_OFFHEAP_FAST_NBT_PARSED.incrementAndGet();
+            try (DataInputStream residualIn = new DataInputStream(new ByteArrayInputStream(residualBytes))) {
+                final CompoundTag parsed = FastNBTParser.nbtIoRead(residualIn);
+                tag = parsed != null ? parsed : new CompoundTag();
+            }
+        } else {
+            DIRECT_OFFHEAP_FAST_NBT_BYPASSED.incrementAndGet();
+            tag = new CompoundTag();
+        }
+        tag.putInt("DataVersion", meta.dataVersion());
+        tag.putInt("xPos", chunkX);
+        tag.putInt("zPos", chunkZ);
+        if (meta.statusName() != null && !meta.statusName().isEmpty()) {
+            tag.putString("Status", meta.statusName());
+        }
+        tag.paper$setDirectLoadAttachment(new DirectOffHeapLcaLoadPayload(
+            view,
+            meta,
+            this.storage,
+            chunkX,
+            chunkZ
+        ));
+        return tag;
+    }
+
+    private static final class DirectOffHeapViewReadStream extends DataInputStream {
+        private static final InputStream EMPTY = InputStream.nullInputStream();
+        final LcaRegionReader.DirectOffHeapChunkView view;
+
+        DirectOffHeapViewReadStream(final LcaRegionReader.DirectOffHeapChunkView view) {
+            super(EMPTY);
+            this.view = view;
+        }
+    }
+
+    record DirectOffHeapLcaLoadPayload(
+        LcaRegionReader.DirectOffHeapChunkView view,
+        LcaDecodedChunkMeta directMeta,
+        LcaRegionFileStorage storage,
+        int chunkX,
+        int chunkZ
+    ) {
+    }
+
+    private static final class DeferredSlabReadStream extends DataInputStream {
+        private static final InputStream EMPTY = InputStream.nullInputStream();
+        final LcaRegionReader.DeferredChunkSlab slab;
+
+        DeferredSlabReadStream(final LcaRegionReader.DeferredChunkSlab slab) {
+            super(EMPTY);
+            this.slab = slab;
+        }
+    }
+
+    private static final class DirectMetaReadStream extends DataInputStream {
+        private static final InputStream EMPTY = InputStream.nullInputStream();
+        final RawChunkFrameSnapshot frame;
+        final LcaDecodedChunkMeta directMeta;
+
+        DirectMetaReadStream(final RawChunkFrameSnapshot frame, final LcaDecodedChunkMeta directMeta) {
+            super(EMPTY);
+            this.frame = frame;
+            this.directMeta = directMeta;
+        }
+    }
+
+    record DirectLcaLoadPayload(
+        RawChunkFrameSnapshot frame,
+        LcaDecodedChunkMeta directMeta,
+        LcaRegionFileStorage storage,
+        int chunkX,
+        int chunkZ
+    ) {
+    }
+
+    @Override
+    public void scanChunk(
+        final int chunkX,
+        final int chunkZ,
+        final StreamTagVisitor scanner
+    ) throws IOException {
+        try (DataInputStream input = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
+            if (input != null) {
+                NbtIo.parse(input, scanner, NbtAccounter.unlimitedHeap());
+            }
+        }
+    }
+
+    @Override
+    public void write(
+        final int chunkX,
+        final int chunkZ,
+        final @Nullable CompoundTag compound
+    ) throws IOException {
+        if (SharedConstants.DEBUG_DONT_SAVE_WORLD) {
+            return;
+        }
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            if (compound != null
+                && compound.paper$getDirectLoadAttachment() instanceof LcaDirectSectionSerializer.DirectFreshLcaWritePayload freshPayload) {
+                freshPayload.releaseResources();
+            }
+            this.fencedRemoteWritesSkipped.increment();
+            return;
+        }
+        if (compound == null) {
+            this.storage.removeChunk(chunkX, chunkZ);
+            LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+            return;
+        }
+        if (compound.getBooleanOr(LcaRegionFileStorage.DIRECT_COW_COMMITTED_TAG, false)) {
+            this.directCoWWriteBypasses.incrementAndGet();
+            return;
+        }
+        final Object directAttachment = compound.paper$getDirectLoadAttachment();
+        if (directAttachment instanceof LcaDirectSectionSerializer.DirectFreshLcaWritePayload freshPayload) {
+            try {
+                syncPrioritizedDictionaryIfNeeded();
+                this.storage.writeFreshChunkDirectOffHeapModeA(
+                    chunkX,
+                    chunkZ,
+                    freshPayload.dataVersion(),
+                    freshPayload.lastUpdate(),
+                    freshPayload.inhabitedTime(),
+                    freshPayload.statusName(),
+                    freshPayload.blockPalettes(),
+                    freshPayload.offHeapModeA(),
+                    freshPayload.preEncodedModeA(),
+                    freshPayload.preEncodedFlatBytes(),
+                    freshPayload.preEncodedFlatBits(),
+                    freshPayload.preResolvedDictIds(),
+                    freshPayload.precomputedOctreeMasks(),
+                    freshPayload.hasPrecomputedOctreeMask(),
+                    freshPayload.blockData(),
+                    freshPayload.biomePalettes(),
+                    freshPayload.preResolvedBiomeDictIds(),
+                    freshPayload.biomeData(),
+                    freshPayload.skyLights(),
+                    freshPayload.blockLights(),
+                    freshPayload.residualTail(),
+                    freshPayload.onFlushComplete()
+                );
+                this.directCoWWriteBypasses.incrementAndGet();
+                notifyDirtyRegionForColdSync(chunkX, chunkZ);
+                if (!isFullChunkStatus(freshPayload.statusName()) || !shouldPopulateResidencyOnIo()) {
+                    LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                } else {
+                    installColdFrameIfResidencyActive(chunkX, chunkZ);
+                }
+                trackWrittenRegionForPageCacheEviction(chunkX, chunkZ);
+            } catch (final Throwable t) {
+                freshPayload.releaseResources();
+                throw t;
+            }
+            return;
+        }
+        final ByteArrayOutputStream rawOut = new ByteArrayOutputStream(8192);
+        try (DataOutputStream dataOut = new DataOutputStream(rawOut)) {
+            NbtIo.write(compound, dataOut);
+        }
+        final byte[] nbtBytes = rawOut.toByteArray();
+        this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
+        notifyDirtyRegionForColdSync(chunkX, chunkZ);
+        installOrEvictColdFrameForStatus(chunkX, chunkZ, compound);
+        trackWrittenRegionForPageCacheEviction(chunkX, chunkZ);
+    }
+
+    private void trackWrittenRegionForPageCacheEviction(final int chunkX, final int chunkZ) {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg != null && cfg.nativeAccel != null && cfg.nativeAccel.pageCacheAdvisorEnabled
+            && this.pendingPageCacheEvictions.size() < 256) {
+            this.pendingPageCacheEvictions.add(regionFilePath(chunkX, chunkZ));
+        }
+    }
+
+    private void syncPrioritizedDictionaryIfNeeded() {
+        if (this.isRegionVoxelStorage && this.storage.storageKind() == 0) {
+            final GoldLeafPrioritizedLcaDictionary dict = GoldLeafPrioritizedLcaDictionary.get();
+            if (dict.version() != this.lastBoundPrioritizedDictVersion.get()) {
+                synchronized (this.prioritizedDictSyncLock) {
+                    final int curVer = this.lastBoundPrioritizedDictVersion.get();
+                    if (dict.version() != curVer) {
+                        this.lastBoundPrioritizedDictVersion.set(dict.syncTo(this.storage, curVer));
+                    }
+                }
+            }
+        }
+    }
+
+    public static boolean isFullChunkStatus(final @Nullable String statusName) {
+        return "minecraft:full".equals(statusName) || "full".equals(statusName);
+    }
+
+    private void installOrEvictColdFrameForStatus(final int chunkX, final int chunkZ, final CompoundTag tag) {
+        if (isFullChunkStatus(tag.getStringOr("Status", ""))) {
+            installColdFrameIfResidencyActive(chunkX, chunkZ);
+        } else {
+            LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+        }
+    }
+
+    public static boolean hasActiveLcaNetSessions() {
+        final dev.leafcraft.goldleaf.network.ChunkStreamInterceptor interceptor =
+            dev.leafcraft.goldleaf.network.ChunkStreamInterceptor.get();
+        return interceptor instanceof dev.leafcraft.goldleaf.network.LcaNetWireEngine engine
+            && engine.activeSessionCount() > 0;
+    }
+
+    private static boolean shouldPopulateResidencyOnIo() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.storage == null || !cfg.storage.lcaNativeSectionBacking) {
+            return true;
+        }
+        if (cfg.network == null || !cfg.network.lcaNetV1Enabled) {
+            return false;
+        }
+        return hasActiveLcaNetSessions();
+    }
+
+    private void installColdFrameIfResidencyActive(final int chunkX, final int chunkZ) {
+        if (!this.isRegionVoxelStorage || !ChunkResidencySpi.isActive()) {
+            return;
+        }
+        try {
+            this.postWriteResidencyReadBacks.incrementAndGet();
+            final RawChunkFrameSnapshot frame = this.storage.readRawChunkFrame(
+                chunkX,
+                chunkZ,
+                LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+            );
+            if (frame != null) {
+                LcaResidencyManager.global().installBaseFrame(this.worldId, chunkX, chunkZ, frame);
+            }
+        } catch (final IOException ex) {
+            LOGGER.warn("Failed to install cold .lca base frame for {} ({}, {})", this.worldId, chunkX, chunkZ, ex);
+        }
+    }
+
+    @Override
+    public void flush() throws IOException {
+        this.storage.flush();
+        if (!this.pendingPageCacheEvictions.isEmpty() && !TickThread.isTickThread() && this.pageCacheAdvisor.isActive()) {
+            final java.util.Iterator<Path> it = this.pendingPageCacheEvictions.iterator();
+            while (it.hasNext()) {
+                final Path regionPath = it.next();
+                it.remove();
+                this.pageCacheAdvisor.adviseEvictedRegion(regionPath);
+            }
+        }
+    }
+
+    @Override
+    public @Nullable RawChunkFrameSnapshot readRawChunkFrame(
+        final int chunkX,
+        final int chunkZ,
+        final Function<String, Integer> runtimeStateLookup
+    ) throws IOException {
+        hydrateFromColdStoreIfMissing(chunkX, chunkZ);
+        return this.storage.readRawChunkFrame(chunkX, chunkZ, runtimeStateLookup);
+    }
+
+    @Override
+    public byte @Nullable [] commitAndGetSplicedChunkFrameCoW(
+        final int chunkX,
+        final int chunkZ,
+        final byte[] coldChunkFrame,
+        final int dirtySectionMask,
+        final IntFunction<int[]> dirtySectionVoxels,
+        final byte @Nullable [] updatedResidualNbtOrNull
+    ) throws IOException {
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            this.fencedRemoteWritesSkipped.increment();
+            return null;
+        }
+        final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
+            chunkX,
+            chunkZ,
+            coldChunkFrame,
+            dirtySectionMask,
+            dirtySectionVoxels,
+            updatedResidualNbtOrNull
+        );
+        if (result != null) {
+            notifyDirtyRegionForColdSync(chunkX, chunkZ);
+        }
+        return result;
+    }
+
+    public byte @Nullable [] commitAndGetSplicedChunkFrameCoW(
+        final int chunkX,
+        final int chunkZ,
+        final byte[] coldChunkFrame,
+        final int dirtySectionMask,
+        final IntFunction<int[]> dirtySectionVoxels,
+        final @Nullable IntFunction<byte[]> updatedSectionSkyLight,
+        final @Nullable IntFunction<byte[]> updatedSectionBlockLight,
+        final byte @Nullable [] updatedResidualNbtOrNull
+    ) throws IOException {
+        if (isRemotelyLeasedForWriteFence(chunkX, chunkZ)) {
+            this.fencedRemoteWritesSkipped.increment();
+            return null;
+        }
+        final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
+            chunkX,
+            chunkZ,
+            coldChunkFrame,
+            dirtySectionMask,
+            dirtySectionVoxels,
+            updatedSectionSkyLight,
+            updatedSectionBlockLight,
+            updatedResidualNbtOrNull
+        );
+        if (result != null) {
+            notifyDirtyRegionForColdSync(chunkX, chunkZ);
+        }
+        return result;
+    }
+
+    /**
+     * Applies an inbound owner chunk delta ({@code 0x10}/{@code 0x1A}) to the local overlap
+     * {@code .lca} region off-tick without marking this shard as an authoritative cold-store
+     * writer ({@code S-004}, {@code S-005}).
+     */
+    public void applyInboundOverlapChunkDelta(
+        final int chunkX,
+        final int chunkZ,
+        final CompoundTag chunkTag
+    ) throws IOException {
+        Objects.requireNonNull(chunkTag, "chunkTag");
+        final ByteArrayOutputStream rawOut = new ByteArrayOutputStream(4096);
+        try (DataOutputStream dataOut = new DataOutputStream(rawOut)) {
+            NbtIo.write(chunkTag, dataOut);
+        }
+        final byte[] nbtBytes = rawOut.toByteArray();
+        applyInboundOverlapChunkDeltaBytes(chunkX, chunkZ, nbtBytes);
+    }
+
+    /**
+     * Applies raw Mojang binary NBT bytes from an inbound {@code 0x1A} peer chunk delta to the
+     * local overlap {@code .lca} region off-tick without marking this shard as an authoritative
+     * cold-store writer ({@code S-004}, {@code S-005}).
+     */
+    public void applyInboundOverlapChunkDeltaBytes(
+        final int chunkX,
+        final int chunkZ,
+        final byte[] rawNbtBytes
+    ) throws IOException {
+        Objects.requireNonNull(rawNbtBytes, "rawNbtBytes");
+        if (rawNbtBytes.length == 0 || this.closed.get()) {
+            return;
+        }
+        this.storage.writeChunkNbtBytes(chunkX, chunkZ, rawNbtBytes, 0, rawNbtBytes.length);
+        this.overlapDeltasApplied.increment();
+    }
+
+    /**
+     * Reads all occupied chunks in the specified 32x32 {@code .lca} region as raw Mojang binary
+     * NBT payloads indexed by {@code (localZ << 5) | localX} ({@code 0..1023}) for peer-first
+     * {@code 0x19}/{@code 0x1A} delta sync. Must be called strictly off-tick ({@code S-005}).
+     */
+    public Map<Integer, byte[]> readRegionChunkNbtPayloads(
+        final int regionX,
+        final int regionZ
+    ) throws IOException {
+        if (this.closed.get()) {
+            return Map.of();
+        }
+        final int baseChunkX = regionX << 5;
+        final int baseChunkZ = regionZ << 5;
+        final Map<Integer, byte[]> payloads = new HashMap<>();
+        for (int localZ = 0; localZ < 32; localZ++) {
+            final int chunkZ = baseChunkZ + localZ;
+            for (int localX = 0; localX < 32; localX++) {
+                final int chunkX = baseChunkX + localX;
+                if (!this.storage.doesChunkExist(chunkX, chunkZ)) {
+                    continue;
+                }
+                try (DataInputStream in = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
+                    if (in != null) {
+                        final byte[] bytes = in.readAllBytes();
+                        if (bytes.length > 0) {
+                            payloads.put((localZ << 5) | localX, bytes);
+                        }
+                    }
+                }
+            }
+        }
+        return payloads;
+    }
+
+    public long overlapDeltasApplied() {
+        return this.overlapDeltasApplied.sum();
+    }
+
+    public boolean isClosed() {
+        return this.closed.get();
+    }
+
+    @Override
+    public void close() throws IOException {
+        this.closed.set(true);
+        final GoldLeafShardEngine engine = ShardingBootstrapRegistrar.getActiveEngine();
+        if (engine != null && !this.subscribedRemoteRegions.isEmpty()) {
+            for (final long regionKey : this.subscribedRemoteRegions) {
+                engine.unsubscribeFromRegion(
+                    this.worldId,
+                    CoordinateUtils.getChunkX(regionKey),
+                    CoordinateUtils.getChunkZ(regionKey)
+                );
+            }
+        }
+        this.subscribedRemoteRegions.clear();
+        if (this.isRegionVoxelStorage) {
+            LcaResidencyManager.global().unregisterStorageProvider(this.worldId, this);
+        }
+        this.storage.close();
+    }
+}

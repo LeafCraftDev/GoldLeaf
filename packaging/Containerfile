@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# GoldLeaf Turnkey Two-Tier Zero-Idle Wake-on-Join & Hibernation Image
+#
+# Automatically uses:
+#   - Tier 2 (CRIU + pasta, ~450-600 ms wake from 0.0 MiB RAM) when user namespaces & CRIU are permitted
+#   - Tier 1 (JDK 25 Leyden AOT, ~2.2 s wake from 0.0 MiB RAM) on restricted Docker/Pterodactyl panels
+#
+# Build from repository root (or GoldLeaf/ directory with adjusted COPY paths):
+#   podman build -f GoldLeaf/packaging/Containerfile -t goldleaf-wake:26.3 GoldLeaf
+
+FROM fedora:42
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+        java-25-openjdk-headless \
+        python3 \
+        criu \
+        passt \
+        iproute \
+        util-linux \
+    && dnf clean all
+
+WORKDIR /opt/goldleaf
+
+COPY scripts/goldleaf-launch.py /opt/goldleaf/scripts/goldleaf-launch.py
+COPY scripts/goldleaf-wake.py /opt/goldleaf/scripts/goldleaf-wake.py
+
+RUN chmod +x /opt/goldleaf/scripts/goldleaf-launch.py /opt/goldleaf/scripts/goldleaf-wake.py \
+    && mkdir -p /data /opt/goldleaf/jar
+
+ENV JAVA_BIN=/usr/lib/jvm/java-25-openjdk/bin/java \
+    GOLDLEAF_JAR=/opt/goldleaf/jar/goldleaf-bundler.jar \
+    GOLDLEAF_WORKDIR=/data \
+    GOLDLEAF_BACKEND=auto \
+    GOLDLEAF_MAX_RAM=2G \
+    GOLDLEAF_IDLE_HIBERNATE_S=300
+
+EXPOSE 25565/tcp
+
+ENTRYPOINT ["python3", "/opt/goldleaf/scripts/goldleaf-wake.py", "--launcher", "/opt/goldleaf/scripts/goldleaf-launch.py"]
+CMD ["--jar", "/opt/goldleaf/jar/goldleaf-bundler.jar", "--workdir", "/data", "--backend", "auto", "--listen-port", "25565", "--idle-hibernate-s", "300"]

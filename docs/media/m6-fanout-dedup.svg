@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" width="760" height="380" role="img" aria-label="Milestone 6.1: QuicksilverChunkFanOutStore Deduplication Telemetry">
+  <style>
+    .bg { fill: #0f172a; }
+    .card { fill: #1e293b; stroke: #334155; stroke-width: 1; rx: 10; }
+    .title { font: 700 18px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f8fafc; }
+    .sub { font: 400 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #94a3b8; }
+    .axis { stroke: #475569; stroke-width: 1.2; }
+    .grid { stroke: #334155; stroke-width: 0.8; stroke-dasharray: 3 3; }
+    .lbl { font: 500 11px system-ui, -apple-system, Segoe UI, sans-serif; fill: #cbd5e1; }
+    .val { font: 700 11px ui-monospace, SFMono-Regular, monospace; fill: #f8fafc; }
+    .note { font: 400 10px ui-monospace, SFMono-Regular, monospace; fill: #94a3b8; }
+  </style>
+  <rect class="bg" x="0" y="0" width="760" height="380" rx="12"/>
+  <text class="title" x="28" y="34">Milestone 6.1: QuicksilverChunkFanOutStore Deduplication Telemetry</text>
+  <text class="sub" x="28" y="54">Shared compressed chunk acquires, fan-out dedup hits, digest-ref hits, view-stitch skips, and releases</text>
+  <rect class="card" x="50" y="72" width="670" height="280"/>
+  <rect x="89.2" y="120.3" width="71.5" height="191.7" fill="#38bdf8" rx="5"/>
+  <text class="val" x="125.0" y="112.3" text-anchor="middle">27,487</text>
+  <text class="lbl" x="125.0" y="332" text-anchor="middle">Acquires</text>
+  <rect x="219.2" y="130.9" width="71.5" height="181.1" fill="#10b981" rx="5"/>
+  <text class="val" x="255.0" y="122.9" text-anchor="middle">25,971</text>
+  <text class="lbl" x="255.0" y="332" text-anchor="middle">FanOut Dedup</text>
+  <rect x="349.2" y="135.0" width="71.5" height="177.0" fill="#a78bfa" rx="5"/>
+  <text class="val" x="385.0" y="127.0" text-anchor="middle">25,380</text>
+  <text class="lbl" x="385.0" y="332" text-anchor="middle">DigestRef Hits</text>
+  <rect x="479.2" y="312.0" width="71.5" height="2.0" fill="#f59e0b" rx="5"/>
+  <text class="val" x="515.0" y="304.0" text-anchor="middle">0</text>
+  <text class="lbl" x="515.0" y="332" text-anchor="middle">ViewStitch Skips</text>
+  <rect x="609.2" y="120.3" width="71.5" height="191.7" fill="#22d3ee" rx="5"/>
+  <text class="val" x="645.0" y="112.3" text-anchor="middle">27,487</text>
+  <text class="lbl" x="645.0" y="332" text-anchor="middle">Releases (S-002)</text>
+  <line class="axis" x1="60" y1="312" x2="710" y2="312"/>
+</svg>
