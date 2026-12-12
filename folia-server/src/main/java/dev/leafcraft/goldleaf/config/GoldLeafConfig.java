@@ -776,8 +776,8 @@ public final class GoldLeafConfig {
         public boolean chunkGenBackpressureEnabled = true;
 
         @Setting("chunk-gen-saturation-watermark")
-        @Comment("Pending world chunk-generation queue depth above which per-player debt pacing activates (must be >= 1; ADR-012).")
-        public int chunkGenSaturationWatermark = 64;
+        @Comment("In-flight world chunk-generation queue depth above which per-player debt pacing activates (must be >= 1, default 256 calibrated for 936-1730 cps SIMD/GPU generation and vd=16 single-player flight; ADR-012).")
+        public int chunkGenSaturationWatermark = 256;
 
         @Setting("chunk-gen-min-send-distance")
         @Comment("Retained for YAML compatibility (must be >= 2; ADR-012). Backpressure paces chunk generation rate only and does not shrink client view distance.")
@@ -948,8 +948,8 @@ public final class GoldLeafConfig {
         public String lcaCompactGeneratedOuterRingMode = "auto";
 
         @Setting("ghost-view-ring-enabled")
-        @Comment("Opt-in Tier-2 Ghost View-Ring releasing PLAYER_TICKET post-send for clean outer chunks while retaining client-rendered chunks without ForgetPacket (default false; goldleaf-ADR-038).")
-        public boolean ghostViewRingEnabled = false;
+        @Comment("Tier-2 Ghost View-Ring releasing PLAYER_TICKET post-send for clean and freshly generated untouched outer chunks while retaining client-rendered chunks without ForgetPacket (default true, opt-out; goldleaf-ADR-038, goldleaf-ADR-040).")
+        public boolean ghostViewRingEnabled = true;
 
         @Setting("ghost-view-ring-evict-margin-beyond-sim")
         @Comment("Chunks beyond effective simulation distance before clean outer chunks qualify for Ghost View-Ring ticket release (>= 1, default 2; goldleaf-ADR-038).")
@@ -960,8 +960,8 @@ public final class GoldLeafConfig {
         public int ghostViewRingRecallHysteresis = 1;
 
         @Setting("ghost-view-ring-max-evictions-per-tick")
-        @Comment("Maximum outer chunks transitioned to Ghost View-Ring per player per tick (>= 1, default 8; goldleaf-ADR-038).")
-        public int ghostViewRingMaxEvictionsPerTick = 8;
+        @Comment("Maximum outer chunks transitioned to Ghost View-Ring per player per tick (>= 1, default 32 to keep pace with vd=16..24 flight; goldleaf-ADR-038).")
+        public int ghostViewRingMaxEvictionsPerTick = 32;
 
         @Setting("ghost-view-ring-trigger-heap-ratio")
         @Comment("Minimum JVM heap occupancy ratio before Ghost View-Ring starts releasing outer PLAYER_TICKETs ([0.0, 1.0], default 0.60; goldleaf-ADR-038).")
@@ -988,16 +988,16 @@ public final class GoldLeafConfig {
         public boolean lcaActiveModeAStrict = true;
 
         @Setting("direct-lca-visual-streaming")
-        @Comment("Opt-in zero-hydration outer visual-horizon streamer serving clean chunks (> simulation-distance) straight from .lca storage to Netty without hydrating NewChunkHolder/LevelChunk/ThreadedRegionizer entries (default false; goldleaf-ADR-040).")
-        public boolean directLcaVisualStreaming = false;
+        @Comment("Zero-hydration outer visual-horizon streamer serving clean persisted chunks (> simulation-distance) straight from .lca storage to Netty without hydrating NewChunkHolder/LevelChunk/ThreadedRegionizer entries (default true, opt-out; automatically bypasses Anti-Xray/custom ChunkPacketBlockController/PlayerChunkLoadEvent listeners and recalls immediately on chunk mutation; goldleaf-ADR-040).")
+        public boolean directLcaVisualStreaming = true;
 
         @Setting("direct-lca-stream-workers")
         @Comment("Bounded daemon worker threads for direct outer-ring .lca -> wire streaming ([1, 16], default 2; goldleaf-ADR-040).")
         public int directLcaStreamWorkers = 2;
 
         @Setting("direct-lca-stream-max-inflight-per-player")
-        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads per player ([2, 64], default 16; goldleaf-ADR-040).")
-        public int directLcaStreamMaxInflightPerPlayer = 16;
+        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads per player ([2, 64], default 32 to cover a full vd=16 leading edge; goldleaf-ADR-040).")
+        public int directLcaStreamMaxInflightPerPlayer = 32;
 
         @Setting("direct-lca-stream-max-inflight-global")
         @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads across all players ([16, 2048], default 256; goldleaf-ADR-040).")

@@ -28,7 +28,7 @@ public final class GhostViewRingTracker {
 
     public static final int DEFAULT_EVICT_MARGIN_BEYOND_SIM = 2;
     public static final int DEFAULT_RECALL_HYSTERESIS = 1;
-    public static final int DEFAULT_MAX_EVICTIONS_PER_TICK = 8;
+    public static final int DEFAULT_MAX_EVICTIONS_PER_TICK = 32;
     public static final double DEFAULT_TRIGGER_HEAP_RATIO = 0.60D;
 
     /** Forward cone cosine threshold ({@code cos(60 deg) = 0.5}) for fast-movement early recall. */
@@ -50,9 +50,9 @@ public final class GhostViewRingTracker {
     /**
      * Immutable validated configuration snapshot for {@link GhostViewRingTracker}.
      *
-     * <p>Defaults to opt-in disabled ({@code enabled = false}) until live soak sign-off. Validates
-     * all distance margins, hysteresis, per-tick eviction cap, and heap trigger ratio bounds
-     * ({@code S-004}).</p>
+     * <p>Enabled by default ({@code enabled = true}) to pair with {@code DirectLcaVisualStreamer}
+     * ({@code goldleaf-ADR-038}, {@code goldleaf-ADR-040}). Validates all distance margins,
+     * hysteresis, per-tick eviction cap, and heap trigger ratio bounds ({@code S-004}).</p>
      */
     public record Config(
         boolean enabled,
@@ -85,11 +85,11 @@ public final class GhostViewRingTracker {
         }
 
         /**
-         * Returns the default opt-in configuration ({@code enabled = false}).
+         * Returns the default configuration ({@code enabled = true}, {@code maxEvictionsPerTick = 32}).
          */
         public static Config defaults() {
             return new Config(
-                false,
+                true,
                 DEFAULT_EVICT_MARGIN_BEYOND_SIM,
                 DEFAULT_RECALL_HYSTERESIS,
                 DEFAULT_MAX_EVICTIONS_PER_TICK,
@@ -266,14 +266,40 @@ public final class GhostViewRingTracker {
         final boolean isUnsaved,
         final int evictionsThisTick
     ) {
+        return shouldEvictToGhost(
+            dx,
+            dz,
+            effectiveSimDistance,
+            heapUsedRatio,
+            hasNonPlayerTickets,
+            isUnsaved,
+            false,
+            evictionsThisTick
+        );
+    }
+
+    /**
+     * Evaluates whether a sent outer-ring chunk at signed offset {@code (dx, dz)} from the player
+     * may safely release its {@code PLAYER_TICKET} and transition to ghost state, allowing freshly
+     * generated untouched outer-ring chunks to flush once off-tick via zero-copy {@code .lca}
+     * unload without retaining hydrated {@code LevelChunk} memory until periodic autosave
+     * ({@code goldleaf-ADR-038}, {@code goldleaf-ADR-040}, {@code S-001}, {@code S-002}).
+     */
+    public boolean shouldEvictToGhost(
+        final int dx,
+        final int dz,
+        final int effectiveSimDistance,
+        final double heapUsedRatio,
+        final boolean hasNonPlayerTickets,
+        final boolean isUnsaved,
+        final boolean isFreshUntouchedOuterChunk,
+        final int evictionsThisTick
+    ) {
         final Config cfg = currentConfig();
         if (!cfg.enabled()) {
             return false;
         }
-        if (!Double.isFinite(heapUsedRatio) || heapUsedRatio < cfg.triggerHeapRatio()) {
-            return false;
-        }
-        if (hasNonPlayerTickets || isUnsaved) {
+        if (hasNonPlayerTickets) {
             return false;
         }
         if (evictionsThisTick < 0 || evictionsThisTick >= cfg.maxEvictionsPerTick()) {
@@ -282,7 +308,16 @@ public final class GhostViewRingTracker {
         final long safeSim = Math.max(0, effectiveSimDistance);
         final long rEvict = safeSim + cfg.evictMarginBeyondSim();
         final long chebyshevDistance = Math.max(Math.abs((long) dx), Math.abs((long) dz));
-        return chebyshevDistance > rEvict;
+        if (chebyshevDistance <= rEvict) {
+            return false;
+        }
+        if (isFreshUntouchedOuterChunk) {
+            return true;
+        }
+        if (isUnsaved) {
+            return false;
+        }
+        return Double.isFinite(heapUsedRatio) && heapUsedRatio >= cfg.triggerHeapRatio();
     }
 
     /**
@@ -373,6 +408,16 @@ public final class GhostViewRingTracker {
         }
         return this.invalidationRegistry != null
             && this.invalidationRegistry.isInvalidated(this.viewerId, chunkKey);
+    }
+
+    /**
+     * Lock-free O(1) check indicating whether any ghosted chunk owned by this viewer has been
+     * invalidated by a cross-region mutation and needs immediate recall ({@code S-005}).
+     */
+    public boolean hasAnyInvalidated() {
+        return !this.ghostDigests.isEmpty()
+            && this.invalidationRegistry != null
+            && this.invalidationRegistry.hasAnyInvalidated(this.viewerId);
     }
 
     /**

@@ -48,6 +48,11 @@ class GoldLeafConfigTest {
         assertFalse(config.storage.skipSaveUnmodifiedColdChunks);
         assertEquals(200L, config.storage.coldChunkMinInhabitedTicks);
         assertEquals(2, config.storage.coldChunkMinRevisits);
+        assertTrue(config.storage.directLcaVisualStreaming);
+        assertTrue(config.storage.ghostViewRingEnabled);
+        assertEquals(32, config.storage.ghostViewRingMaxEvictionsPerTick);
+        assertEquals(32, config.storage.directLcaStreamMaxInflightPerPlayer);
+        assertEquals(256, config.antiExploit.chunkGenSaturationWatermark);
         assertTrue(config.diagnostics.bootTelemetryEnabled);
         assertEquals(250, config.diagnostics.bootTelemetrySlowPluginMs);
         assertTrue(config.diagnostics.shutdownNonDaemonThreadAudit);

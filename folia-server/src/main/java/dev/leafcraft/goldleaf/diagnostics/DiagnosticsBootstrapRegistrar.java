@@ -197,9 +197,15 @@ public final class DiagnosticsBootstrapRegistrar {
         try {
             final HardwareEnvelope hw = HardwareEnvelope.detect();
             int configuredThreads = -1;
+            double playerMaxChunkSendRate = -1.0D;
+            double playerMaxChunkLoadRate = -1.0D;
             final GlobalConfiguration globalCfg = GlobalConfiguration.get();
             if (globalCfg != null && globalCfg.threadedRegions != null) {
                 configuredThreads = globalCfg.threadedRegions.threads;
+            }
+            if (globalCfg != null && globalCfg.chunkLoadingBasic != null) {
+                playerMaxChunkSendRate = globalCfg.chunkLoadingBasic.playerMaxChunkSendRate;
+                playerMaxChunkLoadRate = globalCfg.chunkLoadingBasic.playerMaxChunkLoadRate;
             }
             int hopperCheck = 1;
             boolean aggressiveEntityActivation = false;
@@ -252,7 +258,9 @@ public final class DiagnosticsBootstrapRegistrar {
                     hasRecentVerifiedBackup,
                     jvmInputArguments,
                     javaFeatureVersion,
-                    hostTotalRamBytes
+                    hostTotalRamBytes,
+                    playerMaxChunkSendRate,
+                    playerMaxChunkLoadRate
                 )
             );
             LOGGER.info("\n{}", GoldLeafStartupSummary.formatWithAdvisories(summaryInput, advisories));

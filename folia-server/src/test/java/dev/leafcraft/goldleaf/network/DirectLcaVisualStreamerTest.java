@@ -420,6 +420,18 @@ class DirectLcaVisualStreamerTest {
     }
 
     @Test
+    void streamingDefaultPostureEnablesDirectLcaVisualStreamingAndGhostViewRing() {
+        final dev.leafcraft.goldleaf.config.GoldLeafConfig defaults =
+            dev.leafcraft.goldleaf.config.GoldLeafConfig.defaults();
+        assertTrue(defaults.storage.directLcaVisualStreaming,
+            "storage.direct-lca-visual-streaming is enabled by default per goldleaf-ADR-040");
+        assertTrue(defaults.storage.ghostViewRingEnabled,
+            "storage.ghost-view-ring-enabled is enabled by default to pair with direct visual streaming per goldleaf-ADR-038/ADR-040");
+        assertEquals(32, defaults.storage.ghostViewRingMaxEvictionsPerTick);
+        assertEquals(32, defaults.storage.directLcaStreamMaxInflightPerPlayer);
+    }
+
+    @Test
     void blockEntityAllowlistPreventsServerNbtLeaksAndFallsBackForStatefulTypes(@TempDir final Path tempDir) throws Exception {
         final Path regionDir = tempDir.resolve("region_be_allowlist");
         Files.createDirectories(regionDir);

@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 22:49:43 -0600
+Subject: [PATCH] GoldLeaf: in-flight genQueue backpressure, tenured dynamicSim
+ heap, and fresh outer-ring ghost eviction
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 63f9d5fc3c2782c42307270fdc398b2039d9da6c..4d83436990c5ef0b77e6a153405b9f550008b0c3 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -317,11 +317,8 @@ public final class RegionizedPlayerChunkLoader {
+         // GoldLeaf start - per-region dynamic simulation distance sample (goldleaf-ADR-038)
+         int dynamicSimCap = Integer.MAX_VALUE;
+         if (pacer != null && dev.leafcraft.goldleaf.config.GoldLeafConfig.get().threading.dynamicSimulationDistanceEnabled) {
+-            final Runtime runtime = Runtime.getRuntime();
+-            final long maxMem = runtime.maxMemory();
+-            final double heapUsedRatio = maxMem > 0L
+-                ? Math.max(0.0D, Math.min(1.0D, (double) (runtime.totalMemory() - runtime.freeMemory()) / (double) maxMem))
+-                : 0.0D;
++            final double heapUsedRatio =
++                dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentTenuredHeapOccupancy();
+             final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena arena =
+                 dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
+             final long maxOffHeap = arena.effectiveMaxTotalOffHeapBytes();
+@@ -1231,9 +1228,11 @@ public final class RegionizedPlayerChunkLoader {
+ 
+             // try to push more chunk generations
+             final long baseMaxGens = Math.max(0L, Math.min(MAX_RATE, Math.min(this.genQueue.size(), this.getMaxChunkGenerates())));
+-            // GoldLeaf start - ADR-012 per-player chunk-gen backpressure (zero effect below saturation watermark)
++            // GoldLeaf start - ADR-012 per-player chunk-gen backpressure (zero effect below in-flight saturation watermark)
+             final long paperNowNanos = System.nanoTime();
+-            final int playerPendingGen = this.genQueue.size() + this.generatingQueue.size();
++            // Track actual in-flight generating chunks rather than local undiscovered genQueue backlog so
++            // a lone high-VD flyer never self-throttles before generation workers are actually saturated.
++            final int playerPendingGen = this.generatingQueue.size();
+             final int pendingGenDelta = playerPendingGen - this.paper$lastReportedPendingGen;
+             if (pendingGenDelta != 0) {
+                 PAPER_GLOBAL_PENDING_GEN_CHUNKS.addAndGet(pendingGenDelta);
+@@ -1733,8 +1732,18 @@ public final class RegionizedPlayerChunkLoader {
+                             final LevelChunk loadedChunk = ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
+                             if (loadedChunk != null) {
+                                 final boolean hasOtherTickets = chunkHolderManager.hasOtherChunkTickets(chunkX, chunkZ, PLAYER_TICKET, this.idBoxed);
++                                final boolean isFreshUntouchedOuterChunk = loadedChunk.goldleaf$isGeneratedFresh()
++                                    && !loadedChunk.goldleaf$isPostGenModified()
++                                    && !loadedChunk.persistentDataContainer.dirty();
+                                 if (this.goldleaf$ghostViewRingTracker.shouldEvictToGhost(
+-                                    dx, dz, tickViewDistance, ghostHeapRatio, hasOtherTickets, loadedChunk.isUnsaved(), ghostEvictionsThisTick
++                                    dx,
++                                    dz,
++                                    tickViewDistance,
++                                    ghostHeapRatio,
++                                    hasOtherTickets,
++                                    loadedChunk.isUnsaved(),
++                                    isFreshUntouchedOuterChunk,
++                                    ghostEvictionsThisTick
+                                 )) {
+                                     final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
+                                     if (holder != null && holder.vanillaChunkHolder != null) {
