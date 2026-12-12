@@ -362,7 +362,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             cfg.storage.lcaCompactGeneratedOuterRingMode,
             cfg.storage.lcaCompactHeapPressureRatio,
             Runtime.getRuntime().maxMemory(),
-            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentJvmHeapOccupancy()
+            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentTenuredHeapOccupancy()
         );
         if (!allowCompactNow && !hasColdBackedSection(chunk)) {
             return;
@@ -515,7 +515,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             cfg.storage.lcaCompactGeneratedOuterRingMode,
             cfg.storage.lcaCompactHeapPressureRatio,
             Runtime.getRuntime().maxMemory(),
-            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentJvmHeapOccupancy()
+            dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentTenuredHeapOccupancy()
         )) {
             return;
         }

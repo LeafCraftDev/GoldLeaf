@@ -162,6 +162,23 @@ class LcaMigrationAndAdvisorTest {
             )
         );
         assertTrue(none.isEmpty(), () -> "Expected no advisories, got: " + none);
+
+        // Legacy Paper 75/100 chunk rate caps emit LOW_CHUNK_RATE_CAP INFO advisory; 250/300 and -1/-1 do not
+        final List<HardwareConfigAdvisor.Advisory> lowRates = HardwareConfigAdvisor.evaluate(
+            new HardwareConfigAdvisor.EvaluationInput(
+                hw, cfg, -1, 1, false, true, List.of("-XX:+UseCompactObjectHeaders"), 25, sixteenGiB, 75.0D, 100.0D
+            )
+        );
+        assertEquals(1, lowRates.size());
+        assertEquals("LOW_CHUNK_RATE_CAP", lowRates.get(0).code());
+        assertEquals(HardwareConfigAdvisor.Severity.INFO, lowRates.get(0).severity());
+
+        final List<HardwareConfigAdvisor.Advisory> raisedRates = HardwareConfigAdvisor.evaluate(
+            new HardwareConfigAdvisor.EvaluationInput(
+                hw, cfg, -1, 1, false, true, List.of("-XX:+UseCompactObjectHeaders"), 25, sixteenGiB, 250.0D, 300.0D
+            )
+        );
+        assertTrue(raisedRates.isEmpty(), () -> "Raised 250/300 defaults must not emit LOW_CHUNK_RATE_CAP: " + raisedRates);
     }
 
     @Test
@@ -184,6 +201,10 @@ class LcaMigrationAndAdvisorTest {
             assertEquals(boolean.class, field.getType(), "Expected boolean field " + fieldName);
             assertFalse(field.getBoolean(unsupportedInstance), "Expected default false for " + fieldName);
         }
+        final GlobalConfiguration.ChunkLoadingBasic chunkLoadingBasic = globalConfig.new ChunkLoadingBasic();
+        assertEquals(250.0D, chunkLoadingBasic.playerMaxChunkSendRate, 1e-9D);
+        assertEquals(300.0D, chunkLoadingBasic.playerMaxChunkLoadRate, 1e-9D);
+        assertEquals(-1.0D, chunkLoadingBasic.playerMaxChunkGenerateRate, 1e-9D);
         final GoldLeafConfig defaults = new GoldLeafConfig();
         assertEquals("lca", defaults.storage.format);
         assertEquals("mode-a", defaults.storage.lcaMode);

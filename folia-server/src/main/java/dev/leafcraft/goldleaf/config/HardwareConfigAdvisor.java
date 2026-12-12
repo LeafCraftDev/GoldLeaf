@@ -29,6 +29,7 @@ public final class HardwareConfigAdvisor {
 
     private static final int COMPACT_HEADERS_MIN_JAVA_FEATURE = 25;
     private static final long SMALL_HOST_RAM_BYTES = 8L * 1024L * 1024L * 1024L;
+    private static final double MIN_RECOMMENDED_CHUNK_RATE = 150.0D;
 
     public record EvaluationInput(
         HardwareEnvelope hardware,
@@ -39,10 +40,38 @@ public final class HardwareConfigAdvisor {
         boolean hasRecentVerifiedBackup,
         List<String> jvmInputArguments,
         int javaFeatureVersion,
-        long hostTotalRamBytes
+        long hostTotalRamBytes,
+        double playerMaxChunkSendRate,
+        double playerMaxChunkLoadRate
     ) {
         public EvaluationInput {
             jvmInputArguments = jvmInputArguments == null ? List.of() : List.copyOf(jvmInputArguments);
+        }
+
+        public EvaluationInput(
+            final HardwareEnvelope hardware,
+            final GoldLeafConfig config,
+            final int configuredTickThreads,
+            final int spigotHopperCheck,
+            final boolean aggressiveEntityActivation,
+            final boolean hasRecentVerifiedBackup,
+            final List<String> jvmInputArguments,
+            final int javaFeatureVersion,
+            final long hostTotalRamBytes
+        ) {
+            this(
+                hardware,
+                config,
+                configuredTickThreads,
+                spigotHopperCheck,
+                aggressiveEntityActivation,
+                hasRecentVerifiedBackup,
+                jvmInputArguments,
+                javaFeatureVersion,
+                hostTotalRamBytes,
+                -1.0D,
+                -1.0D
+            );
         }
 
         public EvaluationInput(
@@ -62,7 +91,9 @@ public final class HardwareConfigAdvisor {
                 hasRecentVerifiedBackup,
                 List.of(),
                 0,
-                0L
+                0L,
+                -1.0D,
+                -1.0D
             );
         }
     }
@@ -153,6 +184,21 @@ public final class HardwareConfigAdvisor {
                 "-XX:+AlwaysPreTouch is active on a ~" + hostGiB
                     + " GiB host; pre-touching forces the entire heap into physical RSS at startup and"
                     + " increases OOM-killer risk on constrained hosts (ADR-037)."
+            ));
+        }
+
+        final boolean lowSendRate = input.playerMaxChunkSendRate() > 0.0D
+            && input.playerMaxChunkSendRate() < MIN_RECOMMENDED_CHUNK_RATE;
+        final boolean lowLoadRate = input.playerMaxChunkLoadRate() > 0.0D
+            && input.playerMaxChunkLoadRate() < MIN_RECOMMENDED_CHUNK_RATE;
+        if (lowSendRate || lowLoadRate) {
+            advisories.add(new Advisory(
+                "LOW_CHUNK_RATE_CAP",
+                Severity.INFO,
+                "paper-global.yml chunk-loading-basic caps (send=" + input.playerMaxChunkSendRate()
+                    + ", load=" + input.playerMaxChunkLoadRate()
+                    + ") bottleneck high view-distance flight on GoldLeaf (.lca/SIMD/GPU sustains 250-370+ ch/s);"
+                    + " consider raising to 250.0 / 300.0 (or -1.0) in config/paper-global.yml (ADR-014)."
             ));
         }
 

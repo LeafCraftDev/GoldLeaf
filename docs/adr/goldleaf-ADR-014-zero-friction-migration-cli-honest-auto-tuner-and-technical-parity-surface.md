@@ -47,10 +47,13 @@ Ship a standalone, zero-server-dependency MIT-licensed CLI (invocable both as a 
 
 ### 3. Paper `UnsupportedSettings` Technical-Vanilla Parity Compatibility
 
-1. **Preserve Paper's Exact Config Surface:**
-   - GoldLeaf shall preserve `GlobalConfiguration.UnsupportedSettings` (`GlobalConfiguration.java:168-188`: `allowPistonDuplication`, `allowPermanentBlockBreakExploits`, `allowHeadlessPistons`, `allowUnsafeEndPortalTeleportation`, `skipTripwireHookPlacementValidation`) with identical semantics and defaults (`false`) so technical SMPs migrating from Paper/Folia keep existing `paper-global.yml` configurations intact.
+1. **Preserve Paper's Gameplay & Technical-Vanilla Config Surface:**
+   - GoldLeaf shall preserve `GlobalConfiguration.UnsupportedSettings` (`GlobalConfiguration.java:168-188`: `allowPistonDuplication`, `allowPermanentBlockBreakExploits`, `allowHeadlessPistons`, `allowUnsafeEndPortalTeleportation`, `skipTripwireHookPlacementValidation`) and upstream gameplay defaults (`spigot.yml`, `paper-world-defaults.yml`) with identical semantics and defaults (`false`) so technical SMPs migrating from Paper/Folia keep existing `paper-global.yml` configurations intact.
 2. **Zero Hidden Mechanics Overrides:**
-   - GoldLeaf shall never silently override `UnsupportedSettings`, redstone update order, or TNT/piston mechanics behind an "optimization" toggle.
+   - GoldLeaf shall never silently override `UnsupportedSettings`, redstone update order, or TNT/piston mechanics behind an "optimization" toggle, and shall never silently rewrite existing operator-edited YAML files.
+3. **Infrastructure Chunk-Rate Defaults & Startup Advisory (Amendment 2026-12-11):**
+   - Stock Paper's `chunk-loading-basic` infrastructure caps (`player-max-chunk-send-rate: 75.0`, `player-max-chunk-load-rate: 100.0`) limit `view-distance=16` flight (`33`-chunk leading edge) to `~36 blocks/s` (`75 / 33 = 2.27 ch/s`) despite GoldLeaf's verified `253–397 ch/s` fresh generation and `355–417 ch/s` cold `.lca` reload (`7,449–8,192 cps` warmed NVMe).
+   - Newly generated `config/paper-global.yml` files therefore default to `player-max-chunk-send-rate: 250.0` and `player-max-chunk-load-rate: 300.0` (existing operator configs are never mutated), while `HardwareConfigAdvisor` emits an informational `LOW_CHUNK_RATE_CAP` startup advisory whenever legacy `< 150` caps are detected (verified in `LcaMigrationAndAdvisorTest` and live 4-bot `48 b/s` `vd=16` ZGC flight reaching `409.0–416.6 ch/s` with `16.00/16` lookahead vs. Stock Folia's `280.9 ch/s` / `10.35/16`).
 
 ### 4. Mandatory Verification Gates
 

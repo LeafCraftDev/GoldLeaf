@@ -54,12 +54,12 @@ public final class GhostViewRingTrackerTest {
     }
 
     @Test
-    void defaultsAreOptInAndConfigRejectsInvalidBounds() {
+    void defaultsEnableGhostViewRingAndConfigRejectsInvalidBounds() {
         final GhostViewRingTracker.Config defaults = GhostViewRingTracker.Config.defaults();
-        assertFalse(defaults.enabled(), "Ghost view ring must default to opt-in disabled");
+        assertTrue(defaults.enabled(), "Ghost view ring defaults to enabled alongside DirectLcaVisualStreamer");
         assertEquals(2, defaults.evictMarginBeyondSim());
         assertEquals(1, defaults.recallHysteresis());
-        assertEquals(8, defaults.maxEvictionsPerTick());
+        assertEquals(32, defaults.maxEvictionsPerTick());
         assertEquals(0.60D, defaults.triggerHeapRatio(), 1e-9D);
 
         assertEquals(8, defaults.evictRadius(6));
@@ -90,35 +90,46 @@ public final class GhostViewRingTrackerTest {
 
     @Test
     void evictionGatingEnforcesAllPreconditions() {
-        final AtomicReference<GhostViewRingTracker.Config> cfgRef =
-            new AtomicReference<>(GhostViewRingTracker.Config.defaults());
+        final AtomicReference<GhostViewRingTracker.Config> cfgRef = new AtomicReference<>(
+            new GhostViewRingTracker.Config(false, 2, 1, 32, 0.60D)
+        );
         final GhostViewRingTracker tracker = new GhostViewRingTracker(cfgRef::get);
 
-        // Disabled -> never evicts
+        // Disabled -> never evicts (neither clean nor fresh untouched)
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 0));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.15D, false, true, true, 0));
 
         cfgRef.set(enabledDefaults());
         // effectiveSim=6, evictMargin=2 -> R_evict=8; requires Chebyshev d > 8 (i.e. >= 9)
         assertTrue(tracker.shouldEvictToGhost(9, 0, 6, 0.60D, false, false, 0));
-        assertTrue(tracker.shouldEvictToGhost(-9, 3, 6, 0.85D, false, false, 7));
+        assertTrue(tracker.shouldEvictToGhost(-9, 3, 6, 0.85D, false, false, 31));
         assertTrue(tracker.shouldEvictToGhost(0, -12, 6, 1.00D, false, false, 0));
 
         // Distance <= R_evict must not evict
         assertFalse(tracker.shouldEvictToGhost(8, 8, 6, 0.90D, false, false, 0));
         assertFalse(tracker.shouldEvictToGhost(6, 0, 6, 0.90D, false, false, 0));
 
-        // Heap ratio below threshold or non-finite fails closed
+        // Heap ratio below threshold or non-finite fails closed for already-persisted chunks
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.59D, false, false, 0));
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, Double.NaN, false, false, 0));
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, Double.POSITIVE_INFINITY, false, false, 0));
 
-        // Non-player tickets or unsaved chunk must block eviction
+        // Non-player tickets or player-modified unsaved chunk must block eviction
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, true, false, 0));
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, true, 0));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, true, false, 0));
+
+        // Freshly generated untouched outer-ring chunk evicts post-send into off-tick .lca unload
+        // even when isUnsaved=true and tenured heap is low (0.15 < 0.60), while still respecting
+        // distance margin, non-player tickets, and per-tick budget.
+        assertTrue(tracker.shouldEvictToGhost(9, 0, 6, 0.15D, false, true, true, 0));
+        assertFalse(tracker.shouldEvictToGhost(8, 0, 6, 0.15D, false, true, true, 0));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.15D, true, true, true, 0));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.15D, false, true, true, 32));
 
         // Per-tick budget exhausted or negative fails closed
-        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 8));
-        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 9));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 32));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 33));
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, -1));
     }
 
@@ -279,12 +290,15 @@ public final class GhostViewRingTrackerTest {
         assertFalse(registry.isInvalidated(101L, privateChunkA));
         assertTrue(viewerA.isInvalidated(sharedChunk), "Viewer A must observe cross-region invalidation immediately for live recall");
         assertTrue(viewerB.isInvalidated(sharedChunk), "Viewer B must observe cross-region invalidation immediately for live recall");
+        assertTrue(viewerA.hasAnyInvalidated(), "Stationary viewer O(1) invalidation wake-up must trigger");
+        assertTrue(viewerB.hasAnyInvalidated());
         assertFalse(viewerA.isInvalidated(privateChunkA));
 
         // Viewer A recalls sharedChunk -> sees invalidation -> must resend
         final long recalledA = viewerA.pollRecallDigest(sharedChunk);
         assertEquals(GhostViewRingTracker.INVALIDATED_OR_ABSENT, recalledA);
         assertFalse(viewerA.isInvalidated(sharedChunk), "Recalled chunk is no longer ghosted/invalidated");
+        assertFalse(viewerA.hasAnyInvalidated(), "O(1) invalidation wake-up must clear once mutated chunk is recalled");
         assertFalse(viewerA.canSkipChunkPacketResend(recalledA, digest));
         assertEquals(1L, viewerA.invalidationCount());
         assertEquals(1, registry.viewerCountForChunk(sharedChunk)); // Viewer B still tracked

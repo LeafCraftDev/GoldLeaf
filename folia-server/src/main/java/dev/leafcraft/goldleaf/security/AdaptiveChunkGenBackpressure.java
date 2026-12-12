@@ -30,8 +30,8 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
 
     public static final AdaptiveChunkGenBackpressure DEFAULT = new AdaptiveChunkGenBackpressure();
 
-    private static final double DEBT_THRESHOLD_FOR_PACING = 16.0;
-    private static final double MAX_DEBT_FOR_FLOOR = 160.0;
+    private static final double DEBT_THRESHOLD_FOR_PACING = 64.0;
+    private static final double MAX_DEBT_FOR_FLOOR = 320.0;
 
     private final DoubleSupplier heapOccupancySupplier;
     private final DoubleSupplier tenuredHeapOccupancySupplier;
@@ -172,10 +172,10 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
             return new PacingDecision(baseMaxGenerations, baseSendDistance, false);
         }
 
-        // Heap-occupancy safety gate: prevents fast GPU/CPU terrain generation from outrunning
-        // CPU FEATURES and chunk unloads into OutOfMemoryError. Disk-loaded FULL chunks bypass
-        // maxGenerations in RegionizedPlayerChunkLoader and are unaffected.
-        final double heapRatio = this.heapOccupancySupplier.getAsDouble();
+        // Tenured/Old-Gen heap-occupancy safety gate: prevents fast GPU/CPU terrain generation from
+        // outrunning CPU FEATURES and chunk unloads into OutOfMemoryError while ignoring transient
+        // JDK 25 Generational ZGC / G1 Young-Gen allocation bursts (goldleaf-ADR-012, goldleaf-ADR-037).
+        final double heapRatio = this.tenuredHeapOccupancySupplier.getAsDouble();
         if (heapRatio >= cfg.chunkGenHeapHardRatio) {
             return new PacingDecision(0L, baseSendDistance, true);
         }
