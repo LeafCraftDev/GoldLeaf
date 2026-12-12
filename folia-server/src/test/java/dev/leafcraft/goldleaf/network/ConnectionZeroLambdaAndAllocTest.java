@@ -63,15 +63,8 @@ class ConnectionZeroLambdaAndAllocTest {
 
     @Test
     void packetSendActionImplementsRunnableAndWrappedConsumerHasNoAtomicBoolean() throws Exception {
-        Class<?> wrappedConsumerClass = null;
-        Class<?> packetSendActionClass = null;
-        for (final Class<?> nested : Connection.class.getDeclaredClasses()) {
-            if ("WrappedConsumer".equals(nested.getSimpleName())) {
-                wrappedConsumerClass = nested;
-            } else if ("PacketSendAction".equals(nested.getSimpleName())) {
-                packetSendActionClass = nested;
-            }
-        }
+        final Class<?> wrappedConsumerClass = Class.forName(Connection.class.getName() + "$WrappedConsumer");
+        final Class<?> packetSendActionClass = Class.forName(Connection.class.getName() + "$PacketSendAction");
         assertNotNull(wrappedConsumerClass, "WrappedConsumer must exist");
         assertNotNull(packetSendActionClass, "PacketSendAction must exist");
         assertTrue(Runnable.class.isAssignableFrom(packetSendActionClass),

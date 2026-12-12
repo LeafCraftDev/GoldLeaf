@@ -70,6 +70,23 @@ public final class CompressedWireSliceCache implements AutoCloseable {
             final long compBytes = compressedZlib != null ? compressedZlib.readableBytes() : 0L;
             this.accountedBytes = (long) encodedSections.length + compBytes;
         }
+
+        synchronized @Nullable ByteBuf retainCompressedSlice() {
+            if (this.released.get() || this.compressedZlib == null || this.compressedZlib.refCnt() <= 0) {
+                return null;
+            }
+            return this.compressedZlib.retainedSlice();
+        }
+
+        synchronized boolean releaseOnce() {
+            if (!this.released.compareAndSet(false, true)) {
+                return false;
+            }
+            if (this.compressedZlib != null) {
+                ReferenceCountUtil.safeRelease(this.compressedZlib);
+            }
+            return true;
+        }
     }
 
     private final ByteBufAllocator allocator;
@@ -169,14 +186,13 @@ public final class CompressedWireSliceCache implements AutoCloseable {
             this.misses.incrementAndGet();
             return null;
         }
-        synchronized (entry) {
-            if (entry.released.get() || entry.compressedZlib.refCnt() <= 0) {
-                this.misses.incrementAndGet();
-                return null;
-            }
-            this.hits.incrementAndGet();
-            return entry.compressedZlib.retainedSlice();
+        final ByteBuf retained = entry.retainCompressedSlice();
+        if (retained == null) {
+            this.misses.incrementAndGet();
+            return null;
         }
+        this.hits.incrementAndGet();
+        return retained;
     }
 
     /**
@@ -332,8 +348,7 @@ public final class CompressedWireSliceCache implements AutoCloseable {
     }
 
     public static byte[] compressZlibJdk(final byte[] raw, final int level) {
-        final Deflater deflater = new Deflater(Math.max(1, Math.min(9, level)));
-        try {
+        try (Deflater deflater = new Deflater(Math.max(1, Math.min(9, level)))) {
             deflater.setInput(raw);
             deflater.finish();
             final ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(64, raw.length / 2));
@@ -346,14 +361,11 @@ public final class CompressedWireSliceCache implements AutoCloseable {
                 baos.write(tmp, 0, n);
             }
             return baos.toByteArray();
-        } finally {
-            deflater.end();
         }
     }
 
     public static byte[] decompressZlibJdk(final byte[] compressed, final int expectedLen) throws DataFormatException {
-        final Inflater inflater = new Inflater();
-        try {
+        try (Inflater inflater = new Inflater()) {
             inflater.setInput(compressed);
             final ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.max(64, expectedLen));
             final byte[] tmp = new byte[8192];
@@ -368,8 +380,6 @@ public final class CompressedWireSliceCache implements AutoCloseable {
                 baos.write(tmp, 0, n);
             }
             return baos.toByteArray();
-        } finally {
-            inflater.end();
         }
     }
 
@@ -391,17 +401,14 @@ public final class CompressedWireSliceCache implements AutoCloseable {
     }
 
     private void releaseEntry(final CacheEntry entry, final boolean decrementLiveBytes) {
-        synchronized (entry) {
-            if (!entry.released.compareAndSet(false, true)) {
-                return;
-            }
-            if (decrementLiveBytes) {
-                this.liveBytes.addAndGet(-entry.accountedBytes);
-            }
-            if (entry.compressedZlib != null) {
-                ReferenceCountUtil.safeRelease(entry.compressedZlib);
-                this.ownedBufReleases.incrementAndGet();
-            }
+        if (!entry.releaseOnce()) {
+            return;
+        }
+        if (decrementLiveBytes) {
+            this.liveBytes.addAndGet(-entry.accountedBytes);
+        }
+        if (entry.compressedZlib != null) {
+            this.ownedBufReleases.incrementAndGet();
         }
     }
 

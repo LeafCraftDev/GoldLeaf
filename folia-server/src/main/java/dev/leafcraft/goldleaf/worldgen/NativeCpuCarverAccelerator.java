@@ -67,11 +67,41 @@ public final class NativeCpuCarverAccelerator {
 
     private record CachedSpecs(boolean supported, int specCount, byte @Nullable [] packedBytes) {
         static final CachedSpecs UNSUPPORTED = new CachedSpecs(false, 0, null);
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof CachedSpecs other
+                && this.supported == other.supported
+                && this.specCount == other.specCount
+                && java.util.Arrays.equals(this.packedBytes, other.packedBytes));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Boolean.hashCode(this.supported);
+            result = 31 * result + Integer.hashCode(this.specCount);
+            result = 31 * result + java.util.Arrays.hashCode(this.packedBytes);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "CachedSpecs[supported=" + this.supported
+                + ", specCount=" + this.specCount
+                + ", packedBytesLen=" + (this.packedBytes != null ? this.packedBytes.length : -1) + "]";
+        }
     }
 
     private static final ConcurrentHashMap<SpecCacheKey, CachedSpecs> SPEC_CACHE = new ConcurrentHashMap<>(16);
 
     private static final ThreadLocal<CarverScratch> THREAD_SCRATCH = ThreadLocal.withInitial(CarverScratch::new);
+
+    /**
+     * Releases the calling thread's direct-buffer scratch arena ({@code S-002}).
+     */
+    public static void clearCurrentThreadScratch() {
+        THREAD_SCRATCH.remove();
+    }
 
     private static final class CarverScratch {
         final ByteBuffer specsBuf = ByteBuffer.allocateDirect(MAX_SPEC_COUNT * CARVER_SPEC_BYTES).order(ByteOrder.LITTLE_ENDIAN);

@@ -490,6 +490,7 @@ public final class ParallelBrainSensorCoordinator {
 
     public void shutdown() {
         this.enabled = false;
+        this.threadScratch.remove();
         final long passes = this.totalPasses.get();
         if (passes > 0L || this.totalFailedClosed.get() > 0L) {
             LOGGER.info(
@@ -618,17 +619,26 @@ public final class ParallelBrainSensorCoordinator {
             }
         }
         if (result.size() > 1) {
-            result.sort((a, b) -> {
-                final double dax = a.getX() - bx;
-                final double day = a.getY() - by;
-                final double daz = a.getZ() - bz;
-                final double dbx = b.getX() - bx;
-                final double dby = b.getY() - by;
-                final double dbz = b.getZ() - bz;
-                return Double.compare(dax * dax + day * day + daz * daz, dbx * dbx + dby * dby + dbz * dbz);
-            });
+            result.sort((a, b) -> Double.compare(
+                distSq(a.getX(), a.getY(), a.getZ(), bx, by, bz),
+                distSq(b.getX(), b.getY(), b.getZ(), bx, by, bz)
+            ));
         }
         return result;
+    }
+
+    private static double distSq(
+        final double ax,
+        final double ay,
+        final double az,
+        final double bx,
+        final double by,
+        final double bz
+    ) {
+        final double dx = ax - bx;
+        final double dy = ay - by;
+        final double dz = az - bz;
+        return dx * dx + dy * dy + dz * dz;
     }
 
     /**
@@ -658,15 +668,10 @@ public final class ParallelBrainSensorCoordinator {
             }
         }
         if (result.size() > 1) {
-            result.sort((a, b) -> {
-                final double dax = a.getX() - bx;
-                final double day = a.getY() - by;
-                final double daz = a.getZ() - bz;
-                final double dbx = b.getX() - bx;
-                final double dby = b.getY() - by;
-                final double dbz = b.getZ() - bz;
-                return Double.compare(dax * dax + day * day + daz * daz, dbx * dbx + dby * dby + dbz * dbz);
-            });
+            result.sort((a, b) -> Double.compare(
+                distSq(a.getX(), a.getY(), a.getZ(), bx, by, bz),
+                distSq(b.getX(), b.getY(), b.getZ(), bx, by, bz)
+            ));
         }
         return result;
     }

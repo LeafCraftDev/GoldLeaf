@@ -295,7 +295,7 @@ public final class GoldLeafTechnicalProtocolResponders {
             return null;
         }
         final Identifier key = BuiltInRegistries.ENTITY_TYPE.getKey(target.getType());
-        final String targetId = key != null ? key.toString() : "minecraft:unknown";
+        final String targetId = key.toString();
         final Map<String, Integer> metrics = new LinkedHashMap<>();
         if (target instanceof LivingEntity living) {
             metrics.put("health_x10", Math.round(living.getHealth() * 10.0f));
@@ -341,7 +341,7 @@ public final class GoldLeafTechnicalProtocolResponders {
         }
         final BlockState state = chunk.getBlockState(pos);
         final Identifier blockKey = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-        final String targetId = blockKey != null ? blockKey.toString() : "minecraft:air";
+        final String targetId = blockKey.toString();
         final Map<String, Integer> metrics = new LinkedHashMap<>();
         boolean locked = false;
 
@@ -480,7 +480,7 @@ public final class GoldLeafTechnicalProtocolResponders {
             return this.explicitStorageDir;
         }
         final MinecraftServer server = MinecraftServer.getServer();
-        if (server == null) {
+        if (server == null) { // NOSONAR java:S2583 MinecraftServer.getServer() is null prior to server startup
             return null;
         }
         return server.getServerDirectory().resolve("goldleaf-syncmatica");

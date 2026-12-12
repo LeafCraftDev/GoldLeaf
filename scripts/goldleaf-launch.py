@@ -93,7 +93,7 @@ COMPACT_HEADERS_FLAGS = (
     "-XX:+UseCompactObjectHeaders",
     "-XX:-UseCompactObjectHeaders",
 )
-RAM_SIZE_RE = re.compile(r"^\s*(\d+)\s*([kKmMgGtT]?)\s*$")
+RAM_SIZE_RE = re.compile(r"^(\d+)\s*([kKmMgGtT]?)$")
 RAM_UNIT_MULTIPLIERS = {
     "": 1,
     "k": 1024,
@@ -191,7 +191,7 @@ def normalize_jvm_args_for_key(jvm_args: list[str]) -> list[str]:
 
 
 def parse_ram_bytes(spec: str) -> int:
-    match = RAM_SIZE_RE.match(spec)
+    match = RAM_SIZE_RE.match(spec.strip())
     if not match:
         raise ValueError(f"Invalid RAM size specification: {spec!r} (expected e.g. 4G, 6144M, 512K)")
     amount = int(match.group(1))

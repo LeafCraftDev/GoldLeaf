@@ -1,19 +1,14 @@
 package dev.leafcraft.goldleaf.worldgen;
 
+import dev.leafcraft.goldleaf.nativeaccel.NativeLibraryFallbackCompiler;
 import io.github.dailystruggle.bytecode.transpile.VulkanSpirvBackendEmitter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jspecify.annotations.Nullable;
@@ -276,24 +271,14 @@ public final class GoldLeafVulkanBridge {
             }
         }
         final String resourcePath = resolveBundledResourcePath();
-        final String suffix = resourcePath.endsWith(".dll")
-            ? ".dll"
-            : (resourcePath.endsWith(".dylib") ? ".dylib" : ".so");
+        final String fileName = resourcePath.substring(resourcePath.lastIndexOf('/') + 1);
         try (InputStream in = GoldLeafVulkanBridge.class.getClassLoader().getResourceAsStream(resourcePath)) {
             if (in == null) {
                 return false;
             }
-            final Path tmp;
-            if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
-                final FileAttribute<Set<PosixFilePermission>> attrs =
-                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"));
-                tmp = Files.createTempFile("goldleaf-vulkan-", suffix, attrs);
-            } else {
-                tmp = Files.createTempFile("goldleaf-vulkan-", suffix);
-            }
-            tmp.toFile().deleteOnExit();
-            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
-            System.load(tmp.toAbsolutePath().toString());
+            final Path extracted = dev.leafcraft.goldleaf.nativeaccel.NativeLibraryFallbackCompiler
+                .extractToDeterministicCache(in.readAllBytes(), fileName);
+            System.load(extracted.toAbsolutePath().toString());
             return true;
         } catch (final IOException | UnsatisfiedLinkError err) {
             LOGGER.warn("[GoldLeaf-Vulkan S-004] Unable to load bundled Vulkan bridge '{}': {}", resourcePath, err.getMessage());

@@ -145,6 +145,46 @@ public final class GpuChunkWirePipeline {
         public int wireByteLength() {
             return this.wireHeaderBytes.length + (this.outputLongCount() * Long.BYTES) + this.biomeTrailerBytes.length;
         }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof PalettedWireSectionInput other
+                && this.inputBitsPerEntry == other.inputBitsPerEntry
+                && this.outputBitsPerEntry == other.outputBitsPerEntry
+                && this.engineMode == other.engineMode
+                && this.assumeBoundaryOpaque == other.assumeBoundaryOpaque
+                && this.emitPathType == other.emitPathType
+                && java.util.Arrays.equals(this.packedInputLongs, other.packedInputLongs)
+                && java.util.Arrays.equals(this.paletteFlags, other.paletteFlags)
+                && java.util.Arrays.equals(this.replacementOrdinals, other.replacementOrdinals)
+                && java.util.Arrays.equals(this.borderHaloBits192, other.borderHaloBits192)
+                && java.util.Arrays.equals(this.wireHeaderBytes, other.wireHeaderBytes)
+                && java.util.Arrays.equals(this.biomeTrailerBytes, other.biomeTrailerBytes));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Integer.hashCode(this.inputBitsPerEntry);
+            result = 31 * result + Integer.hashCode(this.outputBitsPerEntry);
+            result = 31 * result + java.util.Arrays.hashCode(this.packedInputLongs);
+            result = 31 * result + java.util.Arrays.hashCode(this.paletteFlags);
+            result = 31 * result + java.util.Arrays.hashCode(this.replacementOrdinals);
+            result = 31 * result + java.util.Arrays.hashCode(this.borderHaloBits192);
+            result = 31 * result + java.util.Arrays.hashCode(this.wireHeaderBytes);
+            result = 31 * result + java.util.Arrays.hashCode(this.biomeTrailerBytes);
+            result = 31 * result + Integer.hashCode(this.engineMode);
+            result = 31 * result + Boolean.hashCode(this.assumeBoundaryOpaque);
+            result = 31 * result + Boolean.hashCode(this.emitPathType);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "PalettedWireSectionInput[inBits=" + this.inputBitsPerEntry
+                + ", outBits=" + this.outputBitsPerEntry
+                + ", engineMode=" + this.engineMode
+                + ", wireBytes=" + this.wireByteLength() + "]";
+        }
     }
 
     /**
@@ -160,6 +200,34 @@ public final class GpuChunkWirePipeline {
         long gpuKernelNanos,
         long gpuReadbackNanos
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof BatchOutcome other
+                && this.executedOnGpu == other.executedOnGpu
+                && this.spillReason == other.spillReason
+                && this.gpuKernelNanos == other.gpuKernelNanos
+                && this.gpuReadbackNanos == other.gpuReadbackNanos
+                && java.util.Arrays.deepEquals(this.sectionWireBytes, other.sectionWireBytes)
+                && java.util.Arrays.deepEquals(this.pathTypeNibbles2048, other.pathTypeNibbles2048));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Arrays.deepHashCode(this.sectionWireBytes);
+            result = 31 * result + java.util.Arrays.deepHashCode(this.pathTypeNibbles2048);
+            result = 31 * result + Boolean.hashCode(this.executedOnGpu);
+            result = 31 * result + Objects.hashCode(this.spillReason);
+            result = 31 * result + Long.hashCode(this.gpuKernelNanos);
+            result = 31 * result + Long.hashCode(this.gpuReadbackNanos);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "BatchOutcome[sections=" + (this.sectionWireBytes != null ? this.sectionWireBytes.length : -1)
+                + ", executedOnGpu=" + this.executedOnGpu
+                + ", spillReason=" + this.spillReason + "]";
+        }
     }
 
     /**
@@ -172,6 +240,32 @@ public final class GpuChunkWirePipeline {
         GoldLeafWorkloadArbiter.SpillReason spillReason,
         long queueToReadyNanos
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof ChunkWireResult other
+                && this.executedOnGpu == other.executedOnGpu
+                && this.spillReason == other.spillReason
+                && this.queueToReadyNanos == other.queueToReadyNanos
+                && java.util.Arrays.equals(this.chunkWireBytes, other.chunkWireBytes)
+                && java.util.Arrays.deepEquals(this.sectionPathTypeNibbles, other.sectionPathTypeNibbles));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Arrays.hashCode(this.chunkWireBytes);
+            result = 31 * result + java.util.Arrays.deepHashCode(this.sectionPathTypeNibbles);
+            result = 31 * result + Boolean.hashCode(this.executedOnGpu);
+            result = 31 * result + Objects.hashCode(this.spillReason);
+            result = 31 * result + Long.hashCode(this.queueToReadyNanos);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "ChunkWireResult[chunkWireBytesLen=" + (this.chunkWireBytes != null ? this.chunkWireBytes.length : -1)
+                + ", executedOnGpu=" + this.executedOnGpu
+                + ", spillReason=" + this.spillReason + "]";
+        }
     }
 
     /**

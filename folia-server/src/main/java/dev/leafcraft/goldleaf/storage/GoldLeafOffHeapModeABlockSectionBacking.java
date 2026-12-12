@@ -3891,7 +3891,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             for (int i = 0; i < n; i++) {
                 if ((slots[i] >>> 19) == key) {
                     INT_ARRAY_VH.setRelease(slots, i, encoded);
-                    ov.version = ov.version + 1;
+                    ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this); avoids CAS overhead
                     return;
                 }
             }
@@ -3899,9 +3899,9 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 INT_ARRAY_VH.setRelease(slots, n, encoded);
                 ov.count = n + 1;
                 if ((ov.octantMask & oBit) == 0L) {
-                    ov.octantMask |= oBit;
+                    ov.octantMask |= oBit; // NOSONAR java:S3078 single-writer under synchronized(this)
                 }
-                ov.version = ov.version + 1;
+                ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this)
                 return;
             }
             // Spill int[8] linear buffer to 32-slot open-addressing hash and publish atomically.
@@ -3924,7 +3924,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             }
             if ((entry >>> 19) == key) {
                 INT_ARRAY_VH.setRelease(slots, slot, encoded);
-                ov.version = ov.version + 1;
+                ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this)
                 return;
             }
             slot = (slot + 1) & mask;
@@ -3935,9 +3935,9 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             INT_ARRAY_VH.setRelease(slots, slot, encoded);
             ov.count = curCount + 1;
             if ((ov.octantMask & oBit) == 0L) {
-                ov.octantMask |= oBit;
+                ov.octantMask |= oBit; // NOSONAR java:S3078 single-writer under synchronized(this)
             }
-            ov.version = ov.version + 1;
+            ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this)
             return;
         }
 

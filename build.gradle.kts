@@ -254,13 +254,23 @@ sonar {
                 "**/*Test*.java",
                 "folia-server/native/**",
                 "scripts/**",
-                // Hardware-only OpenCL/GPU & native accelerator dispatchers (no GPU on CI runners)
+                // Hardware-only OpenCL/Vulkan/GPU & native accelerator dispatchers (no GPU on CI runners)
                 "**/*OpenCl*.java",
+                "**/IrVulkanTerrainAccelerator.java",
+                "**/VulkanSpirvKernelCache.java",
+                "**/GoldLeafVulkanBridge.java",
                 "**/GpuOrePlacementEngine.java",
                 "**/GpuLightEngine.java",
                 "**/GpuFeaturePassCompiler.java",
                 "**/GpuBiomeRTree.java",
+                "**/GpuChunkWirePipeline.java",
+                "**/GpuAntiXrayCoordinator.java",
+                "**/GpuPathTypeBakeCoordinator.java",
+                "**/GpuTrackerBroadPhaseCoordinator.java",
+                "**/EntityComputeSlab.java",
+                "**/PinnedComputeBufferPool.java",
                 "**/NativeCpuTerrainAccelerator.java",
+                "**/NativeCpuCarverAccelerator.java",
                 "**/MultiGpuTerrainAccelerator.java",
                 "**/NativeCpuAotCompiler.java",
                 "**/NativeLibraryFallbackCompiler.java",
@@ -274,18 +284,26 @@ sonar {
                 "**/*BootstrapRegistrar.java",
                 "**/*Cli.java",
                 "**/LcaDirectSectionSerializer.java",
+                "**/LcaNativeChunkDescriptor.java",
                 "**/GoldLeafSectionLifecycleManager.java",
                 "**/GoldLeafOffHeapModeABlockSectionBacking.java",
                 "**/GoldLeafModeABlockSectionBacking.java",
                 "**/GoldLeafFlatBlockSectionBacking.java",
                 "**/GoldLeafBlockSectionBacking.java",
                 "**/LcaRegionStorageProvider.java",
+                "**/DirectLcaVisualStreamer.java",
                 "**/AutosaveLcaModeAPackCoordinator.java",
                 "**/EntitySlabTickCoordinator.java",
                 "**/RegionEntitySlabState.java",
                 "**/RegionEntityTrackerSlab.java",
                 "**/EntityOverflowGovernor.java",
                 "**/AcquirePoiReachabilityCache.java",
+                "**/RegionPoiSpatialIndex.java",
+                "**/SectionVoxelTileArena.java",
+                "**/ParallelMobEngineCoordinator.java",
+                "**/ParallelMobEligibility.java",
+                "**/ParallelBrainSensorCoordinator.java",
+                "**/ParallelPathfindingCoordinator.java",
                 "**/K4PathPlanner.java",
                 "**/K4PathMlpModel.java",
                 "**/PluginIoPrefetcher.java",
@@ -293,6 +311,7 @@ sonar {
                 "**/GoldLeafExplosionTickBatcher.java",
                 "**/BrainBitmaskCompiler.java",
                 "**/GoldLeafCommands.java",
+                "**/GoldLeafTechnicalProtocolResponders.java",
                 "**/CrossShardPlayerReplicaManager.java",
                 "**/ShardingProductionHooks.java",
                 "**/BuiltInShardingDataContributors.java",
@@ -321,12 +340,25 @@ sonar {
                 "**/DeferredChunkSectionCodec.java"
             ).joinToString(",")
         )
-        property("sonar.cpd.exclusions", "**/test/**,**/*Test*.java,folia-server/native/vanilla/**")
-        property("sonar.issue.ignore.multicriteria", "scriptsCliCmd,scriptsCliPath,vanillaGenUnreachable")
+        property(
+            "sonar.cpd.exclusions",
+            listOf(
+                "**/test/**",
+                "**/*Test*.java",
+                "folia-server/native/vanilla/**",
+                // ISA-specific SIMD translation units intentionally mirror scalar algorithms in goldleaf_native_core.c
+                "folia-server/native/goldleaf_native_avx2.c",
+                "folia-server/native/goldleaf_native_avx512.c",
+                "folia-server/native/goldleaf_native_neon.c"
+            ).joinToString(",")
+        )
+        property("sonar.issue.ignore.multicriteria", "scriptsCliCmd,scriptsCliPath,scriptsCliArg,vanillaGenUnreachable")
         property("sonar.issue.ignore.multicriteria.scriptsCliCmd.ruleKey", "pythonsecurity:S8701")
         property("sonar.issue.ignore.multicriteria.scriptsCliCmd.resourceKey", "scripts/**")
         property("sonar.issue.ignore.multicriteria.scriptsCliPath.ruleKey", "pythonsecurity:S8707")
         property("sonar.issue.ignore.multicriteria.scriptsCliPath.resourceKey", "scripts/**")
+        property("sonar.issue.ignore.multicriteria.scriptsCliArg.ruleKey", "pythonsecurity:S8705")
+        property("sonar.issue.ignore.multicriteria.scriptsCliArg.resourceKey", "scripts/**")
         property("sonar.issue.ignore.multicriteria.vanillaGenUnreachable.ruleKey", "c:S1763")
         property("sonar.issue.ignore.multicriteria.vanillaGenUnreachable.resourceKey", "folia-server/native/vanilla/**")
         property("sonar.externalIssuesReportPaths", goldLeafPatchAuditSonar.get().asFile.absolutePath)

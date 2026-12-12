@@ -403,7 +403,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
             final int deepFluidY,
             final int defaultFluidIsAir,
             final MemorySegment outVoxels,
-            final MemorySegment beardItems8,
+            final @Nullable MemorySegment beardItems8,
             final int beardCount
         ) {
             if (outVoxels == null || sectionCount <= 0 || beardCount < 0 || (beardCount > 0 && beardItems8 == null)) {

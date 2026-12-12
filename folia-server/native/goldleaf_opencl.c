@@ -873,17 +873,24 @@ static uint64_t monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static inline unsigned char ascii_lower(const unsigned char c) {
+    return (c >= (unsigned char)'A' && c <= (unsigned char)'Z')
+        ? (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'))
+        : c;
+}
+
 static int contains_icase(const char* haystack, const char* needle) {
     if (!haystack || !needle || !*needle) {
         return 0;
     }
-    size_t nlen = strlen(needle);
-    for (const char* p = haystack; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
+    for (const char* p = haystack; *p != '\0'; p++) {
+        const char* a = p;
+        const char* b = needle;
+        while (*a != '\0' && *b != '\0' && ascii_lower((unsigned char)*a) == ascii_lower((unsigned char)*b)) {
+            a++;
+            b++;
         }
-        if (i == nlen) {
+        if (*b == '\0') {
             return 1;
         }
     }

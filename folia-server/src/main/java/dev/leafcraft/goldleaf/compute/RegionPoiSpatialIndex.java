@@ -159,9 +159,6 @@ public final class RegionPoiSpatialIndex {
             return false;
         }
         final ServerLevel world = poiStorage.moonrise$getWorld();
-        if (world == null) {
-            return false;
-        }
         final ChunkHolderManager holderManager =
             ((ChunkSystemServerLevel) world).moonrise$getChunkTaskScheduler().chunkHolderManager;
         final int minSecY = WorldUtil.getMinSection(poiStorage.levelHeightAccessor);
@@ -199,9 +196,6 @@ public final class RegionPoiSpatialIndex {
             return false;
         }
         final ServerLevel world = poiStorage.moonrise$getWorld();
-        if (world == null) {
-            return false;
-        }
         final ChunkHolderManager holderManager =
             ((ChunkSystemServerLevel) world).moonrise$getChunkTaskScheduler().chunkHolderManager;
         final int minSecY = WorldUtil.getMinSection(poiStorage.levelHeightAccessor);
@@ -240,9 +234,6 @@ public final class RegionPoiSpatialIndex {
             return false;
         }
         final ServerLevel world = poiStorage.moonrise$getWorld();
-        if (world == null) {
-            return false;
-        }
         final ChunkHolderManager holderManager =
             ((ChunkSystemServerLevel) world).moonrise$getChunkTaskScheduler().chunkHolderManager;
         final int minSecY = WorldUtil.getMinSection(poiStorage.levelHeightAccessor);

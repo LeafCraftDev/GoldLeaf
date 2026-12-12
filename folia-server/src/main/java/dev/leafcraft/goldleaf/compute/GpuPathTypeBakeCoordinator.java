@@ -62,6 +62,28 @@ public final class GpuPathTypeBakeCoordinator {
         boolean executedOnGpu,
         GoldLeafWorkloadArbiter.SpillReason spillReason
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof BakeOutcome other
+                && this.executedOnGpu == other.executedOnGpu
+                && this.spillReason == other.spillReason
+                && java.util.Arrays.deepEquals(this.packedNibbles2048, other.packedNibbles2048));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Arrays.deepHashCode(this.packedNibbles2048);
+            result = 31 * result + Boolean.hashCode(this.executedOnGpu);
+            result = 31 * result + Objects.hashCode(this.spillReason);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "BakeOutcome[sections=" + (this.packedNibbles2048 != null ? this.packedNibbles2048.length : -1)
+                + ", executedOnGpu=" + this.executedOnGpu
+                + ", spillReason=" + this.spillReason + "]";
+        }
     }
 
     /**

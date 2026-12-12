@@ -76,6 +76,26 @@ public final class GpuAntiXrayCoordinator {
                 );
             }
         }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof SectionInput other
+                && java.util.Arrays.equals(this.blockIds4096, other.blockIds4096)
+                && java.util.Arrays.equals(this.borderHalo1536, other.borderHalo1536));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Arrays.hashCode(this.blockIds4096);
+            result = 31 * result + java.util.Arrays.hashCode(this.borderHalo1536);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "SectionInput[blockIds4096Len=" + this.blockIds4096.length
+                + ", borderHalo1536Len=" + (this.borderHalo1536 != null ? this.borderHalo1536.length : -1) + "]";
+        }
     }
 
     public record BatchOutcome(
@@ -83,6 +103,28 @@ public final class GpuAntiXrayCoordinator {
         boolean executedOnGpu,
         GoldLeafWorkloadArbiter.SpillReason spillReason
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof BatchOutcome other
+                && this.executedOnGpu == other.executedOnGpu
+                && this.spillReason == other.spillReason
+                && java.util.Arrays.deepEquals(this.obfuscatedSections, other.obfuscatedSections));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Arrays.deepHashCode(this.obfuscatedSections);
+            result = 31 * result + Boolean.hashCode(this.executedOnGpu);
+            result = 31 * result + Objects.hashCode(this.spillReason);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "BatchOutcome[sections=" + (this.obfuscatedSections != null ? this.obfuscatedSections.length : -1)
+                + ", executedOnGpu=" + this.executedOnGpu
+                + ", spillReason=" + this.spillReason + "]";
+        }
     }
 
     /**

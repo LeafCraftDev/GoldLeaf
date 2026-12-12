@@ -730,5 +730,6 @@ public final class ParallelPathfindingCoordinator {
             }
             this.allScratches.clear();
         }
+        this.threadScratch.remove();
     }
 }

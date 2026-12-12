@@ -1193,11 +1193,11 @@ public final class ShardingProductionHooks implements AutoCloseable {
         new java.util.concurrent.ConcurrentHashMap<>();
 
     private void publishWorldClockSync(final MinecraftServer server) {
-        if (TickRegions.getScheduler() == null) {
+        if (TickRegions.getScheduler() == null) { // NOSONAR java:S2583 S-006 startup guard before TickRegions init
             return;
         }
         final RegionizedServer regionized = RegionizedServer.getInstance();
-        if (regionized == null) {
+        if (regionized == null) { // NOSONAR java:S2583 S-006 startup guard before RegionizedServer init
             return;
         }
         regionized.addTask(() -> {
@@ -1260,11 +1260,11 @@ public final class ShardingProductionHooks implements AutoCloseable {
         if (!this.engine.acceptWorldClockAuthority(sync.leaderNodeId(), sync.timestampMillis())) {
             return;
         }
-        if (TickRegions.getScheduler() == null) {
+        if (TickRegions.getScheduler() == null) { // NOSONAR java:S2583 S-006 startup guard before TickRegions init
             return;
         }
         final RegionizedServer regionized = RegionizedServer.getInstance();
-        if (regionized == null) {
+        if (regionized == null) { // NOSONAR java:S2583 S-006 startup guard before RegionizedServer init
             return;
         }
         regionized.addTask(() -> {

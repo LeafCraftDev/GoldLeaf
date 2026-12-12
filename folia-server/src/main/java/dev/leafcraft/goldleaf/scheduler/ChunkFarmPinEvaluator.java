@@ -339,7 +339,7 @@ public final class ChunkFarmPinEvaluator {
         }
 
         final TickContainerAccess<Block> blockTicks = chunk.getBlockTicks();
-        final int pendingBlockTicks = blockTicks != null ? blockTicks.count() : 0;
+        final int pendingBlockTicks = blockTicks.count();
         final int activeMechanicalBlockEntities = countActiveMechanicalBlockEntities(chunk);
         final int executionMask = chunk.paper$getExecutionMask();
         final int mechanicalOpsDelta = computeMechanicalOpsDelta(

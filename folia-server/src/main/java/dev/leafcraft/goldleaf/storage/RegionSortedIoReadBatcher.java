@@ -407,7 +407,7 @@ public final class RegionSortedIoReadBatcher {
      * <p>In {@code "auto"} mode, returns {@code null} while an off-tick rotational probe is still in
      * flight so callers on tick threads never perform synchronous procfs/sysfs I/O ({@code S-005}).</p>
      */
-    public static @Nullable Boolean tryResolveEnabledNonBlocking(final String mode, final @Nullable Path storageFolder) {
+    public static @Nullable Boolean tryResolveEnabledNonBlocking(final @Nullable String mode, final @Nullable Path storageFolder) {
         final String normalized = mode == null ? "auto" : mode.trim().toLowerCase(Locale.ROOT);
         if ("true".equals(normalized) || "on".equals(normalized) || "always".equals(normalized)) {
             return Boolean.TRUE;

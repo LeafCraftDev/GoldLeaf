@@ -1190,5 +1190,6 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             }
             this.allScratches.clear();
         }
+        this.threadScratch.remove();
     }
 }

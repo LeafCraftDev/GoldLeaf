@@ -77,7 +77,8 @@ class LazyEntityCollectionsTest {
         assertEquals(2, set.size());
         assertTrue(set.contains(id1));
         assertTrue(set.contains(id2));
-        assertEquals(new HashSet<>(Set.of(id1, id2)), set);
+        final Set<UUID> expected = new HashSet<>(Set.of(id1, id2));
+        assertEquals(expected, set);
 
         assertTrue(set.remove(id1));
         assertEquals(1, set.size());

@@ -725,7 +725,7 @@ public final class NativeCpuWorldgenBridge {
         final int deepFluidY,
         final int defaultFluidIsAir,
         final MemorySegment outVoxels,
-        final MemorySegment beardItems8,
+        final @Nullable MemorySegment beardItems8,
         final int beardCount,
         final MemorySegment perlinPAdj,
         final MemorySegment perlinOrigins

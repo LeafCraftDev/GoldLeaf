@@ -612,12 +612,21 @@ public final class NativeLibraryFallbackCompiler {
         }
     }
 
+    private static Path resolveNonPosixFallbackParent() throws IOException {
+        final String home = System.getProperty("user.home");
+        if (home != null && !home.isBlank()) {
+            return createOrVerifyOwnerOnlyDir(Path.of(home, ".goldleaf-native-cache"));
+        }
+        throw new IOException("No private user-home directory available for native cache fallback");
+    }
+
     private static Path createPrivateTempDir(final Path parent, final String prefix) throws IOException {
         if (isPosixFs()) {
             final var attr = PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR_PERMS);
             return parent != null ? Files.createTempDirectory(parent, prefix, attr) : Files.createTempDirectory(prefix, attr);
         }
-        return parent != null ? Files.createTempDirectory(parent, prefix) : Files.createTempDirectory(prefix);
+        final Path safeParent = parent != null ? parent : resolveNonPosixFallbackParent();
+        return Files.createTempDirectory(safeParent, prefix);
     }
 
     private static Path createPrivateTempFile(final Path parent, final String prefix, final String suffix) throws IOException {
