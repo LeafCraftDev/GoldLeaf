@@ -15,6 +15,8 @@ import org.jspecify.annotations.Nullable;
  *   <li>Cross-seam / in-handoff player damage arbitration</li>
  *   <li>Single-owner container open locking across shard borders and during handoff</li>
  * </ul>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-034
  */
 public interface RegionShardArbitrator {
 

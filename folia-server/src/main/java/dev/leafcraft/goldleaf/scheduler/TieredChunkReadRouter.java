@@ -307,7 +307,7 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
                 } catch (final IOException e) {
                     throw new UncheckedIOException(e);
                 }
-            }, asyncIoExecutor).thenCompose(coldFrame -> {
+            }, asyncIoExecutor).thenComposeAsync(coldFrame -> {
                 if (coldFrame != null) {
                     try {
                         return CompletableFuture.completedFuture(
@@ -321,7 +321,7 @@ public final class TieredChunkReadRouter implements AsyncReadRouter {
                     () -> new RoutedReadResult<>(ReadTier.TIER_2_LOCAL_INTERRUPT, fallbackSupplier.get()),
                     tier2Executor
                 );
-            });
+            }, asyncIoExecutor);
         }
 
         // Tier 2: non-blocking local interrupt executor fallback (never runs blocking disk I/O, S-005)

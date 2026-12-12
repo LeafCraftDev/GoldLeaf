@@ -210,4 +210,154 @@ class SyntheticPlayerServiceTest {
         );
         assertTrue(tpFuture.isCompletedExceptionally(), "teleport must fail the future on scheduling error");
     }
+
+    @Test
+    void dispatchActionNotifiesLifecycleBridgeOnRegionThread() throws Exception {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        cfg.bots.enabled = true;
+        final SyntheticPlayerService service = new SyntheticPlayerService();
+        final List<SyntheticPlayerAction.Kind> bridgeActions = new ArrayList<>();
+        service.setLifecycleBridge(new SyntheticPlayerService.LifecycleBridge() {
+            @Override
+            public void onAttach(final SyntheticPlayerHandle handle) {
+            }
+
+            @Override
+            public void onTeleport(
+                final SyntheticPlayerHandle handle,
+                final SyntheticPlayerHandle.PositionSnapshot target
+            ) {
+            }
+
+            @Override
+            public void onDetach(final SyntheticPlayerHandle handle) {
+            }
+
+            @Override
+            public void onAction(final SyntheticPlayerHandle handle, final SyntheticPlayerAction action) {
+                bridgeActions.add(action.kind());
+            }
+        });
+
+        final SyntheticPlayerHandle bot = service.spawn(
+            "action_bot",
+            UUID.randomUUID(),
+            new SyntheticPlayerHandle.PositionSnapshot("world", 0.5, 64.0, 0.5, 0.0f, 0.0f),
+            false
+        ).get();
+
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.look(90.0f, 15.0f)).get());
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.sneak(true)).get());
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.attack(0, false)).get());
+        assertEquals(
+            List.of(SyntheticPlayerAction.Kind.LOOK, SyntheticPlayerAction.Kind.SNEAK, SyntheticPlayerAction.Kind.ATTACK),
+            bridgeActions
+        );
+        assertTrue(service.despawn(bot.uuid()));
+    }
+
+    @Test
+    void repeatingActionsFollowExactIntervalCadenceAndCancelCleanlyOnStopAndDespawn() throws Exception {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        cfg.bots.enabled = true;
+        final SyntheticPlayerService service = new SyntheticPlayerService();
+        final List<SyntheticPlayerAction.Kind> fired = new ArrayList<>();
+        final AtomicInteger repeatingChanged = new AtomicInteger();
+        final AtomicInteger stoppedAll = new AtomicInteger();
+        service.setLifecycleBridge(new SyntheticPlayerService.LifecycleBridge() {
+            @Override
+            public void onAttach(final SyntheticPlayerHandle handle) {
+            }
+
+            @Override
+            public void onTeleport(
+                final SyntheticPlayerHandle handle,
+                final SyntheticPlayerHandle.PositionSnapshot target
+            ) {
+            }
+
+            @Override
+            public void onDetach(final SyntheticPlayerHandle handle) {
+            }
+
+            @Override
+            public void onAction(final SyntheticPlayerHandle handle, final SyntheticPlayerAction action) {
+                fired.add(action.kind());
+            }
+
+            @Override
+            public void onRepeatingActionChanged(
+                final SyntheticPlayerHandle handle,
+                final SyntheticPlayerAction.Kind kind,
+                final SyntheticPlayerAction action
+            ) {
+                repeatingChanged.incrementAndGet();
+            }
+
+            @Override
+            public void onStopAllRepeatingActions(final SyntheticPlayerHandle handle) {
+                stoppedAll.incrementAndGet();
+            }
+        });
+
+        // Bounds check fail-closed (S-004)
+        assertThrows(IllegalArgumentException.class, () -> SyntheticPlayerAction.attack(-1, false));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SyntheticPlayerAction.useItem(SyntheticPlayerAction.MAX_INTERVAL_TICKS + 1, false)
+        );
+
+        final SyntheticPlayerHandle bot = service.spawn(
+            "repeat_bot",
+            UUID.randomUUID(),
+            new SyntheticPlayerHandle.PositionSnapshot("world", 0.5, 64.0, 0.5, 0.0f, 0.0f),
+            false
+        ).get();
+
+        // Schedule attack every 3 ticks and continuous use (every 1 tick)
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.attack(3, false)).get());
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.useItem(0, true)).get());
+        assertEquals(2, bot.activeRepeatingActionCount());
+        assertEquals(2, fired.size(), "Initial dispatch fires immediately once per repeating action");
+
+        // Advance 6 ticks: USE_ITEM fires every tick (6x), ATTACK fires on ticks 3 and 6 (2x)
+        int attackTicks = 0;
+        int useTicks = 0;
+        fired.clear();
+        for (int t = 1; t <= 6; t++) {
+            service.tickRepeatingActionsOnRegionThread(bot.uuid());
+        }
+        for (final SyntheticPlayerAction.Kind k : fired) {
+            if (k == SyntheticPlayerAction.Kind.ATTACK) {
+                attackTicks++;
+            } else if (k == SyntheticPlayerAction.Kind.USE_ITEM) {
+                useTicks++;
+            }
+        }
+        assertEquals(2, attackTicks, "interval=3 attack must fire exactly twice across 6 ticks");
+        assertEquals(6, useTicks, "continuous use must fire every tick across 6 ticks");
+
+        // Stop single kind
+        assertEquals(1, service.stopAction(bot.uuid(), SyntheticPlayerAction.Kind.USE_ITEM).get());
+        assertEquals(1, bot.activeRepeatingActionCount());
+
+        // One-shot attack replaces repeating attack
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.attack(0, false)).get());
+        assertEquals(0, bot.activeRepeatingActionCount());
+
+        // Schedule drop repeating and stop all
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.dropStack(5, false)).get());
+        assertEquals(1, bot.activeRepeatingActionCount());
+        assertEquals(1, service.stopAction(bot.uuid(), null).get());
+        assertEquals(0, bot.activeRepeatingActionCount());
+        assertEquals(1, stoppedAll.get());
+
+        // Despawn clears any active repeating actions (S-002)
+        assertEquals(1, service.dispatchAction(bot.uuid(), SyntheticPlayerAction.attack(2, false)).get());
+        assertEquals(1, bot.activeRepeatingActionCount());
+        assertTrue(service.despawn(bot.uuid()));
+        assertEquals(0, bot.activeRepeatingActionCount());
+        assertEquals(0, service.tickRepeatingActionsOnRegionThread(bot.uuid()));
+        assertTrue(repeatingChanged.get() >= 5);
+    }
 }

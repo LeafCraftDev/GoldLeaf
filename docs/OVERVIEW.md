@@ -36,10 +36,11 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 | **Regionized multi-core ticking** | No (1 main thread) | No (1 main thread) | Yes (`<= 8` cores defaults to 1 thread) | **Yes (auto-tuned for 4–8+ cores)** |
 | **Vanilla technical & farm parity by default** | Paper defaults (vanilla redstone dust; `unsupported-settings` exploits off & Spigot activation ranges on by default) | Paper defaults; often relaxed further by popular tuning presets | Paper defaults + regionized tick isolation (Starlight lighting, no cross-region tick sync) | **Matches Paper/Folia defaults (zero extra gameplay-breaking defaults; `paper-global.yml` / `spigot.yml` preserved verbatim)** |
 | **Native `.lca` world storage (default; `.mca` auto-detect)** | No (`.mca` only) | No (`.mca` / third-party `.linear`) | No (`.mca` only) | **Yes (`-53.5%` smaller on 4,096-chunk benchmark, up to `-60.9%` on Chunky 10k; `7,449 chunks/sec` median / `8,192 chunks/sec` peak warmed NVMe reload; lossless MIT `.mca` round-trip)** |
-| **Accelerated vanilla-exact worldgen (CPU AVX2 + OpenCL GPU)** | Java CPU only | Java CPU only | Java CPU only | **Yes (`921.5 chunks/sec` precompiled AVX2 CPU with zero host compiler; `1,433–1,487 chunks/sec` OpenCL GPU; `0.0%` 8-bot elytra walls)** |
-| **Warm boot via JDK 25 Leyden AOT** | Manual | Manual | Manual | **First-class workflow (`6.83 s` -> `2.36 s`, `2.88x` faster)** |
+| **Accelerated vanilla-exact worldgen (CPU SIMD + OpenCL / Vulkan GPU)** | Java CPU only | Java CPU only | Java CPU only | **Yes (`1,043.5 chunks/sec` precompiled AVX2 CPU with zero host compiler; `1,226.2–1,730.2 chunks/sec` OpenCL GPU / `504.9 chunks/sec` Vulkan SPIR-V on RTX 3090; bundled `AVX-512`+`VNNI` and `linux-aarch64` `NEON`/`SDOT`; `0.0%` 8-bot elytra walls)** |
+| **Warm boot via JDK 25 Leyden AOT** | Manual | Manual | Manual | **First-class workflow (`6.74–6.83 s` -> `2.27–2.36 s`, `2.88–2.97x` faster)** |
 | **Boot-time Folia plugin safety preflight** | N/A | N/A | Manual (`folia-supported` flag only) | **Zero-classload bytecode preflight + runtime hazard SPI** |
-| **Patch stack footprint on MC `26.3+`** | Baseline | Hundreds of gameplay & tweak patches | Thin (`22` patches) | **Thin SPIs layered cleanly over Folia** |
+| **Multi-node scaling & network fan-out** | Single-node only | Single-node only | Single-node only | **Yes (`GoldLeaf` LSHD v1 + `Quicksilver` stay-in-play swap with `startConfigCount=0`, `CompressedWireSliceCache` + `2.44x` native `libdeflate`, `93–97%` proxy fan-out dedup, `34.46x` GPU hub tracker broad-phase; see [`SCORECARD.md`](SCORECARD.md))** |
+| **Patch & native engine footprint on MC `26.3+`** | Baseline | Hundreds of gameplay & tweak patches | Thin (`22` patches) | **Engine-class fork (`43` feature patches / `~29.5k` diff lines over Folia + `~820 KiB` C11/SIMD/OpenCL/Vulkan native code, cleanly split into Layer 1 SPIs and Layer 2 engines)** |
 
 ---
 
@@ -62,20 +63,21 @@ Both ends of the barbell suffer from the exact same four bottlenecks: **storage/
 - **Bounded plugin I/O prefetch:** Pre-faults `plugins/*.jar` and YAML files into the OS page cache off-thread before single-threaded plugin enablement—preserving exact Bukkit/Folia lifecycle semantics.
 - **Region-context watchdog & startup advisor (`goldleaf-ADR-011`, `goldleaf-ADR-014`):** Emits plain-language startup advisories when `paper-global.yml` / `spigot.yml` conflict with hardware limits or farm parity, without ever silently rewriting your configs.
 
-### Pillar 4: Thin-SPI Architecture & Upstream-First Discipline
+### Pillar 4: Layer-1 SPI / Layer-2 Engine Separation & Upstream Discipline
 - GoldLeaf targets **unobfuscated Minecraft `26.3+` on JDK 25**, eliminating legacy remapping overhead.
-- Patches are strictly separated into **Layer 1** (upstream-mergeable, generic SPIs using standard Paper/Folia/Moonrise packages with zero GoldLeaf branding) and **Layer 2** (GoldLeaf branding, `goldleaf.yml`, and engine wiring).
-- Keeping the patch stack razor-thin (~4–5 clean SPI seams rather than 200+ invasive patches) keeps rebasing across Mojang `26.x` drops fast and predictable (`goldleaf-ADR-001`).
+- Changes are separated into **Layer 1** (generic, upstream-mergeable SPI seams inside `folia-server` using standard Paper/Folia/Moonrise packages with zero GoldLeaf branding) and **Layer 2** (`dev.leafcraft.goldleaf.*` engines, `goldleaf.yml`, and precompiled C11/SIMD/OpenCL/Vulkan accelerators).
+- **Honest maintenance footprint:** Because GoldLeaf ships a native worldgen AST compiler, `.lca` sparse residency, native `libdeflate`/wire-slice caching, and `LeafShard` multi-node sharding, the fork currently carries **43 feature patches (~29.5k diff lines)** on top of Folia (`35` Minecraft patches + `8` Paper patches) plus **`~820 KiB` of C11/OpenCL/Vulkan native sources**. Keeping engine logic behind Layer 1 SPIs reduces merge conflicts across Mojang `26.x` drops, but rebasing remains an engine-scale maintenance commitment rather than a 5-patch micro-fork (`goldleaf-ADR-001`).
 
 ### Pillar 5: Technical SMP Protocols, Anti-Exploit & Bot SPI
-- **Opt-in technical client protocols (`goldleaf-ADR-010`):** Clean, region-safe SPIs for `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, and map world-ID—all defaulting to `false` until enabled in `config/goldleaf.yml`.
-- **Region-safe fake player / bot SPI (`goldleaf-ADR-015`):** Opt-in guardrails for Carpet-class technical SMP workflows and automated testing (`LeafFuzz`).
+- **Opt-in technical client protocols (`goldleaf-ADR-010`):** Region-safe, permission-gated built-in responders for `Servux` (VarInt+NBT metadata + loaded-chunk structure bounding boxes with zero sync cross-region loads), `Syncmatica` (path-safe async placement registry), `Jade` (reach-bounded block-entity/entity inspection with container-lock privacy), `AppleSkin`, and `XaeroMap` world-ID—all defaulting to `false` until enabled in `config/goldleaf.yml`.
+- **Region-safe fake player / bot SPI (`goldleaf-ADR-015`):** Opt-in loopback NMS `ServerPlayer` + Netty `EmbeddedChannel` bots (`/bot spawn|action|despawn|list`, `isRealPlayer = false`, `S-002` cleanup) for Carpet-class technical SMP workflows and automated testing (`LeafFuzz`).
 - **Adaptive anti-exploit hardening (`goldleaf-ADR-012`):** Per-player chunk-generation backpressure and decode-time packet/NBT guards protect tick regions from elytra chunk-flooding and malformed payloads without throttling legitimate builders.
 - **Boot-time plugin safety preflight (`goldleaf-ADR-007`):** Scans plugin archives off-thread without classloading them, reporting Folia threading hazards before they corrupt live worlds.
 
-### Pillar 6: Multi-Node Scaling (`LeafShard` Seams)
+### Pillar 6: Multi-Node Scaling (`LeafShard` Seams) & Hardware Validation Envelope
 - Folia's default `16x16`-chunk region grid aligns cleanly inside `32x32`-chunk `.lca` region files (four regions per file, or 1:1 when configured for `32x32` regions).
 - GoldLeaf exposes region-lease ownership and lightweight border-sync hooks so a single continuous survival world can scale horizontally across multiple physical machines via `LeafShard` (`goldleaf-ADR-001`, `goldleaf-ADR-002`, `goldleaf-ADR-036`).
+- **Hardware validation status:** Published benchmarks in [`SCORECARD.md`](SCORECARD.md) are measured on a single high-end x86_64 host (`Ryzen 9 3900X`, `62.7 GiB` RAM, `RTX 3090`) using `taskset` core pinning, QEMU `aarch64` emulation, and multi-JVM local clusters. Physical 4–8 core low-IPC workstations, physical ARM64 SBCs, unified-memory APUs/iGPUs, Windows/macOS GPU stacks, and multi-host LAN production clusters remain open hardware-validation targets (tracked in [`ROADMAP.md`](ROADMAP.md)).
 
 ---
 
@@ -85,19 +87,19 @@ Every option in `config/goldleaf.yml` governs **infrastructure, hardware scaling
 
 | Section | Purpose | Default Posture |
 | :--- | :--- | :--- |
-| `threading` | Workstation-aware Folia tick-thread auto-tuning (`auto-tune-workstation`, min/max bounds) | Auto-tune enabled (`true`) |
+| `threading` | Workstation-aware Folia tick-thread auto-tuning (`auto-tune-workstation`), Level 34–44 stub deferral, Phase-Split Read-Only Fan-Out (`NaturalSpawner`, `EntityTracker`, chunk encoding), and contextual empty-halo region splitting (`ADR-003`, `ADR-039`, `ADR-041`) | Lossless defaults enabled (`true`) |
 | `diagnostics` | Startup hardware summary, boot/shutdown timing reports, chunk telemetry, and off-thread plugin safety checks | Enabled (`fail-closed` off by default) |
-| `storage` | Region disk format (`lca` or `mca`), `.lca` mode (`mode-a`/`mode-b`/`archival`), backup guards, and codec settings | **`lca`** (non-destructive `.mca` auto-detect), `auto-migrate-mca: false` |
-| `network` | Off-tick chunk packet encoding (`off-tick-chunk-packet-encoding: true`), optional wire-delta chunk streaming, and multi-node RPC hooks | Off-tick encoding enabled (`true`); wire-delta negotiated |
-| `worldgen` | Precompiled Vanilla C11/AVX2 CPU worldgen (`native-cpu-enabled: true`), optional OpenCL GPU worldgen (`opencl-gpu-enabled`), and chunk-worker pacing | Vanilla-exact default (`native-cpu-enabled: true`) |
-| `compute` | Shared GPU/CPU background workload scheduling and GPU autosave Mode A packing (`autosave-lca-pack`) | Active on GPU hosts; automatic zero-overhead bypass on CPU-only hosts |
-| `entities` | Plain-English entity acceleration & overload controls (`gpu-acceleration`, `fast-pathfinding`, `protect-mob-farms`, `throttle-distant-ai-under-load`, `cache-unreachable-villager-pois`, plus `advanced.*`) (`goldleaf-ADR-035`) | Vanilla-safe defaults (`gpu-acceleration: false`, `fast-pathfinding: off`, `protect-mob-farms: true`, `throttle-distant-ai-under-load: false`, `cache-unreachable-villager-pois: true`) |
+| `storage` | Region disk format (`lca` or `mca`), `.lca` Mode A (`lca-active-mode-a-strict: true`), optional zero-hydration visual streaming (`direct-lca-visual-streaming`), backup guards, and codec settings (`ADR-005`, `ADR-030`, `ADR-040`) | **`lca`** (non-destructive `.mca` auto-detect), `auto-migrate-mca: false` |
+| `network` | Off-tick chunk packet encoding (`off-tick-chunk-packet-encoding: true`), epoch-keyed `CompressedWireSliceCache` + native `libdeflate` (`2.44x` vs JDK `Deflater`), optional wire-delta chunk streaming, and multi-node RPC hooks | Off-tick encoding & wire-slice `libdeflate` cache enabled (`true`); wire-delta negotiated |
+| `worldgen` | Precompiled Vanilla C11/SIMD CPU worldgen (`AVX2`/`AVX-512`/`NEON`, `native-cpu-enabled: true`) plus optional OpenCL/Vulkan SPIR-V GPU worldgen (`opencl-gpu-enabled`, `gpu-backend: auto\|opencl\|vulkan`) and chunk-worker pacing | Vanilla-exact default (`native-cpu-enabled: true`, `gpu-backend: auto`) |
+| `compute` | Shared GPU/CPU background workload scheduling, GPU autosave Mode A packing (`autosave-lca-pack`), unified-memory iGPU zero-copy thresholds, and crowded-hub GPU tracker broad-phase (`tracker-broadphase-enabled: true`, `34.46x` at `>= 10k` pairs) | Active on GPU hosts; automatic zero-overhead bypass on CPU-only hosts |
+| `entities` | Plain-English entity acceleration & overload controls (`gpu-acceleration`, `fast-pathfinding`, `protect-mob-farms`, `confined-mob-epoch-folding: true`, `throttle-distant-ai-under-load`, `cache-unreachable-villager-pois`, plus `advanced.k4-backend`) (`ADR-035`, `ADR-038`) | Vanilla-safe defaults (`gpu-acceleration: false`, `fast-pathfinding: off`, `protect-mob-farms: true`, `confined-mob-epoch-folding: true`, `cache-unreachable-villager-pois: true`) |
 | `protocols` | Region-safe technical client protocols (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`) | All `false` (opt-in) |
 | `anti-exploit` | Per-player chunk-gen backpressure and decode-time packet/NBT hardening | Protective defaults |
 | `bots` | Region-safe fake player / bot guardrails | Disabled (`false`, opt-in) |
 | `security` | Opt-in chat-signing disable (`disable-chat-signing`) (`goldleaf-ADR-018`) | Disabled (`false`, opt-in) |
-| `native-accel` | Native C11/SIMD accelerator toggles via JDK 25 FFM (`offheap-slab-max-mb`, `lca-codec`, `anti-xray`, `starlight-stencil`, `pathtype-bake`, `tracker-sweep`, `explosion-raycast`) (`goldleaf-ADR-028`) | Enabled (`true`) with automatic Java fallback |
-| `sharding` | Multi-node Folia region sharding (`node-id`, `locale-group`, `server-group`, `cluster-secret`) (`goldleaf-ADR-001`, `goldleaf-ADR-036`) | Disabled (`false`, opt-in) |
+| `native-accel` | Native C11/SIMD accelerator toggles via JDK 25 FFM (`AVX2`, `AVX-512`+`VNNI`/`VPOPCNTDQ`/`VBMI2`, `linux-aarch64` `NEON`/`SDOT`, Linux cgroup-v2 `page-cache-advisor-enabled: true`) (`ADR-028`, `ADR-038`) | Enabled (`true`) with automatic Java fallback |
+| `sharding` | Multi-node Folia region sharding with live MSPT/P95/NVMe `0x1D` heartbeats, `0x1E` crowd offload, and `0x20` automatic load rebalancing (`ADR-001`, `ADR-034`, `ADR-036`) | Disabled (`false`, opt-in) |
 
 ---
 
@@ -118,7 +120,7 @@ Every option in `config/goldleaf.yml` governs **infrastructure, hardware scaling
 
 ## 7. Architecture Decision Records
 
-Every subsystem, benchmark methodology, and binary contract in GoldLeaf is documented in a numbered Architecture Decision Record. See **[`docs/adr/README.md`](adr/README.md)** for the complete, canonical index (ADRs `001`–`036`) and current implementation status.
+Every subsystem, benchmark methodology, and binary contract in GoldLeaf is documented in a numbered Architecture Decision Record. See **[`docs/adr/README.md`](adr/README.md)** for the complete, canonical index (ADRs `001`–`043`), **[`docs/SCORECARD.md`](SCORECARD.md)** for the provenance-verified Barbell Release CI Scorecard, and **[`docs/ROADMAP.md`](ROADMAP.md)** for milestone completion evidence.
 
 Good starting points if you want to dive deeper:
 - **Core architecture & barbell model:** [`goldleaf-ADR-001`](adr/goldleaf-ADR-001-folia-26x-thin-spi-fork-and-world-engine-plan.md) & [`goldleaf-ADR-003`](adr/goldleaf-ADR-003-gradient-modeled-region-threading-and-small-machine-overhead-elimination.md)

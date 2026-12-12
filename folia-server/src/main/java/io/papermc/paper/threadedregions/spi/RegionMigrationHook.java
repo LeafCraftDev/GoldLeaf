@@ -11,6 +11,8 @@ import org.jspecify.annotations.Nullable;
  * <p>Exposes region merge, split, inactivity, destruction, and cross-shard player handoff
  * notifications so external sharding or storage engines can flush region deltas and coordinate
  * proxy switching without patching Folia's core regionizer.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-034
  */
 public interface RegionMigrationHook {
 
@@ -110,6 +112,32 @@ public interface RegionMigrationHook {
      */
     default byte @Nullable [] consumePendingPlayerState(final UUID playerId) {
         return null;
+    }
+
+    /**
+     * Atomically consumes and returns any unexpired client self-{@code entityId} propagated via
+     * {@code goldleaf:proxy_tag} v2 for {@code playerId} (fallback when an abrupt backend
+     * {@code SIGKILL} prevents a {@code 0x15} player-state snapshot from arriving;
+     * {@code goldleaf-ADR-036}).
+     *
+     * @param playerId joining player UUID
+     * @return positive preserved client {@code entityId}, or {@code -1} if none is pending/expired
+     */
+    default int consumePendingClientEntityId(final UUID playerId) {
+        return -1;
+    }
+
+    /**
+     * Non-destructive check indicating whether this shard currently holds an unexpired inbound
+     * cross-shard handoff ({@code 0x14}), player-state snapshot ({@code 0x15}), or v2 proxy-tag
+     * failover {@code entityId} for {@code playerId} ({@code goldleaf-ADR-034},
+     * {@code goldleaf-ADR-036}).
+     *
+     * @param playerId joining player UUID
+     * @return {@code true} if an unexpired cross-shard handoff is pending for {@code playerId}
+     */
+    default boolean hasPendingCrossShardHandoff(final UUID playerId) {
+        return false;
     }
 
     /**

@@ -104,15 +104,7 @@ public final class NetworkBootstrapRegistrar {
                 player.getFoodData().exhaustionLevel
             );
         });
-        BuiltInTechnicalProtocolHandlers.setServuxResponder((playerId, query) ->
-            TechnicalProtocolCodecs.encodeServuxStructureQuery(query)
-        );
-        BuiltInTechnicalProtocolHandlers.setSyncmaticaResponder((playerId, header) ->
-            TechnicalProtocolCodecs.encodeSyncmaticaHeader(header)
-        );
-        BuiltInTechnicalProtocolHandlers.setJadeResponder((playerId, req) ->
-            TechnicalProtocolCodecs.encodeJadeInspectRequest(req)
-        );
+        dev.leafcraft.goldleaf.protocol.GoldLeafTechnicalProtocolResponders.global().installIntoBuiltInHandlers();
         BuiltInTechnicalProtocolHandlers.syncFromConfig(
             TechnicalProtocolRegistry.global(),
             config != null ? config.protocols : null
@@ -142,6 +134,11 @@ public final class NetworkBootstrapRegistrar {
                 return ChunkLoadBackpressurePolicy.get()
                     .evaluate(playerId, pending, baseMaxGens, sendDistance, nowNanos)
                     .effectiveSendDistance();
+            }
+
+            @Override
+            public long evaluateLoadCap(final UUID playerId, final long baseMaxLoads, final long nowNanos) {
+                return ChunkLoadBackpressurePolicy.get().evaluateLoadCap(playerId, baseMaxLoads, nowNanos);
             }
 
             @Override

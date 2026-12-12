@@ -13,6 +13,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Hooks are invoked strictly on the chunk's owning region tick thread ({@code F-001..F-003})
  * and must never block or perform heavy encoding synchronously ({@code S-005}).</p>
+ *
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-037, goldleaf-ADR-039, goldleaf-ADR-040, leafanvil-ADR-002, leafanvil-ADR-006
  */
 public interface SectionLifecycleSpi {
 

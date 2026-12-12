@@ -55,6 +55,7 @@ typedef void* cl_event;
 #define CL_DEVICE_VENDOR 0x102C
 #define CL_DRIVER_VERSION 0x102D
 #define CL_DEVICE_EXTENSIONS 0x1030
+#define CL_DEVICE_HOST_UNIFIED_MEMORY 0x1035
 #define CL_MEM_READ_WRITE (1ULL << 0)
 #define CL_MEM_WRITE_ONLY (1ULL << 1)
 #define CL_MEM_READ_ONLY (1ULL << 2)
@@ -237,6 +238,10 @@ typedef struct {
     char vendor[128];
     char driver_version[128];
     int supports_fp64;
+    int host_unified_memory;
+    int runtime_unified_override;
+    int compute_buffers_unified;
+    uint64_t zero_copy_dispatches;
     size_t max_work_group_size;
     size_t preferred_local_size;
     uint32_t next_slot;
@@ -892,6 +897,75 @@ static int is_blacklisted_pocl_device(const char* vendor, const char* name) {
         || contains_icase(name, "portable computing language");
 }
 
+static int is_unified_memory_igpu_heuristic(const char* vendor, const char* name) {
+    if (contains_icase(vendor, "apple") || contains_icase(name, "apple")) {
+        return 1;
+    }
+    if (contains_icase(vendor, "intel") || contains_icase(name, "intel")) {
+        int discrete_arc = contains_icase(name, "a380")
+            || contains_icase(name, "a580")
+            || contains_icase(name, "a750")
+            || contains_icase(name, "a770")
+            || contains_icase(name, "b570")
+            || contains_icase(name, "b580");
+        if (!discrete_arc
+            && (contains_icase(name, "iris")
+                || contains_icase(name, "uhd")
+                || contains_icase(name, "hd graphics")
+                || contains_icase(name, "xe")
+                || (contains_icase(name, "arc") && contains_icase(name, "graphics")))) {
+            return 1;
+        }
+    }
+    if (contains_icase(vendor, "amd") || contains_icase(vendor, "advanced micro") || contains_icase(name, "radeon")) {
+        if (contains_icase(name, "780m")
+            || contains_icase(name, "890m")
+            || contains_icase(name, "880m")
+            || contains_icase(name, "760m")
+            || contains_icase(name, "680m")
+            || contains_icase(name, "660m")
+            || contains_icase(name, "radeon(tm) graphics")
+            || contains_icase(name, "radeon graphics")
+            || contains_icase(name, "phoenix")
+            || contains_icase(name, "strix")
+            || contains_icase(name, "rembrandt")
+            || contains_icase(name, "renoir")
+            || contains_icase(name, "cezanne")
+            || contains_icase(name, "van gogh")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int detect_unified_memory_igpu(cl_device_id device, const char* vendor, const char* name) {
+    const char* env_override = getenv("GOLDLEAF_OPENCL_UNIFIED_MEMORY");
+    if (env_override && *env_override) {
+        if (strcmp(env_override, "1") == 0 || contains_icase(env_override, "true")) {
+            return 1;
+        }
+        if (strcmp(env_override, "0") == 0 || contains_icase(env_override, "false")) {
+            return 0;
+        }
+    }
+    cl_uint cl_unified = 0;
+    if (fn_clGetDeviceInfo(device, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(cl_uint), &cl_unified, NULL) == CL_SUCCESS
+        && cl_unified != 0) {
+        return 1;
+    }
+    return is_unified_memory_igpu_heuristic(vendor, name);
+}
+
+static int device_uses_unified_zero_copy(const GoldLeafDeviceState* dev) {
+    if (!dev) {
+        return 0;
+    }
+    if (dev->runtime_unified_override >= 0) {
+        return dev->runtime_unified_override != 0 ? 1 : 0;
+    }
+    return dev->host_unified_memory != 0 ? 1 : 0;
+}
+
 static void capture_build_log_locked(cl_program prog, cl_device_id dev) {
     g_last_build_log[0] = '\0';
     if (!fn_clGetProgramBuildInfo) {
@@ -1038,6 +1112,10 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
             if (fn_clGetDeviceInfo(devs[d], CL_DEVICE_EXTENSIONS, sizeof(ext_buf) - 1, ext_buf, NULL) == CL_SUCCESS) {
                 st.supports_fp64 = (strstr(ext_buf, "cl_khr_fp64") != NULL) ? 1 : 0;
             }
+            st.host_unified_memory = detect_unified_memory_igpu(devs[d], st.vendor, st.name);
+            st.runtime_unified_override = -1;
+            st.compute_buffers_unified = 0;
+            st.zero_copy_dispatches = 0;
             size_t max_wg = 128;
             if (fn_clGetDeviceInfo(devs[d], CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(size_t), &max_wg, NULL) != CL_SUCCESS || max_wg == 0) {
                 max_wg = 128;
@@ -1276,6 +1354,49 @@ JNIEXPORT jboolean JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBr
         return JNI_FALSE;
     }
     return g_devices[deviceIndex].supports_fp64 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeDeviceIsUnifiedMemory(
+    JNIEnv* env,
+    jclass cls,
+    jint deviceIndex
+) {
+    (void)env;
+    (void)cls;
+    if (deviceIndex < 0 || deviceIndex >= g_device_count) {
+        return JNI_FALSE;
+    }
+    return device_uses_unified_zero_copy(&g_devices[deviceIndex]) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeSetUnifiedMemoryOverrideForTest(
+    JNIEnv* env,
+    jclass cls,
+    jint deviceIndex,
+    jint overrideVal
+) {
+    (void)env;
+    (void)cls;
+    if (deviceIndex < 0 || deviceIndex >= g_device_count) {
+        return;
+    }
+    GoldLeafDeviceState* dev = &g_devices[deviceIndex];
+    pthread_mutex_lock(&dev->compute_mutex);
+    dev->runtime_unified_override = (overrideVal < 0) ? -1 : (overrideVal != 0 ? 1 : 0);
+    pthread_mutex_unlock(&dev->compute_mutex);
+}
+
+JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeDeviceZeroCopyDispatchCount(
+    JNIEnv* env,
+    jclass cls,
+    jint deviceIndex
+) {
+    (void)env;
+    (void)cls;
+    if (deviceIndex < 0 || deviceIndex >= g_device_count) {
+        return 0;
+    }
+    return (jlong)g_devices[deviceIndex].zero_copy_dispatches;
 }
 
 JNIEXPORT jstring JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeLastBuildLog(
@@ -3852,15 +3973,39 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     size_t in_bytes = (size_t)jInputBytes;
     size_t out_bytes = (size_t)jOutputBytes;
     size_t params_bytes = param_count > 0 ? (size_t)param_count * sizeof(int32_t) : sizeof(int32_t);
+    int use_unified = device_uses_unified_zero_copy(dev);
+    cl_bitfield host_alloc_flag = use_unified ? CL_MEM_ALLOC_HOST_PTR : 0ULL;
+
+    if (dev->compute_buffers_unified != use_unified) {
+        if (dev->compute_queue) {
+            fn_clFinish(dev->compute_queue);
+        }
+        if (dev->compute_in_buf) {
+            fn_clReleaseMemObject(dev->compute_in_buf);
+            dev->compute_in_buf = NULL;
+            dev->compute_in_cap_bytes = 0;
+        }
+        if (dev->compute_out_buf) {
+            fn_clReleaseMemObject(dev->compute_out_buf);
+            dev->compute_out_buf = NULL;
+            dev->compute_out_cap_bytes = 0;
+        }
+        if (dev->compute_params_buf) {
+            fn_clReleaseMemObject(dev->compute_params_buf);
+            dev->compute_params_buf = NULL;
+            dev->compute_params_cap_bytes = 0;
+        }
+        dev->compute_buffers_unified = use_unified;
+    }
 
     if (in_bytes > 0) {
-        err = ensure_compute_buffer_locked(dev, &dev->compute_in_buf, &dev->compute_in_cap_bytes, CL_MEM_READ_ONLY, in_bytes);
+        err = ensure_compute_buffer_locked(dev, &dev->compute_in_buf, &dev->compute_in_cap_bytes, CL_MEM_READ_ONLY | host_alloc_flag, in_bytes);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_compute_buffer_locked(dev, &dev->compute_out_buf, &dev->compute_out_cap_bytes, CL_MEM_READ_WRITE, out_bytes);
+        err = ensure_compute_buffer_locked(dev, &dev->compute_out_buf, &dev->compute_out_cap_bytes, CL_MEM_READ_WRITE | host_alloc_flag, out_bytes);
     }
     if (err == CL_SUCCESS) {
-        err = ensure_compute_buffer_locked(dev, &dev->compute_params_buf, &dev->compute_params_cap_bytes, CL_MEM_READ_ONLY, params_bytes);
+        err = ensure_compute_buffer_locked(dev, &dev->compute_params_buf, &dev->compute_params_cap_bytes, CL_MEM_READ_ONLY | host_alloc_flag, params_bytes);
     }
     if (err != CL_SUCCESS) {
         pthread_mutex_unlock(&dev->compute_mutex);
@@ -3868,20 +4013,57 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         return (jint)err;
     }
 
+    int zero_copy_active = use_unified;
     if (in_bytes > 0) {
-        err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_in_buf, 0, 0, in_bytes, in_ptr, 0, NULL, NULL);
+        if (zero_copy_active) {
+            cl_int map_err = CL_SUCCESS;
+            void* mapped_in = fn_clEnqueueMapBuffer(dev->compute_queue, dev->compute_in_buf, 1, CL_MAP_WRITE, 0, in_bytes, 0, NULL, NULL, &map_err);
+            if (mapped_in && map_err == CL_SUCCESS) {
+                memcpy(mapped_in, in_ptr, in_bytes);
+                err = fn_clEnqueueUnmapMemObject(dev->compute_queue, dev->compute_in_buf, mapped_in, 0, NULL, NULL);
+            } else {
+                zero_copy_active = 0;
+                err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_in_buf, 0, 0, in_bytes, in_ptr, 0, NULL, NULL);
+            }
+        } else {
+            err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_in_buf, 0, 0, in_bytes, in_ptr, 0, NULL, NULL);
+        }
     }
     if (err == CL_SUCCESS) {
-        if (param_count > 0) {
-            err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_params_buf, 1, 0, params_bytes, params_buf, 0, NULL, NULL);
+        static const int32_t kZeroParam = 0;
+        const void* p_src = param_count > 0 ? (const void*)params_buf : (const void*)&kZeroParam;
+        size_t p_len = param_count > 0 ? params_bytes : sizeof(int32_t);
+        if (zero_copy_active) {
+            cl_int map_err = CL_SUCCESS;
+            void* mapped_p = fn_clEnqueueMapBuffer(dev->compute_queue, dev->compute_params_buf, 1, CL_MAP_WRITE, 0, p_len, 0, NULL, NULL, &map_err);
+            if (mapped_p && map_err == CL_SUCCESS) {
+                memcpy(mapped_p, p_src, p_len);
+                err = fn_clEnqueueUnmapMemObject(dev->compute_queue, dev->compute_params_buf, mapped_p, 0, NULL, NULL);
+            } else {
+                zero_copy_active = 0;
+                err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_params_buf, 0, 0, p_len, p_src, 0, NULL, NULL);
+            }
         } else {
-            int32_t zero_param = 0;
-            err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_params_buf, 1, 0, sizeof(int32_t), &zero_param, 0, NULL, NULL);
+            /* Non-blocking write on in-order queue: params_buf stays live until blocking readback/clFinish. */
+            err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_params_buf, 0, 0, p_len, p_src, 0, NULL, NULL);
         }
     }
     if (err == CL_SUCCESS && jClearOutputBeforeDispatch == JNI_TRUE) {
-        memset(out_ptr, 0, out_bytes);
-        err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_out_buf, 0, 0, out_bytes, out_ptr, 0, NULL, NULL);
+        if (zero_copy_active) {
+            cl_int map_err = CL_SUCCESS;
+            void* mapped_out_clr = fn_clEnqueueMapBuffer(dev->compute_queue, dev->compute_out_buf, 1, CL_MAP_WRITE, 0, out_bytes, 0, NULL, NULL, &map_err);
+            if (mapped_out_clr && map_err == CL_SUCCESS) {
+                memset(mapped_out_clr, 0, out_bytes);
+                err = fn_clEnqueueUnmapMemObject(dev->compute_queue, dev->compute_out_buf, mapped_out_clr, 0, NULL, NULL);
+            } else {
+                zero_copy_active = 0;
+                memset(out_ptr, 0, out_bytes);
+                err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_out_buf, 0, 0, out_bytes, out_ptr, 0, NULL, NULL);
+            }
+        } else {
+            memset(out_ptr, 0, out_bytes);
+            err = fn_clEnqueueWriteBuffer(dev->compute_queue, dev->compute_out_buf, 0, 0, out_bytes, out_ptr, 0, NULL, NULL);
+        }
     }
     if (err != CL_SUCCESS) {
         fn_clFinish(dev->compute_queue);
@@ -3932,7 +4114,24 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     }
 
     uint64_t t_read0 = monotonic_ns();
-    err = fn_clEnqueueReadBuffer(dev->compute_queue, dev->compute_out_buf, 1, 0, out_bytes, out_ptr, 0, NULL, NULL);
+    if (zero_copy_active) {
+        cl_int map_err = CL_SUCCESS;
+        void* mapped_out = fn_clEnqueueMapBuffer(dev->compute_queue, dev->compute_out_buf, 1, CL_MAP_READ, 0, out_bytes, 0, NULL, NULL, &map_err);
+        if (mapped_out && map_err == CL_SUCCESS) {
+            memcpy(out_ptr, mapped_out, out_bytes);
+            err = fn_clEnqueueUnmapMemObject(dev->compute_queue, dev->compute_out_buf, mapped_out, 0, NULL, NULL);
+            if (err == CL_SUCCESS) {
+                err = fn_clFinish(dev->compute_queue);
+            }
+            if (err == CL_SUCCESS) {
+                dev->zero_copy_dispatches++;
+            }
+        } else {
+            err = fn_clEnqueueReadBuffer(dev->compute_queue, dev->compute_out_buf, 1, 0, out_bytes, out_ptr, 0, NULL, NULL);
+        }
+    } else {
+        err = fn_clEnqueueReadBuffer(dev->compute_queue, dev->compute_out_buf, 1, 0, out_bytes, out_ptr, 0, NULL, NULL);
+    }
     if (err != CL_SUCCESS) {
         fn_clFinish(dev->compute_queue);
     }
@@ -5276,4 +5475,17 @@ JNIEXPORT void JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
     pthread_mutex_unlock(&q->queue_mutex);
     pthread_mutex_destroy(&q->queue_mutex);
     free(q);
+}
+
+JNIEXPORT jobject JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeWrapNativeAddress(
+    JNIEnv* env,
+    jclass cls,
+    jlong addr,
+    jint sizeBytes
+) {
+    (void)cls;
+    if (addr == 0L || sizeBytes < 0) {
+        return NULL;
+    }
+    return (*env)->NewDirectByteBuffer(env, (void*)(uintptr_t)addr, (jlong)sizeBytes);
 }

@@ -579,6 +579,16 @@ public final class GpuLightEngine implements AutoCloseable {
                 if (hint == LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING) {
                     continue;
                 }
+                final int bulkPacked = coldBacking.packLightVoxels(voxelInfo, secBase);
+                if (bulkPacked == -1) {
+                    return null;
+                }
+                if (bulkPacked >= 0) {
+                    if (bulkPacked > 0) {
+                        hasBlockEmission = true;
+                    }
+                    continue;
+                }
                 for (int i = 0; i < 4096; i++) {
                     final BlockState st = coldBacking.getByIndex(i);
                     if (((StarlightAbstractBlockState) st).starlight$isConditionallyFullOpaque()) {

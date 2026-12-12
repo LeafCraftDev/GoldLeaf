@@ -34,13 +34,25 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
     private static final double MAX_DEBT_FOR_FLOOR = 160.0;
 
     private final DoubleSupplier heapOccupancySupplier;
+    private final DoubleSupplier tenuredHeapOccupancySupplier;
 
     public AdaptiveChunkGenBackpressure() {
-        this(AdaptiveChunkGenBackpressure::currentJvmHeapOccupancy);
+        this(
+            AdaptiveChunkGenBackpressure::currentJvmHeapOccupancy,
+            AdaptiveChunkGenBackpressure::currentTenuredHeapOccupancy
+        );
     }
 
     AdaptiveChunkGenBackpressure(final DoubleSupplier heapOccupancySupplier) {
+        this(heapOccupancySupplier, heapOccupancySupplier);
+    }
+
+    AdaptiveChunkGenBackpressure(
+        final DoubleSupplier heapOccupancySupplier,
+        final DoubleSupplier tenuredHeapOccupancySupplier
+    ) {
         this.heapOccupancySupplier = Objects.requireNonNull(heapOccupancySupplier, "heapOccupancySupplier");
+        this.tenuredHeapOccupancySupplier = Objects.requireNonNull(tenuredHeapOccupancySupplier, "tenuredHeapOccupancySupplier");
     }
 
     /**
@@ -57,17 +69,51 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
         return Math.min(1.0, (double) used / (double) max);
     }
 
+    private static final java.lang.management.@org.jspecify.annotations.Nullable MemoryPoolMXBean TENURED_HEAP_POOL = findTenuredHeapPool();
+
+    private static java.lang.management.@org.jspecify.annotations.Nullable MemoryPoolMXBean findTenuredHeapPool() {
+        for (final java.lang.management.MemoryPoolMXBean pool : java.lang.management.ManagementFactory.getMemoryPoolMXBeans()) {
+            if (pool.getType() != java.lang.management.MemoryType.HEAP) {
+                continue;
+            }
+            final String name = pool.getName();
+            if (name != null && (name.contains("Old") || name.contains("Tenured") || name.contains("ZHeap"))) {
+                return pool;
+            }
+        }
+        return null;
+    }
+
     /**
-     * Returns {@code true} when backpressure is enabled and JVM heap occupancy is at or above
+     * Returns current tenured/old-generation heap occupancy in {@code [0.0, 1.0]}, falling back to
+     * {@link #currentJvmHeapOccupancy()} if no tenured pool is exposed. Using tenured occupancy
+     * prevents transient G1 young-gen Eden bursts from falsely pausing speculative GPU priming.
+     */
+    public static double currentTenuredHeapOccupancy() {
+        final java.lang.management.MemoryPoolMXBean pool = TENURED_HEAP_POOL;
+        if (pool != null) {
+            final java.lang.management.MemoryUsage usage = pool.getUsage();
+            if (usage != null) {
+                final long max = usage.getMax() > 0L ? usage.getMax() : Runtime.getRuntime().maxMemory();
+                if (max > 0L && max != Long.MAX_VALUE) {
+                    return Math.min(1.0, (double) Math.max(0L, usage.getUsed()) / (double) max);
+                }
+            }
+        }
+        return currentJvmHeapOccupancy();
+    }
+
+    /**
+     * Returns {@code true} when backpressure is enabled and tenured JVM heap occupancy is at or above
      * {@code anti-exploit.chunk-gen-heap-soft-ratio}. Used to pause speculative GPU priming and
-     * off-heap ReadCache promotions under heap pressure.
+     * off-heap ReadCache promotions under genuine heap pressure.
      */
     public static boolean isHeapAboveSoftRatio() {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         if (cfg == null || cfg.antiExploit == null || !cfg.antiExploit.chunkGenBackpressureEnabled) {
             return false;
         }
-        return currentJvmHeapOccupancy() >= cfg.antiExploit.chunkGenHeapSoftRatio;
+        return currentTenuredHeapOccupancy() >= cfg.antiExploit.chunkGenHeapSoftRatio;
     }
 
     private record DebtSnapshot(double value, long lastUpdateNanos) {
@@ -168,6 +214,32 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
             ? 0L
             : Math.max(1L, Math.round(baseMaxGenerations * (1.0 - 0.85 * severity)));
         return new PacingDecision(Math.min(heapMaxGens, queuePacedMaxGens), baseSendDistance, true);
+    }
+
+    @Override
+    public long evaluateLoadCap(final UUID playerId, final long baseMaxLoads, final long nowNanos) {
+        Objects.requireNonNull(playerId, "playerId");
+        if (baseMaxLoads <= 0L) {
+            return 0L;
+        }
+        final GoldLeafConfig cfgRoot = GoldLeafConfig.get();
+        if (cfgRoot == null || cfgRoot.antiExploit == null || !cfgRoot.antiExploit.chunkGenBackpressureEnabled) {
+            return baseMaxLoads;
+        }
+        final GoldLeafConfig.AntiExploit cfg = cfgRoot.antiExploit;
+        // Gate loadQueue admissions on tenured/Old-Gen occupancy so tight-heap servers (-Xmx1G)
+        // cannot stuff thousands of ProtoChunks into heap past G1's evacuation reserve while
+        // ignoring transient Eden bursts on ample heaps (goldleaf-ADR-012, goldleaf-ADR-037).
+        final double tenuredRatio = this.tenuredHeapOccupancySupplier.getAsDouble();
+        if (tenuredRatio >= cfg.chunkGenHeapHardRatio) {
+            return 0L;
+        }
+        if (tenuredRatio >= cfg.chunkGenHeapSoftRatio) {
+            final double span = Math.max(0.01, cfg.chunkGenHeapHardRatio - cfg.chunkGenHeapSoftRatio);
+            final double remainingFraction = Math.max(0.0, Math.min(1.0, (cfg.chunkGenHeapHardRatio - tenuredRatio) / span));
+            return Math.max(1L, Math.round(baseMaxLoads * remainingFraction));
+        }
+        return baseMaxLoads;
     }
 
     /**

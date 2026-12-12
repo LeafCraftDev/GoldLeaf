@@ -686,4 +686,134 @@ int32_t gl_lca_unpack_flat_ordinals_avx2(
     return gl_lca_unpack_flat_ordinals_scalar(flat_payload, payload_len, flat_bits, pal_len, out_yzx, out_len);
 }
 
+static inline int32_t gl_hsum_epi32_avx2(__m256i v) {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+
+/* Exact signed int8 x int8 dot product: cvtepi8_epi16 + pmaddwd (zero saturation). */
+static inline int32_t gl_dot_s8s8_avx2(const int8_t* a, const int8_t* b, int32_t len, int32_t bias) {
+    __m256i acc = _mm256_setzero_si256();
+    int32_t k = 0;
+    for (; k + 16 <= len; k += 16) {
+        const __m128i va8 = _mm_loadu_si128((const __m128i*)(a + k));
+        const __m128i vb8 = _mm_loadu_si128((const __m128i*)(b + k));
+        const __m256i va16 = _mm256_cvtepi8_epi16(va8);
+        const __m256i vb16 = _mm256_cvtepi8_epi16(vb8);
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va16, vb16));
+    }
+    int32_t sum = bias + gl_hsum_epi32_avx2(acc);
+    for (; k < len; k++) {
+        sum += (int32_t)a[k] * (int32_t)b[k];
+    }
+    return sum;
+}
+
+/*
+ * Exact non-negative int8 [0..127] x signed int8 [-128..127] dot product using
+ * vpmaddubsw + vpmaddwd: 32 MACs per iteration. Pair sums lie in [-32512, +32258],
+ * strictly within signed int16 [-32768, +32767], so saturation is impossible.
+ */
+static inline int32_t gl_dot_u7s8_avx2(const int8_t* nonneg_a, const int8_t* b, int32_t len, int32_t bias) {
+    __m256i acc = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi16(1);
+    int32_t k = 0;
+    for (; k + 32 <= len; k += 32) {
+        const __m256i va = _mm256_loadu_si256((const __m256i*)(nonneg_a + k));
+        const __m256i vb = _mm256_loadu_si256((const __m256i*)(b + k));
+        const __m256i prod16 = _mm256_maddubs_epi16(va, vb);
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(prod16, ones));
+    }
+    int32_t sum = bias + gl_hsum_epi32_avx2(acc);
+    for (; k < len; k++) {
+        sum += (int32_t)nonneg_a[k] * (int32_t)b[k];
+    }
+    return sum;
+}
+
+int32_t gl_entity_k4_mlp_eval_batch_avx2(
+    const int8_t* x_in,
+    const int8_t* w1,
+    const int32_t* b1,
+    const int8_t* w2,
+    const int32_t* b2,
+    const int8_t* w3,
+    const int32_t* b3,
+    int32_t* out_logits,
+    int32_t* out_packed,
+    int32_t n,
+    int32_t d_in,
+    int32_t h1,
+    int32_t h2,
+    int32_t d_out,
+    int32_t m1,
+    int32_t sh1,
+    int32_t m2,
+    int32_t sh2
+) {
+    if (n == 0) {
+        return GL_OK;
+    }
+    if (x_in == NULL || w1 == NULL || b1 == NULL || w2 == NULL || b2 == NULL || w3 == NULL || b3 == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (out_logits == NULL && out_packed == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (n < 0 || d_in <= 0 || d_in > 128 || h1 <= 0 || h1 > 128 || h2 <= 0 || h2 > 128
+        || d_out < 11 || d_out > 64 || sh1 < 0 || sh1 > 31 || sh2 < 0 || sh2 > 31 || m1 < 0 || m2 < 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    int8_t a1[128];
+    int8_t a2[128];
+    int32_t logits[64];
+
+    for (int32_t i = 0; i < n; i++) {
+        const int8_t* xi = x_in + (size_t)i * (size_t)d_in;
+        for (int32_t o = 0; o < h1; o++) {
+            int32_t acc = gl_dot_s8s8_avx2(xi, w1 + (size_t)o * (size_t)d_in, d_in, b1[o]);
+            if (acc < 0) acc = 0;
+            const int64_t sc = ((int64_t)acc * (int64_t)m1) >> (uint32_t)sh1;
+            a1[o] = (int8_t)(sc > 127 ? 127 : sc);
+        }
+        for (int32_t o = 0; o < h2; o++) {
+            int32_t acc = gl_dot_u7s8_avx2(a1, w2 + (size_t)o * (size_t)h1, h1, b2[o]);
+            if (acc < 0) acc = 0;
+            const int64_t sc = ((int64_t)acc * (int64_t)m2) >> (uint32_t)sh2;
+            a2[o] = (int8_t)(sc > 127 ? 127 : sc);
+        }
+        int32_t* dst = (out_logits != NULL) ? (out_logits + (size_t)i * (size_t)d_out) : logits;
+        for (int32_t o = 0; o < d_out; o++) {
+            dst[o] = gl_dot_u7s8_avx2(a2, w3 + (size_t)o * (size_t)h2, h2, b3[o]);
+        }
+        if (out_packed != NULL) {
+            int32_t best_a = 0;
+            int32_t second_a = 4;
+            int32_t best_v = dst[0];
+            int32_t second_v = INT32_MIN;
+            for (int32_t a = 1; a < 9; a++) {
+                const int32_t v = dst[a];
+                if (v > best_v) {
+                    second_v = best_v;
+                    second_a = best_a;
+                    best_v = v;
+                    best_a = a;
+                } else if (v > second_v) {
+                    second_v = v;
+                    second_a = a;
+                }
+            }
+            const int32_t jump_bit = dst[9] > 0 ? 1 : 0;
+            const int32_t reach_bit = dst[10] > 0 ? 1 : 0;
+            out_packed[i] = (best_a & 0xF) | (jump_bit << 4) | (reach_bit << 5) | ((second_a & 0xF) << 8);
+        }
+    }
+    return GL_OK;
+}
+
 #endif /* __x86_64__ || _M_X64 */

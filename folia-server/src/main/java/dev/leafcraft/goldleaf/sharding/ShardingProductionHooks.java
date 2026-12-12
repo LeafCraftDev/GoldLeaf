@@ -1,13 +1,17 @@
 package dev.leafcraft.goldleaf.sharding;
 
+import ca.spottedleaf.common.time.TickData;
 import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
 import dev.leafcraft.goldleaf.storage.LcaRegionStorageProvider;
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
 import dev.leafcraft.goldleaf.storage.ShardedColdStorageCoordinator;
 import io.github.dailystruggle.anvil.LcaRegionFileStorage;
 import io.papermc.paper.threadedregions.RegionizedServer;
+import io.papermc.paper.threadedregions.ThreadedRegionizer;
+import io.papermc.paper.threadedregions.TickRegionScheduler;
 import io.papermc.paper.threadedregions.TickRegions;
 import io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -106,6 +110,25 @@ public final class ShardingProductionHooks implements AutoCloseable {
         void handle(GoldLeafShardPeerTransport.CombatArbitration combat);
     }
 
+    public record NodeTelemetrySnapshot(
+        int msptMeanMicros,
+        int msptP95Micros,
+        int activePlayers,
+        long nvmeFreeMb,
+        List<GoldLeafShardLeaseTable.SectionKey> residentSections,
+        Map<GoldLeafShardLeaseTable.SectionKey, Integer> sectionPlayerCounts,
+        Map<GoldLeafShardLeaseTable.SectionKey, Double> sectionMsptMs
+    ) {
+        public static final NodeTelemetrySnapshot EMPTY = new NodeTelemetrySnapshot(
+            0, 0, 0, 0L, List.of(), Map.of(), Map.of()
+        );
+    }
+
+    @FunctionalInterface
+    public interface NodeTelemetrySampler {
+        NodeTelemetrySnapshot sample();
+    }
+
     private static final class PeerHydrationCollector {
         private final ConcurrentHashMap<Integer, byte[]> chunks = new ConcurrentHashMap<>();
         private volatile long lastArrivalNanos;
@@ -155,6 +178,8 @@ public final class ShardingProductionHooks implements AutoCloseable {
     private final AuthoritativeBlockActionHandler blockActionHandler;
     private final SeamTickHandler seamTickHandler;
     private final CombatArbitrationHandler combatHandler;
+    private final NodeTelemetrySampler telemetrySampler;
+    private final GoldLeafShardEngine.ResidentPlayersProvider residentPlayersProvider;
     private final long peerHydrationIdleMs;
     private final long peerHydrationMaxMs;
     private final ScheduledExecutorService maintenanceScheduler;
@@ -183,6 +208,8 @@ public final class ShardingProductionHooks implements AutoCloseable {
         final @Nullable AuthoritativeBlockActionHandler customBlockHandler,
         final @Nullable SeamTickHandler customSeamTickHandler,
         final @Nullable CombatArbitrationHandler customCombatHandler,
+        final @Nullable NodeTelemetrySampler customTelemetrySampler,
+        final GoldLeafShardEngine.@Nullable ResidentPlayersProvider customResidentPlayersProvider,
         final long arqRetryIntervalMs,
         final long subscriptionRenewIntervalMs,
         final long peerHydrationIdleMs,
@@ -197,6 +224,12 @@ public final class ShardingProductionHooks implements AutoCloseable {
         this.blockActionHandler = customBlockHandler != null ? customBlockHandler : this::executeBlockActionLive;
         this.seamTickHandler = customSeamTickHandler != null ? customSeamTickHandler : this::applySeamTickLive;
         this.combatHandler = customCombatHandler != null ? customCombatHandler : this::handleCombatArbitrationLive;
+        this.telemetrySampler = customTelemetrySampler != null
+            ? customTelemetrySampler
+            : ShardingProductionHooks::sampleLiveNodeTelemetry;
+        this.residentPlayersProvider = customResidentPlayersProvider != null
+            ? customResidentPlayersProvider
+            : ShardingProductionHooks::captureLivePlayersInSection;
         this.peerHydrationIdleMs = Math.max(5L, peerHydrationIdleMs);
         this.peerHydrationMaxMs = Math.max(this.peerHydrationIdleMs, peerHydrationMaxMs);
 
@@ -276,6 +309,8 @@ public final class ShardingProductionHooks implements AutoCloseable {
             ShardingProductionHooks::resolveLiveWorld,
             ShardingProductionHooks::dispatchToFoliaRegion,
             ShardingProductionHooks::resolveLiveStorageProvider,
+            null,
+            null,
             null,
             null,
             null,
@@ -360,10 +395,38 @@ public final class ShardingProductionHooks implements AutoCloseable {
             blockHandler,
             seamTickHandler,
             combatHandler,
+            null,
+            null,
             arqRetryIntervalMs,
             subscriptionRenewIntervalMs,
             peerHydrationIdleMs,
             peerHydrationMaxMs
+        );
+    }
+
+    static ShardingProductionHooks attachForTestingWithTelemetry(
+        final GoldLeafShardEngine engine,
+        final @Nullable ShardedColdStorageCoordinator coldStorage,
+        final StorageProviderResolver storageProviderResolver,
+        final @Nullable NodeTelemetrySampler telemetrySampler,
+        final GoldLeafShardEngine.@Nullable ResidentPlayersProvider residentPlayersProvider
+    ) {
+        return new ShardingProductionHooks(
+            engine,
+            coldStorage,
+            ignored -> null,
+            (level, cx, cz, task) -> task.run(),
+            storageProviderResolver,
+            null,
+            null,
+            null,
+            null,
+            telemetrySampler,
+            residentPlayersProvider,
+            0L,
+            0L,
+            DEFAULT_PEER_HYDRATION_IDLE_MS,
+            DEFAULT_PEER_HYDRATION_MAX_MS
         );
     }
 
@@ -818,34 +881,30 @@ public final class ShardingProductionHooks implements AutoCloseable {
         }
     }
 
+    void runHeartbeatTickNow() {
+        this.runHeartbeatTick();
+    }
+
     private void runHeartbeatTick() {
         if (this.closed.get()) {
             return;
         }
         try {
+            final NodeTelemetrySnapshot snap = Objects.requireNonNullElse(
+                this.telemetrySampler.sample(),
+                NodeTelemetrySnapshot.EMPTY
+            );
+            final java.util.Map<GoldLeafShardLeaseTable.SectionKey, Integer> sectionPlayerCounts =
+                new java.util.LinkedHashMap<>(snap.sectionPlayerCounts());
+            final java.util.Map<GoldLeafShardLeaseTable.SectionKey, Double> sectionMsptMs = snap.sectionMsptMs();
+            this.engine.ensureAndRenewLocalLeases(snap.residentSections());
+            this.engine.broadcastHeartbeat(
+                snap.msptMeanMicros(),
+                snap.msptP95Micros(),
+                snap.activePlayers(),
+                snap.nvmeFreeMb()
+            );
             final MinecraftServer server = MinecraftServer.getServer();
-            final java.util.List<GoldLeafShardLeaseTable.SectionKey> residentSections = new java.util.ArrayList<>();
-            final java.util.Map<GoldLeafShardLeaseTable.SectionKey, Integer> sectionPlayerCounts = new java.util.LinkedHashMap<>();
-            int activePlayers = 0;
-            if (server != null && server.getPlayerList() != null) {
-                final var players = server.getPlayerList().getPlayers();
-                activePlayers = players.size();
-                final int rawShift = TickRegions.getRegionChunkShift();
-                final int regionShift = rawShift >= 31 ? 4 : rawShift;
-                for (final ServerPlayer player : players) {
-                    if (player == null || player.hasDisconnected()) {
-                        continue;
-                    }
-                    final String worldId = GoldLeafShardLeaseTable.resolveWorldId(player.level());
-                    final int sx = player.chunkPosition().x() >> regionShift;
-                    final int sz = player.chunkPosition().z() >> regionShift;
-                    final GoldLeafShardLeaseTable.SectionKey key = new GoldLeafShardLeaseTable.SectionKey(worldId, sx, sz);
-                    residentSections.add(key);
-                    sectionPlayerCounts.merge(key, 1, Integer::sum);
-                }
-            }
-            this.engine.ensureAndRenewLocalLeases(residentSections);
-            this.engine.broadcastHeartbeat(0, 0, activePlayers, 0L);
             if (server != null) {
                 publishWorldClockSync(server);
             }
@@ -857,27 +916,269 @@ public final class ShardingProductionHooks implements AutoCloseable {
             }
             for (final var entry : sectionPlayerCounts.entrySet()) {
                 final GoldLeafShardLeaseTable.SectionKey key = entry.getKey();
+                final double sectionMspt = sectionMsptMs.getOrDefault(key, 0.0D);
                 final var sync = this.engine.evaluateCrowdOffloadForSection(
                     key.worldId(),
                     key.sectionX(),
                     key.sectionZ(),
                     entry.getValue(),
-                    0.0D
+                    sectionMspt
                 );
                 if (sync != null) {
                     LOGGER.info(
-                        "[GoldLeaf-Shard] Crowd offload 0x1E updated for {}({},{}) (players={}): offloads={}",
-                        sync.worldId(), sync.sectionX(), sync.sectionZ(), entry.getValue(), sync.offloadShardIds()
+                        "[GoldLeaf-Shard] Crowd offload 0x1E updated for {}({},{}) (players={}, mspt={}): offloads={}",
+                        sync.worldId(), sync.sectionX(), sync.sectionZ(), entry.getValue(),
+                        String.format(java.util.Locale.ROOT, "%.2f", sectionMspt), sync.offloadShardIds()
                     );
                 }
             }
-            this.engine.evaluateAllLocalLocaleMigrations(null);
+            this.engine.evaluateAllLocalLocaleMigrations(this.residentPlayersProvider);
             this.engine.evaluateCrashFailoverTakeovers();
-            this.engine.evaluateStaticTerritoryFailback(null);
-            this.engine.evaluateLoadRebalancing(null);
+            this.engine.evaluateStaticTerritoryFailback(this.residentPlayersProvider);
+            this.engine.evaluateLoadRebalancing(this.residentPlayersProvider);
             this.engine.flushCoalescedWorldDeltas(System.currentTimeMillis() / 50L);
         } catch (final RuntimeException ex) {
             LOGGER.warn("[GoldLeaf-Shard S-004] 0x1D heartbeat / failover / locale-migration tick failed: {}", ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * Off-tick live Folia node telemetry sampler ({@code goldleaf-ADR-036} §3.1.2/§3.1.3/§3.3.2,
+     * {@code F-001}, {@code S-005}). Collects regions before reading owned sections so
+     * {@code regionLock.readLock()} is never acquired recursively.
+     */
+    private static NodeTelemetrySnapshot sampleLiveNodeTelemetry() {
+        final MinecraftServer server = MinecraftServer.getServer();
+        if (server == null) {
+            return NodeTelemetrySnapshot.EMPTY;
+        }
+        final java.util.List<GoldLeafShardLeaseTable.SectionKey> residentSections = new java.util.ArrayList<>();
+        final java.util.Map<GoldLeafShardLeaseTable.SectionKey, Integer> sectionPlayerCounts = new java.util.LinkedHashMap<>();
+        final java.util.Map<GoldLeafShardLeaseTable.SectionKey, Double> sectionMsptMs = new java.util.LinkedHashMap<>();
+        int activePlayers = 0;
+        final int rawShift = TickRegions.getRegionChunkShift();
+        final int regionShift = rawShift >= 31 ? 4 : rawShift;
+        if (server.getPlayerList() != null) {
+            final var players = server.getPlayerList().getPlayers();
+            activePlayers = players.size();
+            for (final ServerPlayer player : players) {
+                if (player == null || player.hasDisconnected()) {
+                    continue;
+                }
+                final String worldId = GoldLeafShardLeaseTable.resolveWorldId(player.level());
+                final int sx = player.chunkPosition().x() >> regionShift;
+                final int sz = player.chunkPosition().z() >> regionShift;
+                final GoldLeafShardLeaseTable.SectionKey key = new GoldLeafShardLeaseTable.SectionKey(worldId, sx, sz);
+                residentSections.add(key);
+                sectionPlayerCounts.merge(key, 1, Integer::sum);
+            }
+        }
+
+        final long nowNanos = System.nanoTime();
+        double maxRegionMeanMs = 0.0D;
+        double maxRegionP95Ms = 0.0D;
+        boolean sampledAnyRegion = false;
+        final java.util.List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>>
+            regions = new java.util.ArrayList<>();
+        for (final ServerLevel level : server.getAllLevels()) {
+            if (level == null) {
+                continue;
+            }
+            regions.clear();
+            level.regioniser.computeForAllRegions(regions::add);
+            if (regions.isEmpty()) {
+                continue;
+            }
+            final String worldId = GoldLeafShardLeaseTable.resolveWorldId(level);
+            for (final var region : regions) {
+                final TickRegions.TickRegionData data = region.getData();
+                if (data == null) {
+                    continue;
+                }
+                final TickRegionScheduler.RegionScheduleHandle handle = data.getRegionSchedulingHandle();
+                if (handle == null) {
+                    continue;
+                }
+                TickData.TickReportData report = handle.getTickReport5s(nowNanos);
+                if (report == null || report.collectedTicks() <= 0) {
+                    report = handle.getTickReport15s(nowNanos);
+                }
+                if (report == null || report.collectedTicks() <= 0) {
+                    continue;
+                }
+                final TickData.SegmentedAverage tickTime = report.timePerTickData();
+                final double meanMs = Math.max(0.0D, tickTime.segmentAll().average() / 1.0e6D);
+                final double p95Ns = tickTime.segment95PercentBest().count() > 0
+                    ? tickTime.segment95PercentBest().greatest()
+                    : tickTime.segmentAll().greatest();
+                final double p95Ms = Math.max(meanMs, p95Ns / 1.0e6D);
+                maxRegionMeanMs = Math.max(maxRegionMeanMs, meanMs);
+                maxRegionP95Ms = Math.max(maxRegionP95Ms, p95Ms);
+                sampledAnyRegion = true;
+
+                final LongArrayList ownedSections = region.getOwnedSections();
+                for (int i = 0, len = ownedSections.size(); i < len; i++) {
+                    final long secKey = ownedSections.getLong(i);
+                    final GoldLeafShardLeaseTable.SectionKey key = new GoldLeafShardLeaseTable.SectionKey(
+                        worldId,
+                        CoordinateUtils.getChunkX(secKey),
+                        CoordinateUtils.getChunkZ(secKey)
+                    );
+                    sectionMsptMs.merge(key, meanMs, Math::max);
+                }
+            }
+        }
+        if (!sampledAnyRegion) {
+            final TickRegionScheduler.RegionScheduleHandle globalHandle = RegionizedServer.getGlobalTickData();
+            if (globalHandle != null) {
+                final TickData.TickReportData globalReport = globalHandle.getTickReport5s(nowNanos);
+                if (globalReport != null && globalReport.collectedTicks() > 0) {
+                    final TickData.SegmentedAverage tickTime = globalReport.timePerTickData();
+                    maxRegionMeanMs = Math.max(0.0D, tickTime.segmentAll().average() / 1.0e6D);
+                    final double p95Ns = tickTime.segment95PercentBest().count() > 0
+                        ? tickTime.segment95PercentBest().greatest()
+                        : tickTime.segmentAll().greatest();
+                    maxRegionP95Ms = Math.max(maxRegionMeanMs, p95Ns / 1.0e6D);
+                }
+            }
+        }
+        final int meanMicros = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, Math.round(maxRegionMeanMs * 1_000.0D)));
+        final int p95Micros = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, Math.round(maxRegionP95Ms * 1_000.0D)));
+        final long nvmeFreeMb = sampleUsableDiskMb(server.getServerDirectory());
+        return new NodeTelemetrySnapshot(
+            meanMicros,
+            p95Micros,
+            activePlayers,
+            nvmeFreeMb,
+            residentSections,
+            sectionPlayerCounts,
+            sectionMsptMs
+        );
+    }
+
+    private static long sampleUsableDiskMb(final @Nullable Path serverDirectory) {
+        try {
+            final Path target = serverDirectory != null ? serverDirectory : Path.of(".");
+            return Math.max(0L, Files.getFileStore(target).getUsableSpace() >>> 20);
+        } catch (final IOException | SecurityException ex) {
+            LOGGER.warn("[GoldLeaf-Shard S-004] Failed to sample usable disk space for 0x1D heartbeat: {}", ex.getMessage());
+            return 0L;
+        }
+    }
+
+    /**
+     * Captures region-thread-safe {@code 0x15} player drain snapshots for all online players inside
+     * {@code (worldId, sectionX, sectionZ)} during automated {@code 0x20} cutovers ({@code F-001},
+     * {@code S-004}, {@code S-005}).
+     */
+    private static List<GoldLeafShardEngine.ResidentPlayerDrainSnapshot> captureLivePlayersInSection(
+        final String worldId,
+        final int sectionX,
+        final int sectionZ
+    ) {
+        final MinecraftServer server = MinecraftServer.getServer();
+        if (server == null || server.getPlayerList() == null || worldId == null || worldId.isBlank()) {
+            return List.of();
+        }
+        final int rawShift = TickRegions.getRegionChunkShift();
+        final int regionShift = rawShift >= 31 ? 4 : rawShift;
+        final List<GoldLeafShardEngine.ResidentPlayerDrainSnapshot> snapshots = new java.util.ArrayList<>();
+        for (final ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player == null || player.hasDisconnected()) {
+                continue;
+            }
+            if (!worldId.equals(GoldLeafShardLeaseTable.resolveWorldId(player.level()))) {
+                continue;
+            }
+            final int cx = player.chunkPosition().x();
+            final int cz = player.chunkPosition().z();
+            if ((cx >> regionShift) != sectionX || (cz >> regionShift) != sectionZ) {
+                continue;
+            }
+            final byte[] encodedNbt = capturePlayerDrainSnapshotOnOwningRegion(player, cx, cz);
+            snapshots.add(new GoldLeafShardEngine.ResidentPlayerDrainSnapshot(
+                player.getUUID(), worldId, cx, cz, encodedNbt
+            ));
+        }
+        return snapshots;
+    }
+
+    private static byte[] capturePlayerDrainSnapshotOnOwningRegion(
+        final ServerPlayer player,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+            return serializePlayerDrainSnapshot(player);
+        }
+        final java.util.concurrent.CompletableFuture<byte[]> future = new java.util.concurrent.CompletableFuture<>();
+        try {
+            RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+                player.level(),
+                chunkX,
+                chunkZ,
+                () -> {
+                    try {
+                        future.complete(serializePlayerDrainSnapshot(player));
+                    } catch (final Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+                }
+            );
+            return future.get(1_000L, TimeUnit.MILLISECONDS);
+        } catch (final InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Interrupted while capturing 0x15 rebalance snapshot for {}: {}",
+                player.getPlainTextName(),
+                ex.getMessage(),
+                ex
+            );
+            return new byte[0];
+        } catch (final Exception ex) {
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Failed to capture 0x15 rebalance snapshot for {}: {}",
+                player.getPlainTextName(),
+                ex.getMessage(),
+                ex
+            );
+            return new byte[0];
+        }
+    }
+
+    private static byte[] serializePlayerDrainSnapshot(final ServerPlayer player) {
+        if (player.hasDisconnected() || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+            return new byte[0];
+        }
+        try (net.minecraft.util.ProblemReporter.ScopedCollector reporter =
+            new net.minecraft.util.ProblemReporter.ScopedCollector(player.problemPath(), LOGGER)) {
+            final net.minecraft.world.level.storage.TagValueOutput output =
+                net.minecraft.world.level.storage.TagValueOutput.createWithContext(reporter, player.registryAccess());
+            player.saveWithoutId(output);
+            final net.minecraft.nbt.CompoundTag snapshotTag = output.buildResult();
+            snapshotTag.putInt("GoldLeafClientEntityId", player.getId());
+            if (player.isSprinting()) {
+                snapshotTag.putBoolean("GoldLeafSprinting", true);
+            }
+            if (player.isShiftKeyDown()) {
+                snapshotTag.putBoolean("GoldLeafShiftKeyDown", true);
+            }
+            if (player.isSwimming()) {
+                snapshotTag.putBoolean("GoldLeafSwimming", true);
+            }
+            if (player.isFallFlying()) {
+                snapshotTag.putBoolean("GoldLeafFallFlying", true);
+            }
+            GoldLeafShardStateService.global().capturePlayerContributions(player, "", snapshotTag);
+            return io.papermc.paper.threadedregions.spi.PlayerStateDictionaryCodec.encode(snapshotTag);
+        } catch (final Exception ex) {
+            LOGGER.warn(
+                "[GoldLeaf-Shard S-004] Failed to serialize 0x15 rebalance snapshot for {}: {}",
+                player.getPlainTextName(),
+                ex.getMessage(),
+                ex
+            );
+            return new byte[0];
         }
     }
 
@@ -892,7 +1193,13 @@ public final class ShardingProductionHooks implements AutoCloseable {
         new java.util.concurrent.ConcurrentHashMap<>();
 
     private void publishWorldClockSync(final MinecraftServer server) {
+        if (TickRegions.getScheduler() == null) {
+            return;
+        }
         final RegionizedServer regionized = RegionizedServer.getInstance();
+        if (regionized == null) {
+            return;
+        }
         regionized.addTask(() -> {
             if (this.closed.get()) {
                 return;
@@ -953,7 +1260,13 @@ public final class ShardingProductionHooks implements AutoCloseable {
         if (!this.engine.acceptWorldClockAuthority(sync.leaderNodeId(), sync.timestampMillis())) {
             return;
         }
+        if (TickRegions.getScheduler() == null) {
+            return;
+        }
         final RegionizedServer regionized = RegionizedServer.getInstance();
+        if (regionized == null) {
+            return;
+        }
         regionized.addTask(() -> {
             if (this.closed.get()) {
                 return;

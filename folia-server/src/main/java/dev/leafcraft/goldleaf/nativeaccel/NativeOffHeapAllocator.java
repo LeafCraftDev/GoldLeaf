@@ -360,6 +360,16 @@ public final class NativeOffHeapAllocator {
          * touching JVM {@code Bits.reserveMemory} or registering a {@code Deallocator}.
          */
         public ByteBuffer asByteBuffer() {
+            final long len = this.segment.byteSize();
+            if (len <= Integer.MAX_VALUE) {
+                final ByteBuffer jniBuf = dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.wrapNativeAddress(
+                    this.segment.address(),
+                    (int) len
+                );
+                if (jniBuf != null) {
+                    return jniBuf.order(ByteOrder.LITTLE_ENDIAN);
+                }
+            }
             return this.segment.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
         }
 
@@ -371,6 +381,13 @@ public final class NativeOffHeapAllocator {
                 throw new IllegalArgumentException(
                     "lengthBytes (" + lengthBytes + ") out of range [0, " + this.segment.byteSize() + "]"
                 );
+            }
+            final ByteBuffer jniBuf = dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.wrapNativeAddress(
+                this.segment.address(),
+                lengthBytes
+            );
+            if (jniBuf != null) {
+                return jniBuf.order(ByteOrder.LITTLE_ENDIAN);
             }
             return this.segment.asSlice(0L, lengthBytes).asByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
         }

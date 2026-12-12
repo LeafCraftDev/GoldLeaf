@@ -359,6 +359,23 @@ public final class GhostViewRingTracker {
     }
 
     /**
+     * Returns {@code true} if {@code chunkKey} is currently ghosted and has been invalidated locally
+     * or by a cross-region chunk mutation in {@link GhostChunkInvalidationRegistry}
+     * ({@code goldleaf-ADR-038}, {@code goldleaf-ADR-040}, {@code S-005}).
+     */
+    public boolean isInvalidated(final long chunkKey) {
+        final long stored = this.ghostDigests.get(chunkKey);
+        if (stored == INVALIDATED_OR_ABSENT) {
+            return false;
+        }
+        if (stored == INVALIDATED_SENTINEL) {
+            return true;
+        }
+        return this.invalidationRegistry != null
+            && this.invalidationRegistry.isInvalidated(this.viewerId, chunkKey);
+    }
+
+    /**
      * Removes {@code chunkKey} from the ghost ring (and unregisters from the attached
      * {@link GhostChunkInvalidationRegistry} if present) when recalling the chunk.
      *

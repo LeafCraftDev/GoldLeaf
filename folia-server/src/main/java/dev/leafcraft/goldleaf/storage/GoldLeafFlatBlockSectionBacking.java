@@ -65,6 +65,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
     // Lazily allocated open-addressed 4-byte overlay: ((pos12 + 1) << 19) | (stateId & 0x7FFFF).
     // Remains null (0 bytes) for 100% of unedited sections.
     private volatile int @Nullable [] dirtyTable;
+    private volatile long dirtyOctantMask;
     private volatile int dirtyCount;
 
     public record CompactionResult(
@@ -646,6 +647,10 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
     }
 
     private int lookupDirty(final int pos12) {
+        final int octant = ((pos12 >>> 6) & 0x30) | ((pos12 >>> 4) & 0x0C) | ((pos12 >>> 2) & 0x03);
+        if ((this.dirtyOctantMask & (1L << octant)) == 0L) {
+            return -1;
+        }
         final int[] table = this.dirtyTable;
         if (table == null) {
             return -1;
@@ -684,6 +689,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
         final int keyTag = pos12 + 1;
         final int packed = (keyTag << 19) | (newStateId & STATE_ID_MASK);
         final int mask = table.length - 1;
+        final long oBit = 1L << (((pos12 >>> 6) & 0x30) | ((pos12 >>> 4) & 0x0C) | ((pos12 >>> 2) & 0x03));
         int slot = mixPos(pos12) & mask;
         while (true) {
             final int entry = table[slot];
@@ -691,11 +697,17 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
                 table[slot] = packed;
                 this.dirtyCount++;
                 this.dirtyTable = table;
+                if ((this.dirtyOctantMask & oBit) == 0L) {
+                    this.dirtyOctantMask |= oBit;
+                }
                 return prevStateId;
             }
             if ((entry >>> 19) == keyTag) {
                 table[slot] = packed;
                 this.dirtyTable = table;
+                if ((this.dirtyOctantMask & oBit) == 0L) {
+                    this.dirtyOctantMask |= oBit;
+                }
                 return prevStateId;
             }
             slot = (slot + 1) & mask;
@@ -1063,6 +1075,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
         final int[] table = this.dirtyTable;
         if (table != null && this.dirtyCount > 0) {
             copy.dirtyTable = Arrays.copyOf(table, table.length);
+            copy.dirtyOctantMask = this.dirtyOctantMask;
             copy.dirtyCount = this.dirtyCount;
         }
         return copy;

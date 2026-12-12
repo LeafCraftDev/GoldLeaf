@@ -59,6 +59,19 @@ public final class SyntheticPlayerService {
         void onTeleport(SyntheticPlayerHandle handle, SyntheticPlayerHandle.PositionSnapshot target);
 
         void onDetach(SyntheticPlayerHandle handle);
+
+        default void onAction(final SyntheticPlayerHandle handle, final SyntheticPlayerAction action) {
+        }
+
+        default void onRepeatingActionChanged(
+            final SyntheticPlayerHandle handle,
+            final SyntheticPlayerAction.Kind kind,
+            final @Nullable SyntheticPlayerAction action
+        ) {
+        }
+
+        default void onStopAllRepeatingActions(final SyntheticPlayerHandle handle) {
+        }
     }
 
     private final ConcurrentHashMap<UUID, SyntheticPlayerHandle> activeByUuid = new ConcurrentHashMap<>();
@@ -208,7 +221,24 @@ public final class SyntheticPlayerService {
                 () -> {
                     try {
                         handle.enqueueAction(action);
-                        future.complete(handle.drainActionsOnRegionThread());
+                        final int drained = handle.drainActionsOnRegionThread();
+                        final LifecycleBridge bridge = this.lifecycleBridge;
+                        if (bridge != null && drained > 0 && handle.isActive()) {
+                            bridge.onAction(handle, action);
+                        }
+                        if (handle.isActive()) {
+                            if (action.isRepeating()) {
+                                handle.setRepeatingAction(action);
+                                if (bridge != null) {
+                                    bridge.onRepeatingActionChanged(handle, action.kind(), action);
+                                }
+                            } else if (action.isRepeatableKind() && handle.clearRepeatingAction(action.kind())) {
+                                if (bridge != null) {
+                                    bridge.onRepeatingActionChanged(handle, action.kind(), null);
+                                }
+                            }
+                        }
+                        future.complete(drained);
                     } catch (final Throwable t) {
                         if (t instanceof Error err) {
                             throw err;
@@ -226,6 +256,83 @@ public final class SyntheticPlayerService {
             future.completeExceptionally(t);
         }
         return future;
+    }
+
+    /**
+     * Cancels one repeating action kind (or all repeating actions when {@code kind == null}) on the
+     * synthetic player's owning region thread ({@code F-001}..{@code F-003}, {@code S-002}).
+     */
+    public CompletableFuture<Integer> stopAction(
+        final UUID syntheticUuid,
+        final SyntheticPlayerAction.@Nullable Kind kind
+    ) {
+        Objects.requireNonNull(syntheticUuid, "syntheticUuid");
+        final SyntheticPlayerHandle handle = this.activeByUuid.get(syntheticUuid);
+        if (handle == null || !handle.isActive()) {
+            throw new IllegalStateException("Synthetic player not active: " + syntheticUuid);
+        }
+        final SyntheticPlayerHandle.PositionSnapshot pos = handle.positionSnapshot();
+        final CompletableFuture<Integer> future = new CompletableFuture<>();
+        try {
+            this.regionDispatcher.executeOnRegion(
+                pos.worldName(),
+                (int) Math.floor(pos.x()) >> 4,
+                (int) Math.floor(pos.z()) >> 4,
+                () -> {
+                    try {
+                        final int stopped;
+                        final LifecycleBridge bridge = this.lifecycleBridge;
+                        if (kind == null) {
+                            stopped = handle.clearAllRepeatingActions();
+                            if (bridge != null) {
+                                bridge.onStopAllRepeatingActions(handle);
+                            }
+                        } else {
+                            stopped = handle.clearRepeatingAction(kind) ? 1 : 0;
+                            if (bridge != null) {
+                                bridge.onRepeatingActionChanged(handle, kind, null);
+                            }
+                        }
+                        future.complete(stopped);
+                    } catch (final Throwable t) {
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
+                        LOGGER.warn("Failed to stop repeating action for synthetic player '{}'", handle.name(), t);
+                        future.completeExceptionally(t);
+                    }
+                }
+            );
+        } catch (final Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("Failed to schedule stopAction for synthetic player '{}' onto region thread", handle.name(), t);
+            future.completeExceptionally(t);
+        }
+        return future;
+    }
+
+    /**
+     * Advances repeating actions for {@code syntheticUuid} by one tick on the caller's region
+     * thread and forwards fired actions to the active {@link LifecycleBridge}.
+     */
+    public int tickRepeatingActionsOnRegionThread(final UUID syntheticUuid) {
+        if (syntheticUuid == null) {
+            return 0;
+        }
+        final SyntheticPlayerHandle handle = this.activeByUuid.get(syntheticUuid);
+        if (handle == null || !handle.isActive()) {
+            return 0;
+        }
+        final List<SyntheticPlayerAction> fired = handle.tickRepeatingActionsOnRegionThread();
+        final LifecycleBridge bridge = this.lifecycleBridge;
+        if (bridge != null && !fired.isEmpty() && handle.isActive()) {
+            for (final SyntheticPlayerAction action : fired) {
+                bridge.onAction(handle, action);
+            }
+        }
+        return fired.size();
     }
 
     /**

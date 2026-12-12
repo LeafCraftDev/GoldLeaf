@@ -38,6 +38,11 @@ public final class BuiltInTechnicalProtocolHandlers {
     }
 
     @FunctionalInterface
+    public interface ServuxNbtResponder {
+        byte @Nullable [] respond(UUID playerId, TechnicalProtocolCodecs.ServuxNbtPacket packet);
+    }
+
+    @FunctionalInterface
     public interface SyncmaticaHeaderResponder {
         byte @Nullable [] respond(UUID playerId, TechnicalProtocolCodecs.SyncmaticaPlacementHeader header);
     }
@@ -50,6 +55,7 @@ public final class BuiltInTechnicalProtocolHandlers {
     private static volatile @Nullable PayloadSender payloadSender;
     private static volatile @Nullable PlayerStateProvider playerStateProvider;
     private static volatile @Nullable ServuxQueryResponder servuxResponder;
+    private static volatile @Nullable ServuxNbtResponder servuxNbtResponder;
     private static volatile @Nullable SyncmaticaHeaderResponder syncmaticaResponder;
     private static volatile @Nullable JadeInspectResponder jadeResponder;
 
@@ -72,6 +78,10 @@ public final class BuiltInTechnicalProtocolHandlers {
 
     public static void setServuxResponder(final @Nullable ServuxQueryResponder responder) {
         servuxResponder = responder;
+    }
+
+    public static void setServuxNbtResponder(final @Nullable ServuxNbtResponder responder) {
+        servuxNbtResponder = responder;
     }
 
     public static void setSyncmaticaResponder(final @Nullable SyncmaticaHeaderResponder responder) {
@@ -198,6 +208,14 @@ public final class BuiltInTechnicalProtocolHandlers {
         public long outboundPackets() {
             return this.outboundPackets.get();
         }
+
+        protected final void recordRawValidEntry() {
+            this.validEntries.incrementAndGet();
+        }
+
+        protected final void recordRawOutboundPacket() {
+            this.outboundPackets.incrementAndGet();
+        }
     }
 
     public static final class ServuxHandler extends AbstractQueryProtocolHandler<TechnicalProtocolCodecs.ServuxStructureQuery> {
@@ -209,13 +227,32 @@ public final class BuiltInTechnicalProtocolHandlers {
         public boolean onCustomPayload(final UUID playerId, final String channelId, final byte[] payload) {
             final GoldLeafConfig cfg = GoldLeafConfig.get();
             final int maxRadius = (cfg != null && cfg.protocols != null) ? Math.max(1, cfg.protocols.servuxMaxStructureRadius) : 128;
-            final ServuxQueryResponder responder = servuxResponder;
-            return handleQuery(
-                playerId,
-                TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES,
-                TechnicalProtocolCodecs.decodeServuxStructureQuery(payload, maxRadius),
-                responder != null ? q -> responder.respond(playerId, q) : q -> null
-            );
+            final TechnicalProtocolCodecs.ServuxStructureQuery query =
+                TechnicalProtocolCodecs.decodeServuxStructureQuery(payload, maxRadius);
+            if (query != null) {
+                final ServuxQueryResponder responder = servuxResponder;
+                return handleQuery(
+                    playerId,
+                    TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES,
+                    query,
+                    responder != null ? q -> responder.respond(playerId, q) : q -> null
+                );
+            }
+            final TechnicalProtocolCodecs.ServuxNbtPacket nbtPacket =
+                TechnicalProtocolCodecs.decodeServuxNbtPacket(payload);
+            if (nbtPacket != null) {
+                final ServuxNbtResponder nbtResponder = servuxNbtResponder;
+                final PayloadSender sender = payloadSender;
+                if (sender != null && nbtResponder != null) {
+                    final byte[] response = nbtResponder.respond(playerId, nbtPacket);
+                    if (response != null && sender.send(playerId, TechnicalProtocolCodecs.CHANNEL_SERVUX_STRUCTURES, response)) {
+                        recordRawOutboundPacket();
+                    }
+                }
+                recordRawValidEntry();
+                return true;
+            }
+            return false;
         }
 
         public TechnicalProtocolCodecs.@Nullable ServuxStructureQuery lastQuery(final UUID playerId) {

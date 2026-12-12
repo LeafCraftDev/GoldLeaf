@@ -41,6 +41,15 @@ public interface ChunkLoadBackpressurePolicy {
     );
 
     /**
+     * Evaluates effective chunk-load admission pacing for {@code playerId} under tenured heap
+     * pressure ({@code goldleaf-ADR-012}, {@code goldleaf-ADR-037}). Returns {@code baseMaxLoads}
+     * unchanged when tenured heap occupancy is below the soft threshold.
+     */
+    default long evaluateLoadCap(final UUID playerId, final long baseMaxLoads, final long nowNanos) {
+        return baseMaxLoads;
+    }
+
+    /**
      * Cleans up per-player generation-debt state on disconnect ({@code S-002}).
      */
     void onPlayerQuit(UUID playerId);

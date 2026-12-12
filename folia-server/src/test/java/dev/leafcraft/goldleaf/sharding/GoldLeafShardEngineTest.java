@@ -387,21 +387,26 @@ class GoldLeafShardEngineTest {
                     new GoldLeafShardPeerTransport.PlayerHandoff("minecraft:overworld", playerId, "shard-b", "shard-a", 33, -4)
                 )
             );
+            assertTrue(engine.hasPendingCrossShardHandoff(playerId), "Unexpired 0x14 handoff must be visible non-destructively");
+            assertFalse(engine.hasPendingCrossShardHandoff(otherPlayerId));
             final var consumed = engine.consumePendingPlayerHandoff(playerId);
             assertNotNull(consumed);
             assertEquals("minecraft:overworld", consumed.worldId());
             assertEquals(33, consumed.targetChunkX());
             assertEquals(-4, consumed.targetChunkZ());
+            assertFalse(engine.hasPendingCrossShardHandoff(playerId), "Consumed handoff must no longer report pending");
             assertNull(engine.consumePendingPlayerHandoff(playerId), "Pending handoff must be consumed atomically");
 
-            // Expired handoff must return null
+            // Expired handoff must return null and report false non-destructively
             engine.onInboundFrame(
                 "shard-b",
                 GoldLeafShardPeerTransport.encodePlayerHandoff(
                     new GoldLeafShardPeerTransport.PlayerHandoff("minecraft:overworld", playerId, "shard-b", "shard-a", 12, 8)
                 )
             );
+            assertTrue(engine.hasPendingCrossShardHandoff(playerId));
             clock.addAndGet(30_000L);
+            assertFalse(engine.hasPendingCrossShardHandoff(playerId), "Expired handoff must report false non-destructively");
             assertNull(engine.consumePendingPlayerHandoff(playerId), "Expired pending handoff must not be returned");
         }
     }

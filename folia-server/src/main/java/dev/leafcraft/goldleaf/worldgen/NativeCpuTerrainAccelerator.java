@@ -159,11 +159,23 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         final MemorySegment prelimSeg = MemorySegment.ofBuffer(this.prelimBuf);
         private ByteBuffer haloBuf = ByteBuffer.allocateDirect(36 * 96).order(ByteOrder.LITTLE_ENDIAN);
         private MemorySegment haloSeg = MemorySegment.ofBuffer(this.haloBuf);
+        private ByteBuffer beardBuf = ByteBuffer.allocateDirect(32 * 8 * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        private java.nio.IntBuffer beardInts = this.beardBuf.asIntBuffer();
+        private MemorySegment beardSeg = MemorySegment.ofBuffer(this.beardBuf);
 
         void ensureHaloBytes(final int needed) {
             if (this.haloBuf.capacity() < needed) {
                 this.haloBuf = ByteBuffer.allocateDirect(needed).order(ByteOrder.LITTLE_ENDIAN);
                 this.haloSeg = MemorySegment.ofBuffer(this.haloBuf);
+            }
+        }
+
+        void ensureBeardItems(final int count) {
+            final int needed = count * 8 * Integer.BYTES;
+            if (this.beardBuf.capacity() < needed) {
+                this.beardBuf = ByteBuffer.allocateDirect(needed).order(ByteOrder.LITTLE_ENDIAN);
+                this.beardInts = this.beardBuf.asIntBuffer();
+                this.beardSeg = MemorySegment.ofBuffer(this.beardBuf);
             }
         }
     }
@@ -177,6 +189,8 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Float> prelimCornerCache = new ConcurrentHashMap<>(4096);
     private final Set<ChunkAccess> surfaceAppliedChunks =
+        Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    private final Set<ChunkAccess> zeroMotionDiffSurfaceChunks =
         Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
     private final AtomicBoolean closed = new AtomicBoolean();
     private final LongAdder nativeBiomeChunks = new LongAdder();
@@ -389,20 +403,43 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                 ? MemorySegment.ofBuffer(wb.heightmapsDirectBuffer())
                 : null;
 
-            final boolean terrainOk = compiled.vanillaDimId() >= 0
-                ? NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
-                    compiled.vanillaDimId(),
-                    minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
-                    surfProg.defaultFluidIsAir() ? 1 : 0,
-                    voxelsSeg,
-                    compiled.terrainPAdj(),
-                    compiled.terrainOrigins()
-                )
-                : compiled.terrainU8Lib().tryInvokeTerrainU8Chunk(
-                    minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
-                    surfProg.defaultFluidIsAir() ? 1 : 0,
-                    voxelsSeg
-                );
+            final int beardCount = packBeardifierItems(task.beardifier(), scratch);
+            final boolean terrainOk;
+            if (beardCount > 0) {
+                terrainOk = compiled.vanillaDimId() >= 0
+                    ? NativeCpuWorldgenBridge.invokeVanillaTerrainU8ChunkBeard(
+                        compiled.vanillaDimId(),
+                        minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
+                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        voxelsSeg,
+                        scratch.beardSeg,
+                        beardCount,
+                        compiled.terrainPAdj(),
+                        compiled.terrainOrigins()
+                    )
+                    : compiled.terrainU8Lib().tryInvokeTerrainU8ChunkBeard(
+                        minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
+                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        voxelsSeg,
+                        scratch.beardSeg,
+                        beardCount
+                    );
+            } else {
+                terrainOk = compiled.vanillaDimId() >= 0
+                    ? NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
+                        compiled.vanillaDimId(),
+                        minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
+                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        voxelsSeg,
+                        compiled.terrainPAdj(),
+                        compiled.terrainOrigins()
+                    )
+                    : compiled.terrainU8Lib().tryInvokeTerrainU8Chunk(
+                        minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
+                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        voxelsSeg
+                    );
+            }
             if (!terrainOk) {
                 this.fallbackChunks.increment();
                 return false;
@@ -449,11 +486,14 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
             final boolean surfaceComplete = (scratch.chunkFlagBuf.get(0) & 3) == 0;
             wb.setGpuHeightmapsValid(surfProg.hasHeightmaps());
             final int bottomSectionIndex = chunk.getSectionIndex(minY);
-            CompactVanillaSurfaceWritebackApplier.applyToChunk(
+            final boolean chunkHasMotionDiff = CompactVanillaSurfaceWritebackApplier.applyToChunkReturningMotionDiff(
                 chunk, wb, 0, bottomSectionIndex, sectionCount, surfProg.blockPalette(), false
             );
             if (surfaceComplete) {
                 markSurfaceApplied(chunk);
+                if (!chunkHasMotionDiff) {
+                    this.zeroMotionDiffSurfaceChunks.add(chunk);
+                }
                 this.nativeSurfaceChunks.increment();
             }
             this.nativeTerrainChunks.increment();
@@ -843,9 +883,6 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
     }
 
     private static boolean isEligibleForTerrain(final TerrainTask task) {
-        if (task.beardifier() != null && task.beardifier() != Beardifier.EMPTY) {
-            return false;
-        }
         if (!task.blender().isEmpty()) {
             return false;
         }
@@ -854,6 +891,91 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
             return false;
         }
         return volume.stepBlockX() == 1 && volume.stepBlockY() == 1 && volume.stepBlockZ() == 1;
+    }
+
+    /**
+     * Fast-copies {@code WORLD_SURFACE}, {@code OCEAN_FLOOR}, {@code MOTION_BLOCKING}, and
+     * {@code MOTION_BLOCKING_NO_LEAVES} from already-maintained {@code *_WG} heightmaps after CPU
+     * carvers finish when neither surface rules nor carvers emitted motion-blocking-divergent blocks.
+     */
+    public boolean tryPrimePostCarverHeightmaps(final ChunkAccess chunk, final boolean carvedMotionDiff) {
+        if (chunk == null || !this.zeroMotionDiffSurfaceChunks.remove(chunk)) {
+            return false;
+        }
+        if (carvedMotionDiff) {
+            return false;
+        }
+        if (chunk instanceof net.minecraft.world.level.chunk.ProtoChunk pc && pc.getBelowZeroRetrogen() != null) {
+            return false;
+        }
+        if (!chunk.hasPrimedHeightmap(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG)
+            || !chunk.hasPrimedHeightmap(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG)) {
+            return false;
+        }
+        final net.minecraft.world.level.levelgen.Heightmap wsWg =
+            chunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG);
+        final net.minecraft.world.level.levelgen.Heightmap ofWg =
+            chunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG);
+        chunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE).goldleaf$copyFrom(wsWg);
+        chunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR).goldleaf$copyFrom(ofWg);
+        chunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING).goldleaf$copyFrom(wsWg);
+        chunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).goldleaf$copyFrom(wsWg);
+        return true;
+    }
+
+    private static int packBeardifierItems(final @Nullable Beardifier beardifier, final SurfaceScratch scratch) {
+        if (beardifier == null || beardifier == Beardifier.EMPTY) {
+            return 0;
+        }
+        final Beardifier.Rigid[] rigids = beardifier.goldleaf$piecesArray();
+        final net.minecraft.world.level.levelgen.structure.pools.JigsawJunction[] junctions =
+            beardifier.goldleaf$junctionsArray();
+        final int rLen = rigids != null ? rigids.length : 0;
+        final int jLen = junctions != null ? junctions.length : 0;
+        if (rLen == 0 && jLen == 0) {
+            return 0;
+        }
+        scratch.ensureBeardItems(rLen + jLen);
+        final java.nio.IntBuffer out = scratch.beardInts;
+        int count = 0;
+        for (int i = 0; i < rLen; i++) {
+            final Beardifier.Rigid r = rigids[i];
+            final int mode = switch (r.terrainAdjustment()) {
+                case BURY -> 1;
+                case BEARD_THIN -> 2;
+                case BEARD_BOX -> 3;
+                case ENCAPSULATE -> 4;
+                case NONE -> 0;
+            };
+            if (mode == 0) {
+                continue;
+            }
+            final net.minecraft.world.level.levelgen.structure.BoundingBox bb = r.box();
+            final int base = count << 3;
+            out.put(base, bb.minX());
+            out.put(base + 1, bb.minY());
+            out.put(base + 2, bb.minZ());
+            out.put(base + 3, bb.maxX());
+            out.put(base + 4, bb.maxY());
+            out.put(base + 5, bb.maxZ());
+            out.put(base + 6, bb.minY() + r.groundLevelDelta());
+            out.put(base + 7, mode);
+            count++;
+        }
+        for (int i = 0; i < jLen; i++) {
+            final net.minecraft.world.level.levelgen.structure.pools.JigsawJunction j = junctions[i];
+            final int base = count << 3;
+            out.put(base, j.getSourceX());
+            out.put(base + 1, j.getSourceGroundY());
+            out.put(base + 2, j.getSourceZ());
+            out.put(base + 3, 0);
+            out.put(base + 4, 0);
+            out.put(base + 5, 0);
+            out.put(base + 6, 0);
+            out.put(base + 7, 5);
+            count++;
+        }
+        return count;
     }
 
     private static boolean isAotCompileEnabled() {
@@ -918,6 +1040,7 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         this.terrainSurfaceKernels.clear();
         this.prelimCornerCache.clear();
         this.surfaceAppliedChunks.clear();
+        this.zeroMotionDiffSurfaceChunks.clear();
         THREAD_BIOME_SCRATCH.remove();
         THREAD_SURFACE_SCRATCH.remove();
         this.aotCompiler.close();

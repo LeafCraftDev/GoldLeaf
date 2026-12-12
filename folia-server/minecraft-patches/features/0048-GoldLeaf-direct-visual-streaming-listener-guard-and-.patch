@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:48:02 -0600
+Subject: [PATCH] GoldLeaf: direct visual streaming listener guard and tenured
+ ghost-view eviction
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 8942461eed7a8f439aa015b4270e29130d5260ba..f79f33450a71613e71a7ba7123662465227a2a6c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -497,6 +497,12 @@ public final class RegionizedPlayerChunkLoader {
+             new it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue();
+         private long paper$directStreamSessionGen = 1L;
+ 
++        private boolean isDirectVisualStreamingAllowedForWorld() {
++            return ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.isDirectStreamingEnabled()
++                && this.world.chunkPacketBlockController == io.papermc.paper.antixray.ChunkPacketBlockController.NO_OPERATION_INSTANCE
++                && io.papermc.paper.event.packet.PlayerChunkLoadEvent.getHandlerList().getRegisteredListeners().length == 0;
++        }
++
+         private void paper$onDirectVisualStreamSent(final long chunkKey, final long lcaDigest, final long sessionGen) {
+             if (this.removed || sessionGen != this.paper$directStreamSessionGen) {
+                 return;
+@@ -933,8 +939,7 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private boolean areNeighboursGeneratedForSend(final int chunkX, final int chunkZ, final int radius) {
+-            final boolean directActive = ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.isDirectStreamingEnabled()
+-                && !(this.world.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
++            final boolean directActive = this.isDirectVisualStreamingAllowedForWorld();
+             for (int dz = -radius; dz <= radius; ++dz) {
+                 for (int dx = -radius; dx <= radius; ++dx) {
+                     if ((dx | dz) == 0) {
+@@ -1084,8 +1089,7 @@ public final class RegionizedPlayerChunkLoader {
+             // Drain pending zero-hydration outer visual-horizon .lca -> wire stream queue (goldleaf-ADR-040)
+             if (!this.paper$directVisualStreamQueue.isEmpty()) {
+                 final long directSessionGen = this.paper$directStreamSessionGen;
+-                final boolean directEnabled = ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.isDirectStreamingEnabled()
+-                    && !(this.world.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
++                final boolean directEnabled = this.isDirectVisualStreamingAllowedForWorld();
+                 while (!this.paper$directVisualStreamQueue.isEmpty()) {
+                     final long chunkKey = this.paper$directVisualStreamQueue.firstLong();
+                     if (this.chunkTicketStage.get(chunkKey) != CHUNK_TICKET_STAGE_NONE) {
+@@ -1602,23 +1606,14 @@ public final class RegionizedPlayerChunkLoader {
+             final double dynamicDirZ = (dynamicSimShrunk || ghostViewEnabled) ? this.headingSnapshot.dirZ() : 0.0D;
+             final boolean dynamicMovingFast = (dynamicSimShrunk || ghostViewEnabled)
+                 && this.player.getDeltaMovement().horizontalDistanceSqr() >= 0.04D;
+-            final double ghostHeapRatio;
+-            if (ghostViewEnabled) {
+-                final Runtime ghostRuntime = Runtime.getRuntime();
+-                final long ghostMaxMem = ghostRuntime.maxMemory();
+-                ghostHeapRatio = ghostMaxMem > 0L
+-                    ? Math.max(0.0D, Math.min(1.0D, (double) (ghostRuntime.totalMemory() - ghostRuntime.freeMemory()) / (double) ghostMaxMem))
+-                    : 0.0D;
+-            } else {
+-                ghostHeapRatio = 0.0D;
+-            }
++            final double ghostHeapRatio = ghostViewEnabled
++                ? dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure.currentTenuredHeapOccupancy()
++                : 0.0D;
+             int ghostEvictionsThisTick = 0;
+             final ChunkHolderManager chunkHolderManager = ghostViewEnabled
+                 ? ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                 : null;
+-            final boolean directVisualStreamEnabled =
+-                ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.isDirectStreamingEnabled()
+-                    && !(this.world.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
++            final boolean directVisualStreamEnabled = this.isDirectVisualStreamingAllowedForWorld();
+             final int directStreamRecallMargin = Math.max(1, ghostViewRingConfigFromGoldLeaf().evictMarginBeyondSim());
+             final long directSessionGen = this.paper$directStreamSessionGen;
+             // the iteration order is by increasing manhattan distance - so, we do NOT need to
+@@ -1653,6 +1648,29 @@ public final class RegionizedPlayerChunkLoader {
+                         if (directVisualStreamEnabled
+                             && squareDistance > tickViewDistance + directStreamRecallMargin
+                             && ((ChunkSystemLevel) this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ) == null) {
++                            if (this.preservedClientChunks != null && this.preservedClientChunks.remove(chunk)) {
++                                if (this.preservedClientChunks.isEmpty()) {
++                                    this.preservedClientChunks = null;
++                                }
++                                if (sendChunk) {
++                                    this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_GHOST);
++                                    this.goldleaf$ghostViewRingTracker.markGhosted(
++                                        chunk,
++                                        dev.leafcraft.goldleaf.storage.GhostViewRingTracker.normalizeDigest(
++                                            0x5052_4553_4552_5645L ^ chunk
++                                        )
++                                    );
++                                    break;
++                                } else if (!this.player.silentHaloChunkTransfer) {
++                                    dev.leafcraft.goldleaf.network.QuicksilverChunkRefSender.global().onPlayerDropChunk(
++                                        this.player.getUUID(),
++                                        this.world.dimension().identifier().toString(),
++                                        chunkX,
++                                        chunkZ
++                                    );
++                                    this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
++                                }
++                            }
+                             final ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.Presence presence =
+                                 ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.queryPresenceNonBlocking(this.world, chunkX, chunkZ);
+                             if (presence != ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.Presence.ABSENT) {
+@@ -1713,9 +1731,9 @@ public final class RegionizedPlayerChunkLoader {
+                         } else if (ghostViewEnabled && sendChunk && sentChunk && chunkHolderManager != null) {
+                             final LevelChunk loadedChunk = ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
+                             if (loadedChunk != null) {
+-                                final boolean hasNonPlayer = chunkHolderManager.hasNonPlayerTickets(chunkX, chunkZ, PLAYER_TICKET);
++                                final boolean hasOtherTickets = chunkHolderManager.hasOtherChunkTickets(chunkX, chunkZ, PLAYER_TICKET, this.idBoxed);
+                                 if (this.goldleaf$ghostViewRingTracker.shouldEvictToGhost(
+-                                    dx, dz, tickViewDistance, ghostHeapRatio, hasNonPlayer, loadedChunk.isUnsaved(), ghostEvictionsThisTick
++                                    dx, dz, tickViewDistance, ghostHeapRatio, hasOtherTickets, loadedChunk.isUnsaved(), ghostEvictionsThisTick
+                                 )) {
+                                     final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
+                                     if (holder != null && holder.vanillaChunkHolder != null) {
+@@ -1751,7 +1769,9 @@ public final class RegionizedPlayerChunkLoader {
+                                 );
+                                 this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
+                             }
+-                        } else if ((!ghostViewEnabled && !directVisualStreamEnabled) || this.goldleaf$ghostViewRingTracker.shouldRecallFromGhost(
++                        } else if ((!ghostViewEnabled && !directVisualStreamEnabled)
++                            || this.goldleaf$ghostViewRingTracker.isInvalidated(chunk)
++                            || this.goldleaf$ghostViewRingTracker.shouldRecallFromGhost(
+                             dx, dz, tickViewDistance, dynamicDirX, dynamicDirZ, dynamicMovingFast
+                         )) {
+                             final long recalledDigest = this.goldleaf$ghostViewRingTracker.pollRecallDigest(chunk);
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 4ad79f3fd15ae4d47cbd8f0f7056bb978c8ddc92..3645b1d72280e550ef304ee101feb1e048ff981b 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -572,6 +572,36 @@ public final class ChunkHolderManager {
+             this.ticketLockArea.unlock(lock);
+         }
+     }
++
++    public boolean hasOtherChunkTickets(
++        final int chunkX,
++        final int chunkZ,
++        final TicketType playerTicketType,
++        final Object selfPlayerTicketId
++    ) {
++        final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
++        if (!this.tickets.containsKey(key)) {
++            return false;
++        }
++        final ReentrantAreaLock.Node lock = this.ticketLockArea.lock(chunkX, chunkZ);
++        try {
++            final TicketSet chunkTickets = this.tickets.get(key);
++            if (chunkTickets == null || chunkTickets.isEmpty()) {
++                return false;
++            }
++            for (final Ticket ticket : chunkTickets) {
++                if (ticket.getType() != playerTicketType) {
++                    return true;
++                }
++                if (!java.util.Objects.equals(selfPlayerTicketId, ticket.getIdentifier())) {
++                    return true;
++                }
++            }
++            return false;
++        } finally {
++            this.ticketLockArea.unlock(lock);
++        }
++    }
+     // GoldLeaf end - Tier-2 Ghost View-Ring external ticket guard (goldleaf-ADR-038, S-002)
+ 
+     public List<Ticket> getTicketsAt(final int chunkX, final int chunkZ) {

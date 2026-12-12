@@ -84,8 +84,85 @@ public final class GoldLeafWorkloadArbiter {
         boolean entityK4FarmExempt,
         int entityK4MaxHorizon,
         int entityK4StuckCooldownTicks,
-        String entityK4WeightsPath
+        String entityK4WeightsPath,
+        String entityK4Backend
     ) {
+        public ArbiterPolicy(
+            final boolean enabled,
+            final long worldgenQuietWindowNanos,
+            final int steadyStateMaxVramSharePct,
+            final long maxTotalVramBytes,
+            final long p2MaxDispatchNanos,
+            final int maxConcurrentP2Dispatches,
+            final int pacerMaxLendPct,
+            final boolean autosaveLcaPackEnabled,
+            final int autosaveLcaPackMinSections,
+            final boolean antiXrayEnabled,
+            final int antiXrayMinSections,
+            final boolean dynamicLightEnabled,
+            final int dynamicLightMinChunks,
+            final boolean massExplosionEnabled,
+            final int massExplosionMinBatch,
+            final boolean trackerBroadphaseEnabled,
+            final int trackerBroadphaseMinPairs,
+            final boolean entitySlabOffloadEnabled,
+            final int entitySlabMinEntities,
+            final int entitySlabMaxCapacity,
+            final String entitySlabBackend,
+            final boolean entityOverflowDabEnabled,
+            final double entityOverflowEnterMspt,
+            final double entityOverflowExitMspt,
+            final double entityOverflowEmergencyMspt,
+            final int entityOverflowStartDistance,
+            final int entityOverflowMaxTickInterval,
+            final boolean entityK4PathEnabled,
+            final String entityK4Mode,
+            final double entityK4EnterMspt,
+            final double entityK4ExitMspt,
+            final boolean entityK4FarmExempt,
+            final int entityK4MaxHorizon,
+            final int entityK4StuckCooldownTicks,
+            final String entityK4WeightsPath
+        ) {
+            this(
+                enabled,
+                worldgenQuietWindowNanos,
+                steadyStateMaxVramSharePct,
+                maxTotalVramBytes,
+                p2MaxDispatchNanos,
+                maxConcurrentP2Dispatches,
+                pacerMaxLendPct,
+                autosaveLcaPackEnabled,
+                autosaveLcaPackMinSections,
+                antiXrayEnabled,
+                antiXrayMinSections,
+                dynamicLightEnabled,
+                dynamicLightMinChunks,
+                massExplosionEnabled,
+                massExplosionMinBatch,
+                trackerBroadphaseEnabled,
+                trackerBroadphaseMinPairs,
+                entitySlabOffloadEnabled,
+                entitySlabMinEntities,
+                entitySlabMaxCapacity,
+                entitySlabBackend,
+                entityOverflowDabEnabled,
+                entityOverflowEnterMspt,
+                entityOverflowExitMspt,
+                entityOverflowEmergencyMspt,
+                entityOverflowStartDistance,
+                entityOverflowMaxTickInterval,
+                entityK4PathEnabled,
+                entityK4Mode,
+                entityK4EnterMspt,
+                entityK4ExitMspt,
+                entityK4FarmExempt,
+                entityK4MaxHorizon,
+                entityK4StuckCooldownTicks,
+                entityK4WeightsPath,
+                "auto"
+            );
+        }
         public ArbiterPolicy(
             final boolean enabled,
             final long worldgenQuietWindowNanos,
@@ -309,6 +386,20 @@ public final class GoldLeafWorkloadArbiter {
                 throw new IllegalArgumentException("entityK4StuckCooldownTicks must be in [10, 400]");
             }
             entityK4WeightsPath = entityK4WeightsPath == null ? "" : entityK4WeightsPath.trim();
+            entityK4Backend = entityK4Backend == null || entityK4Backend.isBlank()
+                ? "auto"
+                : entityK4Backend.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!"auto".equals(entityK4Backend)
+                && !"npu".equals(entityK4Backend)
+                && !"vnni".equals(entityK4Backend)
+                && !"cpu".equals(entityK4Backend)
+                && !"gpu".equals(entityK4Backend)
+                && !"vulkan".equals(entityK4Backend)
+                && !"java".equals(entityK4Backend)) {
+                throw new IllegalArgumentException(
+                    "entityK4Backend must be one of auto|npu|vnni|cpu|gpu|vulkan|java, got " + entityK4Backend
+                );
+            }
         }
 
         public long maxSteadyStateVramBytes() {
@@ -366,6 +457,18 @@ public final class GoldLeafWorkloadArbiter {
                 ? Math.max(0.5D, Math.min(clampedK4Enter - 0.5D, entAdv.fastPathExitMspt))
                 : Math.min(30.0D, clampedK4Enter - 0.5D);
 
+            final String normalizedK4Backend = entAdv.k4Backend != null
+                ? entAdv.k4Backend.trim().toLowerCase(java.util.Locale.ROOT)
+                : "auto";
+            final String safeK4Backend = ("npu".equals(normalizedK4Backend)
+                || "vnni".equals(normalizedK4Backend)
+                || "cpu".equals(normalizedK4Backend)
+                || "gpu".equals(normalizedK4Backend)
+                || "vulkan".equals(normalizedK4Backend)
+                || "java".equals(normalizedK4Backend))
+                ? normalizedK4Backend
+                : "auto";
+
             if (arb == null) {
                 return new ArbiterPolicy(
                     computeEnabled,
@@ -402,7 +505,8 @@ public final class GoldLeafWorkloadArbiter {
                     ent.protectMobFarms,
                     Math.max(1, Math.min(32, entAdv.fastPathMaxSteps)),
                     Math.max(10, Math.min(400, entAdv.fastPathRetryCooldownTicks)),
-                    entAdv.fastPathWeightsFile != null ? entAdv.fastPathWeightsFile : ""
+                    entAdv.fastPathWeightsFile != null ? entAdv.fastPathWeightsFile : "",
+                    safeK4Backend
                 );
             }
             return new ArbiterPolicy(
@@ -440,7 +544,8 @@ public final class GoldLeafWorkloadArbiter {
                 ent.protectMobFarms,
                 Math.max(1, Math.min(32, entAdv.fastPathMaxSteps)),
                 Math.max(10, Math.min(400, entAdv.fastPathRetryCooldownTicks)),
-                entAdv.fastPathWeightsFile != null ? entAdv.fastPathWeightsFile : ""
+                entAdv.fastPathWeightsFile != null ? entAdv.fastPathWeightsFile : "",
+                safeK4Backend
             );
         }
     }

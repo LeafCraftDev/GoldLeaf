@@ -331,6 +331,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final PlacementContext sharedHeightCtx = new PlacementContext(level, generator, Optional.empty());
 
         s.veinCount = 0;
+        s.resetRegionHeightmaps(regionChunks);
 
         for (int globalIdx = activeFeatureMask.nextSetBit(0);
              globalIdx >= 0;
@@ -567,7 +568,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final int sizeXZ = 2 * (ceilSpread + maxRadius);
         final int sizeY = 2 * (2 + maxRadius);
 
-        if (!passesHeightmapProbe(regionChunks, regionMinX, regionMinZ, ox, oz, xStart, yStart, zStart, sizeXZ)) {
+        if (!passesHeightmapProbe(regionChunks, regionMinX, regionMinZ, ox, oz, xStart, yStart, zStart, sizeXZ, s)) {
             return;
         }
 
@@ -602,6 +603,22 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         s.veinCount = v + 1;
     }
 
+    private static int getChunkMaxOceanFloorWg(final ChunkAccess[] regionChunks, final Scratch s, final int chunkIdx) {
+        int max = s.maxOceanFloorWg[chunkIdx];
+        if (max != Integer.MIN_VALUE) {
+            return max;
+        }
+        final Heightmap hm = s.oceanFloorMaps[chunkIdx];
+        if (hm != null) {
+            max = hm.goldleaf$getMaxHighestTaken();
+        } else {
+            final ChunkAccess c = regionChunks[chunkIdx];
+            max = c.getMaxY();
+        }
+        s.maxOceanFloorWg[chunkIdx] = max;
+        return max;
+    }
+
     private static boolean passesHeightmapProbe(
         final ChunkAccess[] regionChunks,
         final int regionMinX,
@@ -611,34 +628,55 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final int xStart,
         final int yStart,
         final int zStart,
-        final int sizeXZ
+        final int sizeXZ,
+        final Scratch s
     ) {
         // Center-first fast probe
         final int crx = ox - regionMinX;
         final int crz = oz - regionMinZ;
         if ((crx | crz) >= 0 && crx < 48 && crz < 48) {
-            final ChunkAccess c = regionChunks[(crz >> 4) * 3 + (crx >> 4)];
-            if (yStart <= c.getHeight(Heightmap.Types.OCEAN_FLOOR_WG, ox & 15, oz & 15)) {
+            final int cIdx = (crz >> 4) * 3 + (crx >> 4);
+            final Heightmap hm = s.oceanFloorMaps[cIdx];
+            final int h = hm != null
+                ? hm.getHighestTaken(ox & 15, oz & 15)
+                : regionChunks[cIdx].getHeight(Heightmap.Types.OCEAN_FLOOR_WG, ox & 15, oz & 15);
+            if (yStart <= h) {
                 return true;
             }
         }
-        final int xEnd = xStart + sizeXZ;
-        final int zEnd = zStart + sizeXZ;
-        for (int xp = xStart; xp <= xEnd; xp++) {
-            final int rx = xp - regionMinX;
-            if (rx < 0 || rx >= 48) {
-                continue;
-            }
-            final int cxIdx = rx >> 4;
-            final int lx = xp & 15;
-            for (int zp = zStart; zp <= zEnd; zp++) {
-                final int rz = zp - regionMinZ;
-                if (rz < 0 || rz >= 48) {
+        final int rxMin = Math.max(0, xStart - regionMinX);
+        final int rxMax = Math.min(47, xStart + sizeXZ - regionMinX);
+        final int rzMin = Math.max(0, zStart - regionMinZ);
+        final int rzMax = Math.min(47, zStart + sizeXZ - regionMinZ);
+        if (rxMin > rxMax || rzMin > rzMax) {
+            return false;
+        }
+        final int cxMin = rxMin >> 4;
+        final int cxMax = rxMax >> 4;
+        final int czMin = rzMin >> 4;
+        final int czMax = rzMax >> 4;
+        for (int czIdx = czMin; czIdx <= czMax; czIdx++) {
+            final int czBase = czIdx * 3;
+            final int lzStart = Math.max(0, rzMin - (czIdx << 4));
+            final int lzEnd = Math.min(15, rzMax - (czIdx << 4));
+            for (int cxIdx = cxMin; cxIdx <= cxMax; cxIdx++) {
+                final int chunkIdx = czBase + cxIdx;
+                if (yStart > getChunkMaxOceanFloorWg(regionChunks, s, chunkIdx)) {
                     continue;
                 }
-                final ChunkAccess c = regionChunks[(rz >> 4) * 3 + cxIdx];
-                if (yStart <= c.getHeight(Heightmap.Types.OCEAN_FLOOR_WG, lx, zp & 15)) {
-                    return true;
+                final Heightmap hm = s.oceanFloorMaps[chunkIdx];
+                final ChunkAccess c = regionChunks[chunkIdx];
+                final int lxStart = Math.max(0, rxMin - (cxIdx << 4));
+                final int lxEnd = Math.min(15, rxMax - (cxIdx << 4));
+                for (int lx = lxStart; lx <= lxEnd; lx++) {
+                    for (int lz = lzStart; lz <= lzEnd; lz++) {
+                        final int h = hm != null
+                            ? hm.getHighestTaken(lx, lz)
+                            : c.getHeight(Heightmap.Types.OCEAN_FLOOR_WG, lx, lz);
+                        if (yStart <= h) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -746,7 +784,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             LevelChunkSection cachedSection = null;
 
             final int end = base + count;
-            for (int i = base; i < end; i++) {
+            for (int i = base; i < end; ) {
                 final int packed = voxels[i];
                 final int rx = packed & 63;
                 final int rz = (packed >>> 6) & 63;
@@ -755,6 +793,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                 final int chunkIdx = (rz >> 4) * 3 + (rx >> 4);
                 final int secIdx = (wy >> 4) - minSectionY;
                 if (secIdx < 0 || secIdx >= sectionCount) {
+                    i++;
                     continue;
                 }
                 if (chunkIdx != cachedChunkIdx || secIdx != cachedSecIdx) {
@@ -763,20 +802,43 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                     cachedSection = regionChunks[chunkIdx].getSection(secIdx);
                 }
                 if (cachedSection == null || cachedSection.hasOnlyAir()) {
+                    i++;
                     continue;
+                }
+                if (targets.allTargetsSolidNonTicking) {
+                    final int secBaseY = (minSectionY + secIdx) << 4;
+                    if (secBaseY + 15 < 0 || secBaseY > 8) {
+                        final BlockState uniformState = cachedSection.paper$getUniformStateFast();
+                        if (uniformState != null && targets.resolveStateId(uniformState, secBaseY) < 0) {
+                            i = skipSectionRunFromArray(voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx);
+                            continue;
+                        }
+                        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
+                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap
+                            && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
+                            i = applyOffHeapSectionRunFromArray(
+                                voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secBaseY,
+                                requireBuried, regionChunks, sectionCount, cachedSection, offHeap, targets, s
+                            );
+                            continue;
+                        }
+                    }
                 }
                 final int lx = rx & 15;
                 final int ly = wy & 15;
                 final int lz = rz & 15;
                 final BlockState current = cachedSection.getBlockState(lx, ly, lz);
                 if (current.isAir()) {
+                    i++;
                     continue;
                 }
                 final BlockState replacement = targets.resolve(current, wy, regionMinX + rx, regionMinZ + rz, orePos);
                 if (replacement == null) {
+                    i++;
                     continue;
                 }
                 if (requireBuried && isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                    i++;
                     continue;
                 }
                 if (targets.allTargetsSolidNonTicking && (current == targets.stoneState || current == targets.deepslateState || isSolidNonTicking(current))) {
@@ -784,6 +846,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                 } else {
                     cachedSection.setBlockState(lx, ly, lz, replacement, false);
                 }
+                i++;
             }
         }
         this.profGpuApplyNanos.add(System.nanoTime() - tApply0);
@@ -847,6 +910,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final PlacementContext sharedHeightCtx = new PlacementContext(level, generator, Optional.empty());
 
         s.veinCount = 0;
+        s.resetRegionHeightmaps(regionChunks);
 
         for (int globalIdx = activeFeatureMask.nextSetBit(0);
              globalIdx >= 0;
@@ -975,7 +1039,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             int cachedSecIdx = -1;
             LevelChunkSection cachedSection = null;
             final int end = base + count;
-            for (int i = base; i < end; i++) {
+            for (int i = base; i < end; ) {
                 final int packed = voxelsBuf.get(i);
                 final int rx = packed & 63;
                 final int rz = (packed >>> 6) & 63;
@@ -984,6 +1048,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                 final int chunkIdx = (rz >> 4) * 3 + (rx >> 4);
                 final int secIdx = (wy >> 4) - minSectionY;
                 if (secIdx < 0 || secIdx >= sectionCount) {
+                    i++;
                     continue;
                 }
                 if (chunkIdx != cachedChunkIdx || secIdx != cachedSecIdx) {
@@ -992,20 +1057,43 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                     cachedSection = regionChunks[chunkIdx].getSection(secIdx);
                 }
                 if (cachedSection == null || cachedSection.hasOnlyAir()) {
+                    i++;
                     continue;
+                }
+                if (targets.allTargetsSolidNonTicking) {
+                    final int secBaseY = (minSectionY + secIdx) << 4;
+                    if (secBaseY + 15 < 0 || secBaseY > 8) {
+                        final BlockState uniformState = cachedSection.paper$getUniformStateFast();
+                        if (uniformState != null && targets.resolveStateId(uniformState, secBaseY) < 0) {
+                            i = skipSectionRunFromBuffer(voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx);
+                            continue;
+                        }
+                        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
+                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap
+                            && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
+                            i = applyOffHeapSectionRunFromBuffer(
+                                voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secBaseY,
+                                requireBuried, regionChunks, sectionCount, cachedSection, offHeap, targets, s
+                            );
+                            continue;
+                        }
+                    }
                 }
                 final int lx = rx & 15;
                 final int ly = wy & 15;
                 final int lz = rz & 15;
                 final BlockState current = cachedSection.getBlockState(lx, ly, lz);
                 if (current.isAir()) {
+                    i++;
                     continue;
                 }
                 final BlockState replacement = targets.resolve(current, wy, regionMinX + rx, regionMinZ + rz, orePos);
                 if (replacement == null) {
+                    i++;
                     continue;
                 }
                 if (requireBuried && isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                    i++;
                     continue;
                 }
                 if (targets.allTargetsSolidNonTicking && (current == targets.stoneState || current == targets.deepslateState || isSolidNonTicking(current))) {
@@ -1013,7 +1101,217 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                 } else {
                     cachedSection.setBlockState(lx, ly, lz, replacement, false);
                 }
+                i++;
             }
+        }
+    }
+
+    private static int skipSectionRunFromBuffer(
+        final IntBuffer voxelsBuf,
+        final int start,
+        final int end,
+        final int minBuildY,
+        final int minSectionY,
+        final int targetChunkIdx,
+        final int targetSecIdx
+    ) {
+        int i = start + 1;
+        while (i < end) {
+            final int packed = voxelsBuf.get(i);
+            final int rx = packed & 63;
+            final int rz = (packed >>> 6) & 63;
+            final int wy = minBuildY + ((packed >>> 12) & 511);
+            if (((rz >> 4) * 3 + (rx >> 4)) != targetChunkIdx || ((wy >> 4) - minSectionY) != targetSecIdx) {
+                break;
+            }
+            i++;
+        }
+        return i;
+    }
+
+    private static int skipSectionRunFromArray(
+        final int[] voxels,
+        final int start,
+        final int end,
+        final int minBuildY,
+        final int minSectionY,
+        final int targetChunkIdx,
+        final int targetSecIdx
+    ) {
+        int i = start + 1;
+        while (i < end) {
+            final int packed = voxels[i];
+            final int rx = packed & 63;
+            final int rz = (packed >>> 6) & 63;
+            final int wy = minBuildY + ((packed >>> 12) & 511);
+            if (((rz >> 4) * 3 + (rx >> 4)) != targetChunkIdx || ((wy >> 4) - minSectionY) != targetSecIdx) {
+                break;
+            }
+            i++;
+        }
+        return i;
+    }
+
+    private static int applyOffHeapSectionRunFromBuffer(
+        final IntBuffer voxelsBuf,
+        final int start,
+        final int end,
+        final int minBuildY,
+        final int minSectionY,
+        final int targetChunkIdx,
+        final int targetSecIdx,
+        final int secBaseY,
+        final boolean requireBuried,
+        final ChunkAccess[] regionChunks,
+        final int sectionCount,
+        final LevelChunkSection section,
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap,
+        final CompiledOreTargets targets,
+        final Scratch s
+    ) {
+        int[] pos12Buf = s.batchPos12;
+        int n = 0;
+        int i = start;
+        while (i < end) {
+            final int packed = voxelsBuf.get(i);
+            final int rx = packed & 63;
+            final int rz = (packed >>> 6) & 63;
+            final int wy = minBuildY + ((packed >>> 12) & 511);
+            if (((rz >> 4) * 3 + (rx >> 4)) != targetChunkIdx || ((wy >> 4) - minSectionY) != targetSecIdx) {
+                break;
+            }
+            final int lx = rx & 15;
+            final int ly = wy & 15;
+            final int lz = rz & 15;
+            if (requireBuried
+                && (lx == 0 || lx == 15 || ly == 0 || ly == 15 || lz == 0 || lz == 15)
+                && isAdjacentToAirFast(regionChunks, section, targetChunkIdx, targetSecIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                i++;
+                continue;
+            }
+            if (n == pos12Buf.length) {
+                pos12Buf = java.util.Arrays.copyOf(pos12Buf, pos12Buf.length << 1);
+                s.batchPos12 = pos12Buf;
+            }
+            pos12Buf[n++] = (ly << 8) | (lz << 4) | lx;
+            i++;
+        }
+        applyOffHeapSectionPos12Batch(pos12Buf, n, secBaseY, section, offHeap, targets, s);
+        return i;
+    }
+
+    private static int applyOffHeapSectionRunFromArray(
+        final int[] voxels,
+        final int start,
+        final int end,
+        final int minBuildY,
+        final int minSectionY,
+        final int targetChunkIdx,
+        final int targetSecIdx,
+        final int secBaseY,
+        final boolean requireBuried,
+        final ChunkAccess[] regionChunks,
+        final int sectionCount,
+        final LevelChunkSection section,
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap,
+        final CompiledOreTargets targets,
+        final Scratch s
+    ) {
+        int[] pos12Buf = s.batchPos12;
+        int n = 0;
+        int i = start;
+        while (i < end) {
+            final int packed = voxels[i];
+            final int rx = packed & 63;
+            final int rz = (packed >>> 6) & 63;
+            final int wy = minBuildY + ((packed >>> 12) & 511);
+            if (((rz >> 4) * 3 + (rx >> 4)) != targetChunkIdx || ((wy >> 4) - minSectionY) != targetSecIdx) {
+                break;
+            }
+            final int lx = rx & 15;
+            final int ly = wy & 15;
+            final int lz = rz & 15;
+            if (requireBuried
+                && (lx == 0 || lx == 15 || ly == 0 || ly == 15 || lz == 0 || lz == 15)
+                && isAdjacentToAirFast(regionChunks, section, targetChunkIdx, targetSecIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                i++;
+                continue;
+            }
+            if (n == pos12Buf.length) {
+                pos12Buf = java.util.Arrays.copyOf(pos12Buf, pos12Buf.length << 1);
+                s.batchPos12 = pos12Buf;
+            }
+            pos12Buf[n++] = (ly << 8) | (lz << 4) | lx;
+            i++;
+        }
+        applyOffHeapSectionPos12Batch(pos12Buf, n, secBaseY, section, offHeap, targets, s);
+        return i;
+    }
+
+    private static void applyOffHeapSectionPos12Batch(
+        final int[] pos12Buf,
+        final int count,
+        final int secBaseY,
+        final LevelChunkSection section,
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap,
+        final CompiledOreTargets targets,
+        final Scratch s
+    ) {
+        if (count <= 0) {
+            return;
+        }
+        final BlockState[] pal = offHeap.paletteRef();
+        final int palLen = pal.length;
+        int[] palReplIds = s.batchPalReplIds;
+        if (palReplIds.length < palLen) {
+            palReplIds = new int[Math.max(palLen, palReplIds.length << 1)];
+            s.batchPalReplIds = palReplIds;
+        }
+        boolean anyMatch = false;
+        boolean allSolidTargets = true;
+        for (int p = 0; p < palLen; p++) {
+            final BlockState st = pal[p];
+            if (st.isAir()) {
+                palReplIds[p] = -1;
+                continue;
+            }
+            final int replId = targets.resolveStateId(st, secBaseY);
+            palReplIds[p] = replId;
+            if (replId >= 0) {
+                anyMatch = true;
+                if (st != targets.stoneState && st != targets.deepslateState && !isSolidNonTicking(st)) {
+                    allSolidTargets = false;
+                }
+            }
+        }
+        if (!anyMatch && offHeap.dirtyCount() == 0) {
+            return;
+        }
+        if (!allSolidTargets) {
+            for (int k = 0; k < count; k++) {
+                final int pos12 = pos12Buf[k];
+                final int lx = pos12 & 15;
+                final int lz = (pos12 >>> 4) & 15;
+                final int ly = (pos12 >>> 8) & 15;
+                final BlockState cur = section.getBlockState(lx, ly, lz);
+                if (cur.isAir()) {
+                    continue;
+                }
+                final BlockState repl = targets.resolve(cur, secBaseY + ly, 0, 0, s.orePos);
+                if (repl != null) {
+                    section.setBlockState(lx, ly, lz, repl, false);
+                }
+            }
+            return;
+        }
+        final int mutated = offHeap.applyMappedOreBatch(
+            pos12Buf,
+            count,
+            palReplIds,
+            dirtyId -> targets.resolveSolidStateIdById(dirtyId, secBaseY)
+        );
+        if (mutated > 0) {
+            section.paper$markSolidNonTickingBatchModified();
         }
     }
 
@@ -1852,18 +2150,29 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final BlockState stoneState;
         final BlockState deepslateState;
         private final BlockReplacement[] targets;
+        private final BlockState[] targetStates;
+        private final int[] targetStateIds;
         private final @Nullable BlockState stoneNeg;
         private final @Nullable BlockState stoneMid;
         private final @Nullable BlockState stoneHigh;
         private final @Nullable BlockState deepNeg;
         private final @Nullable BlockState deepMid;
         private final @Nullable BlockState deepHigh;
+        private final int stoneNegId;
+        private final int stoneMidId;
+        private final int stoneHighId;
+        private final int deepNegId;
+        private final int deepMidId;
+        private final int deepHighId;
+        private final byte @Nullable [] fastByStateId;
         private final ConcurrentHashMap<BlockState, BlockState[]> otherCache = new ConcurrentHashMap<>(16);
         private static final BlockState[] NO_MATCH = new BlockState[3];
 
         private CompiledOreTargets(
             final boolean allTargetsSolidNonTicking,
             final BlockReplacement[] targets,
+            final BlockState[] targetStates,
+            final int[] targetStateIds,
             final BlockState stoneState,
             final BlockState deepslateState,
             final @Nullable BlockState stoneNeg,
@@ -1875,6 +2184,8 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         ) {
             this.allTargetsSolidNonTicking = allTargetsSolidNonTicking;
             this.targets = targets;
+            this.targetStates = targetStates;
+            this.targetStateIds = targetStateIds;
             this.stoneState = stoneState;
             this.deepslateState = deepslateState;
             this.stoneNeg = stoneNeg;
@@ -1883,16 +2194,28 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             this.deepNeg = deepNeg;
             this.deepMid = deepMid;
             this.deepHigh = deepHigh;
+            this.stoneNegId = stoneNeg != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(stoneNeg) : -1;
+            this.stoneMidId = stoneMid != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(stoneMid) : -1;
+            this.stoneHighId = stoneHigh != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(stoneHigh) : -1;
+            this.deepNegId = deepNeg != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(deepNeg) : -1;
+            this.deepMidId = deepMid != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(deepMid) : -1;
+            this.deepHighId = deepHigh != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(deepHigh) : -1;
+            final int regSize = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.size();
+            this.fastByStateId = (targets.length <= 3 && regSize > 0 && regSize <= 131_072) ? new byte[regSize] : null;
         }
 
         static CompiledOreTargets compile(final OreFeature ore) {
             final List<BlockReplacement> list = ore.targetStates();
             final BlockReplacement[] arr = list.toArray(new BlockReplacement[0]);
+            final BlockState[] states = new BlockState[arr.length];
+            final int[] ids = new int[arr.length];
             boolean allSolid = true;
-            for (final BlockReplacement br : arr) {
-                if (!isSolidNonTicking(br.state())) {
+            for (int i = 0; i < arr.length; i++) {
+                final BlockState st = arr[i].state();
+                states[i] = st;
+                ids[i] = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(st);
+                if (!isSolidNonTicking(st)) {
                     allSolid = false;
-                    break;
                 }
             }
             final BlockState stone = Blocks.STONE.defaultBlockState();
@@ -1900,6 +2223,8 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             return new CompiledOreTargets(
                 allSolid,
                 arr,
+                states,
+                ids,
                 stone,
                 deepslate,
                 evalSlow(arr, stone, SAMPLE_POS_NEG),
@@ -1911,7 +2236,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             );
         }
 
-        private static @Nullable BlockState evalSlow(
+        private static int evalSlowIndex(
             final BlockReplacement[] targets,
             final BlockState state,
             final BlockPos pos
@@ -1919,14 +2244,66 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             for (int i = 0; i < targets.length; i++) {
                 try {
                     if (targets[i].target().test(state, pos, null)) {
-                        return targets[i].state();
+                        return i;
                     }
                 } catch (final NullPointerException ex) {
                     LOGGER.warn("GoldLeaf ore target RuleTest required non-null RandomSource; disabling static cache for {}: {}", state, ex.getMessage());
-                    return null;
+                    return -1;
                 }
             }
-            return null;
+            return -1;
+        }
+
+        private static @Nullable BlockState evalSlow(
+            final BlockReplacement[] targets,
+            final BlockState state,
+            final BlockPos pos
+        ) {
+            final int idx = evalSlowIndex(targets, state, pos);
+            return idx >= 0 ? targets[idx].state() : null;
+        }
+
+        private int computeAndCachePacked(final BlockState state, final int stateId, final byte[] fast) {
+            final int i0 = evalSlowIndex(this.targets, state, SAMPLE_POS_NEG) + 1;
+            final int i1 = evalSlowIndex(this.targets, state, SAMPLE_POS_MID) + 1;
+            final int i2 = evalSlowIndex(this.targets, state, SAMPLE_POS_HIGH) + 1;
+            final int packed = 0x80 | (i0 & 3) | ((i1 & 3) << 2) | ((i2 & 3) << 4);
+            fast[stateId] = (byte) packed;
+            return packed;
+        }
+
+        int resolveStateId(final BlockState state, final int y) {
+            if (state == this.stoneState) {
+                return y < 0 ? this.stoneNegId : (y <= 8 ? this.stoneMidId : this.stoneHighId);
+            }
+            if (state == this.deepslateState) {
+                return y < 0 ? this.deepNegId : (y <= 8 ? this.deepMidId : this.deepHighId);
+            }
+            final byte[] fast = this.fastByStateId;
+            if (fast != null) {
+                final int id = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(state);
+                if (id >= 0 && id < fast.length) {
+                    int packed = fast[id] & 0xFF;
+                    if (packed == 0) {
+                        packed = computeAndCachePacked(state, id, fast);
+                    }
+                    final int idx = ((y < 0 ? packed : (y <= 8 ? (packed >>> 2) : (packed >>> 4))) & 3) - 1;
+                    return idx >= 0 ? this.targetStateIds[idx] : -1;
+                }
+            }
+            final BlockState repl = resolve(state, y, 0, 0, null);
+            return repl != null ? net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(repl) : -1;
+        }
+
+        int resolveSolidStateIdById(final int stateId, final int y) {
+            final BlockState state = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.byId(stateId);
+            if (state == null || state.isAir()) {
+                return -1;
+            }
+            if (state != this.stoneState && state != this.deepslateState && !isSolidNonTicking(state)) {
+                return -1;
+            }
+            return resolveStateId(state, y);
         }
 
         @Nullable BlockState resolve(
@@ -1934,13 +2311,25 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             final int y,
             final int wx,
             final int wz,
-            final BlockPos.MutableBlockPos scratchPos
+            final BlockPos.@Nullable MutableBlockPos scratchPos
         ) {
             if (state == this.stoneState) {
                 return y < 0 ? this.stoneNeg : (y <= 8 ? this.stoneMid : this.stoneHigh);
             }
             if (state == this.deepslateState) {
                 return y < 0 ? this.deepNeg : (y <= 8 ? this.deepMid : this.deepHigh);
+            }
+            final byte[] fast = this.fastByStateId;
+            if (fast != null) {
+                final int id = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(state);
+                if (id >= 0 && id < fast.length) {
+                    int packed = fast[id] & 0xFF;
+                    if (packed == 0) {
+                        packed = computeAndCachePacked(state, id, fast);
+                    }
+                    final int idx = ((y < 0 ? packed : (y <= 8 ? (packed >>> 2) : (packed >>> 4))) & 3) - 1;
+                    return idx >= 0 ? this.targetStates[idx] : null;
+                }
             }
             BlockState[] buckets = this.otherCache.get(state);
             if (buckets == null) {
@@ -2091,7 +2480,21 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
 
     private static final class Scratch {
         final ChunkAccess[] regionChunks = new ChunkAccess[9];
+        final Heightmap @Nullable [] oceanFloorMaps = new Heightmap[9];
+        final int[] maxOceanFloorWg = new int[9];
+        int[] batchPos12 = new int[256];
+        int[] batchPalReplIds = new int[64];
         final ArrayList<BlockPos> positions = new ArrayList<>(64);
+
+        void resetRegionHeightmaps(final ChunkAccess[] chunks) {
+            for (int i = 0; i < 9; i++) {
+                final ChunkAccess c = chunks[i];
+                this.oceanFloorMaps[i] = (c != null && c.hasPrimedHeightmap(Heightmap.Types.OCEAN_FLOOR_WG))
+                    ? c.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG)
+                    : null;
+                this.maxOceanFloorWg[i] = Integer.MIN_VALUE;
+            }
+        }
         final IntArrayList modifierIndices = new IntArrayList(64);
         final ArrayList<BlockPos> modifiedPositions = new ArrayList<>(64);
         final BlockPos.MutableBlockPos orePos = new BlockPos.MutableBlockPos();

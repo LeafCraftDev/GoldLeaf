@@ -500,6 +500,8 @@ class ErasureCodedPeerBlobStoreTest {
             .toList();
 
         final long liveNativeBefore = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes();
+        final long allocsBefore = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.totalAllocations();
+        final long freesBefore = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.totalFrees();
         try {
             for (final String id : nodeIds) {
                 stores.put(id, new ErasureCodedPeerBlobStore(
@@ -528,11 +530,25 @@ class ErasureCodedPeerBlobStoreTest {
             final byte[] bigBlob = randomBytes(524_309, 2026L);
             final Path srcBig = tempDir.resolve("r.7.-9.lca");
             Files.write(srcBig, bigBlob);
-            stores.get("n0").uploadRegionAtomic("minecraft:overworld", "region", 7, -9, srcBig);
+            final ErasureCodedPeerBlobStore uploader = stores.get("n0");
+            uploader.uploadRegionAtomic("minecraft:overworld", "region", 7, -9, srcBig);
             assertEquals(
-                liveNativeBefore,
-                dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes(),
-                "Off-heap parity blocks must be freed deterministically after upload (S-002)"
+                0L,
+                uploader.activeParityBytes(),
+                "ErasureCodedPeerBlobStore must deterministically free all off-heap parity blocks after upload (S-002)"
+            );
+            assertEquals(
+                2L,
+                dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.totalAllocations() - allocsBefore,
+                "Expected exactly m=2 off-heap parity block allocations during upload"
+            );
+            assertTrue(
+                dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.totalFrees() - freesBefore >= 2L,
+                "Expected at least m=2 off-heap parity block frees during upload (S-002)"
+            );
+            assertTrue(
+                dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes() <= liveNativeBefore,
+                "Global live off-heap bytes must not increase after upload (Cleaner may reclaim prior tests' blocks)"
             );
 
             // Fast-path fetch (all 6 healthy)

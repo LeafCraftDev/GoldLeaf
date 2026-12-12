@@ -2,6 +2,7 @@ package dev.leafcraft.goldleaf.compute;
 
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge;
+import dev.leafcraft.goldleaf.worldgen.GoldLeafVulkanBridge;
 import dev.leafcraft.goldleaf.worldgen.OpenClFailureCircuitBreaker;
 import java.io.IOException;
 import java.io.InputStream;
@@ -162,6 +163,123 @@ public final class K4PathMlpModel implements AutoCloseable {
     private static final Object GPU_KERNEL_LOCK = new Object();
     private static volatile boolean gpuKernelCompileAttempted = false;
 
+    private static final AtomicReference<GoldLeafVulkanBridge.@Nullable CompiledPipeline> SHARED_VULKAN_PIPELINE =
+        new AtomicReference<>();
+    private static final Object VULKAN_PIPELINE_LOCK = new Object();
+    private static volatile boolean vulkanPipelineCompileAttempted = false;
+
+    private static final String VULKAN_K4_GLSL_SRC = """
+        #version 450
+        #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+        layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+        layout(std430, set = 0, binding = 0) writeonly buffer OutBuf {
+            int out_ints[];
+        };
+        layout(std430, set = 0, binding = 1) readonly buffer InBuf {
+            int in_words[];
+        };
+        layout(std430, set = 0, binding = 2) buffer AuxBuf {
+            uint aux_unused[];
+        };
+        layout(push_constant) uniform PushConstants {
+            int pc[16];
+        };
+
+        int readI8(int byteOffset) {
+            int w = in_words[byteOffset >> 2];
+            int shift = (byteOffset & 3) << 3;
+            int b = (w >> shift) & 0xFF;
+            return (b >= 128) ? (b - 256) : b;
+        }
+
+        int readI32(int byteOffset) {
+            return in_words[byteOffset >> 2];
+        }
+
+        void main() {
+            int i = int(gl_GlobalInvocationID.x);
+            int n = pc[0];
+            if (i >= n) return;
+            int d_in = pc[1];
+            int h1 = pc[2];
+            int h2 = pc[3];
+            int d_out = pc[4];
+            int m1 = pc[5];
+            int sh1 = pc[6];
+            int m2 = pc[7];
+            int sh2 = pc[8];
+            int mode = pc[9];
+            int off_w1 = pc[10];
+            int off_b1 = pc[11];
+            int off_w2 = pc[12];
+            int off_b2 = pc[13];
+            int off_w3 = pc[14];
+            int off_b3 = pc[15];
+            int off_x = (off_b3 + d_out * 4 + 63) & (~63);
+
+            int a1[128];
+            int a2[128];
+            int logits[64];
+
+            int xi_base = off_x + i * d_in;
+            for (int o = 0; o < h1; o++) {
+                int acc = readI32(off_b1 + o * 4);
+                int wbase = off_w1 + o * d_in;
+                for (int k = 0; k < d_in; k++) {
+                    acc += readI8(xi_base + k) * readI8(wbase + k);
+                }
+                if (acc < 0) acc = 0;
+                int64_t sc = (int64_t(acc) * int64_t(m1)) >> uint(sh1);
+                a1[o] = (sc > 127L) ? 127 : int(sc);
+            }
+            for (int o = 0; o < h2; o++) {
+                int acc = readI32(off_b2 + o * 4);
+                int wbase = off_w2 + o * h1;
+                for (int k = 0; k < h1; k++) {
+                    acc += a1[k] * readI8(wbase + k);
+                }
+                if (acc < 0) acc = 0;
+                int64_t sc = (int64_t(acc) * int64_t(m2)) >> uint(sh2);
+                a2[o] = (sc > 127L) ? 127 : int(sc);
+            }
+            for (int o = 0; o < d_out; o++) {
+                int acc = readI32(off_b3 + o * 4);
+                int wbase = off_w3 + o * h2;
+                for (int k = 0; k < h2; k++) {
+                    acc += a2[k] * readI8(wbase + k);
+                }
+                logits[o] = acc;
+            }
+            if (mode == 0) {
+                int dst = i * d_out;
+                for (int o = 0; o < d_out; o++) {
+                    out_ints[dst + o] = logits[o];
+                }
+            } else {
+                int best_a = 0;
+                int second_a = 4;
+                int best_v = logits[0];
+                int second_v = (-2147483647 - 1);
+                for (int a = 1; a < 9; a++) {
+                    int v = logits[a];
+                    if (v > best_v) {
+                        second_v = best_v;
+                        second_a = best_a;
+                        best_v = v;
+                        best_a = a;
+                    } else if (v > second_v) {
+                        second_v = v;
+                        second_a = a;
+                    }
+                }
+                int jump_bit = (logits[9] > 0) ? 1 : 0;
+                int reach_bit = (logits[10] > 0) ? 1 : 0;
+                out_ints[i] = (best_a & 0xF) | (jump_bit << 4) | (reach_bit << 5) | ((second_a & 0xF) << 8);
+            }
+        }
+        """;
+
     private static final Object GLOBAL_MODEL_LOCK = new Object();
     private static volatile @Nullable K4PathMlpModel globalModel;
     private static volatile @Nullable String globalModelPathKey;
@@ -200,6 +318,10 @@ public final class K4PathMlpModel implements AutoCloseable {
     private final int offB3;
     private final int alignedWeightsBytes;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Object gpuStagingLock = new Object();
+    private @Nullable ByteBuffer gpuInStaging;
+    private @Nullable ByteBuffer gpuOutStaging;
+    private boolean gpuWeightsStaged;
 
     public record ReferenceSamples(int n, int dIn, int dOut, byte[] xIn, int[] refLogits) {
         @Override
@@ -331,6 +453,26 @@ public final class K4PathMlpModel implements AutoCloseable {
         return this.dOut;
     }
 
+    public int m1() {
+        return this.m1;
+    }
+
+    public int sh1() {
+        return this.sh1;
+    }
+
+    public int m2() {
+        return this.m2;
+    }
+
+    public int sh2() {
+        return this.sh2;
+    }
+
+    public int alignedWeightsBytes() {
+        return this.alignedWeightsBytes;
+    }
+
     public String sourceLabel() {
         return this.sourceLabel;
     }
@@ -342,6 +484,11 @@ public final class K4PathMlpModel implements AutoCloseable {
     @Override
     public void close() {
         if (this.closed.compareAndSet(false, true)) {
+            synchronized (this.gpuStagingLock) {
+                this.gpuInStaging = null;
+                this.gpuOutStaging = null;
+                this.gpuWeightsStaged = false;
+            }
             this.arena.close();
         }
     }
@@ -422,6 +569,11 @@ public final class K4PathMlpModel implements AutoCloseable {
             kern.close();
         }
         gpuKernelCompileAttempted = false;
+        final GoldLeafVulkanBridge.CompiledPipeline vkPipe = SHARED_VULKAN_PIPELINE.getAndSet(null);
+        if (vkPipe != null && !vkPipe.isClosed()) {
+            vkPipe.close();
+        }
+        vulkanPipelineCompileAttempted = false;
     }
 
     public static K4PathMlpModel loadBundled() throws IOException {
@@ -701,12 +853,6 @@ public final class K4PathMlpModel implements AutoCloseable {
         if (outInts.length < outCount) {
             return false;
         }
-        final ByteBuffer inBuf = ByteBuffer.allocateDirect(inBytes).order(ByteOrder.LITTLE_ENDIAN);
-        inBuf.put(this.packedWeightBlob, 0, this.alignedWeightsBytes);
-        inBuf.put(xIn, 0, n * this.dIn);
-        inBuf.flip();
-
-        final ByteBuffer outBuf = ByteBuffer.allocateDirect(outBytes).order(ByteOrder.LITTLE_ENDIAN);
         final int[] params = new int[] {
             n, this.dIn, this.h1, this.h2, this.dOut,
             this.m1, this.sh1, this.m2, this.sh2,
@@ -714,15 +860,144 @@ public final class K4PathMlpModel implements AutoCloseable {
             this.offW1, this.offB1, this.offW2, this.offB2, this.offW3, this.offB3,
             this.alignedWeightsBytes
         };
-        final int rc = kernel.dispatchComputeKernel(
-            inBuf, inBytes, null, outBuf, outBytes, params, n, 128, false, null
-        );
-        if (rc != OpenClFailureCircuitBreaker.CL_SUCCESS) {
-            LOGGER.warn("[GoldLeaf-K4] OpenCL K4 dispatch returned error {}", rc);
+        synchronized (this.gpuStagingLock) {
+            if (this.closed.get()) {
+                return false;
+            }
+            final ByteBuffer inBuf = prepareGpuInStagingLocked(inBytes, xIn, n);
+            final ByteBuffer outBuf = ensureGpuOutStagingLocked(outBytes);
+            final int rc = kernel.dispatchComputeKernel(
+                inBuf, inBytes, null, outBuf, outBytes, params, n, 128, false, null
+            );
+            if (rc != OpenClFailureCircuitBreaker.CL_SUCCESS) {
+                LOGGER.warn("[GoldLeaf-K4] OpenCL K4 dispatch returned error {}", rc);
+                return false;
+            }
+            outBuf.position(0);
+            outBuf.limit(outBytes);
+            outBuf.asIntBuffer().get(outInts, 0, outCount);
+            return true;
+        }
+    }
+
+    /**
+     * Evaluates a batch of {@code n} samples on the Vulkan Compute ({@code SPIR-V}) GPU via
+     * {@link GoldLeafVulkanBridge}, matching {@link #evalJava}, {@link #evalNativeC11}, and
+     * {@link #evalGpuOpenCl} bit-for-bit ({@code goldleaf-ADR-029} §3, {@code goldleaf-ADR-035} §2.4).
+     */
+    public boolean evalGpuVulkan(
+        final byte[] xIn,
+        final int n,
+        final boolean packedMode,
+        final int[] outInts
+    ) {
+        if (this.closed.get() || n <= 0) {
             return false;
         }
-        outBuf.asIntBuffer().get(outInts, 0, outCount);
-        return true;
+        final GoldLeafVulkanBridge.CompiledPipeline pipe = ensureVulkanPipeline();
+        if (pipe == null) {
+            return false;
+        }
+        final int inBytes = this.alignedWeightsBytes + n * this.dIn;
+        final int outCount = packedMode ? n : n * this.dOut;
+        final int outBytes = outCount * 4;
+        if (outInts.length < outCount) {
+            return false;
+        }
+        final int[] pc = new int[] {
+            n, this.dIn, this.h1, this.h2, this.dOut,
+            this.m1, this.sh1, this.m2, this.sh2,
+            packedMode ? 1 : 0,
+            this.offW1, this.offB1, this.offW2, this.offB2, this.offW3, this.offB3
+        };
+        final int groups = (n + 63) / 64;
+        synchronized (this.gpuStagingLock) {
+            if (this.closed.get()) {
+                return false;
+            }
+            final ByteBuffer inBuf = prepareGpuInStagingLocked(inBytes, xIn, n);
+            final ByteBuffer outBuf = ensureGpuOutStagingLocked(outBytes);
+            final int rc = pipe.dispatch(inBuf, inBytes, outBuf, outBytes, null, 0, pc, groups, 1, 1, null);
+            if (rc != 0) {
+                LOGGER.warn("[GoldLeaf-K4] Vulkan K4 dispatch returned error {}", rc);
+                return false;
+            }
+            outBuf.position(0);
+            outBuf.limit(outBytes);
+            outBuf.asIntBuffer().get(outInts, 0, outCount);
+            return true;
+        }
+    }
+
+    private ByteBuffer prepareGpuInStagingLocked(final int requiredBytes, final byte[] xIn, final int n) {
+        if (this.gpuInStaging == null || this.gpuInStaging.capacity() < requiredBytes) {
+            final int cap = Math.max(requiredBytes, this.alignedWeightsBytes + 256 * this.dIn);
+            this.gpuInStaging = ByteBuffer.allocateDirect(cap).order(ByteOrder.LITTLE_ENDIAN);
+            this.gpuWeightsStaged = false;
+        }
+        final ByteBuffer buf = this.gpuInStaging;
+        buf.clear();
+        if (!this.gpuWeightsStaged) {
+            buf.put(this.packedWeightBlob, 0, this.alignedWeightsBytes);
+            this.gpuWeightsStaged = true;
+        } else {
+            buf.position(this.alignedWeightsBytes);
+        }
+        buf.put(xIn, 0, n * this.dIn);
+        buf.flip();
+        return buf;
+    }
+
+    private ByteBuffer ensureGpuOutStagingLocked(final int requiredBytes) {
+        if (this.gpuOutStaging == null || this.gpuOutStaging.capacity() < requiredBytes) {
+            final int cap = Math.max(requiredBytes, 256 * this.dOut * 4);
+            this.gpuOutStaging = ByteBuffer.allocateDirect(cap).order(ByteOrder.LITTLE_ENDIAN);
+        }
+        this.gpuOutStaging.clear();
+        return this.gpuOutStaging;
+    }
+
+    private static GoldLeafVulkanBridge.@Nullable CompiledPipeline ensureVulkanPipeline() {
+        final GoldLeafVulkanBridge.CompiledPipeline existing = SHARED_VULKAN_PIPELINE.get();
+        if (existing != null && !existing.isClosed()) {
+            return existing;
+        }
+        if (vulkanPipelineCompileAttempted) {
+            return null;
+        }
+        // Never invoke glslc / vkCreateComputePipelines synchronously on a Folia region tick thread (S-005).
+        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+            synchronized (VULKAN_PIPELINE_LOCK) {
+                if (!vulkanPipelineCompileAttempted) {
+                    vulkanPipelineCompileAttempted = true;
+                    CompletableFuture.runAsync(K4PathMlpModel::compileVulkanPipelineSync);
+                }
+            }
+            return null;
+        }
+        synchronized (VULKAN_PIPELINE_LOCK) {
+            final GoldLeafVulkanBridge.CompiledPipeline again = SHARED_VULKAN_PIPELINE.get();
+            if (again != null && !again.isClosed()) {
+                return again;
+            }
+            if (vulkanPipelineCompileAttempted) {
+                return null;
+            }
+            vulkanPipelineCompileAttempted = true;
+            return compileVulkanPipelineSync();
+        }
+    }
+
+    private static GoldLeafVulkanBridge.@Nullable CompiledPipeline compileVulkanPipelineSync() {
+        if (GoldLeafVulkanBridge.initialize() <= 0) {
+            return null;
+        }
+        final GoldLeafVulkanBridge.CompiledPipeline compiled =
+            GoldLeafVulkanBridge.compileGlsl(0, VULKAN_K4_GLSL_SRC);
+        if (compiled != null) {
+            SHARED_VULKAN_PIPELINE.set(compiled);
+        }
+        return compiled;
     }
 
     private static GoldLeafOpenClBridge.@Nullable CompiledKernel ensureGpuKernel() {
@@ -731,6 +1006,16 @@ public final class K4PathMlpModel implements AutoCloseable {
             return existing;
         }
         if (gpuKernelCompileAttempted) {
+            return null;
+        }
+        // Never invoke OpenCL kernel compilation synchronously on a Folia region tick thread (S-005).
+        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+            synchronized (GPU_KERNEL_LOCK) {
+                if (!gpuKernelCompileAttempted) {
+                    gpuKernelCompileAttempted = true;
+                    CompletableFuture.runAsync(K4PathMlpModel::compileOpenClKernelSync);
+                }
+            }
             return null;
         }
         synchronized (GPU_KERNEL_LOCK) {
@@ -742,15 +1027,19 @@ public final class K4PathMlpModel implements AutoCloseable {
                 return null;
             }
             gpuKernelCompileAttempted = true;
-            if (GoldLeafOpenClBridge.initialize() <= 0) {
-                return null;
-            }
-            final GoldLeafOpenClBridge.CompiledKernel compiled =
-                GoldLeafOpenClBridge.compileFromSource(0, OPENCL_K4_KERNEL_SRC, OPENCL_K4_KERNEL_NAME, "", null);
-            if (compiled != null) {
-                SHARED_GPU_KERNEL.set(compiled);
-            }
-            return compiled;
+            return compileOpenClKernelSync();
         }
+    }
+
+    private static GoldLeafOpenClBridge.@Nullable CompiledKernel compileOpenClKernelSync() {
+        if (GoldLeafOpenClBridge.initialize() <= 0) {
+            return null;
+        }
+        final GoldLeafOpenClBridge.CompiledKernel compiled =
+            GoldLeafOpenClBridge.compileFromSource(0, OPENCL_K4_KERNEL_SRC, OPENCL_K4_KERNEL_NAME, "", null);
+        if (compiled != null) {
+            SHARED_GPU_KERNEL.set(compiled);
+        }
+        return compiled;
     }
 }

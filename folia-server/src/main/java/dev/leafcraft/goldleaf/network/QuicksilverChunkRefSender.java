@@ -367,6 +367,9 @@ public final class QuicksilverChunkRefSender {
         this.proxyKnownChunks.computeIfPresent(coordKey, (ignored, existing) ->
             existing.contentHash == expectedContentHash ? null : existing
         );
+        CompressedWireSliceCache.global().invalidate(
+            new CompressedWireSliceCache.SliceKey(worldId, chunkX, chunkZ, expectedContentHash)
+        );
     }
 
     // MinecraftServer.getServer() can be null in headless unit tests.

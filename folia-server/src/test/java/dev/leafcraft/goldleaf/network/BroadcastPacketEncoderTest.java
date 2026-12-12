@@ -163,4 +163,46 @@ class BroadcastPacketEncoderTest {
         invalidNeg.network.entityTrackerSharedBroadcastThreshold = -5;
         assertThrows(ConfigurateException.class, invalidNeg::validate);
     }
+
+    @Test
+    void broadcastGenericChecksInterceptorOncePerViewerAndMatchesHandlerNamesCaseInsensitively() {
+        final List<MockViewer> viewers = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            viewers.add(new MockViewer("v-" + i, i == 0 || i == 5, false));
+        }
+        final AtomicInteger guardCalls = new AtomicInteger();
+        final SharedBroadcastPacketEncoder.BroadcastResult result = SharedBroadcastPacketEncoder.broadcastGeneric(
+            viewers,
+            "SyncPacket",
+            4,
+            pkt -> true,
+            viewer -> {
+                guardCalls.incrementAndGet();
+                return viewer.hasInterceptor();
+            },
+            pkt -> SharedBroadcastPacketEncoder.allocateBuffer(PooledByteBufAllocator.DEFAULT, new byte[] {7, 8}),
+            (v, s) -> ReferenceCountUtil.safeRelease(s),
+            (v, p) -> {
+            }
+        );
+
+        assertTrue(result.usedSharedBuffer());
+        assertEquals(viewers.size(), guardCalls.get(),
+            "Interceptor guard must run at most once per viewer (single-pass mask)");
+        assertTrue(SharedBroadcastPacketEncoder.isInterceptorHandlerName("ProtocolLib_encoder"));
+        assertTrue(SharedBroadcastPacketEncoder.isInterceptorHandlerName("PE-decoder"));
+        assertTrue(SharedBroadcastPacketEncoder.isInterceptorHandlerName("ViaBackwards"));
+        assertFalse(SharedBroadcastPacketEncoder.isInterceptorHandlerName("encoder"));
+        assertFalse(SharedBroadcastPacketEncoder.isInterceptorHandlerName("packet_handler"));
+
+        final var syncPkt = new net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket(
+            42,
+            net.minecraft.world.entity.PositionPath.of(net.minecraft.world.phys.Vec3.ZERO),
+            0.0F,
+            0.0F,
+            true
+        );
+        assertTrue(SharedBroadcastPacketEncoder.isEligiblePacket(syncPkt),
+            "MC 26.3 ClientboundEntityPositionSyncPacket must be eligible for shared broadcast");
+    }
 }

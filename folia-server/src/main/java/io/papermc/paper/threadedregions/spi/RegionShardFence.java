@@ -10,6 +10,8 @@ import org.jspecify.annotations.Nullable;
  * <p>Allows multi-node region-sharding engines to prevent a local region from merging across a
  * section boundary leased to a remote shard, keeping the remote side as a read-only halo.
  * When no fence is registered, {@link #get()} returns {@code null} with zero allocation overhead.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-034, goldleaf-ADR-036
  */
 @FunctionalInterface
 public interface RegionShardFence {

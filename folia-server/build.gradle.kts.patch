@@ -79,7 +79,7 @@
 +    runtimeOnly("io.netty:netty-transport-native-io_uring:4.2.16.Final:linux-x86_64")
 +    runtimeOnly("io.netty:netty-transport-native-io_uring:4.2.16.Final:linux-aarch_64")
      implementation("org.apache.logging.log4j:log4j-iostreams:2.26.0")
-     implementation("org.ow2.asm:asm-commons:9.9.1")
+     implementation("org.ow2.asm:asm-commons:9.11.1")
      implementation("org.spongepowered:configurate-yaml:4.2.0")
 @@ -165,6 +_,16 @@
      // Spark
@@ -87,7 +87,7 @@
      implementation("me.lucko:spark-paper:1.10.191")
 +
 +    // GoldLeaf - native .lca LCA-ICD-3.0 region storage codec (ADR-005)
-+    implementation("io.github.leafcraftdev:anvil-api:1.0.2")
++    implementation("io.github.leafcraftdev:anvil-api:1.0.3")
 +
 +    // GoldLeaf - Tier-1 JVM bytecode-to-IR lifter and OpenCL emitter (ADR-004)
 +    implementation("io.github.leafcraftdev:bytecode-api:1.0.1")

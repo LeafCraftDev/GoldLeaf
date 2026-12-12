@@ -352,7 +352,7 @@ class ContextualRegionSplitTest {
     @Test
     void configValidationFailsClosedOnInvalidContextualSplitBounds() {
         final GoldLeafConfig cfg = new GoldLeafConfig();
-        assertFalse(cfg.threading.contextualRegionSplittingEnabled, "Contextual region splitting must default to opt-in false");
+        assertTrue(cfg.threading.contextualRegionSplittingEnabled, "Contextual region splitting defaults to true");
         assertEquals(35.0D, cfg.threading.contextualRegionSplitEnterMspt);
         assertEquals(20, cfg.threading.contextualRegionSplitCooldownSeconds);
 

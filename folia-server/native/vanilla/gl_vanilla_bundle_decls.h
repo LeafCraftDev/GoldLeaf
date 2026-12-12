@@ -13,6 +13,12 @@
                int32_t sea_level, int32_t deep_fluid_y, int32_t default_fluid_is_air, \
                uint8_t* out_voxels, const int32_t* gl_perlin_padj_all, const double* gl_perlin_origins)
 
+#define GL_DECL_TERRAIN_BEARD_FN(fn) \
+    int32_t fn(int32_t origin_bx, int32_t origin_by, int32_t origin_bz, int32_t section_count, \
+               int32_t sea_level, int32_t deep_fluid_y, int32_t default_fluid_is_air, \
+               uint8_t* out_voxels, const int32_t* beard_items8, int32_t beard_count, \
+               const int32_t* gl_perlin_padj_all, const double* gl_perlin_origins)
+
 #define GL_DECL_SURFACE_FN(fn) \
     int32_t fn(uint8_t* out_voxels, uint16_t* out_meta, uint8_t* out_chunk_flag, \
                int32_t origin_bx, int32_t origin_by, int32_t origin_bz, \
@@ -25,26 +31,60 @@
 
 GL_DECL_BIOME_FN(gl_v_ow_biome_rtree_chunk_scalar);
 GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_scalar);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_scalar);
 GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_scalar);
 
 GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_scalar);
 GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_scalar);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ne_terrain_u8_chunk_beard_scalar);
 GL_DECL_SURFACE_FN(gl_v_ne_apply_surface_chunk_scalar);
 
 GL_DECL_TERRAIN_FN(gl_v_en_terrain_u8_chunk_scalar);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_en_terrain_u8_chunk_beard_scalar);
 GL_DECL_SURFACE_FN(gl_v_en_apply_surface_chunk_scalar);
 
 #if defined(__x86_64__) || defined(_M_X64)
 GL_DECL_BIOME_FN(gl_v_ow_biome_rtree_chunk_avx2);
 GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_avx2);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_avx2);
 GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_avx2);
 
 GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_avx2);
 GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_avx2);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ne_terrain_u8_chunk_beard_avx2);
 GL_DECL_SURFACE_FN(gl_v_ne_apply_surface_chunk_avx2);
 
 GL_DECL_TERRAIN_FN(gl_v_en_terrain_u8_chunk_avx2);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_en_terrain_u8_chunk_beard_avx2);
 GL_DECL_SURFACE_FN(gl_v_en_apply_surface_chunk_avx2);
+
+GL_DECL_BIOME_FN(gl_v_ow_biome_rtree_chunk_avx512);
+GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_avx512);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_avx512);
+GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_avx512);
+
+GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_avx512);
+GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_avx512);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ne_terrain_u8_chunk_beard_avx512);
+GL_DECL_SURFACE_FN(gl_v_ne_apply_surface_chunk_avx512);
+
+GL_DECL_TERRAIN_FN(gl_v_en_terrain_u8_chunk_avx512);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_en_terrain_u8_chunk_beard_avx512);
+GL_DECL_SURFACE_FN(gl_v_en_apply_surface_chunk_avx512);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+GL_DECL_BIOME_FN(gl_v_ow_biome_rtree_chunk_neon);
+GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_neon);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_neon);
+GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_neon);
+
+GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_neon);
+GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_neon);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_ne_terrain_u8_chunk_beard_neon);
+GL_DECL_SURFACE_FN(gl_v_ne_apply_surface_chunk_neon);
+
+GL_DECL_TERRAIN_FN(gl_v_en_terrain_u8_chunk_neon);
+GL_DECL_TERRAIN_BEARD_FN(gl_v_en_terrain_u8_chunk_beard_neon);
+GL_DECL_SURFACE_FN(gl_v_en_apply_surface_chunk_neon);
 #endif
 
 #endif /* GOLDLEAF_VANILLA_BUNDLE_DECLS_H */

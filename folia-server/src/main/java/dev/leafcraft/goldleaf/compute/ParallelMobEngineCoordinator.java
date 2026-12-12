@@ -31,8 +31,12 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.TickRateManager;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.projectile.arrow.AbstractArrow;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -84,6 +88,10 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         NativeOffHeapAllocator.NativeBlock outMobsBlock;
         int mobCap;
 
+        NativeOffHeapAllocator.NativeBlock inKinBlock;
+        NativeOffHeapAllocator.NativeBlock outKinBlock;
+        int kinCap;
+
         NativeOffHeapAllocator.NativeBlock playersBlock;
         int playerCap;
 
@@ -101,6 +109,7 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         final Long2IntOpenHashMap fallbackSlotBySecPos = new Long2IntOpenHashMap(512);
 
         final ArrayList<Mob> eligibleMobs = new ArrayList<>(256);
+        final ArrayList<Entity> eligibleKinematics = new ArrayList<>(128);
         final ArrayList<GoldLeafOffHeapModeABlockSectionBacking> pinnedBackings = new ArrayList<>(128);
         final LongOpenHashSet seenSectionKeys = new LongOpenHashSet(512);
         final LongArrayList sectionCoords = new LongArrayList(512);
@@ -119,6 +128,13 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             );
             this.outMobsBlock = NativeOffHeapAllocator.allocateZeroed(
                 (long) this.mobCap * GoldLeafNativeBridge.GL_PARALLEL_MOB_OUT_BYTES, 64L, true
+            );
+            this.kinCap = INITIAL_MOB_CAP;
+            this.inKinBlock = NativeOffHeapAllocator.allocateZeroed(
+                (long) this.kinCap * GoldLeafNativeBridge.GL_PARALLEL_KINEMATIC_IN_BYTES, 64L, true
+            );
+            this.outKinBlock = NativeOffHeapAllocator.allocateZeroed(
+                (long) this.kinCap * GoldLeafNativeBridge.GL_PARALLEL_KINEMATIC_OUT_BYTES, 64L, true
             );
             this.playerCap = INITIAL_PLAYER_CAP;
             this.playersBlock = NativeOffHeapAllocator.allocateZeroed(
@@ -157,6 +173,25 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             );
             this.outMobsBlock = NativeOffHeapAllocator.allocateZeroed(
                 (long) next * GoldLeafNativeBridge.GL_PARALLEL_MOB_OUT_BYTES, 64L, true
+            );
+        }
+
+        void ensureKinematicCapacity(final int needed) {
+            if (needed <= this.kinCap) {
+                return;
+            }
+            int next = this.kinCap;
+            while (next < needed) {
+                next <<= 1;
+            }
+            this.inKinBlock.freeNow();
+            this.outKinBlock.freeNow();
+            this.kinCap = next;
+            this.inKinBlock = NativeOffHeapAllocator.allocateZeroed(
+                (long) next * GoldLeafNativeBridge.GL_PARALLEL_KINEMATIC_IN_BYTES, 64L, true
+            );
+            this.outKinBlock = NativeOffHeapAllocator.allocateZeroed(
+                (long) next * GoldLeafNativeBridge.GL_PARALLEL_KINEMATIC_OUT_BYTES, 64L, true
             );
         }
 
@@ -242,6 +277,8 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
                 this.closed = true;
                 this.inMobsBlock.freeNow();
                 this.outMobsBlock.freeNow();
+                this.inKinBlock.freeNow();
+                this.outKinBlock.freeNow();
                 this.playersBlock.freeNow();
                 this.sparseKeysBlock.freeNow();
                 this.sparseDescsBlock.freeNow();
@@ -277,7 +314,10 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
     private final AtomicLong totalPasses = new AtomicLong();
     private final AtomicLong totalCommitted = new AtomicLong();
     private final AtomicLong totalDeferred = new AtomicLong();
+    private final AtomicLong totalKinematicCommitted = new AtomicLong();
+    private final AtomicLong totalKinematicDeferred = new AtomicLong();
     private final AtomicLong totalLiveFlatReads = new AtomicLong();
+    private final AtomicLong totalLiveDeltaRoaringReads = new AtomicLong();
     private final AtomicLong totalUniformReads = new AtomicLong();
     private final AtomicLong totalFallbackTileReads = new AtomicLong();
     private final AtomicLong totalFailedClosed = new AtomicLong();
@@ -335,7 +375,11 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         this.enterMspt = enterMspt;
         this.exitMspt = exitMspt;
         this.minMobs = Math.max(16, minMobs);
-        this.maxWorkers = Math.max(1, Math.min(16, maxWorkers));
+        this.maxWorkers = Math.max(0, Math.min(32, maxWorkers));
+    }
+
+    private int effectiveMaxWorkers() {
+        return dev.leafcraft.goldleaf.threading.RegionReadOnlyFanOut.resolveEffectiveMaxWorkers(this.maxWorkers);
     }
 
     public boolean isEnabled() {
@@ -354,12 +398,44 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         return this.totalDeferred.get();
     }
 
+    public long totalKinematicCommitted() {
+        return this.totalKinematicCommitted.get();
+    }
+
+    public long totalKinematicDeferred() {
+        return this.totalKinematicDeferred.get();
+    }
+
     public long totalLiveFlatReads() {
         return this.totalLiveFlatReads.get();
     }
 
+    public long totalLiveDeltaRoaringReads() {
+        return this.totalLiveDeltaRoaringReads.get();
+    }
+
     public long totalFailedClosed() {
         return this.totalFailedClosed.get();
+    }
+
+    @Override
+    public int runParallelEntityPrePasses(final ServerLevel level, final RegionizedWorldData worldData) {
+        int total = 0;
+        final ParallelBrainSensorCoordinator sensors = ParallelBrainSensorCoordinator.global();
+        if (sensors.isEnabled()) {
+            total += sensors.runPrePass(level, worldData);
+        }
+        final ParallelPathfindingCoordinator pathfinding = ParallelPathfindingCoordinator.global();
+        if (pathfinding.isEnabled()) {
+            total += pathfinding.runPrePass(level, worldData);
+        }
+        return total;
+    }
+
+    @Override
+    public void clearParallelEntityPrePasses() {
+        ParallelBrainSensorCoordinator.global().clearTickPrecomputedSlots();
+        ParallelPathfindingCoordinator.global().clearTickPrecomputedSlots();
     }
 
     @Override
@@ -370,7 +446,8 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         if (this.hasMoveListenersSupplier.getAsBoolean()) {
             return 0;
         }
-        final int availIdle = this.idleTickThreadsSupplier.applyAsInt(this.maxWorkers);
+        final int effectiveMax = this.effectiveMaxWorkers();
+        final int availIdle = this.idleTickThreadsSupplier.applyAsInt(effectiveMax);
         final ThreadScratch ts = this.threadScratch.get();
         if (ts.closed) {
             return 0;
@@ -392,23 +469,29 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             ts.hysteresisActive = true;
         }
 
-        // Gather eligible !isFarmExempt ground mobs on owning TickThread
+        // Gather eligible !isFarmExempt ground mobs + kinematic items/XP orbs/in-ground arrows on owning TickThread
         final ArrayList<Mob> eligible = ts.eligibleMobs;
+        final ArrayList<Entity> kinematics = ts.eligibleKinematics;
         eligible.clear();
+        kinematics.clear();
         final TickRateManager tickRateManager = level.tickRateManager();
         worldData.forEachTickingEntity(entity -> {
-            if (entity instanceof Mob mob && ParallelMobEligibility.isEligible(mob, tickRateManager)) {
-                eligible.add(mob);
+            if (entity instanceof Mob mob) {
+                if (ParallelMobEligibility.isEligible(mob, tickRateManager)) {
+                    eligible.add(mob);
+                }
+            } else if (ParallelMobEligibility.isEligibleKinematic(entity, level, tickRateManager)) {
+                kinematics.add(entity);
             }
         });
-        final int nEligible = eligible.size();
-        if (nEligible < this.minMobs) {
+        if (eligible.size() + kinematics.size() < this.minMobs) {
             eligible.clear();
+            kinematics.clear();
             return 0;
         }
 
         final List<ServerPlayer> localPlayers = worldData.getLocalPlayers();
-        return this.executeBatchOnMobs(level, eligible, localPlayers, ts, availIdle);
+        return this.executeBatch(level, eligible, kinematics, localPlayers, ts, availIdle);
     }
 
     /**
@@ -423,17 +506,36 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         final @Nullable ThreadScratch scratchOverride,
         final int idleWorkers
     ) {
-        final int nEligible = eligibleMobs.size();
-        if (nEligible == 0 || !GoldLeafNativeBridge.isAvailable()) {
+        return this.executeBatch(level, eligibleMobs, List.of(), localPlayers, scratchOverride, idleWorkers);
+    }
+
+    int executeBatch(
+        final ServerLevel level,
+        final List<Mob> eligibleMobs,
+        final List<Entity> eligibleKinematics,
+        final List<ServerPlayer> localPlayers,
+        final @Nullable ThreadScratch scratchOverride,
+        final int idleWorkers
+    ) {
+        final int nEligible = eligibleMobs != null ? eligibleMobs.size() : 0;
+        final int nKin = eligibleKinematics != null ? eligibleKinematics.size() : 0;
+        if ((nEligible == 0 && nKin == 0) || !GoldLeafNativeBridge.isAvailable()) {
             return 0;
         }
         final ThreadScratch ts = scratchOverride != null ? scratchOverride : this.threadScratch.get();
         if (ts.closed) {
             return 0;
         }
-        ts.ensureMobCapacity(nEligible);
+        if (nEligible > 0) {
+            ts.ensureMobCapacity(nEligible);
+        }
+        if (nKin > 0) {
+            ts.ensureKinematicCapacity(nKin);
+        }
         final MemorySegment inSeg = ts.inMobsBlock.segment();
         final MemorySegment outSeg = ts.outMobsBlock.segment();
+        final MemorySegment inKinSeg = ts.inKinBlock.segment();
+        final MemorySegment outKinSeg = ts.outKinBlock.segment();
 
         // Pack players
         final int nPlayers = localPlayers != null ? localPlayers.size() : 0;
@@ -559,6 +661,80 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             }
         }
 
+        // Pack eligible kinematic entities (ItemEntity, ExperienceOrb, in-ground AbstractArrow) & collect sections
+        for (int i = 0; i < nKin; i++) {
+            final Entity entity = eligibleKinematics.get(i);
+            final double x = entity.getX();
+            final double y = entity.getY();
+            final double z = entity.getZ();
+            final Vec3 vel = entity.getDeltaMovement();
+            final int kind;
+            final float gravity;
+            final float airDrag;
+            int kFlags = entity.onGround() ? GoldLeafNativeBridge.GL_KIN_FLAG_ON_GROUND : 0;
+            if (entity instanceof ItemEntity item) {
+                kind = GoldLeafNativeBridge.GL_KIN_KIND_ITEM;
+                gravity = (float) item.getDefaultGravity();
+                airDrag = 0.98F;
+                if (item.onGround()
+                    && vel.horizontalDistanceSqr() <= 1.0E-5D
+                    && ((item.tickCount + item.getId()) % 4) != 0) {
+                    kFlags |= GoldLeafNativeBridge.GL_KIN_FLAG_STATIONARY_ITEM;
+                }
+            } else if (entity instanceof ExperienceOrb orb) {
+                kind = GoldLeafNativeBridge.GL_KIN_KIND_XP_ORB;
+                gravity = (float) orb.getDefaultGravity();
+                airDrag = orb.getAirDrag();
+            } else {
+                kind = GoldLeafNativeBridge.GL_KIN_KIND_ARROW_IN_GROUND;
+                gravity = 0.0F;
+                airDrag = 0.99F;
+            }
+            final long base = (long) i * GoldLeafNativeBridge.GL_PARALLEL_KINEMATIC_IN_BYTES;
+            inKinSeg.set(DOUBLE_LE, base, x);
+            inKinSeg.set(DOUBLE_LE, base + 8L, y);
+            inKinSeg.set(DOUBLE_LE, base + 16L, z);
+            inKinSeg.set(FLOAT_LE, base + 24L, (float) vel.x);
+            inKinSeg.set(FLOAT_LE, base + 28L, (float) vel.y);
+            inKinSeg.set(FLOAT_LE, base + 32L, (float) vel.z);
+            inKinSeg.set(FLOAT_LE, base + 36L, entity.getBbWidth());
+            inKinSeg.set(FLOAT_LE, base + 40L, entity.getBbHeight());
+            inKinSeg.set(FLOAT_LE, base + 44L, gravity);
+            inKinSeg.set(FLOAT_LE, base + 48L, airDrag);
+            inKinSeg.set(INT_LE, base + 52L, kind);
+            inKinSeg.set(INT_LE, base + 56L, kFlags);
+            inKinSeg.set(INT_LE, base + 60L, 0);
+
+            final int floorX = Mth.floor(x);
+            final int floorY = Mth.floor(y);
+            final int floorZ = Mth.floor(z);
+            final int secX = SectionPos.blockToSectionCoord(floorX);
+            final int secY = SectionPos.blockToSectionCoord(floorY);
+            final int secZ = SectionPos.blockToSectionCoord(floorZ);
+            final int localX = floorX & 15;
+            final int localY = floorY & 15;
+            final int localZ = floorZ & 15;
+            final int dyMin = (localY <= 1 && secY > minSecY) ? -1 : 0;
+            final int dyMax = (localY >= 14 && secY < maxSecY) ? 1 : 0;
+            final int dxMin = localX <= 1 ? -1 : 0;
+            final int dxMax = localX >= 14 ? 1 : 0;
+            final int dzMin = localZ <= 1 ? -1 : 0;
+            final int dzMax = localZ >= 14 ? 1 : 0;
+            for (int dy = dyMin; dy <= dyMax; dy++) {
+                final int sy = secY + dy;
+                for (int dz = dzMin; dz <= dzMax; dz++) {
+                    final int sz = secZ + dz;
+                    for (int dx = dxMin; dx <= dxMax; dx++) {
+                        final int sx = secX + dx;
+                        final long packedKey = GoldLeafNativeBridge.packSparseSectionKey(sx, sy, sz);
+                        if (ts.seenSectionKeys.add(packedKey)) {
+                            ts.sectionCoords.add(SectionPos.asLong(sx, sy, sz));
+                        }
+                    }
+                }
+            }
+        }
+
         // Build immutable GlSparseVoxelGrid with RAII ActiveSlab pins (DSN-1, S-002)
         final int nSections = ts.sectionCoords.size();
         int tableSize = 64;
@@ -586,6 +762,7 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         try {
             // Note: track fallback offsets as indices first in case nibbleFallbackBlock grows mid-build
             long liveFlatCnt = 0L;
+            long liveDeltaRoaringCnt = 0L;
             long uniformCnt = 0L;
             long fallbackCnt = 0L;
             for (int s = 0; s < nSections; s++) {
@@ -621,7 +798,13 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
                     ts.pinnedBackings.add(offHeap);
                     keysSeg.set(LONG_LE, (long) slot * 8L, key);
                     writeLiveFlatDesc(descsSeg, descOff, ts.liveViewTmp);
-                    liveFlatCnt++;
+                    if (ts.liveViewTmp.tileMode == SectionVoxelTileArena.TILE_MODE_LIVE_DELTA_ROARING) {
+                        liveDeltaRoaringCnt++;
+                    } else if (ts.liveViewTmp.tileMode == SectionVoxelTileArena.TILE_MODE_UNIFORM) {
+                        uniformCnt++;
+                    } else {
+                        liveFlatCnt++;
+                    }
                     continue;
                 }
                 final BlockState uniformState = chunk.paper$getUniformState(secIdx);
@@ -659,6 +842,7 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             }
 
             this.totalLiveFlatReads.addAndGet(liveFlatCnt);
+            this.totalLiveDeltaRoaringReads.addAndGet(liveDeltaRoaringCnt);
             this.totalUniformReads.addAndGet(uniformCnt);
             this.totalFallbackTileReads.addAndGet(fallbackCnt);
 
@@ -671,28 +855,54 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
 
             final MemorySegment playersArg = nPlayers > 0 ? ts.playersBlock.segment() : null;
             final AtomicInteger nativeErr = new AtomicInteger(0);
-            final boolean dispatched = this.dispatchSlices(
-                level,
-                nEligible,
-                idleWorkers,
-                (startIdx, endIdx) -> {
-                    final int rc = GoldLeafNativeBridge.parallelMobStepRange(
-                        inSeg,
-                        outSeg,
-                        startIdx,
-                        endIdx,
-                        playersArg,
-                        nPlayers,
-                        gridSeg,
-                        worldMinY,
-                        worldMaxY,
-                        daytimeSunFlag
-                    );
-                    if (rc != GoldLeafNativeBridge.GL_OK) {
-                        nativeErr.compareAndSet(0, rc);
+            boolean dispatched = true;
+            if (nEligible > 0) {
+                dispatched = this.dispatchSlices(
+                    level,
+                    nEligible,
+                    idleWorkers,
+                    (startIdx, endIdx) -> {
+                        final int rc = GoldLeafNativeBridge.parallelMobStepRange(
+                            inSeg,
+                            outSeg,
+                            startIdx,
+                            endIdx,
+                            playersArg,
+                            nPlayers,
+                            gridSeg,
+                            worldMinY,
+                            worldMaxY,
+                            daytimeSunFlag
+                        );
+                        if (rc != GoldLeafNativeBridge.GL_OK) {
+                            nativeErr.compareAndSet(0, rc);
+                        }
                     }
-                }
-            );
+                );
+            }
+            if (dispatched && nativeErr.get() == 0 && nKin > 0) {
+                dispatched = this.dispatchSlices(
+                    level,
+                    nKin,
+                    idleWorkers,
+                    (startIdx, endIdx) -> {
+                        final int rc = GoldLeafNativeBridge.parallelKinematicStepRange(
+                            inKinSeg,
+                            outKinSeg,
+                            startIdx,
+                            endIdx,
+                            playersArg,
+                            nPlayers,
+                            gridSeg,
+                            worldMinY,
+                            worldMaxY
+                        );
+                        if (rc != GoldLeafNativeBridge.GL_OK) {
+                            nativeErr.compareAndSet(0, rc);
+                        }
+                    }
+                );
+            }
             if (!dispatched || nativeErr.get() != 0) {
                 this.totalFailedClosed.incrementAndGet();
                 return 0;
@@ -757,10 +967,56 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             committed++;
         }
 
+        int kinCommitted = 0;
+        int kinDeferred = 0;
+        for (int i = 0; i < nKin; i++) {
+            final long base = (long) i * GoldLeafNativeBridge.GL_PARALLEL_KINEMATIC_OUT_BYTES;
+            final int status = outKinSeg.get(INT_LE, base + 36L);
+            if ((status & GoldLeafNativeBridge.GL_KIN_OUT_COMMIT_OK) == 0
+                || (status & GoldLeafNativeBridge.GL_KIN_OUT_DEFER_TO_SERIAL) != 0) {
+                kinDeferred++;
+                continue;
+            }
+            final Entity entity = eligibleKinematics.get(i);
+            if (entity instanceof AbstractArrow arrow) {
+                arrow.paper$commitInGroundTick();
+                arrow.paper$setParallelC11Ticked(true);
+                kinCommitted++;
+                continue;
+            }
+            final double outX = outKinSeg.get(DOUBLE_LE, base);
+            final double outY = outKinSeg.get(DOUBLE_LE, base + 8L);
+            final double outZ = outKinSeg.get(DOUBLE_LE, base + 16L);
+            final float outVx = outKinSeg.get(FLOAT_LE, base + 24L);
+            final float outVy = outKinSeg.get(FLOAT_LE, base + 28L);
+            final float outVz = outKinSeg.get(FLOAT_LE, base + 32L);
+            final boolean onGround = (status & GoldLeafNativeBridge.GL_KIN_OUT_ON_GROUND) != 0;
+            entity.setOldPosAndRot();
+            entity.setPosRaw(outX, outY, outZ, true);
+            entity.setDeltaMovement(outVx, outVy, outVz);
+            entity.setOnGround(onGround);
+            entity.verticalCollisionBelow = (status & GoldLeafNativeBridge.GL_KIN_OUT_VERTICAL_BELOW) != 0;
+            entity.tickCount++;
+            if (entity instanceof ItemEntity item) {
+                if (item.pickupDelay > 0 && item.pickupDelay != 32767) {
+                    item.pickupDelay--;
+                }
+                if (item.age != -32768) {
+                    item.age++;
+                }
+            } else if (entity instanceof ExperienceOrb orb) {
+                orb.paper$incrementAge();
+            }
+            entity.paper$setParallelC11Ticked(true);
+            kinCommitted++;
+        }
+
         this.totalPasses.incrementAndGet();
         this.totalCommitted.addAndGet(committed);
         this.totalDeferred.addAndGet(deferred);
-        return committed;
+        this.totalKinematicCommitted.addAndGet(kinCommitted);
+        this.totalKinematicDeferred.addAndGet(kinDeferred);
+        return committed + kinCommitted;
     }
 
     private boolean dispatchSlices(
@@ -775,13 +1031,14 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         if (RegionReadFanOutSpi.isFanOutActive(level, totalWork)) {
             return RegionReadFanOutSpi.dispatchRange(totalWork, MIN_SLICE_MOBS, task);
         }
-        final int workers = Math.min(Math.max(1, idleWorkers), this.maxWorkers);
+        final int effectiveMax = this.effectiveMaxWorkers();
+        final int workers = Math.min(Math.max(1, idleWorkers), effectiveMax);
         final int slices = Math.min(workers + 1, Math.max(1, totalWork / MIN_SLICE_MOBS));
         if (slices <= 1) {
             task.accept(0, totalWork);
             return true;
         }
-        final ExecutorService exec = this.getOrCreateExecutor();
+        final ExecutorService exec = this.getOrCreateExecutor(effectiveMax);
         final int sliceSize = (totalWork + slices - 1) / slices;
         final CountDownLatch latch = new CountDownLatch(slices - 1);
         final AtomicInteger errCount = new AtomicInteger();
@@ -826,17 +1083,22 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         return errCount.get() == 0;
     }
 
-    private ExecutorService getOrCreateExecutor() {
+    private volatile int ownedExecutorThreads;
+
+    private ExecutorService getOrCreateExecutor(final int desiredThreads) {
+        final int threads = Math.max(1, desiredThreads);
         ExecutorService exec = this.ownedExecutor;
-        if (exec != null && !exec.isShutdown()) {
+        if (exec != null && !exec.isShutdown() && this.ownedExecutorThreads == threads) {
             return exec;
         }
         synchronized (this) {
             exec = this.ownedExecutor;
-            if (exec != null && !exec.isShutdown()) {
+            if (exec != null && !exec.isShutdown() && this.ownedExecutorThreads == threads) {
                 return exec;
             }
-            final int threads = Math.max(1, this.maxWorkers);
+            if (exec != null) {
+                exec.shutdown();
+            }
             final ThreadFactory tf = r -> {
                 final Thread t = new Thread(r, "GoldLeaf-ParallelMob-" + this.workerSeq.incrementAndGet());
                 t.setDaemon(true);
@@ -844,6 +1106,7 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             };
             exec = Executors.newFixedThreadPool(threads, tf);
             this.ownedExecutor = exec;
+            this.ownedExecutorThreads = threads;
             return exec;
         }
     }
@@ -871,7 +1134,7 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         descsSeg.set(SHORT_LE, base + 24L, (short) view.dirtyCount);
         descsSeg.set(SHORT_LE, base + 26L, (short) view.palLen);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 28L, (byte) view.flatBits);
-        descsSeg.set(ValueLayout.JAVA_BYTE, base + 29L, SectionVoxelTileArena.TILE_MODE_LIVE_FLAT_BITPACK);
+        descsSeg.set(ValueLayout.JAVA_BYTE, base + 29L, view.tileMode);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 30L, view.summaryMask);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, (byte) 0);
     }
@@ -902,11 +1165,12 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         final long passes = this.totalPasses.get();
         if (passes > 0L || this.totalFailedClosed.get() > 0L) {
             LOGGER.info(
-                "[GoldLeafParallelMob] shutdown stats: passes={} committed={} deferred={} liveFlat={} uniform={} fallback={} failedClosed={}",
+                "[GoldLeafParallelMob] shutdown stats: passes={} committed={} deferred={} liveFlat={} liveDeltaRoaring={} uniform={} fallback={} failedClosed={}",
                 passes,
                 this.totalCommitted.get(),
                 this.totalDeferred.get(),
                 this.totalLiveFlatReads.get(),
+                this.totalLiveDeltaRoaringReads.get(),
                 this.totalUniformReads.get(),
                 this.totalFallbackTileReads.get(),
                 this.totalFailedClosed.get()

@@ -77,7 +77,18 @@ public final class ThreadingBootstrapRegistrar {
                 config.entities.parallelMobEngineMinMobs,
                 config.entities.parallelMobEngineMaxWorkers
             );
-            if (config.entities.parallelMobEngineEnabled) {
+            dev.leafcraft.goldleaf.compute.ParallelBrainSensorCoordinator.global().reconfigure(
+                config.entities.parallelEntitySensorsEnabled,
+                config.entities.parallelEntitySensorsMinMobs
+            );
+            dev.leafcraft.goldleaf.compute.ParallelPathfindingCoordinator.global().reconfigure(
+                config.entities.parallelPathfindingEnabled,
+                config.entities.parallelPathfindingMinMobs,
+                config.entities.parallelPathfindingMaxNodes
+            );
+            if (config.entities.parallelMobEngineEnabled
+                || config.entities.parallelEntitySensorsEnabled
+                || config.entities.parallelPathfindingEnabled) {
                 ParallelMobEngineSpi.register(mobEngine);
             } else {
                 ParallelMobEngineSpi.resetDefault();

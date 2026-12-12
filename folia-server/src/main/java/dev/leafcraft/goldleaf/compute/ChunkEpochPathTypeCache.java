@@ -257,6 +257,21 @@ public final class ChunkEpochPathTypeCache {
     }
 
     /**
+     * Installs an off-tick GPU/batch pre-baked 2,048-byte nibble table fenced by
+     * {@code sectionEpoch} ({@code goldleaf-ADR-027} §3.5, {@code F-001}). Must be invoked on
+     * the owning region thread when {@code sectionEpoch} matches the live section epoch.
+     */
+    public void installPrebakedNibbles(final int sectionEpoch, final byte[] prebaked2048) {
+        if (prebaked2048 == null || prebaked2048.length != NIBBLE_ARRAY_BYTES) {
+            throw new IllegalArgumentException(
+                "prebaked2048 must have length " + NIBBLE_ARRAY_BYTES
+            );
+        }
+        this.nibbles = prebaked2048.clone();
+        this.cachedEpoch = sectionEpoch;
+    }
+
+    /**
      * Reads or computes the single-block {@link PathType} for {@code localIndex} fenced by
      * {@code sectionEpoch}. Static types are served from the 4-bit nibble table; dynamic/stateful
      * blocks ({@link #SENTINEL_DYNAMIC_OVERRIDE}) always invoke {@code liveClassifier}.

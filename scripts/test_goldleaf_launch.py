@@ -475,11 +475,10 @@ class GoldLeafLauncherTest(unittest.TestCase):
             )
 
             stderr_buf = io.StringIO()
-            fake_proc = mock.Mock(returncode=0)
             with (
                 mock.patch.object(LAUNCHER, "detect_java_version", return_value=(25, 'openjdk version "25.0.4.1"')),
                 mock.patch.object(LAUNCHER, "ensure_unpacked", return_value=[wd / "versions" / "a.jar"]),
-                mock.patch.object(LAUNCHER.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(LAUNCHER, "run_server_subprocess", return_value=0),
                 contextlib.redirect_stderr(stderr_buf),
             ):
                 rc = LAUNCHER.main(["--jar", str(jar), "--workdir", str(wd)])
@@ -493,12 +492,12 @@ class GoldLeafLauncherTest(unittest.TestCase):
             (aot_dir / f"goldleaf-{key}.meta.json").unlink()
 
             def fake_live_run(
-                cmd: list[str], cwd: str, env: dict[str, str] | None = None, check: bool = False
-            ) -> mock.Mock:
+                cmd: list[str], cwd: pathlib.Path, env: dict[str, str] | None = None
+            ) -> int:
                 for arg in cmd:
                     if arg.startswith("-XX:AOTConfiguration="):
                         pathlib.Path(arg.split("=", 1)[1]).write_bytes(b"CFG")
-                return mock.Mock(returncode=0)
+                return 0
 
             def fake_create(
                 java_bin: str,
@@ -516,7 +515,7 @@ class GoldLeafLauncherTest(unittest.TestCase):
             with (
                 mock.patch.object(LAUNCHER, "detect_java_version", return_value=(25, 'openjdk version "25.0.4.1"')),
                 mock.patch.object(LAUNCHER, "ensure_unpacked", return_value=[wd / "versions" / "a.jar"]),
-                mock.patch.object(LAUNCHER.subprocess, "run", side_effect=fake_live_run),
+                mock.patch.object(LAUNCHER, "run_server_subprocess", side_effect=fake_live_run),
                 mock.patch.object(LAUNCHER, "run_aot_create", side_effect=fake_create),
                 contextlib.redirect_stderr(stderr_live),
             ):
@@ -543,7 +542,8 @@ class GoldLeafLauncherTest(unittest.TestCase):
         self.assertIn("-XX:+UseCompactObjectHeaders", small_args)
         self.assertIn("-XX:+UseG1GC", small_args)
         self.assertIn("-XX:G1PeriodicGCInterval=15000", small_args)
-        self.assertIn("-XX:MaxHeapFreeRatio=50", small_args)
+        self.assertIn("-XX:G1PeriodicGCSystemLoadThreshold=0", small_args)
+        self.assertIn("-XX:MaxHeapFreeRatio=35", small_args)
         self.assertIn("-XX:MinHeapFreeRatio=15", small_args)
 
         override_free_args, _ = LAUNCHER.resolve_jvm_args(
@@ -556,12 +556,13 @@ class GoldLeafLauncherTest(unittest.TestCase):
         )
         self.assertIn("-XX:MaxHeapFreeRatio=40", override_free_args)
         self.assertNotIn("-XX:MaxHeapFreeRatio=50", override_free_args)
+        self.assertNotIn("-XX:MaxHeapFreeRatio=35", override_free_args)
         k_default = LAUNCHER.compute_cache_key("shaA", 'openjdk version "25.0.5"', small_args, "Main")
         k_override = LAUNCHER.compute_cache_key("shaA", 'openjdk version "25.0.5"', override_free_args, "Main")
         self.assertNotEqual(k_default, k_override)
-        self.assertIn("-XX:ReservedCodeCacheSize=128m", small_args)
-        self.assertIn("-Dio.netty.allocator.numDirectArenas=4", small_args)
-        self.assertIn("-Dio.netty.allocator.maxOrder=9", small_args)
+        self.assertIn("-XX:ReservedCodeCacheSize=96m", small_args)
+        self.assertIn("-Dio.netty.allocator.numDirectArenas=2", small_args)
+        self.assertIn("-Dio.netty.allocator.maxOrder=8", small_args)
         self.assertNotIn("-XX:+AlwaysPreTouch", small_args)
         self.assertNotIn("-Xms2G", small_args)
         self.assertFalse(any(a.startswith("-XX:ParallelGCThreads=") for a in small_args))
@@ -729,9 +730,35 @@ class GoldLeafLauncherTest(unittest.TestCase):
         self.assertIn("-XX:ConcGCThreads=2", g1_64)
         self.assertIn("-XX:G1ConcRefinementThreads=4", g1_64)
         self.assertIn("-XX:CICompilerCount=4", g1_64)
-        self.assertIn("-XX:ReservedCodeCacheSize=128m", g1_64)
-        self.assertIn("-Dio.netty.allocator.numDirectArenas=4", g1_64)
-        self.assertIn("-Dio.netty.allocator.maxOrder=9", g1_64)
+        self.assertIn("-XX:ReservedCodeCacheSize=96m", g1_64)
+        self.assertIn("-Dio.netty.allocator.numDirectArenas=2", g1_64)
+        self.assertIn("-Dio.netty.allocator.maxOrder=8", g1_64)
+
+        # <= 1 GiB tight heap scales CodeCache and Netty arenas down further
+        tight_1g, _ = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="g1",
+            max_ram="1G",
+            logical_cores=4,
+        )
+        self.assertIn("-XX:ReservedCodeCacheSize=64m", tight_1g)
+        self.assertIn("-Dio.netty.allocator.numDirectArenas=1", tight_1g)
+        self.assertIn("-Dio.netty.allocator.maxOrder=8", tight_1g)
+        self.assertIn("-XX:MaxHeapFreeRatio=35", tight_1g)
+
+        # > 2 GiB G1 keeps full 128m CodeCache, 4 arenas, maxOrder=9, MaxHeapFreeRatio=50
+        g1_4g, _ = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="g1",
+            max_ram="4G",
+            logical_cores=4,
+        )
+        self.assertIn("-XX:ReservedCodeCacheSize=128m", g1_4g)
+        self.assertIn("-Dio.netty.allocator.numDirectArenas=4", g1_4g)
+        self.assertIn("-Dio.netty.allocator.maxOrder=9", g1_4g)
+        self.assertIn("-XX:MaxHeapFreeRatio=50", g1_4g)
 
         # Tiny -Xmx128M clamps default -Xms to 128m
         tiny_args, _ = LAUNCHER.resolve_jvm_args(
@@ -804,6 +831,91 @@ class GoldLeafLauncherTest(unittest.TestCase):
         self.assertEqual(inj_nocaps, {})
         self.assertEqual(inj_none, {})
         self.assertEqual(inj_win, {})
+
+    def test_tight_heap_malloc_threshold_and_optional_allocator_preload(self) -> None:
+        # <= 2 GiB lowers MALLOC_MMAP_THRESHOLD_ to 65536
+        env_2g, inj_2g = LAUNCHER.resolve_launch_env(
+            {},
+            gc_profile="g1",
+            no_native_caps=False,
+            platform_name="linux",
+            max_heap_bytes=2 * 1024**3,
+        )
+        self.assertEqual(env_2g["MALLOC_ARENA_MAX"], "2")
+        self.assertEqual(env_2g["MALLOC_MMAP_THRESHOLD_"], "65536")
+        self.assertEqual(inj_2g["MALLOC_MMAP_THRESHOLD_"], "65536")
+
+        # auto falls back cleanly to glibc when neither mimalloc nor jemalloc exists
+        empty_paths = {"mimalloc": ("/nonexistent/libmimalloc.so",), "jemalloc": ("/nonexistent/libjemalloc.so",)}
+        env_auto_fb, _ = LAUNCHER.resolve_launch_env(
+            {},
+            gc_profile="g1",
+            platform_name="linux",
+            max_heap_bytes=1024**3,
+            allocator="auto",
+            allocator_search_paths=empty_paths,
+        )
+        self.assertNotIn("LD_PRELOAD", env_auto_fb)
+        self.assertEqual(env_auto_fb["MALLOC_MMAP_THRESHOLD_"], "65536")
+
+        # explicit jemalloc/mimalloc fails closed if missing
+        with self.assertRaises(ValueError):
+            LAUNCHER.resolve_launch_env(
+                {},
+                gc_profile="g1",
+                platform_name="linux",
+                allocator="jemalloc",
+                allocator_search_paths=empty_paths,
+            )
+
+        # auto & explicit preload set LD_PRELOAD cleanly when shared library is present
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_jemalloc = pathlib.Path(tmp) / "libjemalloc.so.2"
+            fake_jemalloc.write_bytes(b"ELF")
+            paths = {"mimalloc": (), "jemalloc": (str(fake_jemalloc),)}
+            env_je, inj_je = LAUNCHER.resolve_launch_env(
+                {"LD_PRELOAD": "/existing/preload.so"},
+                gc_profile="g1",
+                platform_name="linux",
+                allocator="auto",
+                allocator_search_paths=paths,
+            )
+            self.assertEqual(env_je["LD_PRELOAD"], f"{fake_jemalloc}:/existing/preload.so")
+            self.assertEqual(inj_je, {"LD_PRELOAD": f"{fake_jemalloc}:/existing/preload.so"})
+
+    def test_run_server_subprocess_forwards_sigterm_without_orphaning_child(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX SIGTERM forwarding test")
+        import os
+        import signal
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = pathlib.Path(tmp) / "child.pid"
+            wrapper_code = (
+                "import importlib.util, os, pathlib, sys; "
+                f"spec = importlib.util.spec_from_file_location('gl', {str(MODULE_PATH)!r}); "
+                "m = importlib.util.module_from_spec(spec); sys.modules[spec.name] = m; spec.loader.exec_module(m); "
+                f"cmd = [sys.executable, '-c', \"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\"]; "
+                f"raise SystemExit(m.run_server_subprocess(cmd, pathlib.Path({tmp!r}), dict(os.environ)))"
+            )
+            parent = subprocess.Popen([sys.executable, "-c", wrapper_code])
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not pid_file.is_file():
+                    time.sleep(0.05)
+                self.assertTrue(pid_file.is_file(), "child did not write pid file")
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                parent.terminate()
+                parent.wait(timeout=10)
+                time.sleep(0.1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
 
 
 if __name__ == "__main__":

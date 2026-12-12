@@ -37,10 +37,38 @@ public final class GoldLeafNativeBridge {
     public static final int GL_ERR_INVALID_ARG = -2;
     public static final int GL_ERR_BOUNDS = -3;
     public static final int GL_ERR_OUTPUT_TOO_SMALL = -4;
+    public static final int GL_ERR_UNAVAILABLE = -5;
+    public static final int GL_ERR_CORRUPT = -6;
 
     public static final int ISA_AUTO = -1;
     public static final int ISA_SCALAR = 0;
     public static final int ISA_AVX2 = 1;
+    public static final int ISA_NEON = 2;
+    public static final int ISA_NEON_DOTPROD = 3;
+    public static final int ISA_AVX512 = 4;
+    public static final int ISA_AVX512_VNNI = 5;
+
+    public static final int GL_INT8_CAP_SCALAR = 1 << 0;
+    public static final int GL_INT8_CAP_AVX2 = 1 << 1;
+    public static final int GL_INT8_CAP_AVX512 = 1 << 2;
+    public static final int GL_INT8_CAP_AVX512_VNNI = 1 << 3;
+    public static final int GL_INT8_CAP_NEON = 1 << 4;
+    public static final int GL_INT8_CAP_NEON_SDOT = 1 << 5;
+    public static final int GL_INT8_CAP_XDNA_XRT = 1 << 6;
+    public static final int GL_INT8_CAP_INTEL_NPU = 1 << 7;
+    public static final int GL_INT8_CAP_COREML = 1 << 8;
+
+    public static String isaDisplayName(final int isa) {
+        return switch (isa) {
+            case ISA_SCALAR -> "SCALAR";
+            case ISA_AVX2 -> "AVX2+BMI2";
+            case ISA_NEON -> "NEON";
+            case ISA_NEON_DOTPROD -> "NEON+DOTPROD";
+            case ISA_AVX512 -> "AVX-512";
+            case ISA_AVX512_VNNI -> "AVX-512+VNNI";
+            default -> "UNKNOWN(" + isa + ")";
+        };
+    }
 
     private static final Logger LOGGER = LogUtils.getClassLogger();
     private static final ReentrantLock INIT_LOCK = new ReentrantLock();
@@ -50,6 +78,8 @@ public final class GoldLeafNativeBridge {
     private static volatile Handles handles;
 
     private static final ThreadLocal<MaskScratch> MASK_SCRATCH = ThreadLocal.withInitial(MaskScratch::new);
+    private static final ThreadLocal<DeflateScratch> DEFLATE_SCRATCH = ThreadLocal.withInitial(DeflateScratch::new);
+    private static final int DEFLATE_SCRATCH_MAX_BYTES = 4 * 1024 * 1024;
 
     private GoldLeafNativeBridge() {
     }
@@ -73,8 +103,38 @@ public final class GoldLeafNativeBridge {
         MethodHandle voxelAStarWalk,
         MethodHandle entityK4MlpEvalBatch,
         MethodHandle entityTrackerEvalBatch,
-        MethodHandle parallelMobStepRange
+        MethodHandle parallelMobStepRange,
+        MethodHandle parallelKinematicStepRange,
+        MethodHandle sparseVoxelAStarWalkRange,
+        MethodHandle sampleLiveDescBatch,
+        MethodHandle deflateAvailable,
+        MethodHandle deflateCompressBound,
+        MethodHandle deflateCompress,
+        MethodHandle deflateDecompress,
+        MethodHandle int8AccelProbe
     ) {
+    }
+
+    private static final class DeflateScratch {
+        private Arena arena;
+        private MemorySegment srcSeg;
+        private MemorySegment dstSeg;
+        private MemorySegment outLenSeg;
+
+        void ensureCapacity(final int srcCap, final int dstCap) {
+            if (this.arena == null) {
+                this.arena = Arena.ofAuto();
+                this.outLenSeg = this.arena.allocate(ValueLayout.JAVA_INT);
+            }
+            if (this.srcSeg == null || this.srcSeg.byteSize() < srcCap) {
+                final int alloc = Math.max(4096, Integer.highestOneBit(Math.max(1, srcCap - 1)) << 1);
+                this.srcSeg = this.arena.allocate(alloc);
+            }
+            if (this.dstSeg == null || this.dstSeg.byteSize() < dstCap) {
+                final int alloc = Math.max(4096, Integer.highestOneBit(Math.max(1, dstCap - 1)) << 1);
+                this.dstSeg = this.arena.allocate(alloc);
+            }
+        }
     }
 
     private static final class MaskScratch {
@@ -282,6 +342,39 @@ public final class GoldLeafNativeBridge {
             warnOnce("goldleaf_native_active_isa failed", t);
             return -1;
         }
+    }
+
+    /**
+     * Queries dense {@code INT8} accelerator capabilities ({@code goldleaf-ADR-035} §2.4):
+     * CPU SIMD ({@code AVX2}/{@code AVX-512 VNNI}/{@code ARMv8.2-A SDOT}) and optional NPU runtimes
+     * ({@code AMD XDNA XRT}, {@code Intel Level-Zero NPU}, {@code Apple CoreML}).
+     */
+    public static int int8AccelCaps() {
+        final Handles h = ensureInitialized();
+        if (h == null || h.int8AccelProbe() == null) {
+            return GL_INT8_CAP_SCALAR;
+        }
+        try {
+            return (int) h.int8AccelProbe().invokeExact();
+        } catch (final Throwable t) {
+            warnOnce("gl_int8_accel_probe failed", t);
+            return GL_INT8_CAP_SCALAR;
+        }
+    }
+
+    public static String int8AccelSummary() {
+        final int caps = int8AccelCaps();
+        final StringBuilder sb = new StringBuilder();
+        if ((caps & GL_INT8_CAP_XDNA_XRT) != 0) sb.append("XDNA_XRT,");
+        if ((caps & GL_INT8_CAP_INTEL_NPU) != 0) sb.append("INTEL_NPU,");
+        if ((caps & GL_INT8_CAP_COREML) != 0) sb.append("COREML,");
+        if ((caps & GL_INT8_CAP_AVX512_VNNI) != 0) sb.append("AVX512_VNNI,");
+        else if ((caps & GL_INT8_CAP_AVX512) != 0) sb.append("AVX512,");
+        else if ((caps & GL_INT8_CAP_AVX2) != 0) sb.append("AVX2,");
+        if ((caps & GL_INT8_CAP_NEON_SDOT) != 0) sb.append("NEON_SDOT,");
+        else if ((caps & GL_INT8_CAP_NEON) != 0) sb.append("NEON,");
+        sb.append("SCALAR");
+        return sb.toString();
     }
 
     public static int setIsaOverride(final int isa) {
@@ -710,6 +803,25 @@ public final class GoldLeafNativeBridge {
     public static final int GL_PARALLEL_MOB_OUT_BYTES = 80;
     public static final int GL_PARALLEL_PLAYER_BYTES = 32;
 
+    public static final int GL_KIN_KIND_ITEM = 1;
+    public static final int GL_KIN_KIND_XP_ORB = 2;
+    public static final int GL_KIN_KIND_ARROW_IN_GROUND = 3;
+
+    public static final int GL_KIN_FLAG_ON_GROUND = 1 << 0;
+    public static final int GL_KIN_FLAG_STATIONARY_ITEM = 1 << 1;
+
+    public static final int GL_KIN_OUT_COMMIT_OK = 1 << 0;
+    public static final int GL_KIN_OUT_DEFER_TO_SERIAL = 1 << 1;
+    public static final int GL_KIN_OUT_ON_GROUND = 1 << 2;
+    public static final int GL_KIN_OUT_VERTICAL_BELOW = 1 << 3;
+    public static final int GL_KIN_OUT_CROSSED_CHUNK = 1 << 4;
+
+    public static final int GL_PARALLEL_KINEMATIC_IN_BYTES = 64;
+    public static final int GL_PARALLEL_KINEMATIC_OUT_BYTES = 48;
+
+    public static final int GL_SPARSE_PATH_REQ_BYTES = 48;
+    public static final int GL_SPARSE_PATH_RES_BYTES = 8;
+
     /**
      * Bit-identical 64-bit packed section key matching C11 {@code gl_pack_section_key}
      * across signed Minecraft world coordinates ({@code ±30,000,000}).
@@ -758,6 +870,294 @@ public final class GoldLeafNativeBridge {
         } catch (final Throwable t) {
             warnOnce("gl_parallel_mob_step_range downcall failed; falling back to serial vanilla tick", t);
             return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int parallelKinematicStepRange(
+        final MemorySegment inEntities,
+        final MemorySegment outEntities,
+        final int startIdx,
+        final int endIdx,
+        final MemorySegment players,
+        final int nPlayers,
+        final MemorySegment sparseGrid,
+        final int worldMinY,
+        final int worldMaxY
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || inEntities == null || outEntities == null || sparseGrid == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            final MemorySegment playersArg = players != null ? players : MemorySegment.NULL;
+            return (int) h.parallelKinematicStepRange().invokeExact(
+                inEntities,
+                outEntities,
+                startIdx,
+                endIdx,
+                playersArg,
+                nPlayers,
+                sparseGrid,
+                worldMinY,
+                worldMaxY
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_parallel_kinematic_step_range downcall failed; falling back to serial vanilla tick", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    public static int sparseVoxelAStarWalkRange(
+        final MemorySegment sparseGrid,
+        final int worldMinY,
+        final int worldMaxY,
+        final MemorySegment reqs,
+        final MemorySegment results,
+        final MemorySegment outXyzPool,
+        final int strideNodes,
+        final int startIdx,
+        final int endIdx
+    ) {
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || h.sparseVoxelAStarWalkRange() == null
+            || sparseGrid == null || reqs == null || results == null || outXyzPool == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.sparseVoxelAStarWalkRange().invokeExact(
+                sparseGrid,
+                worldMinY,
+                worldMaxY,
+                reqs,
+                results,
+                outXyzPool,
+                strideNodes,
+                startIdx,
+                endIdx
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_sparse_voxel_astar_walk_range downcall failed; falling back to Java PathFinder", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    /**
+     * Evaluates all 4,096 YZX voxel classification flags for a single {@code GlLiveSectionDesc}
+     * via {@code gl_sample_live_desc_batch} (for differential parity testing across
+     * {@code UNIFORM}, {@code LIVE_FLAT_BITPACK}, {@code LIVE_DELTA_ROARING}, and {@code NIBBLE_2KIB}).
+     */
+    public static int sampleLiveDescBatch(
+        final MemorySegment desc,
+        final MemorySegment outFlags4096
+    ) {
+        if (!isAvailable() || desc == null || outFlags4096 == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_INVALID_ARG;
+        }
+        try {
+            return (int) h.sampleLiveDescBatch().invokeExact(desc, outFlags4096);
+        } catch (final Throwable t) {
+            warnOnce("gl_sample_live_desc_batch FFM invocation failed", t);
+            return GL_ERR_INVALID_ARG;
+        }
+    }
+
+    /**
+     * Returns {@code true} when {@code libdeflate} is loaded inside {@code libgoldleaf_native}
+     * ({@code goldleaf-ADR-031}, {@code S-004}).
+     */
+    public static boolean isDeflateAvailable() {
+        if (!isAvailable()) {
+            return false;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null || h.deflateAvailable() == null) {
+            return false;
+        }
+        try {
+            return (int) h.deflateAvailable().invokeExact() != 0;
+        } catch (final Throwable t) {
+            warnOnce("gl_deflate_available FFM invocation failed", t);
+            return false;
+        }
+    }
+
+    /**
+     * Returns the upper-bound zlib compressed byte length for {@code srcLen} bytes at {@code level}.
+     */
+    public static int deflateCompressBound(final int srcLen, final int level) {
+        if (srcLen < 0 || level < 0 || level > 12) {
+            return 0;
+        }
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h != null && h.deflateCompressBound() != null) {
+            try {
+                final int bound = (int) h.deflateCompressBound().invokeExact(srcLen, level);
+                if (bound > 0) {
+                    return bound;
+                }
+            } catch (final Throwable t) {
+                warnOnce("gl_deflate_compress_bound FFM invocation failed", t);
+            }
+        }
+        final long blocks = (Integer.toUnsignedLong(srcLen) / 65535L) + 1L;
+        final long conservative = Integer.toUnsignedLong(srcLen) + (blocks * 5L) + 18L;
+        return conservative > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) conservative;
+    }
+
+    /**
+     * Compresses {@code src[srcOff .. srcOff+srcLen)} into RFC 1950 zlib bytes in
+     * {@code dst[dstOff .. dstOff+dstCap)} via native {@code libdeflate}.
+     *
+     * @return non-negative compressed byte length on success, or negative {@code GL_ERR_*} code
+     */
+    public static int deflateCompress(
+        final byte[] src,
+        final int srcOff,
+        final int srcLen,
+        final byte[] dst,
+        final int dstOff,
+        final int dstCap,
+        final int level
+    ) {
+        if (dst == null || (srcLen > 0 && src == null)) {
+            return GL_ERR_NULL;
+        }
+        if (srcOff < 0 || srcLen < 0 || dstOff < 0 || dstCap < 0 || level < 0 || level > 12) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if ((src != null && srcOff + srcLen > src.length) || dstOff + dstCap > dst.length) {
+            return GL_ERR_BOUNDS;
+        }
+        if (dstCap == 0) {
+            return GL_ERR_OUTPUT_TOO_SMALL;
+        }
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || h.deflateCompress() == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            if (srcLen <= DEFLATE_SCRATCH_MAX_BYTES && dstCap <= DEFLATE_SCRATCH_MAX_BYTES) {
+                final DeflateScratch scratch = DEFLATE_SCRATCH.get();
+                scratch.ensureCapacity(Math.max(1, srcLen), dstCap);
+                if (srcLen > 0) {
+                    MemorySegment.copy(src, srcOff, scratch.srcSeg, ValueLayout.JAVA_BYTE, 0L, srcLen);
+                }
+                final int rc = (int) h.deflateCompress().invokeExact(
+                    scratch.srcSeg, srcLen, scratch.dstSeg, dstCap, level, scratch.outLenSeg
+                );
+                if (rc != GL_OK) {
+                    return rc;
+                }
+                final int outLen = scratch.outLenSeg.get(ValueLayout.JAVA_INT, 0L);
+                if (outLen < 0 || outLen > dstCap) {
+                    return GL_ERR_BOUNDS;
+                }
+                MemorySegment.copy(scratch.dstSeg, ValueLayout.JAVA_BYTE, 0L, dst, dstOff, outLen);
+                return outLen;
+            }
+            try (Arena confined = Arena.ofConfined()) {
+                final MemorySegment srcSeg = confined.allocate(Math.max(1L, srcLen));
+                final MemorySegment dstSeg = confined.allocate(dstCap);
+                final MemorySegment outLenSeg = confined.allocate(ValueLayout.JAVA_INT);
+                if (srcLen > 0) {
+                    MemorySegment.copy(src, srcOff, srcSeg, ValueLayout.JAVA_BYTE, 0L, srcLen);
+                }
+                final int rc = (int) h.deflateCompress().invokeExact(
+                    srcSeg, srcLen, dstSeg, dstCap, level, outLenSeg
+                );
+                if (rc != GL_OK) {
+                    return rc;
+                }
+                final int outLen = outLenSeg.get(ValueLayout.JAVA_INT, 0L);
+                if (outLen < 0 || outLen > dstCap) {
+                    return GL_ERR_BOUNDS;
+                }
+                MemorySegment.copy(dstSeg, ValueLayout.JAVA_BYTE, 0L, dst, dstOff, outLen);
+                return outLen;
+            }
+        } catch (final Throwable t) {
+            warnOnce("gl_deflate_compress FFM invocation failed; falling back to JDK Deflater", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Decompresses RFC 1950 zlib bytes {@code src[srcOff .. srcOff+srcLen)} into
+     * {@code dst[dstOff .. dstOff+dstCap)} via native {@code libdeflate}.
+     *
+     * @return non-negative decompressed byte length on success, or negative {@code GL_ERR_*} code
+     */
+    public static int deflateDecompress(
+        final byte[] src,
+        final int srcOff,
+        final int srcLen,
+        final byte[] dst,
+        final int dstOff,
+        final int dstCap
+    ) {
+        if (src == null || (dstCap > 0 && dst == null)) {
+            return GL_ERR_NULL;
+        }
+        if (srcOff < 0 || srcLen < 0 || dstOff < 0 || dstCap < 0) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (srcOff + srcLen > src.length || (dst != null && dstOff + dstCap > dst.length)) {
+            return GL_ERR_BOUNDS;
+        }
+        if (srcLen == 0) {
+            return GL_ERR_CORRUPT;
+        }
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || h.deflateDecompress() == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            if (srcLen <= DEFLATE_SCRATCH_MAX_BYTES && dstCap <= DEFLATE_SCRATCH_MAX_BYTES) {
+                final DeflateScratch scratch = DEFLATE_SCRATCH.get();
+                scratch.ensureCapacity(srcLen, Math.max(1, dstCap));
+                MemorySegment.copy(src, srcOff, scratch.srcSeg, ValueLayout.JAVA_BYTE, 0L, srcLen);
+                final int rc = (int) h.deflateDecompress().invokeExact(
+                    scratch.srcSeg, srcLen, scratch.dstSeg, dstCap, scratch.outLenSeg
+                );
+                if (rc != GL_OK) {
+                    return rc;
+                }
+                final int outLen = scratch.outLenSeg.get(ValueLayout.JAVA_INT, 0L);
+                if (outLen < 0 || outLen > dstCap) {
+                    return GL_ERR_BOUNDS;
+                }
+                if (outLen > 0) {
+                    MemorySegment.copy(scratch.dstSeg, ValueLayout.JAVA_BYTE, 0L, dst, dstOff, outLen);
+                }
+                return outLen;
+            }
+            try (Arena confined = Arena.ofConfined()) {
+                final MemorySegment srcSeg = confined.allocate(srcLen);
+                final MemorySegment dstSeg = confined.allocate(Math.max(1L, dstCap));
+                final MemorySegment outLenSeg = confined.allocate(ValueLayout.JAVA_INT);
+                MemorySegment.copy(src, srcOff, srcSeg, ValueLayout.JAVA_BYTE, 0L, srcLen);
+                final int rc = (int) h.deflateDecompress().invokeExact(
+                    srcSeg, srcLen, dstSeg, dstCap, outLenSeg
+                );
+                if (rc != GL_OK) {
+                    return rc;
+                }
+                final int outLen = outLenSeg.get(ValueLayout.JAVA_INT, 0L);
+                if (outLen < 0 || outLen > dstCap) {
+                    return GL_ERR_BOUNDS;
+                }
+                if (outLen > 0) {
+                    MemorySegment.copy(dstSeg, ValueLayout.JAVA_BYTE, 0L, dst, dstOff, outLen);
+                }
+                return outLen;
+            }
+        } catch (final Throwable t) {
+            warnOnce("gl_deflate_decompress FFM invocation failed; falling back to JDK Inflater", t);
+            return GL_ERR_UNAVAILABLE;
         }
     }
 
@@ -827,6 +1227,10 @@ public final class GoldLeafNativeBridge {
                     case "auto" -> ISA_AUTO;
                     case "scalar" -> ISA_SCALAR;
                     case "avx2" -> ISA_AVX2;
+                    case "avx512", "avx-512" -> ISA_AVX512;
+                    case "avx512-vnni", "avx512_vnni", "avx-512-vnni" -> ISA_AVX512_VNNI;
+                    case "neon" -> ISA_NEON;
+                    case "neon-dotprod", "neon_dotprod", "dotprod" -> ISA_NEON_DOTPROD;
                     default -> Integer.MIN_VALUE;
                 };
                 if (requested == Integer.MIN_VALUE) {
@@ -1024,16 +1428,85 @@ public final class GoldLeafNativeBridge {
                 false
             );
 
+            final MethodHandle parallelKinematicStepRangeFn = bindRequired(
+                linker, lookup, "gl_parallel_kinematic_step_range",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT
+                ),
+                false
+            );
+
+            final MethodHandle sparseVoxelAStarWalkRangeFn = bindRequired(
+                linker, lookup, "gl_sparse_voxel_astar_walk_range",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT
+                ),
+                false
+            );
+
+            final MethodHandle sampleLiveDescBatchFn = bindRequired(
+                linker, lookup, "gl_sample_live_desc_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS
+                ),
+                false
+            );
+
+            final MethodHandle deflateAvailableFn = bindOptional(
+                linker, lookup, "gl_deflate_available",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT)
+            );
+            final MethodHandle deflateCompressBoundFn = bindOptional(
+                linker, lookup, "gl_deflate_compress_bound",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+            );
+            final MethodHandle deflateCompressFn = bindOptional(
+                linker, lookup, "gl_deflate_compress",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                )
+            );
+            final MethodHandle deflateDecompressFn = bindOptional(
+                linker, lookup, "gl_deflate_decompress",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
+                )
+            );
+            final MethodHandle int8AccelProbeFn = bindOptional(
+                linker, lookup, "gl_int8_accel_probe",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT)
+            );
+
             final int detectedIsa = (int) activeIsaFn.invokeExact();
             LOGGER.info(
                 "[GoldLeafNative] Loaded libgoldleaf_native (abi={}, isa={}, path={})",
-                abi, detectedIsa == ISA_AVX2 ? "AVX2+BMI2" : "SCALAR", libPath
+                abi, isaDisplayName(detectedIsa), libPath
             );
             return new Handles(
                 abi, activeIsaFn, setIsaFn, octreeFn, mode1Fn, mode2Fn,
                 lcaEncFn, lcaPackOrdinalsFn, lcaUnpackFn, oreRasterFn, lightComputeFn, lcaDeltaRoaringFn,
                 entitySlabEvalFn, entitySlabBuildCellsFn, entitySlabEvalRangeFn,
-                voxelAStarWalkFn, entityK4MlpFn, entityTrackerEvalFn, parallelMobStepRangeFn
+                voxelAStarWalkFn, entityK4MlpFn, entityTrackerEvalFn, parallelMobStepRangeFn,
+                parallelKinematicStepRangeFn, sparseVoxelAStarWalkRangeFn, sampleLiveDescBatchFn,
+                deflateAvailableFn, deflateCompressBoundFn, deflateCompressFn, deflateDecompressFn,
+                int8AccelProbeFn
             );
         } catch (final Throwable t) {
             warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);
@@ -1053,6 +1526,17 @@ public final class GoldLeafNativeBridge {
             .orElseThrow(() -> new UnsatisfiedLinkError("Missing native symbol: " + symbolName));
         return critical ? linker.downcallHandle(symbol, descriptor, options)
             : linker.downcallHandle(symbol, descriptor);
+    }
+
+    private static MethodHandle bindOptional(
+        final Linker linker,
+        final SymbolLookup lookup,
+        final String symbolName,
+        final FunctionDescriptor descriptor
+    ) {
+        return lookup.find(symbolName)
+            .map(symbol -> linker.downcallHandle(symbol, descriptor))
+            .orElse(null);
     }
 
     /**
@@ -1100,5 +1584,6 @@ public final class GoldLeafNativeBridge {
 
     public static void clearThreadLocalScratch() {
         MASK_SCRATCH.remove();
+        DEFLATE_SCRATCH.remove();
     }
 }

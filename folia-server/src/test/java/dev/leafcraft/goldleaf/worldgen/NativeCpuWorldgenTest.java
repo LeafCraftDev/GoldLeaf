@@ -902,6 +902,186 @@ public final class NativeCpuWorldgenTest {
         }
     }
 
+    @Test
+    @DisplayName("Native C11 Cave+Canyon CARVER_MASK matches Mojang Java CarvingMask bit-for-bit across 64 chunks and fails closed on unsupported carvers")
+    void nativeCarverMaskMatchesVanillaJavaBitExactly() {
+        assertTrue(NativeCpuWorldgenBridge.isAvailable(), "NativeCpuWorldgenBridge must be available");
+
+        final net.minecraft.world.level.chunk.ChunkGenerator mockGen =
+            org.mockito.Mockito.mock(net.minecraft.world.level.chunk.ChunkGenerator.class);
+        org.mockito.Mockito.when(mockGen.getMinY()).thenReturn(-64);
+        org.mockito.Mockito.when(mockGen.getGenDepth()).thenReturn(384);
+        org.mockito.Mockito.when(mockGen.getSeaLevel()).thenReturn(63);
+        final net.minecraft.world.level.levelgen.WorldGenerationContext wgCtx =
+            new net.minecraft.world.level.levelgen.WorldGenerationContext(
+                mockGen,
+                new net.minecraft.world.level.LevelHeightAccessor() {
+                    @Override public int getHeight() { return 384; }
+                    @Override public int getMinY() { return -64; }
+                }
+            );
+        final net.minecraft.world.level.levelgen.carver.CaveWorldCarver overworldCave =
+            new net.minecraft.world.level.levelgen.carver.CaveWorldCarver(
+                0.15f,
+                net.minecraft.world.level.levelgen.heightproviders.UniformHeight.of(
+                    net.minecraft.world.level.levelgen.VerticalAnchor.aboveBottom(8),
+                    net.minecraft.world.level.levelgen.VerticalAnchor.absolute(180)
+                ),
+                net.minecraft.util.valueproviders.VeryBiasedToBottomInt.of(1, 15),
+                net.minecraft.util.valueproviders.TrapezoidFloat.of(0.0f, 2.0f, 0.5f),
+                true,
+                net.minecraft.util.valueproviders.ConstantFloat.of(0.5f),
+                net.minecraft.util.valueproviders.UniformFloat.of(0.7f, 1.4f),
+                net.minecraft.util.valueproviders.UniformFloat.of(0.8f, 1.3f),
+                net.minecraft.util.valueproviders.ConstantFloat.of(1.0f),
+                net.minecraft.util.valueproviders.UniformFloat.of(-1.0f, -0.4f)
+            );
+        final net.minecraft.world.level.levelgen.carver.CanyonWorldCarver overworldCanyon =
+            new net.minecraft.world.level.levelgen.carver.CanyonWorldCarver(
+                0.08f,
+                net.minecraft.world.level.levelgen.heightproviders.UniformHeight.of(
+                    net.minecraft.world.level.levelgen.VerticalAnchor.absolute(10),
+                    net.minecraft.world.level.levelgen.VerticalAnchor.absolute(67)
+                ),
+                net.minecraft.util.valueproviders.UniformFloat.of(-0.125f, 0.125f),
+                new net.minecraft.world.level.levelgen.carver.CanyonWorldCarver.Shape(
+                    net.minecraft.util.valueproviders.UniformFloat.of(0.75f, 1.25f),
+                    net.minecraft.util.valueproviders.TrapezoidFloat.of(0.0f, 6.0f, 2.0f),
+                    3,
+                    net.minecraft.util.valueproviders.ClampedNormalFloat.of(1.0f, 0.1f, 0.75f, 1.25f),
+                    1.0f,
+                    0.0f,
+                    net.minecraft.util.valueproviders.ConstantFloat.of(3.0f)
+                )
+            );
+        final List<net.minecraft.world.level.levelgen.carver.WorldCarver> carvers = List.of(overworldCave, overworldCanyon);
+        final long baseSeed = 42424242L;
+        final int minY = -63;
+        final int maxY = 312;
+        final int wordsPerCol = 12;
+        int nonEmptyCount = 0;
+
+        final net.minecraft.world.level.levelgen.WorldgenRandom random =
+            new net.minecraft.world.level.levelgen.WorldgenRandom(
+                new net.minecraft.world.level.levelgen.LegacyRandomSource(0L)
+            );
+
+        for (int cx = -4; cx < 4; cx++) {
+            for (int cz = -4; cz < 4; cz++) {
+                final net.minecraft.world.level.ChunkPos pos = new net.minecraft.world.level.ChunkPos(cx, cz);
+                final net.minecraft.world.level.chunk.CarvingMask expected =
+                    new net.minecraft.world.level.chunk.CarvingMask(minY, maxY);
+                for (int dx = -8; dx <= 8; dx++) {
+                    for (int dz = -8; dz <= 8; dz++) {
+                        final net.minecraft.world.level.ChunkPos src =
+                            new net.minecraft.world.level.ChunkPos(cx + dx, cz + dz);
+                        for (int idx = 0; idx < carvers.size(); idx++) {
+                            final net.minecraft.world.level.levelgen.carver.WorldCarver carver = carvers.get(idx);
+                            random.setLargeFeatureSeed(baseSeed + idx, src.x(), src.z());
+                            if (carver.isStartChunk(random)) {
+                                carver.carve(wgCtx, random, pos, src, expected);
+                            }
+                        }
+                    }
+                }
+
+                final net.minecraft.world.level.chunk.CarvingMask actual =
+                    new net.minecraft.world.level.chunk.CarvingMask(minY, maxY);
+                assertTrue(
+                    NativeCpuCarverAccelerator.tryComputeCarverMask(carvers, wgCtx, baseSeed, cx, cz, actual),
+                    "Native C11 carver mask must handle vanilla Cave + Canyon carvers"
+                );
+                assertEquals(expected.isEmpty(), actual.isEmpty(), "Empty parity mismatch at (" + cx + "," + cz + ")");
+                if (!expected.isEmpty()) {
+                    nonEmptyCount++;
+                    assertArrayEquals(
+                        expected.goldleaf$packColumnMasks(-64, wordsPerCol),
+                        actual.goldleaf$packColumnMasks(-64, wordsPerCol),
+                        "Bit-exact CarvingMask mismatch at (" + cx + "," + cz + ")"
+                    );
+                }
+            }
+        }
+        assertTrue(nonEmptyCount > 10, "Expected at least 10 carved chunks across 64-chunk sweep, got " + nonEmptyCount);
+
+        // Fail-closed check on unsupported custom WorldCarver (S-004)
+        final net.minecraft.world.level.levelgen.carver.WorldCarver unsupported =
+            new net.minecraft.world.level.levelgen.carver.WorldCarver() {
+                @Override public boolean carve(
+                    final net.minecraft.world.level.levelgen.WorldGenerationContext c,
+                    final net.minecraft.util.RandomSource r,
+                    final net.minecraft.world.level.ChunkPos p,
+                    final net.minecraft.world.level.ChunkPos s,
+                    final net.minecraft.world.level.chunk.CarverOutput o
+                ) { return false; }
+                @Override public boolean isStartChunk(final net.minecraft.util.RandomSource r) { return false; }
+                @Override public com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.levelgen.carver.WorldCarver> codec() { return null; }
+            };
+        assertFalse(
+            NativeCpuCarverAccelerator.tryComputeCarverMask(
+                List.of(unsupported), wgCtx, baseSeed, 0, 0, new net.minecraft.world.level.chunk.CarvingMask(minY, maxY)
+            ),
+            "Unsupported custom WorldCarver must fail closed to Java"
+        );
+    }
+
+    @Test
+    @DisplayName("Native C11 Beardifier terrain entrypoint matches scalar == SIMD bit-for-bit across all 5 adjustment modes")
+    void nativeBeardifierTerrainMatchesScalarAndModifiesVoxels() {
+        assertTrue(NativeCpuWorldgenBridge.isAvailable(), "NativeCpuWorldgenBridge must be available");
+        final int sections = 4;
+        final int voxBytes = sections * 4096;
+        try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+            final int[] padj = new int[512 * 256];
+            final double[] origins = new double[512 * 3];
+            for (int p = 0; p < 512; p++) {
+                for (int i = 0; i < 256; i++) {
+                    final int p0 = (i + p * 7) & 255;
+                    final int p1 = (p0 + 1) & 255;
+                    padj[p * 256 + i] = p0 | (p1 << 8);
+                }
+                origins[p * 3] = (p & 31) * 0.25;
+                origins[p * 3 + 1] = ((p >>> 2) & 31) * 0.125;
+                origins[p * 3 + 2] = ((p >>> 4) & 31) * 0.5;
+            }
+            final java.lang.foreign.MemorySegment padjSeg = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, padj);
+            final java.lang.foreign.MemorySegment origSeg = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, origins);
+            final java.lang.foreign.MemorySegment voxBase = arena.allocate(voxBytes);
+            final java.lang.foreign.MemorySegment voxScalar = arena.allocate(voxBytes);
+            final java.lang.foreign.MemorySegment voxSimd = arena.allocate(voxBytes);
+            final int[] items = new int[] {
+                18, 44, -30,  24, 52, -24,  46, 1,
+                20, 50, -28,  26, 58, -22,  52, 2,
+                16, 56, -26,  22, 64, -20,  58, 3,
+                22, 40, -32,  28, 48, -26,  40, 4,
+                21, 54, -25,   0,  0,   0,   0, 5
+            };
+            final java.lang.foreign.MemorySegment itemsSeg = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, items);
+
+            try {
+                NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_SCALAR);
+                assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
+                    NativeCpuWorldgenBridge.DIM_OVERWORLD, 16, 32, -32, sections, 63, -54, 0, voxBase, padjSeg, origSeg
+                ));
+                assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8ChunkBeard(
+                    NativeCpuWorldgenBridge.DIM_OVERWORLD, 16, 32, -32, sections, 63, -54, 0, voxScalar, itemsSeg, 5, padjSeg, origSeg
+                ));
+                NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+                assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8ChunkBeard(
+                    NativeCpuWorldgenBridge.DIM_OVERWORLD, 16, 32, -32, sections, 63, -54, 0, voxSimd, itemsSeg, 5, padjSeg, origSeg
+                ));
+            } finally {
+                NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+            }
+
+            final byte[] baseArr = voxBase.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+            final byte[] scalarArr = voxScalar.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+            final byte[] simdArr = voxSimd.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+            assertArrayEquals(scalarArr, simdArr, "Scalar vs SIMD Beardifier terrain must be bit-exact");
+            assertFalse(java.util.Arrays.equals(baseArr, scalarArr), "Beardifier items must alter terrain voxels");
+        }
+    }
+
     private static ConceptModule buildSyntheticSeededModule(final String fnName, final double bias) {
         final ConceptExpr x = new ConceptExpr.Var("x", ConceptType.F64);
         final ConceptExpr y = new ConceptExpr.Var("y", ConceptType.F64);

@@ -118,6 +118,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
         private volatile MethodHandle biomeRTreeHandle;
         private volatile MethodHandle sectionPaletteFillHandle;
         private volatile MethodHandle terrainU8Handle;
+        private volatile MethodHandle terrainU8BeardHandle;
         private volatile MethodHandle applyVanillaSurfaceHandle;
 
         private LoadedAotLibrary(
@@ -383,6 +384,57 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
                 return rc == 0;
             } catch (final Throwable t) {
                 LOGGER.warn("[GoldLeaf-AOT S-004] Terrain u8 downcall failed: {}", t.getMessage());
+                return false;
+            } finally {
+                this.lifecycleLock.readLock().unlock();
+            }
+        }
+
+        /**
+         * Invokes {@code gl_cpu_terrain_u8_chunk_beard(..., const int32_t* beardItems8, int beardCount) -> int}
+         * via cached non-critical FFM.
+         */
+        public boolean tryInvokeTerrainU8ChunkBeard(
+            final int originBx,
+            final int originBy,
+            final int originBz,
+            final int sectionCount,
+            final int seaLevel,
+            final int deepFluidY,
+            final int defaultFluidIsAir,
+            final MemorySegment outVoxels,
+            final MemorySegment beardItems8,
+            final int beardCount
+        ) {
+            if (outVoxels == null || sectionCount <= 0 || beardCount < 0 || (beardCount > 0 && beardItems8 == null)) {
+                return false;
+            }
+            this.lifecycleLock.readLock().lock();
+            try {
+                if (this.retired || this.arenaClosed) {
+                    return false;
+                }
+                MethodHandle mh = this.terrainU8BeardHandle;
+                if (mh == null) {
+                    mh = this.linker.downcallHandle(
+                        this.lookup.findOrThrow(CpuSimdCBackendEmitter.TERRAIN_U8_BEARD_KERNEL_NAME),
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                        )
+                    );
+                    this.terrainU8BeardHandle = mh;
+                }
+                final MemorySegment beardSeg = beardItems8 != null ? beardItems8 : MemorySegment.NULL;
+                final int rc = (int) mh.invokeExact(
+                    originBx, originBy, originBz, sectionCount, seaLevel, deepFluidY, defaultFluidIsAir,
+                    outVoxels, beardSeg, beardCount
+                );
+                return rc == 0;
+            } catch (final Throwable t) {
+                LOGGER.warn("[GoldLeaf-AOT S-004] Terrain u8 beard downcall failed: {}", t.getMessage());
                 return false;
             } finally {
                 this.lifecycleLock.readLock().unlock();

@@ -1,7 +1,7 @@
 # goldleaf-ADR-015 — Region-Safe Fake Player / Bot SPI (`LeafFuzz` & Technical SMP Carpet-Class Workflows)
 
-**Status:** In Progress
-**Date:** 2026-11-21
+**Status:** Accepted (Implemented & Live-Verified)
+**Date:** 2026-11-21 (Updated 2026-12-11: loopback NMS `ServerPlayer` + `EmbeddedChannel` bridge & `/bot action` live-verified via `scripts/verify_goldleaf_protocols_and_bots_e2e.py`)
 
 ## Context
 

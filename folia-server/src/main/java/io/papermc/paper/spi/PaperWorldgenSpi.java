@@ -35,6 +35,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Zero product or config coupling: returns {@code false} when no Layer 2 accelerator is
  * registered so vanilla chunk generation executes untouched.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-004, goldleaf-ADR-017, goldleaf-ADR-026, goldleaf-ADR-029
  */
 public final class PaperWorldgenSpi {
 
@@ -192,6 +194,21 @@ public final class PaperWorldgenSpi {
         }
 
         default boolean isCarverAlreadyApplied(final ChunkAccess chunk) {
+            return false;
+        }
+
+        default boolean tryComputeCarverMask(
+            final List<net.minecraft.world.level.levelgen.carver.WorldCarver> uniformCarvers,
+            final net.minecraft.world.level.levelgen.WorldGenerationContext context,
+            final long baseSeed,
+            final int chunkX,
+            final int chunkZ,
+            final net.minecraft.world.level.chunk.CarvingMask mask
+        ) {
+            return false;
+        }
+
+        default boolean tryPrimePostCarverHeightmaps(final ChunkAccess chunk, final boolean carvedMotionDiff) {
             return false;
         }
 
@@ -356,6 +373,23 @@ public final class PaperWorldgenSpi {
     public static boolean isCarverAlreadyApplied(final ChunkAccess chunk) {
         final Provider p = provider;
         return p != null && p.isCarverAlreadyApplied(chunk);
+    }
+
+    public static boolean tryComputeCarverMask(
+        final List<net.minecraft.world.level.levelgen.carver.WorldCarver> uniformCarvers,
+        final net.minecraft.world.level.levelgen.WorldGenerationContext context,
+        final long baseSeed,
+        final int chunkX,
+        final int chunkZ,
+        final net.minecraft.world.level.chunk.CarvingMask mask
+    ) {
+        final Provider p = provider;
+        return p != null && p.tryComputeCarverMask(uniformCarvers, context, baseSeed, chunkX, chunkZ, mask);
+    }
+
+    public static boolean tryPrimePostCarverHeightmaps(final ChunkAccess chunk, final boolean carvedMotionDiff) {
+        final Provider p = provider;
+        return p != null && p.tryPrimePostCarverHeightmaps(chunk, carvedMotionDiff);
     }
 
     public static void recordStageTiming(final int stageOrdinal, final long elapsedNanos) {

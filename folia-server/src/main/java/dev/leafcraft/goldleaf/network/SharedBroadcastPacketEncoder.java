@@ -3,8 +3,10 @@ package dev.leafcraft.goldleaf.network;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.ChannelHandler;
 import io.netty.util.ReferenceCountUtil;
 import java.util.Collection;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -12,6 +14,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
@@ -177,10 +180,45 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
      */
     public static boolean isEligiblePacket(final @Nullable Packet<?> packet) {
         return packet instanceof ClientboundMoveEntityPacket
+            || packet instanceof ClientboundEntityPositionSyncPacket
             || packet instanceof ClientboundSetEntityDataPacket
             || packet instanceof ClientboundRotateHeadPacket
             || packet instanceof ClientboundTeleportEntityPacket
             || packet instanceof ClientboundSetEntityMotionPacket;
+    }
+
+    private static boolean containsIgnoreCaseAscii(final String haystack, final String needleLower) {
+        final int nLen = needleLower.length();
+        final int limit = haystack.length() - nLen;
+        for (int i = 0; i <= limit; i++) {
+            boolean match = true;
+            for (int j = 0; j < nLen; j++) {
+                char c = haystack.charAt(i + j);
+                if (c >= 'A' && c <= 'Z') {
+                    c = (char) (c + ('a' - 'A'));
+                }
+                if (c != needleLower.charAt(j)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isInterceptorHandlerName(final @Nullable String handlerName) {
+        if (handlerName == null || handlerName.isEmpty()) {
+            return false;
+        }
+        return containsIgnoreCaseAscii(handlerName, "protocol")
+            || containsIgnoreCaseAscii(handlerName, "packetevents")
+            || containsIgnoreCaseAscii(handlerName, "pe-")
+            || containsIgnoreCaseAscii(handlerName, "via")
+            || containsIgnoreCaseAscii(handlerName, "interceptor")
+            || containsIgnoreCaseAscii(handlerName, "denizen");
     }
 
     /**
@@ -202,14 +240,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 || channel.pipeline().context(net.minecraft.network.HandlerNames.ENCODER) == null) {
                 return true;
             }
-            for (final String handlerName : channel.pipeline().names()) {
-                final String lower = handlerName.toLowerCase(java.util.Locale.ROOT);
-                if (lower.contains("protocol")
-                    || lower.contains("packetevents")
-                    || lower.contains("pe-")
-                    || lower.contains("via")
-                    || lower.contains("interceptor")
-                    || lower.contains("denizen")) {
+            for (final Map.Entry<String, ChannelHandler> entry : channel.pipeline()) {
+                if (isInterceptorHandlerName(entry.getKey())) {
                     return true;
                 }
             }
@@ -280,15 +312,27 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         Objects.requireNonNull(sharedSink, "sharedSink");
         Objects.requireNonNull(fallback, "fallback");
 
-        if (threshold <= 0 || viewers.size() < threshold || !eligibilityCheck.test(packet)) {
+        final int viewerCount = viewers.size();
+        if (threshold <= 0 || viewerCount < threshold || !eligibilityCheck.test(packet)) {
             return new BroadcastResult(false, 0, 0);
         }
 
+        @SuppressWarnings("unchecked")
+        final C[] snapshot = (C[]) new Object[viewerCount];
+        final boolean[] intercepted = new boolean[viewerCount];
+        int count = 0;
         int eligibleCount = 0;
         for (final C viewer : viewers) {
-            if (!interceptorGuard.hasPerPlayerInterceptor(viewer)) {
+            if (count >= snapshot.length) {
+                break;
+            }
+            snapshot[count] = viewer;
+            final boolean isIntercepted = interceptorGuard.hasPerPlayerInterceptor(viewer);
+            intercepted[count] = isIntercepted;
+            if (!isIntercepted) {
                 eligibleCount++;
             }
+            count++;
         }
         if (eligibleCount < threshold) {
             return new BroadcastResult(false, 0, 0);
@@ -311,8 +355,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         int sharedDelivered = 0;
         int fallbackDelivered = 0;
         try {
-            for (final C viewer : viewers) {
-                if (interceptorGuard.hasPerPlayerInterceptor(viewer)) {
+            for (int i = 0; i < count; i++) {
+                final C viewer = snapshot[i];
+                if (intercepted[i]) {
                     fallback.sendPerPlayer(viewer, packet);
                     fallbackDelivered++;
                 } else {

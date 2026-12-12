@@ -45,7 +45,33 @@ class GoldLeafNativeBridgeTest {
         assertTrue(GoldLeafNativeBridge.isAvailable(), "libgoldleaf_native.so must load on Linux test runner");
         assertEquals(GoldLeafNativeBridge.EXPECTED_ABI_VERSION, GoldLeafNativeBridge.abiVersion());
         final int activeIsa = GoldLeafNativeBridge.activeIsa();
-        assertTrue(activeIsa == GoldLeafNativeBridge.ISA_SCALAR || activeIsa == GoldLeafNativeBridge.ISA_AVX2);
+        assertTrue(
+            activeIsa == GoldLeafNativeBridge.ISA_SCALAR
+                || activeIsa == GoldLeafNativeBridge.ISA_AVX2
+                || activeIsa == GoldLeafNativeBridge.ISA_NEON
+                || activeIsa == GoldLeafNativeBridge.ISA_NEON_DOTPROD
+                || activeIsa == GoldLeafNativeBridge.ISA_AVX512
+                || activeIsa == GoldLeafNativeBridge.ISA_AVX512_VNNI,
+            "Unexpected active ISA: " + activeIsa
+        );
+        assertFalse(GoldLeafNativeBridge.isaDisplayName(activeIsa).startsWith("UNKNOWN"));
+        assertEquals("AVX-512", GoldLeafNativeBridge.isaDisplayName(GoldLeafNativeBridge.ISA_AVX512));
+        assertEquals("AVX-512+VNNI", GoldLeafNativeBridge.isaDisplayName(GoldLeafNativeBridge.ISA_AVX512_VNNI));
+        final String arch = NativeLibraryFallbackCompiler.normalizeArch(System.getProperty("os.arch", ""));
+        if ("x86_64".equals(arch)) {
+            assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_NEON));
+            assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_NEON_DOTPROD));
+            if (activeIsa < GoldLeafNativeBridge.ISA_AVX512) {
+                assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_AVX512));
+            }
+            if (activeIsa < GoldLeafNativeBridge.ISA_AVX512_VNNI) {
+                assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_AVX512_VNNI));
+            }
+        } else if ("aarch64".equals(arch)) {
+            assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_AVX2));
+            assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_AVX512));
+            assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_AVX512_VNNI));
+        }
         assertNotNull(LcaNativeCodecSpi.active(), "GoldLeafLcaNativeCodecProvider must be discovered via ServiceLoader");
     }
 

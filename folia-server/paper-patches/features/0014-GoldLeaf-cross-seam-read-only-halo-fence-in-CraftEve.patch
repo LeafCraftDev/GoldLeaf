@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 20:34:45 -0600
+Subject: [PATCH] GoldLeaf: cross-seam read-only halo fence in
+ CraftEventFactory
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+index faf1dd73f21aaa63a412da4001ae68756bea8b32..f32c0c62560d664e67355c6a20b313cebd1ab2e0 100644
+--- a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
++++ b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+@@ -930,7 +930,30 @@ public class CraftEventFactory {
+         return event;
+     }
+ 
++    // GoldLeaf start - cross-seam read-only halo fence before CraftBlockState reads (ADR-034 / ADR-036, F-001)
++    private static boolean isFencedCrossSeamBlockTarget(final LevelAccessor level, final BlockPos target) {
++        final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence =
++            io.papermc.paper.threadedregions.spi.RegionShardFence.get();
++        if (shardFence == null
++            || !(level instanceof ServerLevel serverLevel)
++            || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++            || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel, target)) {
++            return false;
++        }
++        final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
++        final int regionShift = rawShift >= 31 ? 4 : rawShift;
++        return shardFence.isRemoteLeasedSection(
++            serverLevel,
++            (target.getX() >> 4) >> regionShift,
++            (target.getZ() >> 4) >> regionShift
++        );
++    }
++    // GoldLeaf end
++
+     public static boolean handleMoistureChangeEvent(Level level, BlockPos pos, net.minecraft.world.level.block.state.BlockState state, @net.minecraft.world.level.block.Block.UpdateFlags int flags) {
++        if (isFencedCrossSeamBlockTarget(level, pos)) {
++            return false;
++        }
+         CraftBlockState snapshot = CraftBlockStates.getBlockState(level, pos);
+         snapshot.setBlock(state);
+ 
+@@ -955,6 +978,10 @@ public class CraftEventFactory {
+             return !checkSetResult || result;
+         }
+ 
++        if (isFencedCrossSeamBlockTarget(level, target)) {
++            return false;
++        }
++
+         CraftBlockState snapshot = CraftBlockStates.getBlockState(level, target);
+         snapshot.setBlock(state);
+ 
+@@ -1283,6 +1310,9 @@ public class CraftEventFactory {
+     }
+ 
+     public static boolean handleBlockGrowEvent(Level level, BlockPos pos, net.minecraft.world.level.block.state.BlockState state, @net.minecraft.world.level.block.Block.UpdateFlags int flags) {
++        if (isFencedCrossSeamBlockTarget(level, pos)) {
++            return false;
++        }
+         CraftBlockState snapshot = CraftBlockStates.getBlockState(level, pos);
+         snapshot.setBlock(state);
+ 
+@@ -1296,6 +1326,9 @@ public class CraftEventFactory {
+     }
+ 
+     public static boolean handleCauldronLevelChangeEvent(Level level, BlockPos pos, net.minecraft.world.level.block.state.BlockState newState, @Nullable Entity entity, CauldronLevelChangeEvent.ChangeReason reason) {
++        if (isFencedCrossSeamBlockTarget(level, pos)) {
++            return false;
++        }
+         CraftBlockState snapshot = CraftBlockStates.getBlockState(level, pos);
+         snapshot.setBlock(newState);
+ 
+@@ -1984,6 +2017,9 @@ public class CraftEventFactory {
+     }
+ 
+     public static boolean handleBlockFormEvent(Level level, BlockPos pos, net.minecraft.world.level.block.state.BlockState state, @net.minecraft.world.level.block.Block.UpdateFlags int flags, @Nullable Entity entity, boolean checkSetResult) {
++        if (isFencedCrossSeamBlockTarget(level, pos)) {
++            return false;
++        }
+         CraftBlockState snapshot = CraftBlockStates.getBlockState(level, pos);
+         snapshot.setBlock(state);
+ 

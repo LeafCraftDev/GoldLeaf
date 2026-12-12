@@ -45,6 +45,18 @@ public final class NativeCpuWorldgenBridge {
     public static final int ISA_AUTO = -1;
     public static final int ISA_SCALAR = 0;
     public static final int ISA_AVX2 = 1;
+    public static final int ISA_NEON = 2;
+    public static final int ISA_AVX512 = 4;
+
+    public static String isaDisplayName(final int isa) {
+        return switch (isa) {
+            case ISA_SCALAR -> "SCALAR";
+            case ISA_AVX2 -> "AVX2+BMI2";
+            case ISA_NEON -> "NEON";
+            case ISA_AVX512 -> "AVX-512";
+            default -> "UNKNOWN(" + isa + ")";
+        };
+    }
 
     public static final int DIM_OVERWORLD = 0;
     public static final int DIM_NETHER = 1;
@@ -78,6 +90,8 @@ public final class NativeCpuWorldgenBridge {
         MethodHandle vanillaStructuralHash,
         MethodHandle vanillaBiomeRTreeChunk,
         MethodHandle vanillaTerrainU8Chunk,
+        MethodHandle vanillaTerrainU8ChunkBeard,
+        MethodHandle carverMaskChunk,
         MethodHandle vanillaApplySurfaceChunk
     ) {
     }
@@ -560,6 +574,29 @@ public final class NativeCpuWorldgenBridge {
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
                 )
             );
+            final MethodHandle vanillaTerrainU8ChunkBeard = linker.downcallHandle(
+                lookup.findOrThrow("gl_wg_vanilla_terrain_u8_chunk_beard"),
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                )
+            );
+            final MethodHandle carverMaskChunk = linker.downcallHandle(
+                lookup.findOrThrow("gl_wg_carver_mask_chunk"),
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                )
+            );
             final MethodHandle vanillaApplySurfaceChunk = linker.downcallHandle(
                 lookup.findOrThrow("gl_wg_vanilla_apply_surface_chunk"),
                 FunctionDescriptor.of(
@@ -582,6 +619,10 @@ public final class NativeCpuWorldgenBridge {
                     final int ignored = (int) setIsaOverride.invokeExact(ISA_SCALAR);
                 } else if ("avx2".equals(norm)) {
                     final int ignored = (int) setIsaOverride.invokeExact(ISA_AVX2);
+                } else if ("avx512".equals(norm) || "avx-512".equals(norm) || "avx512-vnni".equals(norm) || "avx512_vnni".equals(norm)) {
+                    final int ignored = (int) setIsaOverride.invokeExact(ISA_AVX512);
+                } else if ("neon".equals(norm) || "neon-dotprod".equals(norm)) {
+                    final int ignored = (int) setIsaOverride.invokeExact(ISA_NEON);
                 }
             }
 
@@ -595,6 +636,8 @@ public final class NativeCpuWorldgenBridge {
                 vanillaStructuralHash,
                 vanillaBiomeRTreeChunk,
                 vanillaTerrainU8Chunk,
+                vanillaTerrainU8ChunkBeard,
+                carverMaskChunk,
                 vanillaApplySurfaceChunk
             );
         } catch (final Throwable t) {
@@ -668,6 +711,70 @@ public final class NativeCpuWorldgenBridge {
             return rc == GL_WG_OK;
         } catch (final Throwable t) {
             warnOnce("gl_wg_vanilla_terrain_u8_chunk failed", t);
+            return false;
+        }
+    }
+
+    public static boolean invokeVanillaTerrainU8ChunkBeard(
+        final int dimensionId,
+        final int originBx,
+        final int originBy,
+        final int originBz,
+        final int sectionCount,
+        final int seaLevel,
+        final int deepFluidY,
+        final int defaultFluidIsAir,
+        final MemorySegment outVoxels,
+        final MemorySegment beardItems8,
+        final int beardCount,
+        final MemorySegment perlinPAdj,
+        final MemorySegment perlinOrigins
+    ) {
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return false;
+        }
+        try {
+            final MemorySegment beardSeg = beardItems8 != null ? beardItems8 : MemorySegment.NULL;
+            final int rc = (int) h.vanillaTerrainU8ChunkBeard().invokeExact(
+                dimensionId, originBx, originBy, originBz,
+                sectionCount, seaLevel, deepFluidY, defaultFluidIsAir,
+                outVoxels, beardSeg, beardCount,
+                perlinPAdj, perlinOrigins
+            );
+            return rc == GL_WG_OK;
+        } catch (final Throwable t) {
+            warnOnce("gl_wg_vanilla_terrain_u8_chunk_beard failed", t);
+            return false;
+        }
+    }
+
+    public static boolean invokeCarverMaskChunk(
+        final MemorySegment specs,
+        final int specCount,
+        final int chunkX,
+        final int chunkZ,
+        final int minGenY,
+        final int genDepth,
+        final int minCarveY,
+        final int maxCarveY,
+        final int wordsPerCol,
+        final MemorySegment outColMasks,
+        final MemorySegment outAnyCarved
+    ) {
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return false;
+        }
+        try {
+            final int rc = (int) h.carverMaskChunk().invokeExact(
+                specs, specCount, chunkX, chunkZ,
+                minGenY, genDepth, minCarveY, maxCarveY,
+                wordsPerCol, outColMasks, outAnyCarved
+            );
+            return rc == GL_WG_OK;
+        } catch (final Throwable t) {
+            warnOnce("gl_wg_carver_mask_chunk failed", t);
             return false;
         }
     }

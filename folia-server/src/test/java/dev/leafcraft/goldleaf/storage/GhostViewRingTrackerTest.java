@@ -277,10 +277,14 @@ public final class GhostViewRingTrackerTest {
         assertTrue(registry.isInvalidated(101L, sharedChunk));
         assertTrue(registry.isInvalidated(202L, sharedChunk));
         assertFalse(registry.isInvalidated(101L, privateChunkA));
+        assertTrue(viewerA.isInvalidated(sharedChunk), "Viewer A must observe cross-region invalidation immediately for live recall");
+        assertTrue(viewerB.isInvalidated(sharedChunk), "Viewer B must observe cross-region invalidation immediately for live recall");
+        assertFalse(viewerA.isInvalidated(privateChunkA));
 
         // Viewer A recalls sharedChunk -> sees invalidation -> must resend
         final long recalledA = viewerA.pollRecallDigest(sharedChunk);
         assertEquals(GhostViewRingTracker.INVALIDATED_OR_ABSENT, recalledA);
+        assertFalse(viewerA.isInvalidated(sharedChunk), "Recalled chunk is no longer ghosted/invalidated");
         assertFalse(viewerA.canSkipChunkPacketResend(recalledA, digest));
         assertEquals(1L, viewerA.invalidationCount());
         assertEquals(1, registry.viewerCountForChunk(sharedChunk)); // Viewer B still tracked

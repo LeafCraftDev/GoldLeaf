@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -23,6 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
@@ -114,6 +116,12 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         private volatile float xRot;
         private volatile float yHeadRot;
         private volatile boolean onGround;
+        private volatile double lastSentX = Double.NaN;
+        private volatile double lastSentY = Double.NaN;
+        private volatile double lastSentZ = Double.NaN;
+        private volatile float lastSentYRot = Float.NaN;
+        private volatile float lastSentXRot = Float.NaN;
+        private volatile boolean lastSentOnGround;
         private volatile long lastPacketSentMs;
         private final Set<UUID> viewers = ConcurrentHashMap.newKeySet();
 
@@ -141,6 +149,24 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             this.xRot = entry.xRot();
             this.yHeadRot = entry.yHeadRot();
             this.onGround = entry.onGround();
+        }
+
+        boolean hasKinematicDelta() {
+            return Double.doubleToLongBits(this.x) != Double.doubleToLongBits(this.lastSentX)
+                || Double.doubleToLongBits(this.y) != Double.doubleToLongBits(this.lastSentY)
+                || Double.doubleToLongBits(this.z) != Double.doubleToLongBits(this.lastSentZ)
+                || Float.floatToIntBits(this.yRot) != Float.floatToIntBits(this.lastSentYRot)
+                || Float.floatToIntBits(this.xRot) != Float.floatToIntBits(this.lastSentXRot)
+                || this.onGround != this.lastSentOnGround;
+        }
+
+        void markPositionSent() {
+            this.lastSentX = this.x;
+            this.lastSentY = this.y;
+            this.lastSentZ = this.z;
+            this.lastSentYRot = this.yRot;
+            this.lastSentXRot = this.xRot;
+            this.lastSentOnGround = this.onGround;
         }
 
         public int entityId() {
@@ -192,8 +218,12 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
     private final ConcurrentHashMap<UUID, RemotePlayerSnapshot> remoteSnapshots = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, ServerPlayer> residentReplicas = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, VirtualReplicaState> ring2VirtualReplicas = new ConcurrentHashMap<>();
+    private final Set<UUID> ring3CulledIds = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<UUID, Integer> promotedEntityIds = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> lastPreWarmMs = new ConcurrentHashMap<>();
+    private final Set<UUID> joiningPlayerGuards = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<UUID, CompletableFuture<Void>> pendingReplicaRemovals = new ConcurrentHashMap<>();
+    private volatile Predicate<UUID> localAuthorityCheck = CrossShardPlayerReplicaManager::hasLiveServerPlayerOrPendingConnection;
 
     private final LongAdder kinematicBatchesBroadcast = new LongAdder();
     private final LongAdder kinematicBatchesReceived = new LongAdder();
@@ -254,6 +284,75 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
 
     public static boolean isActive() {
         return active() != null;
+    }
+
+    /**
+     * Marks {@code playerId} as actively joining this shard during {@code PrepareSpawnTask} so
+     * inbound {@code 0x1C} kinematics from the origin shard cannot spawn a competing resident
+     * replica before {@code PlayerList#placeNewPlayer} finishes ({@code F-001}, {@code S-002}).
+     */
+    public void markJoiningPlayerGuard(final UUID playerId) {
+        if (playerId == null) {
+            return;
+        }
+        this.joiningPlayerGuards.add(playerId);
+        this.remoteSnapshots.remove(playerId);
+        final VirtualReplicaState virtual = this.ring2VirtualReplicas.remove(playerId);
+        if (virtual != null) {
+            despawnVirtualReplicaForAllViewers(virtual);
+        }
+        this.promotedEntityIds.remove(playerId);
+    }
+
+    /**
+     * Releases the joining-player replica guard once login either completes in
+     * {@code PlayerList#placeNewPlayer} or aborts in {@code PrepareSpawnTask#close} ({@code S-002}).
+     */
+    public void releaseJoiningPlayerGuard(final UUID playerId) {
+        if (playerId != null) {
+            this.joiningPlayerGuards.remove(playerId);
+        }
+    }
+
+    /**
+     * Returns {@code true} if {@code playerId} is currently local, joining, or mid-teleport on this
+     * shard and therefore must not materialize as a cross-shard resident replica.
+     */
+    boolean isLocallyOwnedOrJoining(final UUID playerId) {
+        if (playerId == null) {
+            return false;
+        }
+        return this.localSamples.containsKey(playerId)
+            || this.joiningPlayerGuards.contains(playerId)
+            || this.localAuthorityCheck.test(playerId);
+    }
+
+    // MinecraftServer.getServer() can be null in headless unit tests.
+    @SuppressWarnings("java:S2583")
+    private static boolean hasLiveServerPlayerOrPendingConnection(final UUID playerId) {
+        final MinecraftServer server = MinecraftServer.getServer();
+        return server != null && server.getPlayerList().hasActiveOrPendingConnection(playerId);
+    }
+
+    void setLocalAuthorityCheckForTest(final Predicate<UUID> check) {
+        this.localAuthorityCheck = Objects.requireNonNull(check, "check");
+    }
+
+    void trackPendingRemovalForTest(final UUID playerId, final CompletableFuture<Void> removal) {
+        final CompletableFuture<Void> tracked = this.pendingReplicaRemovals.merge(
+            playerId,
+            removal,
+            CompletableFuture::allOf
+        );
+        tracked.whenComplete((ignored, err) -> this.pendingReplicaRemovals.remove(playerId, tracked));
+    }
+
+    boolean hasJoiningPlayerGuard(final UUID playerId) {
+        return playerId != null && this.joiningPlayerGuards.contains(playerId);
+    }
+
+    int pendingReplicaRemovalCount() {
+        return this.pendingReplicaRemovals.size();
     }
 
     /**
@@ -389,8 +488,9 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
                     if (staleVirtual != null) {
                         despawnVirtualReplicaForAllViewers(staleVirtual);
                     }
+                    this.ring3CulledIds.remove(entry.getKey());
                     this.promotedEntityIds.remove(entry.getKey());
-                    if (this.config.syncTabList && !this.localSamples.containsKey(entry.getKey())) {
+                    if (this.config.syncTabList && !isLocallyOwnedOrJoining(entry.getKey())) {
                         broadcastTabListRemove(entry.getKey());
                     }
                 }
@@ -443,13 +543,15 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
                 if (virtual != null) {
                     despawnVirtualReplicaForAllViewers(virtual);
                 }
+                this.ring3CulledIds.remove(playerId);
                 this.promotedEntityIds.remove(playerId);
-                if (this.config.syncTabList && !this.localSamples.containsKey(playerId)) {
+                if (this.config.syncTabList && !isLocallyOwnedOrJoining(playerId)) {
                     broadcastTabListRemove(playerId);
                 }
                 continue;
             }
-            if (this.localSamples.containsKey(playerId)) {
+            if (isLocallyOwnedOrJoining(playerId)) {
+                this.ring3CulledIds.remove(playerId);
                 continue;
             }
             if (this.remoteSnapshots.size() >= MAX_REMOTE_SNAPSHOTS && !this.remoteSnapshots.containsKey(playerId)) {
@@ -462,7 +564,10 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             if (previous == null && this.config.syncTabList) {
                 broadcastTabListAdd(playerId, entry.playerName());
             }
-            if (this.config.maxVisibleShadowPlayers > 0 && !this.ring2VirtualReplicas.containsKey(playerId)) {
+            if (this.config.maxVisibleShadowPlayers > 0
+                && !this.ring2VirtualReplicas.containsKey(playerId)
+                && !this.ring3CulledIds.contains(playerId)
+                && !isRing1SaturatedByLocalCrowd()) {
                 dispatchReplicaUpdateIfLiveServer(batch.originShardId(), batch.worldId(), entry);
             }
         }
@@ -475,6 +580,9 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         final String worldId,
         final GoldLeafShardPeerTransport.PlayerKinematicEntry entry
     ) {
+        if (isLocallyOwnedOrJoining(entry.playerId())) {
+            return;
+        }
         final MinecraftServer server = MinecraftServer.getServer();
         if (server == null) {
             return;
@@ -507,6 +615,14 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         }
     }
 
+    boolean isRing1SaturatedByLocalCrowd() {
+        final GoldLeafConfig.Sharding shardingCfg = this.engine.shardingConfig();
+        return shardingCfg != null
+            && shardingCfg.crowdOffload != null
+            && shardingCfg.crowdOffload.enabled
+            && this.localSamples.size() >= Math.max(0, shardingCfg.crowdOffload.ring1MaxLiveReplicas);
+    }
+
     private void applyReplicaUpdateOnRegionThread(
         final MinecraftServer server,
         final ServerLevel level,
@@ -514,8 +630,10 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         final GoldLeafShardPeerTransport.PlayerKinematicEntry entry
     ) {
         if (this.closed.get()
-            || this.localSamples.containsKey(entry.playerId())
-            || this.ring2VirtualReplicas.containsKey(entry.playerId())) {
+            || isLocallyOwnedOrJoining(entry.playerId())
+            || this.ring2VirtualReplicas.containsKey(entry.playerId())
+            || this.ring3CulledIds.contains(entry.playerId())
+            || isRing1SaturatedByLocalCrowd()) {
             return;
         }
         final int chunkX = (int) Math.floor(entry.x()) >> 4;
@@ -556,8 +674,15 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         if (race != null) {
             return;
         }
-        broadcastTabListAdd(entry.playerId(), entry.playerName());
         level.addReplicaPlayer(replica);
+        if (!replica.valid || !replica.inWorld) {
+            // Do not retain an unattached replica whose EntityScheduler has no ticking region (S-002).
+            this.residentReplicas.remove(entry.playerId(), replica);
+            replica.retireScheduler();
+            replica.getBukkitEntity().packetProcessor.close();
+            return;
+        }
+        broadcastTabListAdd(entry.playerId(), entry.playerName());
     }
 
     private static void applyKinematicsToReplica(
@@ -579,42 +704,84 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
      * already lives in {@code spawnLevel} at the same region section, it is left intact for
      * in-place promotion.
      */
-    public java.util.concurrent.CompletableFuture<Void> ensureNoCrossRegionReplicaConflict(
-        final ServerLevel spawnLevel,
+    public CompletableFuture<Void> ensureNoCrossRegionReplicaConflict(
+        final @Nullable ServerLevel spawnLevel,
         final UUID playerId,
         final net.minecraft.world.level.ChunkPos spawnChunk
     ) {
-        final ServerPlayer existing = this.residentReplicas.get(playerId);
-        if (existing == null || existing.isRemoved()) {
-            return java.util.concurrent.CompletableFuture.completedFuture(null);
+        return ensureNoCrossRegionReplicaConflict(spawnLevel, playerId, spawnChunk, -1);
+    }
+
+    /**
+     * Ensures no stale, cross-region, entityId-mismatched, or orphaned resident replica for
+     * {@code playerId} remains in {@code spawnLevel} before {@code PrepareSpawnTask} enters
+     * {@code Ready} ({@code F-001}, {@code S-002}, {@code goldleaf-ADR-036}).
+     */
+    public CompletableFuture<Void> ensureNoCrossRegionReplicaConflict(
+        final @Nullable ServerLevel spawnLevel,
+        final UUID playerId,
+        final net.minecraft.world.level.ChunkPos spawnChunk,
+        final int desiredClientEntityId
+    ) {
+        if (playerId == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        markJoiningPlayerGuard(playerId);
+
+        CompletableFuture<Void> barrier = this.pendingReplicaRemovals.get(playerId);
+
+        final ServerPlayer tracked = this.residentReplicas.get(playerId);
+        if (tracked != null && !tracked.isRemoved()) {
+            final boolean entityIdMatches = desiredClientEntityId <= 0 || tracked.getId() == desiredClientEntityId;
+            if (!tracked.isShardReplica || !entityIdMatches || !isSameFoliaRegion(spawnLevel, tracked, spawnChunk)) {
+                this.residentReplicas.remove(playerId, tracked);
+                final CompletableFuture<Void> removal = scheduleRemoveReplica(tracked);
+                barrier = barrier == null ? removal : CompletableFuture.allOf(barrier, removal);
+            }
+        } else if (tracked != null) {
+            this.residentReplicas.remove(playerId, tracked);
+        }
+
+        if (spawnLevel != null) {
+            final Entity worldEntity = spawnLevel.getEntity(playerId);
+            if (worldEntity instanceof ServerPlayer worldReplica
+                && worldReplica.isShardReplica
+                && worldReplica != tracked
+                && !worldReplica.isRemoved()) {
+                this.residentReplicas.remove(playerId, worldReplica);
+                final CompletableFuture<Void> removal = scheduleRemoveReplica(worldReplica);
+                barrier = barrier == null ? removal : CompletableFuture.allOf(barrier, removal);
+            }
+        }
+
+        return barrier != null ? barrier : CompletableFuture.completedFuture(null);
+    }
+
+    private static boolean isSameFoliaRegion(
+        final @Nullable ServerLevel spawnLevel,
+        final ServerPlayer existing,
+        final net.minecraft.world.level.ChunkPos spawnChunk
+    ) {
+        if (spawnLevel == null || existing.level() != spawnLevel) {
+            return false;
+        }
+        if (spawnLevel.regioniser != null) {
+            final var existingRegion = spawnLevel.regioniser.getRegionAtUnsynchronised(
+                existing.chunkPosition().x(),
+                existing.chunkPosition().z()
+            );
+            final var spawnRegion = spawnLevel.regioniser.getRegionAtUnsynchronised(
+                spawnChunk.x(),
+                spawnChunk.z()
+            );
+            if (existingRegion != null && spawnRegion != null) {
+                return existingRegion == spawnRegion;
+            }
         }
         final int rawShift = io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift();
         final int shift = rawShift >= 31 ? 4 : rawShift;
-        final boolean sameRegion = existing.level() == spawnLevel
-            && (existing.chunkPosition().x() >> shift) == (spawnChunk.x() >> shift)
+        return (existing.chunkPosition().x() >> shift) == (spawnChunk.x() >> shift)
             && (existing.chunkPosition().z() >> shift) == (spawnChunk.z() >> shift);
-        if (sameRegion) {
-            return java.util.concurrent.CompletableFuture.completedFuture(null);
-        }
-        this.residentReplicas.remove(playerId, existing);
-        final java.util.concurrent.CompletableFuture<Void> removed = new java.util.concurrent.CompletableFuture<>();
-        final boolean scheduled = existing.getBukkitEntity().taskScheduler.schedule(
-            (final Entity e) -> {
-                try {
-                    if (e instanceof ServerPlayer sp && sp.isShardReplica && !sp.isRemoved()) {
-                        sp.level().removeReplicaPlayer(sp);
-                    }
-                } finally {
-                    removed.complete(null);
-                }
-            },
-            (final Entity ignored) -> removed.complete(null),
-            1L
-        );
-        if (!scheduled) {
-            removed.complete(null);
-        }
-        return removed;
     }
 
     /**
@@ -681,6 +848,7 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             return false;
         }
         final UUID playerId = player.getUUID();
+        this.joiningPlayerGuards.remove(playerId);
         this.localSamples.remove(playerId);
         this.lastPreWarmMs.remove(playerId);
         if (this.config.maxVisibleShadowPlayers <= 0
@@ -761,6 +929,8 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             return;
         }
         final UUID playerId = player.getUUID();
+        this.joiningPlayerGuards.remove(playerId);
+        this.ring3CulledIds.remove(playerId);
         final LocalPlayerSample removed = this.localSamples.remove(playerId);
         this.lastPreWarmMs.remove(playerId);
         if (!handedOff && !this.closed.get() && this.config.enabled) {
@@ -884,23 +1054,43 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         }
     }
 
-    private static void scheduleRemoveReplica(final ServerPlayer replica) {
-        if (replica.isRemoved()) {
-            return;
+    private CompletableFuture<Void> scheduleRemoveReplica(final ServerPlayer replica) {
+        if (replica == null || replica.isRemoved()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (!replica.valid || !replica.inWorld) {
+            // Replica is not attached to EntityLookup / any ticking region; return completed so callers never hang (S-002).
+            return CompletableFuture.completedFuture(null);
         }
         if (TickThread.isTickThreadFor(replica)) {
             replica.level().removeReplicaPlayer(replica);
-        } else {
-            replica.getBukkitEntity().taskScheduler.schedule(
-                (final Entity scheduled) -> {
-                    if (scheduled instanceof ServerPlayer sp && sp.isShardReplica && !sp.isRemoved()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        final UUID playerId = replica.getUUID();
+        final CompletableFuture<Void> removal = new CompletableFuture<>();
+        final CompletableFuture<Void> tracked = this.pendingReplicaRemovals.merge(
+            playerId,
+            removal,
+            CompletableFuture::allOf
+        );
+        tracked.whenComplete((ignored, err) -> this.pendingReplicaRemovals.remove(playerId, tracked));
+        final boolean scheduled = replica.getBukkitEntity().taskScheduler.schedule(
+            (final Entity scheduledEntity) -> {
+                try {
+                    if (scheduledEntity instanceof ServerPlayer sp && sp.isShardReplica && !sp.isRemoved()) {
                         sp.level().removeReplicaPlayer(sp);
                     }
-                },
-                null,
-                1L
-            );
+                } finally {
+                    removal.complete(null);
+                }
+            },
+            (final Entity ignored) -> removal.complete(null),
+            1L
+        );
+        if (!scheduled) {
+            removal.complete(null);
         }
+        return tracked;
     }
 
     /**
@@ -958,12 +1148,18 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
         final long now = this.clockMs.getAsLong();
         final long minIntervalMs = Math.max(1L, 1_000L / ring2Hz);
 
-        // Ring 2 -> Ring 1 promotion: preserve client entityId so ServerPlayer upgrades in place.
+        // Ring 2/3 -> Ring 1 promotion: preserve client entityId so ServerPlayer upgrades in place.
         for (final UUID ring1Id : plan.ring1Live()) {
+            final boolean wasRing3 = this.ring3CulledIds.remove(ring1Id);
             final VirtualReplicaState promoted = this.ring2VirtualReplicas.remove(ring1Id);
             if (promoted != null) {
                 this.promotedEntityIds.put(ring1Id, promoted.entityId());
                 this.ring2ToRing1Promotions.increment();
+                final RemotePlayerSnapshot snap = this.remoteSnapshots.get(ring1Id);
+                if (snap != null) {
+                    dispatchReplicaUpdateIfLiveServer(snap.originShardId(), snap.worldId(), snap.entry());
+                }
+            } else if (wasRing3 && !this.residentReplicas.containsKey(ring1Id)) {
                 final RemotePlayerSnapshot snap = this.remoteSnapshots.get(ring1Id);
                 if (snap != null) {
                     dispatchReplicaUpdateIfLiveServer(snap.originShardId(), snap.worldId(), snap.entry());
@@ -973,6 +1169,7 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
 
         // Ring 2 decimated packet-only virtual entities (and Ring 1 -> Ring 2 demotion).
         for (final UUID ring2Id : plan.ring2Decimated()) {
+            this.ring3CulledIds.remove(ring2Id);
             final RemotePlayerSnapshot snap = this.remoteSnapshots.get(ring2Id);
             if (snap == null) {
                 continue;
@@ -1009,8 +1206,9 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             }
         }
 
-        // Ring 3 culling: remove both virtual entities and resident replicas.
+        // Ring 3 culling: track culled IDs so 10 Hz inbound 0x1C batches never re-spawn Ring 1 entities.
         for (final UUID culledId : plan.ring3Culled()) {
+            this.ring3CulledIds.add(culledId);
             final VirtualReplicaState virtual = this.ring2VirtualReplicas.remove(culledId);
             if (virtual != null) {
                 despawnVirtualReplicaForAllViewers(virtual);
@@ -1051,6 +1249,7 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             return;
         }
         final double maxDistSq = (double) this.config.viewDistanceBlocks * (double) this.config.viewDistanceBlocks;
+        final boolean hasDelta = virtual.hasKinematicDelta();
         ClientboundAddEntityPacket addPkt = null;
         ClientboundTeleportEntityPacket movePkt = null;
         ClientboundPlayerInfoUpdatePacket infoPkt = null;
@@ -1092,7 +1291,7 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
                 }
                 viewer.connection.send(infoPkt);
                 viewer.connection.send(addPkt);
-            } else {
+            } else if (hasDelta) {
                 if (movePkt == null) {
                     movePkt = ClientboundTeleportEntityPacket.teleport(
                         virtual.entityId(),
@@ -1104,6 +1303,7 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
                 viewer.connection.send(movePkt);
             }
         }
+        virtual.markPositionSent();
     }
 
     // MinecraftServer.getServer() can be null in headless unit tests.
@@ -1133,6 +1333,14 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
 
     public int ring2VirtualReplicaCount() {
         return this.ring2VirtualReplicas.size();
+    }
+
+    public int ring3CulledCount() {
+        return this.ring3CulledIds.size();
+    }
+
+    public boolean isRing3Culled(final UUID playerId) {
+        return playerId != null && this.ring3CulledIds.contains(playerId);
     }
 
     public @Nullable Integer peekPromotedEntityId(final UUID playerId) {
@@ -1206,10 +1414,13 @@ public final class CrossShardPlayerReplicaManager implements AutoCloseable {
             despawnVirtualReplicaForAllViewers(virtual);
         }
         this.ring2VirtualReplicas.clear();
+        this.ring3CulledIds.clear();
         this.promotedEntityIds.clear();
         this.residentReplicas.clear();
         this.remoteSnapshots.clear();
         this.localSamples.clear();
         this.lastPreWarmMs.clear();
+        this.joiningPlayerGuards.clear();
+        this.pendingReplicaRemovals.clear();
     }
 }

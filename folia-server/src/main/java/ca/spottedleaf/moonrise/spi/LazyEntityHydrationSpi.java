@@ -12,6 +12,8 @@ import org.jspecify.annotations.Nullable;
  * dormant until the chunk promotes to {@code FullChunkStatus.ENTITY_TICKING} or is directly queried
  * for entities. Unloaded outer-ring exploration chunks drop the dormant tag without ever allocating
  * live NMS {@code Entity} instances or rewriting unchanged {@code entities/} data to disk.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-005
  */
 @FunctionalInterface
 public interface LazyEntityHydrationSpi {

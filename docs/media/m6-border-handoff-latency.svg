@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" width="760" height="380" role="img" aria-label="Milestone 6.1/6.2 Gate 10 Speedups &amp; Seamless Border Handoff Latency">
+  <style>
+    .bg { fill: #0f172a; }
+    .card { fill: #1e293b; stroke: #334155; stroke-width: 1; rx: 10; }
+    .title { font: 700 18px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f8fafc; }
+    .sub { font: 400 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #94a3b8; }
+    .axis { stroke: #475569; stroke-width: 1.2; }
+    .grid { stroke: #334155; stroke-width: 0.8; stroke-dasharray: 3 3; }
+    .lbl { font: 500 11px system-ui, -apple-system, Segoe UI, sans-serif; fill: #cbd5e1; }
+    .val { font: 700 11px ui-monospace, SFMono-Regular, monospace; fill: #f8fafc; }
+    .note { font: 400 10px ui-monospace, SFMono-Regular, monospace; fill: #94a3b8; }
+  </style>
+  <rect class="bg" x="0" y="0" width="760" height="380" rx="12"/>
+  <text class="title" x="28" y="34">Milestone 6.1/6.2 Gate 10 Speedups &amp; Seamless Border Handoff Latency</text>
+  <text class="sub" x="28" y="54">Measured native/GPU kernel speedups vs. CPU baseline (Gate 10 promotion threshold = 1.15x)</text>
+  <rect class="card" x="24" y="72" width="710" height="285"/>
+  <text class="lbl" x="210" y="115.7" text-anchor="end">libdeflate FFM (6.1)</text>
+  <rect x="220" y="94.9" width="30.2" height="30.6" fill="#10b981" rx="5"/>
+  <text class="val" x="258.2" y="115.7">2.44x (PROMOTED)</text>
+  <text class="lbl" x="210" y="174.4" text-anchor="end">GPU Tracker 1M pairs (6.2)</text>
+  <rect x="220" y="153.7" width="426.1" height="30.6" fill="#10b981" rx="5"/>
+  <text class="val" x="654.1" y="174.4">34.46x (PROMOTED)</text>
+  <text class="lbl" x="210" y="233.2" text-anchor="end">GPU PathType Bake (6.2)</text>
+  <rect x="220" y="212.4" width="4.0" height="30.6" fill="#64748b" rx="5"/>
+  <text class="val" x="232.0" y="233.2">0.18x (OPT-IN (<1.15x))</text>
+  <text class="lbl" x="210" y="291.9" text-anchor="end">GPU Anti-Xray (6.2)</text>
+  <rect x="220" y="271.2" width="4.0" height="30.6" fill="#64748b" rx="5"/>
+  <text class="val" x="232.0" y="291.9">0.15x (OPT-IN (<1.15x))</text>
+  <line x1="234.2" y1="82" x2="234.2" y2="317" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text class="note" x="238.2" y="333">Gate 10 (1.15x)</text>
+</svg>

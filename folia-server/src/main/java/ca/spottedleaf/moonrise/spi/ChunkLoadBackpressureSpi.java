@@ -8,6 +8,8 @@ import org.jspecify.annotations.Nullable;
  * {@code RegionizedPlayerChunkLoader}.
  *
  * <p>Returns {@code baseMaxGens} unchanged when no Layer 2 policy is registered.</p>
+ *
+ * @governedBy goldleaf-ADR-001, goldleaf-ADR-033
  */
 @FunctionalInterface
 public interface ChunkLoadBackpressureSpi {
@@ -41,6 +43,19 @@ public interface ChunkLoadBackpressureSpi {
         return spi != null
             ? spi.evaluateSendDistance(playerId, pendingGenerations, baseMaxGens, sendDistance, nowNanos)
             : sendDistance;
+    }
+
+    default long evaluateLoadCap(final UUID playerId, final long baseMaxLoads, final long nowNanos) {
+        return baseMaxLoads;
+    }
+
+    static long evaluateLoadCapOrDefault(
+        final UUID playerId,
+        final long baseMaxLoads,
+        final long nowNanos
+    ) {
+        final ChunkLoadBackpressureSpi spi = Holder.current;
+        return spi != null ? spi.evaluateLoadCap(playerId, baseMaxLoads, nowNanos) : baseMaxLoads;
     }
 
     default void recordNewChunkGenerations(final UUID playerId, final int generatedCount, final long nowNanos) {

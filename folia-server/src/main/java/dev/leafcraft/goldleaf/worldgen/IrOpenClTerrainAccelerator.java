@@ -525,12 +525,20 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         this.hybridCpuDelegate = enableHybridCpu
             ? new NativeCpuTerrainAccelerator(Path.of("cache", "goldleaf-native-cpu"))
             : null;
-        final int waveMax = cfg != null && cfg.worldgen != null
+        final boolean unifiedIgpu = GoldLeafOpenClBridge.isInitializedAndAvailable()
+            && GoldLeafOpenClBridge.deviceIsUnifiedMemory(this.deviceIndex);
+        final int configuredWaveMax = cfg != null && cfg.worldgen != null
             ? Math.max(1, Math.min(64, cfg.worldgen.waveMaxSize))
             : WorldgenWaveCoalescer.DEFAULT_MAX_WAVE_SIZE;
-        final long deadlineNs = cfg != null && cfg.worldgen != null
+        final int waveMax = unifiedIgpu
+            ? Math.min(configuredWaveMax, Math.max(4, cfg != null && cfg.worldgen != null ? cfg.worldgen.igpuMinWaveSize * 4 : 8))
+            : configuredWaveMax;
+        final long configuredDeadlineNs = cfg != null && cfg.worldgen != null
             ? TimeUnit.MILLISECONDS.toNanos(Math.max(1, Math.min(10, cfg.worldgen.waveFlushDeadlineMs)))
             : WorldgenWaveCoalescer.DEFAULT_FLUSH_DEADLINE_NANOS;
+        final long deadlineNs = unifiedIgpu
+            ? Math.min(configuredDeadlineNs, TimeUnit.MILLISECONDS.toNanos(1L))
+            : configuredDeadlineNs;
         this.terrainWaveCoalescer = new WorldgenWaveCoalescer<>(
             waveMax,
             deadlineNs,
@@ -2161,7 +2169,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 HybridWorldgenDispatcher.Policy.fromConfig(),
                 n,
                 true,
-                false,
+                GoldLeafOpenClBridge.deviceIsUnifiedMemory(this.deviceIndex),
                 this.terrainWaveCoalescer.inFlightWaves() > 1,
                 true
             );

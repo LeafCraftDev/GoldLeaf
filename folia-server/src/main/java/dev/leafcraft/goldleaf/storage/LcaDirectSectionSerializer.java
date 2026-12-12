@@ -461,6 +461,111 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         }
     }
 
+    public static final class DirectFreshReleaseLatch {
+        private boolean released;
+        private @Nullable Runnable deferredPostFlushRelease;
+
+        public synchronized boolean deferOrRunIfReleased(final Runnable releaseAction) {
+            if (this.released) {
+                releaseAction.run();
+                return false;
+            }
+            final Runnable prev = this.deferredPostFlushRelease;
+            this.deferredPostFlushRelease = (prev == null) ? releaseAction : () -> {
+                prev.run();
+                releaseAction.run();
+            };
+            return true;
+        }
+
+        public synchronized @Nullable SerializableChunkData tryCloneSourceData(final SerializableChunkData sourceData) {
+            if (this.released) {
+                return null;
+            }
+            return cloneSerializableChunkDataSections(sourceData);
+        }
+
+        public void release(final @Nullable Runnable onFlushComplete, final int waveSlotId) {
+            final Runnable deferred;
+            synchronized (this) {
+                if (this.released) {
+                    return;
+                }
+                this.released = true;
+                deferred = this.deferredPostFlushRelease;
+                this.deferredPostFlushRelease = null;
+            }
+            if (onFlushComplete != null) {
+                onFlushComplete.run();
+            } else if (waveSlotId >= 0) {
+                WaveChunkArena.global().completeSave(waveSlotId);
+            }
+            if (deferred != null) {
+                deferred.run();
+            }
+        }
+    }
+
+    static SerializableChunkData cloneSerializableChunkDataSections(final SerializableChunkData src) {
+        final List<SerializableChunkData.SectionData> srcSections = src.sectionData();
+        final List<SerializableChunkData.SectionData> copiedSections = new ArrayList<>(srcSections.size());
+        for (int i = 0, n = srcSections.size(); i < n; i++) {
+            final SerializableChunkData.SectionData sd = srcSections.get(i);
+            final LevelChunkSection sec = sd.chunkSection();
+            final SerializableChunkData.SectionData copy = new SerializableChunkData.SectionData(
+                sd.y(),
+                sec != null ? sec.copy() : null,
+                sd.blockLight() != null ? sd.blockLight().copy() : null,
+                sd.skyLight() != null ? sd.skyLight().copy() : null
+            );
+            copy.starlight$setBlockLightState(sd.starlight$getBlockLightState());
+            copy.starlight$setSkyLightState(sd.starlight$getSkyLightState());
+            copiedSections.add(copy);
+        }
+        return new SerializableChunkData(
+            src.containerFactory(),
+            src.chunkPos(),
+            src.minSectionY(),
+            src.lastUpdateTime(),
+            src.inhabitedTime(),
+            src.chunkStatus(),
+            src.blendingData(),
+            src.belowZeroRetrogen(),
+            src.upgradeData(),
+            src.heightmaps(),
+            src.packedTicks(),
+            src.postProcessingSections(),
+            src.lightCorrect(),
+            copiedSections,
+            src.entities(),
+            src.blockEntities(),
+            src.structureData(),
+            src.persistentDataContainer()
+        );
+    }
+
+    /**
+     * If {@code savedTag} carries an in-flight {@link DirectFreshLcaWritePayload}, defers executing
+     * {@code releaseAction} until after the async I/O flush completes (synchronized against
+     * concurrent in-flight chunk reloads) so live {@code PalettedContainer} cold backings are never
+     * stripped while {@code sourceData} can still be reloaded ({@code S-001}, {@code S-002}).
+     *
+     * @return {@code true} if {@code releaseAction} was deferred to post-flush (or already ran via
+     *         the latch because the flush completed); {@code false} if {@code savedTag} does not carry
+     *         a fresh direct payload and the caller should run {@code releaseAction} immediately.
+     */
+    public static boolean deferReleaseUntilFreshWriteFlush(
+        final @Nullable CompoundTag savedTag,
+        final Runnable releaseAction
+    ) {
+        if (savedTag != null
+            && savedTag.paper$getDirectLoadAttachment() instanceof DirectFreshLcaWritePayload freshPayload) {
+            freshPayload.releaseLatch().deferOrRunIfReleased(releaseAction);
+            return true;
+        }
+        return false;
+    }
+
     record DirectFreshLcaWritePayload(
         SerializableChunkData sourceData,
         int dataVersion,
@@ -483,14 +588,15 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         byte[][] blockLights,
         byte[] residualTail,
         int waveSlotId,
-        @Nullable Runnable onFlushComplete
+        @Nullable Runnable onFlushComplete,
+        DirectFreshReleaseLatch releaseLatch
     ) {
         void releaseResources() {
-            if (this.onFlushComplete != null) {
-                this.onFlushComplete.run();
-            } else if (this.waveSlotId >= 0) {
-                WaveChunkArena.global().completeSave(this.waveSlotId);
-            }
+            this.releaseLatch.release(this.onFlushComplete, this.waveSlotId);
+        }
+
+        @Nullable SerializableChunkData tryCloneSourceDataForReload() {
+            return this.releaseLatch.tryCloneSourceData(this.sourceData);
         }
 
         @Override
@@ -1102,7 +1208,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 blockLights,
                 residualTail,
                 finalWaveSlotId,
-                onFlushComplete
+                onFlushComplete,
+                new DirectFreshReleaseLatch()
             );
             final CompoundTag envelope = NbtUtils.addCurrentDataVersion(new CompoundTag());
             envelope.putInt("xPos", cx);
@@ -2205,9 +2312,21 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         final Object directAttachment = chunkData.paper$getDirectLoadAttachment();
         if (directAttachment instanceof DirectFreshLcaWritePayload freshPayload) {
             // In-flight chunk reload before Moonrise's I/O thread flushes the direct fresh-write
-            // envelope: return the already-copied SerializableChunkData directly without clearing
-            // the attachment so the pending I/O write still commits it cleanly.
-            return freshPayload.sourceData();
+            // envelope: clone section data under the release latch so deferred post-flush cold-backing
+            // cleanup can never strip paper$coldBacking out from under the reloaded chunk (S-001/S-002).
+            final SerializableChunkData cloned = freshPayload.tryCloneSourceDataForReload();
+            if (cloned != null) {
+                return cloned;
+            }
+            // The async I/O flush already committed to .lca and released sourceData; load the committed frame.
+            final int cx = chunkData.getIntOr("xPos", 0);
+            final int cz = chunkData.getIntOr("zPos", 0);
+            final String worldId = level.dimension().identifier().toString();
+            return deserializeFromDirectCoWSentinel(
+                level,
+                containerFactory,
+                createDirectCoWCommittedSentinel(worldId, cx, cz, freshPayload.statusName())
+            );
         }
         if (directAttachment instanceof LcaRegionStorageProvider.DirectOffHeapLcaLoadPayload offHeapPayload) {
             chunkData.paper$setDirectLoadAttachment(null);
