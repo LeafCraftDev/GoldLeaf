@@ -342,4 +342,206 @@ class GoldLeafConfigTest {
             }
         }
     }
+
+    private static java.util.Set<String> collectYamlLeafPaths(final Path yamlFile) throws Exception {
+        final var loader = org.spongepowered.configurate.yaml.YamlConfigurationLoader.builder()
+            .path(yamlFile)
+            .build();
+        final var root = loader.load();
+        final java.util.Set<String> leaves = new java.util.LinkedHashSet<>();
+        collectYamlLeafPaths(root, "", leaves);
+        return leaves;
+    }
+
+    private static void collectYamlLeafPaths(
+        final org.spongepowered.configurate.ConfigurationNode node,
+        final String prefix,
+        final java.util.Set<String> out
+    ) {
+        if (node.isMap()) {
+            if (node.childrenMap().isEmpty() && !prefix.isEmpty()) {
+                out.add(prefix);
+                return;
+            }
+            for (final var entry : node.childrenMap().entrySet()) {
+                final String key = String.valueOf(entry.getKey());
+                final String next = prefix.isEmpty() ? key : prefix + "." + key;
+                collectYamlLeafPaths(entry.getValue(), next, out);
+            }
+            return;
+        }
+        if (!prefix.isEmpty()) {
+            out.add(prefix);
+        }
+    }
+
+    @Test
+    void createsSlimCuratedDefaultsFileOnFirstLoadWithoutShardingFile() throws Exception {
+        final Path configDir = this.tempDir.resolve("slim-defaults");
+        final Path configFile = configDir.resolve(GoldLeafConfig.FILE_NAME);
+        GoldLeafConfig.load(configFile);
+
+        final java.util.Set<String> leaves = collectYamlLeafPaths(configFile);
+        final java.util.Set<String> expected = java.util.Set.of(
+            "config-version",
+            "storage.format",
+            "storage.auto-migrate-mca",
+            "storage.skip-save-unmodified-cold-chunks",
+            "threading.auto-tune-workstation",
+            "threading.max-auto-threads",
+            "threading.dynamic-simulation-distance-enabled",
+            "worldgen.opencl-gpu-enabled",
+            "worldgen.parity-mode",
+            "worldgen.secure-seed.enabled",
+            "entities.protect-mob-farms",
+            "entities.throttle-distant-ai-under-load",
+            "entities.fast-pathfinding",
+            "network.lca-net-v1-enabled",
+            "anti-exploit.chunk-gen-backpressure-enabled",
+            "anti-exploit.packet-hardening-enabled",
+            "protocols.servux-enabled",
+            "protocols.syncmatica-enabled",
+            "protocols.jade-enabled",
+            "protocols.appleskin-enabled",
+            "protocols.map-world-id-enabled",
+            "bots.enabled",
+            "security.disable-chat-signing",
+            "sharding.enabled"
+        );
+        assertEquals(24, expected.size());
+        assertEquals(expected, leaves);
+        assertFalse(Files.exists(configDir.resolve(GoldLeafConfig.SHARDING_FILE_NAME)));
+    }
+
+    @Test
+    void preservesExplicitAdvancedOverridesWithoutDumpingUntouchedDefaults() throws Exception {
+        final Path configFile = this.tempDir.resolve("advanced-overrides").resolve(GoldLeafConfig.FILE_NAME);
+        Files.createDirectories(configFile.getParent());
+        Files.writeString(
+            configFile,
+            """
+                threading:
+                  max-chunk-task-drain-ms: 8
+                diagnostics:
+                  boot-telemetry-slow-plugin-ms: 400
+                """,
+            StandardCharsets.UTF_8
+        );
+
+        final GoldLeafConfig loaded = GoldLeafConfig.load(configFile);
+        assertEquals(8, loaded.threading.maxChunkTaskDrainMs);
+        assertEquals(400, loaded.diagnostics.bootTelemetrySlowPluginMs);
+
+        final java.util.Set<String> leaves = collectYamlLeafPaths(configFile);
+        assertEquals(26, leaves.size(), "Expected 24 curated keys + 2 explicit overrides, got " + leaves);
+        assertTrue(leaves.contains("threading.max-chunk-task-drain-ms"));
+        assertTrue(leaves.contains("diagnostics.boot-telemetry-slow-plugin-ms"));
+        assertFalse(leaves.contains("threading.region-pacer-min-scale"));
+        assertFalse(leaves.contains("compute.enabled"));
+        assertFalse(leaves.contains("native-accel.enabled"));
+
+        final GoldLeafConfig reloaded = GoldLeafConfig.load(configFile);
+        assertEquals(8, reloaded.threading.maxChunkTaskDrainMs);
+        assertEquals(400, reloaded.diagnostics.bootTelemetrySlowPluginMs);
+    }
+
+    @Test
+    void createsAndLoadsSeparateShardingFileWhenShardingEnabled() throws Exception {
+        final Path configDir = this.tempDir.resolve("sharding-split");
+        final Path configFile = configDir.resolve(GoldLeafConfig.FILE_NAME);
+        final Path shardingFile = configDir.resolve(GoldLeafConfig.SHARDING_FILE_NAME);
+        Files.createDirectories(configDir);
+        Files.writeString(
+            configFile,
+            """
+                sharding:
+                  enabled: true
+                """,
+            StandardCharsets.UTF_8
+        );
+
+        final GoldLeafConfig first = GoldLeafConfig.load(configFile);
+        assertTrue(first.sharding.enabled);
+        assertTrue(Files.isRegularFile(shardingFile));
+        assertEquals(24, collectYamlLeafPaths(configFile).size());
+        final java.util.Set<String> shardingLeaves = collectYamlLeafPaths(shardingFile);
+        assertFalse(shardingLeaves.contains("enabled"), "enabled toggle must live only in goldleaf.yml");
+        assertTrue(shardingLeaves.contains("node-id"));
+        assertTrue(shardingLeaves.contains("bind-port"));
+
+        Files.writeString(
+            shardingFile,
+            """
+                node-id: shard-alpha
+                bind-host: 127.0.0.1
+                bind-port: 25610
+                """,
+            StandardCharsets.UTF_8
+        );
+        final GoldLeafConfig second = GoldLeafConfig.load(configFile);
+        assertTrue(second.sharding.enabled);
+        assertEquals("shard-alpha", second.sharding.nodeId);
+        assertEquals(25610, second.sharding.bindPort);
+
+        // Disabling sharding in goldleaf.yml keeps goldleaf-sharding.yml intact while disabling the engine.
+        Files.writeString(
+            configFile,
+            """
+                sharding:
+                  enabled: false
+                """,
+            StandardCharsets.UTF_8
+        );
+        final GoldLeafConfig disabled = GoldLeafConfig.load(configFile);
+        assertFalse(disabled.sharding.enabled);
+        assertEquals("shard-alpha", disabled.sharding.nodeId);
+        assertTrue(Files.isRegularFile(shardingFile));
+    }
+
+    @Test
+    void preservesInlineShardingOverridesWhenNoSeparateShardingFileExists() throws Exception {
+        final Path configDir = this.tempDir.resolve("sharding-inline");
+        final Path configFile = configDir.resolve(GoldLeafConfig.FILE_NAME);
+        final Path shardingFile = configDir.resolve(GoldLeafConfig.SHARDING_FILE_NAME);
+        Files.createDirectories(configDir);
+        Files.writeString(
+            configFile,
+            """
+                sharding:
+                  enabled: true
+                  node-id: inline-node-1
+                  bind-host: 127.0.0.1
+                  bind-port: 25620
+                  peers:
+                    inline-node-2: 127.0.0.1:25621
+                """,
+            StandardCharsets.UTF_8
+        );
+
+        final GoldLeafConfig loaded = GoldLeafConfig.load(configFile);
+        assertTrue(loaded.sharding.enabled);
+        assertEquals("inline-node-1", loaded.sharding.nodeId);
+        assertEquals(25620, loaded.sharding.bindPort);
+        assertEquals("127.0.0.1:25621", loaded.sharding.peers.get("inline-node-2"));
+        assertFalse(Files.exists(shardingFile));
+
+        final GoldLeafConfig reloaded = GoldLeafConfig.load(configFile);
+        assertEquals("inline-node-1", reloaded.sharding.nodeId);
+        assertEquals("127.0.0.1:25621", reloaded.sharding.peers.get("inline-node-2"));
+    }
+
+    @Test
+    void failsClosedOnInvalidSeparateShardingFile() throws Exception {
+        final Path configDir = this.tempDir.resolve("sharding-invalid");
+        final Path configFile = configDir.resolve(GoldLeafConfig.FILE_NAME);
+        final Path shardingFile = configDir.resolve(GoldLeafConfig.SHARDING_FILE_NAME);
+        Files.createDirectories(configDir);
+        Files.writeString(configFile, "sharding:\n  enabled: true\n", StandardCharsets.UTF_8);
+        Files.writeString(shardingFile, "bind-port: 99999\n", StandardCharsets.UTF_8);
+
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(configFile));
+
+        Files.writeString(shardingFile, "peers: [unterminated\n", StandardCharsets.UTF_8);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(configFile));
+    }
 }

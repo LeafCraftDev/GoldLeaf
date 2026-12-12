@@ -1,6 +1,6 @@
 # goldleaf-ADR-040: Full `.lca`-Native Chunk Residency (`Sparse LcaNativeChunk`), Zero-Hydration Outer Visual-Horizon Streaming, and Direct Live Slab C11 Compute
 
-- **Status:** Accepted (Implemented — Strict Mode A, Direct Visual Streaming & Ghost View-Ring Default-On)
+- **Status:** Accepted (Implemented — Strict Mode A, Direct C11 `DELTA_ROARING` & Zero-Hydration Visual Streaming Default-On)
 - **Date:** 2026-12-09
 - **Deciders:** LeafCraft Engineering (`GoldLeaf`)
 - **Related ADRs:** `goldleaf-ADR-001`, `goldleaf-ADR-005`, `goldleaf-ADR-008`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-014`, `goldleaf-ADR-028`, `goldleaf-ADR-030`, `goldleaf-ADR-031`, `goldleaf-ADR-035`, `goldleaf-ADR-037`, `goldleaf-ADR-038`, `goldleaf-ADR-039`, `leafanvil-ADR-002`, `anvil-api-ADR-001`
@@ -37,7 +37,7 @@ Under GoldLeaf's **effortful, test-backed Hybrid Engine Fork** charter (`goldlea
 
 ### Pillar 3 — Direct Live Slab Reads for C11 Native Compute
 - **RAII-pinned live slab descriptors (`DSN-2`, `S-002`):** Lazily allocate a `256`-byte off-heap `paletteFlagLut` (`NativeBlock`) and synchronized off-heap `DirtyOverlay` mirror (`uint32_t[]`: `pos12 | (flags4 << 12) | 0x10000u`) on `GoldLeafOffHeapModeABlockSectionBacking`, freed deterministically on lease release / `Cleaner`. Expose `tryPinForNativeRead(...)` reusing `tryPinForGatherWrite()` / `releaseGatherWritePin()` (`ActiveSlab#tryPinForIo()` / `releaseIoPin()` under `gatherPinEvacLock`).
-- **C11 `GlLiveSectionDesc` ABI (`goldleaf_native.h`, `goldleaf_native_core.c`):** Extend `GlVoxelGridView` with optional `const GlLiveSectionDesc* live_descs` (`GL_TILE_MODE_EMPTY`, `GL_TILE_MODE_NIBBLE_2KIB`, `GL_TILE_MODE_LIVE_FLAT_BITPACK`, `GL_TILE_MODE_UNIFORM`) and inline `gl_sample_voxel_flags(...)` used by both `gl_voxel_astar_walk` and fused `K5` (`gl_entity_slab_eval_k1k2k3_range`).
+- **C11 `GlLiveSectionDesc` ABI (`goldleaf_native.h`, `goldleaf_native_core.c`):** Extend `GlVoxelGridView` with optional `const GlLiveSectionDesc* live_descs` (`GL_TILE_MODE_EMPTY`, `GL_TILE_MODE_NIBBLE_2KIB`, `GL_TILE_MODE_LIVE_FLAT_BITPACK`, `GL_TILE_MODE_UNIFORM`, `GL_TILE_MODE_LIVE_DELTA_ROARING`) and inline `gl_sample_voxel_flags(...)` used by both `gl_voxel_astar_walk` and fused `K5` (`gl_entity_slab_eval_k1k2k3_range`).
 - **Zero-materialization `SectionVoxelTileArena`:** Inspect `ChunkAccess#paper$getDirectBacking(sectionIdx)` and `paper$getUniformState(sectionIdx)` directly (zero `LevelChunkSection` materialization and zero duplicate `2 KiB` shadow tiles for live `FLAT_BITPACK` and uniform sections), unconditionally releasing all acquired `ActiveSlab` pins in `finally`.
 
 ---

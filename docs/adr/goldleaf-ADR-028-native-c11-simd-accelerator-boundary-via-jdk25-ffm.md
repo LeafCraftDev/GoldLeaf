@@ -1,6 +1,6 @@
 # goldleaf-ADR-028 — Native C11 / SIMD Accelerator Boundary (`libgoldleaf_native`) via JDK 25 FFM
 
-**Status:** Partially Implemented (FFM Boundary, ASan/UBSan Gate & P1/P2 AVX2 Kernels Verified; `linux-aarch64` & P2/P3 Deferred)
+**Status:** Accepted (Implemented — `AVX2`, `AVX-512`+`VNNI`/`VPOPCNTDQ`/`VBMI2`, `linux-aarch64` `NEON`/`SDOT`, `libdeflate`, & `ASan`/`UBSan` Verified)
 **Date:** 2026-11-28
 
 ## Context
