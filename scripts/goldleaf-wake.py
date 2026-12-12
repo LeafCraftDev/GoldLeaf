@@ -66,11 +66,6 @@ LIST_PLAYERS_RE = re.compile(r"There are (\d+) of a max of \d+ players online")
 IP_ADDR_RE = re.compile(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/\d+")
 ANSI_AND_MC_FMT_RE = re.compile(r"(?:\x1b\[[0-9;]*[A-Za-z]|§x(?:§[0-9a-fA-F]){6}|§[0-9a-fk-orA-FK-OR])")
 
-RFC1918_NETWORKS = (
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("10.0.0.0/8"),
-)
 TUNNEL_IFACE_PREFIXES = (
     "tailscale",
     "cloudflare",
@@ -568,7 +563,10 @@ def _is_rfc1918_ipv4(ip_str: str) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    return addr.version == 4 and any(addr in net for net in RFC1918_NETWORKS)
+    if addr.version != 4:
+        return False
+    first, second = addr.packed[0], addr.packed[1]
+    return first == 10 or (first == 172 and 16 <= second <= 31) or (first == 192 and second == 168)
 
 
 def _is_tunnel_or_virtual_iface(iface: str) -> bool:

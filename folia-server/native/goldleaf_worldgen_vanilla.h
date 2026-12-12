@@ -11,12 +11,12 @@ extern "C" {
 #define GOLDLEAF_WORLDGEN_ABI_VERSION 1
 
 #define GL_WG_OK 0
-#define GL_WG_ERR_NULL -1
-#define GL_WG_ERR_INVALID_ARG -2
-#define GL_WG_ERR_BOUNDS -3
-#define GL_WG_ERR_OUTPUT_TOO_SMALL -4
+#define GL_WG_ERR_NULL (-1)
+#define GL_WG_ERR_INVALID_ARG (-2)
+#define GL_WG_ERR_BOUNDS (-3)
+#define GL_WG_ERR_OUTPUT_TOO_SMALL (-4)
 
-#define GL_WG_ISA_AUTO -1
+#define GL_WG_ISA_AUTO (-1)
 #define GL_WG_ISA_SCALAR 0
 #define GL_WG_ISA_AVX2 1
 #define GL_WG_ISA_NEON 2

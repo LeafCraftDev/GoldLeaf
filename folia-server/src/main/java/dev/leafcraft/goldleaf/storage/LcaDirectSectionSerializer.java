@@ -3703,7 +3703,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
     private static String @Nullable [] canonicalPaletteStringsFromRuntimeIds(final int[] runtimeIds) {
         final String[] out = new String[runtimeIds.length];
         for (int i = 0; i < runtimeIds.length; i++) {
-            final BlockState st = Block.stateById(runtimeIds[i]);
+            final BlockState st = Block.BLOCK_STATE_REGISTRY.byId(runtimeIds[i]);
             if (st == null) {
                 return null;
             }

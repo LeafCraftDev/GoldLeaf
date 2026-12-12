@@ -93,6 +93,39 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
         int[] netherrackRepl,
         int[] endStoneRepl
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof WorldAntiXrayProfile other
+                && this.engineMode == other.engineMode
+                && this.maxBlockHeight == other.maxBlockHeight
+                && java.util.Arrays.equals(this.opaqueMask, other.opaqueMask)
+                && java.util.Arrays.equals(this.hiddenOreMask, other.hiddenOreMask)
+                && java.util.Arrays.equals(this.replacementIdsMode2, other.replacementIdsMode2)
+                && java.util.Arrays.equals(this.stoneRepl, other.stoneRepl)
+                && java.util.Arrays.equals(this.deepslateRepl, other.deepslateRepl)
+                && java.util.Arrays.equals(this.netherrackRepl, other.netherrackRepl)
+                && java.util.Arrays.equals(this.endStoneRepl, other.endStoneRepl));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Integer.hashCode(this.engineMode);
+            result = 31 * result + Integer.hashCode(this.maxBlockHeight);
+            result = 31 * result + java.util.Arrays.hashCode(this.opaqueMask);
+            result = 31 * result + java.util.Arrays.hashCode(this.hiddenOreMask);
+            result = 31 * result + java.util.Arrays.hashCode(this.replacementIdsMode2);
+            result = 31 * result + java.util.Arrays.hashCode(this.stoneRepl);
+            result = 31 * result + java.util.Arrays.hashCode(this.deepslateRepl);
+            result = 31 * result + java.util.Arrays.hashCode(this.netherrackRepl);
+            result = 31 * result + java.util.Arrays.hashCode(this.endStoneRepl);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "WorldAntiXrayProfile[engineMode=" + this.engineMode
+                + ", maxBlockHeight=" + this.maxBlockHeight + "]";
+        }
     }
 
     @Override
@@ -377,7 +410,7 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
                 final GoldLeafComputeServiceImpl computeService = GoldLeafComputeServiceImpl.global();
                 final boolean unifiedIgpu = GoldLeafOpenClBridge.deviceIsUnifiedMemory(0);
                 final GoldLeafConfig cfg = GoldLeafConfig.get();
-                final int minSections = resolveGpuWireMinSections(netCfg, cfg != null ? cfg.compute : null, unifiedIgpu);
+                final int minSections = resolveGpuWireMinSections(netCfg, cfg != null ? cfg.compute : null, unifiedIgpu); // NOSONAR java:S2583 defensive startup guard
                 final long windowNanos = Math.max(1, Math.min(10, netCfg.gpuChunkWireBatchWindowMs)) * 1_000_000L;
                 this.gpuWireBatcher = new GpuChunkWirePipeline.AsyncBatcher(
                     computeService,

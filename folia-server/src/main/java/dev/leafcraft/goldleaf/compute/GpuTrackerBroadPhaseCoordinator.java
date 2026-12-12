@@ -67,6 +67,32 @@ public final class GpuTrackerBroadPhaseCoordinator {
             final int word = this.visibilityWords[entityIdx * this.wordsPerEntity + (playerIdx >>> 5)];
             return ((word >>> (playerIdx & 31)) & 1) != 0;
         }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof VisibilityOutcome other
+                && this.wordsPerEntity == other.wordsPerEntity
+                && this.executedOnGpu == other.executedOnGpu
+                && this.spillReason == other.spillReason
+                && java.util.Arrays.equals(this.visibilityWords, other.visibilityWords));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Arrays.hashCode(this.visibilityWords);
+            result = 31 * result + Integer.hashCode(this.wordsPerEntity);
+            result = 31 * result + Boolean.hashCode(this.executedOnGpu);
+            result = 31 * result + Objects.hashCode(this.spillReason);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "VisibilityOutcome[words=" + (this.visibilityWords != null ? this.visibilityWords.length : -1)
+                + ", wordsPerEntity=" + this.wordsPerEntity
+                + ", executedOnGpu=" + this.executedOnGpu
+                + ", spillReason=" + this.spillReason + "]";
+        }
     }
 
     public record PairDelta(int entityIdx, int playerIdx) {

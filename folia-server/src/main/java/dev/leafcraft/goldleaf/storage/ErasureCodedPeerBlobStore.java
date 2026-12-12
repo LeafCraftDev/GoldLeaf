@@ -283,6 +283,28 @@ public final class ErasureCodedPeerBlobStore implements ColdRegionBlobStore {
         @Nullable Path localFilePath,
         byte @Nullable [][] remoteChunks
     ) {
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof CollectedFragment other
+                && Objects.equals(this.header, other.header)
+                && Objects.equals(this.localFilePath, other.localFilePath)
+                && Arrays.deepEquals(this.remoteChunks, other.remoteChunks));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hashCode(this.header);
+            result = 31 * result + Objects.hashCode(this.localFilePath);
+            result = 31 * result + Arrays.deepHashCode(this.remoteChunks);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "CollectedFragment[header=" + this.header
+                + ", localFilePath=" + this.localFilePath
+                + ", remoteChunks=" + (this.remoteChunks != null ? this.remoteChunks.length : -1) + "]";
+        }
     }
 
     private record FetchResult(boolean found, boolean error, @Nullable CollectedFragment fragment) {

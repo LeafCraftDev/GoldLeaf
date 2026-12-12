@@ -118,6 +118,42 @@ public final class ConfinedMobEpochFolder {
                 && this.noHostilePlayerRedstoneOrMinecartTaint
                 && this.noActiveDamageFireOrEffects;
         }
+
+        @Override
+        public boolean equals(final @Nullable Object o) {
+            return this == o || (o instanceof MobEligibilityInput other
+                && this.vanillaMobAndGoals == other.vanillaMobAndGoals
+                && this.zeroReachableMovementDegree == other.zeroReachableMovementDegree
+                && this.noHostilePlayerRedstoneOrMinecartTaint == other.noHostilePlayerRedstoneOrMinecartTaint
+                && this.noActiveDamageFireOrEffects == other.noActiveDamageFireOrEffects
+                && this.centerChunkX == other.centerChunkX
+                && this.centerChunkZ == other.centerChunkZ
+                && this.centerSectionY == other.centerSectionY
+                && this.nextScheduledWakeupTick == other.nextScheduledWakeupTick
+                && Arrays.equals(this.watchedSectionEpochs, other.watchedSectionEpochs));
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Boolean.hashCode(this.vanillaMobAndGoals);
+            result = 31 * result + Boolean.hashCode(this.zeroReachableMovementDegree);
+            result = 31 * result + Boolean.hashCode(this.noHostilePlayerRedstoneOrMinecartTaint);
+            result = 31 * result + Boolean.hashCode(this.noActiveDamageFireOrEffects);
+            result = 31 * result + Integer.hashCode(this.centerChunkX);
+            result = 31 * result + Integer.hashCode(this.centerChunkZ);
+            result = 31 * result + Integer.hashCode(this.centerSectionY);
+            result = 31 * result + Arrays.hashCode(this.watchedSectionEpochs);
+            result = 31 * result + Long.hashCode(this.nextScheduledWakeupTick);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "MobEligibilityInput[chunk=(" + this.centerChunkX + "," + this.centerChunkZ
+                + "), sectionY=" + this.centerSectionY
+                + ", watchedSectionEpochs=" + Arrays.toString(this.watchedSectionEpochs)
+                + ", nextScheduledWakeupTick=" + this.nextScheduledWakeupTick + "]";
+        }
     }
 
     /**

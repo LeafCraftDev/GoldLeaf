@@ -3020,6 +3020,37 @@ static inline int32_t gl_astar_find_step_y(
     return 0;
 }
 
+static inline int32_t gl_astar_reconstruct_path(
+    const int32_t reached_id,
+    int32_t* out_xyz,
+    const int32_t max_out_nodes,
+    int32_t* out_len
+) {
+    if (reached_id < 0) {
+        return GL_ASTAR_NO_PATH;
+    }
+    int32_t len = 0;
+    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
+        len++;
+        if (len > GL_ASTAR_ARENA_NODES) {
+            return GL_ASTAR_FALLBACK_BOUNDS;
+        }
+    }
+    if (len > max_out_nodes) {
+        return GL_ASTAR_FALLBACK_BOUNDS;
+    }
+    int32_t idx = len - 1;
+    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
+        const size_t base = (size_t)idx * 3u;
+        out_xyz[base]      = g_astar_nodes[p].x;
+        out_xyz[base + 1u] = g_astar_nodes[p].y;
+        out_xyz[base + 2u] = g_astar_nodes[p].z;
+        idx--;
+    }
+    *out_len = len;
+    return GL_ASTAR_OK;
+}
+
 GL_EXPORT int32_t gl_voxel_astar_walk(
     const GlVoxelGridView* grid,
     const int32_t start_x, const int32_t start_y, const int32_t start_z,
@@ -3183,30 +3214,8 @@ GL_EXPORT int32_t gl_voxel_astar_walk(
         }
     }
 
-    if (reached_id < 0) {
-        return GL_ASTAR_NO_PATH;
-    }
-
-    /* Count path length and reconstruct in forward order [start .. reached] */
-    int32_t len = 0;
-    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
-        len++;
-        if (len > GL_ASTAR_ARENA_NODES) {
-            return GL_ASTAR_FALLBACK_BOUNDS;
-        }
-    }
-    if (len > max_out_nodes) {
-        return GL_ASTAR_FALLBACK_BOUNDS;
-    }
-    int32_t idx = len - 1;
-    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
-        out_xyz[idx * 3]     = g_astar_nodes[p].x;
-        out_xyz[idx * 3 + 1] = g_astar_nodes[p].y;
-        out_xyz[idx * 3 + 2] = g_astar_nodes[p].z;
-        idx--;
-    }
-    *out_len = len;
-    return GL_ASTAR_OK;
+    /* Reconstruct path in forward order [start .. reached] */
+    return gl_astar_reconstruct_path(reached_id, out_xyz, max_out_nodes, out_len);
 }
 
 /* =========================================================================
@@ -3582,29 +3591,7 @@ static int32_t gl_sparse_voxel_astar_single(
         }
     }
 
-    if (reached_id < 0) {
-        return GL_ASTAR_NO_PATH;
-    }
-
-    int32_t len = 0;
-    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
-        len++;
-        if (len > GL_ASTAR_ARENA_NODES) {
-            return GL_ASTAR_FALLBACK_BOUNDS;
-        }
-    }
-    if (len > max_out_nodes) {
-        return GL_ASTAR_FALLBACK_BOUNDS;
-    }
-    int32_t idx = len - 1;
-    for (int32_t p = reached_id; p >= 0; p = g_astar_nodes[p].parent) {
-        out_xyz[idx * 3]     = g_astar_nodes[p].x;
-        out_xyz[idx * 3 + 1] = g_astar_nodes[p].y;
-        out_xyz[idx * 3 + 2] = g_astar_nodes[p].z;
-        idx--;
-    }
-    *out_len = len;
-    return GL_ASTAR_OK;
+    return gl_astar_reconstruct_path(reached_id, out_xyz, max_out_nodes, out_len);
 }
 
 GL_EXPORT int32_t gl_sparse_voxel_astar_walk_range(
@@ -3635,6 +3622,18 @@ GL_EXPORT int32_t gl_sparse_voxel_astar_walk_range(
         results[i].path_len = len;
     }
     return GL_OK;
+}
+
+static inline void gl_update_axis_clamp(
+    int* hit_flag,
+    int32_t* clamp_val,
+    const int32_t coord,
+    const float vel
+) {
+    if (!*hit_flag || (vel > 0.0f && coord < *clamp_val) || (vel < 0.0f && coord > *clamp_val)) {
+        *hit_flag = 1;
+        *clamp_val = coord;
+    }
 }
 
 static inline uint32_t gl_xorshift32(uint32_t* state) {
@@ -3921,14 +3920,7 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                if (!hit_solid_y) {
-                                    hit_solid_y = 1;
-                                    clamp_by = by;
-                                } else if (vy < 0.0f && by > clamp_by) {
-                                    clamp_by = by;
-                                } else if (vy > 0.0f && by < clamp_by) {
-                                    clamp_by = by;
-                                }
+                                gl_update_axis_clamp(&hit_solid_y, &clamp_by, by, vy);
                             }
                         }
                     }
@@ -3978,14 +3970,7 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                if (!hit_x) {
-                                    hit_x = 1;
-                                    clamp_bx = bx;
-                                } else if (vx > 0.0f && bx < clamp_bx) {
-                                    clamp_bx = bx;
-                                } else if (vx < 0.0f && bx > clamp_bx) {
-                                    clamp_bx = bx;
-                                }
+                                gl_update_axis_clamp(&hit_x, &clamp_bx, bx, vx);
                                 if (new_on_ground && by == feet_y && by + 2 < world_max_y) {
                                     const int32_t vf1 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 1, bz);
                                     const int32_t vf2 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 2, bz);
@@ -4049,14 +4034,7 @@ GL_EXPORT int32_t gl_parallel_mob_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                if (!hit_z) {
-                                    hit_z = 1;
-                                    clamp_bz = bz;
-                                } else if (vz > 0.0f && bz < clamp_bz) {
-                                    clamp_bz = bz;
-                                } else if (vz < 0.0f && bz > clamp_bz) {
-                                    clamp_bz = bz;
-                                }
+                                gl_update_axis_clamp(&hit_z, &clamp_bz, bz, vz);
                                 if (new_on_ground && by == feet_y && by + 2 < world_max_y) {
                                     const int32_t vf1 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 1, bz);
                                     const int32_t vf2 = gl_sparse_sample_voxel_flags(sparse_grid, bx, by + 2, bz);
@@ -4331,14 +4309,7 @@ GL_EXPORT int32_t gl_parallel_kinematic_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                if (!hit_y) {
-                                    hit_y = 1;
-                                    clamp_by = by;
-                                } else if (vy < 0.0f && by > clamp_by) {
-                                    clamp_by = by;
-                                } else if (vy > 0.0f && by < clamp_by) {
-                                    clamp_by = by;
-                                }
+                                gl_update_axis_clamp(&hit_y, &clamp_by, by, vy);
                             }
                         }
                     }
@@ -4387,14 +4358,7 @@ GL_EXPORT int32_t gl_parallel_kinematic_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                if (!hit_x) {
-                                    hit_x = 1;
-                                    clamp_bx = bx;
-                                } else if (vx > 0.0f && bx < clamp_bx) {
-                                    clamp_bx = bx;
-                                } else if (vx < 0.0f && bx > clamp_bx) {
-                                    clamp_bx = bx;
-                                }
+                                gl_update_axis_clamp(&hit_x, &clamp_bx, bx, vx);
                             }
                         }
                     }
@@ -4444,14 +4408,7 @@ GL_EXPORT int32_t gl_parallel_kinematic_step_range(
                                 break;
                             }
                             if ((vf & (int32_t)GL_VOXEL_SOLID_FULL) != 0) {
-                                if (!hit_z) {
-                                    hit_z = 1;
-                                    clamp_bz = bz;
-                                } else if (vz > 0.0f && bz < clamp_bz) {
-                                    clamp_bz = bz;
-                                } else if (vz < 0.0f && bz > clamp_bz) {
-                                    clamp_bz = bz;
-                                }
+                                gl_update_axis_clamp(&hit_z, &clamp_bz, bz, vz);
                             }
                         }
                     }

@@ -137,4 +137,122 @@ class GoldLeafShardEngineCoverageTest {
             engine.onInboundFrame("shard-b", unknownFrame);
         }
     }
+
+    @Test
+    void membershipSyncLwwAntiReplayAndLoadRebalancingGuards() throws Exception {
+        final AtomicLong clock = new AtomicLong(1_700_000_000_000L);
+        final GoldLeafConfig.Sharding cfg = new GoldLeafConfig.Sharding();
+        cfg.enabled = true;
+        cfg.nodeId = "shard-a";
+        cfg.localeGroup = "us-east";
+        cfg.serverGroup = "survival";
+        cfg.clusterSecret = "sec-456";
+        cfg.peers = Map.of("shard-b", "127.0.0.1:25666", "shard-c", "127.0.0.1:25667");
+        cfg.placement.rebalanceEnabled = true;
+        cfg.placement.rebalanceMsptDelta = 10.0D;
+        cfg.placement.rebalanceHoldSec = 5;
+        cfg.placement.rebalanceCooldownSec = 30;
+
+        final List<byte[]> outbound = new CopyOnWriteArrayList<>();
+        final GoldLeafShardLeaseTable leaseTable = new GoldLeafShardLeaseTable("shard-a");
+        try (GoldLeafShardPeerTransport transport = GoldLeafShardPeerTransport.createLoopback(
+                 "shard-a", java.util.Set.of("shard-b", "shard-c"), (target, frame) -> outbound.add(frame));
+             GoldLeafShardEngine engine = new GoldLeafShardEngine(
+                 cfg, leaseTable, transport, new LcaResidencyManager(64), clock::get)) {
+
+            final long now = clock.get();
+            // 1. Clock-skew rejection
+            assertFalse(engine.handleInboundClusterMembershipSync(
+                new GoldLeafShardPeerTransport.ClusterMembershipSync(
+                    "proxy-1", 1L, 1L, 0, now - 600_000L, List.of(), List.of(), List.of()
+                )
+            ));
+
+            // 2. Valid sync epoch 2, seq 1 with active shard-b & proxy-1
+            final var shardBActive = new GoldLeafShardPeerTransport.ShardMemberRecord(
+                "shard-b", "us-east", "127.0.0.1", 25566, "127.0.0.1", 25666,
+                1000, GoldLeafShardPeerTransport.MEMBER_STATE_ACTIVE, now
+            );
+            final var proxy1Active = new GoldLeafShardPeerTransport.ProxyMemberRecord(
+                "proxy-1", "us-east", "127.0.0.1", 25677, "127.0.0.1", 25577,
+                0, GoldLeafShardPeerTransport.MEMBER_STATE_ACTIVE, now
+            );
+            assertTrue(engine.handleInboundClusterMembershipSync(
+                new GoldLeafShardPeerTransport.ClusterMembershipSync(
+                    "proxy-1", 2L, 1L, 0, now, List.of(shardBActive), List.of(proxy1Active), List.of()
+                )
+            ));
+            assertTrue(engine.knownShardMembers().containsKey("shard-b"));
+            assertTrue(engine.knownProxyMembers().containsKey("proxy-1"));
+
+            // 3. Replayed frameSeq <= 1 rejected
+            assertFalse(engine.handleInboundClusterMembershipSync(
+                new GoldLeafShardPeerTransport.ClusterMembershipSync(
+                    "proxy-1", 2L, 1L, 0, now, List.of(shardBActive), List.of(proxy1Active), List.of()
+                )
+            ));
+
+            // 4. Stale membershipEpoch < 2 rejected (even with newer frameSeq)
+            assertFalse(engine.handleInboundClusterMembershipSync(
+                new GoldLeafShardPeerTransport.ClusterMembershipSync(
+                    "proxy-1", 1L, 2L, 0, now, List.of(shardBActive), List.of(proxy1Active), List.of()
+                )
+            ));
+
+            // 5. Higher-epoch LWW merge + suspect transition
+            final var shardBSuspect = new GoldLeafShardPeerTransport.ShardMemberRecord(
+                "shard-b", "us-east", "127.0.0.1", 25566, "127.0.0.1", 25666,
+                1000, GoldLeafShardPeerTransport.MEMBER_STATE_SUSPECT, now + 10L
+            );
+            final var shardCActive = new GoldLeafShardPeerTransport.ShardMemberRecord(
+                "shard-c", "eu-west", "127.0.0.1", 25567, "127.0.0.1", 25667,
+                1000, GoldLeafShardPeerTransport.MEMBER_STATE_ACTIVE, now + 10L
+            );
+            assertTrue(engine.handleInboundClusterMembershipSync(
+                new GoldLeafShardPeerTransport.ClusterMembershipSync(
+                    "proxy-1", 3L, 3L, 0, now, List.of(shardBSuspect, shardCActive), List.of(proxy1Active), List.of()
+                )
+            ));
+            assertEquals(GoldLeafShardPeerTransport.MEMBER_STATE_SUSPECT, engine.knownShardMembers().get("shard-b").state());
+            assertEquals(GoldLeafShardPeerTransport.MEMBER_STATE_ACTIVE, engine.knownShardMembers().get("shard-c").state());
+
+            // 6. Placement candidates include local + healthy peer, excluding suspect shard-b
+            final var hbC = new GoldLeafShardPeerTransport.ShardHeartbeatLoad(
+                "shard-c", "eu-west", "127.0.0.1", 25567, "127.0.0.1", 25667,
+                3L, 1L, 5_000, 7_000, 1, 0, 80_000L, 1_000, 100, 40_000, 0, now, "survival"
+            );
+            engine.onInboundFrame("shard-c", GoldLeafShardPeerTransport.encodeShardHeartbeatLoad(hbC, cfg.clusterSecret));
+            engine.broadcastHeartbeat(35_000, 42_000, 20, 40_000L);
+            final var candidates = engine.collectHealthyPlacementCandidates();
+            assertTrue(candidates.stream().anyMatch(c -> "shard-a".equals(c.shardId())));
+            assertTrue(candidates.stream().anyMatch(c -> "shard-c".equals(c.shardId())));
+            assertFalse(candidates.stream().anyMatch(c -> "shard-b".equals(c.shardId())));
+
+            // 7. Rebalancing guards: non-finite / negative rejected, hold window enforced, then transfer starts
+            assertNull(engine.evaluateLoadRebalancing(Double.NaN, 10, null));
+            assertNull(engine.evaluateLoadRebalancing(-1.0D, 10, null));
+            engine.ensureAndRenewLocalLeases(List.of(
+                new GoldLeafShardLeaseTable.SectionKey("world", 4, 4),
+                new GoldLeafShardLeaseTable.SectionKey("world", 5, 4)
+            ));
+            // First call starts hold window -> null
+            assertNull(engine.evaluateLoadRebalancing(35.0D, 20, null));
+            // Advance past 5s hold window with fresh heartbeat -> initiates 0x20 rebalance transfer
+            clock.addAndGet(6_000L);
+            final var hbC2 = new GoldLeafShardPeerTransport.ShardHeartbeatLoad(
+                "shard-c", "eu-west", "127.0.0.1", 25567, "127.0.0.1", 25667,
+                3L, 2L, 5_000, 7_000, 1, 0, 80_000L, 1_000, 100, 40_000, 0, clock.get(), "survival"
+            );
+            engine.onInboundFrame("shard-c", GoldLeafShardPeerTransport.encodeShardHeartbeatLoad(hbC2, cfg.clusterSecret));
+            final UUID transferId = engine.evaluateLoadRebalancing(35.0D, 20, null);
+            assertNotNull(transferId);
+
+            // 8. Locale presence recording, removal & migration guard
+            final UUID pid = UUID.randomUUID();
+            engine.recordPlayerLocalePresence("world", 5, 4, pid, "eu-west");
+            engine.removePlayerLocalePresence("world", 5, 4, pid);
+            final var localeDecision = engine.evaluateLocaleLeaseMigration("world", 5, 4, null);
+            assertNotNull(localeDecision);
+        }
+    }
 }

@@ -369,6 +369,12 @@ class GoldLeafWakeTests(unittest.TestCase):
             self.assertIn("white-list=false", txt)
             self.assertIn("server-ip=127.0.0.1", txt)
 
+    def test_is_rfc1918_ipv4_matches_exact_private_ranges(self) -> None:
+        for ip_ok in ("10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.0.1", "192.168.255.254"):
+            self.assertTrue(wake._is_rfc1918_ipv4(ip_ok), f"Expected RFC1918 true for {ip_ok}")
+        for ip_no in ("172.15.255.255", "172.32.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "8.8.8.8", "::1", "not-an-ip"):
+            self.assertFalse(wake._is_rfc1918_ipv4(ip_no), f"Expected RFC1918 false for {ip_no}")
+
 
 if __name__ == "__main__":
     unittest.main()

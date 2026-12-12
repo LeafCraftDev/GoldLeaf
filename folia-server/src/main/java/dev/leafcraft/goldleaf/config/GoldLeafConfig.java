@@ -4,6 +4,7 @@ import com.mojang.logging.LogUtils;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.spongepowered.configurate.CommentedConfigurationNode;
 import org.spongepowered.configurate.ConfigurateException;
@@ -21,13 +22,44 @@ import org.spongepowered.configurate.yaml.YamlConfigurationLoader;
 public final class GoldLeafConfig {
 
     public static final String FILE_NAME = "goldleaf.yml";
+    public static final String SHARDING_FILE_NAME = "goldleaf-sharding.yml";
     public static final int CURRENT_VERSION = 1;
 
     private static final Logger LOGGER = LogUtils.getClassLogger();
     private static final String HEADER = """
         GoldLeaf global configuration.
         GoldLeaf preserves vanilla redstone and technical farm mechanics by default.
-        Settings in this file control hardware-envelope auto-tuning and diagnostics.""";
+        Only core operator settings are written here; internal engine defaults remain automatic
+        unless explicitly overridden. Cluster settings live in goldleaf-sharding.yml when sharding.enabled is true.""";
+    private static final String SHARDING_HEADER = """
+        GoldLeaf multi-node sharding configuration (goldleaf-ADR-001 Stage 4, ADR-034, ADR-036).
+        Enable or disable sharding via sharding.enabled in goldleaf.yml.""";
+    private static final java.util.Set<java.util.List<String>> CURATED_YAML_PATHS = java.util.Set.of(
+        java.util.List.of("config-version"),
+        java.util.List.of("storage", "format"),
+        java.util.List.of("storage", "auto-migrate-mca"),
+        java.util.List.of("storage", "skip-save-unmodified-cold-chunks"),
+        java.util.List.of("threading", "auto-tune-workstation"),
+        java.util.List.of("threading", "max-auto-threads"),
+        java.util.List.of("threading", "dynamic-simulation-distance-enabled"),
+        java.util.List.of("worldgen", "opencl-gpu-enabled"),
+        java.util.List.of("worldgen", "parity-mode"),
+        java.util.List.of("worldgen", "secure-seed", "enabled"),
+        java.util.List.of("entities", "protect-mob-farms"),
+        java.util.List.of("entities", "throttle-distant-ai-under-load"),
+        java.util.List.of("entities", "fast-pathfinding"),
+        java.util.List.of("network", "lca-net-v1-enabled"),
+        java.util.List.of("anti-exploit", "chunk-gen-backpressure-enabled"),
+        java.util.List.of("anti-exploit", "packet-hardening-enabled"),
+        java.util.List.of("protocols", "servux-enabled"),
+        java.util.List.of("protocols", "syncmatica-enabled"),
+        java.util.List.of("protocols", "jade-enabled"),
+        java.util.List.of("protocols", "appleskin-enabled"),
+        java.util.List.of("protocols", "map-world-id-enabled"),
+        java.util.List.of("bots", "enabled"),
+        java.util.List.of("security", "disable-chat-signing"),
+        java.util.List.of("sharding", "enabled")
+    );
 
     private static volatile GoldLeafConfig instance = defaults();
 
@@ -91,7 +123,7 @@ public final class GoldLeafConfig {
     public static final class Sharding {
 
         @Setting("enabled")
-        @Comment("Enables GoldLeaf's native Layer 2 multi-node sharding engine without requiring an external sharding plugin (default false).")
+        @Comment("Enables GoldLeaf's native Layer 2 multi-node sharding engine (default false). Cluster settings are stored in config/goldleaf-sharding.yml when enabled.")
         public boolean enabled = false;
 
         @Setting("node-id")
@@ -1883,20 +1915,168 @@ public final class GoldLeafConfig {
             .path(configFile)
             .nodeStyle(NodeStyle.BLOCK)
             .indent(2)
-            .defaultOptions(opts -> opts.header(HEADER).shouldCopyDefaults(true))
+            .defaultOptions(opts -> opts.header(HEADER).shouldCopyDefaults(false))
             .build();
 
         try {
-            final CommentedConfigurationNode root = loader.load();
-            final GoldLeafConfig config = root.get(GoldLeafConfig.class, defaults());
+            final CommentedConfigurationNode loadedRoot = loader.load();
+            final java.util.Set<java.util.List<String>> explicitPaths = collectPresentLeafPaths(loadedRoot);
+            final GoldLeafConfig config = loadedRoot.get(GoldLeafConfig.class, defaults());
+            if (config.sharding == null) {
+                config.sharding = new Sharding();
+            }
+
+            final Path shardingFile = configFile.resolveSibling(SHARDING_FILE_NAME);
+            final boolean shardingFileExists = Files.isRegularFile(shardingFile);
+            final boolean hasInlineShardingKeys = hasInlineNonEnabledShardingKeys(explicitPaths);
+            final boolean shardingMasterEnabled = config.sharding.enabled;
+            final boolean useSeparateShardingFile = shardingFileExists
+                || (shardingMasterEnabled && !hasInlineShardingKeys);
+
+            YamlConfigurationLoader shardingLoader = null;
+            if (useSeparateShardingFile) {
+                shardingLoader = YamlConfigurationLoader.builder()
+                    .path(shardingFile)
+                    .nodeStyle(NodeStyle.BLOCK)
+                    .indent(2)
+                    .defaultOptions(opts -> opts.header(SHARDING_HEADER).shouldCopyDefaults(false))
+                    .build();
+                if (shardingFileExists) {
+                    final CommentedConfigurationNode shardingRaw = shardingLoader.load();
+                    final Sharding externalSharding = shardingRaw.get(Sharding.class, new Sharding());
+                    externalSharding.enabled = shardingMasterEnabled;
+                    if (hasInlineShardingKeys) {
+                        LOGGER.warn(
+                            "Ignoring inline sharding.* keys in {} because {} exists; manage cluster settings in {}",
+                            configFile,
+                            shardingFile.getFileName(),
+                            shardingFile
+                        );
+                    }
+                    config.sharding = externalSharding;
+                }
+            }
+
             config.validate();
-            root.set(GoldLeafConfig.class, config);
-            loader.save(root);
+
+            if (useSeparateShardingFile && shardingLoader != null) {
+                final CommentedConfigurationNode shardingOut = shardingLoader.createNode();
+                shardingOut.set(Sharding.class, config.sharding);
+                shardingOut.removeChild("enabled");
+                shardingLoader.save(shardingOut);
+            }
+
+            final CommentedConfigurationNode outRoot = loader.createNode();
+            outRoot.set(GoldLeafConfig.class, config);
+
+            for (final java.util.List<String> explicitPath : explicitPaths) {
+                if (useSeparateShardingFile && isInlineNonEnabledShardingPath(explicitPath)) {
+                    continue;
+                }
+                if (outRoot.node(explicitPath.toArray()).virtual()) {
+                    LOGGER.warn(
+                        "Unrecognized configuration key '{}' in {}; ignoring unknown setting",
+                        String.join(".", explicitPath),
+                        configFile
+                    );
+                }
+            }
+
+            final java.util.Set<java.util.List<String>> keptPaths = new java.util.HashSet<>(CURATED_YAML_PATHS);
+            for (final java.util.List<String> explicitPath : explicitPaths) {
+                if (useSeparateShardingFile && isInlineNonEnabledShardingPath(explicitPath)) {
+                    continue;
+                }
+                keptPaths.add(explicitPath);
+            }
+            pruneNode(outRoot, java.util.List.of(), keptPaths);
+            loader.save(outRoot);
             return config;
         } catch (final ConfigurateException ex) {
             LOGGER.error("Failed to load or save GoldLeaf configuration at {}", configFile, ex);
             throw ex;
         }
+    }
+
+    private static java.util.Set<java.util.List<String>> collectPresentLeafPaths(
+        final CommentedConfigurationNode root
+    ) {
+        final java.util.Set<java.util.List<String>> paths = new java.util.LinkedHashSet<>();
+        if (root.virtual()) {
+            return paths;
+        }
+        collectPresentLeafPaths(root, java.util.List.of(), paths);
+        return paths;
+    }
+
+    private static void collectPresentLeafPaths(
+        final CommentedConfigurationNode node,
+        final java.util.List<String> path,
+        final java.util.Set<java.util.List<String>> out
+    ) {
+        if (node.isMap()) {
+            final java.util.Map<Object, CommentedConfigurationNode> children = node.childrenMap();
+            if (children.isEmpty()) {
+                if (!path.isEmpty()) {
+                    out.add(java.util.List.copyOf(path));
+                }
+                return;
+            }
+            for (final java.util.Map.Entry<Object, CommentedConfigurationNode> entry : children.entrySet()) {
+                final java.util.List<String> next = new java.util.ArrayList<>(path.size() + 1);
+                next.addAll(path);
+                next.add(String.valueOf(entry.getKey()));
+                collectPresentLeafPaths(entry.getValue(), next, out);
+            }
+            return;
+        }
+        if (!path.isEmpty()) {
+            out.add(java.util.List.copyOf(path));
+        }
+    }
+
+    private static boolean hasInlineNonEnabledShardingKeys(
+        final java.util.Set<java.util.List<String>> explicitPaths
+    ) {
+        for (final java.util.List<String> path : explicitPaths) {
+            if (isInlineNonEnabledShardingPath(path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isInlineNonEnabledShardingPath(final java.util.List<String> path) {
+        return path.size() >= 2
+            && "sharding".equals(path.get(0))
+            && !"enabled".equals(path.get(1));
+    }
+
+    private static boolean pruneNode(
+        final CommentedConfigurationNode node,
+        final java.util.List<String> path,
+        final java.util.Set<java.util.List<String>> keptPaths
+    ) {
+        if (node.isMap()) {
+            final java.util.Map<Object, CommentedConfigurationNode> children = node.childrenMap();
+            if (children.isEmpty()) {
+                return !path.isEmpty() && keptPaths.contains(path);
+            }
+            final java.util.List<Object> toRemove = new java.util.ArrayList<>();
+            for (final java.util.Map.Entry<Object, CommentedConfigurationNode> entry : children.entrySet()) {
+                final java.util.List<String> childPath = new java.util.ArrayList<>(path.size() + 1);
+                childPath.addAll(path);
+                childPath.add(String.valueOf(entry.getKey()));
+                if (!pruneNode(entry.getValue(), childPath, keptPaths)) {
+                    toRemove.add(entry.getKey());
+                }
+            }
+            for (final Object key : toRemove) {
+                node.removeChild(key);
+            }
+            return !node.childrenMap().isEmpty() || (!path.isEmpty() && keptPaths.contains(path));
+        }
+        return keptPaths.contains(path);
     }
 
     public void validate() throws ConfigurateException {
@@ -3362,7 +3542,7 @@ public final class GoldLeafConfig {
         }
     }
 
-    static boolean isLoopbackBindHost(final String host) {
+    static boolean isLoopbackBindHost(final @Nullable String host) {
         if (host == null) {
             return false;
         }

@@ -120,7 +120,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
     private static long currentRegionId() {
         final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region =
             TickRegionScheduler.getCurrentRegion();
-        return region != null ? region.id : -1L;
+        return region != null ? region.id : -1L; // NOSONAR java:S2583 getCurrentRegion() returns null off-tick despite @NullMarked
     }
 
     @Override
@@ -244,7 +244,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
             try {
                 latch.await();
                 break;
-            } catch (final InterruptedException e) {
+            } catch (final InterruptedException e) { // NOSONAR java:S2142 interrupt status restored immediately after latch drains
                 interrupted = true;
             }
         }
