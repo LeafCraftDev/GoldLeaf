@@ -286,8 +286,7 @@ public final class PaperWorldgenSpi {
     }
 
     private static volatile @Nullable Provider provider;
-    private static final ThreadLocal<int[]> WORLDGEN_POST_PROCESS_DEPTH =
-        ThreadLocal.withInitial(() -> new int[1]);
+    private static final ThreadLocal<int[]> WORLDGEN_POST_PROCESS_DEPTH = new ThreadLocal<>();
 
     private PaperWorldgenSpi() {
     }
@@ -490,18 +489,29 @@ public final class PaperWorldgenSpi {
     }
 
     public static void enterWorldgenPostProcess() {
-        WORLDGEN_POST_PROCESS_DEPTH.get()[0]++;
+        int[] depth = WORLDGEN_POST_PROCESS_DEPTH.get();
+        if (depth == null) {
+            depth = new int[1];
+            WORLDGEN_POST_PROCESS_DEPTH.set(depth);
+        }
+        depth[0]++;
     }
 
     public static void exitWorldgenPostProcess() {
         final int[] depth = WORLDGEN_POST_PROCESS_DEPTH.get();
-        if (depth[0] > 0) {
+        if (depth == null) {
+            return;
+        }
+        if (depth[0] > 1) {
             depth[0]--;
+        } else {
+            WORLDGEN_POST_PROCESS_DEPTH.remove();
         }
     }
 
     public static boolean isInWorldgenPostProcess() {
-        return WORLDGEN_POST_PROCESS_DEPTH.get()[0] > 0;
+        final int[] depth = WORLDGEN_POST_PROCESS_DEPTH.get();
+        return depth != null && depth[0] > 0;
     }
 
     public static boolean shouldIgnoreNaturalTickModification() {

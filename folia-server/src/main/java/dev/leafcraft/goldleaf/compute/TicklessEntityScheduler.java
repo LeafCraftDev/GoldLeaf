@@ -96,6 +96,14 @@ public final class TicklessEntityScheduler {
     private static final ThreadLocal<BlockPos.MutableBlockPos> CONFINEMENT_PROBE =
         ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
+    /**
+     * Releases the calling thread's cached tickless confinement and epoch scratch ({@code S-002}).
+     */
+    public static void clearThreadLocalScratch() {
+        CONFINEMENT_PROBE.remove();
+        SpiProvider.clearThreadLocalScratch();
+    }
+
     private static final SpiProvider GLOBAL_PROVIDER = new SpiProvider();
 
     private final HashedEntityTimerWheel wheel = new HashedEntityTimerWheel();
@@ -1575,6 +1583,10 @@ public final class TicklessEntityScheduler {
         private static final ThreadLocal<int[]> CONFINED_EPOCH_SCRATCH =
             ThreadLocal.withInitial(() -> new int[ConfinedMobEpochFolder.MAX_WATCHED_SECTIONS]);
 
+        static void clearThreadLocalScratch() {
+            CONFINED_EPOCH_SCRATCH.remove();
+        }
+
         private volatile boolean enabled;
         private volatile int quietWindowTicks = 40;
         private volatile int maxSleepTicks = 200;
@@ -1917,6 +1929,8 @@ public final class TicklessEntityScheduler {
             );
         }
 
+        // ServerLevel#getCurrentWorldData() can return null in headless unit tests or off-region mocks.
+        @SuppressWarnings("java:S2583")
         @Override
         public void wakeEntity(final Entity entity, final boolean blockMutation) {
             if (entity instanceof Mob mob

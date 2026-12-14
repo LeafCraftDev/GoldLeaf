@@ -191,9 +191,6 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
 
     private static int countActiveChunkViewers(final ServerLevel level, final LevelChunk chunk) {
         final var nearbyPlayers = level.moonrise$getNearbyPlayers();
-        if (nearbyPlayers == null) {
-            return 0;
-        }
         final var trackedChunk = nearbyPlayers.getChunk(chunk.getPos());
         if (trackedChunk == null) {
             return 0;

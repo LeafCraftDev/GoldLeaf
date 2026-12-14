@@ -185,6 +185,7 @@ All modifications remain strictly inside `:GoldLeaf:folia-server`:
 - **Negative / Trade-offs:**
   - Requires careful verification of the `33 <-> 32` admission/demotion transition and unowned `FULL_COLD` unload ownership in `ChunkHolderManager` so plugins (`RegionScheduler.execute`) or vanilla mechanics (portals, cross-border redstone, force-loaded chunks) always promote a chunk into `ThreadedRegionizer` *before* mutating it and dirty chunks never leave `ThreadedRegionizer` unsaved.
   - `RegionLocalRegistry` requires every Layer 2 per-region subsystem to register deterministically during bootstrap before world creation (dynamic post-boot `RegionLocal` registration is prohibited).
+  - Layer 1 SPI nullability & thread-local lifecycle hygiene (`S-002`): `RegionLocal#get` and `PaperCompatLocalitySpi.Provider#resolveTaskAffinity` carry `@Nullable` return annotations matching their lazy/fallback contracts (zero bytecode descriptor change), and `PaperWorldgenSpi#exitWorldgenPostProcess` calls `ThreadLocal#remove()` when nesting depth returns to `0`.
 
 ---
 

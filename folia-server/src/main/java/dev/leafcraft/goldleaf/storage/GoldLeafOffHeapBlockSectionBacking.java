@@ -1116,11 +1116,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
         }
         final BlockState[] palette = new BlockState[runtimeIds.length];
         for (int i = 0; i < runtimeIds.length; i++) {
-            final BlockState st = Block.stateById(runtimeIds[i]);
-            if (st == null) {
-                return null;
-            }
-            palette[i] = st;
+            palette[i] = Block.stateById(runtimeIds[i]);
         }
         final short[] offsets;
         final int fBits;

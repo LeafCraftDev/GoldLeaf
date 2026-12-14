@@ -2095,7 +2095,7 @@ static inline int32_t gl_lookup_live_dirty_flags64(const GlLiveSectionDesc* d, c
     if (cap == 0u || d->dirty_entries == NULL) {
         return -1;
     }
-    const uint64_t target_key = (uint64_t)((uint32_t)v + 1u);
+    const uint64_t target_key = (uint64_t)(uint32_t)v + 1ULL;
     if (d->dirty_is_linear != 0u) {
         for (uint16_t i = 0u; i < cap; i++) {
             const uint64_t e = gl_load_u64_acquire(&d->dirty_entries[i]);
@@ -5683,6 +5683,9 @@ static int32_t gl_wire_encode_one_section(
                         scratch_ids[idx] = (int32_t)raw_v;
                     }
                 }
+            }
+            if (idx < GOLDLEAF_SECTION_VOXELS) {
+                memset(scratch_ids + idx, 0, (size_t)(GOLDLEAF_SECTION_VOXELS - idx) * sizeof(int32_t));
             }
         } else {
             return GL_ERR_INVALID_ARG;

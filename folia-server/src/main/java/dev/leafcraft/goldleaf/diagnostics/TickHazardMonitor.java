@@ -314,7 +314,7 @@ public final class TickHazardMonitor {
     }
 
     private static void runBlameWorkerLoop() {
-        while (true) {
+        while (!Thread.currentThread().isInterrupted()) {
             final WrongRegionBlameEvent event;
             try {
                 event = BLAME_QUEUE.take();

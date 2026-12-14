@@ -358,7 +358,7 @@ public final class NativeComputeRing implements AutoCloseable {
                     null
                 );
             }
-            final String reason = admission.spillReason() != null ? admission.spillReason().name() : "spilled";
+            final String reason = admission.spillReason().name();
             if (GoldLeafNativeBridge.isAvailable()) {
                 return new BackendRoute(Backend.CPU_SIMD, null, reason);
             }

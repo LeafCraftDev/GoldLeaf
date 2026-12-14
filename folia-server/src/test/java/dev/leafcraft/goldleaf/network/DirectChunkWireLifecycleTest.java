@@ -467,8 +467,10 @@ class DirectChunkWireLifecycleTest {
                         final ByteBuf pin = data.retainDirectBufferForRead();
                         if (pin != null) {
                             try {
-                                assertEquals(payload.length, pin.readableBytes());
-                                assertEquals(expectedByte, pin.getByte(pin.readerIndex()));
+                                if (pin.readableBytes() != payload.length
+                                    || pin.getByte(pin.readerIndex()) != expectedByte) {
+                                    unexpectedErrors.incrementAndGet();
+                                }
                             } finally {
                                 ReferenceCountUtil.safeRelease(pin);
                             }
