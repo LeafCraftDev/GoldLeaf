@@ -396,11 +396,13 @@ final class SchedulerNetworkStorageCoverageTest {
         final ConfinedMobEpochFolder.MobEligibilityInput inSame =
             new ConfinedMobEpochFolder.MobEligibilityInput(true, true, true, true, 1, 2, 3, ep1.clone(), 100L);
         assertTrue(inA.allPreconditionsMet());
-        assertEquals(inA, inA);
+        final Object inASelf = inA;
+        final Object otherObj = "other";
+        assertEquals(inA, inASelf);
         assertEquals(inA, inSame);
         assertEquals(inA.hashCode(), inSame.hashCode());
         assertTrue(inA.toString().contains("chunk=(1,2)"));
-        assertNotEquals(inA, "other");
+        assertNotEquals(inA, otherObj);
         assertFalse(new ConfinedMobEpochFolder.MobEligibilityInput(false, true, true, true, 1, 2, 3, ep1, 100L).allPreconditionsMet());
         assertFalse(new ConfinedMobEpochFolder.MobEligibilityInput(true, false, true, true, 1, 2, 3, ep1, 100L).allPreconditionsMet());
         assertFalse(new ConfinedMobEpochFolder.MobEligibilityInput(true, true, false, true, 1, 2, 3, ep1, 100L).allPreconditionsMet());
@@ -418,10 +420,11 @@ final class SchedulerNetworkStorageCoverageTest {
         final ConfinedMobEpochFolder.FoldSnapshot fs1 = new ConfinedMobEpochFolder.FoldSnapshot(1, 2, ep1, 50L, true);
         final ConfinedMobEpochFolder.FoldSnapshot fsSame = new ConfinedMobEpochFolder.FoldSnapshot(1, 2, ep1, 50L, true);
         final ConfinedMobEpochFolder.FoldSnapshot fsNull = new ConfinedMobEpochFolder.FoldSnapshot(1, 2, null, 50L, false);
-        assertEquals(fs1, fs1);
+        final Object fs1Self = fs1;
+        assertEquals(fs1, fs1Self);
         assertEquals(fs1, fsSame);
         assertEquals(fs1.hashCode(), fsSame.hashCode());
-        assertNotEquals(fs1, "other");
+        assertNotEquals(fs1, otherObj);
         assertNotEquals(fs1, fsNull);
         assertNotEquals(fs1, new ConfinedMobEpochFolder.FoldSnapshot(9, 2, ep1, 50L, true));
         assertNotEquals(fs1, new ConfinedMobEpochFolder.FoldSnapshot(1, 9, ep1, 50L, true));
