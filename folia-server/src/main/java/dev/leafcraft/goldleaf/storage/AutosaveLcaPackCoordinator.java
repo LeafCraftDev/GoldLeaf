@@ -911,6 +911,13 @@ public final class AutosaveLcaPackCoordinator {
         ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
     private static final ThreadLocal<byte[]> CPU_FALLBACK_ORDINAL_SCRATCH =
         ThreadLocal.withInitial(() -> new byte[LcaSectionPackKernel.SECTION_VOXELS]);
+
+    /**
+     * Releases the calling thread's cached CPU fallback ordinal scratch ({@code S-002}).
+     */
+    public static void clearThreadLocalScratch() {
+        CPU_FALLBACK_ORDINAL_SCRATCH.remove();
+    }
     private static final int[][] CURVE_TO_YZX = new int[4][LcaSectionPackKernel.SECTION_VOXELS];
 
     static {

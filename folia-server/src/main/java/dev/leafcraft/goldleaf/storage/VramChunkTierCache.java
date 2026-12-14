@@ -234,6 +234,13 @@ public final class VramChunkTierCache implements AutoCloseable {
 
     private static final ThreadLocal<@Nullable ByteBuffer> STAGING_BUF = new ThreadLocal<>();
 
+    /**
+     * Releases the calling thread's cached direct staging buffer ({@code S-002}).
+     */
+    public static void clearThreadLocalScratch() {
+        STAGING_BUF.remove();
+    }
+
     private static final VramChunkTierCache GLOBAL = new VramChunkTierCache(
         new OpenClVramSlabBackend(0),
         DEFAULT_SLAB_BYTES,

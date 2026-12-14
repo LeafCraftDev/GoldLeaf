@@ -122,7 +122,7 @@ public final class PaperCompatLocalitySpi {
             return CompletableFuture.completedFuture(Boolean.FALSE);
         }
 
-        default TaskAffinity resolveTaskAffinity(final @Nullable Object taskTarget) {
+        default @Nullable TaskAffinity resolveTaskAffinity(final @Nullable Object taskTarget) {
             return TaskAffinity.GLOBAL_DEFAULT;
         }
 

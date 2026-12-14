@@ -81,6 +81,13 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
     private static final AtomicLong TOTAL_LOD_DROPPED_DELIVERIES = new AtomicLong();
     private static final ThreadLocal<TrackerBatchState> TRACKER_BATCH =
         ThreadLocal.withInitial(TrackerBatchState::new);
+
+    /**
+     * Releases the calling thread's cached {@link TrackerBatchState} scratch ({@code S-002}).
+     */
+    public static void clearThreadLocalScratch() {
+        TRACKER_BATCH.remove();
+    }
     private static final @Nullable Class<?> NETTY_ABSTRACT_CTX_CLASS;
     private static final @Nullable VarHandle NETTY_CTX_NEXT_VH;
 
@@ -881,6 +888,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         return protocol;
     }
 
+    // resolvePlayProtocol() returns null in headless unit tests when MinecraftServer.getServer() == null.
+    @SuppressWarnings("java:S2583")
     private static @Nullable ByteBuf serializePlayPacket(
         final AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedProtocol,
         final Packet<? super ClientGamePacketListener> packet
@@ -903,6 +912,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
     }
 
+    // resolvePlayProtocol() returns null in headless unit tests when MinecraftServer.getServer() == null.
+    @SuppressWarnings("java:S2583")
     private static boolean serializePlayPacketIntoScratch(
         final AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedProtocol,
         final Packet<? super ClientGamePacketListener> packet,
@@ -2389,6 +2400,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final TrackerBatchState batch,
         final long currentEpoch
     ) {
+        if (entity == null) {
+            return false;
+        }
         final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
         final int entityId = entity.getId();
         final long gameTime = batch.activeGameTime;

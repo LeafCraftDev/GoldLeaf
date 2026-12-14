@@ -917,8 +917,24 @@ public final class DirectLcaVisualStreamer implements DirectVisualStreamSpi {
         );
     }
 
-    private record NativeDirectSectionsResult(byte @Nullable [] bytes, @Nullable ByteBuf directBuf) {
+    private static final class NativeDirectSectionsResult {
         static final NativeDirectSectionsResult INVALID_CHUNK_FALLBACK_MOONRISE = new NativeDirectSectionsResult(null, null);
+
+        private final byte @Nullable [] bytes;
+        private final @Nullable ByteBuf directBuf;
+
+        NativeDirectSectionsResult(final byte @Nullable [] bytes, final @Nullable ByteBuf directBuf) {
+            this.bytes = bytes;
+            this.directBuf = directBuf;
+        }
+
+        byte @Nullable [] bytes() {
+            return this.bytes;
+        }
+
+        @Nullable ByteBuf directBuf() {
+            return this.directBuf;
+        }
     }
 
     private static @Nullable NativeDirectSectionsResult tryEncodeDirectSectionsNative(

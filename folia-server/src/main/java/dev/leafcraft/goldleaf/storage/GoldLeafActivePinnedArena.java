@@ -118,7 +118,61 @@ public final class GoldLeafActivePinnedArena {
     private final int maxPooledSlabsPerDevice;
     private final long maxTotalOffHeapBytesOverride;
 
-    private final ConcurrentHashMap<Integer, ConcurrentLinkedDeque<ActiveSlab>> writerSlabsByDevice = new ConcurrentHashMap<>();
+    private static final class DeviceWriterPool {
+        private final Object lock = new Object();
+        private final ConcurrentLinkedDeque<ActiveSlab> slabs = new ConcurrentLinkedDeque<>();
+
+        @Nullable ActiveSlab pollEligible(final int minRequiredBytes) {
+            synchronized (this.lock) {
+                ActiveSlab deferred0 = null;
+                ActiveSlab deferred1 = null;
+                int deferredCount = 0;
+                try {
+                    for (int attempt = 0; attempt < MAX_WRITER_SCAN_ATTEMPTS; attempt++) {
+                        final ActiveSlab candidate = this.slabs.pollFirst();
+                        if (candidate == null) {
+                            break;
+                        }
+                        if (candidate.isFreed() || candidate.isRetired()) {
+                            continue;
+                        }
+                        final int rem = candidate.remaining();
+                        if (rem >= minRequiredBytes) {
+                            return candidate;
+                        }
+                        // Retain up to 2 partially filled slabs (>= 256 KiB free) so large 64-chunk
+                        // GPU waves do not prematurely retire 16 MiB slabs with 5+ MiB still usable.
+                        if (rem >= MIN_RETAINED_PARTIAL_WRITER_BYTES && deferredCount < MAX_RETAINED_PARTIAL_WRITERS) {
+                            if (deferredCount == 0) {
+                                deferred0 = candidate;
+                            } else {
+                                deferred1 = candidate;
+                            }
+                            deferredCount++;
+                        } else {
+                            candidate.retire();
+                        }
+                    }
+                    return null;
+                } finally {
+                    if (deferred0 != null) {
+                        this.slabs.offerLast(deferred0);
+                    }
+                    if (deferred1 != null) {
+                        this.slabs.offerLast(deferred1);
+                    }
+                }
+            }
+        }
+
+        void returnSlab(final ActiveSlab slab) {
+            synchronized (this.lock) {
+                this.slabs.offerFirst(slab);
+            }
+        }
+    }
+
+    private final ConcurrentHashMap<Integer, DeviceWriterPool> writerSlabsByDevice = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, ConcurrentLinkedDeque<ActiveSlab>> freeSlabsByDevice = new ConcurrentHashMap<>();
     private final Set<ActiveSlab> retiredLiveSlabs = ConcurrentHashMap.newKeySet();
 
@@ -165,52 +219,6 @@ public final class GoldLeafActivePinnedArena {
     private static final int MAX_RETAINED_PARTIAL_WRITERS = 2;
     private static final int MIN_RETAINED_PARTIAL_WRITER_BYTES = 256 * 1024;
 
-    private static @Nullable ActiveSlab pollEligibleWriterSlab(
-        final ConcurrentLinkedDeque<ActiveSlab> writers,
-        final int minRequiredBytes
-    ) {
-        synchronized (writers) {
-            ActiveSlab deferred0 = null;
-            ActiveSlab deferred1 = null;
-            int deferredCount = 0;
-            try {
-                for (int attempt = 0; attempt < MAX_WRITER_SCAN_ATTEMPTS; attempt++) {
-                    final ActiveSlab candidate = writers.pollFirst();
-                    if (candidate == null) {
-                        break;
-                    }
-                    if (candidate.isFreed() || candidate.isRetired()) {
-                        continue;
-                    }
-                    final int rem = candidate.remaining();
-                    if (rem >= minRequiredBytes) {
-                        return candidate;
-                    }
-                    // Retain up to 2 partially filled slabs (>= 256 KiB free) so large 64-chunk
-                    // GPU waves do not prematurely retire 16 MiB slabs with 5+ MiB still usable.
-                    if (rem >= MIN_RETAINED_PARTIAL_WRITER_BYTES && deferredCount < MAX_RETAINED_PARTIAL_WRITERS) {
-                        if (deferredCount == 0) {
-                            deferred0 = candidate;
-                        } else {
-                            deferred1 = candidate;
-                        }
-                        deferredCount++;
-                    } else {
-                        candidate.retire();
-                    }
-                }
-                return null;
-            } finally {
-                if (deferred0 != null) {
-                    writers.offerLast(deferred0);
-                }
-                if (deferred1 != null) {
-                    writers.offerLast(deferred1);
-                }
-            }
-        }
-    }
-
     /**
      * Checks out an exclusively owned active writer slab for {@code deviceIndex} with at least
      * {@code minRequiredBytes} of contiguous free tail capacity. Caller MUST return the slab via
@@ -220,10 +228,10 @@ public final class GoldLeafActivePinnedArena {
         if (minRequiredBytes <= 0) {
             throw new IllegalArgumentException("minRequiredBytes must be > 0");
         }
-        final ConcurrentLinkedDeque<ActiveSlab> writers = this.writerSlabsByDevice.computeIfAbsent(
-            deviceIndex, ignored -> new ConcurrentLinkedDeque<>()
+        final DeviceWriterPool writers = this.writerSlabsByDevice.computeIfAbsent(
+            deviceIndex, ignored -> new DeviceWriterPool()
         );
-        final ActiveSlab existing = pollEligibleWriterSlab(writers, minRequiredBytes);
+        final ActiveSlab existing = writers.pollEligible(minRequiredBytes);
         if (existing != null) {
             return existing;
         }
@@ -240,10 +248,10 @@ public final class GoldLeafActivePinnedArena {
         if (minRequiredBytes <= 0) {
             throw new IllegalArgumentException("minRequiredBytes must be > 0");
         }
-        final ConcurrentLinkedDeque<ActiveSlab> writers = this.writerSlabsByDevice.computeIfAbsent(
-            deviceIndex, ignored -> new ConcurrentLinkedDeque<>()
+        final DeviceWriterPool writers = this.writerSlabsByDevice.computeIfAbsent(
+            deviceIndex, ignored -> new DeviceWriterPool()
         );
-        final ActiveSlab existing = pollEligibleWriterSlab(writers, minRequiredBytes);
+        final ActiveSlab existing = writers.pollEligible(minRequiredBytes);
         if (existing != null) {
             return existing;
         }
@@ -262,12 +270,10 @@ public final class GoldLeafActivePinnedArena {
             slab.retire();
             return;
         }
-        final ConcurrentLinkedDeque<ActiveSlab> writers = this.writerSlabsByDevice.computeIfAbsent(
-            slab.deviceIndex(), ignored -> new ConcurrentLinkedDeque<>()
+        final DeviceWriterPool writers = this.writerSlabsByDevice.computeIfAbsent(
+            slab.deviceIndex(), ignored -> new DeviceWriterPool()
         );
-        synchronized (writers) {
-            writers.offerFirst(slab);
-        }
+        writers.returnSlab(slab);
     }
 
     public void recordWaveDmaTelemetry(

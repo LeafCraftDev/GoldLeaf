@@ -54,7 +54,7 @@ public final class NativeOffHeapAllocator {
     private static final AtomicLong LAST_TRIM_NANOS = new AtomicLong(Long.MIN_VALUE);
     private static final AtomicLong TOTAL_NATIVE_TRIMS = new AtomicLong();
     private static final AtomicLong LAST_RECLAIM_NANOS = new AtomicLong(Long.MIN_VALUE);
-    private static final ThreadLocal<Boolean> IN_RECLAIM = ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> IN_RECLAIM = new ThreadLocal<>();
     private static final CopyOnWriteArrayList<LongConsumer> RECLAIM_HOOKS = new CopyOnWriteArrayList<>();
     private static volatile @Nullable LongSupplier globalBudgetSupplier;
     private static volatile long globalBudgetOverrideBytes = -1L;
@@ -349,7 +349,7 @@ public final class NativeOffHeapAllocator {
             }
             return true;
         } finally {
-            IN_RECLAIM.set(Boolean.FALSE);
+            IN_RECLAIM.remove();
         }
     }
 

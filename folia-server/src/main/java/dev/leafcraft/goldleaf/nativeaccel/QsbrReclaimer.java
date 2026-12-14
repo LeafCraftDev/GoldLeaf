@@ -602,6 +602,39 @@ public final class QsbrReclaimer {
         return slot;
     }
 
+    /**
+     * Detaches the calling thread's QSBR {@link ReaderSlot}, migrating any pending retired blocks
+     * to the shared fallback queue and clearing the {@link ThreadLocal} binding ({@code S-002}).
+     */
+    public static void unregisterCurrentThread() {
+        final ReaderSlot slot = THREAD_SLOT.get();
+        THREAD_SLOT.remove();
+        if (slot == null) {
+            return;
+        }
+        slot.depth = 0;
+        SLOT_EPOCH_VH.setRelease(slot, EPOCH_OFFLINE);
+        synchronized (REGISTRATION_LOCK) {
+            final ReaderSlot[] prev = readerSlots;
+            int remaining = 0;
+            for (final ReaderSlot existing : prev) {
+                if (existing != slot && !existing.isOwnerDead()) {
+                    remaining++;
+                }
+            }
+            final ReaderSlot[] next = new ReaderSlot[remaining];
+            int w = 0;
+            for (final ReaderSlot existing : prev) {
+                if (existing == slot || existing.isOwnerDead()) {
+                    migrateRetireQueueToFallback(existing);
+                } else {
+                    next[w++] = existing;
+                }
+            }
+            readerSlots = w == next.length ? next : Arrays.copyOf(next, w);
+        }
+    }
+
     private static void pruneDeadReaderSlots() {
         synchronized (REGISTRATION_LOCK) {
             final ReaderSlot[] prev = readerSlots;

@@ -61,6 +61,14 @@ public final class DeferredChunkSectionCodec {
     private static final ThreadLocal<NativeWireScratch> NATIVE_WIRE_SCRATCH =
         ThreadLocal.withInitial(NativeWireScratch::new);
 
+    /**
+     * Releases the calling thread's cached biome and native wire scratch buffers ({@code S-002}).
+     */
+    public static void clearThreadLocalScratch() {
+        BIOME_CAPTURE_SCRATCH.remove();
+        NATIVE_WIRE_SCRATCH.remove();
+    }
+
     private DeferredChunkSectionCodec() {
     }
 

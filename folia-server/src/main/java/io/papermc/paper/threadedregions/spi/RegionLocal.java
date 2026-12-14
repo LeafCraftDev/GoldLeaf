@@ -327,7 +327,7 @@ public final class RegionLocal<T> {
      * @return extension value stored in this slot (may be {@code null} for lazy slots)
      */
     @SuppressWarnings("unchecked")
-    public T get(final RegionizedWorldData data) {
+    public @Nullable T get(final RegionizedWorldData data) {
         return (T) data.paper$extensions[this.slotId];
     }
 
