@@ -286,6 +286,8 @@ public final class PaperWorldgenSpi {
     }
 
     private static volatile @Nullable Provider provider;
+    private static final ThreadLocal<int[]> WORLDGEN_POST_PROCESS_DEPTH =
+        ThreadLocal.withInitial(() -> new int[1]);
 
     private PaperWorldgenSpi() {
     }
@@ -485,6 +487,21 @@ public final class PaperWorldgenSpi {
     public static boolean shouldSkipColdChunkSave(final ChunkAccess chunk) {
         final Provider p = provider;
         return p != null && p.shouldSkipColdChunkSave(chunk);
+    }
+
+    public static void enterWorldgenPostProcess() {
+        WORLDGEN_POST_PROCESS_DEPTH.get()[0]++;
+    }
+
+    public static void exitWorldgenPostProcess() {
+        final int[] depth = WORLDGEN_POST_PROCESS_DEPTH.get();
+        if (depth[0] > 0) {
+            depth[0]--;
+        }
+    }
+
+    public static boolean isInWorldgenPostProcess() {
+        return WORLDGEN_POST_PROCESS_DEPTH.get()[0] > 0;
     }
 
     public static boolean shouldIgnoreNaturalTickModification() {

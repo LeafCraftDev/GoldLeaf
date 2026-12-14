@@ -327,6 +327,59 @@ def format_cmd_for_print(cmd: list[str], injected_env: dict[str, str] | None = N
     return f"{env_prefix} {shlex.join(cmd)}"
 
 
+def compute_ram_limit_budget(
+    ram_limit_spec: str,
+    *,
+    gpu_enabled: bool = False,
+    gc_profile: str = "g1",
+) -> dict[str, int | bool]:
+    """Mirrors scripts/goldleaf_ram_budget.py so launcher and benchmark budgets match 1:1."""
+    total_bytes = parse_ram_bytes(ram_limit_spec)
+    total_mb = total_bytes // (1024 * 1024)
+    if total_mb < 1024:
+        raise ValueError(f"--ram-limit must be >= 1024M (1G), got {ram_limit_spec!r}")
+    is_zgc = (gc_profile or "g1").strip().lower() == "zgc"
+    if total_mb <= 2048:
+        jvm_overhead_mb = 576 if is_zgc else 512
+        offheap_slab_mb = 64
+    elif total_mb <= 4096:
+        jvm_overhead_mb = 896 if is_zgc else 768
+        offheap_slab_mb = 256
+    elif total_mb <= 6144:
+        jvm_overhead_mb = 1088 if is_zgc else 960
+        offheap_slab_mb = 256
+    elif total_mb <= 8192:
+        jvm_overhead_mb = 1152 if is_zgc else 960
+        offheap_slab_mb = 384
+    else:
+        jvm_overhead_mb = 1408 if is_zgc else 1152
+        offheap_slab_mb = 512
+    gpu_driver_mb = 384 if gpu_enabled else 0
+    raw_xmx = total_mb - jvm_overhead_mb - gpu_driver_mb - offheap_slab_mb
+    if raw_xmx < 512:
+        raise ValueError(
+            f"--ram-limit {ram_limit_spec!r} ({total_mb} MiB) leaves only {raw_xmx} MiB for heap (< 512 MiB)"
+        )
+    xmx_mb = (raw_xmx // 64) * 64
+    if xmx_mb <= 1536:
+        xms_mb = 256
+    elif xmx_mb <= 4096:
+        xms_mb = 512
+    else:
+        xms_mb = 1024
+    xms_mb = min(xms_mb, xmx_mb)
+    return {
+        "total_mb": total_mb,
+        "xms_mb": xms_mb,
+        "xmx_mb": xmx_mb,
+        "offheap_slab_mb": offheap_slab_mb,
+        "jvm_overhead_mb": jvm_overhead_mb,
+        "gpu_driver_mb": gpu_driver_mb,
+        "malloc_arena_max": 4,
+        "recommend_dynamic_sim": total_mb <= 4096,
+    }
+
+
 def resolve_jvm_args(
     user_jvm_args: list[str],
     *,
@@ -1172,6 +1225,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Optional max JVM heap size (e.g. 4G, 6144M); adds -Xmx unless overridden via --jvm-arg",
     )
     parser.add_argument(
+        "--ram-limit",
+        default=None,
+        help=(
+            "Optional total process RAM ceiling (e.g. 4G, 8G). Automatically derives dynamic -Xms, "
+            "budgeted -Xmx, recommended storage.max-offheap-slab-mb, and MALLOC_ARENA_MAX=4 "
+            "while leaving --max-ram behavior unchanged when omitted."
+        ),
+    )
+    parser.add_argument(
+        "--ram-limit-gpu",
+        action="store_true",
+        help="Reserve discrete OpenCL GPU driver/context headroom (384 MiB) when computing --ram-limit",
+    )
+    parser.add_argument(
         "--min-ram",
         default=None,
         help="Optional initial JVM heap size (e.g. 256M); defaults to -Xms256m (clamped to <= -Xmx) unless overridden",
@@ -1319,13 +1386,35 @@ def main(argv: list[str] | None = None) -> int:
         )
         use_aot = False
 
+    effective_max_ram = args.max_ram
+    effective_min_ram = args.min_ram
+    ram_budget: dict[str, int | bool] | None = None
     try:
+        if args.ram_limit:
+            ram_budget = compute_ram_limit_budget(
+                args.ram_limit,
+                gpu_enabled=args.ram_limit_gpu,
+                gc_profile=args.gc_profile,
+            )
+            if effective_max_ram is None:
+                effective_max_ram = f"{ram_budget['xmx_mb']}m"
+            if effective_min_ram is None:
+                effective_min_ram = f"{ram_budget['xms_mb']}m"
+            print(
+                f"[GoldLeaf Launcher] Total RAM budget ({args.ram_limit}): "
+                f"-Xms{ram_budget['xms_mb']}m -Xmx{ram_budget['xmx_mb']}m | "
+                f"offheap={ram_budget['offheap_slab_mb']}MiB | "
+                f"jvm_overhead={ram_budget['jvm_overhead_mb']}MiB | "
+                f"gpu_driver={ram_budget['gpu_driver_mb']}MiB | "
+                f"MALLOC_ARENA_MAX={ram_budget['malloc_arena_max']}",
+                file=sys.stderr,
+            )
         jvm_args, selected_gc_profile = resolve_jvm_args(
             list(args.jvm_arg),
             java_major=java_major,
             gc_profile=args.gc_profile,
-            max_ram=args.max_ram,
-            min_ram=args.min_ram,
+            max_ram=effective_max_ram,
+            min_ram=effective_min_ram,
             soft_max_ram=args.soft_max_ram,
             uncommit_delay=args.uncommit_delay,
             no_compact_headers=args.no_compact_headers,
@@ -1333,7 +1422,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         resolved_max_heap_bytes = resolve_effective_max_heap_bytes(
             list(args.jvm_arg),
-            max_ram=args.max_ram,
+            max_ram=effective_max_ram,
         )
         launch_env, injected_env = resolve_launch_env(
             gc_profile=args.gc_profile,
@@ -1341,6 +1430,9 @@ def main(argv: list[str] | None = None) -> int:
             max_heap_bytes=resolved_max_heap_bytes,
             allocator=args.allocator,
         )
+        if ram_budget is not None and "MALLOC_ARENA_MAX" not in os.environ:
+            launch_env["MALLOC_ARENA_MAX"] = str(ram_budget["malloc_arena_max"])
+            injected_env["MALLOC_ARENA_MAX"] = str(ram_budget["malloc_arena_max"])
     except ValueError as exc:
         print(f"[GoldLeaf Launcher] ERROR: {exc}", file=sys.stderr)
         return 2

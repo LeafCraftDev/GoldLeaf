@@ -668,6 +668,12 @@ static int test_lca_pack_ordinals_flat_bitpack(void) {
     return 0;
 }
 
+static inline uint64_t pack_dirty64_test(const uint32_t pos12, const uint8_t flags4, const uint32_t state_id) {
+    return ((uint64_t)(pos12 + 1u) << GL_DIRTY64_POS_SHIFT)
+        | ((uint64_t)(flags4 & 0x0Fu) << GL_DIRTY64_FLAGS_SHIFT)
+        | (uint64_t)state_id;
+}
+
 static int test_live_flat_bitpack_voxel_parity(void) {
     /* Compare GL_TILE_MODE_LIVE_FLAT_BITPACK (+ dirty overrides) & GL_TILE_MODE_UNIFORM
      * against GL_TILE_MODE_NIBBLE_2KIB for both gl_voxel_astar_walk and K5 across 1/2/4/8 bits. */
@@ -716,9 +722,10 @@ static int test_live_flat_bitpack_voxel_parity(void) {
     ordinals[(2 << 8) | (12 << 4) | 12] = 2;
     set_voxel_nibble(ref_tile, 12, 2, 12, pal_flags[2]);
 
-    /* Dirty override at (6, 2, 8) extending the wall by 1 block (only in dirty_entries + ref_tile) */
+    /* Dirty override at (6, 2, 8) extending the wall by 1 block (only in dirty_entries + ref_tile),
+     * exercising a >19-bit runtime_state_id (0x00123456) to verify full int32 state IDs (ZCR-02). */
     const uint32_t dirty_pos = (uint32_t)((2 << 8) | (8 << 4) | 6);
-    const uint32_t dirty_entries[1] = { dirty_pos | ((uint32_t)pal_flags[1] << 12u) | 0x10000u };
+    const uint64_t dirty_entries[1] = { pack_dirty64_test(dirty_pos, pal_flags[1], 0x00123456u) };
     set_voxel_nibble(ref_tile, 6, 2, 8, pal_flags[1]);
 
     const uint8_t* ref_ptrs[2] = { ref_tile, air_tile };
@@ -747,7 +754,8 @@ static int test_live_flat_bitpack_voxel_parity(void) {
         descs[0].payload_ptr = packed;
         descs[0].palette_flags = pal_flags;
         descs[0].dirty_entries = dirty_entries;
-        descs[0].dirty_count = 1u;
+        descs[0].dirty_slot_cap = 1u;
+        descs[0].dirty_is_linear = 1u;
         descs[0].pal_len = (uint16_t)pal_len;
         descs[0].flat_bits = (uint8_t)bits;
         descs[0].mode = GL_TILE_MODE_LIVE_FLAT_BITPACK;
@@ -893,7 +901,7 @@ static int test_sparse_voxel_grid_and_parallel_mob_step(void) {
     ordinals[(1 << 8) | (2 << 4) | 12] = 3;
     set_voxel_nibble(nibble_tile, 12, 1, 2, pal_flags[3]);
     /* Dirty water override at (14, 1, 2) */
-    const uint32_t dirty_water[1] = { (uint32_t)(((1 << 8) | (2 << 4) | 14) | ((uint32_t)GL_VOXEL_FLUID << 12u)) };
+    const uint64_t dirty_water[1] = { pack_dirty64_test((uint32_t)((1 << 8) | (2 << 4) | 14), GL_VOXEL_FLUID, 0x00200001u) };
     set_voxel_nibble(nibble_tile, 14, 1, 2, GL_VOXEL_FLUID);
 
     uint8_t packed_flat[2048];
@@ -921,7 +929,8 @@ static int test_sparse_voxel_grid_and_parallel_mob_step(void) {
     d_live.payload_ptr = packed_flat;
     d_live.palette_flags = pal_flags;
     d_live.dirty_entries = dirty_water;
-    d_live.dirty_count = 1u;
+    d_live.dirty_slot_cap = 1u;
+    d_live.dirty_is_linear = 1u;
     d_live.pal_len = 4u;
     d_live.flat_bits = 4u;
     d_live.mode = GL_TILE_MODE_LIVE_FLAT_BITPACK;
@@ -1199,17 +1208,18 @@ static int test_live_delta_roaring_voxel_parity(void) {
         }
     }
 
-    /* Verify dirty override precedence */
+    /* Verify dirty override precedence across both linear mode and Fibonacci hash mode (ABI v2) */
     aux->curve_id = 0u;
-    uint32_t dirty_ov[2];
-    dirty_ov[0] = (uint32_t)(5 | (GL_VOXEL_FLUID << 12));
-    dirty_ov[1] = (uint32_t)(260 | (0u << 12));
+    uint64_t dirty_ov[2];
+    dirty_ov[0] = pack_dirty64_test(5u, GL_VOXEL_FLUID, 0x00150005u);
+    dirty_ov[1] = pack_dirty64_test(260u, 0u, 0x00150260u);
     GlLiveSectionDesc dirty_desc;
     memset(&dirty_desc, 0, sizeof(dirty_desc));
     dirty_desc.payload_ptr = payload;
     dirty_desc.palette_flags = aux_buf;
     dirty_desc.dirty_entries = dirty_ov;
-    dirty_desc.dirty_count = 2u;
+    dirty_desc.dirty_slot_cap = 2u;
+    dirty_desc.dirty_is_linear = 1u;
     dirty_desc.pal_len = 7u;
     dirty_desc.mode = GL_TILE_MODE_LIVE_DELTA_ROARING;
     if (gl_sample_live_desc_batch(&dirty_desc, sampled) != GL_OK) {
@@ -1221,6 +1231,46 @@ static int test_live_delta_roaring_voxel_parity(void) {
         return 1;
     }
 
+    /* Verify Fibonacci open-addressed hash table (32 slots, >= 12 entries with collisions) */
+    uint64_t hash_ov[32];
+    memset(hash_ov, 0, sizeof(hash_ov));
+    const uint32_t hash_positions[12] = { 0u, 5u, 17u, 260u, 300u, 511u, 700u, 1027u, 1500u, 2055u, 3000u, 4095u };
+    const uint8_t hash_flags[12] = {
+        GL_VOXEL_FLUID, GL_VOXEL_HAZARD_SPECIAL, GL_VOXEL_SOLID_FULL, 0u,
+        GL_VOXEL_FLUID, GL_VOXEL_NON_EMPTY_COL, GL_VOXEL_HAZARD_SPECIAL, 0u,
+        GL_VOXEL_FLUID, GL_VOXEL_SOLID_FULL, GL_VOXEL_HAZARD_SPECIAL, GL_VOXEL_FLUID
+    };
+    for (int i = 0; i < 12; i++) {
+        uint32_t slot = ((hash_positions[i] * 0x9E3779B9u) >> 20u) & 31u;
+        while (hash_ov[slot] != 0ULL) {
+            slot = (slot + 1u) & 31u;
+        }
+        hash_ov[slot] = pack_dirty64_test(hash_positions[i], hash_flags[i], 0x00100000u + hash_positions[i]);
+    }
+    dirty_desc.dirty_entries = hash_ov;
+    dirty_desc.dirty_slot_cap = 32u;
+    dirty_desc.dirty_is_linear = 0u;
+    if (gl_sample_live_desc_batch(&dirty_desc, sampled) != GL_OK) {
+        fprintf(stderr, "FAIL: hash dirty DELTA_ROARING sample failed\n");
+        return 1;
+    }
+    for (int i = 0; i < 12; i++) {
+        if (sampled[hash_positions[i]] != hash_flags[i]) {
+            fprintf(stderr, "FAIL: hash dirty override mismatch at pos=%u got=%u expected=%u\n",
+                hash_positions[i], sampled[hash_positions[i]], hash_flags[i]);
+            return 1;
+        }
+    }
+    /* Non-power-of-two hash capacity must fail closed with GL_ERR_BOUNDS */
+    dirty_desc.dirty_slot_cap = 30u;
+    if (gl_sample_live_desc_batch(&dirty_desc, sampled) != GL_ERR_BOUNDS) {
+        fprintf(stderr, "FAIL: non-power-of-two hash dirty_slot_cap did not fail closed\n");
+        return 1;
+    }
+    dirty_desc.dirty_entries = dirty_ov;
+    dirty_desc.dirty_slot_cap = 2u;
+    dirty_desc.dirty_is_linear = 1u;
+
     /* Verify fail-closed GL_ERR_BOUNDS on truncated payload (S-004, ASan clean) */
     aux->payload_len = 4u;
     if (gl_sample_live_desc_batch(&dirty_desc, sampled) != GL_ERR_BOUNDS) {
@@ -1231,7 +1281,8 @@ static int test_live_delta_roaring_voxel_parity(void) {
 
     /* Verify gl_voxel_astar_walk and gl_parallel_mob_step_range match NIBBLE_2KIB on DELTA_ROARING floor */
     dirty_desc.dirty_entries = NULL;
-    dirty_desc.dirty_count = 0u;
+    dirty_desc.dirty_slot_cap = 0u;
+    dirty_desc.dirty_is_linear = 0u;
     if (gl_sample_live_desc_batch(&dirty_desc, sampled) != GL_OK) return 1;
     uint8_t nib[2048];
     memset(nib, 0, sizeof(nib));
@@ -1928,6 +1979,493 @@ static int test_sparse_voxel_astar_walk_range(void) {
     return 0;
 }
 
+static int test_wire_encode_direct_and_simd_parity(void) {
+    uint8_t biome_uniform[2] = { 0u, 39u }; /* SingleValuePalette biome ID 39 */
+
+    /* Prepare 4-bit FLAT_BITPACK with out-of-range nibbles to test SIMD ordinal clamp (pal_len=5). */
+    uint8_t flat4[2048];
+    int32_t pal4[5] = { 0, 1, 9, 10, 77 };
+    uint32_t seed = 0x51A7BEEFu;
+    for (int i = 0; i < 2048; i++) {
+        const uint8_t lo = (uint8_t)(next_u32(&seed) & 0x0Fu); /* intentionally includes 5..15 -> clamps to 0 */
+        const uint8_t hi = (uint8_t)(next_u32(&seed) & 0x0Fu);
+        flat4[i] = (uint8_t)(lo | (hi << 4));
+    }
+
+    /* Prepare 8-bit FLAT_BITPACK with pal_len=140 (wireBits=8) including out-of-range bytes >= 140. */
+    uint8_t flat8[4096];
+    int32_t pal8[140];
+    for (int i = 0; i < 140; i++) pal8[i] = 100 + i * 3;
+    for (int i = 0; i < 4096; i++) {
+        flat8[i] = (uint8_t)(next_u32(&seed) % 180u); /* 140..179 must clamp to 0 */
+    }
+
+    /* Prepare 1-bit FLAT_BITPACK (pal_len=2) and 2-bit FLAT_BITPACK (pal_len=3, including 3->0 clamp). */
+    uint8_t flat1[512];
+    int32_t pal1[2] = { 0, 1 };
+    for (int i = 0; i < 512; i++) flat1[i] = (uint8_t)(next_u32(&seed) & 0xFFu);
+
+    uint8_t flat2[1024];
+    int32_t pal2[3] = { 0, 4, 12 };
+    for (int i = 0; i < 1024; i++) flat2[i] = (uint8_t)(next_u32(&seed) & 0xFFu);
+
+    /* Prepare dirty linear overlay (2 entries) + Anti-Xray Mode 1 with 192B border halo. */
+    uint64_t dirty_lin[2];
+    dirty_lin[0] = ((uint64_t)(10u + 1u) << GL_DIRTY64_POS_SHIFT) | 500u; /* pos12=10 -> state 500 (ore) */
+    dirty_lin[1] = ((uint64_t)(0u + 1u) << GL_DIRTY64_POS_SHIFT) | 500u;  /* pos12=0 (boundary) -> state 500 */
+
+    uint8_t hidden_mask[512];
+    uint8_t opaque_mask[512];
+    memset(hidden_mask, 0, sizeof(hidden_mask));
+    memset(opaque_mask, 0, sizeof(opaque_mask));
+    hidden_mask[500] = 1u;
+    opaque_mask[1] = 1u;
+    opaque_mask[500] = 1u;
+    int32_t ax_repl[1] = { 1 };
+    uint64_t halo24[24];
+    memset(halo24, 0, sizeof(halo24)); /* all 6 external faces non-opaque -> boundary pos12=0 stays 500! */
+
+    /* Build 6-section chunk descriptor array: UNIFORM, flat4, flat8, flat1, flat2, dirty+AX-halo uniform. */
+    GlWireSectionDesc secs[6];
+    memset(secs, 0, sizeof(secs));
+
+    secs[0].mode = GL_WIRE_SEC_UNIFORM;
+    secs[0].uniform_state_id = 0;
+    secs[0].non_empty_count = 0;
+    secs[0].fluid_count = 0;
+    secs[0].biome_bytes_ptr = biome_uniform;
+    secs[0].biome_len = 2;
+
+    secs[1].mode = GL_WIRE_SEC_FLAT_BITPACK;
+    secs[1].bits_or_curve = 4;
+    secs[1].payload_ptr = flat4;
+    secs[1].payload_len = sizeof(flat4);
+    secs[1].palette_ids = pal4;
+    secs[1].pal_len = 5;
+    secs[1].non_empty_count = 1234;
+    secs[1].fluid_count = 12;
+    secs[1].biome_bytes_ptr = biome_uniform;
+    secs[1].biome_len = 2;
+
+    secs[2].mode = GL_WIRE_SEC_FLAT_BITPACK;
+    secs[2].bits_or_curve = 8;
+    secs[2].payload_ptr = flat8;
+    secs[2].payload_len = sizeof(flat8);
+    secs[2].palette_ids = pal8;
+    secs[2].pal_len = 140;
+    secs[2].non_empty_count = 4096;
+    secs[2].fluid_count = 0;
+    secs[2].biome_bytes_ptr = biome_uniform;
+    secs[2].biome_len = 2;
+
+    secs[3].mode = GL_WIRE_SEC_FLAT_BITPACK;
+    secs[3].bits_or_curve = 1;
+    secs[3].payload_ptr = flat1;
+    secs[3].payload_len = sizeof(flat1);
+    secs[3].palette_ids = pal1;
+    secs[3].pal_len = 2;
+    secs[3].non_empty_count = 2000;
+    secs[3].biome_bytes_ptr = biome_uniform;
+    secs[3].biome_len = 2;
+
+    secs[4].mode = GL_WIRE_SEC_FLAT_BITPACK;
+    secs[4].bits_or_curve = 2;
+    secs[4].payload_ptr = flat2;
+    secs[4].payload_len = sizeof(flat2);
+    secs[4].palette_ids = pal2;
+    secs[4].pal_len = 3;
+    secs[4].non_empty_count = 3000;
+    secs[4].biome_bytes_ptr = biome_uniform;
+    secs[4].biome_len = 2;
+
+    secs[5].mode = GL_WIRE_SEC_UNIFORM;
+    secs[5].uniform_state_id = 1; /* all stone (opaque), except pos12=0 & pos12=10 are ore 500 */
+    secs[5].dirty_entries = dirty_lin;
+    secs[5].dirty_slot_cap = 2;
+    secs[5].dirty_is_linear = 1;
+    secs[5].antixray_mode = GL_WIRE_AX_MODE1;
+    secs[5].ax_flags = GL_WIRE_AX_FLAG_USE_BORDER_HALO_192;
+    secs[5].ax_hidden_ore_mask = hidden_mask;
+    secs[5].ax_hidden_mask_len = (int32_t)sizeof(hidden_mask);
+    secs[5].ax_opaque_mask = opaque_mask;
+    secs[5].ax_opaque_mask_len = (int32_t)sizeof(opaque_mask);
+    secs[5].ax_repl_ids = ax_repl;
+    secs[5].ax_repl_len = 1;
+    secs[5].ax_border_halo_ptr = halo24;
+    secs[5].global_bits = 15;
+    secs[5].non_empty_count = 4096;
+    secs[5].biome_bytes_ptr = biome_uniform;
+    secs[5].biome_len = 2;
+
+    const uint32_t cap = 65536u;
+    uint8_t* out_hw = (uint8_t*)malloc(cap);
+    uint8_t* out_scalar = (uint8_t*)malloc(cap);
+    if (!out_hw || !out_scalar) {
+        free(out_hw); free(out_scalar);
+        return 1;
+    }
+
+    /* Fail-closed checks: NULL args, invalid section_count, tiny out_cap. */
+    uint32_t written = 0u;
+    if (gl_lca_encode_chunk_sections_direct(secs, 6, out_hw, cap, NULL) != GL_ERR_NULL) {
+        fprintf(stderr, "FAIL: wire encoder accepted NULL out_written\n");
+        free(out_hw); free(out_scalar); return 1;
+    }
+    if (gl_lca_encode_chunk_sections_direct(secs, 129, out_hw, cap, &written) != GL_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: wire encoder accepted section_count=129\n");
+        free(out_hw); free(out_scalar); return 1;
+    }
+    if (gl_lca_encode_chunk_sections_direct(secs, 6, out_hw, 32u, &written) != GL_ERR_OUTPUT_TOO_SMALL) {
+        fprintf(stderr, "FAIL: wire encoder failed to report GL_ERR_OUTPUT_TOO_SMALL\n");
+        free(out_hw); free(out_scalar); return 1;
+    }
+
+    /* Encode under active HW ISA, then under GL_ISA_SCALAR, and assert bit-exact equality! */
+    uint32_t hw_len = 0u;
+    uint32_t sc_len = 0u;
+    const int32_t saved_isa = goldleaf_native_active_isa();
+    if (gl_lca_encode_chunk_sections_direct(secs, 6, out_hw, cap, &hw_len) != GL_OK || hw_len == 0u) {
+        fprintf(stderr, "FAIL: wire encoder HW ISA failed\n");
+        free(out_hw); free(out_scalar); return 1;
+    }
+    if (goldleaf_native_set_isa_override(GL_ISA_SCALAR) != GL_ISA_SCALAR) {
+        free(out_hw); free(out_scalar); return 1;
+    }
+    if (gl_lca_encode_chunk_sections_direct(secs, 6, out_scalar, cap, &sc_len) != GL_OK || sc_len != hw_len) {
+        fprintf(stderr, "FAIL: wire encoder scalar len mismatch (%u vs %u)\n", sc_len, hw_len);
+        goldleaf_native_set_isa_override(GL_ISA_AUTO);
+        free(out_hw); free(out_scalar); return 1;
+    }
+    if (memcmp(out_hw, out_scalar, hw_len) != 0) {
+        fprintf(stderr, "FAIL: wire encoder HW ISA (%d) vs scalar byte mismatch\n", saved_isa);
+        goldleaf_native_set_isa_override(GL_ISA_AUTO);
+        free(out_hw); free(out_scalar); return 1;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (saved_isa >= GL_ISA_AVX512) {
+        if (goldleaf_native_set_isa_override(GL_ISA_AVX2) == GL_ISA_AVX2) {
+            uint32_t avx2_len = 0u;
+            if (gl_lca_encode_chunk_sections_direct(secs, 6, out_hw, cap, &avx2_len) != GL_OK
+                || avx2_len != sc_len || memcmp(out_hw, out_scalar, sc_len) != 0) {
+                fprintf(stderr, "FAIL: wire encoder AVX2 vs scalar byte mismatch\n");
+                goldleaf_native_set_isa_override(GL_ISA_AUTO);
+                free(out_hw); free(out_scalar); return 1;
+            }
+        }
+    }
+#endif
+    goldleaf_native_set_isa_override(GL_ISA_AUTO);
+
+    /* Verify halo effect: when all 6 halo faces are opaque (~0ULL), both pos12=0 and pos12=10
+     * (wait: pos12=10 is at y=0,z=0,x=10 so its -Y and -Z neighbors are on the boundary!) become
+     * obfuscated to stone (1), collapsing section 5 to SingleValuePalette (bits=0, state=1)! */
+    for (int i = 0; i < 24; i++) halo24[i] = ~0ULL;
+    uint32_t halo_full_len = 0u;
+    if (gl_lca_encode_chunk_sections_direct(&secs[5], 1, out_hw, cap, &halo_full_len) != GL_OK) {
+        fprintf(stderr, "FAIL: wire encoder full-halo collapse failed\n");
+        free(out_hw); free(out_scalar); return 1;
+    }
+    /* Expected: 4B header + 1B bits(0) + 1B VarInt(1) + 2B biome = 8 bytes! */
+    if (halo_full_len != 8u || out_hw[4] != 0u || out_hw[5] != 1u) {
+        fprintf(stderr, "FAIL: expected SingleValuePalette collapse (len=8, bits=0, id=1), got len=%u bits=%u id=%u\n",
+                halo_full_len, (unsigned)out_hw[4], (unsigned)out_hw[5]);
+        free(out_hw); free(out_scalar); return 1;
+    }
+
+    free(out_hw);
+    free(out_scalar);
+    return 0;
+}
+
+static int test_compute_ring_submit_and_bounds(void) {
+    /* 1. Fail-closed header / ABI / mask / bounds checks (S-004, TICKLESS-07). */
+    GlComputeSqe sq[16];
+    GlComputeCqe cq[16];
+    memset(sq, 0, sizeof(sq));
+    memset(cq, 0, sizeof(cq));
+
+    GlComputeRing ring;
+    memset(&ring, 0, sizeof(ring));
+    ring.sq_entries_ptr = (uint64_t)(uintptr_t)sq;
+    ring.cq_entries_ptr = (uint64_t)(uintptr_t)cq;
+    ring.sq_mask = 15u;
+    ring.cq_mask = 15u;
+    ring.abi_version = GOLDLEAF_NATIVE_ABI_VERSION;
+    ring.flags = GL_RING_FLAG_SINGLE_PRODUCER;
+
+    ASSERT_EQ_I32(GL_ERR_NULL, gl_compute_ring_submit(NULL, 0u), "ring_null");
+
+    ring.abi_version = GOLDLEAF_NATIVE_ABI_VERSION - 1u;
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_compute_ring_submit(&ring, 0u), "ring_bad_abi");
+    ring.abi_version = GOLDLEAF_NATIVE_ABI_VERSION;
+
+    ring.sq_mask = 14u; /* non-power-of-two capacity 15 */
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_compute_ring_submit(&ring, 0u), "ring_bad_sq_mask");
+    ring.sq_mask = 15u;
+
+    /* Pending > sq_cap (17 > 16) fails closed with GL_ERR_BOUNDS. */
+    ASSERT_EQ_I32(GL_ERR_BOUNDS, gl_compute_ring_submit(&ring, 17u), "ring_sq_overflow");
+    ring.sq_tail = 0u;
+
+    /* CQ full fails closed with GL_ERR_OUTPUT_TOO_SMALL. */
+    ring.cq_tail = 16u;
+    ASSERT_EQ_I32(GL_ERR_OUTPUT_TOO_SMALL, gl_compute_ring_submit(&ring, 1u), "ring_cq_full");
+    ring.cq_tail = 0u;
+    ring.sq_tail = 0u;
+
+    /* Empty batch is a clean no-op. */
+    ASSERT_EQ_I32(GL_OK, gl_compute_ring_submit(&ring, 0u), "ring_empty_ok");
+
+    /* 2. Prepare fixtures for all 5 opcodes + NOP + unknown opcode in ONE doorbell wave. */
+    /* 2a. Tracker delta fixture */
+    uint8_t tracker_in[2 * 64];
+    uint8_t tracker_out_ring[2];
+    uint8_t tracker_out_ref[2];
+    memset(tracker_in, 0, sizeof(tracker_in));
+    memset(tracker_out_ring, 0, sizeof(tracker_out_ring));
+    memset(tracker_out_ref, 0, sizeof(tracker_out_ref));
+    double pos0 = 10.5;
+    double base0 = 10.0;
+    memcpy(tracker_in + 0, &pos0, 8);
+    memcpy(tracker_in + 24, &base0, 8);
+    float rot1 = 45.0f;
+    memcpy(tracker_in + 64 + 48, &rot1, 4);
+    ASSERT_EQ_I32(GL_OK, gl_entity_tracker_eval_batch(tracker_in, tracker_out_ref, 2), "ring_ref_tracker");
+
+    /* 2b. K4 INT8 MLP fixture */
+    const int32_t d_in = 8, h1 = 8, h2 = 8, d_out = 11;
+    int8_t k4_x[2 * 8];
+    int8_t k4_w1[8 * 8], k4_w2[8 * 8], k4_w3[11 * 8];
+    int32_t k4_b1[8], k4_b2[8], k4_b3[11];
+    int32_t k4_logits_ring[2 * 11], k4_logits_ref[2 * 11];
+    int32_t k4_packed_ring[2], k4_packed_ref[2];
+    for (int i = 0; i < 16; i++) k4_x[i] = (int8_t)((i * 7) - 40);
+    for (int i = 0; i < 64; i++) { k4_w1[i] = (int8_t)((i % 9) - 4); k4_w2[i] = (int8_t)(((i * 3) % 7) - 3); }
+    for (int i = 0; i < 88; i++) k4_w3[i] = (int8_t)(((i * 5) % 11) - 5);
+    for (int i = 0; i < 8; i++) { k4_b1[i] = i * 3; k4_b2[i] = -i; }
+    for (int i = 0; i < 11; i++) k4_b3[i] = i * 5 - 10;
+    memset(k4_logits_ring, 0, sizeof(k4_logits_ring));
+    memset(k4_logits_ref, 0, sizeof(k4_logits_ref));
+    memset(k4_packed_ring, 0, sizeof(k4_packed_ring));
+    memset(k4_packed_ref, 0, sizeof(k4_packed_ref));
+    ASSERT_EQ_I32(
+        GL_OK,
+        gl_entity_k4_mlp_eval_batch(k4_x, k4_w1, k4_b1, k4_w2, k4_b2, k4_w3, k4_b3,
+                                    k4_logits_ref, k4_packed_ref, 2, d_in, h1, h2, d_out, 128, 8, 128, 8),
+        "ring_ref_k4"
+    );
+    GlK4ModelDesc80 k4_desc;
+    k4_desc.w1_ptr = (uint64_t)(uintptr_t)k4_w1;
+    k4_desc.b1_ptr = (uint64_t)(uintptr_t)k4_b1;
+    k4_desc.w2_ptr = (uint64_t)(uintptr_t)k4_w2;
+    k4_desc.b2_ptr = (uint64_t)(uintptr_t)k4_b2;
+    k4_desc.w3_ptr = (uint64_t)(uintptr_t)k4_w3;
+    k4_desc.b3_ptr = (uint64_t)(uintptr_t)k4_b3;
+    k4_desc.d_in = d_in; k4_desc.h1 = h1; k4_desc.h2 = h2; k4_desc.d_out = d_out;
+    k4_desc.m1 = 128; k4_desc.sh1 = 8; k4_desc.m2 = 128; k4_desc.sh2 = 8;
+
+    /* 2c. Shared sparse voxel grid (sec (0,3,0)=solid floor, sec (0,4,0)=air) for MOB_STEP, KINEMATIC_STEP, VOXEL_ASTAR */
+    int64_t g_keys[16];
+    GlLiveSectionDesc g_descs[16];
+    for (int i = 0; i < 16; i++) g_keys[i] = GL_SPARSE_KEY_EMPTY;
+    memset(g_descs, 0, sizeof(g_descs));
+    const int64_t floor_key = ((int64_t)((uint64_t)(uint32_t)0 & 0x3FFFFFULL) << 42)
+                            | ((int64_t)((uint64_t)(uint32_t)0 & 0x3FFFFFULL) << 20)
+                            | (int64_t)((uint64_t)(uint32_t)3 & 0xFFFFFULL);
+    const int64_t air_key   = ((int64_t)((uint64_t)(uint32_t)0 & 0x3FFFFFULL) << 42)
+                            | ((int64_t)((uint64_t)(uint32_t)0 & 0x3FFFFFULL) << 20)
+                            | (int64_t)((uint64_t)(uint32_t)4 & 0xFFFFFULL);
+    uint32_t s_floor = (uint32_t)(((uint64_t)floor_key * 0x9E3779B97F4A7C15ULL) >> 32) & 15u;
+    g_keys[s_floor] = floor_key;
+    g_descs[s_floor].mode = GL_TILE_MODE_UNIFORM;
+    g_descs[s_floor].summary_mask = GL_VOXEL_SOLID_FULL;
+    uint32_t s_air = (uint32_t)(((uint64_t)air_key * 0x9E3779B97F4A7C15ULL) >> 32) & 15u;
+    while (g_keys[s_air] != GL_SPARSE_KEY_EMPTY) s_air = (s_air + 1u) & 15u;
+    g_keys[s_air] = air_key;
+    g_descs[s_air].mode = GL_TILE_MODE_UNIFORM;
+    g_descs[s_air].summary_mask = 0u;
+    GlSparseVoxelGrid sgrid;
+    sgrid.keys = g_keys;
+    sgrid.descs = g_descs;
+    sgrid.table_mask = 15u;
+    sgrid.reserved = 0u;
+
+    GlParallelMobIn96 mob_in[1];
+    GlParallelMobOut80 mob_out_ring[1], mob_out_ref[1];
+    memset(mob_in, 0, sizeof(mob_in));
+    memset(mob_out_ring, 0, sizeof(mob_out_ring));
+    memset(mob_out_ref, 0, sizeof(mob_out_ref));
+    mob_in[0].x = 4.5; mob_in[0].y = 64.0; mob_in[0].z = 4.5;
+    mob_in[0].width = 0.6f; mob_in[0].height = 1.8f;
+    mob_in[0].move_speed = 0.25f; mob_in[0].follow_range = 16.0f;
+    mob_in[0].entity_id = 42; mob_in[0].flags = GL_MOB_FLAG_ON_GROUND; mob_in[0].rng_seed = 12345u;
+    ASSERT_EQ_I32(
+        GL_OK,
+        gl_parallel_mob_step_range(mob_in, mob_out_ref, 0, 1, NULL, 0, &sgrid, -64, 320, 0),
+        "ring_ref_mob"
+    );
+
+    GlParallelKinematicIn64 kin_in[1];
+    GlParallelKinematicOut48 kin_out_ring[1], kin_out_ref[1];
+    memset(kin_in, 0, sizeof(kin_in));
+    memset(kin_out_ring, 0, sizeof(kin_out_ring));
+    memset(kin_out_ref, 0, sizeof(kin_out_ref));
+    kin_in[0].x = 5.5; kin_in[0].y = 64.5; kin_in[0].z = 5.5;
+    kin_in[0].width = 0.25f; kin_in[0].height = 0.25f;
+    kin_in[0].gravity = 0.04f; kin_in[0].air_drag = 0.98f;
+    kin_in[0].kind = GL_KIN_KIND_ITEM;
+    ASSERT_EQ_I32(
+        GL_OK,
+        gl_parallel_kinematic_step_range(kin_in, kin_out_ref, 0, 1, NULL, 0, &sgrid, -64, 320),
+        "ring_ref_kin"
+    );
+
+    GlSparsePathReq48 path_req[1];
+    GlSparsePathRes8 path_res_ring[1], path_res_ref[1];
+    int32_t path_xyz_ring[64 * 3], path_xyz_ref[64 * 3];
+    memset(path_req, 0, sizeof(path_req));
+    memset(path_res_ring, 0, sizeof(path_res_ring));
+    memset(path_res_ref, 0, sizeof(path_res_ref));
+    memset(path_xyz_ring, 0, sizeof(path_xyz_ring));
+    memset(path_xyz_ref, 0, sizeof(path_xyz_ref));
+    path_req[0].start_x = 2; path_req[0].start_y = 64; path_req[0].start_z = 2;
+    path_req[0].goal_x = 6; path_req[0].goal_y = 64; path_req[0].goal_z = 2;
+    path_req[0].mob_width = 0.6f; path_req[0].mob_height = 1.8f;
+    path_req[0].max_fall = 3; path_req[0].max_nodes = 128; path_req[0].reach_dist = 1; path_req[0].max_out_nodes = 64;
+    ASSERT_EQ_I32(
+        GL_OK,
+        gl_sparse_voxel_astar_walk_range(&sgrid, -64, 320, path_req, path_res_ref, path_xyz_ref, 64, 0, 1),
+        "ring_ref_astar"
+    );
+
+    /* Pack 7 SQEs into ONE doorbell wave (NOP + all 5 opcodes + invalid opcode 0x99). */
+    const uint64_t p_minmax = (uint64_t)(uint16_t)(int16_t)(-64) | ((uint64_t)(uint16_t)(int16_t)(320) << 16);
+
+    sq[0].opcode = GL_OP_NOP;
+    sq[0].item_count = 7u;
+    sq[0].user_data = 0x1001ULL;
+
+    sq[1].opcode = GL_OP_TRACKER_DELTA;
+    sq[1].item_count = 2u;
+    sq[1].user_data = 0x1002ULL;
+    sq[1].input_ptr = (uint64_t)(uintptr_t)tracker_in;
+    sq[1].output_ptr = (uint64_t)(uintptr_t)tracker_out_ring;
+
+    sq[2].opcode = GL_OP_K4_INT8_INFER;
+    sq[2].item_count = 2u;
+    sq[2].user_data = 0x1003ULL;
+    sq[2].input_ptr = (uint64_t)(uintptr_t)k4_x;
+    sq[2].output_ptr = (uint64_t)(uintptr_t)k4_logits_ring;
+    sq[2].aux_ptr = (uint64_t)(uintptr_t)k4_packed_ring;
+    sq[2].desc_table_ptr = (uint64_t)(uintptr_t)&k4_desc;
+
+    sq[3].opcode = GL_OP_MOB_STEP;
+    sq[3].item_count = 1u;
+    sq[3].user_data = 0x1004ULL;
+    sq[3].input_ptr = (uint64_t)(uintptr_t)mob_in;
+    sq[3].output_ptr = (uint64_t)(uintptr_t)mob_out_ring;
+    sq[3].desc_table_ptr = (uint64_t)(uintptr_t)&sgrid;
+    sq[3].param0 = (uint64_t)0u | ((uint64_t)1u << 32);
+    sq[3].param1 = p_minmax;
+
+    sq[4].opcode = GL_OP_KINEMATIC_STEP;
+    sq[4].item_count = 1u;
+    sq[4].user_data = 0x1005ULL;
+    sq[4].input_ptr = (uint64_t)(uintptr_t)kin_in;
+    sq[4].output_ptr = (uint64_t)(uintptr_t)kin_out_ring;
+    sq[4].desc_table_ptr = (uint64_t)(uintptr_t)&sgrid;
+    sq[4].param0 = (uint64_t)0u | ((uint64_t)1u << 32);
+    sq[4].param1 = p_minmax;
+
+    sq[5].opcode = GL_OP_VOXEL_ASTAR;
+    sq[5].item_count = 1u;
+    sq[5].user_data = 0x1006ULL;
+    sq[5].input_ptr = (uint64_t)(uintptr_t)path_req;
+    sq[5].output_ptr = (uint64_t)(uintptr_t)path_res_ring;
+    sq[5].aux_ptr = (uint64_t)(uintptr_t)path_xyz_ring;
+    sq[5].desc_table_ptr = (uint64_t)(uintptr_t)&sgrid;
+    sq[5].param0 = (uint64_t)0u | ((uint64_t)1u << 32);
+    sq[5].param1 = p_minmax | ((uint64_t)64u << 32);
+
+    sq[6].opcode = 0x99u; /* unknown opcode must fail closed per-CQE without aborting wave */
+    sq[6].user_data = 0x1007ULL;
+
+    ASSERT_EQ_I32(GL_OK, gl_compute_ring_submit(&ring, 7u), "ring_wave_submit");
+    ASSERT_EQ_I32(7, (int32_t)ring.sq_head, "ring_sq_head_7");
+    ASSERT_EQ_I32(7, (int32_t)ring.cq_tail, "ring_cq_tail_7");
+    ASSERT_EQ_I32(7, (int32_t)ring.submitted_total, "ring_submitted_7");
+    ASSERT_EQ_I32(1, (int32_t)ring.failed_total, "ring_failed_1");
+
+    for (int i = 0; i < 6; i++) {
+        ASSERT_EQ_I32(GL_OK, cq[i].status, "ring_cqe_ok");
+        ASSERT_EQ_I32((int32_t)(0x1001 + i), (int32_t)cq[i].user_data, "ring_cqe_userdata");
+    }
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, cq[6].status, "ring_cqe_unknown_op");
+    ASSERT_EQ_I32(0x1007, (int32_t)cq[6].user_data, "ring_cqe_unknown_userdata");
+
+    if (memcmp(tracker_out_ring, tracker_out_ref, sizeof(tracker_out_ref)) != 0) {
+        fprintf(stderr, "FAIL: ring GL_OP_TRACKER_DELTA mismatch\n");
+        return 1;
+    }
+    if (memcmp(k4_logits_ring, k4_logits_ref, sizeof(k4_logits_ref)) != 0
+        || memcmp(k4_packed_ring, k4_packed_ref, sizeof(k4_packed_ref)) != 0) {
+        fprintf(stderr, "FAIL: ring GL_OP_K4_INT8_INFER mismatch\n");
+        return 1;
+    }
+    if (memcmp(mob_out_ring, mob_out_ref, sizeof(mob_out_ref)) != 0) {
+        fprintf(stderr, "FAIL: ring GL_OP_MOB_STEP mismatch\n");
+        return 1;
+    }
+    if (memcmp(kin_out_ring, kin_out_ref, sizeof(kin_out_ref)) != 0) {
+        fprintf(stderr, "FAIL: ring GL_OP_KINEMATIC_STEP mismatch\n");
+        return 1;
+    }
+    if (memcmp(path_res_ring, path_res_ref, sizeof(path_res_ref)) != 0
+        || memcmp(path_xyz_ring, path_xyz_ref, (size_t)path_res_ref[0].path_len * 3u * sizeof(int32_t)) != 0) {
+        fprintf(stderr, "FAIL: ring GL_OP_VOXEL_ASTAR mismatch\n");
+        return 1;
+    }
+
+    /* Consume CQ and verify multi-epoch ring wraparound (40 waves x 5 SQEs = 200 SQEs across 16-slot ring). */
+    ring.cq_head = ring.cq_tail;
+    uint32_t tail = ring.sq_tail;
+    for (int wave = 0; wave < 40; wave++) {
+        for (int j = 0; j < 5; j++) {
+            GlComputeSqe* e = &sq[tail & ring.sq_mask];
+            memset(e, 0, sizeof(*e));
+            e->opcode = GL_OP_NOP;
+            e->item_count = (uint32_t)(wave * 5 + j);
+            e->user_data = (uint64_t)(wave * 100 + j);
+            tail++;
+        }
+        ASSERT_EQ_I32(GL_OK, gl_compute_ring_submit(&ring, tail), "ring_wrap_submit");
+        for (int j = 0; j < 5; j++) {
+            const GlComputeCqe* c = &cq[ring.cq_head & ring.cq_mask];
+            ASSERT_EQ_I32(GL_OK, c->status, "ring_wrap_cqe_ok");
+            ASSERT_EQ_I32((int32_t)(wave * 100 + j), (int32_t)c->user_data, "ring_wrap_userdata");
+            ring.cq_head++;
+        }
+    }
+    ASSERT_EQ_I32(207, (int32_t)ring.submitted_total, "ring_wrap_submitted_total");
+
+    /* Verify GL_RING_FLAG_STOP_ON_ERROR aborts remaining SQEs after first failure. */
+    ring.flags |= GL_RING_FLAG_STOP_ON_ERROR;
+    GlComputeSqe* e0 = &sq[tail & ring.sq_mask];
+    memset(e0, 0, sizeof(*e0));
+    e0->opcode = 0xFEu;
+    e0->user_data = 0x2001ULL;
+    tail++;
+    GlComputeSqe* e1 = &sq[tail & ring.sq_mask];
+    memset(e1, 0, sizeof(*e1));
+    e1->opcode = GL_OP_NOP;
+    e1->user_data = 0x2002ULL;
+    tail++;
+    ASSERT_EQ_I32(GL_OK, gl_compute_ring_submit(&ring, tail), "ring_stop_on_err");
+    ASSERT_EQ_I32((int32_t)(tail - 1u), (int32_t)ring.sq_head, "ring_stop_on_err_halted_early");
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, cq[ring.cq_head & ring.cq_mask].status, "ring_stop_on_err_cqe");
+    return 0;
+}
+
 int main(void) {
     if (test_abi_and_bounds() != 0) return 1;
     if (test_octree_and_unpack_parity() != 0) return 1;
@@ -1945,6 +2483,8 @@ int main(void) {
     if (test_parallel_kinematic_step_range() != 0) return 1;
     if (test_sparse_voxel_astar_walk_range() != 0) return 1;
     if (test_libdeflate_roundtrip_and_bounds() != 0) return 1;
+    if (test_wire_encode_direct_and_simd_parity() != 0) return 1;
+    if (test_compute_ring_submit_and_bounds() != 0) return 1;
     uint64_t cross_arch_digest = 0ULL;
     if (test_simd_parity_and_cross_arch_digest(&cross_arch_digest) != 0) return 1;
 

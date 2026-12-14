@@ -282,12 +282,12 @@ class SectionVoxelArenaParityTest {
         voxels[(8 << 8) | (8 << 4) | 8] = waterId;
         refSec.setBlockState(8, 8, 8, Blocks.WATER.defaultBlockState(), false);
 
-        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking.OffHeapCompactionResult encoded =
-            dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking.encodeFlatBitPackToActiveSlab(
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult encoded =
+            dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
                 voxels, slabArena, net.minecraft.world.level.block.Block::stateById, net.minecraft.world.level.block.Block::getId, "minecraft:overworld"
             );
         assertNotNull(encoded);
-        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking flatBacking = encoded.compactedBacking();
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking flatBacking = encoded.compactedBacking();
         assertNotNull(flatBacking);
 
         // Apply a live dirty-overlay edit at (5, 2, 8) (extending wall by 1 block) to both reference & live slab!

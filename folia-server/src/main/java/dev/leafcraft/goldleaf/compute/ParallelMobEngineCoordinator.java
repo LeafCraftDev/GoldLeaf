@@ -3,7 +3,7 @@ package dev.leafcraft.goldleaf.compute;
 import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
-import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import io.papermc.paper.spi.ParallelMobEngineSpi;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.TickRegionScheduler;
@@ -50,8 +50,8 @@ import org.slf4j.LoggerFactory;
  * Layer 2 Hybrid C11 Slab Parallel Mob Engine coordinator ({@code goldleaf-ADR-041}).
  *
  * <p>Owns thread-confined pooled off-heap {@link NativeOffHeapAllocator.NativeBlock} arenas,
- * RAII-pins live {@link GoldLeafOffHeapModeABlockSectionBacking} {@code FLAT_BITPACK} slabs via
- * {@link GoldLeafOffHeapModeABlockSectionBacking#tryPinForNativeRead} (released unconditionally
+ * RAII-pins live {@link GoldLeafOffHeapBlockSectionBacking} {@code FLAT_BITPACK} slabs via
+ * {@link GoldLeafOffHeapBlockSectionBacking#tryPinForNativeRead} (released unconditionally
  * in {@code finally} per {@code S-002}), builds an immutable {@code GlSparseVoxelGrid} before
  * worker handoff ({@code DSN-1}), dispatches {@link GoldLeafNativeBridge#parallelMobStepRange}
  * slices across idle workers, and replays {@code GL_MOB_OUT_COMMIT_OK} updates deterministically
@@ -110,13 +110,13 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
 
         final ArrayList<Mob> eligibleMobs = new ArrayList<>(256);
         final ArrayList<Entity> eligibleKinematics = new ArrayList<>(128);
-        final ArrayList<GoldLeafOffHeapModeABlockSectionBacking> pinnedBackings = new ArrayList<>(128);
+        final ArrayList<GoldLeafOffHeapBlockSectionBacking> pinnedBackings = new ArrayList<>(128);
         final LongOpenHashSet seenSectionKeys = new LongOpenHashSet(512);
         final LongArrayList sectionCoords = new LongArrayList(512);
         final byte[] stage2048 = new byte[SectionVoxelTileArena.TILE_BYTES];
         final Reference2ByteOpenHashMap<BlockState> classifyCache = new Reference2ByteOpenHashMap<>(64);
-        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView liveViewTmp =
-            new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView();
+        final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView liveViewTmp =
+            new GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView();
 
         boolean hysteresisActive;
         boolean closed;
@@ -300,6 +300,7 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
     private final @Nullable RangeDispatcher customDispatcher;
 
     private final List<ThreadScratch> allScratches = new ArrayList<>();
+    private final List<NativeComputeRing> ownedRings = new ArrayList<>();
     private final ThreadLocal<ThreadScratch> threadScratch = ThreadLocal.withInitial(() -> {
         final ThreadScratch ts = new ThreadScratch();
         synchronized (this.allScratches) {
@@ -307,6 +308,19 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         }
         return ts;
     });
+    private final ThreadLocal<@Nullable NativeComputeRing> workerRing = new ThreadLocal<>();
+
+    private NativeComputeRing getOwnedRing() {
+        NativeComputeRing ring = this.workerRing.get();
+        if (ring == null || ring.isClosed()) {
+            ring = NativeComputeRing.createUnpooled(16, 16);
+            synchronized (this.ownedRings) {
+                this.ownedRings.add(ring);
+            }
+            this.workerRing.set(ring);
+        }
+        return ring;
+    }
 
     private volatile @Nullable ExecutorService ownedExecutor;
     private final AtomicInteger workerSeq = new AtomicInteger();
@@ -793,7 +807,7 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
                     continue;
                 }
                 final ColdSectionBackingSpi<BlockState> directSpi = chunk.paper$getDirectBacking(secIdx);
-                if (directSpi instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap
+                if (directSpi instanceof GoldLeafOffHeapBlockSectionBacking offHeap
                     && offHeap.tryPinForNativeRead(ts.liveViewTmp)) {
                     ts.pinnedBackings.add(offHeap);
                     keysSeg.set(LONG_LE, (long) slot * 8L, key);
@@ -856,52 +870,68 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
             final MemorySegment playersArg = nPlayers > 0 ? ts.playersBlock.segment() : null;
             final AtomicInteger nativeErr = new AtomicInteger(0);
             boolean dispatched = true;
-            if (nEligible > 0) {
-                dispatched = this.dispatchSlices(
-                    level,
-                    nEligible,
-                    idleWorkers,
-                    (startIdx, endIdx) -> {
-                        final int rc = GoldLeafNativeBridge.parallelMobStepRange(
-                            inSeg,
-                            outSeg,
-                            startIdx,
-                            endIdx,
-                            playersArg,
-                            nPlayers,
-                            gridSeg,
-                            worldMinY,
-                            worldMaxY,
-                            daytimeSunFlag
-                        );
-                        if (rc != GoldLeafNativeBridge.GL_OK) {
-                            nativeErr.compareAndSet(0, rc);
-                        }
-                    }
+            final boolean canCoalesceInline = this.customDispatcher == null
+                && !RegionReadFanOutSpi.isFanOutActive(level, Math.max(nEligible, nKin))
+                && (idleWorkers <= 0 || Math.max(nEligible, nKin) < MIN_SLICE_MOBS * 2);
+
+            if (canCoalesceInline && nEligible > 0 && nKin > 0) {
+                /* Coalesce GL_OP_MOB_STEP + GL_OP_KINEMATIC_STEP into ONE NativeComputeRing doorbell (TICKLESS-05). */
+                final NativeComputeRing ring = this.getOwnedRing();
+                final boolean enqMob = ring.enqueueMobStep(
+                    1L, inSeg, outSeg, 0, nEligible, playersArg, nPlayers, gridSeg, worldMinY, worldMaxY, daytimeSunFlag
                 );
-            }
-            if (dispatched && nativeErr.get() == 0 && nKin > 0) {
-                dispatched = this.dispatchSlices(
-                    level,
-                    nKin,
-                    idleWorkers,
-                    (startIdx, endIdx) -> {
-                        final int rc = GoldLeafNativeBridge.parallelKinematicStepRange(
-                            inKinSeg,
-                            outKinSeg,
-                            startIdx,
-                            endIdx,
-                            playersArg,
-                            nPlayers,
-                            gridSeg,
-                            worldMinY,
-                            worldMaxY
-                        );
-                        if (rc != GoldLeafNativeBridge.GL_OK) {
-                            nativeErr.compareAndSet(0, rc);
-                        }
-                    }
+                final boolean enqKin = enqMob && ring.enqueueKinematicStep(
+                    2L, inKinSeg, outKinSeg, 0, nKin, playersArg, nPlayers, gridSeg, worldMinY, worldMaxY
                 );
+                if (!enqKin) {
+                    ring.submit();
+                    ring.drainCompletions(null);
+                    nativeErr.compareAndSet(0, GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL);
+                } else {
+                    final int rc = ring.submit();
+                    if (rc != GoldLeafNativeBridge.GL_OK) {
+                        nativeErr.compareAndSet(0, rc);
+                    } else {
+                        ring.drainCompletions((userData, status, resultCount) -> {
+                            if (status != GoldLeafNativeBridge.GL_OK) {
+                                nativeErr.compareAndSet(0, status);
+                            }
+                        });
+                    }
+                }
+            } else {
+                if (nEligible > 0) {
+                    dispatched = this.dispatchSlices(
+                        level,
+                        nEligible,
+                        idleWorkers,
+                        (startIdx, endIdx) -> {
+                            final NativeComputeRing ring = this.getOwnedRing();
+                            final int rc = ring.enqueueMobStep(
+                                1L, inSeg, outSeg, startIdx, endIdx, playersArg, nPlayers, gridSeg, worldMinY, worldMaxY, daytimeSunFlag
+                            ) ? ring.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
+                            if (rc != GoldLeafNativeBridge.GL_OK) {
+                                nativeErr.compareAndSet(0, rc);
+                            }
+                        }
+                    );
+                }
+                if (dispatched && nativeErr.get() == 0 && nKin > 0) {
+                    dispatched = this.dispatchSlices(
+                        level,
+                        nKin,
+                        idleWorkers,
+                        (startIdx, endIdx) -> {
+                            final NativeComputeRing ring = this.getOwnedRing();
+                            final int rc = ring.enqueueKinematicStep(
+                                2L, inKinSeg, outKinSeg, startIdx, endIdx, playersArg, nPlayers, gridSeg, worldMinY, worldMaxY
+                            ) ? ring.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
+                            if (rc != GoldLeafNativeBridge.GL_OK) {
+                                nativeErr.compareAndSet(0, rc);
+                            }
+                        }
+                    );
+                }
             }
             if (!dispatched || nativeErr.get() != 0) {
                 this.totalFailedClosed.incrementAndGet();
@@ -1126,17 +1156,17 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
     private static void writeLiveFlatDesc(
         final MemorySegment descsSeg,
         final long base,
-        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view
+        final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView view
     ) {
         descsSeg.set(LONG_LE, base, view.payloadAddr);
         descsSeg.set(LONG_LE, base + 8L, view.paletteFlagsAddr);
         descsSeg.set(LONG_LE, base + 16L, view.dirtyEntriesAddr);
-        descsSeg.set(SHORT_LE, base + 24L, (short) view.dirtyCount);
+        descsSeg.set(SHORT_LE, base + 24L, (short) view.dirtySlotCap);
         descsSeg.set(SHORT_LE, base + 26L, (short) view.palLen);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 28L, (byte) view.flatBits);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 29L, view.tileMode);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 30L, view.summaryMask);
-        descsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, (byte) 0);
+        descsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, view.dirtyIsLinear);
     }
 
     private static void writeNibbleDescRelative(
@@ -1183,7 +1213,19 @@ public final class ParallelMobEngineCoordinator implements ParallelMobEngineSpi.
         }
         if (exec != null) {
             exec.shutdownNow();
+            try {
+                exec.awaitTermination(2L, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (final InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
         }
+        synchronized (this.ownedRings) {
+            for (int i = 0, len = this.ownedRings.size(); i < len; i++) {
+                this.ownedRings.get(i).close();
+            }
+            this.ownedRings.clear();
+        }
+        this.workerRing.remove();
         synchronized (this.allScratches) {
             for (int i = 0, len = this.allScratches.size(); i < len; i++) {
                 this.allScratches.get(i).close();

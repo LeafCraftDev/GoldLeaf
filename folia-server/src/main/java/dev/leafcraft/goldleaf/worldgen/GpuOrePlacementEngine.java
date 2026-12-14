@@ -814,7 +814,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                             continue;
                         }
                         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
-                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap
+                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
                             && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
                             i = applyOffHeapSectionRunFromArray(
                                 voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secBaseY,
@@ -1069,7 +1069,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                             continue;
                         }
                         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
-                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap
+                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
                             && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
                             i = applyOffHeapSectionRunFromBuffer(
                                 voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secBaseY,
@@ -1165,7 +1165,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final ChunkAccess[] regionChunks,
         final int sectionCount,
         final LevelChunkSection section,
-        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap,
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap,
         final CompiledOreTargets targets,
         final Scratch s
     ) {
@@ -1213,7 +1213,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final ChunkAccess[] regionChunks,
         final int sectionCount,
         final LevelChunkSection section,
-        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap,
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap,
         final CompiledOreTargets targets,
         final Scratch s
     ) {
@@ -1253,7 +1253,7 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final int count,
         final int secBaseY,
         final LevelChunkSection section,
-        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeap,
+        final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap,
         final CompiledOreTargets targets,
         final Scratch s
     ) {

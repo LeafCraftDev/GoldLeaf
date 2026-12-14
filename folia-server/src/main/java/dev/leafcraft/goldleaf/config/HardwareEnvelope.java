@@ -10,6 +10,8 @@ import ca.spottedleaf.concurrentutil.numa.OSNuma;
  * @param logicalCores normalized logical CPU core count ({@code >= 1})
  * @param maxHeapBytes JVM maximum heap size in bytes ({@code >= 0})
  * @param tier         coarse hardware tier classification
+ * @governedBy goldleaf-ADR-003, goldleaf-ADR-014, goldleaf-ADR-019
+ * @trace REQ-GL-SCHED-003, REQ-GL-PARITY-002, REQ-GL-OPS-009
  */
 public record HardwareEnvelope(
     int logicalCores,
@@ -24,9 +26,28 @@ public record HardwareEnvelope(
     }
 
     public static HardwareEnvelope detect() {
-        final int detectedCores = OSNuma.getNativeInstance().getTotalCores();
+        final int numaCores = OSNuma.getNativeInstance().getTotalCores();
+        final int availableCores = Runtime.getRuntime().availableProcessors();
+        final int detectedCores = resolveEffectiveCores(numaCores, availableCores);
         final long maxHeap = Runtime.getRuntime().maxMemory();
         return of(detectedCores, maxHeap);
+    }
+
+    /**
+     * Resolves the effective logical core budget by clamping NUMA host cores to the JVM's
+     * affinity/cgroup-bounded {@code availableProcessors()} count when both probes are positive.
+     */
+    public static int resolveEffectiveCores(final int numaCores, final int availableProcessors) {
+        if (numaCores > 0 && availableProcessors > 0) {
+            return Math.min(numaCores, availableProcessors);
+        }
+        if (numaCores > 0) {
+            return numaCores;
+        }
+        if (availableProcessors > 0) {
+            return availableProcessors;
+        }
+        return 1;
     }
 
     public static HardwareEnvelope of(final int logicalCores, final long maxHeapBytes) {

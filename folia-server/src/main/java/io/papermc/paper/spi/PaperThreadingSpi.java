@@ -3,6 +3,7 @@ package io.papermc.paper.spi;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.TickRegions;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -30,11 +31,24 @@ public final class PaperThreadingSpi {
         }
 
         default void releaseRegionShell(final RegionizedWorldData worldData) {
+            if (worldData != null) {
+                worldData.destroyForRetirement();
+            }
+        }
+
+        default void clearRegionShells(final ServerLevel world) {
+        }
+
+        default void onEntityTickingAdded(final RegionizedWorldData worldData, final Entity entity) {
+        }
+
+        default void onEntityTickingRemoved(final RegionizedWorldData worldData, final Entity entity) {
         }
     }
 
     private static volatile @Nullable Provider provider;
     private static volatile boolean deferUnloadedRegionizerStubs;
+    private static volatile boolean simulationOnlyRegionizerAdmission;
 
     private PaperThreadingSpi() {
     }
@@ -50,6 +64,7 @@ public final class PaperThreadingSpi {
     public static void resetDefault() {
         provider = null;
         deferUnloadedRegionizerStubs = false;
+        simulationOnlyRegionizerAdmission = false;
     }
 
     public static boolean isDeferUnloadedRegionizerStubsEnabled() {
@@ -58,6 +73,14 @@ public final class PaperThreadingSpi {
 
     public static void setDeferUnloadedRegionizerStubsEnabled(final boolean enabled) {
         deferUnloadedRegionizerStubs = enabled;
+    }
+
+    public static boolean isSimulationOnlyRegionizerAdmissionEnabled() {
+        return simulationOnlyRegionizerAdmission;
+    }
+
+    public static void setSimulationOnlyRegionizerAdmissionEnabled(final boolean enabled) {
+        simulationOnlyRegionizerAdmission = enabled;
     }
 
     public static int resolveTickThreads(final int configuredThreads) {
@@ -78,10 +101,39 @@ public final class PaperThreadingSpi {
         return p != null ? p.acquireRegionShell(world, regionData) : new RegionizedWorldData(world, regionData);
     }
 
-    public static void releaseRegionShell(final RegionizedWorldData worldData) {
+    public static void releaseRegionShell(final @Nullable RegionizedWorldData worldData) {
+        if (worldData == null) {
+            return;
+        }
         final Provider p = provider;
         if (p != null) {
             p.releaseRegionShell(worldData);
+        } else {
+            worldData.destroyForRetirement();
+        }
+    }
+
+    public static void clearRegionShells(final @Nullable ServerLevel world) {
+        if (world == null) {
+            return;
+        }
+        final Provider p = provider;
+        if (p != null) {
+            p.clearRegionShells(world);
+        }
+    }
+
+    public static void onEntityTickingAdded(final RegionizedWorldData worldData, final Entity entity) {
+        final Provider p = provider;
+        if (p != null) {
+            p.onEntityTickingAdded(worldData, entity);
+        }
+    }
+
+    public static void onEntityTickingRemoved(final RegionizedWorldData worldData, final Entity entity) {
+        final Provider p = provider;
+        if (p != null) {
+            p.onEntityTickingRemoved(worldData, entity);
         }
     }
 

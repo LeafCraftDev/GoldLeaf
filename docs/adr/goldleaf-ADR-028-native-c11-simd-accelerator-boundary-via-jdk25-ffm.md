@@ -39,7 +39,7 @@ GoldLeaf establishes a **Tier 1 Native C11 / SIMD Accelerator Boundary (`libgold
 3. **Fail-Closed Loading, ABI Handshake & Explicit Kill-Switch (`S-004`):**
    - Native acceleration **shall** support `-Dgoldleaf.native.disable=true` and `goldleaf.yml` `native-accel.enabled: false`.
    - `CreateBundlerJar` (`folia-server/build.gradle.kts`) already sets `Enable-Native-Access: ALL-UNNAMED` in the executable JAR manifest, so standard `java -jar` launches work out of the box; explicit `--enable-native-access=ALL-UNNAMED` is required only for direct classpath launches (`java -cp`, e.g., Leyden AOT per `goldleaf-ADR-016`).
-   - On library load, Java **shall** invoke `uint32_t goldleaf_native_abi_version(void)` and verify an exact ABI match (preventing silent ABI drift when operators override `-Dgoldleaf.native.lib`). If the bundled shared library is unavailable for the host OS/architecture, native access is denied, ABI versions mismatch, or symbol resolution fails, GoldLeaf **shall** log a single explicit `WARNING` and fall back cleanly to the bit-exact Java reference implementation without aborting boot or silently dropping work (`S-004`).
+   - On library load, Java **shall** invoke `uint32_t goldleaf_native_abi_version(void)` and verify an exact ABI match (`2u` since `goldleaf-ADR-045`, preventing silent ABI drift when operators override `-Dgoldleaf.native.lib`). If the bundled precompiled shared library fails to load with `UnsatisfiedLinkError` (for example, on older glibc or musl Linux distributions), `NativeLibraryFallbackCompiler#loadWithSourceFallback` **shall** log a structured `WARNING` and automatically retry by compiling the bundled portable C11 sources into a private verified cache (`extractToPrivateCache`) unless `-Dgoldleaf.native.disableSourceFallback=true` is set; if source fallback is unavailable or symbol/ABI validation still fails, GoldLeaf **shall** log a single explicit `WARNING` and fall back cleanly to the bit-exact Java reference implementation without aborting boot or silently dropping work (`S-004`).
 
 ### 3. Stateless Bounds-Checked C11 ABI, Runtime ISA Dispatch & Adopt-vs-Author Boundary
 
@@ -76,6 +76,36 @@ No native C11 kernel shall be merged into GoldLeaf unless **all four** mechanica
 2. **Sanitizer CI Gate (`ASan` + `UBSan`):** Gradle/CI **shall** compile and execute native C11 unit & fuzz harnesses with `-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror` to eliminate heap/stack buffer overflows, unaligned UB, and signed integer overflow prior to merge.
 3. **`Gate 10` Empirical Admission Bar (`>= 2.0×` or `>= 50%` Alloc Cut):** A native C11 kernel **shall** only be admitted when warmed JMH microbenchmarks (post-C2 warmup) or headless server profiles prove **`>= 2.0×` throughput speedup** or **`>= 50%` heap allocation reduction** over well-written Java. Kernels below this bar remain in pure Java.
 4. **Safepoint Latency & Off-Heap Leak Budget (`<= 50 µs` p99 critical / zero TTSP stall non-critical):** Critical FFM downcalls **shall** be benchmarked at maximum per-call slice size to prove p99 native residency `<= 50 µs` so GC safepoint latency remains unaffected; non-critical off-heap scratch pools **shall** prove zero native memory leaks across cancellation and shutdown (`S-002`).
+
+## Invariants & Prohibitions
+
+- **GOAL-GL-028-1 (Fail-Closed ABI Handshake & Prebuilt-to-Source Fallback):** `GoldLeafNativeBridge` verifies `goldleaf_native_abi_version()` matches `GOLDLEAF_NATIVE_ABI_VERSION` (`2u`), honors `-Dgoldleaf.native.disable=true`, and uses `NativeLibraryFallbackCompiler#loadWithSourceFallback` so glibc/musl `UnsatisfiedLinkError` failures transparently recompile bundled C11 sources before falling back to bit-exact Java (`S-004`).
+- **GOAL-GL-028-2 (Portable Baseline ISA Dispatch):** Native build configurations never compile baseline artifacts with `-march=native`, preserving binary portability across `scalar`, `AVX2`, `AVX-512`, and `NEON`.
+- **PROHIBIT-GL-028-1 (No `-march=native` in Portable Build Scripts):** Build scripts shall never pass `"-march=native"` when compiling distributable native libraries. [forbid-pattern: "-march=native" in GoldLeaf/build.gradle.kts] [forbid-pattern: "-march=native" in GoldLeaf/folia-server/build.gradle.kts.patch]
+
+```adr-contract
+contract_version: 1
+scope:
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/nativeaccel/**"
+  - "GoldLeaf/folia-server/native/**"
+  - "GoldLeaf/build.gradle.kts"
+  - "GoldLeaf/folia-server/build.gradle.kts.patch"
+require:
+  - symbol: "NativeLibraryFallbackCompiler#loadWithSourceFallback"
+  - symbol: "NativeLibraryFallbackCompiler#extractBundledPrebuilt"
+  - symbol: "GoldLeaf/folia-server/native/goldleaf_native.h#GOLDLEAF_NATIVE_ABI_VERSION"
+  - symbol: "GoldLeaf/folia-server/native/goldleaf_native.h#GL_ERR_CORRUPT"
+  - test_binding:
+      goal: "GOAL-GL-028-1"
+      tests: ["GoldLeafNativeBridgeTest", "NativeOffHeapAllocatorAndGcFixesTest"]
+forbid:
+  - pattern:
+      in: "GoldLeaf/build.gradle.kts"
+      pattern: '"-march=native"'
+  - pattern:
+      in: "GoldLeaf/folia-server/build.gradle.kts.patch"
+      pattern: '"-march=native"'
+```
 
 ## Alternatives Considered
 

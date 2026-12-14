@@ -1,5 +1,13 @@
 --- a/paper-server/build.gradle.kts
 +++ b/paper-server/build.gradle.kts
+@@ -2,6 +_,7 @@
+ import io.papermc.paperweight.attribute.DevBundleOutput
+ import io.papermc.paperweight.util.*
+ import java.time.Instant
++import java.util.concurrent.TimeUnit
+ 
+ plugins {
+     `java-library`
 @@ -21,15 +_,32 @@
  
  paperweight {
@@ -87,10 +95,10 @@
      implementation("me.lucko:spark-paper:1.10.191")
 +
 +    // GoldLeaf - native .lca LCA-ICD-3.0 region storage codec (ADR-005)
-+    implementation("io.github.leafcraftdev:anvil-api:1.0.5")
++    implementation("io.github.leafcraftdev:anvil-api:1.0.6")
 +
 +    // GoldLeaf - Tier-1 JVM bytecode-to-IR lifter and OpenCL/Vulkan emitter (ADR-004, ADR-029)
-+    implementation("io.github.leafcraftdev:bytecode-api:1.0.2")
++    implementation("io.github.leafcraftdev:bytecode-api:1.0.3")
 +
 +    // GoldLeaf - mechanics-neutral AIMD pacing & per-region telemetry (ADR-001 Stage 5)
 +    implementation("io.github.leafcraftdev:predict-api:1.0.0")
@@ -118,15 +126,15 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
-@@ -240,7 +_,819 @@
+@@ -240,7 +_,938 @@
      })
  }
  
 +// GoldLeaf - [DSN-1] verify mavenLocal bytecode-api freshness against sibling monorepo sources
 +val verifyBytecodeApiFreshness = tasks.register("verifyBytecodeApiFreshness") {
 +    group = "verification"
-+    description = "Verifies mavenLocal bytecode-api:1.0.2 is present and newer than parent api/bytecode-api sources."
-+    val m2Jar = file("${System.getProperty("user.home")}/.m2/repository/io/github/leafcraftdev/bytecode-api/1.0.2/bytecode-api-1.0.2.jar")
++    description = "Verifies mavenLocal bytecode-api:1.0.3 is present and newer than parent api/bytecode-api sources."
++    val m2Jar = file("${System.getProperty("user.home")}/.m2/repository/io/github/leafcraftdev/bytecode-api/1.0.3/bytecode-api-1.0.3.jar")
 +    val parentSrc = rootProject.layout.projectDirectory.file("../api/bytecode-api/src/main/java").asFile
 +    doLast {
 +        if (!parentSrc.isDirectory) return@doLast
@@ -140,7 +148,7 @@
 +            .maxOfOrNull { it.lastModified() } ?: 0L
 +        if (newestSrc > m2Jar.lastModified() + 1000L) {
 +            throw GradleException(
-+                "Stale mavenLocal bytecode-api:1.0.2 (${m2Jar.absolutePath}) is older than ../api/bytecode-api/src/main/java. " +
++                "Stale mavenLocal bytecode-api:1.0.3 (${m2Jar.absolutePath}) is older than ../api/bytecode-api/src/main/java. " +
 +                    "Run `./gradlew :bytecode-api:publishToMavenLocal` in the parent RTP repo first."
 +            )
 +        }
@@ -235,6 +243,8 @@
 +
 +// GoldLeaf - Tier 1 native C11/SIMD accelerator library via JDK 25 FFM (goldleaf-ADR-028)
 +val isWindowsBuildHost = System.getProperty("os.name").lowercase().contains("win")
++val isMacOsBuildHost = System.getProperty("os.name").lowercase().let { it.contains("mac") || it.contains("darwin") }
++val isLinuxBuildHost = !isWindowsBuildHost && !isMacOsBuildHost
 +val hostArchNorm = when (System.getProperty("os.arch").lowercase()) {
 +    "amd64", "x86_64" -> "x86_64"
 +    "aarch64", "arm64" -> "aarch64"
@@ -249,7 +259,13 @@
 +val goldLeafSrcManifestOutDir = layout.buildDirectory.dir("goldleaf-native-src-manifests")
 +
 +val goldLeafTier1NativeLibFile = goldLeafNativeOutDir.map {
-+    it.file(if (isWindowsBuildHost) "goldleaf_native.dll" else "libgoldleaf_native.so")
++    it.file(
++        when {
++            isWindowsBuildHost -> "goldleaf_native.dll"
++            isMacOsBuildHost -> "libgoldleaf_native.dylib"
++            else -> "libgoldleaf_native.so"
++        }
++    )
 +}
 +val goldLeafTier1NativeWinDllFile = goldLeafWinNativeOutDir.map { it.file("goldleaf_native.dll") }
 +val goldLeafTier1NativeAarch64SoFile = goldLeafAarch64NativeOutDir.map { it.file("libgoldleaf_native.so") }
@@ -272,6 +288,7 @@
 +    val outFileProvider = goldLeafTier1NativeLibFile
 +    val outDirProvider = goldLeafNativeOutDir
 +    val winHost = isWindowsBuildHost
++    val linuxHost = isLinuxBuildHost
 +    val x86Host = isX86_64BuildHost
 +    val arm64Host = isAarch64BuildHost
 +    doLast {
@@ -336,6 +353,9 @@
 +        linkArgs += linkObjs
 +        if (!winHost) {
 +            linkArgs += "-lpthread"
++            if (linuxHost) {
++                linkArgs += "-ldl"
++            }
 +        }
 +        linkArgs += listOf("-lm", "-o", outFile.absolutePath)
 +        runCc(linkArgs, "linking ${outFile.name}")
@@ -384,9 +404,95 @@
 +    }
 +}
 +
++object GoldLeafAarch64ToolchainProbe {
++    data class ProbeResult(val compiler: File?, val skipReason: String?)
++
++    private val candidatePaths = listOf(
++        "/usr/bin/aarch64-linux-gnu-gcc",
++        "/usr/local/bin/aarch64-linux-gnu-gcc"
++    )
++
++    private const val PROBE_C = """
++#include <arm_neon.h>
++#include <dlfcn.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <sys/auxv.h>
++static pthread_once_t gl_probe_once = PTHREAD_ONCE_INIT;
++static void gl_probe_init(void) {}
++int32_t gl_sysroot_probe(float x) {
++    pthread_once(&gl_probe_once, gl_probe_init);
++    return (int32_t)(getauxval(AT_HWCAP) & 1UL)
++        + vgetq_lane_s32(vdupq_n_s32(1), 0)
++        + (int32_t)floorf(x);
++}
++"""
++
++    fun findWorkingCompiler(scratchDir: File, tag: String): ProbeResult {
++        val executableCandidates = candidatePaths
++            .map { File(it) }
++            .filter { it.canExecute() }
++        if (executableCandidates.isEmpty()) {
++            return ProbeResult(null, null)
++        }
++        scratchDir.mkdirs()
++        val probeSrc = scratchDir.resolve(".gl_aarch64_sysroot_probe_$tag.c")
++        val probeOut = scratchDir.resolve(".gl_aarch64_sysroot_probe_$tag.so")
++        val probeLog = scratchDir.resolve(".gl_aarch64_sysroot_probe_$tag.log")
++        val failures = mutableListOf<String>()
++        try {
++            probeSrc.writeText(PROBE_C, Charsets.UTF_8)
++            for (candidate in executableCandidates) {
++                probeOut.delete()
++                probeLog.delete()
++                val proc = try {
++                    ProcessBuilder(
++                        candidate.absolutePath,
++                        "-std=c11", "-shared", "-fPIC", "-Wl,--no-undefined",
++                        probeSrc.absolutePath,
++                        "-lpthread", "-lm",
++                        "-o", probeOut.absolutePath
++                    ).redirectErrorStream(true).redirectOutput(probeLog).start()
++                } catch (e: Exception) {
++                    failures += "${candidate.absolutePath} (spawn failed: ${e.message})"
++                    continue
++                }
++                val finished = proc.waitFor(15, TimeUnit.SECONDS)
++                if (!finished) {
++                    proc.destroyForcibly()
++                    proc.waitFor(5, TimeUnit.SECONDS)
++                    failures += "${candidate.absolutePath} (probe timed out after 15s)"
++                    continue
++                }
++                val exitCode = proc.exitValue()
++                if (exitCode == 0 && probeOut.isFile) {
++                    return ProbeResult(candidate, null)
++                }
++                val output = if (probeLog.isFile) probeLog.readText(Charsets.UTF_8) else ""
++                val detail = output.lineSequence()
++                    .map { it.trim() }
++                    .firstOrNull { it.contains("fatal error:") || it.contains("error:") || it.contains("cannot find") }
++                    ?: output.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
++                    ?: "exit=$exitCode"
++                failures += "${candidate.absolutePath} (exit=$exitCode: $detail)"
++            }
++        } finally {
++            probeSrc.delete()
++            probeOut.delete()
++            probeLog.delete()
++        }
++        return ProbeResult(
++            null,
++            "no Linux aarch64 cross-compiler with a working glibc sysroot (${failures.joinToString("; ")}); falling back to native/prebuilt/linux-aarch64."
++        )
++    }
++}
++
 +val compileGoldLeafNativeLinuxAarch64Cross = tasks.register("compileGoldLeafNativeLinuxAarch64Cross") {
 +    group = "build"
-+    description = "Cross-compiles libgoldleaf_native.so for Linux aarch64 (ARM64 NEON) via aarch64-linux-gnu-gcc when installed."
++    description = "Cross-compiles libgoldleaf_native.so for Linux aarch64 (ARM64 NEON) via aarch64-linux-gnu-gcc when installed with a working glibc sysroot."
 +    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeNeonSrc)
 +    outputs.file(goldLeafTier1NativeAarch64SoFile)
 +    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
@@ -394,18 +500,25 @@
 +    val outFileProvider = goldLeafTier1NativeAarch64SoFile
 +    val outDirProvider = goldLeafAarch64NativeOutDir
 +    val arm64Host = isAarch64BuildHost
-+    val aarch64Cc = listOf("/usr/bin/aarch64-linux-gnu-gcc", "/usr/local/bin/aarch64-linux-gnu-gcc")
-+        .map { file(it) }
-+        .firstOrNull { it.canExecute() }
 +    doLast {
 +        val outDir = outDirProvider.get().asFile
 +        outDir.mkdirs()
-+        if (arm64Host || aarch64Cc == null || !aarch64Cc.canExecute()) {
++        val outFile = outFileProvider.get().asFile
++        if (arm64Host) {
++            outFile.delete()
++            return@doLast
++        }
++        val probe = GoldLeafAarch64ToolchainProbe.findWorkingCompiler(outDir, "native")
++        val aarch64Cc = probe.compiler
++        if (aarch64Cc == null) {
++            outFile.delete()
++            if (probe.skipReason != null) {
++                logger.lifecycle("[GoldLeaf] Skipping compileGoldLeafNativeLinuxAarch64Cross: ${probe.skipReason}")
++            }
 +            return@doLast
 +        }
 +        val coreObj = outDir.resolve("goldleaf_native_core_aarch64.o")
 +        val neonObj = outDir.resolve("goldleaf_native_neon_aarch64.o")
-+        val outFile = outFileProvider.get().asFile
 +
 +        fun runArm64Cc(args: List<String>, label: String) {
 +            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
@@ -488,7 +601,13 @@
 +
 +// GoldLeaf - Precompiled Vanilla native CPU SIMD worldgen bundle (goldleaf-ADR-029)
 +val goldLeafWorldgenVanillaLibFile = goldLeafNativeOutDir.map {
-+    it.file(if (isWindowsBuildHost) "goldleaf_worldgen_vanilla.dll" else "libgoldleaf_worldgen_vanilla.so")
++    it.file(
++        when {
++            isWindowsBuildHost -> "goldleaf_worldgen_vanilla.dll"
++            isMacOsBuildHost -> "libgoldleaf_worldgen_vanilla.dylib"
++            else -> "libgoldleaf_worldgen_vanilla.so"
++        }
++    )
 +}
 +val goldLeafWorldgenVanillaWinDllFile = goldLeafWinNativeOutDir.map { it.file("goldleaf_worldgen_vanilla.dll") }
 +val goldLeafWorldgenVanillaAarch64SoFile = goldLeafAarch64NativeOutDir.map { it.file("libgoldleaf_worldgen_vanilla.so") }
@@ -589,9 +708,6 @@
 +        }
 +        linkArgs += objects
 +        linkArgs += "-lm"
-+        if (!winHost) {
-+            linkArgs += "-lpthread"
-+        }
 +        linkArgs += listOf("-o", outFile.absolutePath)
 +        runCc(linkArgs, "linking ${outFile.name}")
 +    }
@@ -670,7 +786,7 @@
 +
 +val compileGoldLeafWorldgenVanillaLinuxAarch64Cross = tasks.register("compileGoldLeafWorldgenVanillaLinuxAarch64Cross") {
 +    group = "build"
-+    description = "Cross-compiles libgoldleaf_worldgen_vanilla.so for Linux aarch64 (ARM64 NEON) via aarch64-linux-gnu-gcc when installed."
++    description = "Cross-compiles libgoldleaf_worldgen_vanilla.so for Linux aarch64 (ARM64 NEON) via aarch64-linux-gnu-gcc when installed with a working glibc sysroot."
 +    inputs.files(goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc)
 +    inputs.dir(goldLeafWorldgenVanillaDir)
 +    outputs.file(goldLeafWorldgenVanillaAarch64SoFile)
@@ -679,18 +795,25 @@
 +    val outFileProvider = goldLeafWorldgenVanillaAarch64SoFile
 +    val outDirProvider = goldLeafAarch64NativeOutDir
 +    val arm64Host = isAarch64BuildHost
-+    val aarch64Cc = listOf("/usr/bin/aarch64-linux-gnu-gcc", "/usr/local/bin/aarch64-linux-gnu-gcc")
-+        .map { file(it) }
-+        .firstOrNull { it.canExecute() }
 +    doLast {
 +        val outDir = outDirProvider.get().asFile
 +        outDir.mkdirs()
-+        if (arm64Host || aarch64Cc == null || !aarch64Cc.canExecute()) {
++        val outFile = outFileProvider.get().asFile
++        if (arm64Host) {
++            outFile.delete()
++            return@doLast
++        }
++        val probe = GoldLeafAarch64ToolchainProbe.findWorkingCompiler(outDir, "wg_vanilla")
++        val aarch64Cc = probe.compiler
++        if (aarch64Cc == null) {
++            outFile.delete()
++            if (probe.skipReason != null) {
++                logger.lifecycle("[GoldLeaf] Skipping compileGoldLeafWorldgenVanillaLinuxAarch64Cross: ${probe.skipReason}")
++            }
 +            return@doLast
 +        }
 +        val objDir = outDir.resolve("wg-vanilla-aarch64-obj")
 +        objDir.mkdirs()
-+        val outFile = outFileProvider.get().asFile
 +
 +        fun runArm64Cc(args: List<String>, label: String) {
 +            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
@@ -730,7 +853,7 @@
 +        }
 +
 +        runArm64Cc(
-+            listOf(aarch64Cc.absolutePath, "-shared", "-fPIC") + objects + listOf("-lm", "-lpthread", "-o", outFile.absolutePath),
++            listOf(aarch64Cc.absolutePath, "-shared", "-fPIC") + objects + listOf("-lm", "-o", outFile.absolutePath),
 +            "linking libgoldleaf_worldgen_vanilla.so (aarch64)"
 +        )
 +    }
@@ -893,6 +1016,10 @@
 +    from(goldLeafNativeOutDir) {
 +        include("libgoldleaf_opencl.so", "libgoldleaf_vulkan.so", "libgoldleaf_native.so", "libgoldleaf_worldgen_vanilla.so")
 +        into("META-INF/native/linux-$hostArchNorm")
++    }
++    from(goldLeafNativeOutDir) {
++        include("libgoldleaf_native.dylib", "libgoldleaf_worldgen_vanilla.dylib")
++        into("META-INF/native/macos-$hostArchNorm")
 +    }
 +    from(goldLeafAarch64NativeOutDir) {
 +        include("libgoldleaf_native.so", "libgoldleaf_worldgen_vanilla.so")

@@ -29,6 +29,8 @@ public final class GhostChunkInvalidationRegistry {
 
     private final ConcurrentHashMap<Long, ChunkGhostState> trackedChunks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, ViewerGhostState> trackedViewers = new ConcurrentHashMap<>();
+    private final AtomicInteger trackedChunkEntries = new AtomicInteger();
+    private final AtomicInteger trackedViewerEntries = new AtomicInteger();
     private final LongAdder totalMutationSignals = new LongAdder();
     private final LongAdder totalInvalidations = new LongAdder();
 
@@ -64,10 +66,22 @@ public final class GhostChunkInvalidationRegistry {
         final Long chunkBox = Long.valueOf(chunkKey);
         // Lock hierarchy: trackedViewers -> trackedChunks (never reversed) to prevent deadlock and orphans.
         this.trackedViewers.compute(viewerBox, (v, existingViewer) -> {
-            final ViewerGhostState viewerState = existingViewer != null ? existingViewer : new ViewerGhostState();
+            final ViewerGhostState viewerState;
+            if (existingViewer != null) {
+                viewerState = existingViewer;
+            } else {
+                viewerState = new ViewerGhostState();
+                this.trackedViewerEntries.incrementAndGet();
+            }
             viewerState.chunks.add(chunkBox);
             this.trackedChunks.compute(chunkBox, (k, state) -> {
-                final ChunkGhostState target = state != null ? state : new ChunkGhostState();
+                final ChunkGhostState target;
+                if (state != null) {
+                    target = state;
+                } else {
+                    target = new ChunkGhostState();
+                    this.trackedChunkEntries.incrementAndGet();
+                }
                 final AtomicBoolean prev = target.viewers.put(viewerBox, new AtomicBoolean(false));
                 if (prev != null && prev.get()) {
                     decrementClamped(viewerState.pendingInvalidations);
@@ -97,7 +111,11 @@ public final class GhostChunkInvalidationRegistry {
                     decrementClamped(viewerState.pendingInvalidations);
                 }
             }
-            return viewerState.chunks.isEmpty() ? null : viewerState;
+            if (viewerState.chunks.isEmpty()) {
+                decrementClamped(this.trackedViewerEntries);
+                return null;
+            }
+            return viewerState;
         });
         return removed[0];
     }
@@ -117,7 +135,11 @@ public final class GhostChunkInvalidationRegistry {
                     decrementClamped(viewerState.pendingInvalidations);
                 }
             }
-            return viewerState.chunks.isEmpty() ? null : viewerState;
+            if (viewerState.chunks.isEmpty()) {
+                decrementClamped(this.trackedViewerEntries);
+                return null;
+            }
+            return viewerState;
         });
         return wasInvalidated[0];
     }
@@ -139,6 +161,7 @@ public final class GhostChunkInvalidationRegistry {
             }
             viewerState.chunks.clear();
             viewerState.pendingInvalidations.set(0);
+            decrementClamped(this.trackedViewerEntries);
             return null;
         });
         return removedCount[0];
@@ -155,7 +178,7 @@ public final class GhostChunkInvalidationRegistry {
      * @return number of viewers whose ghost digest was newly marked stale by this mutation
      */
     public int onChunkMutated(final long chunkKey) {
-        if (this.trackedChunks.isEmpty()) {
+        if (this.trackedChunkEntries.get() == 0) {
             return 0;
         }
         final ChunkGhostState state = this.trackedChunks.get(Long.valueOf(chunkKey));
@@ -185,7 +208,7 @@ public final class GhostChunkInvalidationRegistry {
      * chunk invalidated by a cross-region mutation ({@code S-005}).
      */
     public boolean hasAnyInvalidated(final long viewerId) {
-        if (this.trackedViewers.isEmpty()) {
+        if (this.trackedViewerEntries.get() == 0) {
             return false;
         }
         final ViewerGhostState viewerState = this.trackedViewers.get(Long.valueOf(viewerId));
@@ -207,7 +230,7 @@ public final class GhostChunkInvalidationRegistry {
      * invalidated by a cross-region mutation.
      */
     public boolean isInvalidated(final long viewerId, final long chunkKey) {
-        if (this.trackedChunks.isEmpty()) {
+        if (this.trackedChunkEntries.get() == 0) {
             return false;
         }
         final ChunkGhostState state = this.trackedChunks.get(Long.valueOf(chunkKey));
@@ -222,14 +245,14 @@ public final class GhostChunkInvalidationRegistry {
      * Returns {@code true} if at least one viewer currently holds {@code chunkKey} in ghost state.
      */
     public boolean isChunkTracked(final long chunkKey) {
-        return !this.trackedChunks.isEmpty() && this.trackedChunks.containsKey(Long.valueOf(chunkKey));
+        return this.trackedChunkEntries.get() > 0 && this.trackedChunks.containsKey(Long.valueOf(chunkKey));
     }
 
     /**
      * Returns the number of viewers currently holding {@code chunkKey} in ghost state.
      */
     public int viewerCountForChunk(final long chunkKey) {
-        if (this.trackedChunks.isEmpty()) {
+        if (this.trackedChunkEntries.get() == 0) {
             return 0;
         }
         final ChunkGhostState state = this.trackedChunks.get(Long.valueOf(chunkKey));
@@ -271,6 +294,8 @@ public final class GhostChunkInvalidationRegistry {
     public void clear() {
         this.trackedViewers.clear();
         this.trackedChunks.clear();
+        this.trackedViewerEntries.set(this.trackedViewers.size());
+        this.trackedChunkEntries.set(this.trackedChunks.size());
     }
 
     private void removeViewerFromChunk(
@@ -283,7 +308,11 @@ public final class GhostChunkInvalidationRegistry {
             if (outWasInvalidated != null && flag != null && flag.get()) {
                 outWasInvalidated[0] = true;
             }
-            return state.viewers.isEmpty() ? null : state;
+            if (state.viewers.isEmpty()) {
+                decrementClamped(this.trackedChunkEntries);
+                return null;
+            }
+            return state;
         });
     }
 }

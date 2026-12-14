@@ -153,7 +153,7 @@ public interface ColdSectionBackingSpi<T> {
     /**
      * Returns {@code true} when sustained read density on a non-FlatBitPack cold section warrants
      * off-tick promotion into an off-heap {@code ActiveSlab} {@code BLOCK_MODE_FLAT_BITPACK} slice
-     * under {@code storage.lca-active-mode-a-strict} ({@code goldleaf-ADR-040}).
+     * under {@code storage.lca-active-strict} ({@code goldleaf-ADR-040}).
      *
      * @return {@code true} if this section should promote to off-heap flat bitpack
      */

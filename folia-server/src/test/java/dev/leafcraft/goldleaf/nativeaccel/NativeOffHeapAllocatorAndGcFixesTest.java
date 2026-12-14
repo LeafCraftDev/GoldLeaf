@@ -2,7 +2,7 @@ package dev.leafcraft.goldleaf.nativeaccel;
 
 import dev.leafcraft.goldleaf.compute.DisjointMassExplosionCoordinator;
 import dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter;
-import dev.leafcraft.goldleaf.compute.LcaModeAPackKernel;
+import dev.leafcraft.goldleaf.compute.LcaSectionPackKernel;
 import dev.leafcraft.goldleaf.compute.MassExplosionRaycastKernel;
 import dev.leafcraft.goldleaf.compute.RegionEntitySlabState;
 import dev.leafcraft.goldleaf.compute.RegionEntityTrackerSlab;
@@ -20,8 +20,15 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -45,7 +52,7 @@ class NativeOffHeapAllocatorAndGcFixesTest {
     @AfterEach
     void cleanupPools() {
         MassExplosionRaycastKernel.shutdownPool();
-        LcaModeAPackKernel.shutdownPool();
+        LcaSectionPackKernel.shutdownPool();
         RegionEntitySlabState.shutdownAll();
         RegionEntityTrackerSlab.shutdownAll();
     }
@@ -275,41 +282,41 @@ class NativeOffHeapAllocatorAndGcFixesTest {
     }
 
     @Test
-    void lcaModeAPackPooledBatchMatchesLegacyBitExactlyWithZeroDirectPoolChurn() {
-        final byte[] ords = new byte[LcaModeAPackKernel.SECTION_VOXELS];
+    void lcaSectionPackPooledBatchMatchesLegacyBitExactlyWithZeroDirectPoolChurn() {
+        final byte[] ords = new byte[LcaSectionPackKernel.SECTION_VOXELS];
         for (int i = 0; i < ords.length; i++) {
             ords[i] = (byte) ((i < 256) ? 1 : 0);
         }
         final int[] palIds = new int[] { 0, 1 };
-        final List<LcaModeAPackKernel.SectionInput> batch = List.of(
-            new LcaModeAPackKernel.SectionInput(ords, palIds),
-            new LcaModeAPackKernel.SectionInput(ords, palIds)
+        final List<LcaSectionPackKernel.SectionInput> batch = List.of(
+            new LcaSectionPackKernel.SectionInput(ords, palIds),
+            new LcaSectionPackKernel.SectionInput(ords, palIds)
         );
 
-        final LcaModeAPackKernel.PackedBatch legacy = LcaModeAPackKernel.packBatch(batch);
-        LcaModeAPackKernel.executeCpu(
+        final LcaSectionPackKernel.PackedBatch legacy = LcaSectionPackKernel.packBatch(batch);
+        LcaSectionPackKernel.executeCpu(
             legacy.inputBuffer(), null, legacy.outputBuffer(), legacy.params(), legacy.globalWorkItems()
         );
-        final LcaModeAPackKernel.DecodedSection legacyDec =
-            LcaModeAPackKernel.decodeSection(legacy.outputBuffer(), 0, palIds);
+        final LcaSectionPackKernel.DecodedSection legacyDec =
+            LcaSectionPackKernel.decodeSection(legacy.outputBuffer(), 0, palIds);
 
         final long directBefore = directPoolUsedBytes();
         for (int i = 0; i < 50; i++) {
-            try (LcaModeAPackKernel.PooledPackedBatch pooled = LcaModeAPackKernel.packBatchPooled(batch)) {
-                final LcaModeAPackKernel.PackedBatch pb = pooled.batch();
-                LcaModeAPackKernel.executeCpu(
+            try (LcaSectionPackKernel.PooledPackedBatch pooled = LcaSectionPackKernel.packBatchPooled(batch)) {
+                final LcaSectionPackKernel.PackedBatch pb = pooled.batch();
+                LcaSectionPackKernel.executeCpu(
                     pb.inputBuffer(), null, pb.outputBuffer(), pb.params(), pb.globalWorkItems()
                 );
-                final LcaModeAPackKernel.DecodedSection pooledDec =
-                    LcaModeAPackKernel.decodeSection(pb.outputBuffer(), 0, palIds);
+                final LcaSectionPackKernel.DecodedSection pooledDec =
+                    LcaSectionPackKernel.decodeSection(pb.outputBuffer(), 0, palIds);
                 assertEquals(legacyDec.outMode(), pooledDec.outMode());
                 assertEquals(legacyDec.uniformStateId(), pooledDec.uniformStateId());
-                if (legacyDec.modeASection() != null) {
-                    assertNotNull(pooledDec.modeASection());
-                    final int[] legOrds = new int[LcaModeAPackKernel.SECTION_VOXELS];
-                    final int[] poolOrds = new int[LcaModeAPackKernel.SECTION_VOXELS];
-                    legacyDec.modeASection().materializeOrdinals(legOrds);
-                    pooledDec.modeASection().materializeOrdinals(poolOrds);
+                if (legacyDec.lcaSection() != null) {
+                    assertNotNull(pooledDec.lcaSection());
+                    final int[] legOrds = new int[LcaSectionPackKernel.SECTION_VOXELS];
+                    final int[] poolOrds = new int[LcaSectionPackKernel.SECTION_VOXELS];
+                    legacyDec.lcaSection().materializeOrdinals(legOrds);
+                    pooledDec.lcaSection().materializeOrdinals(poolOrds);
                     assertArrayEquals(legOrds, poolOrds);
                 }
             }
@@ -407,6 +414,157 @@ class NativeOffHeapAllocatorAndGcFixesTest {
             }
             assertNotSame(results.get(0).skyNibbles(), results.get(1).skyNibbles());
             assertNotSame(results.get(0).blkNibbles(), results.get(1).blkNibbles());
+        }
+    }
+
+    @Test
+    void globalCasLedgerEnforcesHardCapUnder16ThreadContentionWithoutOvershoot() throws Exception {
+        final long baseline = NativeOffHeapAllocator.totalReservedOffHeapBytes();
+        final long capDelta = 16L * 1024L * 1024L;
+        final long hardCap = baseline + capDelta;
+        final NativeOffHeapAllocator.SegmentPool pool = new NativeOffHeapAllocator.SegmentPool(
+            64L * 1024L, 256L * 1024L, 4, 2L * 1024L * 1024L, 64L
+        );
+        final LongConsumer poolReclaimHook = pool::trimIdleBytes;
+        NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(hardCap);
+        NativeOffHeapAllocator.resetBudgetTelemetryForTest();
+        NativeOffHeapAllocator.registerReclaimHook(poolReclaimHook);
+        final ExecutorService exec = Executors.newFixedThreadPool(16);
+        try {
+            final CountDownLatch startGate = new CountDownLatch(1);
+            final List<Callable<Integer>> workers = new ArrayList<>(16);
+            for (int t = 0; t < 16; t++) {
+                final int tid = t;
+                workers.add(() -> {
+                    startGate.await();
+                    int spills = 0;
+                    final List<NativeOffHeapAllocator.NativeBlock> blocks = new ArrayList<>();
+                    final List<NativeOffHeapAllocator.ExternalReservation> tokens = new ArrayList<>();
+                    try {
+                        for (int iter = 0; iter < 40; iter++) {
+                            if ((iter + tid) % 3 == 0) {
+                                final NativeOffHeapAllocator.ExternalReservation tok =
+                                    NativeOffHeapAllocator.tryReserveExternalBytes(512L * 1024L);
+                                if (tok != null) {
+                                    tokens.add(tok);
+                                } else {
+                                    spills++;
+                                }
+                            } else if ((iter + tid) % 3 == 1) {
+                                final NativeOffHeapAllocator.NativeBlock blk =
+                                    NativeOffHeapAllocator.tryAllocateZeroed(256L * 1024L, 4096L, false);
+                                if (blk != null) {
+                                    blocks.add(blk);
+                                } else {
+                                    spills++;
+                                }
+                            } else {
+                                final NativeOffHeapAllocator.NativeBlock blk =
+                                    pool.tryAcquireBudgeted(64L * 1024L, 64L);
+                                if (blk != null) {
+                                    pool.release(blk);
+                                } else {
+                                    spills++;
+                                }
+                            }
+                            if (blocks.size() > 6) {
+                                blocks.remove(0).freeNow();
+                            }
+                            if (tokens.size() > 4) {
+                                final NativeOffHeapAllocator.ExternalReservation tok = tokens.remove(0);
+                                tok.close();
+                                tok.close(); // idempotent double-close must not drift ledger
+                            }
+                        }
+                    } finally {
+                        for (final NativeOffHeapAllocator.NativeBlock b : blocks) {
+                            b.freeNow();
+                        }
+                        for (final NativeOffHeapAllocator.ExternalReservation tok : tokens) {
+                            tok.close();
+                            tok.close();
+                        }
+                    }
+                    return spills;
+                });
+            }
+            final List<Future<Integer>> futures = new ArrayList<>(16);
+            for (final Callable<Integer> w : workers) {
+                futures.add(exec.submit(w));
+            }
+            startGate.countDown();
+            int totalWorkerSpills = 0;
+            for (final Future<Integer> f : futures) {
+                totalWorkerSpills += f.get(30L, TimeUnit.SECONDS);
+            }
+            pool.drainAll();
+            assertTrue(
+                NativeOffHeapAllocator.peakReservedOffHeapBytes() <= hardCap,
+                "Peak reserved bytes (" + NativeOffHeapAllocator.peakReservedOffHeapBytes()
+                    + ") must never exceed hardCap (" + hardCap + ")"
+            );
+            assertTrue(totalWorkerSpills > 0, "16-thread contention must trigger fail-closed budget spills");
+            assertTrue(NativeOffHeapAllocator.budgetSpills() > 0L, "Global spill telemetry must increment");
+            assertEquals(
+                baseline,
+                NativeOffHeapAllocator.totalReservedOffHeapBytes(),
+                "Reserved bytes must return strictly to baseline after releasing all blocks and tokens"
+            );
+        } finally {
+            exec.shutdownNow();
+            pool.drainAll();
+            NativeOffHeapAllocator.unregisterReclaimHook(poolReclaimHook);
+            NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(-1L);
+            NativeOffHeapAllocator.resetBudgetTelemetryForTest();
+        }
+    }
+
+    @Test
+    void globalCasLedgerInvokesReclaimHooksBeforeSpillAndGuardsReentrancy() {
+        final long baseline = NativeOffHeapAllocator.totalReservedOffHeapBytes();
+        final long cap = baseline + (512L * 1024L);
+        final NativeOffHeapAllocator.SegmentPool pool = new NativeOffHeapAllocator.SegmentPool(
+            128L * 1024L, 256L * 1024L, 4, 512L * 1024L, 16L
+        );
+        final AtomicInteger hookCalls = new AtomicInteger();
+        final LongConsumer hook = target -> {
+            hookCalls.incrementAndGet();
+            // Nested budgeted allocation inside reclaim hook must bypass recursive reclaim safely
+            assertNull(NativeOffHeapAllocator.tryReserveExternalBytes(512L * 1024L));
+            pool.trimIdleBytes(target);
+        };
+        NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(cap);
+        NativeOffHeapAllocator.resetBudgetTelemetryForTest();
+        NativeOffHeapAllocator.registerReclaimHook(hook);
+        try {
+            // Fill the 512 KiB budget with idle pooled blocks (zero live owners)
+            final NativeOffHeapAllocator.NativeBlock b1 = pool.tryAcquireBudgeted(256L * 1024L);
+            final NativeOffHeapAllocator.NativeBlock b2 = pool.tryAcquireBudgeted(256L * 1024L);
+            assertNotNull(b1);
+            assertNotNull(b2);
+            pool.release(b1);
+            pool.release(b2);
+            assertEquals(512L * 1024L, pool.pooledBytes());
+            assertTrue(NativeOffHeapAllocator.isOverGlobalBudget());
+
+            // Fresh allocation should invoke reclaim hook, trim idle pool, and succeed
+            final NativeOffHeapAllocator.ExternalReservation ext =
+                NativeOffHeapAllocator.tryReserveExternalBytes(256L * 1024L);
+            assertNotNull(ext, "Reclaim hook must free idle pooled blocks before failing closed");
+            assertEquals(1, hookCalls.get(), "Reclaim hook must not recurse on nested allocation");
+            assertEquals(256L * 1024L, pool.pooledBytes(), "trimIdleBytes must stop after freeing requested 256 KiB");
+            assertEquals(baseline + (512L * 1024L), NativeOffHeapAllocator.totalReservedOffHeapBytes());
+            ext.close();
+            ext.close();
+            assertTrue(ext.isReleased());
+            assertEquals(baseline + (256L * 1024L), NativeOffHeapAllocator.totalReservedOffHeapBytes());
+            pool.drainAll();
+            assertEquals(baseline, NativeOffHeapAllocator.totalReservedOffHeapBytes());
+        } finally {
+            pool.drainAll();
+            NativeOffHeapAllocator.unregisterReclaimHook(hook);
+            NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(-1L);
+            NativeOffHeapAllocator.resetBudgetTelemetryForTest();
         }
     }
 }

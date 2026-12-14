@@ -106,7 +106,9 @@ public final class VanillaWorldgenBundleGenerator {
         String terrainRawC,
         long terrainHash,
         String surfaceRawC,
-        long surfaceHash
+        long surfaceHash,
+        String aquiferRawC,
+        long aquiferHash
     ) {
     }
 
@@ -204,6 +206,13 @@ public final class VanillaWorldgenBundleGenerator {
         assertEquals(a.terrainHash(), b.terrainHash());
         assertSameLines(a.dimKey() + " surface", a.surfaceRawC(), b.surfaceRawC());
         assertEquals(a.surfaceHash(), b.surfaceHash());
+        if (a.aquiferRawC() != null) {
+            assertSameLines(a.dimKey() + " aquifer", a.aquiferRawC(), b.aquiferRawC());
+            assertEquals(a.aquiferHash(), b.aquiferHash());
+        } else {
+            assertEquals(0L, a.aquiferHash());
+            assertEquals(0L, b.aquiferHash());
+        }
     }
 
     private static void assertSameLines(final String label, final String a, final String b) {
@@ -286,11 +295,24 @@ public final class VanillaWorldgenBundleGenerator {
         final String surfaceRawC = surfProg.c11Source();
         final long surfaceHash = sha256First64(surfaceRawC);
 
+        String aquiferRawC = null;
+        long aquiferHash = 0L;
+        if (settings.aquifers().isPresent()) {
+            final GpuCarverAquiferCompiler.CompiledCpuAquiferProgram aqProg =
+                GpuCarverAquiferCompiler.compileForCpu(
+                    settings, randomState, cEmitter, emitOpts, "gl_cpu_aq_" + sanitizedDim, dynCfg
+                );
+            assertNotNull(aqProg, dimKey + " aquifer lowering must succeed");
+            aquiferRawC = aqProg.c11Source();
+            aquiferHash = sha256First64(aquiferRawC);
+        }
+
         return new DimBundle(
             dimKey, shortTag, prefix,
             biomeRawC, biomeHash,
             terrainRawC, terrainHash,
-            surfaceRawC, surfaceHash
+            surfaceRawC, surfaceHash,
+            aquiferRawC, aquiferHash
         );
     }
 
@@ -319,6 +341,13 @@ public final class VanillaWorldgenBundleGenerator {
             ow.surfaceRawC(),
             ow.prefix() + OpenClToCpuC11Adapter.SURFACE_CPU_KERNEL_NAME,
             "gl_v_ow_apply_surface_chunk",
+            null
+        );
+        writePreparedC(
+            outDir.resolve("gl_vanilla_overworld_aquifer.c"),
+            ow.aquiferRawC(),
+            ow.prefix() + GpuCarverAquiferCompiler.CPU_TERRAIN_AQUIFER_KERNEL_NAME,
+            "gl_v_ow_apply_aquifer_chunk",
             null
         );
 
@@ -369,18 +398,21 @@ public final class VanillaWorldgenBundleGenerator {
             #define GL_VANILLA_HASH_OW_BIOME   %s
             #define GL_VANILLA_HASH_OW_TERRAIN %s
             #define GL_VANILLA_HASH_OW_SURFACE %s
+            #define GL_VANILLA_HASH_OW_AQUIFER %s
 
             #define GL_VANILLA_HASH_NE_BIOME   %s
             #define GL_VANILLA_HASH_NE_TERRAIN %s
             #define GL_VANILLA_HASH_NE_SURFACE %s
+            #define GL_VANILLA_HASH_NE_AQUIFER 0ULL
 
             #define GL_VANILLA_HASH_EN_BIOME   0ULL
             #define GL_VANILLA_HASH_EN_TERRAIN %s
             #define GL_VANILLA_HASH_EN_SURFACE %s
+            #define GL_VANILLA_HASH_EN_AQUIFER 0ULL
 
             #endif /* GOLDLEAF_VANILLA_HASHES_H */
             """.formatted(
-            hex64(ow.biomeHash()), hex64(ow.terrainHash()), hex64(ow.surfaceHash()),
+            hex64(ow.biomeHash()), hex64(ow.terrainHash()), hex64(ow.surfaceHash()), hex64(ow.aquiferHash()),
             hex64(ne.biomeHash()), hex64(ne.terrainHash()), hex64(ne.surfaceHash()),
             hex64(en.terrainHash()), hex64(en.surfaceHash())
         );
@@ -418,10 +450,19 @@ public final class VanillaWorldgenBundleGenerator {
                            const uint8_t* gl_clay_bands, const uint64_t* gl_rng_seeds, \\
                            int32_t generate_flat_bedrock)
 
+            #define GL_DECL_AQUIFER_FN(fn) \\
+                int32_t fn(uint8_t* out_voxels, \\
+                           int32_t origin_bx, int32_t origin_by, int32_t origin_bz, \\
+                           int32_t section_count, int32_t sea_level, int32_t deep_fluid_y, int32_t default_fluid_is_air, \\
+                           uint64_t aq_seed_lo, uint64_t aq_seed_hi, \\
+                           uint32_t* out_fluid_events, int32_t max_fluid_events, int32_t* out_fluid_event_count, \\
+                           const int32_t* gl_perlin_padj_all, const double* gl_perlin_origins)
+
             GL_DECL_BIOME_FN(gl_v_ow_biome_rtree_chunk_scalar);
             GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_scalar);
             GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_scalar);
             GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_scalar);
+            GL_DECL_AQUIFER_FN(gl_v_ow_apply_aquifer_chunk_scalar);
 
             GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_scalar);
             GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_scalar);
@@ -437,6 +478,7 @@ public final class VanillaWorldgenBundleGenerator {
             GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_avx2);
             GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_avx2);
             GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_avx2);
+            GL_DECL_AQUIFER_FN(gl_v_ow_apply_aquifer_chunk_avx2);
 
             GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_avx2);
             GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_avx2);
@@ -451,6 +493,7 @@ public final class VanillaWorldgenBundleGenerator {
             GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_avx512);
             GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_avx512);
             GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_avx512);
+            GL_DECL_AQUIFER_FN(gl_v_ow_apply_aquifer_chunk_avx512);
 
             GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_avx512);
             GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_avx512);
@@ -465,6 +508,7 @@ public final class VanillaWorldgenBundleGenerator {
             GL_DECL_TERRAIN_FN(gl_v_ow_terrain_u8_chunk_neon);
             GL_DECL_TERRAIN_BEARD_FN(gl_v_ow_terrain_u8_chunk_beard_neon);
             GL_DECL_SURFACE_FN(gl_v_ow_apply_surface_chunk_neon);
+            GL_DECL_AQUIFER_FN(gl_v_ow_apply_aquifer_chunk_neon);
 
             GL_DECL_BIOME_FN(gl_v_ne_biome_rtree_chunk_neon);
             GL_DECL_TERRAIN_FN(gl_v_ne_terrain_u8_chunk_neon);

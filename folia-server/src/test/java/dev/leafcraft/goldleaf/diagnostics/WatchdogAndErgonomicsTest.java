@@ -115,11 +115,11 @@ final class WatchdogAndErgonomicsTest {
     void startupSummaryReportsThreadsOvercommitWarningStorageAndPreflight() {
         final HardwareEnvelope hw = HardwareEnvelope.of(6, 8L * 1024L * 1024L * 1024L);
         final String summary = GoldLeafStartupSummary.format(new GoldLeafStartupSummary.SummaryInput(
-            hw, 12, 12, "lca", true, 14, 2, 1
+            hw, 12, 12, "lca", 14, 2, 1
         ));
         assertTrue(summary.contains("logicalCores=6"));
         assertTrue(summary.contains("WARN: configured threads exceed host core sweet spot"));
-        assertTrue(summary.contains("format=lca [v3-Columnar Mode B LCD2]"));
+        assertTrue(summary.contains("format=lca [v3-Columnar LCA]"));
         assertTrue(summary.contains("reversible MIT .lca <-> .mca CLI converter"));
         assertTrue(summary.contains("SAFE=14 WARN=2 HAZARD=1"));
         assertEquals(4, summary.split("\n").length);

@@ -1,10 +1,15 @@
 package dev.leafcraft.goldleaf.threading;
 
+import dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator;
+import dev.leafcraft.goldleaf.compute.GoldLeafExplosionTickBatcher;
 import dev.leafcraft.goldleaf.compute.ParallelMobEngineCoordinator;
 import dev.leafcraft.goldleaf.compute.SectionVoxelTileArena;
+import dev.leafcraft.goldleaf.compute.TicklessEntityScheduler;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.config.HardwareEnvelope;
+import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
 import dev.leafcraft.goldleaf.worldgen.WorldgenWorkerPacer;
+import io.papermc.paper.spi.EntitySleepSpi;
 import io.papermc.paper.spi.PaperThreadingSpi;
 import io.papermc.paper.spi.PaperVoxelArenaSpi;
 import io.papermc.paper.spi.ParallelMobEngineSpi;
@@ -12,6 +17,8 @@ import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.TickRegions;
 import io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi;
 import io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi;
+import io.papermc.paper.threadedregions.spi.RegionTickPhaseSpi;
+import io.papermc.paper.threadedregions.spi.TickThreadQuiescentSpi;
 import io.papermc.paper.threadedregions.spi.TickThreadScratchPool;
 import net.minecraft.server.level.ServerLevel;
 import org.jspecify.annotations.Nullable;
@@ -26,10 +33,14 @@ public final class ThreadingBootstrapRegistrar {
     }
 
     public static void register(final @Nullable GoldLeafConfig config) {
+        GoldLeafRegionLocals.ensureRegistered();
+        registerTickPhaseListeners();
+        TickThreadQuiescentSpi.register(QsbrReclaimer.tickThreadProvider());
         if (config != null && config.threading != null) {
             TickThreadScratchPool.setEnabled(config.threading.scratchPoolEnabled);
             TickThreadScratchPool.setShrinkIntervalTicks(config.threading.scratchPoolShrinkIntervalTicks);
             PaperThreadingSpi.setDeferUnloadedRegionizerStubsEnabled(config.threading.deferUnloadedRegionizerStubs);
+            PaperThreadingSpi.setSimulationOnlyRegionizerAdmissionEnabled(config.threading.simulationOnlyRegionizerAdmission);
             final RegionReadFanOutSpi.Provider existingFanOut = RegionReadFanOutSpi.get();
             if (existingFanOut instanceof RegionReadOnlyFanOut fanOut) {
                 fanOut.reconfigure(
@@ -93,6 +104,18 @@ public final class ThreadingBootstrapRegistrar {
             } else {
                 ParallelMobEngineSpi.resetDefault();
             }
+            final TicklessEntityScheduler.SpiProvider sleepProvider = TicklessEntityScheduler.globalProvider();
+            sleepProvider.reconfigure(
+                config.entities.ticklessEntityScheduling,
+                config.entities.ticklessQuietWindowTicks,
+                config.entities.ticklessMaxSleepTicks,
+                config.entities.ticklessVillagerSleepEnabled
+            );
+            if (config.entities.ticklessEntityScheduling || config.entities.confinedMobEpochFolding) {
+                EntitySleepSpi.register(sleepProvider);
+            } else {
+                EntitySleepSpi.resetDefault();
+            }
         }
         PaperThreadingSpi.register(new PaperThreadingSpi.Provider() {
             @Override
@@ -125,6 +148,145 @@ public final class ThreadingBootstrapRegistrar {
             public void releaseRegionShell(final RegionizedWorldData worldData) {
                 RegionShellPool.release(worldData);
             }
+
+            @Override
+            public void clearRegionShells(final ServerLevel world) {
+                RegionShellPool.clearWorld(world);
+            }
+
+            @Override
+            public void onEntityTickingAdded(
+                final RegionizedWorldData worldData,
+                final net.minecraft.world.entity.Entity entity
+            ) {
+                final dev.leafcraft.goldleaf.compute.RegionEntitySlabState slab =
+                    GoldLeafRegionLocals.ENTITY_SLAB_STATE.get(worldData);
+                if (slab != null) {
+                    slab.registerEntity(entity);
+                }
+            }
+
+            @Override
+            public void onEntityTickingRemoved(
+                final RegionizedWorldData worldData,
+                final net.minecraft.world.entity.Entity entity
+            ) {
+                final dev.leafcraft.goldleaf.compute.RegionEntitySlabState slab =
+                    GoldLeafRegionLocals.ENTITY_SLAB_STATE.get(worldData);
+                if (slab != null) {
+                    slab.unregisterEntity(entity);
+                } else if (entity.goldleafSlabState != null) {
+                    entity.goldleafSlabState.unregisterEntity(entity);
+                }
+            }
         });
+    }
+
+    private static void registerTickPhaseListeners() {
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_TICK_START,
+            100,
+            "goldleaf:region_chunk_pacer_start",
+            true,
+            (level, region, worldData, startNanos) -> {
+                if (region != null) {
+                    region.getRegionChunkPacer().onTickStart(startNanos);
+                }
+            }
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_TICK_START,
+            200,
+            "goldleaf:entity_slab_begin_region",
+            true,
+            (level, region, worldData, startNanos) ->
+                EntitySlabTickCoordinator.beginRegionTick(level, worldData)
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_PRE_ENTITY_TICK,
+            200,
+            "goldleaf:entity_slab_poll",
+            true,
+            (level, region, worldData, startNanos) ->
+                EntitySlabTickCoordinator.pollBeforeEntityTick(level)
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_PRE_ENTITY_TICK,
+            300,
+            "goldleaf:explosion_batcher_begin",
+            true,
+            (level, region, worldData, startNanos) ->
+                GoldLeafExplosionTickBatcher.beginEntityTick(level)
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_PRE_ENTITY_TICK,
+            400,
+            "goldleaf:parallel_mob_passes",
+            true,
+            (level, region, worldData, startNanos) -> {
+                ParallelMobEngineSpi.runParallelMobPass(level, worldData);
+                ParallelMobEngineSpi.runParallelEntityPrePasses(level, worldData);
+            }
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_PRE_ENTITY_TICK,
+            500,
+            "goldleaf:entity_sleep_begin",
+            true,
+            (level, region, worldData, startNanos) ->
+                EntitySleepSpi.beginEntityTick(level, worldData, level.getGameTime())
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_POST_ENTITY_TICK,
+            100,
+            "goldleaf:entity_sleep_end",
+            true,
+            (level, region, worldData, startNanos) ->
+                EntitySleepSpi.endEntityTick(worldData)
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_POST_ENTITY_TICK,
+            200,
+            "goldleaf:parallel_mob_clear",
+            true,
+            (level, region, worldData, startNanos) ->
+                ParallelMobEngineSpi.clearParallelEntityPrePasses()
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_POST_ENTITY_TICK,
+            300,
+            "goldleaf:explosion_batcher_flush",
+            true,
+            (level, region, worldData, startNanos) ->
+                GoldLeafExplosionTickBatcher.flushEntityTick(level)
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_POST_ENTITY_TICK,
+            400,
+            "goldleaf:entity_slab_end_entity",
+            true,
+            (level, region, worldData, startNanos) ->
+                EntitySlabTickCoordinator.endEntityTick(level)
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_TICK_END,
+            200,
+            "goldleaf:entity_slab_end_region",
+            true,
+            (level, region, worldData, startNanos) ->
+                EntitySlabTickCoordinator.endRegionTick(level, worldData)
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_TICK_END,
+            300,
+            "goldleaf:region_chunk_pacer_end",
+            false,
+            (level, region, worldData, startNanos) -> {
+                if (region != null) {
+                    final long nowNanos = System.nanoTime();
+                    region.getRegionChunkPacer().onTickEnd(Math.max(0L, nowNanos - startNanos), nowNanos);
+                }
+            }
+        );
     }
 }

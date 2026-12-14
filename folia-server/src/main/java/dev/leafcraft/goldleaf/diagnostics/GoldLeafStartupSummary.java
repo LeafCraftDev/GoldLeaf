@@ -19,7 +19,6 @@ public final class GoldLeafStartupSummary {
         int configuredTickThreads,
         int resolvedTickThreads,
         String activeStorageFormat,
-        boolean lcaModeBEnabled,
         int preflightSafeCount,
         int preflightWarnCount,
         int preflightHazardCount
@@ -50,7 +49,7 @@ public final class GoldLeafStartupSummary {
         sb.append(String.format(
             "  Storage   (ADR-005): format=%s%s (reversible MIT .lca <-> .mca CLI converter available)\n",
             input.activeStorageFormat(),
-            isLca ? (input.lcaModeBEnabled() ? " [v3-Columnar Mode B LCD2]" : " [v3-Columnar Mode A]") : " [Vanilla Anvil]"
+            isLca ? " [v3-Columnar LCA]" : " [Vanilla Anvil]"
         ));
 
         sb.append(String.format(

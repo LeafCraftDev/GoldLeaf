@@ -220,6 +220,17 @@ class EntitySlabLifecycleTest {
             GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
             final io.papermc.paper.threadedregions.RegionizedWorldData worldData =
                 Mockito.mock(io.papermc.paper.threadedregions.RegionizedWorldData.class);
+            try {
+                final java.lang.reflect.Field extField =
+                    io.papermc.paper.threadedregions.RegionizedWorldData.class.getDeclaredField("paper$extensions");
+                extField.setAccessible(true);
+                extField.set(
+                    worldData,
+                    io.papermc.paper.threadedregions.spi.RegionLocalRegistry.allocateExtensions(worldData)
+                );
+            } catch (final ReflectiveOperationException ex) {
+                throw new IllegalStateException("Failed to init paper$extensions on mock", ex);
+            }
             EntitySlabTickCoordinator.beginRegionTick(null, worldData);
             assertTrue(EntitySlabTickCoordinator.isEverActivatedForTest());
             assertEquals(1, EntitySlabTickCoordinator.activeContextCountForTest());
@@ -333,5 +344,67 @@ class EntitySlabLifecycleTest {
         RegionEntityTrackerSlab.recordInlineTickStats(120, 95);
         assertEquals(evalBefore + 120L, RegionEntityTrackerSlab.totalBatchEvaluated());
         assertEquals(skipBefore + 95L, RegionEntityTrackerSlab.totalFastPathSkips());
+    }
+
+    @Test
+    void k3aLookupFailsClosedOnMidTickSwapRemoveOrTeleport() {
+        final net.minecraft.world.entity.Mob nearMob = Mockito.mock(net.minecraft.world.entity.Mob.class);
+        Mockito.when(nearMob.isPushable()).thenReturn(true);
+        Mockito.when(nearMob.getBoundingBox()).thenReturn(new AABB(9.7, 64.0, 9.7, 10.3, 65.8, 10.3));
+        final net.minecraft.world.entity.Mob farMob = Mockito.mock(net.minecraft.world.entity.Mob.class);
+        Mockito.when(farMob.isPushable()).thenReturn(true);
+        Mockito.when(farMob.getBoundingBox()).thenReturn(new AABB(199.7, 64.0, 199.7, 200.3, 65.8, 200.3));
+
+        final EntitySlabTickCoordinator.RegionSlabContext ctx = new EntitySlabTickCoordinator.RegionSlabContext();
+        try (RegionEntitySlabState slabState = new RegionEntitySlabState(64)) {
+            slabState.syncAllFrom(Mockito.mock(io.papermc.paper.threadedregions.RegionizedWorldData.class));
+            slabState.registerEntity(nearMob);
+            slabState.registerEntity(farMob);
+            assertEquals(0, nearMob.goldleafSlabSlot);
+            assertEquals(1, farMob.goldleafSlabSlot);
+
+            final EntityComputeSlab slab = ctx.ensureSlab(64, false);
+            assertTrue(slab.tryAcquireForWrite(0));
+            slab.copyEntitiesFromLive(0, slabState.liveIn(), 2);
+            slab.writePlayer(0, 2, 0, 0.0f, 64.9f, 0.0f);
+            final int modeFlags = EntityComputeSlab.packModeFlags(
+                EntityComputeSlab.MODE_K3 | EntityComputeSlab.MODE_K3_FILTER_MOBS,
+                8
+            );
+            assertTrue(slab.evalCpu(0, 2, 1, 0, modeFlags, null, false));
+
+            ctx.activeBuf = 0;
+            ctx.activeSlabState = slabState;
+            ctx.entityCount = 2;
+            ctx.playerCount = 1;
+            ctx.playersValidForDespawn = true;
+            ctx.resultsReady = true;
+
+            // Before swap-remove: both mobs resolve their own tick-start distances
+            final float nearD2 = EntitySlabTickCoordinator.lookupNearestPlayerDist2Internal(ctx, nearMob);
+            final float farD2 = EntitySlabTickCoordinator.lookupNearestPlayerDist2Internal(ctx, farMob);
+            assertEquals(200.0f, nearD2, 1.0f);
+            assertEquals(80_000.0f, farD2, 2.0f);
+
+            // Mid-tick death of nearMob swap-removes farMob into slot 0: must fail closed (-1.0f), never return nearD2!
+            slabState.unregisterEntity(nearMob);
+            assertEquals(0, farMob.goldleafSlabSlot);
+            assertEquals(
+                -1.0f,
+                EntitySlabTickCoordinator.lookupNearestPlayerDist2Internal(ctx, farMob),
+                "Mid-tick swap-remove must fail closed to vanilla checkDespawn instead of inheriting dead mob distance (S-001)"
+            );
+
+            // Mid-tick vertical teleport (> TELEPORT_GUARD_DIST) on an unchanged slot must also fail closed
+            Mockito.when(farMob.getBoundingBox()).thenReturn(new AABB(9.7, 70.0, 9.7, 10.3, 71.8, 10.3));
+            assertEquals(
+                -1.0f,
+                EntitySlabTickCoordinator.lookupNearestPlayerDist2Internal(ctx, farMob),
+                "Mid-tick Y teleport must fail closed to vanilla checkDespawn (S-001)"
+            );
+        } finally {
+            ctx.close();
+            RegionEntitySlabState.shutdownAll();
+        }
     }
 }

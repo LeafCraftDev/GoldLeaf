@@ -2549,15 +2549,15 @@ class IrOpenClTerrainAcceleratorTest {
                     }
                     final byte[] drPayload = new byte[drPayloadLen];
                     voxBuf.get(secBase + 128, drPayload, 0, drPayloadLen);
-                    final io.github.dailystruggle.anvil.LcaModeABlockSection modeASec =
-                        io.github.dailystruggle.anvil.LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+                    final io.github.dailystruggle.anvil.LcaBlockSection lcaSec =
+                        io.github.dailystruggle.anvil.LcaBlockSection.fromPreEncodedDeltaRoaring(
                             drPayload, 0, drPayloadLen, lcaCurveId, lcaBlockMode, octreeMask64, drRuntimeIds
                         );
-                    assertNotNull(modeASec, "MODE_DELTA_ROARING section must decode cleanly");
+                    assertNotNull(lcaSec, "MODE_DELTA_ROARING section must decode cleanly");
                     if (drMatOrd == null) {
                         drMatOrd = new int[4096];
                     }
-                    modeASec.materializeOrdinals(drMatOrd);
+                    lcaSec.materializeOrdinals(drMatOrd);
                     cachedSecIdx = secIdx;
                 }
                 for (int lz = 0; lz < 16; lz++) {

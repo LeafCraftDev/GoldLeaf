@@ -120,13 +120,19 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         int vanillaDimId,
         NativeCpuAotCompiler.@Nullable LoadedAotLibrary terrainU8Lib,
         NativeCpuAotCompiler.@Nullable LoadedAotLibrary surfaceLib,
+        NativeCpuAotCompiler.@Nullable LoadedAotLibrary aquiferLib,
         @Nullable Arena seedArena,
         @Nullable MemorySegment terrainPAdj,
         @Nullable MemorySegment terrainOrigins,
         @Nullable MemorySegment surfacePAdj,
         @Nullable MemorySegment surfaceOrigins,
+        @Nullable MemorySegment aquiferPAdj,
+        @Nullable MemorySegment aquiferOrigins,
         @Nullable MemorySegment clayBands,
         @Nullable MemorySegment rngSeeds,
+        boolean hasAquifers,
+        long aqSeedLo,
+        long aqSeedHi,
         boolean generateFlatBedrock,
         GpuVanillaSurfaceCompiler.CompiledCpuSurfaceProgram surfaceProg
     ) {
@@ -162,6 +168,11 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         private ByteBuffer beardBuf = ByteBuffer.allocateDirect(32 * 8 * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
         private java.nio.IntBuffer beardInts = this.beardBuf.asIntBuffer();
         private MemorySegment beardSeg = MemorySegment.ofBuffer(this.beardBuf);
+        final ByteBuffer fluidEventsBuf = ByteBuffer.allocateDirect(GpuCarverAquiferCompiler.MAX_CARVER_EVENTS * Integer.BYTES).order(ByteOrder.nativeOrder());
+        final java.nio.IntBuffer fluidEventsInts = this.fluidEventsBuf.asIntBuffer();
+        final MemorySegment fluidEventsSeg = MemorySegment.ofBuffer(this.fluidEventsBuf);
+        final ByteBuffer fluidCountBuf = ByteBuffer.allocateDirect(Integer.BYTES).order(ByteOrder.nativeOrder());
+        final MemorySegment fluidCountSeg = MemorySegment.ofBuffer(this.fluidCountBuf);
 
         void ensureHaloBytes(final int needed) {
             if (this.haloBuf.capacity() < needed) {
@@ -403,6 +414,9 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                 ? MemorySegment.ofBuffer(wb.heightmapsDirectBuffer())
                 : null;
 
+            final int terrainFlags =
+                (surfProg.defaultFluidIsAir() ? CpuSimdCBackendEmitter.TERRAIN_U8_FLAG_DEFAULT_FLUID_IS_AIR : 0)
+                    | (compiled.hasAquifers() ? CpuSimdCBackendEmitter.TERRAIN_U8_FLAG_USE_AQUIFER : 0);
             final int beardCount = packBeardifierItems(task.beardifier(), scratch);
             final boolean terrainOk;
             if (beardCount > 0) {
@@ -410,7 +424,7 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                     ? NativeCpuWorldgenBridge.invokeVanillaTerrainU8ChunkBeard(
                         compiled.vanillaDimId(),
                         minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
-                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        terrainFlags,
                         voxelsSeg,
                         scratch.beardSeg,
                         beardCount,
@@ -419,7 +433,7 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                     )
                     : compiled.terrainU8Lib().tryInvokeTerrainU8ChunkBeard(
                         minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
-                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        terrainFlags,
                         voxelsSeg,
                         scratch.beardSeg,
                         beardCount
@@ -429,20 +443,51 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                     ? NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
                         compiled.vanillaDimId(),
                         minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
-                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        terrainFlags,
                         voxelsSeg,
                         compiled.terrainPAdj(),
                         compiled.terrainOrigins()
                     )
                     : compiled.terrainU8Lib().tryInvokeTerrainU8Chunk(
                         minX, minY, minZ, sectionCount, seaLevel, deepFluidY,
-                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        terrainFlags,
                         voxelsSeg
                     );
             }
             if (!terrainOk) {
                 this.fallbackChunks.increment();
                 return false;
+            }
+
+            int fluidEventCount = 0;
+            if (compiled.hasAquifers()) {
+                scratch.fluidCountBuf.putInt(0, 0);
+                final boolean aquiferOk = compiled.vanillaDimId() >= 0
+                    ? NativeCpuWorldgenBridge.invokeVanillaApplyAquiferChunk(
+                        compiled.vanillaDimId(),
+                        voxelsSeg,
+                        minX, minY, minZ,
+                        sectionCount, seaLevel, deepFluidY,
+                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        compiled.aqSeedLo(), compiled.aqSeedHi(),
+                        scratch.fluidEventsSeg, GpuCarverAquiferCompiler.MAX_CARVER_EVENTS,
+                        scratch.fluidCountSeg,
+                        compiled.aquiferPAdj(), compiled.aquiferOrigins()
+                    )
+                    : compiled.aquiferLib().tryInvokeApplyTerrainAquiferChunk(
+                        voxelsSeg,
+                        minX, minY, minZ,
+                        sectionCount, seaLevel, deepFluidY,
+                        surfProg.defaultFluidIsAir() ? 1 : 0,
+                        compiled.aqSeedLo(), compiled.aqSeedHi(),
+                        scratch.fluidEventsSeg, GpuCarverAquiferCompiler.MAX_CARVER_EVENTS,
+                        scratch.fluidCountSeg
+                    );
+                if (!aquiferOk) {
+                    this.fallbackChunks.increment();
+                    return false;
+                }
+                fluidEventCount = Math.min(scratch.fluidCountBuf.getInt(0), GpuCarverAquiferCompiler.MAX_CARVER_EVENTS);
             }
 
             scratch.chunkFlagBuf.put(0, (byte) 0);
@@ -489,6 +534,17 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
             final boolean chunkHasMotionDiff = CompactVanillaSurfaceWritebackApplier.applyToChunkReturningMotionDiff(
                 chunk, wb, 0, bottomSectionIndex, sectionCount, surfProg.blockPalette(), false
             );
+            if (fluidEventCount > 0) {
+                final net.minecraft.core.BlockPos.MutableBlockPos bp = new net.minecraft.core.BlockPos.MutableBlockPos();
+                for (int ei = 0; ei < fluidEventCount; ei++) {
+                    final int ev = scratch.fluidEventsInts.get(ei);
+                    final int lx = ev & 15;
+                    final int lz = (ev >>> 4) & 15;
+                    final int relY = (ev >>> 8) & 0x3FF;
+                    bp.set(minX + lx, minY + relY, minZ + lz);
+                    chunk.markPosForPostProcessing(bp);
+                }
+            }
             if (surfaceComplete) {
                 markSurfaceApplied(chunk);
                 if (!chunkHasMotionDiff) {
@@ -696,14 +752,28 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         return future.join().orElse(null);
     }
 
+    static String terrainSurfaceCacheKey(
+        final String dimId,
+        final long seed,
+        final NoiseGeneratorSettings settings,
+        final boolean flatBedrock,
+        final ParityMode mode
+    ) {
+        return dimId + ":" + seed
+            + ":" + System.identityHashCode(settings)
+            + ":" + settings.hashCode()
+            + ":" + flatBedrock
+            + ":" + mode.name() + ":cpu_terrain_surface_u8";
+    }
+
     private @Nullable CompiledTerrainSurface getOrScheduleTerrainSurface(
         final TerrainTask task,
         final String dimId,
         final ParityMode mode
     ) {
         final NoiseRouter router = task.noiseRouter();
-        final String key = dimId + ":" + task.level().getSeed()
-            + ":" + System.identityHashCode(router) + ":" + mode.name() + ":cpu_terrain_surface_u8";
+        final boolean flatBedrock = task.level().paperConfig().environment.generateFlatBedrock;
+        final String key = terrainSurfaceCacheKey(dimId, task.level().getSeed(), task.settings(), flatBedrock, mode);
         final CompletableFuture<Optional<CompiledTerrainSurface>> future =
             this.terrainSurfaceKernels.computeIfAbsent(key, ignored ->
                 CompletableFuture.supplyAsync(() -> {
@@ -715,8 +785,8 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                     final WorldGenerationContext wgCtx = new WorldGenerationContext(
                         task.generator(), task.chunk().getHeightAccessorForGeneration(), task.level()
                     );
-                    final boolean flatBedrock = task.level().paperConfig().environment.generateFlatBedrock;
                     final Set<net.minecraft.core.Holder<Biome>> possibleBiomes = task.generator().getBiomeSource().possibleBiomes();
+                    final boolean needsAquifers = task.settings().aquifers().isPresent();
 
                     final int vanillaDimId = resolveVanillaDimensionId(dimId);
                     if (vanillaDimId >= 0 && mode != ParityMode.FAST && NativeCpuWorldgenBridge.isAvailable()) {
@@ -726,7 +796,10 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                         final long expectedSurfaceHash = NativeCpuWorldgenBridge.vanillaStructuralHash(
                             vanillaDimId, NativeCpuWorldgenBridge.STAGE_SURFACE
                         );
-                        if (expectedTerrainHash != 0L && expectedSurfaceHash != 0L) {
+                        final long expectedAquiferHash = needsAquifers
+                            ? NativeCpuWorldgenBridge.vanillaStructuralHash(vanillaDimId, NativeCpuWorldgenBridge.STAGE_AQUIFER)
+                            : 0L;
+                        if (expectedTerrainHash != 0L && expectedSurfaceHash != 0L && (!needsAquifers || expectedAquiferHash != 0L)) {
                             final String prefix = vanillaPrefix(vanillaDimId);
                             final CpuSimdCBackendEmitter.DynamicSeedConfig dynCfg =
                                 new CpuSimdCBackendEmitter.DynamicSeedConfig(true, prefix);
@@ -755,33 +828,57 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                                 final long actualSurfaceHash = dynSurfProg == null
                                     ? 0L
                                     : NativeCpuWorldgenBridge.structuralHash64(dynSurfProg.c11Source());
+                                final GpuCarverAquiferCompiler.CompiledCpuAquiferProgram dynAqProg =
+                                    (needsAquifers && actualTerrainHash == expectedTerrainHash && actualSurfaceHash == expectedSurfaceHash)
+                                        ? GpuCarverAquiferCompiler.compileForCpu(
+                                            task.settings(), task.randomState(), this.cEmitter, emitOpts,
+                                            "gl_cpu_aq_" + sanitizeDim(dimId), dynCfg
+                                        )
+                                        : null;
+                                final long actualAquiferHash = dynAqProg == null
+                                    ? 0L
+                                    : NativeCpuWorldgenBridge.structuralHash64(dynAqProg.c11Source());
+                                final boolean aquiferMatches = !needsAquifers
+                                    || (dynAqProg != null && dynAqProg.seedTables() != null && actualAquiferHash == expectedAquiferHash);
                                 if (actualTerrainHash == expectedTerrainHash && actualSurfaceHash == expectedSurfaceHash
-                                    && dynSurfProg != null && dynSurfProg.seedTables() != null) {
+                                    && aquiferMatches && dynSurfProg != null && dynSurfProg.seedTables() != null) {
                                     final Arena seedArena = Arena.ofAuto();
                                     final MemorySegment terrainPAdj = copyIntArrayOffHeap(seedArena, terrainSeeds.perlinPAdj());
                                     final MemorySegment terrainOrig = copyDoubleArrayOffHeap(seedArena, terrainSeeds.perlinOrigins());
                                     final MemorySegment surfPAdj = copyIntArrayOffHeap(seedArena, dynSurfProg.seedTables().perlinPAdj());
                                     final MemorySegment surfOrig = copyDoubleArrayOffHeap(seedArena, dynSurfProg.seedTables().perlinOrigins());
+                                    final MemorySegment aqPAdj = needsAquifers
+                                        ? copyIntArrayOffHeap(seedArena, dynAqProg.seedTables().perlinPAdj())
+                                        : null;
+                                    final MemorySegment aqOrig = needsAquifers
+                                        ? copyDoubleArrayOffHeap(seedArena, dynAqProg.seedTables().perlinOrigins())
+                                        : null;
                                     final MemorySegment clayBands = copyByteArrayOffHeap(seedArena, dynSurfProg.clayBands192());
                                     final MemorySegment rngSeeds = copyLongArrayOffHeap(seedArena, dynSurfProg.rngSeeds());
                                     LOGGER.info(
-                                        "[GoldLeaf-NativeCPU] Activated precompiled Vanilla terrain+surface bundle for '{}' in {} ms (zero compiler, blocks={}, biomes={})",
+                                        "[GoldLeaf-NativeCPU] Activated precompiled Vanilla terrain+surface{} bundle for '{}' in {} ms (zero compiler, blocks={}, biomes={})",
+                                        needsAquifers ? "+aquifer" : "",
                                         dimId, (System.nanoTime() - t0) / 1_000_000L,
                                         dynSurfProg.blockPalette().length, dynSurfProg.biomeKeyToId().size()
                                     );
                                     return Optional.of(new CompiledTerrainSurface(
-                                        vanillaDimId, null, null, seedArena,
-                                        terrainPAdj, terrainOrig, surfPAdj, surfOrig, clayBands, rngSeeds,
+                                        vanillaDimId, null, null, null, seedArena,
+                                        terrainPAdj, terrainOrig, surfPAdj, surfOrig, aqPAdj, aqOrig, clayBands, rngSeeds,
+                                        needsAquifers,
+                                        needsAquifers ? dynAqProg.aqSeedLo() : 0L,
+                                        needsAquifers ? dynAqProg.aqSeedHi() : 0L,
                                         flatBedrock, dynSurfProg
                                     ));
                                 }
                                 LOGGER.info(
-                                    "[GoldLeaf-NativeCPU S-004] Structural hash mismatch for '{}' terrain/surface (datapack override detected; terrain=0x{} vs expected=0x{}, surface=0x{} vs expected=0x{}); precompiled Vanilla bundle skipped.",
+                                    "[GoldLeaf-NativeCPU S-004] Structural hash mismatch for '{}' terrain/surface/aquifer (datapack override detected; terrain=0x{} vs expected=0x{}, surface=0x{} vs expected=0x{}, aquifer=0x{} vs expected=0x{}); precompiled Vanilla bundle skipped.",
                                     dimId,
                                     Long.toHexString(actualTerrainHash),
                                     Long.toHexString(expectedTerrainHash),
                                     Long.toHexString(actualSurfaceHash),
-                                    Long.toHexString(expectedSurfaceHash)
+                                    Long.toHexString(expectedSurfaceHash),
+                                    Long.toHexString(actualAquiferHash),
+                                    Long.toHexString(expectedAquiferHash)
                                 );
                             }
                         }
@@ -834,13 +931,46 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
                     if (surfaceLib.isEmpty()) {
                         return Optional.<CompiledTerrainSurface>empty();
                     }
+
+                    NativeCpuAotCompiler.LoadedAotLibrary aquiferLib = null;
+                    long aqSeedLo = 0L;
+                    long aqSeedHi = 0L;
+                    if (needsAquifers) {
+                        final GpuCarverAquiferCompiler.CompiledCpuAquiferProgram aqProg =
+                            GpuCarverAquiferCompiler.compileForCpu(
+                                task.settings(),
+                                task.randomState(),
+                                this.cEmitter,
+                                emitOpts,
+                                "gl_cpu_aq_" + sanitizeDim(dimId)
+                            );
+                        if (aqProg == null) {
+                            LOGGER.warn("[GoldLeaf-NativeCPU S-004] Aquifer C11 lowering unsupported for '{}'; failing closed to Java CPU", dimId);
+                            return Optional.<CompiledTerrainSurface>empty();
+                        }
+                        final Optional<NativeCpuAotCompiler.LoadedAotLibrary> compiledAq =
+                            this.aotCompiler.compileSourceSync(
+                                aqProg.c11Source(),
+                                aqProg.entrySymbol(),
+                                aqProg.entrySymbol()
+                            );
+                        if (compiledAq.isEmpty()) {
+                            return Optional.<CompiledTerrainSurface>empty();
+                        }
+                        aquiferLib = compiledAq.get();
+                        aqSeedLo = aqProg.aqSeedLo();
+                        aqSeedHi = aqProg.aqSeedHi();
+                    }
+
                     LOGGER.info(
-                        "[GoldLeaf-NativeCPU] Ready native C11/AVX2 terrain+surface kernels for '{}' in {} ms (blocks={}, biomes={})",
+                        "[GoldLeaf-NativeCPU] Ready native C11/AVX2 terrain+surface{} kernels for '{}' in {} ms (blocks={}, biomes={})",
+                        needsAquifers ? "+aquifer" : "",
                         dimId, (System.nanoTime() - t0) / 1_000_000L, surfProg.blockPalette().length, surfProg.biomeKeyToId().size()
                     );
                     return Optional.of(new CompiledTerrainSurface(
-                        -1, terrainLib.get(), surfaceLib.get(), null,
-                        null, null, null, null, null, null,
+                        -1, terrainLib.get(), surfaceLib.get(), aquiferLib, null,
+                        null, null, null, null, null, null, null, null,
+                        needsAquifers, aqSeedLo, aqSeedHi,
                         flatBedrock, surfProg
                     ));
                 }, this.lowerExecutor).exceptionally(ex -> {

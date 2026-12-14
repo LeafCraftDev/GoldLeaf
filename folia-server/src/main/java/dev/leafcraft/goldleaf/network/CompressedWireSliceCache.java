@@ -7,6 +7,7 @@ import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.util.ReferenceCountUtil;
 import java.io.ByteArrayOutputStream;
+import java.lang.foreign.MemorySegment;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,21 +55,49 @@ public final class CompressedWireSliceCache implements AutoCloseable {
 
     private static final class CacheEntry {
         final SliceKey key;
-        final byte[] encodedSections;
+        volatile byte @Nullable [] encodedSections;
+        final @Nullable ByteBuf uncompressedDirect;
         final @Nullable ByteBuf compressedZlib;
         final long accountedBytes;
         final AtomicBoolean released = new AtomicBoolean(false);
 
         CacheEntry(
             final SliceKey key,
-            final byte[] encodedSections,
+            final byte @Nullable [] encodedSections,
+            final @Nullable ByteBuf uncompressedDirect,
             final @Nullable ByteBuf compressedZlib
         ) {
             this.key = key;
             this.encodedSections = encodedSections;
+            this.uncompressedDirect = uncompressedDirect;
             this.compressedZlib = compressedZlib;
+            final long rawBytes = encodedSections != null
+                ? encodedSections.length
+                : (uncompressedDirect != null ? uncompressedDirect.readableBytes() : 0L);
             final long compBytes = compressedZlib != null ? compressedZlib.readableBytes() : 0L;
-            this.accountedBytes = (long) encodedSections.length + compBytes;
+            this.accountedBytes = rawBytes + compBytes;
+        }
+
+        synchronized byte @Nullable [] materializeEncodedSections() {
+            byte[] cached = this.encodedSections;
+            if (cached != null) {
+                return cached;
+            }
+            if (this.released.get() || this.uncompressedDirect == null || this.uncompressedDirect.refCnt() <= 0) {
+                return null;
+            }
+            final int len = this.uncompressedDirect.readableBytes();
+            cached = new byte[len];
+            this.uncompressedDirect.getBytes(this.uncompressedDirect.readerIndex(), cached);
+            this.encodedSections = cached;
+            return cached;
+        }
+
+        synchronized @Nullable ByteBuf retainUncompressedSlice() {
+            if (this.released.get() || this.uncompressedDirect == null || this.uncompressedDirect.refCnt() <= 0) {
+                return null;
+            }
+            return this.uncompressedDirect.retainedSlice();
         }
 
         synchronized @Nullable ByteBuf retainCompressedSlice() {
@@ -81,6 +110,9 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         synchronized boolean releaseOnce() {
             if (!this.released.compareAndSet(false, true)) {
                 return false;
+            }
+            if (this.uncompressedDirect != null) {
+                ReferenceCountUtil.safeRelease(this.uncompressedDirect);
             }
             if (this.compressedZlib != null) {
                 ReferenceCountUtil.safeRelease(this.compressedZlib);
@@ -171,8 +203,34 @@ public final class CompressedWireSliceCache implements AutoCloseable {
             this.misses.incrementAndGet();
             return null;
         }
+        final byte[] bytes = entry.materializeEncodedSections();
+        if (bytes == null) {
+            this.misses.incrementAndGet();
+            return null;
+        }
         this.hits.incrementAndGet();
-        return entry.encodedSections;
+        return bytes;
+    }
+
+    /**
+     * Acquires a retained read-only slice of the pooled direct uncompressed section wire
+     * {@link ByteBuf} for {@code key} ({@code goldleaf-ADR-045} ZCR-06). Callers MUST release
+     * the returned {@link ByteBuf} in {@code finally} ({@code S-002}).
+     */
+    public @Nullable ByteBuf acquireUncompressedSlice(final SliceKey key) {
+        Objects.requireNonNull(key, "key");
+        final CacheEntry entry = this.entries.get(key);
+        if (entry == null || entry.uncompressedDirect == null) {
+            this.misses.incrementAndGet();
+            return null;
+        }
+        final ByteBuf retained = entry.retainUncompressedSlice();
+        if (retained == null) {
+            this.misses.incrementAndGet();
+            return null;
+        }
+        this.hits.incrementAndGet();
+        return retained;
     }
 
     /**
@@ -227,7 +285,7 @@ public final class CompressedWireSliceCache implements AutoCloseable {
             }
         }
 
-        final CacheEntry candidate = new CacheEntry(key, encodedSections, compressedBuf);
+        final CacheEntry candidate = new CacheEntry(key, encodedSections, null, compressedBuf);
         final CacheEntry existing = this.entries.putIfAbsent(key, candidate);
         if (existing != null) {
             this.releaseEntry(candidate, false);
@@ -238,6 +296,69 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         this.evictionOrder.addLast(key);
 
         // Supersede any stale epoch entry for the same (worldId, chunkX, chunkZ) coordinate.
+        final CoordKey coord = key.coord();
+        final SliceKey prevKey = this.latestByCoord.put(coord, key);
+        if (prevKey != null && !prevKey.equals(key)) {
+            final CacheEntry stale = this.entries.remove(prevKey);
+            if (stale != null) {
+                this.releaseEntry(stale, true);
+                this.invalidations.incrementAndGet();
+            }
+        }
+
+        this.enforceBounds();
+    }
+
+    /**
+     * Stores a direct off-heap encoded chunk section {@link ByteBuf} (retaining a slice for cache
+     * ownership) and optionally pre-compresses its shared zlib slice direct-to-direct via
+     * {@link GoldLeafNativeBridge#deflateCompressDirect} with zero intermediate heap copies
+     * ({@code goldleaf-ADR-045} ZCR-06, {@code S-002}, {@code S-004}).
+     */
+    public void putEncodedSectionsDirect(
+        final SliceKey key,
+        final ByteBuf encodedDirect,
+        final boolean compressSlice
+    ) {
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(encodedDirect, "encodedDirect");
+        final int rawLen = encodedDirect.readableBytes();
+        final long byteBudget = this.maxBytes();
+        if (rawLen > byteBudget) {
+            return;
+        }
+        if (this.entries.containsKey(key)) {
+            return;
+        }
+
+        final ByteBuf ownedRaw = encodedDirect.retainedSlice();
+        this.ownedBufAcquires.incrementAndGet();
+        ByteBuf compressedBuf = null;
+        try {
+            if (compressSlice) {
+                compressedBuf = this.compressZlibDirect(ownedRaw, this.deflateLevel(), this.nativeDeflateEnabled());
+                this.ownedBufAcquires.incrementAndGet();
+            }
+        } catch (final Throwable err) {
+            ReferenceCountUtil.safeRelease(ownedRaw);
+            this.ownedBufReleases.incrementAndGet();
+            if (compressedBuf != null) {
+                ReferenceCountUtil.safeRelease(compressedBuf);
+                this.ownedBufReleases.incrementAndGet();
+            }
+            throw err;
+        }
+
+        final CacheEntry candidate = new CacheEntry(key, null, ownedRaw, compressedBuf);
+        final CacheEntry existing = this.entries.putIfAbsent(key, candidate);
+        if (existing != null) {
+            this.releaseEntry(candidate, false);
+            return;
+        }
+
+        this.liveBytes.addAndGet(candidate.accountedBytes);
+        this.evictionOrder.addLast(key);
+
         final CoordKey coord = key.coord();
         final SliceKey prevKey = this.latestByCoord.put(coord, key);
         if (prevKey != null && !prevKey.equals(key)) {
@@ -347,6 +468,125 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         return decompressZlibJdk(compressed, expectedUncompressedLen);
     }
 
+    /**
+     * Zero-copy direct-to-direct RFC 1950 zlib compression from a direct Netty {@link ByteBuf}
+     * into an exact-sized pooled direct {@link ByteBuf} via {@code libdeflate} FFM, falling back
+     * cleanly to JDK {@link Deflater} if unavailable or if {@code srcDirect} has no native memory
+     * address ({@code goldleaf-ADR-045} ZCR-06, {@code S-002}, {@code S-004}).
+     * Callers own the returned {@link ByteBuf} and MUST release it ({@code S-002}).
+     */
+    public ByteBuf compressZlibDirect(final ByteBuf srcDirect, final int level, final boolean allowNative) {
+        Objects.requireNonNull(srcDirect, "srcDirect");
+        final int clampedLevel = Math.max(1, Math.min(12, level));
+        final int srcLen = srcDirect.readableBytes();
+        if (allowNative && srcDirect.hasMemoryAddress() && GoldLeafNativeBridge.isDeflateAvailable()) {
+            final int bound = GoldLeafNativeBridge.deflateCompressBound(srcLen, clampedLevel);
+            if (bound > 0) {
+                final ByteBuf dst = this.allocator.directBuffer(bound);
+                boolean transferred = false;
+                try {
+                    if (dst.hasMemoryAddress()) {
+                        final MemorySegment srcSeg = srcLen > 0
+                            ? MemorySegment.ofAddress(srcDirect.memoryAddress() + srcDirect.readerIndex()).reinterpret(srcLen)
+                            : MemorySegment.NULL;
+                        final MemorySegment dstSeg = MemorySegment.ofAddress(dst.memoryAddress()).reinterpret(bound);
+                        final int written = GoldLeafNativeBridge.deflateCompressDirect(
+                            srcSeg, srcLen, dstSeg, bound, clampedLevel
+                        );
+                        if (written >= 0) {
+                            this.nativeDeflateCalls.incrementAndGet();
+                            dst.writerIndex(written);
+                            transferred = true;
+                            return dst;
+                        }
+                        if (this.warnedNativeFallback.compareAndSet(false, true)) {
+                            LOGGER.warn(
+                                "[GoldLeaf-WireSlice S-004] Native direct libdeflate compression returned {}; falling back to JDK Deflater",
+                                written
+                            );
+                        }
+                    }
+                } finally {
+                    if (!transferred) {
+                        ReferenceCountUtil.safeRelease(dst);
+                    }
+                }
+            }
+        }
+        final byte[] raw = new byte[srcLen];
+        srcDirect.getBytes(srcDirect.readerIndex(), raw);
+        final byte[] compressed = this.compressZlib(raw, clampedLevel, allowNative);
+        final ByteBuf dst = this.allocator.directBuffer(compressed.length);
+        try {
+            dst.writeBytes(compressed);
+            return dst;
+        } catch (final Throwable t) {
+            ReferenceCountUtil.safeRelease(dst);
+            throw t;
+        }
+    }
+
+    /**
+     * Zero-copy direct-to-direct RFC 1950 zlib decompression from a direct Netty {@link ByteBuf}
+     * into an exact-sized pooled direct {@link ByteBuf} via {@code libdeflate} FFM, falling back
+     * cleanly to JDK {@link Inflater} ({@code goldleaf-ADR-045} ZCR-06, {@code S-002},
+     * {@code S-004}). Callers own the returned {@link ByteBuf} and MUST release it ({@code S-002}).
+     */
+    public ByteBuf decompressZlibDirect(
+        final ByteBuf compressedDirect,
+        final int expectedUncompressedLen,
+        final boolean allowNative
+    ) throws DataFormatException {
+        Objects.requireNonNull(compressedDirect, "compressedDirect");
+        if (expectedUncompressedLen < 0) {
+            throw new IllegalArgumentException("expectedUncompressedLen must be >= 0");
+        }
+        final int srcLen = compressedDirect.readableBytes();
+        if (allowNative && compressedDirect.hasMemoryAddress() && GoldLeafNativeBridge.isDeflateAvailable()) {
+            final ByteBuf dst = this.allocator.directBuffer(Math.max(1, expectedUncompressedLen));
+            boolean transferred = false;
+            try {
+                if (dst.hasMemoryAddress()) {
+                    final MemorySegment srcSeg = srcLen > 0
+                        ? MemorySegment.ofAddress(compressedDirect.memoryAddress() + compressedDirect.readerIndex()).reinterpret(srcLen)
+                        : MemorySegment.NULL;
+                    final MemorySegment dstSeg = expectedUncompressedLen > 0
+                        ? MemorySegment.ofAddress(dst.memoryAddress()).reinterpret(expectedUncompressedLen)
+                        : MemorySegment.NULL;
+                    final int rc = GoldLeafNativeBridge.deflateDecompressDirect(
+                        srcSeg, srcLen, dstSeg, expectedUncompressedLen
+                    );
+                    if (rc >= 0) {
+                        dst.writerIndex(rc);
+                        transferred = true;
+                        return dst;
+                    }
+                    if (rc == GoldLeafNativeBridge.GL_ERR_CORRUPT) {
+                        throw new DataFormatException("Native direct libdeflate rejected corrupt zlib stream");
+                    }
+                    if (rc == GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL) {
+                        throw new DataFormatException("Decompressed payload exceeded expected length " + expectedUncompressedLen);
+                    }
+                }
+            } finally {
+                if (!transferred) {
+                    ReferenceCountUtil.safeRelease(dst);
+                }
+            }
+        }
+        final byte[] comp = new byte[srcLen];
+        compressedDirect.getBytes(compressedDirect.readerIndex(), comp);
+        final byte[] raw = this.decompressZlib(comp, expectedUncompressedLen, allowNative);
+        final ByteBuf dst = this.allocator.directBuffer(raw.length);
+        try {
+            dst.writeBytes(raw);
+            return dst;
+        } catch (final Throwable t) {
+            ReferenceCountUtil.safeRelease(dst);
+            throw t;
+        }
+    }
+
     public static byte[] compressZlibJdk(final byte[] raw, final int level) {
         try (Deflater deflater = new Deflater(Math.max(1, Math.min(9, level)))) {
             deflater.setInput(raw);
@@ -406,6 +646,9 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         }
         if (decrementLiveBytes) {
             this.liveBytes.addAndGet(-entry.accountedBytes);
+        }
+        if (entry.uncompressedDirect != null) {
+            this.ownedBufReleases.incrementAndGet();
         }
         if (entry.compressedZlib != null) {
             this.ownedBufReleases.incrementAndGet();

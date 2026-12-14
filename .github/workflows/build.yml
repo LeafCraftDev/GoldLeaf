@@ -62,6 +62,9 @@ jobs:
       - name: Patch-Hunk Static Audit
         run: ./gradlew patchStaticAudit --stacktrace
 
+      - name: ADR-to-Requirement Invariant & Regression-Lock Gate
+        run: ./gradlew verifyInvariantGate -PverifyTestResults=true -PrequireReceipt=true --stacktrace
+
       - name: Upload Patch Audit SARIF
         if: always() && hashFiles('build/reports/goldleaf-patch-audit/patch-audit.sarif') != ''
         uses: github/codeql-action/upload-sarif@v4

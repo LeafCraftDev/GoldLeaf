@@ -1,17 +1,36 @@
 package dev.leafcraft.goldleaf.network;
 
+import ca.spottedleaf.moonrise.common.list.ReferenceList;
+import ca.spottedleaf.moonrise.common.misc.NearbyPlayers;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
-import io.netty.channel.ChannelHandler;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPipeline;
+import io.netty.channel.EventLoop;
+import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 import java.util.Collection;
-import java.util.Map;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.zip.Deflater;
+import net.minecraft.network.CompressionEncoder;
+import net.minecraft.network.Connection;
+import net.minecraft.network.HandlerNames;
+import net.minecraft.network.ProtocolInfo;
+import net.minecraft.network.VarInt;
+import net.minecraft.network.Varint21LengthFieldPrepender;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
@@ -20,6 +39,8 @@ import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
+import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerPlayerConnection;
 import net.minecraft.world.entity.Entity;
 import org.jspecify.annotations.Nullable;
@@ -28,22 +49,751 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Layer 2 shared-buffer broadcast implementation for {@link BroadcastPacketEncoder}
- * ({@code goldleaf-ADR-009} §1.2, §2.2, §3.2).
+ * ({@code goldleaf-ADR-009} §1.2, §2.2, §3.2; {@code goldleaf-ADR-039}).
  *
  * <p>Guarantees:
  * <ul>
  *   <li><strong>Mixed-interceptor safety ({@code S-004}):</strong> Any viewer flagged by
- *       {@link ConnectionInterceptorGuard} bypasses the shared {@link ByteBuf} and receives the
+ *       {@link ConnectionInterceptorGuard} bypasses the shared buffer and receives the
  *       packet via per-player fallback so rewritten payloads never leak across connections.</li>
- *   <li><strong>Zero {@link ByteBuf} leaks ({@code S-002}):</strong> The shared buffer is encoded
- *       once, each eligible viewer receives a {@code retainedSlice()}, and the owning reference is
- *       always released via {@link ReferenceCountUtil#safeRelease(Object)} in {@code finally}.</li>
+ *   <li><strong>Bit-exact wire pre-framing &amp; encryption parity ({@code S-001}):</strong>
+ *       Eligible packets are serialized and wire-framed once per tick into a shared read-only
+ *       byte slab and coalesced per Netty EventLoop via {@link EventLoopBroadcastWave},
+ *       allocating one unshared ({@code refCnt == 1}) direct buffer per viewer so in-place
+ *       {@code CipherEncoder} encryption never aliases shared memory.</li>
+ *   <li><strong>Zero {@link ByteBuf} leaks ({@code S-002}):</strong> All {@link ByteBuf}
+ *       allocations are strictly balanced on normal, inactive-channel, exception, and
+ *       EventLoop-shutdown paths.</li>
  * </ul>
  * </p>
+ *
+ * @governedBy goldleaf-ADR-009, goldleaf-ADR-039
+ * @trace S-001, S-002, S-004
  */
 public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncoder {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SharedBroadcastPacketEncoder.class);
+    private static final AttributeKey<ChannelBroadcastState> BROADCAST_STATE_KEY =
+        AttributeKey.valueOf("goldleaf.sharedBroadcastState");
+    private static final AtomicLong NEXT_BATCH_EPOCH = new AtomicLong();
+    private static final AtomicLong GLOBAL_STATE_CHANGE_EPOCH = new AtomicLong(1L);
+    private static final AtomicLong TOTAL_FRAMED_SLAB_BYTES = new AtomicLong();
+    private static final AtomicLong TOTAL_LOD_DROPPED_DELIVERIES = new AtomicLong();
+    private static final ThreadLocal<TrackerBatchState> TRACKER_BATCH =
+        ThreadLocal.withInitial(TrackerBatchState::new);
+    private static final @Nullable Class<?> NETTY_ABSTRACT_CTX_CLASS;
+    private static final @Nullable VarHandle NETTY_CTX_NEXT_VH;
+
+    static {
+        Class<?> ctxCls = null;
+        VarHandle nextVh = null;
+        try {
+            ctxCls = Class.forName("io.netty.channel.AbstractChannelHandlerContext");
+            final MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(ctxCls, MethodHandles.lookup());
+            nextVh = lookup.findVarHandle(ctxCls, "next", ctxCls);
+        } catch (final Throwable t) {
+            LOGGER.debug("Zero-alloc Netty pipeline walker unavailable; falling back to pipeline.names()", t);
+            ctxCls = null;
+            nextVh = null;
+        }
+        NETTY_ABSTRACT_CTX_CLASS = ctxCls;
+        NETTY_CTX_NEXT_VH = nextVh;
+    }
+
+    public static long totalFramedSlabBytes() {
+        return TOTAL_FRAMED_SLAB_BYTES.get();
+    }
+
+    public static long totalLodDroppedDeliveries() {
+        return TOTAL_LOD_DROPPED_DELIVERIES.get();
+    }
+
+    public static void setActiveTickLodContext(final @Nullable BroadcastLodController lod, final long gameTime) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        batch.activeLod = lod;
+        batch.activeGameTime = gameTime;
+    }
+
+    static final int INELIGIBLE_COMPRESSION_THRESHOLD = -2;
+    static final int UNCOMPRESSED_THRESHOLD = -1;
+    static final int MAX_UNCOMPRESSED_PACKET_BYTES = 8_388_608;
+    static final int MAX_VARINT21_BYTES = Varint21LengthFieldPrepender.MAX_VARINT21_BYTES;
+    private static final int INITIAL_SLAB_CAPACITY = 16_384;
+    private static final int MAX_RETAINED_SLAB_CAPACITY = 1_048_576;
+    private static final int INITIAL_SCRATCH_CAPACITY = 4_096;
+    private static final int MAX_RETAINED_SCRATCH_CAPACITY = 65_536;
+    private static final int MAX_RETAINED_DELIVERY_IDS = 262_144;
+
+    /**
+     * Per-channel cached Netty pipeline context, pre-framing eligibility, and wave slot stored
+     * directly on {@link Connection#goldleaf$broadcastState} (with {@link Channel#attr} fallback
+     * for raw-channel callers; automatically GC'd on disconnect, {@code S-002}).
+     */
+    static final class ChannelBroadcastState {
+        @Nullable ChannelHandlerContext encoderCtx;
+        @Nullable ChannelHandlerContext prependerCtx;
+        @Nullable ChannelHandlerContext compressCtx;
+        @Nullable CompressionEncoder compressEncoder;
+        boolean hasInterceptor;
+        boolean canPreFrame;
+        boolean encrypted;
+        boolean activeInEpoch;
+        int compressionThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int pipelineEpoch = Integer.MIN_VALUE;
+        int pipelineHandlerCount = -1;
+        long pipelineIdentityXor;
+        long pipelineIdentitySum;
+        long checkedEpoch = Long.MIN_VALUE;
+        long lastFlushedBatchEpoch;
+        long waveEpoch;
+        int localViewerId;
+        int eventLoopSlot;
+
+        @Nullable ChannelHandlerContext encoderCtx() {
+            return this.encoderCtx;
+        }
+
+        @Nullable ChannelHandlerContext prependerCtx() {
+            return this.prependerCtx;
+        }
+
+        boolean hasInterceptor() {
+            return this.hasInterceptor;
+        }
+
+        boolean canPreFrame() {
+            return this.canPreFrame;
+        }
+
+        boolean encrypted() {
+            return this.encrypted;
+        }
+
+        int compressionThreshold() {
+            return this.compressionThreshold;
+        }
+    }
+
+    /**
+     * Dense resolved viewer snapshot cached on {@link ChunkMap.VersionedSeenBySet#goldleaf$broadcastCache}
+     * for partial-crowd (non-verified) entities, eliminating hash-set iterator allocation and 4-hop
+     * {@code viewer -> player -> listener -> connection -> channel} pointer chases across ticks.
+     * Cleared immediately by {@link ChunkMap.VersionedSeenBySet} on any mutation ({@code S-002}).
+     */
+    private static final class SeenByBroadcastCache {
+        final int seenByEpoch;
+        final int count;
+        final ServerPlayerConnection[] viewers;
+        final @Nullable ServerPlayer[] players;
+        final @Nullable Connection[] connections;
+        final @Nullable Channel[] channels;
+        final @Nullable Channel[] eligibleChannels;
+        final @Nullable ChannelBroadcastState[] eligibleStates;
+        long resolvedBatchEpoch = Long.MIN_VALUE;
+        long resolvedGlobalEpoch = Long.MIN_VALUE;
+        int eligibleCount;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount;
+
+        SeenByBroadcastCache(
+            final int seenByEpoch,
+            final int count,
+            final ServerPlayerConnection[] viewers,
+            final @Nullable ServerPlayer[] players,
+            final @Nullable Connection[] connections,
+            final @Nullable Channel[] channels
+        ) {
+            this.seenByEpoch = seenByEpoch;
+            this.count = count;
+            this.viewers = viewers;
+            this.players = players;
+            this.connections = connections;
+            this.channels = channels;
+            this.eligibleChannels = new Channel[count];
+            this.eligibleStates = new ChannelBroadcastState[count];
+        }
+
+        void ensureStatesResolved(final long currentEpoch, final long refreshedPlayersEpoch) {
+            if (currentEpoch != Long.MIN_VALUE && this.resolvedBatchEpoch == currentEpoch) {
+                return;
+            }
+            final long globalEpoch = GLOBAL_STATE_CHANGE_EPOCH.get();
+            if (currentEpoch != Long.MIN_VALUE
+                && refreshedPlayersEpoch == currentEpoch
+                && this.resolvedGlobalEpoch == globalEpoch) {
+                this.resolvedBatchEpoch = currentEpoch;
+                return;
+            }
+            this.resolvedBatchEpoch = currentEpoch;
+            int elig = 0;
+            int primThresh = INELIGIBLE_COMPRESSION_THRESHOLD;
+            int preFrame = 0;
+            for (int i = 0; i < this.count; i++) {
+                Channel ch = null;
+                ChannelBroadcastState st = null;
+                final Connection conn = this.connections[i];
+                final Channel candidate = this.channels[i];
+                if (conn != null && candidate != null) {
+                    try {
+                        final ChannelBroadcastState resolved = resolveConnectionState(conn, candidate, currentEpoch);
+                        if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
+                            ch = candidate;
+                            st = resolved;
+                            elig++;
+                            if (resolved.canPreFrame && resolved.prependerCtx != null) {
+                                if (primThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    primThresh = resolved.compressionThreshold;
+                                }
+                                if (resolved.compressionThreshold == primThresh) {
+                                    preFrame++;
+                                }
+                            }
+                        }
+                    } catch (final Throwable t) {
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
+                        LOGGER.warn("Falling back to per-player packet send after channel inspection error", t);
+                    }
+                }
+                this.eligibleChannels[i] = ch;
+                this.eligibleStates[i] = st;
+            }
+            this.eligibleCount = elig;
+            this.primaryThreshold = primThresh;
+            this.preFrameCount = preFrame;
+            this.resolvedGlobalEpoch = GLOBAL_STATE_CHANGE_EPOCH.get();
+        }
+    }
+
+    /**
+     * Tick-scoped resolved proxy fan-out group per verified chunk so {@link #tryBroadcastChunkProxyFanOut}
+     * resolves viewer connection states and capabilities once per chunk per tick instead of once per
+     * entity packet. Cleared unconditionally in {@link TrackerBatchState#clearGroups()} ({@code S-002}).
+     */
+    private static final class ChunkProxyFanOutGroup {
+        final boolean eligible;
+        final java.util.UUID @Nullable [] capableUuids;
+        final int capableCount;
+        final @Nullable ServerPlayerConnection carrier;
+        final int minMaxWaveBytes;
+        final @Nullable ServerPlayer @Nullable [] fallbackPlayers;
+        final @Nullable ServerPlayerConnection @Nullable [] fallbackConns;
+        final int fallbackCount;
+
+        static final ChunkProxyFanOutGroup INELIGIBLE =
+            new ChunkProxyFanOutGroup(false, null, 0, null, 0, null, null, 0);
+
+        ChunkProxyFanOutGroup(
+            final boolean eligible,
+            final java.util.UUID @Nullable [] capableUuids,
+            final int capableCount,
+            final @Nullable ServerPlayerConnection carrier,
+            final int minMaxWaveBytes,
+            final @Nullable ServerPlayer @Nullable [] fallbackPlayers,
+            final @Nullable ServerPlayerConnection @Nullable [] fallbackConns,
+            final int fallbackCount
+        ) {
+            this.eligible = eligible;
+            this.capableUuids = capableUuids;
+            this.capableCount = capableCount;
+            this.carrier = carrier;
+            this.minMaxWaveBytes = minMaxWaveBytes;
+            this.fallbackPlayers = fallbackPlayers;
+            this.fallbackConns = fallbackConns;
+            this.fallbackCount = fallbackCount;
+        }
+    }
+
+    /**
+     * Tick-scoped deduplicated viewer group for verified full-chunk crowds ({@code O(1)} per-EventLoop
+     * dispatch on the region tick thread). All references are cleared in {@link #endTrackerTickBatch()}
+     * {@code finally} ({@code S-002}).
+     */
+    static final class WaveViewerGroup {
+        int totalEligibleCount;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int bucketCount;
+        int[] eventLoopSlots = EventLoopBroadcastWave.EMPTY_INTS;
+        int[] bucketGroupIds = EventLoopBroadcastWave.EMPTY_INTS;
+        int[][] sortedMembers = EventLoopBroadcastWave.EMPTY_INT_MATRIX;
+        long[][] memberBitsets = new long[0][];
+        long fingerprintXor;
+        long fingerprintSum;
+        int fallbackCount;
+        @Nullable ServerPlayerConnection @Nullable [] fallbackViewers;
+        @Nullable Channel @Nullable [] fallbackChannels;
+        @Nullable ChannelBroadcastState @Nullable [] fallbackStates;
+        boolean hasViewerBounds;
+        double minViewerX;
+        double maxViewerX;
+        double minViewerZ;
+        double maxViewerZ;
+
+        boolean isWithinHorizontalRadiusSq(final double ex, final double ez, final double radiusSq) {
+            if (!this.hasViewerBounds) {
+                return false;
+            }
+            final double dxMin = Math.abs(ex - this.minViewerX);
+            final double dxMax = Math.abs(this.maxViewerX - ex);
+            final double maxDx = dxMin >= dxMax ? dxMin : dxMax;
+            final double dzMin = Math.abs(ez - this.minViewerZ);
+            final double dzMax = Math.abs(this.maxViewerZ - ez);
+            final double maxDz = dzMin >= dzMax ? dzMin : dzMax;
+            return (maxDx * maxDx + maxDz * maxDz) <= radiusSq;
+        }
+
+        boolean containsMember(final int eventLoopSlot, final int localViewerId) {
+            if (localViewerId < 0) {
+                return false;
+            }
+            for (int s = 0; s < this.bucketCount; s++) {
+                if (this.eventLoopSlots[s] == eventLoopSlot) {
+                    final long[] bits = this.memberBitsets[s];
+                    final int word = localViewerId >>> 6;
+                    return word < bits.length && (bits[word] & (1L << localViewerId)) != 0L;
+                }
+            }
+            return false;
+        }
+
+        boolean matchesPureGroup(
+            final int totalEligible,
+            final int threshold,
+            final int bCount,
+            final long xorFp,
+            final long sumFp,
+            final int[] slots,
+            final int[][] members
+        ) {
+            if (this.fallbackCount != 0
+                || this.totalEligibleCount != totalEligible
+                || this.primaryThreshold != threshold
+                || this.bucketCount != bCount
+                || this.fingerprintXor != xorFp
+                || this.fingerprintSum != sumFp) {
+                return false;
+            }
+            for (int s = 0; s < bCount; s++) {
+                if (this.eventLoopSlots[s] != slots[s] || !Arrays.equals(this.sortedMembers[s], members[s])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void clearRefs() {
+            this.fallbackViewers = null;
+            this.fallbackChannels = null;
+            this.fallbackStates = null;
+            this.sortedMembers = EventLoopBroadcastWave.EMPTY_INT_MATRIX;
+            this.memberBitsets = new long[0][];
+            this.eventLoopSlots = EventLoopBroadcastWave.EMPTY_INTS;
+            this.bucketGroupIds = EventLoopBroadcastWave.EMPTY_INTS;
+            this.bucketCount = 0;
+            this.fallbackCount = 0;
+            this.totalEligibleCount = 0;
+            this.primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+            this.hasViewerBounds = false;
+            this.minViewerX = 0.0D;
+            this.maxViewerX = 0.0D;
+            this.minViewerZ = 0.0D;
+            this.maxViewerZ = 0.0D;
+        }
+    }
+
+    /**
+     * Thread-confined per-EventLoop wave accumulator reused across tracker ticks on one region
+     * thread. All {@link Channel} and {@link ChannelHandlerContext} references are nulled in
+     * {@link #snapshotAndReset(byte[])} before returning from {@code endTrackerTickBatch()}.
+     */
+    private static final class EventLoopBucket {
+        Channel[] channels = new Channel[64];
+        ChannelHandlerContext[] writeCtxs = new ChannelHandlerContext[64];
+        int[] viewerTotalBytes = new int[64];
+        int[] viewerExcludedBytes = new int[64];
+        int viewerCount;
+
+        int[] packetOffsets = new int[64];
+        int[] packetLengths = new int[64];
+        int[] packetViewerEnd = new int[64];
+        int packetCount;
+        int currentPacketOffset = -1;
+
+        int[] viewerIds = new int[256];
+        int deliveryCount;
+
+        int[][] groupMembers = new int[8][];
+        int[] groupTotalBytes = new int[8];
+        int groupCount;
+
+        int[] groupPacketGroup = new int[64];
+        int[] groupPacketOffsets = new int[64];
+        int[] groupPacketLengths = new int[64];
+        int[] groupPacketExclude = new int[64];
+        int groupPacketCount;
+
+        int registerViewer(final Channel channel, final ChannelHandlerContext prependerCtx) {
+            final int id = this.viewerCount;
+            if (id >= this.channels.length) {
+                final int next = this.channels.length << 1;
+                this.channels = Arrays.copyOf(this.channels, next);
+                this.writeCtxs = Arrays.copyOf(this.writeCtxs, next);
+                this.viewerTotalBytes = Arrays.copyOf(this.viewerTotalBytes, next);
+                this.viewerExcludedBytes = Arrays.copyOf(this.viewerExcludedBytes, next);
+            }
+            this.channels[id] = channel;
+            this.writeCtxs[id] = prependerCtx;
+            this.viewerTotalBytes[id] = 0;
+            this.viewerExcludedBytes[id] = 0;
+            this.viewerCount = id + 1;
+            return id;
+        }
+
+        int registerGroup(final int[] members) {
+            final int id = this.groupCount;
+            if (id >= this.groupMembers.length) {
+                final int next = this.groupMembers.length << 1;
+                this.groupMembers = Arrays.copyOf(this.groupMembers, next);
+                this.groupTotalBytes = Arrays.copyOf(this.groupTotalBytes, next);
+            }
+            this.groupMembers[id] = members;
+            this.groupTotalBytes[id] = 0;
+            this.groupCount = id + 1;
+            return id;
+        }
+
+        void appendGroupPacket(
+            final int groupId,
+            final int slabOffset,
+            final int framedLen,
+            final int excludeLocalViewerId
+        ) {
+            final int k = this.groupPacketCount;
+            if (k >= this.groupPacketOffsets.length) {
+                final int next = this.groupPacketOffsets.length << 1;
+                this.groupPacketGroup = Arrays.copyOf(this.groupPacketGroup, next);
+                this.groupPacketOffsets = Arrays.copyOf(this.groupPacketOffsets, next);
+                this.groupPacketLengths = Arrays.copyOf(this.groupPacketLengths, next);
+                this.groupPacketExclude = Arrays.copyOf(this.groupPacketExclude, next);
+            }
+            this.groupPacketGroup[k] = groupId;
+            this.groupPacketOffsets[k] = slabOffset;
+            this.groupPacketLengths[k] = framedLen;
+            this.groupPacketExclude[k] = excludeLocalViewerId;
+            this.groupPacketCount = k + 1;
+            this.groupTotalBytes[groupId] += framedLen;
+            if (excludeLocalViewerId >= 0) {
+                this.viewerExcludedBytes[excludeLocalViewerId] += framedLen;
+            }
+        }
+
+        void appendDeliveryForPacket(final int localViewerId, final int slabOffset, final int framedLen) {
+            if (this.currentPacketOffset != slabOffset) {
+                final int pIdx = this.packetCount;
+                if (pIdx >= this.packetOffsets.length) {
+                    final int next = this.packetOffsets.length << 1;
+                    this.packetOffsets = Arrays.copyOf(this.packetOffsets, next);
+                    this.packetLengths = Arrays.copyOf(this.packetLengths, next);
+                    this.packetViewerEnd = Arrays.copyOf(this.packetViewerEnd, next);
+                }
+                this.packetOffsets[pIdx] = slabOffset;
+                this.packetLengths[pIdx] = framedLen;
+                this.packetViewerEnd[pIdx] = this.deliveryCount;
+                this.packetCount = pIdx + 1;
+                this.currentPacketOffset = slabOffset;
+            }
+            if (this.deliveryCount >= this.viewerIds.length) {
+                this.viewerIds = Arrays.copyOf(this.viewerIds, this.viewerIds.length << 1);
+            }
+            this.viewerIds[this.deliveryCount++] = localViewerId;
+            this.viewerTotalBytes[localViewerId] += framedLen;
+        }
+
+        void finishCurrentPacket() {
+            if (this.packetCount > 0) {
+                this.packetViewerEnd[this.packetCount - 1] = this.deliveryCount;
+            }
+        }
+
+        @Nullable EventLoopBroadcastWave snapshotAndReset(final byte @Nullable [] immutableSlab) {
+            final int vCount = this.viewerCount;
+            final int pCount = this.packetCount;
+            final int dCount = this.deliveryCount;
+            final int gCount = this.groupCount;
+            final int gpCount = this.groupPacketCount;
+            if (pCount > 0) {
+                this.packetViewerEnd[pCount - 1] = dCount;
+            }
+            EventLoopBroadcastWave wave = null;
+            if (immutableSlab != null && vCount > 0 && ((pCount > 0 && dCount > 0) || gpCount > 0)) {
+                wave = new EventLoopBroadcastWave(
+                    immutableSlab,
+                    Arrays.copyOf(this.channels, vCount),
+                    Arrays.copyOf(this.writeCtxs, vCount),
+                    Arrays.copyOf(this.viewerTotalBytes, vCount),
+                    pCount > 0 ? Arrays.copyOf(this.packetOffsets, pCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    pCount > 0 ? Arrays.copyOf(this.packetLengths, pCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    pCount > 0 ? Arrays.copyOf(this.packetViewerEnd, pCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    dCount > 0 ? Arrays.copyOf(this.viewerIds, dCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    gpCount > 0 ? Arrays.copyOf(this.groupMembers, gCount) : EventLoopBroadcastWave.EMPTY_INT_MATRIX,
+                    gpCount > 0 ? Arrays.copyOf(this.groupTotalBytes, gCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    gpCount > 0 ? Arrays.copyOf(this.viewerExcludedBytes, vCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    gpCount > 0 ? Arrays.copyOf(this.groupPacketGroup, gpCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    gpCount > 0 ? Arrays.copyOf(this.groupPacketOffsets, gpCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    gpCount > 0 ? Arrays.copyOf(this.groupPacketLengths, gpCount) : EventLoopBroadcastWave.EMPTY_INTS,
+                    gpCount > 0 ? Arrays.copyOf(this.groupPacketExclude, gpCount) : EventLoopBroadcastWave.EMPTY_INTS
+                );
+            }
+            for (int i = 0; i < vCount; i++) {
+                this.channels[i] = null;
+                this.writeCtxs[i] = null;
+            }
+            for (int i = 0; i < gCount; i++) {
+                this.groupMembers[i] = null;
+            }
+            this.viewerCount = 0;
+            this.packetCount = 0;
+            this.deliveryCount = 0;
+            this.currentPacketOffset = -1;
+            this.groupCount = 0;
+            this.groupPacketCount = 0;
+            if (this.viewerIds.length > MAX_RETAINED_DELIVERY_IDS) {
+                this.viewerIds = new int[256];
+            }
+            if (this.groupPacketOffsets.length > MAX_RETAINED_SCRATCH_CAPACITY) {
+                this.groupPacketGroup = new int[64];
+                this.groupPacketOffsets = new int[64];
+                this.groupPacketLengths = new int[64];
+                this.groupPacketExclude = new int[64];
+            }
+            return wave;
+        }
+    }
+
+    private static final class TrackerBatchState {
+        int depth;
+        long batchEpoch;
+        long refreshedPlayersEpoch = Long.MIN_VALUE;
+        ChannelHandlerContext[] touchedContexts = new ChannelHandlerContext[64];
+        int touchedCount;
+        ServerPlayerConnection[] viewerScratch = new ServerPlayerConnection[64];
+        Channel[] channelScratch = new Channel[64];
+        ChannelBroadcastState[] stateScratch = new ChannelBroadcastState[64];
+        ServerPlayerConnection[] ring2ViewerScratch = new ServerPlayerConnection[64];
+        Channel[] ring2ChannelScratch = new Channel[64];
+        ChannelBroadcastState[] ring2StateScratch = new ChannelBroadcastState[64];
+        java.util.UUID[] fanOutUuidScratch = new java.util.UUID[64];
+        final QuicksilverEntityFanOutSender.TickBatch entityFanOutBatch =
+            new QuicksilverEntityFanOutSender.TickBatch(QuicksilverEntityFanOutSender.global());
+        @Nullable BroadcastLodController activeLod;
+        long activeGameTime;
+
+        byte[] framedSlab = new byte[INITIAL_SLAB_CAPACITY];
+        int framedSlabLen;
+
+        EventLoop[] eventLoops = new EventLoop[8];
+        EventLoopBucket[] buckets = new EventLoopBucket[8];
+        int bucketCount;
+
+        NearbyPlayers.@Nullable TrackedChunk lastGroupChunk;
+        @Nullable WaveViewerGroup lastGroup;
+        NearbyPlayers.@Nullable TrackedChunk[] chunkGroupKeys = new NearbyPlayers.TrackedChunk[32];
+        @Nullable WaveViewerGroup[] chunkGroupValues = new WaveViewerGroup[32];
+        int chunkGroupCount;
+        @Nullable WaveViewerGroup[] uniqueGroups = new WaveViewerGroup[16];
+        int uniqueGroupCount;
+
+        NearbyPlayers.@Nullable TrackedChunk lastFanOutChunk;
+        @Nullable ChunkProxyFanOutGroup lastFanOutGroup;
+        NearbyPlayers.@Nullable TrackedChunk[] fanOutChunkKeys = new NearbyPlayers.TrackedChunk[32];
+        @Nullable ChunkProxyFanOutGroup[] fanOutChunkValues = new ChunkProxyFanOutGroup[32];
+        int fanOutChunkCount;
+
+        final Deflater deflater = new Deflater();
+        byte[] deflateInScratch = new byte[INITIAL_SCRATCH_CAPACITY];
+        byte[] deflateOutScratch = new byte[INITIAL_SCRATCH_CAPACITY];
+        ByteBuf serializeScratch = Unpooled.buffer(256);
+
+        @Nullable WaveViewerGroup findGroupForChunk(final NearbyPlayers.TrackedChunk chunk) {
+            if (this.lastGroupChunk == chunk) {
+                return this.lastGroup;
+            }
+            for (int i = 0; i < this.chunkGroupCount; i++) {
+                if (this.chunkGroupKeys[i] == chunk) {
+                    final WaveViewerGroup g = this.chunkGroupValues[i];
+                    this.lastGroupChunk = chunk;
+                    this.lastGroup = g;
+                    return g;
+                }
+            }
+            return null;
+        }
+
+        void mapChunkToGroup(final NearbyPlayers.TrackedChunk chunk, final WaveViewerGroup group) {
+            final int idx = this.chunkGroupCount;
+            if (idx >= this.chunkGroupKeys.length) {
+                final int next = this.chunkGroupKeys.length << 1;
+                this.chunkGroupKeys = Arrays.copyOf(this.chunkGroupKeys, next);
+                this.chunkGroupValues = Arrays.copyOf(this.chunkGroupValues, next);
+            }
+            this.chunkGroupKeys[idx] = chunk;
+            this.chunkGroupValues[idx] = group;
+            this.chunkGroupCount = idx + 1;
+            this.lastGroupChunk = chunk;
+            this.lastGroup = group;
+        }
+
+        void recordUniqueGroup(final WaveViewerGroup group) {
+            final int idx = this.uniqueGroupCount;
+            if (idx >= this.uniqueGroups.length) {
+                this.uniqueGroups = Arrays.copyOf(this.uniqueGroups, this.uniqueGroups.length << 1);
+            }
+            this.uniqueGroups[idx] = group;
+            this.uniqueGroupCount = idx + 1;
+        }
+
+        @Nullable ChunkProxyFanOutGroup findFanOutGroupForChunk(final NearbyPlayers.TrackedChunk chunk) {
+            if (this.lastFanOutChunk == chunk) {
+                return this.lastFanOutGroup;
+            }
+            for (int i = 0; i < this.fanOutChunkCount; i++) {
+                if (this.fanOutChunkKeys[i] == chunk) {
+                    final ChunkProxyFanOutGroup g = this.fanOutChunkValues[i];
+                    this.lastFanOutChunk = chunk;
+                    this.lastFanOutGroup = g;
+                    return g;
+                }
+            }
+            return null;
+        }
+
+        void mapChunkToFanOutGroup(final NearbyPlayers.TrackedChunk chunk, final ChunkProxyFanOutGroup group) {
+            final int idx = this.fanOutChunkCount;
+            if (idx >= this.fanOutChunkKeys.length) {
+                final int next = this.fanOutChunkKeys.length << 1;
+                this.fanOutChunkKeys = Arrays.copyOf(this.fanOutChunkKeys, next);
+                this.fanOutChunkValues = Arrays.copyOf(this.fanOutChunkValues, next);
+            }
+            this.fanOutChunkKeys[idx] = chunk;
+            this.fanOutChunkValues[idx] = group;
+            this.fanOutChunkCount = idx + 1;
+            this.lastFanOutChunk = chunk;
+            this.lastFanOutGroup = group;
+        }
+
+        void clearGroups() {
+            this.lastGroupChunk = null;
+            this.lastGroup = null;
+            for (int i = 0; i < this.chunkGroupCount; i++) {
+                this.chunkGroupKeys[i] = null;
+                this.chunkGroupValues[i] = null;
+            }
+            this.chunkGroupCount = 0;
+            for (int i = 0; i < this.uniqueGroupCount; i++) {
+                final WaveViewerGroup g = this.uniqueGroups[i];
+                if (g != null) {
+                    g.clearRefs();
+                    this.uniqueGroups[i] = null;
+                }
+            }
+            this.uniqueGroupCount = 0;
+            this.lastFanOutChunk = null;
+            this.lastFanOutGroup = null;
+            for (int i = 0; i < this.fanOutChunkCount; i++) {
+                this.fanOutChunkKeys[i] = null;
+                this.fanOutChunkValues[i] = null;
+            }
+            this.fanOutChunkCount = 0;
+        }
+
+        void recordTouched(final ChannelHandlerContext ctx) {
+            if (this.touchedCount >= this.touchedContexts.length) {
+                this.touchedContexts = Arrays.copyOf(this.touchedContexts, this.touchedContexts.length << 1);
+            }
+            this.touchedContexts[this.touchedCount++] = ctx;
+        }
+
+        void ensureViewerCapacity(final int needed) {
+            if (needed > this.viewerScratch.length) {
+                final int next = Math.max(needed, this.viewerScratch.length << 1);
+                this.viewerScratch = new ServerPlayerConnection[next];
+                this.channelScratch = new Channel[next];
+                this.stateScratch = new ChannelBroadcastState[next];
+                this.ring2ViewerScratch = new ServerPlayerConnection[next];
+                this.ring2ChannelScratch = new Channel[next];
+                this.ring2StateScratch = new ChannelBroadcastState[next];
+                this.fanOutUuidScratch = new java.util.UUID[next];
+            }
+        }
+
+        void ensureFramedSlabCapacity(final int needed) {
+            if (needed > this.framedSlab.length) {
+                int next = this.framedSlab.length;
+                while (next < needed) {
+                    next <<= 1;
+                }
+                this.framedSlab = Arrays.copyOf(this.framedSlab, next);
+            }
+        }
+
+        byte[] ensureDeflateInCapacity(final int needed) {
+            if (needed > this.deflateInScratch.length) {
+                int next = this.deflateInScratch.length;
+                while (next < needed) {
+                    next <<= 1;
+                }
+                this.deflateInScratch = new byte[next];
+            }
+            return this.deflateInScratch;
+        }
+
+        byte[] ensureDeflateOutCapacity(final int needed) {
+            if (needed > this.deflateOutScratch.length) {
+                int next = this.deflateOutScratch.length;
+                while (next < needed) {
+                    next <<= 1;
+                }
+                this.deflateOutScratch = Arrays.copyOf(this.deflateOutScratch, next);
+            }
+            return this.deflateOutScratch;
+        }
+
+        int getOrCreateEventLoopSlot(final EventLoop loop) {
+            for (int i = 0; i < this.bucketCount; i++) {
+                if (this.eventLoops[i] == loop) {
+                    return i;
+                }
+            }
+            final int slot = this.bucketCount;
+            if (slot >= this.eventLoops.length) {
+                final int next = this.eventLoops.length << 1;
+                this.eventLoops = Arrays.copyOf(this.eventLoops, next);
+                this.buckets = Arrays.copyOf(this.buckets, next);
+            }
+            this.eventLoops[slot] = loop;
+            if (this.buckets[slot] == null) {
+                this.buckets[slot] = new EventLoopBucket();
+            }
+            this.bucketCount = slot + 1;
+            return slot;
+        }
+
+        void trimOversizedScratch() {
+            if (this.framedSlab.length > MAX_RETAINED_SLAB_CAPACITY) {
+                this.framedSlab = new byte[INITIAL_SLAB_CAPACITY];
+            }
+            if (this.deflateInScratch.length > MAX_RETAINED_SCRATCH_CAPACITY) {
+                this.deflateInScratch = new byte[INITIAL_SCRATCH_CAPACITY];
+            }
+            if (this.deflateOutScratch.length > MAX_RETAINED_SCRATCH_CAPACITY) {
+                this.deflateOutScratch = new byte[INITIAL_SCRATCH_CAPACITY];
+            }
+            if (this.serializeScratch.capacity() > MAX_RETAINED_SCRATCH_CAPACITY) {
+                this.serializeScratch = Unpooled.buffer(256);
+            }
+        }
+    }
 
     /**
      * Predicate returning {@code true} if a viewer connection has a per-player packet listener /
@@ -82,38 +832,42 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
     private final ConnectionInterceptorGuard<ServerPlayerConnection> interceptorGuard;
     private final @Nullable Function<Packet<? super ClientGamePacketListener>, @Nullable ByteBuf> packetSerializer;
     private final @Nullable RetainedSliceSink<ServerPlayerConnection> sliceSink;
+    private final @Nullable AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedPlayProtocol;
+    private final boolean useDefaultChannelFastPath;
     private final AtomicLong sharedBroadcastCount = new AtomicLong();
     private final AtomicLong fallbackCount = new AtomicLong();
 
     public SharedBroadcastPacketEncoder() {
-        this(SharedBroadcastPacketEncoder::defaultHasPerPlayerInterceptor, null, null);
+        this(SharedBroadcastPacketEncoder::defaultHasPerPlayerInterceptor, null, null, null, false);
     }
 
     /**
      * Creates the production Layer 2 encoder wired to Minecraft's {@code PLAY} clientbound codec
-     * and Netty's {@code encoder} pipeline context ({@code goldleaf-ADR-009} §1.2).
+     * and Netty's {@code prepender}/{@code encoder} pipeline contexts ({@code goldleaf-ADR-009} §1.2).
      *
-     * <p>Fails closed to per-player fallback whenever the server registry is unavailable, a viewer
-     * has a custom Netty interceptor, or the {@code encoder} handler is absent ({@code S-002},
-     * {@code S-004}).</p>
+     * <p>Fails closed to {@code encoderCtx} or per-player fallback whenever the server registry
+     * is unavailable, a viewer has a custom Netty interceptor, an unknown handler sits between
+     * {@code prepender} and {@code encoder}, or the {@code encoder} handler is absent
+     * ({@code S-002}, {@code S-004}).</p>
      */
     public static SharedBroadcastPacketEncoder createDefault() {
-        final java.util.concurrent.atomic.AtomicReference<net.minecraft.network.ProtocolInfo<ClientGamePacketListener>> cachedProtocol =
-            new java.util.concurrent.atomic.AtomicReference<>();
+        final AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedProtocol =
+            new AtomicReference<>();
         return new SharedBroadcastPacketEncoder(
             SharedBroadcastPacketEncoder::defaultHasPerPlayerInterceptor,
             packet -> serializePlayPacket(cachedProtocol, packet),
-            SharedBroadcastPacketEncoder::writeSliceBeforeEncoder
+            SharedBroadcastPacketEncoder::writeSliceBeforeEncoder,
+            cachedProtocol,
+            true
         );
     }
 
     // MinecraftServer.getServer() can be null in headless unit tests.
     @SuppressWarnings("java:S2583")
-    private static @Nullable ByteBuf serializePlayPacket(
-        final java.util.concurrent.atomic.AtomicReference<net.minecraft.network.ProtocolInfo<ClientGamePacketListener>> cachedProtocol,
-        final Packet<? super ClientGamePacketListener> packet
+    private static @Nullable ProtocolInfo<ClientGamePacketListener> resolvePlayProtocol(
+        final AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedProtocol
     ) {
-        net.minecraft.network.ProtocolInfo<ClientGamePacketListener> protocol = cachedProtocol.get();
+        ProtocolInfo<ClientGamePacketListener> protocol = cachedProtocol.get();
         if (protocol == null) {
             final net.minecraft.server.MinecraftServer server = net.minecraft.server.MinecraftServer.getServer();
             if (server == null) {
@@ -123,6 +877,17 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 net.minecraft.network.RegistryFriendlyByteBuf.decorator(server.registryAccess())
             );
             cachedProtocol.compareAndSet(null, protocol);
+        }
+        return protocol;
+    }
+
+    private static @Nullable ByteBuf serializePlayPacket(
+        final AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedProtocol,
+        final Packet<? super ClientGamePacketListener> packet
+    ) {
+        final ProtocolInfo<ClientGamePacketListener> protocol = resolvePlayProtocol(cachedProtocol);
+        if (protocol == null) {
+            return null;
         }
         final ByteBuf buf = ByteBufAllocator.DEFAULT.ioBuffer();
         try {
@@ -138,23 +903,183 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
     }
 
+    private static boolean serializePlayPacketIntoScratch(
+        final AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedProtocol,
+        final Packet<? super ClientGamePacketListener> packet,
+        final ByteBuf scratch
+    ) {
+        final ProtocolInfo<ClientGamePacketListener> protocol = resolvePlayProtocol(cachedProtocol);
+        if (protocol == null) {
+            return false;
+        }
+        scratch.clear();
+        try {
+            protocol.codec().encode(scratch, packet);
+            return true;
+        } catch (final Throwable t) {
+            scratch.clear();
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("SharedBroadcastPacketEncoder failed to serialize {}; falling back per-player", packet.getClass().getSimpleName(), t);
+            return false;
+        }
+    }
+
+    private static int writeVarInt(final byte[] dst, int pos, int value) {
+        if ((value & (0xFFFFFFFF << 7)) == 0) {
+            dst[pos++] = (byte) value;
+            return pos;
+        }
+        if ((value & (0xFFFFFFFF << 14)) == 0) {
+            dst[pos++] = (byte) ((value & 0x7F) | 0x80);
+            dst[pos++] = (byte) (value >>> 7);
+            return pos;
+        }
+        while ((value & -128) != 0) {
+            dst[pos++] = (byte) ((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        dst[pos++] = (byte) value;
+        return pos;
+    }
+
+    /**
+     * Pre-frames an encoded Minecraft {@code PLAY} packet payload directly into {@code batch.framedSlab},
+     * matching {@code CompressionEncoder -> Varint21LengthFieldPrepender} byte-for-byte ({@code S-001}).
+     *
+     * <p>Returns the number of framed bytes appended to {@code batch.framedSlab}, or {@code -1}
+     * (leaving {@code batch.framedSlabLen} unchanged) when the payload exceeds Minecraft's frame
+     * bounds ({@code > 8,388,608} bytes or VarInt length {@code > 3} bytes, {@code S-004}).</p>
+     */
+    private static int frameWirePacketIntoBatch(
+        final ByteBuf payload,
+        final int compressionThreshold,
+        final TrackerBatchState batch
+    ) {
+        final int payloadLen = payload.readableBytes();
+        if (payloadLen < 0
+            || payloadLen > MAX_UNCOMPRESSED_PACKET_BYTES
+            || compressionThreshold <= INELIGIBLE_COMPRESSION_THRESHOLD) {
+            return -1;
+        }
+        final int readerIdx = payload.readerIndex();
+        final int base = batch.framedSlabLen;
+
+        if (compressionThreshold < 0) {
+            // Compression disabled: [VarInt(payloadLen)][payload]
+            final int headerLen = VarInt.getByteSize(payloadLen);
+            if (headerLen > MAX_VARINT21_BYTES) {
+                return -1;
+            }
+            final int totalLen = headerLen + payloadLen;
+            batch.ensureFramedSlabCapacity(base + totalLen);
+            final int pos = writeVarInt(batch.framedSlab, base, payloadLen);
+            payload.getBytes(readerIdx, batch.framedSlab, pos, payloadLen);
+            batch.framedSlabLen = base + totalLen;
+            return totalLen;
+        }
+
+        if (payloadLen < compressionThreshold) {
+            // Compression enabled, below threshold: [VarInt(1 + payloadLen)][0x00][payload]
+            final int bodyLen = 1 + payloadLen;
+            final int headerLen = VarInt.getByteSize(bodyLen);
+            if (headerLen > MAX_VARINT21_BYTES) {
+                return -1;
+            }
+            final int totalLen = headerLen + bodyLen;
+            batch.ensureFramedSlabCapacity(base + totalLen);
+            int pos = writeVarInt(batch.framedSlab, base, bodyLen);
+            batch.framedSlab[pos++] = 0;
+            payload.getBytes(readerIdx, batch.framedSlab, pos, payloadLen);
+            batch.framedSlabLen = base + totalLen;
+            return totalLen;
+        }
+
+        // Compression enabled, at or above threshold: [VarInt(bodyLen)][VarInt(payloadLen)][zlibBytes]
+        final byte[] inputArr;
+        final int inputOff;
+        if (payload.hasArray()) {
+            inputArr = payload.array();
+            inputOff = payload.arrayOffset() + readerIdx;
+        } else {
+            inputArr = batch.ensureDeflateInCapacity(payloadLen);
+            payload.getBytes(readerIdx, inputArr, 0, payloadLen);
+            inputOff = 0;
+        }
+
+        final Deflater deflater = batch.deflater;
+        int compressedLen = 0;
+        byte[] outArr = batch.ensureDeflateOutCapacity(Math.max(256, payloadLen + 64));
+        try {
+            deflater.setInput(inputArr, inputOff, payloadLen);
+            deflater.finish();
+            while (!deflater.finished()) {
+                if (compressedLen == outArr.length) {
+                    outArr = batch.ensureDeflateOutCapacity(outArr.length << 1);
+                }
+                final int written = deflater.deflate(outArr, compressedLen, outArr.length - compressedLen);
+                if (written == 0 && deflater.needsInput()) {
+                    return -1;
+                }
+                compressedLen += written;
+            }
+        } finally {
+            deflater.reset();
+        }
+
+        final int uncompVarIntLen = VarInt.getByteSize(payloadLen);
+        final int bodyLen = uncompVarIntLen + compressedLen;
+        final int headerLen = VarInt.getByteSize(bodyLen);
+        if (headerLen > MAX_VARINT21_BYTES) {
+            return -1;
+        }
+        final int totalLen = headerLen + bodyLen;
+        batch.ensureFramedSlabCapacity(base + totalLen);
+        int pos = writeVarInt(batch.framedSlab, base, bodyLen);
+        pos = writeVarInt(batch.framedSlab, pos, payloadLen);
+        System.arraycopy(outArr, 0, batch.framedSlab, pos, compressedLen);
+        batch.framedSlabLen = base + totalLen;
+        return totalLen;
+    }
+
+    /**
+     * Pre-frames {@code payload} into a standalone byte array for deterministic wire-parity tests.
+     * Returns {@code null} when the packet fails closed on size bounds ({@code S-001}, {@code S-004}).
+     */
+    static byte @Nullable [] frameWirePacket(final ByteBuf payload, final int compressionThreshold) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        final int savedLen = batch.framedSlabLen;
+        try {
+            final int framedLen = frameWirePacketIntoBatch(payload, compressionThreshold, batch);
+            if (framedLen < 0) {
+                return null;
+            }
+            return Arrays.copyOfRange(batch.framedSlab, savedLen, savedLen + framedLen);
+        } finally {
+            batch.framedSlabLen = savedLen;
+            if (batch.depth == 0) {
+                batch.trimOversizedScratch();
+            }
+        }
+    }
+
     private static void writeSliceBeforeEncoder(
         final ServerPlayerConnection connection,
         final ByteBuf retainedSlice
     ) {
         try {
             final var player = connection.getPlayer();
-            final var channel = player != null && player.connection != null && player.connection.connection != null
-                ? player.connection.connection.channel
+            final Connection conn = player != null && player.connection != null
+                ? player.connection.connection
                 : null;
-            final var encoderCtx = channel != null && channel.isActive()
-                ? channel.pipeline().context(net.minecraft.network.HandlerNames.ENCODER)
-                : null;
-            if (encoderCtx == null) {
+            final Channel channel = conn != null ? conn.channel : null;
+            if (channel == null || !channel.isActive()) {
                 ReferenceCountUtil.safeRelease(retainedSlice);
                 return;
             }
-            encoderCtx.write(retainedSlice);
+            final ChannelBroadcastState state = resolveConnectionState(conn, channel, currentBatchEpoch());
+            writeSliceToChannel(channel, state, retainedSlice);
         } catch (final Throwable t) {
             ReferenceCountUtil.safeRelease(retainedSlice);
             if (t instanceof Error err) {
@@ -164,14 +1089,371 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
     }
 
+    static void writeSliceToChannel(
+        final Channel channel,
+        final ChannelBroadcastState state,
+        final ByteBuf retainedSlice
+    ) {
+        final ChannelHandlerContext encoderCtx = state.encoderCtx;
+        if (!channel.isActive() || encoderCtx == null || encoderCtx.isRemoved()) {
+            ReferenceCountUtil.safeRelease(retainedSlice);
+            return;
+        }
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        if (batch.depth > 0) {
+            encoderCtx.write(retainedSlice, channel.voidPromise());
+            if (state.lastFlushedBatchEpoch != batch.batchEpoch) {
+                state.lastFlushedBatchEpoch = batch.batchEpoch;
+                batch.recordTouched(encoderCtx);
+            }
+        } else {
+            encoderCtx.writeAndFlush(retainedSlice, channel.voidPromise());
+        }
+    }
+
+    /**
+     * Enqueues a pre-framed payload into the active tracker wave (or writes immediately when
+     * outside a tracker batch) across the supplied resolved channels. Used by both production
+     * {@link #tryBroadcastFastPath} and Netty loopback/encryption unit tests.
+     */
+    static void dispatchPayloadToChannels(
+        final ByteBuf payload,
+        final Channel[] channels,
+        final ChannelBroadcastState[] states,
+        final int count,
+        final @Nullable ServerPlayerConnection @Nullable [] viewers,
+        final @Nullable Packet<? super ClientGamePacketListener> fallbackPacket
+    ) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        final long currentEpoch = batch.depth > 0 ? batch.batchEpoch : Long.MIN_VALUE;
+
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount = 0;
+        int eligibleCount = 0;
+        for (int i = 0; i < count; i++) {
+            final Channel ch = channels[i];
+            final ChannelBroadcastState st = states[i];
+            if (ch == null || st == null) {
+                continue;
+            }
+            eligibleCount++;
+            if (st.canPreFrame && st.prependerCtx != null && !st.prependerCtx.isRemoved()) {
+                if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                    primaryThreshold = st.compressionThreshold;
+                }
+                if (st.compressionThreshold == primaryThreshold) {
+                    preFrameCount++;
+                }
+            }
+        }
+
+        final int slabOffset = batch.framedSlabLen;
+        final int framedLen = preFrameCount > 0
+            ? frameWirePacketIntoBatch(payload, primaryThreshold, batch)
+            : -1;
+        final boolean canUsePreFramed = framedLen > 0;
+        final boolean needsEncoderFallback = eligibleCount > (canUsePreFramed ? preFrameCount : 0);
+
+        dispatchPreFramedOrFallback(
+            payload,
+            channels,
+            states,
+            count,
+            viewers,
+            fallbackPacket,
+            batch,
+            currentEpoch,
+            primaryThreshold,
+            slabOffset,
+            framedLen,
+            canUsePreFramed,
+            needsEncoderFallback
+        );
+    }
+
+    private static void dispatchPreFramedOrFallback(
+        final ByteBuf payload,
+        final Channel[] channels,
+        final ChannelBroadcastState[] states,
+        final int count,
+        final @Nullable ServerPlayerConnection @Nullable [] viewers,
+        final @Nullable Packet<? super ClientGamePacketListener> fallbackPacket,
+        final TrackerBatchState batch,
+        final long currentEpoch,
+        final int primaryThreshold,
+        final int slabOffset,
+        final int framedLen,
+        final boolean canUsePreFramed,
+        final boolean needsEncoderFallback
+    ) {
+        // Suppress per-entity proxy fan-out inside dispatchLodSubset (distance-sliced subsets vary per entity);
+        // full-chunk crowds are coalesced cleanly in tryBroadcastChunkProxyFanOut above.
+        ByteBuf fallbackSharedBuf = null;
+        ByteBuf unbatchedUnencryptedFramedBuf = null;
+        try {
+            if (needsEncoderFallback) {
+                fallbackSharedBuf = ByteBufAllocator.DEFAULT.ioBuffer(payload.readableBytes());
+                fallbackSharedBuf.writeBytes(payload, payload.readerIndex(), payload.readableBytes());
+            }
+
+            if (batch.depth > 0) {
+                for (int i = 0; i < count; i++) {
+                    final Channel ch = channels[i];
+                    final ChannelBroadcastState st = states[i];
+                    if (ch == null || st == null) {
+                        sendFallbackIfPresent(viewers, i, fallbackPacket);
+                        continue;
+                    }
+                    if (canUsePreFramed
+                        && st.canPreFrame
+                        && st.compressionThreshold == primaryThreshold
+                        && st.prependerCtx != null) {
+                        if (st.waveEpoch != currentEpoch) {
+                            final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
+                            final EventLoopBucket bucket = batch.buckets[slot];
+                            st.eventLoopSlot = slot;
+                            st.localViewerId = bucket.registerViewer(ch, st.prependerCtx);
+                            st.waveEpoch = currentEpoch;
+                        }
+                        batch.buckets[st.eventLoopSlot].appendDeliveryForPacket(
+                            st.localViewerId, slabOffset, framedLen
+                        );
+                    } else if (fallbackSharedBuf != null) {
+                        writeFallbackSlice(ch, st, fallbackSharedBuf, viewers, i, fallbackPacket);
+                    } else {
+                        sendFallbackIfPresent(viewers, i, fallbackPacket);
+                    }
+                }
+                if (canUsePreFramed) {
+                    for (int s = 0; s < batch.bucketCount; s++) {
+                        batch.buckets[s].finishCurrentPacket();
+                    }
+                }
+            } else {
+                // Unbatched (depth == 0): write immediately. Encrypted viewers receive an unshared
+                // viewer-owned direct ByteBuf (refCnt == 1) so CipherEncoder never mutates shared memory.
+                for (int i = 0; i < count; i++) {
+                    final Channel ch = channels[i];
+                    final ChannelBroadcastState st = states[i];
+                    if (ch == null || st == null) {
+                        sendFallbackIfPresent(viewers, i, fallbackPacket);
+                        continue;
+                    }
+                    if (canUsePreFramed
+                        && st.canPreFrame
+                        && st.compressionThreshold == primaryThreshold
+                        && st.prependerCtx != null
+                        && !st.prependerCtx.isRemoved()) {
+                        if (!ch.isActive()) {
+                            continue;
+                        }
+                        if (st.encrypted) {
+                            final ByteBuf owned = ch.alloc().directBuffer(framedLen, framedLen);
+                            owned.writeBytes(batch.framedSlab, slabOffset, framedLen);
+                            try {
+                                st.prependerCtx.writeAndFlush(owned, ch.voidPromise());
+                            } catch (final Throwable t) {
+                                if (owned.refCnt() > 0) {
+                                    ReferenceCountUtil.safeRelease(owned);
+                                }
+                                if (t instanceof Error err) {
+                                    throw err;
+                                }
+                                LOGGER.warn("SharedBroadcastPacketEncoder encrypted pre-framed write failed; falling back", t);
+                                sendFallbackIfPresent(viewers, i, fallbackPacket);
+                            }
+                        } else {
+                            if (unbatchedUnencryptedFramedBuf == null) {
+                                unbatchedUnencryptedFramedBuf = ByteBufAllocator.DEFAULT.directBuffer(framedLen, framedLen);
+                                unbatchedUnencryptedFramedBuf.writeBytes(batch.framedSlab, slabOffset, framedLen);
+                            }
+                            final ByteBuf slice = unbatchedUnencryptedFramedBuf.retainedSlice();
+                            try {
+                                st.prependerCtx.writeAndFlush(slice, ch.voidPromise());
+                            } catch (final Throwable t) {
+                                if (slice.refCnt() > 0) {
+                                    ReferenceCountUtil.safeRelease(slice);
+                                }
+                                if (t instanceof Error err) {
+                                    throw err;
+                                }
+                                LOGGER.warn("SharedBroadcastPacketEncoder pre-framed write failed; falling back", t);
+                                sendFallbackIfPresent(viewers, i, fallbackPacket);
+                            }
+                        }
+                    } else if (fallbackSharedBuf != null) {
+                        writeFallbackSlice(ch, st, fallbackSharedBuf, viewers, i, fallbackPacket);
+                    } else {
+                        sendFallbackIfPresent(viewers, i, fallbackPacket);
+                    }
+                }
+            }
+        } finally {
+            ReferenceCountUtil.safeRelease(fallbackSharedBuf);
+            ReferenceCountUtil.safeRelease(unbatchedUnencryptedFramedBuf);
+            if (batch.depth == 0) {
+                batch.framedSlabLen = slabOffset;
+                batch.trimOversizedScratch();
+            }
+        }
+    }
+
+    private static void writeFallbackSlice(
+        final Channel ch,
+        final ChannelBroadcastState st,
+        final ByteBuf fallbackSharedBuf,
+        final @Nullable ServerPlayerConnection @Nullable [] viewers,
+        final int viewerIdx,
+        final @Nullable Packet<? super ClientGamePacketListener> fallbackPacket
+    ) {
+        final ByteBuf slice = fallbackSharedBuf.retainedSlice();
+        try {
+            writeSliceToChannel(ch, st, slice);
+        } catch (final Throwable t) {
+            if (slice.refCnt() > 0) {
+                ReferenceCountUtil.safeRelease(slice);
+            }
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("SharedBroadcastPacketEncoder slice sink failed; falling back for viewer", t);
+            sendFallbackIfPresent(viewers, viewerIdx, fallbackPacket);
+        }
+    }
+
+    private static void sendFallbackIfPresent(
+        final @Nullable ServerPlayerConnection @Nullable [] viewers,
+        final int idx,
+        final @Nullable Packet<? super ClientGamePacketListener> packet
+    ) {
+        if (viewers != null && packet != null) {
+            final ServerPlayerConnection viewer = viewers[idx];
+            if (viewer != null) {
+                viewer.send(packet);
+            }
+        }
+    }
+
+    @Override
+    public void beginTrackerTickBatch() {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        if (batch.depth++ == 0) {
+            batch.batchEpoch = NEXT_BATCH_EPOCH.incrementAndGet();
+            batch.touchedCount = 0;
+            batch.framedSlabLen = 0;
+            batch.bucketCount = 0;
+        }
+    }
+
+    @Override
+    public void endTrackerTickBatch() {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        if (batch.depth <= 0) {
+            batch.depth = 0;
+            return;
+        }
+        if (--batch.depth > 0) {
+            return;
+        }
+
+        final int bCount = batch.bucketCount;
+        final int slabLen = batch.framedSlabLen;
+        final int savedTouched = batch.touchedCount;
+        batch.bucketCount = 0;
+        batch.framedSlabLen = 0;
+        batch.touchedCount = 0;
+
+        try {
+            batch.entityFanOutBatch.flushAndReset();
+            if (slabLen > 0) {
+                TOTAL_FRAMED_SLAB_BYTES.addAndGet(slabLen);
+            }
+            if (bCount > 0) {
+                final byte[] immutableSlab = slabLen > 0 ? Arrays.copyOf(batch.framedSlab, slabLen) : null;
+                final EventLoop[] loops = new EventLoop[bCount];
+                final EventLoopBroadcastWave[] waves = new EventLoopBroadcastWave[bCount];
+                // Always snapshot and clear all buckets first so zero Channel refs survive an Error (S-002).
+                for (int i = 0; i < bCount; i++) {
+                    loops[i] = batch.eventLoops[i];
+                    batch.eventLoops[i] = null;
+                    waves[i] = batch.buckets[i].snapshotAndReset(immutableSlab);
+                }
+                for (int i = 0; i < bCount; i++) {
+                    final EventLoop loop = loops[i];
+                    final EventLoopBroadcastWave wave = waves[i];
+                    if (loop != null && wave != null) {
+                        submitWaveToEventLoop(loop, wave);
+                    }
+                }
+            }
+
+            for (int i = 0; i < savedTouched; i++) {
+                final ChannelHandlerContext ctx = batch.touchedContexts[i];
+                batch.touchedContexts[i] = null;
+                if (ctx == null || ctx.isRemoved() || !ctx.channel().isActive()) {
+                    continue;
+                }
+                try {
+                    ctx.flush();
+                } catch (final Throwable t) {
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
+                    LOGGER.warn("SharedBroadcastPacketEncoder failed to flush coalesced channel", t);
+                }
+            }
+        } finally {
+            batch.activeLod = null;
+            batch.clearGroups();
+            for (int i = 0; i < bCount; i++) {
+                batch.eventLoops[i] = null;
+                if (batch.buckets[i] != null) {
+                    batch.buckets[i].snapshotAndReset(null);
+                }
+            }
+            for (int i = 0; i < savedTouched; i++) {
+                batch.touchedContexts[i] = null;
+            }
+            batch.trimOversizedScratch();
+        }
+    }
+
+    static boolean submitWaveToEventLoop(final EventLoop loop, final EventLoopBroadcastWave wave) {
+        try {
+            loop.execute(wave);
+            return true;
+        } catch (final RejectedExecutionException ree) {
+            LOGGER.warn("SharedBroadcastPacketEncoder EventLoop rejected broadcast wave during shutdown", ree);
+            return false;
+        } catch (final Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("SharedBroadcastPacketEncoder failed to submit EventLoop broadcast wave", t);
+            return false;
+        }
+    }
+
     public SharedBroadcastPacketEncoder(
         final ConnectionInterceptorGuard<ServerPlayerConnection> interceptorGuard,
         final @Nullable Function<Packet<? super ClientGamePacketListener>, @Nullable ByteBuf> packetSerializer,
         final @Nullable RetainedSliceSink<ServerPlayerConnection> sliceSink
     ) {
+        this(interceptorGuard, packetSerializer, sliceSink, null, false);
+    }
+
+    private SharedBroadcastPacketEncoder(
+        final ConnectionInterceptorGuard<ServerPlayerConnection> interceptorGuard,
+        final @Nullable Function<Packet<? super ClientGamePacketListener>, @Nullable ByteBuf> packetSerializer,
+        final @Nullable RetainedSliceSink<ServerPlayerConnection> sliceSink,
+        final @Nullable AtomicReference<ProtocolInfo<ClientGamePacketListener>> cachedPlayProtocol,
+        final boolean useDefaultChannelFastPath
+    ) {
         this.interceptorGuard = Objects.requireNonNull(interceptorGuard, "interceptorGuard");
         this.packetSerializer = packetSerializer;
         this.sliceSink = sliceSink;
+        this.cachedPlayProtocol = cachedPlayProtocol;
+        this.useDefaultChannelFastPath = useDefaultChannelFastPath;
     }
 
     /**
@@ -209,8 +1491,20 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         return false;
     }
 
+    static boolean isKnownVanillaHandlerName(final String handlerName) {
+        return switch (handlerName) {
+            case "timeout", "legacy_query", "splitter", "decoder", "prepender", "encoder",
+                "packet_handler", "decompress", "compress", "decrypt", "encrypt",
+                "inbound_config", "outbound_config", "unbundler", "bundler",
+                "bandwidth_monitor", "flush_consolidator", "hackfix", "latency",
+                "FlushConsolidationHandler#0", "FlowControlHandler#0",
+                "DefaultChannelPipeline$TailContext#0" -> true;
+            default -> false;
+        };
+    }
+
     static boolean isInterceptorHandlerName(final @Nullable String handlerName) {
-        if (handlerName == null || handlerName.isEmpty()) {
+        if (handlerName == null || handlerName.isEmpty() || isKnownVanillaHandlerName(handlerName)) {
             return false;
         }
         return containsIgnoreCaseAscii(handlerName, "protocol")
@@ -219,6 +1513,398 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             || containsIgnoreCaseAscii(handlerName, "via")
             || containsIgnoreCaseAscii(handlerName, "interceptor")
             || containsIgnoreCaseAscii(handlerName, "denizen");
+    }
+
+    public static void refreshLocalPlayersForBatch(final @Nullable List<ServerPlayer> localPlayers) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        if (batch.depth <= 0 || localPlayers == null) {
+            return;
+        }
+        final long currentEpoch = batch.batchEpoch;
+        for (int i = 0, len = localPlayers.size(); i < len; i++) {
+            final ServerPlayer player = localPlayers.get(i);
+            if (player == null || player.isShardReplica || player.connection == null) {
+                continue;
+            }
+            final Connection conn = player.connection.connection;
+            if (conn == null) {
+                continue;
+            }
+            final Channel ch = conn.channel;
+            if (ch != null) {
+                resolveConnectionState(conn, ch, currentEpoch);
+            }
+        }
+        batch.refreshedPlayersEpoch = currentEpoch;
+    }
+
+    static long currentBatchEpoch() {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        return batch.depth > 0 ? batch.batchEpoch : Long.MIN_VALUE;
+    }
+
+    /**
+     * Resolves cached broadcast state directly from {@link Connection#goldleaf$broadcastState}
+     * without touching Netty's {@code DefaultAttributeMap} ({@code goldleaf-ADR-039}).
+     */
+    static ChannelBroadcastState resolveConnectionState(
+        final Connection connection,
+        final Channel channel,
+        final long currentEpoch
+    ) {
+        ChannelBroadcastState state;
+        final Object raw = connection.goldleaf$broadcastState;
+        if (raw instanceof ChannelBroadcastState existing) {
+            state = existing;
+        } else {
+            state = new ChannelBroadcastState();
+            connection.goldleaf$broadcastState = state;
+        }
+        refreshChannelStateIfNeeded(connection, channel, state, currentEpoch);
+        return state;
+    }
+
+    static ChannelBroadcastState resolveChannelState(final Channel channel, final long currentEpoch) {
+        ChannelBroadcastState state = channel.attr(BROADCAST_STATE_KEY).get();
+        if (state == null) {
+            state = new ChannelBroadcastState();
+            channel.attr(BROADCAST_STATE_KEY).set(state);
+        }
+        refreshChannelStateIfNeeded(null, channel, state, currentEpoch);
+        return state;
+    }
+
+    private static @Nullable ChannelHandlerContext nextNettyCtx(final ChannelHandlerContext ctx) {
+        if (NETTY_CTX_NEXT_VH == null || NETTY_ABSTRACT_CTX_CLASS == null || !NETTY_ABSTRACT_CTX_CLASS.isInstance(ctx)) {
+            return null;
+        }
+        return (ChannelHandlerContext) NETTY_CTX_NEXT_VH.getVolatile(ctx);
+    }
+
+    private static void refreshChannelStateIfNeeded(
+        final @Nullable Connection connection,
+        final Channel channel,
+        final ChannelBroadcastState state,
+        final long currentEpoch
+    ) {
+        if (currentEpoch != Long.MIN_VALUE && state.checkedEpoch == currentEpoch) {
+            return;
+        }
+
+        final boolean active = channel.isActive();
+        if (!active) {
+            final boolean changed = state.activeInEpoch
+                || !state.hasInterceptor
+                || state.canPreFrame
+                || state.encoderCtx != null
+                || state.prependerCtx != null;
+            state.checkedEpoch = currentEpoch;
+            state.activeInEpoch = false;
+            state.encoderCtx = null;
+            state.prependerCtx = null;
+            state.compressCtx = null;
+            state.compressEncoder = null;
+            state.canPreFrame = false;
+            state.encrypted = false;
+            state.compressionThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+            state.pipelineHandlerCount = -1;
+            state.hasInterceptor = true;
+            if (changed) {
+                GLOBAL_STATE_CHANGE_EPOCH.incrementAndGet();
+            }
+            return;
+        }
+
+        final ChannelPipeline pipeline = channel.pipeline();
+        final int connPipelineEpoch = connection != null ? connection.goldleaf$pipelineMutationEpoch : 0;
+
+        // Zero-allocation Netty pipeline chain walk: detects dynamic third-party handler injection
+        // (GrimAC, PacketEvents, ViaVersion, ProtocolLib) without allocating pipeline.names() (S-004).
+        if (NETTY_CTX_NEXT_VH != null && NETTY_ABSTRACT_CTX_CLASS != null) {
+            final ChannelHandlerContext first = pipeline.firstContext();
+            if (first == null || NETTY_ABSTRACT_CTX_CLASS.isInstance(first)) {
+                if (state.pipelineHandlerCount >= 0 && state.pipelineEpoch == connPipelineEpoch) {
+                    int count = 0;
+                    long idXor = 0L;
+                    long idSum = 0L;
+                    ChannelHandlerContext cur = first;
+                    while (cur != null) {
+                        final ChannelHandlerContext nxt = nextNettyCtx(cur);
+                        if (nxt == null) {
+                            break; // tail context sentinel
+                        }
+                        count++;
+                        final int h = System.identityHashCode(cur);
+                        idXor ^= (h * 0x9E3779B97F4A7C15L);
+                        idSum += h;
+                        cur = nxt;
+                    }
+                    if (count == state.pipelineHandlerCount
+                        && idXor == state.pipelineIdentityXor
+                        && idSum == state.pipelineIdentitySum
+                        && (state.encoderCtx == null || !state.encoderCtx.isRemoved())
+                        && (state.prependerCtx == null || !state.prependerCtx.isRemoved())
+                        && (state.compressCtx == null || !state.compressCtx.isRemoved())
+                        && (state.compressEncoder == null || state.compressEncoder.getThreshold() == state.compressionThreshold)) {
+                        state.activeInEpoch = true;
+                        state.checkedEpoch = currentEpoch;
+                        return;
+                    }
+                }
+                refreshFromNettyCtxChain(pipeline, first, state, currentEpoch, connPipelineEpoch);
+                return;
+            }
+        }
+
+        refreshFromPipelineNamesFallback(pipeline, state, currentEpoch, connPipelineEpoch);
+    }
+
+    private static void refreshFromNettyCtxChain(
+        final ChannelPipeline pipeline,
+        final @Nullable ChannelHandlerContext first,
+        final ChannelBroadcastState state,
+        final long currentEpoch,
+        final int connPipelineEpoch
+    ) {
+        final boolean wasInitialized = state.pipelineHandlerCount >= 0;
+        final boolean prevActive = state.activeInEpoch;
+        final boolean prevInterceptor = state.hasInterceptor;
+        final boolean prevCanPreFrame = state.canPreFrame;
+        final int prevThresh = state.compressionThreshold;
+        final ChannelHandlerContext prevEnc = state.encoderCtx;
+        final ChannelHandlerContext prevPrep = state.prependerCtx;
+
+        state.checkedEpoch = currentEpoch;
+        state.activeInEpoch = true;
+        state.encoderCtx = null;
+        state.prependerCtx = null;
+        state.compressCtx = null;
+        state.compressEncoder = null;
+        state.canPreFrame = false;
+        state.encrypted = false;
+        state.compressionThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        state.pipelineEpoch = connPipelineEpoch;
+
+        int count = 0;
+        long idXor = 0L;
+        long idSum = 0L;
+        int prependerIdx = -1;
+        int encoderIdx = -1;
+        boolean hasInterceptor = false;
+        boolean sawCompressBetween = false;
+        boolean unexpectedBetween = false;
+        ChannelHandlerContext encoderCtx = null;
+        ChannelHandlerContext prependerCtx = null;
+        ChannelHandlerContext compressCtx = null;
+        ChannelHandlerContext encryptCtx = null;
+
+        ChannelHandlerContext cur = first;
+        while (cur != null) {
+            final ChannelHandlerContext nxt = nextNettyCtx(cur);
+            if (nxt == null) {
+                break; // Netty DefaultChannelPipeline tail sentinel
+            }
+            final int idx = count++;
+            final int h = System.identityHashCode(cur);
+            idXor ^= (h * 0x9E3779B97F4A7C15L);
+            idSum += h;
+
+            final String name = cur.name();
+            if (!hasInterceptor && isInterceptorHandlerName(name)) {
+                hasInterceptor = true;
+            }
+            if (HandlerNames.PREPENDER.equals(name)) {
+                prependerIdx = idx;
+                prependerCtx = cur;
+            } else if (HandlerNames.ENCODER.equals(name)) {
+                encoderIdx = idx;
+                encoderCtx = cur;
+            } else if (HandlerNames.COMPRESS.equals(name)) {
+                compressCtx = cur;
+                if (prependerIdx >= 0 && encoderIdx < 0) {
+                    if (!sawCompressBetween) {
+                        sawCompressBetween = true;
+                    } else {
+                        unexpectedBetween = true;
+                    }
+                }
+            } else if (HandlerNames.ENCRYPT.equals(name)) {
+                encryptCtx = cur;
+                if (prependerIdx >= 0 && encoderIdx < 0) {
+                    unexpectedBetween = true;
+                }
+            } else if (prependerIdx >= 0 && encoderIdx < 0) {
+                unexpectedBetween = true;
+            }
+            cur = nxt;
+        }
+
+        state.pipelineHandlerCount = count;
+        state.pipelineIdentityXor = idXor;
+        state.pipelineIdentitySum = idSum;
+        state.encoderCtx = encoderCtx;
+        if (encoderCtx == null || encoderCtx.isRemoved()) {
+            state.hasInterceptor = true;
+            if (wasInitialized) {
+                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+            }
+            return;
+        }
+        state.hasInterceptor = hasInterceptor;
+        if (hasInterceptor || prependerIdx < 0 || encoderIdx <= prependerIdx || unexpectedBetween) {
+            if (wasInitialized) {
+                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+            }
+            return;
+        }
+        if (prependerCtx == null
+            || prependerCtx.isRemoved()
+            || !(prependerCtx.handler() instanceof Varint21LengthFieldPrepender)) {
+            if (wasInitialized) {
+                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+            }
+            return;
+        }
+
+        final int threshold;
+        if (sawCompressBetween) {
+            if (compressCtx == null
+                || compressCtx.isRemoved()
+                || !(compressCtx.handler() instanceof CompressionEncoder ce)) {
+                if (wasInitialized) {
+                    bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+                }
+                return;
+            }
+            threshold = ce.getThreshold();
+            if (threshold < 0) {
+                if (wasInitialized) {
+                    bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+                }
+                return;
+            }
+            state.compressCtx = compressCtx;
+            state.compressEncoder = ce;
+        } else {
+            threshold = UNCOMPRESSED_THRESHOLD;
+        }
+
+        state.encrypted = encryptCtx != null && !encryptCtx.isRemoved();
+        state.prependerCtx = prependerCtx;
+        state.compressionThreshold = threshold;
+        state.canPreFrame = true;
+        if (wasInitialized) {
+            bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+        }
+    }
+
+    private static void bumpGlobalIfStateChanged(
+        final ChannelBroadcastState state,
+        final boolean prevActive,
+        final boolean prevInterceptor,
+        final boolean prevCanPreFrame,
+        final int prevThresh,
+        final @Nullable ChannelHandlerContext prevEnc,
+        final @Nullable ChannelHandlerContext prevPrep
+    ) {
+        if (state.activeInEpoch != prevActive
+            || state.hasInterceptor != prevInterceptor
+            || state.canPreFrame != prevCanPreFrame
+            || state.compressionThreshold != prevThresh
+            || state.encoderCtx != prevEnc
+            || state.prependerCtx != prevPrep) {
+            GLOBAL_STATE_CHANGE_EPOCH.incrementAndGet();
+        }
+    }
+
+    private static void refreshFromPipelineNamesFallback(
+        final ChannelPipeline pipeline,
+        final ChannelBroadcastState state,
+        final long currentEpoch,
+        final int connPipelineEpoch
+    ) {
+        state.checkedEpoch = currentEpoch;
+        state.activeInEpoch = true;
+        state.encoderCtx = null;
+        state.prependerCtx = null;
+        state.compressCtx = null;
+        state.compressEncoder = null;
+        state.canPreFrame = false;
+        state.encrypted = false;
+        state.compressionThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        state.pipelineEpoch = connPipelineEpoch;
+        state.pipelineHandlerCount = -1;
+
+        final ChannelHandlerContext encoderCtx = pipeline.context(HandlerNames.ENCODER);
+        state.encoderCtx = encoderCtx;
+        if (encoderCtx == null || encoderCtx.isRemoved()) {
+            state.hasInterceptor = true;
+            return;
+        }
+
+        final List<String> names = pipeline.names();
+        int prependerIdx = -1;
+        int encoderIdx = -1;
+        boolean hasInterceptor = false;
+        for (int i = 0, n = names.size(); i < n; i++) {
+            final String name = names.get(i);
+            if (isInterceptorHandlerName(name)) {
+                hasInterceptor = true;
+                break;
+            }
+            if (HandlerNames.PREPENDER.equals(name)) {
+                prependerIdx = i;
+            } else if (HandlerNames.ENCODER.equals(name)) {
+                encoderIdx = i;
+            }
+        }
+        state.hasInterceptor = hasInterceptor;
+        if (hasInterceptor || prependerIdx < 0 || encoderIdx <= prependerIdx) {
+            return;
+        }
+
+        final ChannelHandlerContext prependerCtx = pipeline.context(HandlerNames.PREPENDER);
+        if (prependerCtx == null
+            || prependerCtx.isRemoved()
+            || !(prependerCtx.handler() instanceof Varint21LengthFieldPrepender)) {
+            return;
+        }
+
+        // Fail closed: only an optional CompressionEncoder may sit strictly between prepender and encoder.
+        boolean sawCompress = false;
+        for (int i = prependerIdx + 1; i < encoderIdx; i++) {
+            final String between = names.get(i);
+            if (HandlerNames.COMPRESS.equals(between) && !sawCompress) {
+                sawCompress = true;
+            } else {
+                return;
+            }
+        }
+
+        final int threshold;
+        if (sawCompress) {
+            final ChannelHandlerContext compressCtx = pipeline.context(HandlerNames.COMPRESS);
+            if (compressCtx == null
+                || compressCtx.isRemoved()
+                || !(compressCtx.handler() instanceof CompressionEncoder ce)) {
+                return;
+            }
+            threshold = ce.getThreshold();
+            if (threshold < 0) {
+                return;
+            }
+            state.compressCtx = compressCtx;
+            state.compressEncoder = ce;
+        } else {
+            threshold = UNCOMPRESSED_THRESHOLD;
+        }
+
+        final ChannelHandlerContext encryptCtx = pipeline.context(HandlerNames.ENCRYPT);
+        state.encrypted = encryptCtx != null && !encryptCtx.isRemoved();
+        state.prependerCtx = prependerCtx;
+        state.compressionThreshold = threshold;
+        state.canPreFrame = true;
+        GLOBAL_STATE_CHANGE_EPOCH.incrementAndGet();
     }
 
     /**
@@ -235,17 +1921,12 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             if (player == null || player.connection == null || player.connection.connection == null) {
                 return true;
             }
-            final var channel = player.connection.connection.channel;
-            if (channel == null || !channel.isActive()
-                || channel.pipeline().context(net.minecraft.network.HandlerNames.ENCODER) == null) {
+            final Connection conn = player.connection.connection;
+            final Channel channel = conn.channel;
+            if (channel == null || !channel.isActive()) {
                 return true;
             }
-            for (final Map.Entry<String, ChannelHandler> entry : channel.pipeline()) {
-                if (isInterceptorHandlerName(entry.getKey())) {
-                    return true;
-                }
-            }
-            return false;
+            return resolveConnectionState(conn, channel, currentBatchEpoch()).hasInterceptor;
         } catch (final Throwable t) {
             if (t instanceof Error err) {
                 throw err;
@@ -262,11 +1943,15 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final Packet<? super ClientGamePacketListener> packet
     ) {
         final int threshold = GoldLeafConfig.get().network.entityTrackerSharedBroadcastThreshold;
-        if (threshold <= 0 || seenBy.size() < threshold || !isEligiblePacket(packet)) {
+        final int viewerCount = seenBy.size();
+        if (threshold <= 0 || viewerCount < threshold || !isEligiblePacket(packet)) {
             return false;
         }
         if (this.packetSerializer == null || this.sliceSink == null) {
             return false;
+        }
+        if (this.useDefaultChannelFastPath) {
+            return this.tryBroadcastFastPath(entity, seenBy, viewerCount, threshold, packet);
         }
         final BroadcastResult result = broadcastGeneric(
             seenBy,
@@ -284,6 +1969,1186 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.fallbackCount.incrementAndGet();
         }
         return result.usedSharedBuffer();
+    }
+
+    private boolean tryBroadcastFastPath(
+        final Entity entity,
+        final Set<ServerPlayerConnection> seenBy,
+        final int viewerCount,
+        final int threshold,
+        final Packet<? super ClientGamePacketListener> packet
+    ) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        final long currentEpoch = batch.depth > 0 ? batch.batchEpoch : Long.MIN_VALUE;
+
+        // Verified full-chunk crowd proxy fan-out: coalesces ALL moving entities in a chunk into ONE
+        // stable OP_FANOUT_BATCH per chunk per tick (O(N) shard->proxy, zero OP_GROUP_UPSERT thrashing).
+        final boolean proxyFanOutEnabled = batch.depth > 0
+            && QuicksilverEntityFanOutSender.isConfigEnabled()
+            && QuicksilverEntityFanOutSender.global().hasAnyCapablePlayer()
+            && (BroadcastLodController.classifyPacket(packet) != BroadcastLodController.PACKET_CRITICAL
+                || packet instanceof ClientboundEntityPositionSyncPacket);
+        if (proxyFanOutEnabled && seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+            final NearbyPlayers.TrackedChunk verifiedChunk = versionedSeenBy.goldleaf$getVerifiedChunkIfCurrent();
+            if (verifiedChunk != null
+                && this.tryBroadcastChunkProxyFanOut(entity, verifiedChunk, packet, batch, currentEpoch)) {
+                this.sharedBroadcastCount.incrementAndGet();
+                return true;
+            }
+        }
+
+        final BroadcastLodController lod = batch.activeLod;
+        final byte pktKind = lod != null ? BroadcastLodController.classifyPacket(packet) : BroadcastLodController.PACKET_CRITICAL;
+        final boolean lodActive = lod != null
+            && pktKind != BroadcastLodController.PACKET_CRITICAL
+            && lod.isLodActiveForViewerCount(viewerCount);
+
+        if (lodActive) {
+            // Tier A O(1) lossless Ring-1 / zero-drop fast-pass: when a verified full-chunk crowd
+            // guarantees zero decimated viewers and zero Ring-2 position-sync splits, skip O(N)
+            // per-viewer LOD splitting and dispatch via O(eventLoopCount) bulk-run group waves (S-001).
+            if (batch.depth > 0 && seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+                final NearbyPlayers.TrackedChunk verifiedChunk = versionedSeenBy.goldleaf$getVerifiedChunkIfCurrent();
+                if (verifiedChunk != null) {
+                    final WaveViewerGroup group = resolveOrBuildVerifiedGroup(verifiedChunk, batch, currentEpoch);
+                    if (group != null) {
+                        final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
+                        final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+                        boolean canBypassLod = group.isWithinHorizontalRadiusSq(entity.getX(), entity.getZ(), losslessRadiusSq);
+                        if (!canBypassLod && pktKind == BroadcastLodController.PACKET_COSMETIC_STATELESS) {
+                            final int entityId = entity.getId();
+                            final long gameTime = batch.activeGameTime;
+                            canBypassLod = lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime)
+                                && lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime);
+                        }
+                        if (canBypassLod) {
+                            final int groupOutcome = this.tryBroadcastResolvedGroup(
+                                entity, group, threshold, packet, batch, currentEpoch
+                            );
+                            if (groupOutcome > 0) {
+                                this.sharedBroadcastCount.incrementAndGet();
+                                return true;
+                            }
+                            if (groupOutcome == 0) {
+                                this.fallbackCount.incrementAndGet();
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return this.tryBroadcastWithLod(entity, seenBy, viewerCount, packet, pktKind, lod, batch, currentEpoch);
+        }
+
+        // Tier A: O(1) per-EventLoop group-exclude dispatch for verified full-chunk crowds inside newTrackerTick().
+        if (batch.depth > 0 && seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+            final NearbyPlayers.TrackedChunk verifiedChunk = versionedSeenBy.goldleaf$getVerifiedChunkIfCurrent();
+            if (verifiedChunk != null) {
+                final int groupOutcome = this.tryBroadcastVerifiedGroup(
+                    entity, verifiedChunk, threshold, packet, batch, currentEpoch
+                );
+                if (groupOutcome > 0) {
+                    this.sharedBroadcastCount.incrementAndGet();
+                    return true;
+                }
+                if (groupOutcome == 0) {
+                    this.fallbackCount.incrementAndGet();
+                    return false;
+                }
+                // groupOutcome < 0: fall through to Tier B (e.g., oversize packet failing pre-framing).
+            }
+        }
+
+        // Tier B: Optimized single-pass general fast path with dense VersionedSeenBySet snapshot caching.
+        ServerPlayerConnection[] viewers;
+        Channel[] channels;
+        ChannelBroadcastState[] states;
+        boolean usedScratch = false;
+
+        int count = 0;
+        int eligibleCount = 0;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount = 0;
+        if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+            final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
+            cached.ensureStatesResolved(currentEpoch, batch.refreshedPlayersEpoch);
+            viewers = cached.viewers;
+            channels = cached.eligibleChannels;
+            states = cached.eligibleStates;
+            count = cached.count;
+            eligibleCount = cached.eligibleCount;
+            primaryThreshold = cached.primaryThreshold;
+            preFrameCount = cached.preFrameCount;
+        } else {
+            batch.ensureViewerCapacity(viewerCount);
+            viewers = batch.viewerScratch;
+            channels = batch.channelScratch;
+            states = batch.stateScratch;
+            usedScratch = true;
+        }
+        try {
+            if (usedScratch) {
+                for (final ServerPlayerConnection viewer : seenBy) {
+                    if (count >= viewers.length) {
+                        break;
+                    }
+                    viewers[count] = viewer;
+                    Channel ch = null;
+                    ChannelBroadcastState st = null;
+                    try {
+                        final var player = viewer != null ? viewer.getPlayer() : null;
+                        if (player != null && player.connection != null && player.connection.connection != null) {
+                            final Connection conn = player.connection.connection;
+                            final Channel candidate = conn.channel;
+                            if (candidate != null) {
+                                final ChannelBroadcastState resolved = resolveConnectionState(conn, candidate, currentEpoch);
+                                if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
+                                    ch = candidate;
+                                    st = resolved;
+                                    eligibleCount++;
+                                    if (resolved.canPreFrame && resolved.prependerCtx != null) {
+                                        if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                            primaryThreshold = resolved.compressionThreshold;
+                                        }
+                                        if (resolved.compressionThreshold == primaryThreshold) {
+                                            preFrameCount++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (final Throwable t) {
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
+                        LOGGER.warn("Falling back to per-player packet send after channel inspection error", t);
+                    }
+                    channels[count] = ch;
+                    states[count] = st;
+                    count++;
+                }
+            }
+
+            if (eligibleCount < threshold) {
+                this.fallbackCount.incrementAndGet();
+                return false;
+            }
+
+            if (this.cachedPlayProtocol != null) {
+                if (!serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                    this.fallbackCount.incrementAndGet();
+                    return false;
+                }
+                try {
+                    final int slabOffset = batch.framedSlabLen;
+                    final int framedLen = preFrameCount > 0
+                        ? frameWirePacketIntoBatch(batch.serializeScratch, primaryThreshold, batch)
+                        : -1;
+                    final boolean canUsePreFramed = framedLen > 0;
+                    final boolean needsEncoderFallback = eligibleCount > (canUsePreFramed ? preFrameCount : 0);
+                    dispatchPreFramedOrFallback(
+                        batch.serializeScratch,
+                        channels,
+                        states,
+                        count,
+                        viewers,
+                        packet,
+                        batch,
+                        currentEpoch,
+                        primaryThreshold,
+                        slabOffset,
+                        framedLen,
+                        canUsePreFramed,
+                        needsEncoderFallback
+                    );
+                } finally {
+                    batch.serializeScratch.clear();
+                }
+            } else {
+                final ByteBuf sharedBuf;
+                try {
+                    sharedBuf = this.packetSerializer.apply(packet);
+                } catch (final Throwable t) {
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
+                    LOGGER.warn("SharedBroadcastPacketEncoder failed to serialize packet {}; falling back", packet.getClass().getName(), t);
+                    this.fallbackCount.incrementAndGet();
+                    return false;
+                }
+                if (sharedBuf == null) {
+                    this.fallbackCount.incrementAndGet();
+                    return false;
+                }
+                try {
+                    final int slabOffset = batch.framedSlabLen;
+                    final int framedLen = preFrameCount > 0
+                        ? frameWirePacketIntoBatch(sharedBuf, primaryThreshold, batch)
+                        : -1;
+                    final boolean canUsePreFramed = framedLen > 0;
+                    final boolean needsEncoderFallback = eligibleCount > (canUsePreFramed ? preFrameCount : 0);
+                    dispatchPreFramedOrFallback(
+                        sharedBuf,
+                        channels,
+                        states,
+                        count,
+                        viewers,
+                        packet,
+                        batch,
+                        currentEpoch,
+                        primaryThreshold,
+                        slabOffset,
+                        framedLen,
+                        canUsePreFramed,
+                        needsEncoderFallback
+                    );
+                } finally {
+                    ReferenceCountUtil.safeRelease(sharedBuf);
+                }
+            }
+            this.sharedBroadcastCount.incrementAndGet();
+            return true;
+        } finally {
+            if (usedScratch) {
+                for (int i = 0; i < count; i++) {
+                    viewers[i] = null;
+                    channels[i] = null;
+                    states[i] = null;
+                }
+            }
+        }
+    }
+
+    /**
+     * Coalesces a verified full-chunk crowd packet onto {@link QuicksilverEntityFanOutSender.TickBatch}
+     * using one stable {@code groupId} per chunk (with per-packet {@code excludeUuid} for player entities),
+     * falling back transparently to per-viewer delivery for any non-capable or intercepted viewer ({@code S-004}).
+     */
+    private boolean tryBroadcastChunkProxyFanOut(
+        final Entity entity,
+        final NearbyPlayers.TrackedChunk verifiedChunk,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        ChunkProxyFanOutGroup fanGroup = batch.findFanOutGroupForChunk(verifiedChunk);
+        if (fanGroup == null) {
+            fanGroup = buildChunkProxyFanOutGroup(verifiedChunk, batch, currentEpoch);
+            batch.mapChunkToFanOutGroup(verifiedChunk, fanGroup);
+        }
+        if (!fanGroup.eligible || fanGroup.capableUuids == null || fanGroup.carrier == null) {
+            return false;
+        }
+
+        final byte[] rawBytes;
+        if (this.cachedPlayProtocol != null) {
+            if (!serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                return false;
+            }
+            try {
+                final int len = batch.serializeScratch.readableBytes();
+                if (len <= 0) {
+                    return false;
+                }
+                rawBytes = new byte[len];
+                batch.serializeScratch.getBytes(batch.serializeScratch.readerIndex(), rawBytes);
+            } finally {
+                batch.serializeScratch.clear();
+            }
+        } else {
+            final ByteBuf serialized = this.packetSerializer.apply(packet);
+            if (serialized == null) {
+                return false;
+            }
+            try {
+                final int len = serialized.readableBytes();
+                if (len <= 0) {
+                    return false;
+                }
+                rawBytes = new byte[len];
+                serialized.getBytes(serialized.readerIndex(), rawBytes);
+            } finally {
+                ReferenceCountUtil.safeRelease(serialized);
+            }
+        }
+
+        final java.util.UUID excludeSelf = (entity instanceof ServerPlayer selfPlayer) ? selfPlayer.getUUID() : null;
+        batch.entityFanOutBatch.enqueue(
+            fanGroup.capableUuids,
+            fanGroup.capableCount,
+            excludeSelf,
+            fanGroup.carrier,
+            rawBytes,
+            fanGroup.minMaxWaveBytes
+        );
+
+        // Deliver directly to any non-Quicksilver or intercepted viewers in this chunk (S-004).
+        if (fanGroup.fallbackCount > 0 && fanGroup.fallbackConns != null) {
+            for (int i = 0; i < fanGroup.fallbackCount; i++) {
+                if (fanGroup.fallbackPlayers != null && fanGroup.fallbackPlayers[i] == entity) {
+                    continue;
+                }
+                final ServerPlayerConnection fb = fanGroup.fallbackConns[i];
+                if (fb != null) {
+                    fb.send(packet);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static ChunkProxyFanOutGroup buildChunkProxyFanOutGroup(
+        final NearbyPlayers.TrackedChunk verifiedChunk,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        final ReferenceList<ServerPlayer> chunkPlayers = verifiedChunk.getPlayers(NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
+        if (chunkPlayers == null) {
+            return ChunkProxyFanOutGroup.INELIGIBLE;
+        }
+        final int totalPlayers = chunkPlayers.size();
+        final int minViewers = QuicksilverEntityFanOutSender.minViewers();
+        if (totalPlayers < minViewers) {
+            return ChunkProxyFanOutGroup.INELIGIBLE;
+        }
+        final QuicksilverEntityFanOutSender fanOut = QuicksilverEntityFanOutSender.global();
+        final ServerPlayer[] rawPlayers = chunkPlayers.getRawDataUnchecked();
+        batch.ensureViewerCapacity(totalPlayers);
+        final java.util.UUID[] uuids = batch.fanOutUuidScratch;
+        final ServerPlayerConnection[] fallbackConns = batch.viewerScratch;
+        ServerPlayer[] fallbackPlayers = null;
+        int capableCount = 0;
+        int fallbackCount = 0;
+        ServerPlayerConnection carrier = null;
+        int minMaxWave = QuicksilverEntityFanOutSender.DEFAULT_MAX_WAVE_BYTES;
+
+        try {
+            for (int i = 0; i < totalPlayers; i++) {
+                final ServerPlayer p = rawPlayers[i];
+                if (p == null || p.isShardReplica || p.connection == null) {
+                    continue;
+                }
+                final Connection conn = p.connection.connection;
+                final Channel ch = conn != null ? conn.channel : null;
+                boolean okForFanOut = false;
+                if (conn != null && ch != null) {
+                    final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                    if (st.activeInEpoch && !st.hasInterceptor) {
+                        final java.util.UUID pid = p.getUUID();
+                        if (fanOut.isCapable(pid)) {
+                            uuids[capableCount++] = pid;
+                            if (carrier == null) {
+                                carrier = p.connection;
+                            }
+                            final int mw = fanOut.maxWaveBytes(pid);
+                            if (mw < minMaxWave) {
+                                minMaxWave = mw;
+                            }
+                            okForFanOut = true;
+                        }
+                    }
+                }
+                if (!okForFanOut) {
+                    if (fallbackPlayers == null) {
+                        fallbackPlayers = new ServerPlayer[totalPlayers];
+                    }
+                    fallbackPlayers[fallbackCount] = p;
+                    fallbackConns[fallbackCount++] = p.connection;
+                }
+            }
+            if (capableCount < minViewers || carrier == null) {
+                return ChunkProxyFanOutGroup.INELIGIBLE;
+            }
+            final java.util.UUID[] groupUuids = Arrays.copyOf(uuids, capableCount);
+            final ServerPlayer[] fbPlayers = fallbackCount > 0 && fallbackPlayers != null
+                ? Arrays.copyOf(fallbackPlayers, fallbackCount)
+                : null;
+            final ServerPlayerConnection[] fbConns = fallbackCount > 0
+                ? Arrays.copyOf(fallbackConns, fallbackCount)
+                : null;
+            return new ChunkProxyFanOutGroup(
+                true, groupUuids, capableCount, carrier, minMaxWave, fbPlayers, fbConns, fallbackCount
+            );
+        } finally {
+            for (int i = 0; i < capableCount; i++) {
+                uuids[i] = null;
+            }
+            for (int i = 0; i < fallbackCount; i++) {
+                fallbackConns[i] = null;
+            }
+        }
+    }
+
+    private boolean tryBroadcastWithLod(
+        final Entity entity,
+        final Set<ServerPlayerConnection> seenBy,
+        final int viewerCount,
+        final Packet<? super ClientGamePacketListener> packet,
+        final byte pktKind,
+        final BroadcastLodController lod,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
+        final int entityId = entity.getId();
+        final long gameTime = batch.activeGameTime;
+        final boolean ring2Due = lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime);
+        final boolean ring3Due = lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime);
+        final double ex = entity.getX();
+        final double ez = entity.getZ();
+        final boolean splitPosSync = pktKind == BroadcastLodController.PACKET_COSMETIC_POS;
+
+        batch.ensureViewerCapacity(viewerCount);
+        final ServerPlayerConnection[] r1Viewers = batch.viewerScratch;
+        final Channel[] r1Channels = batch.channelScratch;
+        final ChannelBroadcastState[] r1States = batch.stateScratch;
+        final ServerPlayerConnection[] r2Viewers = batch.ring2ViewerScratch;
+        final Channel[] r2Channels = batch.ring2ChannelScratch;
+        final ChannelBroadcastState[] r2States = batch.ring2StateScratch;
+
+        int r1Count = 0, r1Eligible = 0, r1PrimaryThresh = INELIGIBLE_COMPRESSION_THRESHOLD, r1PreFrame = 0;
+        int r2Count = 0, r2Eligible = 0, r2PrimaryThresh = INELIGIBLE_COMPRESSION_THRESHOLD, r2PreFrame = 0;
+        int dropped = 0;
+
+        try {
+            if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+                final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
+                cached.ensureStatesResolved(currentEpoch, batch.refreshedPlayersEpoch);
+                final int cachedCount = Math.min(cached.count, r1Viewers.length);
+                for (int i = 0; i < cachedCount; i++) {
+                    final ServerPlayer player = cached.players[i];
+                    final Channel ch = cached.eligibleChannels[i];
+                    final ChannelBroadcastState st = cached.eligibleStates[i];
+                    int ring = BroadcastLodController.RING_1;
+                    // Never decimate channels with active packet interceptors (e.g. GrimAC / PacketEvents, ADR-009).
+                    if (player != null && ch != null) {
+                        final double dx = player.getX() - ex;
+                        final double dz = player.getZ() - ez;
+                        ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
+                        if ((ring == BroadcastLodController.RING_2 && !ring2Due)
+                            || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
+                            dropped++;
+                            continue;
+                        }
+                    }
+                    if (splitPosSync && ring != BroadcastLodController.RING_1) {
+                        r2Viewers[r2Count] = cached.viewers[i];
+                        r2Channels[r2Count] = ch;
+                        r2States[r2Count] = st;
+                        r2Count++;
+                        if (st != null) {
+                            r2Eligible++;
+                            if (st.canPreFrame && st.prependerCtx != null) {
+                                if (r2PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    r2PrimaryThresh = st.compressionThreshold;
+                                }
+                                if (st.compressionThreshold == r2PrimaryThresh) {
+                                    r2PreFrame++;
+                                }
+                            }
+                        }
+                    } else {
+                        r1Viewers[r1Count] = cached.viewers[i];
+                        r1Channels[r1Count] = ch;
+                        r1States[r1Count] = st;
+                        r1Count++;
+                        if (st != null) {
+                            r1Eligible++;
+                            if (st.canPreFrame && st.prependerCtx != null) {
+                                if (r1PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    r1PrimaryThresh = st.compressionThreshold;
+                                }
+                                if (st.compressionThreshold == r1PrimaryThresh) {
+                                    r1PreFrame++;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (final ServerPlayerConnection viewer : seenBy) {
+                    if (r1Count + r2Count >= r1Viewers.length) {
+                        break;
+                    }
+                    final ServerPlayer player = viewer != null ? viewer.getPlayer() : null;
+                    Channel ch = null;
+                    ChannelBroadcastState st = null;
+                    if (player != null && player.connection != null && player.connection.connection != null) {
+                        final Connection conn = player.connection.connection;
+                        final Channel candidate = conn.channel;
+                        if (candidate != null) {
+                            try {
+                                final ChannelBroadcastState resolved = resolveConnectionState(conn, candidate, currentEpoch);
+                                if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
+                                    ch = candidate;
+                                    st = resolved;
+                                }
+                            } catch (final Throwable t) {
+                                if (t instanceof Error err) {
+                                    throw err;
+                                }
+                                LOGGER.warn("Falling back to per-player packet send after channel inspection error", t);
+                            }
+                        }
+                    }
+                    int ring = BroadcastLodController.RING_1;
+                    // Never decimate channels with active packet interceptors (e.g. GrimAC / PacketEvents, ADR-009).
+                    if (player != null && ch != null) {
+                        final double dx = player.getX() - ex;
+                        final double dz = player.getZ() - ez;
+                        ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
+                        if ((ring == BroadcastLodController.RING_2 && !ring2Due)
+                            || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
+                            dropped++;
+                            continue;
+                        }
+                    }
+                    if (splitPosSync && ring != BroadcastLodController.RING_1) {
+                        r2Viewers[r2Count] = viewer;
+                        r2Channels[r2Count] = ch;
+                        r2States[r2Count] = st;
+                        r2Count++;
+                        if (st != null) {
+                            r2Eligible++;
+                            if (st.canPreFrame && st.prependerCtx != null) {
+                                if (r2PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    r2PrimaryThresh = st.compressionThreshold;
+                                }
+                                if (st.compressionThreshold == r2PrimaryThresh) {
+                                    r2PreFrame++;
+                                }
+                            }
+                        }
+                    } else {
+                        r1Viewers[r1Count] = viewer;
+                        r1Channels[r1Count] = ch;
+                        r1States[r1Count] = st;
+                        r1Count++;
+                        if (st != null) {
+                            r1Eligible++;
+                            if (st.canPreFrame && st.prependerCtx != null) {
+                                if (r1PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    r1PrimaryThresh = st.compressionThreshold;
+                                }
+                                if (st.compressionThreshold == r1PrimaryThresh) {
+                                    r1PreFrame++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (dropped > 0) {
+                TOTAL_LOD_DROPPED_DELIVERIES.addAndGet(dropped);
+            }
+            if (r1Count == 0 && r2Count == 0) {
+                return true;
+            }
+
+            if (r1Count > 0) {
+                this.dispatchLodSubset(packet, r1Viewers, r1Channels, r1States, r1Count, r1Eligible, r1PrimaryThresh, r1PreFrame, batch, currentEpoch);
+            }
+            if (r2Count > 0) {
+                final Packet<? super ClientGamePacketListener> syncPkt = ClientboundEntityPositionSyncPacket.of(entity);
+                this.dispatchLodSubset(syncPkt, r2Viewers, r2Channels, r2States, r2Count, r2Eligible, r2PrimaryThresh, r2PreFrame, batch, currentEpoch);
+            }
+            this.sharedBroadcastCount.incrementAndGet();
+            return true;
+        } finally {
+            for (int i = 0; i < r1Count; i++) {
+                r1Viewers[i] = null;
+                r1Channels[i] = null;
+                r1States[i] = null;
+            }
+            for (int i = 0; i < r2Count; i++) {
+                r2Viewers[i] = null;
+                r2Channels[i] = null;
+                r2States[i] = null;
+            }
+        }
+    }
+
+    private void dispatchLodSubset(
+        final Packet<? super ClientGamePacketListener> packet,
+        final ServerPlayerConnection[] viewers,
+        final Channel[] channels,
+        final ChannelBroadcastState[] states,
+        final int count,
+        final int eligibleCount,
+        final int primaryThreshold,
+        final int preFrameCount,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        if (eligibleCount == 0) {
+            for (int i = 0; i < count; i++) {
+                sendFallbackIfPresent(viewers, i, packet);
+            }
+            return;
+        }
+        if (this.cachedPlayProtocol != null) {
+            if (!serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                for (int i = 0; i < count; i++) {
+                    sendFallbackIfPresent(viewers, i, packet);
+                }
+                return;
+            }
+            try {
+                final int slabOffset = batch.framedSlabLen;
+                final int framedLen = preFrameCount > 0
+                    ? frameWirePacketIntoBatch(batch.serializeScratch, primaryThreshold, batch)
+                    : -1;
+                final boolean canUsePreFramed = framedLen > 0;
+                final boolean needsEncoderFallback = eligibleCount > (canUsePreFramed ? preFrameCount : 0);
+                dispatchPreFramedOrFallback(
+                    batch.serializeScratch,
+                    channels,
+                    states,
+                    count,
+                    viewers,
+                    packet,
+                    batch,
+                    currentEpoch,
+                    primaryThreshold,
+                    slabOffset,
+                    framedLen,
+                    canUsePreFramed,
+                    needsEncoderFallback
+                );
+            } finally {
+                batch.serializeScratch.clear();
+            }
+        } else {
+            final ByteBuf sharedBuf = this.packetSerializer.apply(packet);
+            if (sharedBuf == null) {
+                for (int i = 0; i < count; i++) {
+                    sendFallbackIfPresent(viewers, i, packet);
+                }
+                return;
+            }
+            try {
+                final int slabOffset = batch.framedSlabLen;
+                final int framedLen = preFrameCount > 0
+                    ? frameWirePacketIntoBatch(sharedBuf, primaryThreshold, batch)
+                    : -1;
+                final boolean canUsePreFramed = framedLen > 0;
+                final boolean needsEncoderFallback = eligibleCount > (canUsePreFramed ? preFrameCount : 0);
+                dispatchPreFramedOrFallback(
+                    sharedBuf,
+                    channels,
+                    states,
+                    count,
+                    viewers,
+                    packet,
+                    batch,
+                    currentEpoch,
+                    primaryThreshold,
+                    slabOffset,
+                    framedLen,
+                    canUsePreFramed,
+                    needsEncoderFallback
+                );
+            } finally {
+                ReferenceCountUtil.safeRelease(sharedBuf);
+            }
+        }
+    }
+
+    private static SeenByBroadcastCache getOrBuildSeenByCache(final ChunkMap.VersionedSeenBySet seenBy) {
+        final int epoch = seenBy.mutationEpoch();
+        final Object raw = seenBy.goldleaf$broadcastCache;
+        if (raw instanceof SeenByBroadcastCache existing && existing.seenByEpoch == epoch) {
+            return existing;
+        }
+        final int size = seenBy.size();
+        final ServerPlayerConnection[] viewers = new ServerPlayerConnection[size];
+        final ServerPlayer[] players = new ServerPlayer[size];
+        final Connection[] connections = new Connection[size];
+        final Channel[] channels = new Channel[size];
+        final int count = seenBy.goldleaf$copyRawInto(viewers);
+        for (int i = 0; i < count; i++) {
+            final ServerPlayerConnection viewer = viewers[i];
+            final ServerPlayer player = viewer != null ? viewer.getPlayer() : null;
+            players[i] = player;
+            if (player != null && player.connection != null && player.connection.connection != null) {
+                final Connection conn = player.connection.connection;
+                connections[i] = conn;
+                channels[i] = conn.channel;
+            }
+        }
+        final SeenByBroadcastCache built = new SeenByBroadcastCache(epoch, count, viewers, players, connections, channels);
+        seenBy.goldleaf$broadcastCache = built;
+        return built;
+    }
+
+    /**
+     * Dispatches an eligible packet via a deduplicated tick-scoped {@link WaveViewerGroup} in
+     * {@code O(eventLoopCount)} on the region tick thread.
+     *
+     * @return {@code 1} if delivered, {@code 0} if below threshold or serialization failed (caller
+     *         should fall back to vanilla per-player send), or {@code -1} to fall through to Tier B
+     */
+    private static @Nullable WaveViewerGroup resolveOrBuildVerifiedGroup(
+        final NearbyPlayers.TrackedChunk verifiedChunk,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        final WaveViewerGroup existing = batch.findGroupForChunk(verifiedChunk);
+        if (existing != null) {
+            return existing;
+        }
+        final ReferenceList<ServerPlayer> players =
+            verifiedChunk.getPlayers(NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
+        if (players == null) {
+            return null;
+        }
+        return buildOrDeduplicateGroup(verifiedChunk, players.getRawDataUnchecked(), players.size(), batch, currentEpoch);
+    }
+
+    private int tryBroadcastVerifiedGroup(
+        final Entity entity,
+        final NearbyPlayers.TrackedChunk verifiedChunk,
+        final int threshold,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        final WaveViewerGroup group = resolveOrBuildVerifiedGroup(verifiedChunk, batch, currentEpoch);
+        if (group == null) {
+            return -1;
+        }
+        return this.tryBroadcastResolvedGroup(entity, group, threshold, packet, batch, currentEpoch);
+    }
+
+    private int tryBroadcastResolvedGroup(
+        final Entity entity,
+        final WaveViewerGroup group,
+        final int threshold,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+
+        // Resolve optional self-exclusion (when entity is a ServerPlayer in its own chunk crowd).
+        ServerPlayerConnection excludeSelfConn = null;
+        int excludeSlot = -1;
+        int excludeLocalViewerId = -1;
+        boolean excludeIsEligible = false;
+        if (entity instanceof ServerPlayer selfPlayer && !selfPlayer.isShardReplica && selfPlayer.connection != null) {
+            excludeSelfConn = selfPlayer.connection;
+            final Connection selfConn = selfPlayer.connection.connection;
+            if (selfConn != null && selfConn.goldleaf$broadcastState instanceof ChannelBroadcastState selfSt
+                && selfSt.checkedEpoch == currentEpoch
+                && selfSt.activeInEpoch
+                && !selfSt.hasInterceptor
+                && selfSt.encoderCtx != null) {
+                if (selfSt.waveEpoch == currentEpoch
+                    && group.containsMember(selfSt.eventLoopSlot, selfSt.localViewerId)) {
+                    excludeSlot = selfSt.eventLoopSlot;
+                    excludeLocalViewerId = selfSt.localViewerId;
+                    excludeIsEligible = true;
+                } else if (group.fallbackCount > 0 && group.fallbackViewers != null) {
+                    for (int i = 0; i < group.fallbackCount; i++) {
+                        if (group.fallbackViewers[i] == excludeSelfConn && group.fallbackStates != null && group.fallbackStates[i] != null) {
+                            excludeIsEligible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        final int effectiveEligible = group.totalEligibleCount - (excludeIsEligible ? 1 : 0);
+        if (effectiveEligible < threshold) {
+            return 0;
+        }
+        if (group.bucketCount == 0) {
+            return -1;
+        }
+
+        final ByteBuf payload;
+        final boolean releasePayload;
+        if (this.cachedPlayProtocol != null) {
+            if (!serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                return 0;
+            }
+            payload = batch.serializeScratch;
+            releasePayload = false;
+        } else {
+            try {
+                payload = this.packetSerializer.apply(packet);
+            } catch (final Throwable t) {
+                if (t instanceof Error err) {
+                    throw err;
+                }
+                LOGGER.warn("SharedBroadcastPacketEncoder failed to serialize packet {}; falling back", packet.getClass().getName(), t);
+                return 0;
+            }
+            if (payload == null) {
+                return 0;
+            }
+            releasePayload = true;
+        }
+
+        try {
+            final int slabOffset = batch.framedSlabLen;
+            final int framedLen = frameWirePacketIntoBatch(payload, group.primaryThreshold, batch);
+            if (framedLen <= 0) {
+                return -1;
+            }
+
+            // O(eventLoopCount): append 1 group-exclude packet record per EventLoop bucket.
+            for (int s = 0; s < group.bucketCount; s++) {
+                final int slot = group.eventLoopSlots[s];
+                final int exclId = slot == excludeSlot ? excludeLocalViewerId : -1;
+                batch.buckets[slot].appendGroupPacket(group.bucketGroupIds[s], slabOffset, framedLen, exclId);
+            }
+
+            // Deliver to any mixed-interceptor or mismatched-threshold fallback viewers (fail-closed, S-004).
+            if (group.fallbackCount > 0 && group.fallbackViewers != null) {
+                ByteBuf fallbackSharedBuf = null;
+                try {
+                    for (int i = 0; i < group.fallbackCount; i++) {
+                        final ServerPlayerConnection fbViewer = group.fallbackViewers[i];
+                        if (fbViewer == null || fbViewer == excludeSelfConn) {
+                            continue;
+                        }
+                        final Channel fbCh = group.fallbackChannels != null ? group.fallbackChannels[i] : null;
+                        final ChannelBroadcastState fbSt = group.fallbackStates != null ? group.fallbackStates[i] : null;
+                        if (fbCh != null && fbSt != null) {
+                            if (fallbackSharedBuf == null) {
+                                fallbackSharedBuf = ByteBufAllocator.DEFAULT.ioBuffer(payload.readableBytes());
+                                fallbackSharedBuf.writeBytes(payload, payload.readerIndex(), payload.readableBytes());
+                            }
+                            writeFallbackSlice(fbCh, fbSt, fallbackSharedBuf, group.fallbackViewers, i, packet);
+                        } else {
+                            fbViewer.send(packet);
+                        }
+                    }
+                } finally {
+                    if (fallbackSharedBuf != null) {
+                        ReferenceCountUtil.safeRelease(fallbackSharedBuf);
+                    }
+                }
+            }
+            return 1;
+        } finally {
+            if (releasePayload) {
+                ReferenceCountUtil.safeRelease(payload);
+            } else {
+                batch.serializeScratch.clear();
+            }
+        }
+    }
+
+    private static @Nullable WaveViewerGroup buildOrDeduplicateGroup(
+        final NearbyPlayers.TrackedChunk chunk,
+        final ServerPlayer[] playersRaw,
+        final int playerCount,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        if (playerCount <= 0) {
+            return null;
+        }
+        batch.ensureViewerCapacity(playerCount);
+        final ServerPlayerConnection[] viewers = batch.viewerScratch;
+        final Channel[] channels = batch.channelScratch;
+        final ChannelBroadcastState[] states = batch.stateScratch;
+
+        int resolvedCount = 0;
+        int totalEligible = 0;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount = 0;
+        double minX = Double.POSITIVE_INFINITY;
+        double maxX = Double.NEGATIVE_INFINITY;
+        double minZ = Double.POSITIVE_INFINITY;
+        double maxZ = Double.NEGATIVE_INFINITY;
+        try {
+            for (int i = 0; i < playerCount; i++) {
+                final ServerPlayer player = playersRaw[i];
+                if (player == null || player.isShardReplica || player.connection == null) {
+                    continue;
+                }
+                final double px = player.getX();
+                final double pz = player.getZ();
+                if (px < minX) {
+                    minX = px;
+                }
+                if (px > maxX) {
+                    maxX = px;
+                }
+                if (pz < minZ) {
+                    minZ = pz;
+                }
+                if (pz > maxZ) {
+                    maxZ = pz;
+                }
+                viewers[resolvedCount] = player.connection;
+                Channel ch = null;
+                ChannelBroadcastState st = null;
+                final Connection conn = player.connection.connection;
+                if (conn != null) {
+                    final Channel candidate = conn.channel;
+                    if (candidate != null) {
+                        try {
+                            final ChannelBroadcastState resolved = resolveConnectionState(conn, candidate, currentEpoch);
+                            if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
+                                ch = candidate;
+                                st = resolved;
+                                totalEligible++;
+                                if (resolved.canPreFrame && resolved.prependerCtx != null) {
+                                    if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                        primaryThreshold = resolved.compressionThreshold;
+                                    }
+                                    if (resolved.compressionThreshold == primaryThreshold) {
+                                        if (resolved.waveEpoch != currentEpoch) {
+                                            final int slot = batch.getOrCreateEventLoopSlot(candidate.eventLoop());
+                                            resolved.eventLoopSlot = slot;
+                                            resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx);
+                                            resolved.waveEpoch = currentEpoch;
+                                        }
+                                        preFrameCount++;
+                                    }
+                                }
+                            }
+                        } catch (final Throwable t) {
+                            if (t instanceof Error err) {
+                                throw err;
+                            }
+                            LOGGER.warn("Falling back to per-player packet send after group channel inspection error", t);
+                        }
+                    }
+                }
+                channels[resolvedCount] = ch;
+                states[resolvedCount] = st;
+                resolvedCount++;
+            }
+
+            final WaveViewerGroup group = registerOrDeduplicateResolvedGroup(
+                chunk, viewers, channels, states, resolvedCount, totalEligible, primaryThreshold, preFrameCount, batch
+            );
+            if (resolvedCount > 0 && !group.hasViewerBounds) {
+                group.minViewerX = minX;
+                group.maxViewerX = maxX;
+                group.minViewerZ = minZ;
+                group.maxViewerZ = maxZ;
+                group.hasViewerBounds = true;
+            }
+            return group;
+        } finally {
+            for (int i = 0; i < resolvedCount; i++) {
+                viewers[i] = null;
+                channels[i] = null;
+                states[i] = null;
+            }
+        }
+    }
+
+    /**
+     * Builds (or deduplicates against an identical pure group in the current tick) a
+     * {@link WaveViewerGroup} from already-resolved channel/state arrays. Shared by production
+     * verified-chunk crowds and headless {@code Gate 1} unit tests.
+     */
+    static WaveViewerGroup registerOrDeduplicateResolvedGroup(
+        final NearbyPlayers.@Nullable TrackedChunk chunk,
+        final @Nullable ServerPlayerConnection @Nullable [] viewers,
+        final Channel[] channels,
+        final ChannelBroadcastState[] states,
+        final int resolvedCount,
+        final int totalEligible,
+        final int primaryThreshold,
+        final int preFrameCount,
+        final TrackerBatchState batch
+    ) {
+        final int fallbackCount = resolvedCount - preFrameCount;
+        final int totalBuckets = batch.bucketCount;
+        final int[] countsPerSlot = new int[totalBuckets];
+        long fpXor = 0L;
+        long fpSum = 0L;
+        for (int i = 0; i < resolvedCount; i++) {
+            final ChannelBroadcastState st = states[i];
+            if (st != null && st.canPreFrame && st.compressionThreshold == primaryThreshold && st.prependerCtx != null) {
+                countsPerSlot[st.eventLoopSlot]++;
+                final long mix = mixViewerKey(st.eventLoopSlot, st.localViewerId);
+                fpXor ^= mix;
+                fpSum += mix;
+            }
+        }
+
+        int activeSlots = 0;
+        for (int s = 0; s < totalBuckets; s++) {
+            if (countsPerSlot[s] > 0) {
+                activeSlots++;
+            }
+        }
+
+        final int[] slots = new int[activeSlots];
+        final int[][] members = new int[activeSlots][];
+        final int[] slotToIdx = new int[totalBuckets];
+        Arrays.fill(slotToIdx, -1);
+        int slotPos = 0;
+        for (int s = 0; s < totalBuckets; s++) {
+            if (countsPerSlot[s] > 0) {
+                slots[slotPos] = s;
+                members[slotPos] = new int[countsPerSlot[s]];
+                slotToIdx[s] = slotPos;
+                countsPerSlot[s] = 0;
+                slotPos++;
+            }
+        }
+
+        ServerPlayerConnection[] fbViewers = fallbackCount > 0 ? new ServerPlayerConnection[fallbackCount] : null;
+        Channel[] fbChannels = fallbackCount > 0 ? new Channel[fallbackCount] : null;
+        ChannelBroadcastState[] fbStates = fallbackCount > 0 ? new ChannelBroadcastState[fallbackCount] : null;
+        int fbPos = 0;
+        for (int i = 0; i < resolvedCount; i++) {
+            final ChannelBroadcastState st = states[i];
+            if (st != null && st.canPreFrame && st.compressionThreshold == primaryThreshold && st.prependerCtx != null) {
+                final int s = st.eventLoopSlot;
+                final int idx = slotToIdx[s];
+                members[idx][countsPerSlot[s]++] = st.localViewerId;
+            } else if (fbViewers != null) {
+                fbViewers[fbPos] = viewers != null ? viewers[i] : null;
+                fbChannels[fbPos] = channels[i];
+                fbStates[fbPos] = st;
+                fbPos++;
+            }
+        }
+        for (int idx = 0; idx < activeSlots; idx++) {
+            Arrays.sort(members[idx]);
+        }
+
+        if (fallbackCount == 0) {
+            for (int g = 0; g < batch.uniqueGroupCount; g++) {
+                final WaveViewerGroup existing = batch.uniqueGroups[g];
+                if (existing != null
+                    && existing.matchesPureGroup(totalEligible, primaryThreshold, activeSlots, fpXor, fpSum, slots, members)) {
+                    if (chunk != null) {
+                        batch.mapChunkToGroup(chunk, existing);
+                    }
+                    return existing;
+                }
+            }
+        }
+
+        final WaveViewerGroup built = new WaveViewerGroup();
+        built.totalEligibleCount = totalEligible;
+        built.primaryThreshold = primaryThreshold;
+        built.bucketCount = activeSlots;
+        built.eventLoopSlots = slots;
+        built.sortedMembers = members;
+        built.fingerprintXor = fpXor;
+        built.fingerprintSum = fpSum;
+        built.fallbackCount = fallbackCount;
+        built.fallbackViewers = fbViewers;
+        built.fallbackChannels = fbChannels;
+        built.fallbackStates = fbStates;
+        built.bucketGroupIds = new int[activeSlots];
+        built.memberBitsets = new long[activeSlots][];
+        for (int idx = 0; idx < activeSlots; idx++) {
+            final int slot = slots[idx];
+            final int[] m = members[idx];
+            built.bucketGroupIds[idx] = batch.buckets[slot].registerGroup(m);
+            final int maxId = m[m.length - 1];
+            final long[] bits = new long[(maxId >>> 6) + 1];
+            for (int j = 0; j < m.length; j++) {
+                final int vid = m[j];
+                bits[vid >>> 6] |= (1L << vid);
+            }
+            built.memberBitsets[idx] = bits;
+        }
+        batch.recordUniqueGroup(built);
+        if (chunk != null) {
+            batch.mapChunkToGroup(chunk, built);
+        }
+        return built;
+    }
+
+    /**
+     * Test helper exercising the exact {@link WaveViewerGroup} registration, cross-chunk
+     * deduplication, bitset-guarded self-exclusion, and {@link EventLoopBroadcastWave} bulk-run
+     * delivery over real Netty channels inside an active tracker batch.
+     */
+    static WaveViewerGroup registerGroupForTest(
+        final Channel[] channels,
+        final ChannelBroadcastState[] states,
+        final int count
+    ) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        if (batch.depth <= 0) {
+            throw new IllegalStateException("registerGroupForTest requires an active tracker batch");
+        }
+        final long currentEpoch = batch.batchEpoch;
+        int totalEligible = 0;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount = 0;
+        for (int i = 0; i < count; i++) {
+            final Channel ch = channels[i];
+            final ChannelBroadcastState st = states[i];
+            if (ch == null || st == null || !st.activeInEpoch || st.hasInterceptor || st.encoderCtx == null) {
+                continue;
+            }
+            totalEligible++;
+            if (st.canPreFrame && st.prependerCtx != null) {
+                if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                    primaryThreshold = st.compressionThreshold;
+                }
+                if (st.compressionThreshold == primaryThreshold) {
+                    if (st.waveEpoch != currentEpoch) {
+                        final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
+                        st.eventLoopSlot = slot;
+                        st.localViewerId = batch.buckets[slot].registerViewer(ch, st.prependerCtx);
+                        st.waveEpoch = currentEpoch;
+                    }
+                    preFrameCount++;
+                }
+            }
+        }
+        return registerOrDeduplicateResolvedGroup(
+            null, null, channels, states, count, totalEligible, primaryThreshold, preFrameCount, batch
+        );
+    }
+
+    static void dispatchGroupPayloadForTest(
+        final ByteBuf payload,
+        final WaveViewerGroup group,
+        final @Nullable ChannelBroadcastState excludeState
+    ) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        if (batch.depth <= 0) {
+            throw new IllegalStateException("dispatchGroupPayloadForTest requires an active tracker batch");
+        }
+        final int slabOffset = batch.framedSlabLen;
+        final int framedLen = frameWirePacketIntoBatch(payload, group.primaryThreshold, batch);
+        if (framedLen <= 0) {
+            throw new IllegalStateException("Failed to pre-frame test payload");
+        }
+        int excludeSlot = -1;
+        int excludeId = -1;
+        if (excludeState != null
+            && excludeState.waveEpoch == batch.batchEpoch
+            && group.containsMember(excludeState.eventLoopSlot, excludeState.localViewerId)) {
+            excludeSlot = excludeState.eventLoopSlot;
+            excludeId = excludeState.localViewerId;
+        }
+        for (int s = 0; s < group.bucketCount; s++) {
+            final int slot = group.eventLoopSlots[s];
+            final int exclForSlot = slot == excludeSlot ? excludeId : -1;
+            batch.buckets[slot].appendGroupPacket(group.bucketGroupIds[s], slabOffset, framedLen, exclForSlot);
+        }
+    }
+
+    static int currentUniqueGroupCountForTest() {
+        return TRACKER_BATCH.get().uniqueGroupCount;
+    }
+
+    private static long mixViewerKey(final int slot, final int localViewerId) {
+        long z = (((long) slot) << 32) ^ (localViewerId & 0xFFFFFFFFL);
+        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+        return z ^ (z >>> 31);
     }
 
     /**

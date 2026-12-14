@@ -93,8 +93,7 @@ public final class LcaMigrationCli {
         Path worldDir,
         @Nullable Path outputDir,
         boolean dryRun,
-        boolean verify,
-        boolean modeBLcd2
+        boolean verify
     ) {
         public Options {
             Objects.requireNonNull(from, "from");
@@ -169,7 +168,6 @@ public final class LcaMigrationCli {
         Path outputDir = null;
         boolean dryRun = false;
         boolean verify = false;
-        boolean modeBLcd2 = false;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -179,8 +177,6 @@ public final class LcaMigrationCli {
                 case "--output" -> outputDir = Path.of(requireArg(args, ++i, "--output"));
                 case "--dry-run" -> dryRun = true;
                 case "--verify" -> verify = true;
-                case "--mode-b" -> modeBLcd2 = true;
-                case "--no-lcd2" -> modeBLcd2 = false;
                 default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
             }
         }
@@ -189,7 +185,7 @@ public final class LcaMigrationCli {
                 "Usage: --from <mca|lca> --to <lca|mca> --world <dir> [--output <dir>] [--dry-run] [--verify]"
             );
         }
-        return new Options(from, to, worldDir, outputDir, dryRun, verify, modeBLcd2);
+        return new Options(from, to, worldDir, outputDir, dryRun, verify);
     }
 
     private static String requireArg(final String[] args, final int index, final String flag) {
@@ -258,7 +254,7 @@ public final class LcaMigrationCli {
                 try {
                     Files.createDirectories(dstSubdir);
                     final Path dstFile = writeRegionChunksAtomic(
-                        dstSubdir, options.to(), options.modeBLcd2(), regionX, regionZ, sourceChunks
+                        dstSubdir, options.to(), regionX, regionZ, sourceChunks
                     );
                     chunksConverted += sourceChunks.size();
                     if (Files.exists(dstFile)) {
@@ -409,7 +405,6 @@ public final class LcaMigrationCli {
             DEFAULT_MIN_SECTION_Y,
             DEFAULT_SECTION_COUNT,
             DEFAULT_DATA_VERSION,
-            true,
             false,
             false,
             4,
@@ -444,7 +439,6 @@ public final class LcaMigrationCli {
     private static Path writeRegionChunksAtomic(
         final Path dstSubdir,
         final Format targetFormat,
-        final boolean modeBLcd2,
         final int regionX,
         final int regionZ,
         final Map<Integer, byte[]> chunks
@@ -464,7 +458,6 @@ public final class LcaMigrationCli {
             DEFAULT_MIN_SECTION_Y,
             DEFAULT_SECTION_COUNT,
             DEFAULT_DATA_VERSION,
-            modeBLcd2,
             false,
             false,
             4,

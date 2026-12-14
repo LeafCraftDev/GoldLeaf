@@ -1,11 +1,14 @@
 package dev.leafcraft.goldleaf.diagnostics;
 
+import dev.leafcraft.goldleaf.compat.intake.CompatIntakeCache;
+import dev.leafcraft.goldleaf.compat.intake.PaperCompatIntakeTransformer;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -35,6 +38,7 @@ class PluginPreflightAndHazardTest {
         TickHazardMonitor.clearListeners();
         TickHazardMonitor.resetCounters();
         TickHazardMonitor.setActive(false);
+        TickHazardMonitor.setBlameObserverForTest(null);
     }
 
     @Test
@@ -270,6 +274,83 @@ class PluginPreflightAndHazardTest {
             capturedCaller.get().contains("PluginPreflightAndHazardTest"),
             "resolved caller should attribute to the invoking class, got: " + capturedCaller.get()
         );
+    }
+
+    @Test
+    void wrongRegionBlameResolvesArchiveAndCompatTierAsynchronouslyWhenMonitorInactive(@TempDir final Path tempDir)
+        throws Exception {
+        final String internalName = "com/example/blame/OffRegionCaller";
+        final String binaryName = "com.example.blame.OffRegionCaller";
+        final byte[] callerBytes = buildWrongRegionTriggerClass(internalName);
+
+        final Path pluginJar = tempDir.resolve("blame-plugin.jar");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(pluginJar))) {
+            zos.putNextEntry(new ZipEntry("plugin.yml"));
+            zos.write("name: BlamePlugin\nversion: 1.0\nmain: com.example.blame.OffRegionCaller\n"
+                .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry(internalName + ".class"));
+            zos.write(callerBytes);
+            zos.closeEntry();
+        }
+
+        final PaperCompatIntakeTransformer transformer =
+            new PaperCompatIntakeTransformer(new CompatIntakeCache(tempDir.resolve("blame_cache"), "26.3", "adr044-v2"));
+        assertTrue(transformer.evaluateArchive(pluginJar, false).allowed());
+
+        final TickHazardMonitor.ClassOwnerResolver prevResolver = TickHazardMonitor.classOwnerResolver();
+        final CompletableFuture<TickHazardMonitor.WrongRegionBlame> capturedBlame = new CompletableFuture<>();
+        TickHazardMonitor.setActive(false);
+        TickHazardMonitor.resetCounters();
+        TickHazardMonitor.setClassOwnerResolver(transformer::describeClassOwner);
+        TickHazardMonitor.setBlameObserverForTest(capturedBlame::complete);
+        try {
+            final ClassLoader loader = new ClassLoader(getClass().getClassLoader()) {
+                Class<?> define(final String fqcn, final byte[] bytes) {
+                    return defineClass(fqcn, bytes, 0, bytes.length);
+                }
+            };
+            final Class<?> callerClass = (Class<?>) loader.getClass()
+                .getDeclaredMethod("define", String.class, byte[].class)
+                .invoke(loader, binaryName, callerBytes);
+            final String callerThreadName = Thread.currentThread().getName();
+            callerClass.getMethod("trigger").invoke(null);
+
+            assertFalse(TickHazardMonitor.isActive());
+            assertEquals(0L, TickHazardMonitor.wrongRegionAccessCount(),
+                "wrongRegionAccessCount must remain 0 when TickHazardMonitor is inactive");
+
+            final TickHazardMonitor.WrongRegionBlame blame = capturedBlame.get(5, TimeUnit.SECONDS);
+            assertNotNull(blame);
+            assertEquals(binaryName, blame.callerClass());
+            assertEquals("blame-plugin.jar [COMPAT_AUTO_BRIDGED]", blame.ownerDescription());
+            assertNotEquals(callerThreadName, blame.workerThreadName(),
+                "blame attribution must run asynchronously off the caller thread (S-005)");
+        } finally {
+            TickHazardMonitor.setBlameObserverForTest(null);
+            TickHazardMonitor.setClassOwnerResolver(prevResolver);
+        }
+    }
+
+    private static byte[] buildWrongRegionTriggerClass(final String internalName) {
+        final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+        final MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "trigger", "()V", null, null);
+        mv.visitCode();
+        mv.visitLdcInsn("cross-region write");
+        mv.visitLdcInsn("region=42");
+        mv.visitMethodInsn(
+            Opcodes.INVOKESTATIC,
+            "dev/leafcraft/goldleaf/diagnostics/TickHazardMonitor",
+            "recordWrongRegionAccess",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            false
+        );
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(2, 0);
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 
     private static byte[] buildSentinelClinitClass(final String internalName, final String sentinelProp) {

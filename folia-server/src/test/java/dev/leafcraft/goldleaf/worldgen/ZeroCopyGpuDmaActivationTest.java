@@ -8,14 +8,14 @@ import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.network.ChunkStreamInterceptor;
 import dev.leafcraft.goldleaf.network.LcaNetWireEngine;
 import dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena;
-import dev.leafcraft.goldleaf.storage.GoldLeafModeABlockSectionBacking;
-import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafDirectBlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import dev.leafcraft.goldleaf.storage.GoldLeafPrioritizedLcaDictionary;
 import dev.leafcraft.goldleaf.storage.LcaDirectSectionSerializer;
 import dev.leafcraft.goldleaf.storage.LcaRegionStorageProvider;
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
 import dev.leafcraft.goldleaf.storage.LcaChunkResidencyCache;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaRegionReader;
 import io.github.dailystruggle.bytecode.transpile.ConceptBackendEmitter;
 import io.github.dailystruggle.bytecode.transpile.OpenClBackendEmitter;
@@ -171,16 +171,16 @@ class ZeroCopyGpuDmaActivationTest {
         return voxels;
     }
 
-    private static byte[] extractRawDeltaRoaringPayload(final LcaModeABlockSection section) {
+    private static byte[] extractRawDeltaRoaringPayload(final LcaBlockSection section) {
         final byte[] wire = section.toWireSectionFrameBytes();
         final int payloadLen = section.payloadByteLength();
         return Arrays.copyOfRange(wire, wire.length - payloadLen, wire.length);
     }
 
     @Test
-    void offHeapModeABackingBitExactParityDirtyOverlayAndCleanerSlabReclamation() throws Exception {
+    void offHeapLcaBackingBitExactParityDirtyOverlayAndCleanerSlabReclamation() throws Exception {
         final int[] voxels = buildRichMixedVoxels();
-        final LcaModeABlockSection reference = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection reference = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(reference);
         final int[] refRuntimeIds = reference.paletteRuntimeIds();
         final BlockState[] refPalette = new BlockState[refRuntimeIds.length];
@@ -188,7 +188,7 @@ class ZeroCopyGpuDmaActivationTest {
             refPalette[i] = Block.stateById(refRuntimeIds[i]);
         }
         final byte[] drPayload = extractRawDeltaRoaringPayload(reference);
-        final GoldLeafModeABlockSectionBacking heapRef = new GoldLeafModeABlockSectionBacking(reference, refPalette, "test:overworld");
+        final GoldLeafDirectBlockSectionBacking heapRef = new GoldLeafDirectBlockSectionBacking(reference, refPalette, "test:overworld");
 
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(64 * 1024, 256 * 1024, 2);
         final GoldLeafActivePinnedArena.ActiveSlab slab = arena.checkoutWriterSlab(-1, drPayload.length + 128);
@@ -197,7 +197,7 @@ class ZeroCopyGpuDmaActivationTest {
         slab.commitBytes(payloadOffset + drPayload.length);
         arena.returnWriterSlab(slab);
 
-        GoldLeafOffHeapModeABlockSectionBacking offHeap = GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        GoldLeafOffHeapBlockSectionBacking offHeap = GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
             slab,
             slab.buffer(),
             payloadOffset,
@@ -262,7 +262,7 @@ class ZeroCopyGpuDmaActivationTest {
             offHeap.toWireSectionFrameBytes(),
             "LCA Mode A wire section frame must match byte-for-byte"
         );
-        final LcaModeABlockSection materialized = offHeap.toMaterializedModeASection();
+        final LcaBlockSection materialized = offHeap.toMaterializedLcaSection();
         assertNotNull(materialized);
         assertArrayEquals(reference.toWireSectionFrameBytes(), materialized.toWireSectionFrameBytes());
 
@@ -275,13 +275,13 @@ class ZeroCopyGpuDmaActivationTest {
         assertEquals(2, offHeap.exportDirtyOverlayEntries().length);
 
         ColdSectionBackingSpi<BlockState> snap = offHeap.snapshotCopy();
-        assertInstanceOf(GoldLeafOffHeapModeABlockSectionBacking.class, snap);
+        assertInstanceOf(GoldLeafOffHeapBlockSectionBacking.class, snap);
         assertEquals(2, slab.liveRefCount(), "Snapshot must hold its own slab lease");
         offHeap.set(3, 5, 3, Blocks.EMERALD_BLOCK.defaultBlockState());
         assertEquals(Blocks.GRASS_BLOCK.defaultBlockState(), snap.get(3, 5, 3), "Snapshot must be isolated from later writes");
         assertEquals(diamond, snap.get(1, 5, 1), "Snapshot must preserve pre-snapshot mutations");
 
-        final GoldLeafModeABlockSectionBacking.CompactionResult compacted = offHeap.compactDirtyOffThread();
+        final GoldLeafDirectBlockSectionBacking.CompactionResult compacted = offHeap.compactDirtyOffThread();
         assertNotNull(compacted);
         assertNotNull(compacted.compactedBacking());
         assertEquals(diamond, compacted.compactedBacking().get(1, 5, 1));
@@ -302,7 +302,7 @@ class ZeroCopyGpuDmaActivationTest {
     @Test
     void bulkColdBackingAcceptsTickingAndSpecialCollidingBlocksAndUniformFactoryMatchesVanilla() {
         final int[] voxels = buildRichMixedVoxels();
-        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         final int[] runtimeIds = encoded.paletteRuntimeIds();
         final BlockState[] palette = new BlockState[runtimeIds.length];
@@ -312,7 +312,7 @@ class ZeroCopyGpuDmaActivationTest {
         final byte[] drPayload = extractRawDeltaRoaringPayload(encoded);
         final ByteBuffer direct = ByteBuffer.allocateDirect(drPayload.length);
         direct.put(0, drPayload);
-        final GoldLeafOffHeapModeABlockSectionBacking offHeap = GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking offHeap = GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
             null,
             direct,
             0,
@@ -630,8 +630,6 @@ class ZeroCopyGpuDmaActivationTest {
 
         final GoldLeafConfig activeCfg = GoldLeafConfig.get();
         final boolean prevNativeBacking = activeCfg.storage.lcaNativeSectionBacking;
-        final String prevMode = activeCfg.storage.lcaMode;
-        final boolean prevLcd2 = activeCfg.storage.lcaModeBLcd2;
 
         try (
             GoldLeafOpenClBridge.CompiledKernel kTerrain = GoldLeafOpenClBridge.compileFromSource(
@@ -651,8 +649,6 @@ class ZeroCopyGpuDmaActivationTest {
             )
         ) {
             activeCfg.storage.lcaNativeSectionBacking = true;
-            activeCfg.storage.lcaMode = "mode-a";
-            activeCfg.storage.lcaModeBLcd2 = false;
             assertNotNull(vramProg, "VramStageProgram must build");
 
             // 1. Reference legacy non-compact dispatch
@@ -741,7 +737,7 @@ class ZeroCopyGpuDmaActivationTest {
                     for (int s = 0; s < sectionCount; s++) {
                         final LevelChunkSection ls = legacyChunk.getSection(s);
                         final LevelChunkSection cs = compactChunk.getSection(s);
-                        if (cs.getStates().paper$getColdBacking() instanceof GoldLeafOffHeapModeABlockSectionBacking oh) {
+                        if (cs.getStates().paper$getColdBacking() instanceof GoldLeafOffHeapBlockSectionBacking oh) {
                             offHeapAttachedSections++;
                             assertSame(activeSlab, oh.activeSlab(), "Zero-copy section must reference the exact DMA active slab");
                             if (cs.isRandomlyTickingBlocks()) {
@@ -774,8 +770,6 @@ class ZeroCopyGpuDmaActivationTest {
             );
         } finally {
             activeCfg.storage.lcaNativeSectionBacking = prevNativeBacking;
-            activeCfg.storage.lcaMode = prevMode;
-            activeCfg.storage.lcaModeBLcd2 = prevLcd2;
         }
     }
 
@@ -826,8 +820,8 @@ class ZeroCopyGpuDmaActivationTest {
             }
         }
 
-        final LcaModeABlockSection encodedClean = LcaModeABlockSection.encodeFromRuntimeVoxels(cleanVoxels);
-        final LcaModeABlockSection encodedDirtyBase = LcaModeABlockSection.encodeFromRuntimeVoxels(dirtyBaseVoxels);
+        final LcaBlockSection encodedClean = LcaBlockSection.encodeFromRuntimeVoxels(cleanVoxels);
+        final LcaBlockSection encodedDirtyBase = LcaBlockSection.encodeFromRuntimeVoxels(dirtyBaseVoxels);
         assertNotNull(encodedClean);
         assertNotNull(encodedDirtyBase);
 
@@ -860,8 +854,8 @@ class ZeroCopyGpuDmaActivationTest {
             dirtyPal[i] = Block.stateById(encodedDirtyBase.paletteRuntimeIds()[i]);
         }
 
-        final GoldLeafOffHeapModeABlockSectionBacking cleanBacking =
-            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking cleanBacking =
+            GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                 slab,
                 slab.buffer(),
                 cleanOff,
@@ -873,8 +867,8 @@ class ZeroCopyGpuDmaActivationTest {
                 encodedClean.paletteRuntimeIds(),
                 "test:overworld"
             );
-        final GoldLeafOffHeapModeABlockSectionBacking dirtyBacking =
-            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking dirtyBacking =
+            GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                 slab,
                 slab.buffer(),
                 dirtyOff,
@@ -906,34 +900,32 @@ class ZeroCopyGpuDmaActivationTest {
         final int customBiomeDictId = prioDict.getOrRegisterBiomeDictId("custom_datapack:amber_valley");
         assertTrue(customBiomeDictId > 0, "Custom datapack biome must register dynamically without hardcoded lists");
 
-        GoldLeafOffHeapModeABlockSectionBacking.resetMaterializedCopiesForTest();
+        GoldLeafOffHeapBlockSectionBacking.resetMaterializedCopiesForTest();
         final GoldLeafConfig.Storage storageCfg = new GoldLeafConfig.Storage();
         storageCfg.lcaNativeSectionBacking = true;
-        storageCfg.lcaMode = "mode-a";
-        storageCfg.lcaModeBLcd2 = false;
 
         try (LcaRegionStorageProvider writerProvider = LcaRegionStorageProvider.open(regionDir, storageCfg, "test:overworld")) {
             final int sectionCount = 24;
             final String[][] blockPalettes = new String[sectionCount][];
-            final LcaModeABlockSection.DirectModeASectionRef[] offHeapModeA =
-                new LcaModeABlockSection.DirectModeASectionRef[sectionCount];
-            final LcaModeABlockSection[] preEncodedModeA = new LcaModeABlockSection[sectionCount];
+            final LcaBlockSection.DirectSectionRef[] offHeapLca =
+                new LcaBlockSection.DirectSectionRef[sectionCount];
+            final LcaBlockSection[] preEncodedLca = new LcaBlockSection[sectionCount];
             final int[][] preResolvedDictIds = new int[sectionCount][];
             final int[][] preResolvedBiomeDictIds = new int[sectionCount][];
 
-            // Clean off-heap section -> zero-copy DirectModeASectionRef + I/O pin
+            // Clean off-heap section -> zero-copy DirectSectionRef + I/O pin
             assertTrue(cleanBacking.tryPinForGatherWrite(), "Clean off-heap GPU slab must pin for gather write");
             assertEquals(baselineRefs + 1, slab.liveRefCount(), "Gather-write pin must increment slab liveRefs");
-            offHeapModeA[4] = cleanBacking.toDirectModeASectionRef();
+            offHeapLca[4] = cleanBacking.toDirectSectionRef();
             preResolvedDictIds[4] = prioDict.tryResolveBlockPaletteDictIds(cleanBacking.paletteRuntimeIds());
             assertNotNull(preResolvedDictIds[4], "Dynamic prioritized dict must resolve clean section IDs");
             preResolvedBiomeDictIds[4] = new int[] {customBiomeDictId};
 
             // Dirty off-heap section -> compact off-lock once
-            final GoldLeafModeABlockSectionBacking.CompactionResult compacted = dirtyBacking.compactDirtyOffThread();
+            final GoldLeafDirectBlockSectionBacking.CompactionResult compacted = dirtyBacking.compactDirtyOffThread();
             assertNotNull(compacted);
             assertNotNull(compacted.compactedBacking());
-            preEncodedModeA[5] = compacted.compactedBacking().baseSection();
+            preEncodedLca[5] = compacted.compactedBacking().baseSection();
             preResolvedDictIds[5] = prioDict.tryResolveBlockPaletteDictIds(compacted.compactedBacking().palette());
             assertNotNull(preResolvedDictIds[5]);
             preResolvedBiomeDictIds[5] = new int[] {customBiomeDictId};
@@ -942,7 +934,7 @@ class ZeroCopyGpuDmaActivationTest {
             prioDict.syncTo(writerProvider.delegate(), -1);
 
             final java.util.concurrent.atomic.AtomicBoolean pinReleased = new java.util.concurrent.atomic.AtomicBoolean();
-            writerProvider.delegate().writeFreshChunkDirectOffHeapModeA(
+            writerProvider.delegate().writeFreshChunkDirectOffHeap(
                 2,
                 3,
                 4189,
@@ -950,8 +942,8 @@ class ZeroCopyGpuDmaActivationTest {
                 200L,
                 "minecraft:full",
                 blockPalettes,
-                offHeapModeA,
-                preEncodedModeA,
+                offHeapLca,
+                preEncodedLca,
                 null,
                 null,
                 preResolvedDictIds,
@@ -975,8 +967,8 @@ class ZeroCopyGpuDmaActivationTest {
             assertEquals(baselineRefs, slab.liveRefCount(), "Gather-write I/O pin must not leak (S-002)");
             assertEquals(
                 0L,
-                GoldLeafOffHeapModeABlockSectionBacking.totalMaterializedCopiesForTest(),
-                "Clean off-heap section gather write must perform ZERO toMaterializedModeASection() copies"
+                GoldLeafOffHeapBlockSectionBacking.totalMaterializedCopiesForTest(),
+                "Clean off-heap section gather write must perform ZERO toMaterializedLcaSection() copies"
             );
         }
 
@@ -1001,14 +993,14 @@ class ZeroCopyGpuDmaActivationTest {
             );
 
             // Clean section reload parity + zero recalcBlockCounts() verification
-            final LcaModeABlockSection.OffHeapModeASlice cleanSlice = view.trySliceOffHeapModeASection(4);
+            final LcaBlockSection.OffHeapSectionSlice cleanSlice = view.trySliceOffHeapSection(4);
             assertNotNull(cleanSlice);
-            final GoldLeafOffHeapModeABlockSectionBacking reloadedClean =
-                GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(cleanSlice, "test:overworld");
+            final GoldLeafOffHeapBlockSectionBacking reloadedClean =
+                GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(cleanSlice, "test:overworld");
             assertNotNull(reloadedClean);
             assertTrue(reloadedClean.isDiskReadBacked(), "Disk-reloaded backing must be disk-read backed");
 
-            final GoldLeafOffHeapModeABlockSectionBacking.SectionBlockCounts cleanPreCounts =
+            final GoldLeafOffHeapBlockSectionBacking.SectionBlockCounts cleanPreCounts =
                 reloadedClean.computePrecomputedSectionBlockCounts();
             assertNotNull(cleanPreCounts, "Disk-reloaded slice must supply O(paletteSize) precomputed counts");
             final PalettedContainer<BlockState> fastCleanBlocks =
@@ -1048,10 +1040,10 @@ class ZeroCopyGpuDmaActivationTest {
             );
 
             // Dirty-compacted section reload parity
-            final LcaModeABlockSection.OffHeapModeASlice dirtySlice = view.trySliceOffHeapModeASection(5);
+            final LcaBlockSection.OffHeapSectionSlice dirtySlice = view.trySliceOffHeapSection(5);
             assertNotNull(dirtySlice);
-            final GoldLeafOffHeapModeABlockSectionBacking reloadedDirty =
-                GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(dirtySlice, "test:overworld");
+            final GoldLeafOffHeapBlockSectionBacking reloadedDirty =
+                GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(dirtySlice, "test:overworld");
             assertNotNull(reloadedDirty);
             assertTrue(reloadedDirty.isDiskReadBacked());
 
@@ -1084,7 +1076,7 @@ class ZeroCopyGpuDmaActivationTest {
         for (int i = 0; i < 4096; i++) {
             opaqueVoxels[i] = (i < 3072) ? stoneId : deepId;
         }
-        final LcaModeABlockSection opaqueEnc = LcaModeABlockSection.encodeFromRuntimeVoxels(opaqueVoxels);
+        final LcaBlockSection opaqueEnc = LcaBlockSection.encodeFromRuntimeVoxels(opaqueVoxels);
         assertNotNull(opaqueEnc);
         final byte[] opaqueRaw = extractRawDeltaRoaringPayload(opaqueEnc);
         final ByteBuffer opaqueBuf = ByteBuffer.allocateDirect(opaqueRaw.length);
@@ -1093,8 +1085,8 @@ class ZeroCopyGpuDmaActivationTest {
         for (int i = 0; i < opaquePal.length; i++) {
             opaquePal[i] = Block.stateById(opaqueEnc.paletteRuntimeIds()[i]);
         }
-        final GoldLeafOffHeapModeABlockSectionBacking opaqueBacking =
-            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking opaqueBacking =
+            GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                 null, opaqueBuf, 0, opaqueRaw.length,
                 opaqueEnc.curveId(), opaqueEnc.blockMode(), opaqueEnc.octreeMask64(),
                 opaquePal, opaqueEnc.paletteRuntimeIds(), "test:opacity"
@@ -1211,8 +1203,6 @@ class ZeroCopyGpuDmaActivationTest {
         java.nio.file.Files.createDirectories(regionDir);
         final GoldLeafConfig.Storage storageCfg = new GoldLeafConfig.Storage();
         storageCfg.lcaNativeSectionBacking = true;
-        storageCfg.lcaMode = "mode-a";
-        storageCfg.lcaModeBLcd2 = false;
 
         final byte[] tail = io.github.dailystruggle.anvil.LcaRegionWriter.encodeCompactResidualTailV3(
             7, 8,
@@ -1237,7 +1227,7 @@ class ZeroCopyGpuDmaActivationTest {
         for (int i = 0; i < 4096; i++) {
             voxels[i] = (i % 13 == 0) ? dirtId : stoneId;
         }
-        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         final GoldLeafPrioritizedLcaDictionary prioDict = GoldLeafPrioritizedLcaDictionary.get();
         final int[] preDictIds = prioDict.tryResolveBlockPaletteDictIds(encoded.paletteRuntimeIds());
@@ -1245,14 +1235,14 @@ class ZeroCopyGpuDmaActivationTest {
 
         try (LcaRegionStorageProvider writer = LcaRegionStorageProvider.open(regionDir, storageCfg, "test:overworld")) {
             prioDict.syncTo(writer.delegate(), -1);
-            final LcaModeABlockSection[] preModeA = new LcaModeABlockSection[24];
+            final LcaBlockSection[] preLca = new LcaBlockSection[24];
             final int[][] preIds = new int[24][];
-            preModeA[4] = encoded;
+            preLca[4] = encoded;
             preIds[4] = preDictIds;
-            writer.delegate().writeFreshChunkDirectOffHeapModeA(
+            writer.delegate().writeFreshChunkDirectOffHeap(
                 7, 8, net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version(),
                 50L, 10L, "minecraft:full",
-                new String[24][], null, preModeA, null, null, preIds,
+                new String[24][], null, preLca, null, null, preIds,
                 null, null, null, null, null, null, null, null,
                 tail, null
             );
@@ -1292,8 +1282,6 @@ class ZeroCopyGpuDmaActivationTest {
         java.nio.file.Files.createDirectories(regionDir);
         final GoldLeafConfig.Storage storageCfg = new GoldLeafConfig.Storage();
         storageCfg.lcaNativeSectionBacking = true;
-        storageCfg.lcaMode = "mode-a";
-        storageCfg.lcaModeBLcd2 = false;
 
         final CompoundTag structures = new CompoundTag();
         final CompoundTag starts = new CompoundTag();
@@ -1332,7 +1320,7 @@ class ZeroCopyGpuDmaActivationTest {
         for (int i = 0; i < 4096; i++) {
             voxels[i] = (i % 17 == 0) ? dirtId : stoneId;
         }
-        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         final GoldLeafPrioritizedLcaDictionary prioDict = GoldLeafPrioritizedLcaDictionary.get();
         final int[] preDictIds = prioDict.tryResolveBlockPaletteDictIds(encoded.paletteRuntimeIds());
@@ -1340,14 +1328,14 @@ class ZeroCopyGpuDmaActivationTest {
 
         try (LcaRegionStorageProvider writer = LcaRegionStorageProvider.open(regionDir, storageCfg, "test:overworld")) {
             prioDict.syncTo(writer.delegate(), -1);
-            final LcaModeABlockSection[] preModeA = new LcaModeABlockSection[24];
+            final LcaBlockSection[] preLca = new LcaBlockSection[24];
             final int[][] preIds = new int[24][];
-            preModeA[4] = encoded;
+            preLca[4] = encoded;
             preIds[4] = preDictIds;
-            writer.delegate().writeFreshChunkDirectOffHeapModeA(
+            writer.delegate().writeFreshChunkDirectOffHeap(
                 9, 10, net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version(),
                 75L, 20L, "minecraft:full",
-                new String[24][], null, preModeA, null, null, preIds,
+                new String[24][], null, preLca, null, null, preIds,
                 null, null, null, null, null, null, null, null,
                 tail, null
             );
@@ -1382,8 +1370,8 @@ class ZeroCopyGpuDmaActivationTest {
             voxelsA[i] = (i % 5 == 0) ? dirtId : stoneId;
             voxelsB[i] = (i % 7 == 0) ? airId : stoneId;
         }
-        final LcaModeABlockSection secA = LcaModeABlockSection.encodeFromRuntimeVoxels(voxelsA);
-        final LcaModeABlockSection secB = LcaModeABlockSection.encodeFromRuntimeVoxels(voxelsB);
+        final LcaBlockSection secA = LcaBlockSection.encodeFromRuntimeVoxels(voxelsA);
+        final LcaBlockSection secB = LcaBlockSection.encodeFromRuntimeVoxels(voxelsB);
         assertNotNull(secA);
         assertNotNull(secB);
         final int maxId = Math.max(stoneId, Math.max(dirtId, airId));
@@ -1397,16 +1385,16 @@ class ZeroCopyGpuDmaActivationTest {
         bufA.put(rawA).flip();
         final java.nio.ByteBuffer bufB = java.nio.ByteBuffer.allocateDirect(rawB.length);
         bufB.put(rawB).flip();
-        final LcaModeABlockSection.OffHeapModeASlice sliceA =
-            LcaModeABlockSection.trySliceOffHeapFromBuffer(bufA, 0, rawA.length, identityPal);
-        final LcaModeABlockSection.OffHeapModeASlice sliceB =
-            LcaModeABlockSection.trySliceOffHeapFromBuffer(bufB, 0, rawB.length, identityPal);
+        final LcaBlockSection.OffHeapSectionSlice sliceA =
+            LcaBlockSection.trySliceOffHeapFromBuffer(bufA, 0, rawA.length, identityPal);
+        final LcaBlockSection.OffHeapSectionSlice sliceB =
+            LcaBlockSection.trySliceOffHeapFromBuffer(bufB, 0, rawB.length, identityPal);
         assertNotNull(sliceA);
         assertNotNull(sliceB);
-        final GoldLeafOffHeapModeABlockSectionBacking backingA =
-            GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(sliceA, "test:overworld");
-        final GoldLeafOffHeapModeABlockSectionBacking backingB =
-            GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(sliceB, "test:overworld");
+        final GoldLeafOffHeapBlockSectionBacking backingA =
+            GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(sliceA, "test:overworld");
+        final GoldLeafOffHeapBlockSectionBacking backingB =
+            GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(sliceB, "test:overworld");
         assertNotNull(backingA);
         assertNotNull(backingB);
 
@@ -1486,14 +1474,14 @@ class ZeroCopyGpuDmaActivationTest {
         for (int i = 0; i < 4096; i++) {
             opaqueVoxels[i] = (i % 3 == 0) ? deepslateId : stoneId;
         }
-        final LcaModeABlockSection opaqueEnc = LcaModeABlockSection.encodeFromRuntimeVoxels(opaqueVoxels);
+        final LcaBlockSection opaqueEnc = LcaBlockSection.encodeFromRuntimeVoxels(opaqueVoxels);
         assertNotNull(opaqueEnc);
         final byte[] opaqueRaw = opaqueEnc.toWireSectionFrameBytes();
         final java.nio.ByteBuffer opaqueBuf = java.nio.ByteBuffer.allocateDirect(opaqueRaw.length);
         opaqueBuf.put(opaqueRaw).flip();
-        final var opaqueSlice = LcaModeABlockSection.trySliceOffHeapFromBuffer(opaqueBuf, 0, opaqueRaw.length, identityPal);
+        final var opaqueSlice = LcaBlockSection.trySliceOffHeapFromBuffer(opaqueBuf, 0, opaqueRaw.length, identityPal);
         assertNotNull(opaqueSlice);
-        final var opaqueBacking = GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(opaqueSlice, "test:overworld");
+        final var opaqueBacking = GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(opaqueSlice, "test:overworld");
         assertNotNull(opaqueBacking);
         assertEquals(LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING, opaqueBacking.lightOpacityHint());
         final PalettedContainer<BlockState> coldOpaqueBlocks = new PalettedContainer<>(air, Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY), null);
@@ -1516,14 +1504,14 @@ class ZeroCopyGpuDmaActivationTest {
         for (int i = 0; i < 4096; i++) {
             transVoxels[i] = (i % 11 == 0) ? glassId : airId;
         }
-        final LcaModeABlockSection transEnc = LcaModeABlockSection.encodeFromRuntimeVoxels(transVoxels);
+        final LcaBlockSection transEnc = LcaBlockSection.encodeFromRuntimeVoxels(transVoxels);
         assertNotNull(transEnc);
         final byte[] transRaw = transEnc.toWireSectionFrameBytes();
         final java.nio.ByteBuffer transBuf = java.nio.ByteBuffer.allocateDirect(transRaw.length);
         transBuf.put(transRaw).flip();
-        final var transSlice = LcaModeABlockSection.trySliceOffHeapFromBuffer(transBuf, 0, transRaw.length, identityPal);
+        final var transSlice = LcaBlockSection.trySliceOffHeapFromBuffer(transBuf, 0, transRaw.length, identityPal);
         assertNotNull(transSlice);
-        final var transBacking = GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(transSlice, "test:overworld");
+        final var transBacking = GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(transSlice, "test:overworld");
         assertNotNull(transBacking);
         assertEquals(LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING, transBacking.lightOpacityHint());
 
@@ -1549,7 +1537,7 @@ class ZeroCopyGpuDmaActivationTest {
         }
 
         final int sectionCount = 128;
-        final GoldLeafOffHeapModeABlockSectionBacking[] backings = new GoldLeafOffHeapModeABlockSectionBacking[sectionCount];
+        final GoldLeafOffHeapBlockSectionBacking[] backings = new GoldLeafOffHeapBlockSectionBacking[sectionCount];
         final int[][] expectedVoxels = new int[sectionCount][4096];
         for (int s = 0; s < sectionCount; s++) {
             final int[] vox = expectedVoxels[s];
@@ -1563,19 +1551,19 @@ class ZeroCopyGpuDmaActivationTest {
                     vox[i] = ((i + s) % 31 == 0) ? dirtId : airId;
                 }
             }
-            final LcaModeABlockSection enc = LcaModeABlockSection.encodeFromRuntimeVoxels(vox);
+            final LcaBlockSection enc = LcaBlockSection.encodeFromRuntimeVoxels(vox);
             assertNotNull(enc);
             final byte[] raw = enc.toWireSectionFrameBytes();
             final java.nio.ByteBuffer direct = java.nio.ByteBuffer.allocateDirect(raw.length);
             direct.put(raw).flip();
-            final var slice = LcaModeABlockSection.trySliceOffHeapFromBuffer(direct, 0, raw.length, identityPal);
+            final var slice = LcaBlockSection.trySliceOffHeapFromBuffer(direct, 0, raw.length, identityPal);
             assertNotNull(slice);
-            final var backing = GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice, "test:overworld");
+            final var backing = GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(slice, "test:overworld");
             assertNotNull(backing);
             backings[s] = backing;
         }
 
-        GoldLeafOffHeapModeABlockSectionBacking.clearThreadReadCacheForTest();
+        GoldLeafOffHeapBlockSectionBacking.clearThreadReadCacheForTest();
 
         // Passes 1..16: direct off-heap reads preserve bit-exact parity with zero ReadCache promotions
         for (int pass = 0; pass < 16; pass++) {
@@ -1587,7 +1575,7 @@ class ZeroCopyGpuDmaActivationTest {
         }
         assertEquals(
             0L,
-            GoldLeafOffHeapModeABlockSectionBacking.threadReadCachePromoteCountForTest(),
+            GoldLeafOffHeapBlockSectionBacking.threadReadCachePromoteCountForTest(),
             "ReadCache must remain eliminated (zero promotions)"
         );
 
@@ -1630,7 +1618,7 @@ class ZeroCopyGpuDmaActivationTest {
         for (int i = 0; i < 4096; i++) {
             voxels[i] = (i % 5 == 0) ? andesiteId : airId;
         }
-        final LcaModeABlockSection modeA = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection modeA = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(modeA);
         final int[] preIds = prioDict.tryResolveBlockPaletteDictIds(modeA.paletteRuntimeIds());
         assertNotNull(preIds);
@@ -1643,15 +1631,15 @@ class ZeroCopyGpuDmaActivationTest {
                 new String[] {"minecraft:air", "minecraft:bedrock", "minecraft:deepslate"}
             );
 
-            final LcaModeABlockSection[] preModeA = new LcaModeABlockSection[24];
+            final LcaBlockSection[] preLca = new LcaBlockSection[24];
             final int[][] preDictIds = new int[24][];
-            preModeA[0] = modeA;
+            preLca[0] = modeA;
             preDictIds[0] = preIds;
 
             // Write with bp=null (matching LcaDirectSectionSerializer fast path): must neither throw nor mis-map states
-            provider.delegate().writeFreshChunkDirectOffHeapModeA(
+            provider.delegate().writeFreshChunkDirectOffHeap(
                 1, 2, 4189, 100L, 10L, "minecraft:full",
-                null, null, preModeA, null, null, preDictIds,
+                null, null, preLca, null, null, preDictIds,
                 null, null, null,
                 null, null, null,
                 null, null, new byte[0], null
@@ -1662,10 +1650,10 @@ class ZeroCopyGpuDmaActivationTest {
             );
             assertNotNull(view);
             view.bind();
-            final LcaModeABlockSection.OffHeapModeASlice slice0 = view.trySliceOffHeapModeASection(0);
+            final LcaBlockSection.OffHeapSectionSlice slice0 = view.trySliceOffHeapSection(0);
             assertNotNull(slice0);
-            final GoldLeafOffHeapModeABlockSectionBacking reloaded =
-                GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice0, worldId);
+            final GoldLeafOffHeapBlockSectionBacking reloaded =
+                GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(slice0, worldId);
             assertNotNull(reloaded);
             assertEquals(Blocks.ANDESITE.defaultBlockState(), reloaded.get(0, 0, 0), "Saved voxel 0 must remain minecraft:andesite");
             assertEquals(Blocks.AIR.defaultBlockState(), reloaded.get(1, 0, 0), "Saved voxel 1 must remain minecraft:air");
@@ -1701,7 +1689,7 @@ class ZeroCopyGpuDmaActivationTest {
         }
         voxels[(15 << 8) | (15 << 4) | 15] = grassId;
 
-        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         final byte[] wireFrame = encoded.toWireSectionFrameBytes();
         final int payloadLen = encoded.payloadByteLength();
@@ -1716,8 +1704,8 @@ class ZeroCopyGpuDmaActivationTest {
         direct.position(8);
         direct.put(payload);
 
-        final GoldLeafOffHeapModeABlockSectionBacking backing =
-            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking backing =
+            GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                 null,
                 direct,
                 8,
@@ -1777,8 +1765,8 @@ class ZeroCopyGpuDmaActivationTest {
         assertEquals(gold, backing.getByIndex(108));
 
         // 3. Concurrent lock-free reader stress across int[8] -> int[32] -> int[64] -> int[128] spill/rehash
-        final GoldLeafOffHeapModeABlockSectionBacking stressBacking =
-            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking stressBacking =
+            GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                 null,
                 direct,
                 8,
@@ -1848,8 +1836,8 @@ class ZeroCopyGpuDmaActivationTest {
 
         // 4. Snapshot copy independence + S-002 idempotent lease release
         final ColdSectionBackingSpi<BlockState> snap = stressBacking.snapshotCopy();
-        assertInstanceOf(GoldLeafOffHeapModeABlockSectionBacking.class, snap);
-        final GoldLeafOffHeapModeABlockSectionBacking snapBacking = (GoldLeafOffHeapModeABlockSectionBacking) snap;
+        assertInstanceOf(GoldLeafOffHeapBlockSectionBacking.class, snap);
+        final GoldLeafOffHeapBlockSectionBacking snapBacking = (GoldLeafOffHeapBlockSectionBacking) snap;
         assertEquals(80, snapBacking.dirtyCount());
         stressBacking.setByIndex(0, diamond);
         assertEquals(gold, snapBacking.getByIndex(0), "Snapshot copy must be isolated from subsequent mutations");
@@ -1971,7 +1959,7 @@ class ZeroCopyGpuDmaActivationTest {
     @Test
     void concurrentOffHeapActivationAndSparseSlabEvacuationNeverObservesNullSliceView() throws Exception {
         final int[] voxels = buildRichMixedVoxels();
-        final LcaModeABlockSection reference = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection reference = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(reference);
         final int[] refRuntimeIds = reference.paletteRuntimeIds();
         final BlockState[] refPalette = new BlockState[refRuntimeIds.length];
@@ -1986,7 +1974,7 @@ class ZeroCopyGpuDmaActivationTest {
         sourceSlab.buffer().put(payloadOffset, drPayload, 0, drPayload.length);
         // Pin wave read and anchor one backing before retiring sourceSlab into retiredLiveSlabs.
         sourceSlab.beginWaveRead();
-        final GoldLeafOffHeapModeABlockSectionBacking anchor = GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking anchor = GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
             sourceSlab,
             sourceSlab.buffer(),
             payloadOffset,
@@ -2005,7 +1993,7 @@ class ZeroCopyGpuDmaActivationTest {
 
         final int producerThreads = 4;
         final int perThreadActivations = 250;
-        final java.util.concurrent.ConcurrentLinkedQueue<GoldLeafOffHeapModeABlockSectionBacking> created =
+        final java.util.concurrent.ConcurrentLinkedQueue<GoldLeafOffHeapBlockSectionBacking> created =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
         final java.util.concurrent.atomic.AtomicReference<Throwable> firstError = new java.util.concurrent.atomic.AtomicReference<>();
         final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -2029,8 +2017,8 @@ class ZeroCopyGpuDmaActivationTest {
                 try {
                     startLatch.await();
                     for (int i = 0; i < perThreadActivations; i++) {
-                        final GoldLeafOffHeapModeABlockSectionBacking backing =
-                            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                        final GoldLeafOffHeapBlockSectionBacking backing =
+                            GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                                 sourceSlab,
                                 sourceSlab.buffer(),
                                 payloadOffset,
@@ -2096,6 +2084,286 @@ class ZeroCopyGpuDmaActivationTest {
         assertTrue(secondHop > 0 || anchor.activeSlab() != firstDest, "Evacuated backings must remain registered on destination slabs");
         assertEquals(Block.stateById(voxels[0]), anchor.getByIndex(0));
         assertEquals(Block.stateById(voxels[4095]), anchor.getByIndex(4095));
+    }
+
+    @Test
+    void unifiedCpuRawU8WritebackActivatesTightFlatActiveSlabAcrossAllBitWidthsAndFailsClosed() {
+        final BlockState[] palette = new BlockState[] {
+            Blocks.AIR.defaultBlockState(),
+            Blocks.STONE.defaultBlockState(),
+            Blocks.DEEPSLATE.defaultBlockState(),
+            Blocks.DIRT.defaultBlockState(),
+            Blocks.GRASS_BLOCK.defaultBlockState(),
+            Blocks.WATER.defaultBlockState(),
+            Blocks.SAND.defaultBlockState(),
+            Blocks.GRAVEL.defaultBlockState(),
+            Blocks.GRANITE.defaultBlockState(),
+            Blocks.DIORITE.defaultBlockState(),
+            Blocks.ANDESITE.defaultBlockState(),
+            Blocks.TUFF.defaultBlockState(),
+            Blocks.BEDROCK.defaultBlockState()
+        };
+        // 4 sections exercising minimal flatBits = 1 (2 states), 2 (4 states), 3 (8 states), 4 (12 states)
+        // with every 4x4x4 octant (including bit 63) occupied so octreeOccupancyMask64 is negative (-1L).
+        final int[] distinctCounts = new int[] { 2, 4, 8, 12 };
+        final int[] expectedBits = new int[] { 1, 2, 3, 4 };
+        final int[] expectedBytes = new int[] { 512, 1024, 1536, 2048 };
+        final int sectionCount = distinctCounts.length;
+
+        final CompactVanillaSurfaceWritebackBuffer rawBuf = new CompactVanillaSurfaceWritebackBuffer(sectionCount);
+        rawBuf.setGpuHeightmapsValid(false);
+        final ByteBuffer vox = rawBuf.voxelsDirectBuffer();
+        final ByteBuffer meta = rawBuf.metaDirectBuffer();
+        for (int s = 0; s < sectionCount; s++) {
+            final int states = distinctCounts[s];
+            final int baseOff = s * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
+            int nonEmpty = 0;
+            int fluids = 0;
+            for (int pos12 = 0; pos12 < 4096; pos12++) {
+                // Ensure pos12=0 maps to palette[1] (localId=0) and non-zero localId appears in every octant
+                final int code = (pos12 == 0) ? 1 : (1 + (pos12 % states));
+                vox.put(baseOff + pos12, (byte) code);
+                if (code != 0) {
+                    nonEmpty++;
+                }
+                if (code == 5) {
+                    fluids++;
+                }
+            }
+            final int mOff = s * CompactVanillaSurfaceWritebackBuffer.META_BYTES_PER_SECTION;
+            meta.putShort(mOff, (short) nonEmpty);
+            meta.put(mOff + 2, (byte) CompactVanillaSurfaceWritebackBuffer.MODE_RAW_U8);
+            meta.put(mOff + 3, (byte) 0);
+            meta.putShort(mOff + 4, (short) fluids);
+            meta.putShort(mOff + 6, (short) 0);
+        }
+
+        final LevelHeightAccessor heightAccessor = new LevelHeightAccessor() {
+            @Override
+            public int getHeight() {
+                return sectionCount * 16;
+            }
+
+            @Override
+            public int getMinY() {
+                return 0;
+            }
+        };
+        final var blockStrategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+        final LevelChunkSection[] coldSecs = new LevelChunkSection[sectionCount];
+        final LevelChunkSection[] heapSecs = new LevelChunkSection[sectionCount];
+        for (int s = 0; s < sectionCount; s++) {
+            coldSecs[s] = new LevelChunkSection(new PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy), uniformBiomes());
+            heapSecs[s] = new LevelChunkSection(new PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy), uniformBiomes());
+        }
+        final ProtoChunk coldChunk = new ProtoChunk(
+            new ChunkPos(7, -3), UpgradeData.EMPTY, coldSecs,
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            heightAccessor, null, null
+        );
+        final ProtoChunk heapChunk = new ProtoChunk(
+            new ChunkPos(7, -3), UpgradeData.EMPTY, heapSecs,
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            heightAccessor, null, null
+        );
+
+        final GoldLeafConfig activeCfg = GoldLeafConfig.get();
+        final boolean prevNative = activeCfg.storage.lcaNativeSectionBacking;
+        try {
+            activeCfg.storage.lcaNativeSectionBacking = true;
+            CompactVanillaSurfaceWritebackApplier.applyToChunk(coldChunk, rawBuf, 0, 0, sectionCount, palette, false);
+
+            activeCfg.storage.lcaNativeSectionBacking = false;
+            CompactVanillaSurfaceWritebackApplier.applyToChunk(heapChunk, rawBuf, 0, 0, sectionCount, palette, false);
+
+            for (int s = 0; s < sectionCount; s++) {
+                final LevelChunkSection cs = coldChunk.getSection(s);
+                final LevelChunkSection hs = heapChunk.getSection(s);
+                final var backing = cs.getStates().paper$getColdBacking();
+                assertTrue(
+                    backing instanceof GoldLeafOffHeapBlockSectionBacking,
+                    "Unified CPU MODE_RAW_U8 must activate GoldLeafOffHeapBlockSectionBacking on section " + s
+                );
+                final GoldLeafOffHeapBlockSectionBacking oh = (GoldLeafOffHeapBlockSectionBacking) backing;
+                assertNotNull(oh.activeSlab(), "Unified CPU section must reside in GoldLeafActivePinnedArena.ActiveSlab");
+                assertEquals(-1, oh.activeSlab().deviceIndex(), "CPU unified ActiveSlab must be unpinned (deviceIndex=-1)");
+                assertEquals(expectedBits[s], oh.flatBits(), "Minimal flatBits mismatch on section " + s);
+                assertEquals(expectedBytes[s], oh.payloadLength(), "Tight flat payload bytes mismatch on section " + s);
+                assertEquals(-1L, oh.octreeMask64(), "Full 64-bit octree mask with bit 63 set must preserve exact -1L");
+                assertTrue(
+                    hs.getStates().paper$getColdBacking() == null,
+                    "lcaNativeSectionBacking=false must fail closed to heap PalettedContainer"
+                );
+                for (int y = 0; y < 16; y++) {
+                    for (int z = 0; z < 16; z++) {
+                        for (int x = 0; x < 16; x++) {
+                            assertEquals(
+                                hs.getBlockState(x, y, z),
+                                cs.getBlockState(x, y, z),
+                                "Voxel parity mismatch sec=" + s + " (" + x + "," + y + "," + z + ")"
+                            );
+                        }
+                    }
+                }
+            }
+        } finally {
+            activeCfg.storage.lcaNativeSectionBacking = prevNative;
+        }
+    }
+
+    @Test
+    void packed4BitWithPendingHeightmapsStillActivatesIntoActiveSlabAndComputesExactHeightmaps() {
+        final int sectionCount = 2;
+        final BlockState[] palette = new BlockState[] {
+            Blocks.AIR.defaultBlockState(),
+            Blocks.STONE.defaultBlockState(),
+            Blocks.WATER.defaultBlockState(),
+            Blocks.GRASS_BLOCK.defaultBlockState()
+        };
+        final CompactVanillaSurfaceWritebackBuffer rawBuf = new CompactVanillaSurfaceWritebackBuffer(sectionCount);
+        rawBuf.ensureCapacity(1, sectionCount);
+        rawBuf.setGpuHeightmapsValid(false); // Force surfRemaining > 0 && oceanRemaining > 0
+
+        final ByteBuffer vox = rawBuf.voxelsDirectBuffer();
+        final ByteBuffer meta = rawBuf.metaDirectBuffer();
+        final int[] flatBitsPerSec = { 2, 4 };
+        for (int s = 0; s < sectionCount; s++) {
+            final int base = s * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
+            final int fb = flatBitsPerSec[s];
+            final int flatByteLen = (4096 * fb) >>> 3;
+            final byte[] flat = new byte[flatByteLen];
+            int nonEmpty = 0;
+            int fluids = 0;
+            long usedMask = 0L;
+            long octreeMask = 0L;
+            for (int ly = 0; ly < 16; ly++) {
+                for (int lz = 0; lz < 16; lz++) {
+                    for (int lx = 0; lx < 16; lx++) {
+                        final int pos12 = (ly << 8) | (lz << 4) | lx;
+                        final int lid;
+                        if (s == 0) {
+                            lid = (ly <= 6) ? 1 : ((ly <= 9 && lx < 8) ? 2 : 0);
+                        } else {
+                            lid = (ly == 3 && lx >= 8) ? 3 : ((ly < 3 && lx >= 8) ? 1 : 0);
+                        }
+                        usedMask |= (1L << lid);
+                        if (lid != 0) {
+                            nonEmpty++;
+                            octreeMask |= 1L << GoldLeafOffHeapBlockSectionBacking.octant6ForYzx(pos12);
+                        }
+                        if (lid == 2) {
+                            fluids++;
+                        }
+                        final int bitPos = pos12 * fb;
+                        final int bIdx = bitPos >>> 3;
+                        final int shift = bitPos & 7;
+                        flat[bIdx] |= (byte) ((lid << shift) & 0xFF);
+                        if (shift + fb > 8) {
+                            flat[bIdx + 1] |= (byte) ((lid >>> (8 - shift)) & 0xFF);
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < flatByteLen; i++) {
+                vox.put(base + i, flat[i]);
+            }
+            final int metaOff = base + 2048;
+            vox.putLong(metaOff, usedMask);
+            vox.putShort(metaOff + 8, (short) 0);
+            vox.put(metaOff + 10, (byte) fb);
+            vox.putLong(metaOff + 16, octreeMask);
+
+            final int mOff = s * CompactVanillaSurfaceWritebackBuffer.META_BYTES_PER_SECTION;
+            meta.putShort(mOff, (short) nonEmpty);
+            meta.put(mOff + 2, (byte) CompactVanillaSurfaceWritebackBuffer.MODE_PACKED_4BIT);
+            meta.put(mOff + 3, (byte) 0);
+            meta.putShort(mOff + 4, (short) fluids);
+            meta.putShort(mOff + 6, (short) 0);
+        }
+
+        final LevelHeightAccessor heightAccessor = new LevelHeightAccessor() {
+            @Override
+            public int getHeight() {
+                return sectionCount * 16;
+            }
+
+            @Override
+            public int getMinY() {
+                return 0;
+            }
+        };
+        final var blockStrategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+        final LevelChunkSection[] coldSecs = new LevelChunkSection[sectionCount];
+        final LevelChunkSection[] heapSecs = new LevelChunkSection[sectionCount];
+        for (int s = 0; s < sectionCount; s++) {
+            coldSecs[s] = new LevelChunkSection(new PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy), uniformBiomes());
+            heapSecs[s] = new LevelChunkSection(new PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy), uniformBiomes());
+        }
+        final ProtoChunk coldChunk = new ProtoChunk(
+            new ChunkPos(11, -5), UpgradeData.EMPTY, coldSecs,
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            heightAccessor, null, null
+        );
+        final ProtoChunk heapChunk = new ProtoChunk(
+            new ChunkPos(11, -5), UpgradeData.EMPTY, heapSecs,
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            new net.minecraft.world.ticks.ProtoChunkTicks<>(),
+            heightAccessor, null, null
+        );
+
+        final GoldLeafConfig activeCfg = GoldLeafConfig.get();
+        final boolean prevNative = activeCfg.storage.lcaNativeSectionBacking;
+        try {
+            activeCfg.storage.lcaNativeSectionBacking = true;
+            CompactVanillaSurfaceWritebackApplier.applyToChunk(coldChunk, rawBuf, 0, 0, sectionCount, palette, false);
+
+            activeCfg.storage.lcaNativeSectionBacking = false;
+            CompactVanillaSurfaceWritebackApplier.applyToChunk(heapChunk, rawBuf, 0, 0, sectionCount, palette, false);
+
+            for (int s = 0; s < sectionCount; s++) {
+                final var backing = coldChunk.getSection(s).getStates().paper$getColdBacking();
+                assertTrue(
+                    backing instanceof GoldLeafOffHeapBlockSectionBacking,
+                    "GPU MODE_PACKED_4BIT with pending heightmaps must still activate into ActiveSlab on section " + s
+                );
+                assertNotNull(((GoldLeafOffHeapBlockSectionBacking) backing).activeSlab());
+                assertEquals(flatBitsPerSec[s], ((GoldLeafOffHeapBlockSectionBacking) backing).flatBits());
+            }
+
+            final var coldSurf = coldChunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG);
+            final var heapSurf = heapChunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG);
+            final var coldOcean = coldChunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG);
+            final var heapOcean = heapChunk.getOrCreateHeightmapUnprimed(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG);
+            for (int lz = 0; lz < 16; lz++) {
+                for (int lx = 0; lx < 16; lx++) {
+                    assertEquals(heapSurf.getFirstAvailable(lx, lz), coldSurf.getFirstAvailable(lx, lz),
+                        "WORLD_SURFACE_WG mismatch at (" + lx + "," + lz + ")");
+                    assertEquals(heapOcean.getFirstAvailable(lx, lz), coldOcean.getFirstAvailable(lx, lz),
+                        "OCEAN_FLOOR_WG mismatch at (" + lx + "," + lz + ")");
+                }
+            }
+        } finally {
+            activeCfg.storage.lcaNativeSectionBacking = prevNative;
+        }
+    }
+
+    @Test
+    void compactStreamWritebackBufferDefersRawVoxelAllocationUntilRequested() {
+        final CompactVanillaSurfaceWritebackBuffer compact =
+            CompactVanillaSurfaceWritebackBuffer.createCompactStreamBuffer(24);
+        compact.ensureCompactCapacity(4, 24);
+        assertEquals(96, compact.capacitySections());
+        assertNotNull(compact.metaDirectBuffer());
+        assertNotNull(compact.streamIndexDirectBuffer());
+        assertNotNull(compact.heightmapsDirectBuffer());
+        // Lazily allocates voxelsDirectBuffer only when explicitly requested
+        final ByteBuffer lazyVoxels = compact.voxelsDirectBuffer();
+        assertNotNull(lazyVoxels);
+        assertTrue(lazyVoxels.isDirect());
+        assertEquals(96 * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION, lazyVoxels.capacity());
     }
 
     private static Set<Short> shortListToSet(final ShortList list) {

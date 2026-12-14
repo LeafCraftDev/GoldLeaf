@@ -160,7 +160,27 @@ GL_EXPORT int32_t goldleaf_native_set_isa_override(int32_t isa) {
 #include <sys/auxv.h>
 #endif
 
-static pthread_once_t g_isa_init_once = PTHREAD_ONCE_INIT;
+static inline void gl_native_call_once(_Atomic int32_t* state, void (*fn)(void)) {
+    if (atomic_load_explicit(state, memory_order_acquire) == 2) {
+        return;
+    }
+    int32_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        fn();
+        atomic_store_explicit(state, 2, memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(state, memory_order_acquire) != 2) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+}
+
+static _Atomic int32_t g_isa_init_once = 0;
 static _Atomic int32_t g_hw_isa = GL_ISA_SCALAR;
 static _Atomic int32_t g_active_isa = GL_ISA_SCALAR;
 
@@ -221,12 +241,12 @@ static void gl_detect_hw_isa(void) {
 }
 
 static inline int32_t gl_get_active_isa(void) {
-    pthread_once(&g_isa_init_once, gl_detect_hw_isa);
+    gl_native_call_once(&g_isa_init_once, gl_detect_hw_isa);
     return atomic_load_explicit(&g_active_isa, memory_order_acquire);
 }
 
 GL_EXPORT int32_t goldleaf_native_set_isa_override(int32_t isa) {
-    pthread_once(&g_isa_init_once, gl_detect_hw_isa);
+    gl_native_call_once(&g_isa_init_once, gl_detect_hw_isa);
     const int32_t hw = atomic_load_explicit(&g_hw_isa, memory_order_acquire);
     if (isa == GL_ISA_AUTO) {
         atomic_store_explicit(&g_active_isa, hw, memory_order_release);
@@ -1527,7 +1547,7 @@ GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
 
     memset(out_yzx, 0, (size_t)GOLDLEAF_SECTION_VOXELS * sizeof(int32_t));
 
-    /* Build compact chunkBase on stack matching LcaModeABlockSection#buildChunkBase. */
+    /* Build compact chunkBase on stack matching LcaBlockSection#buildChunkBase. */
     int32_t chunk_base[64];
     int32_t chunk_base_len = 0;
     if (octree_mask64 != ~0ULL && octree_mask64 != 0ULL) {
@@ -1873,7 +1893,7 @@ static inline int32_t gl_xy_to_hilbert2d_16(int32_t x, int32_t z) {
 }
 
 /* Maps YZX voxel index [0..4095] to active-domain curve index matching
- * GoldLeafOffHeapModeABlockSectionBacking#mapYzxToActiveCurveIdx, returning -1 if the voxel
+ * GoldLeafOffHeapBlockSectionBacking#mapYzxToActiveCurveIdx, returning -1 if the voxel
  * falls in a pure-majority octant/slab. */
 static inline int32_t gl_map_yzx_to_active_curve_idx(
     const int32_t v,
@@ -2056,15 +2076,58 @@ static inline int32_t gl_delta_roaring_container_contains(
     return 0;
 }
 
-static inline int32_t gl_sample_live_delta_roaring_voxel_flags(const GlLiveSectionDesc* d, const int32_t v) {
-    if (d->dirty_count > 0u && d->dirty_entries != NULL) {
-        const uint32_t target = (uint32_t)v;
-        for (uint16_t i = 0u; i < d->dirty_count; i++) {
-            const uint32_t e = d->dirty_entries[i];
-            if ((e & 0xFFFu) == target) {
-                return (int32_t)((e >> 12u) & 0x0Fu);
+static inline uint64_t gl_load_u64_acquire(const uint64_t* ptr) {
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+    const uint64_t val = *(const volatile uint64_t*)ptr;
+    _ReadBarrier();
+    return val;
+#else
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#endif
+#else
+    return atomic_load_explicit((const _Atomic uint64_t*)(const void*)ptr, memory_order_acquire);
+#endif
+}
+
+static inline int32_t gl_lookup_live_dirty_flags64(const GlLiveSectionDesc* d, const int32_t v) {
+    const uint16_t cap = d->dirty_slot_cap;
+    if (cap == 0u || d->dirty_entries == NULL) {
+        return -1;
+    }
+    const uint64_t target_key = (uint64_t)((uint32_t)v + 1u);
+    if (d->dirty_is_linear != 0u) {
+        for (uint16_t i = 0u; i < cap; i++) {
+            const uint64_t e = gl_load_u64_acquire(&d->dirty_entries[i]);
+            if ((e >> GL_DIRTY64_POS_SHIFT) == target_key) {
+                return (int32_t)((e >> GL_DIRTY64_FLAGS_SHIFT) & 0x0Fu);
             }
         }
+        return -1;
+    }
+    if ((cap & (uint16_t)(cap - 1u)) != 0u || cap > 4096u) {
+        return -2;
+    }
+    const uint32_t mask = (uint32_t)cap - 1u;
+    uint32_t slot = (((uint32_t)v * 0x9E3779B9u) >> 20u) & mask;
+    for (uint16_t probes = 0u; probes < cap; probes++) {
+        const uint64_t e = gl_load_u64_acquire(&d->dirty_entries[slot]);
+        const uint64_t key = e >> GL_DIRTY64_POS_SHIFT;
+        if (key == 0ULL) {
+            return -1;
+        }
+        if (key == target_key) {
+            return (int32_t)((e >> GL_DIRTY64_FLAGS_SHIFT) & 0x0Fu);
+        }
+        slot = (slot + 1u) & mask;
+    }
+    return -1;
+}
+
+static inline int32_t gl_sample_live_delta_roaring_voxel_flags(const GlLiveSectionDesc* d, const int32_t v) {
+    const int32_t dirty_hit = gl_lookup_live_dirty_flags64(d, v);
+    if (dirty_hit != -1) {
+        return dirty_hit;
     }
     if (d->palette_flags == NULL) {
         return -2;
@@ -2103,14 +2166,9 @@ static inline int32_t gl_sample_live_delta_roaring_voxel_flags(const GlLiveSecti
 }
 
 static inline int32_t gl_sample_live_flat_voxel_flags(const GlLiveSectionDesc* d, const int32_t v) {
-    if (d->dirty_count > 0u && d->dirty_entries != NULL) {
-        const uint32_t target = (uint32_t)v;
-        for (uint16_t i = 0u; i < d->dirty_count; i++) {
-            const uint32_t e = d->dirty_entries[i];
-            if ((e & 0xFFFu) == target) {
-                return (int32_t)((e >> 12u) & 0x0Fu);
-            }
-        }
+    const int32_t dirty_hit = gl_lookup_live_dirty_flags64(d, v);
+    if (dirty_hit != -1) {
+        return dirty_hit;
     }
     if (d->payload_ptr == NULL || d->palette_flags == NULL) {
         return -2;
@@ -2218,7 +2276,7 @@ static inline uint32_t gl_k5_eval_entity_voxel_flags(
                         return 0u;
                     }
                     if (d->mode == GL_TILE_MODE_LIVE_FLAT_BITPACK || d->mode == GL_TILE_MODE_LIVE_DELTA_ROARING) {
-                        if (d->dirty_count == 0u && (d->summary_mask & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
+                        if (d->dirty_slot_cap == 0u && (d->summary_mask & GL_TILE_SUMMARY_ALL_AIR) != 0u) {
                             continue;
                         }
                         const int32_t sec_x_world = (sx + grid->origin_sec_x) << 4;
@@ -4591,7 +4649,7 @@ typedef struct GlDeflateTlsNode {
     struct GlDeflateTlsNode* next;
 } GlDeflateTlsNode;
 
-static pthread_once_t g_deflate_init_once = PTHREAD_ONCE_INIT;
+static _Atomic int32_t g_deflate_init_once = 0;
 static pthread_key_t g_deflate_tls_key;
 static int g_deflate_tls_ready = 0;
 static pthread_mutex_t g_deflate_list_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4697,7 +4755,7 @@ static void gl_deflate_init_posix(void) {
 }
 
 static inline void gl_deflate_ensure_init(void) {
-    pthread_once(&g_deflate_init_once, gl_deflate_init_posix);
+    gl_native_call_once(&g_deflate_init_once, gl_deflate_init_posix);
 }
 
 static GlDeflateTlsNode* gl_deflate_get_or_create_tls(void) {
@@ -4963,4 +5021,816 @@ GL_EXPORT uint32_t gl_int8_accel_probe(void) {
     (void)isa;
 #endif
     return caps;
+}
+
+/* =========================================================================
+ * Single-pass direct off-heap MC 26.3 wire encoder (goldleaf-ADR-045 ZCR-05)
+ * ========================================================================= */
+
+static int32_t g_wire_curve_to_yzx[4][GOLDLEAF_SECTION_VOXELS];
+static uint8_t g_wire_yzx_to_octant6[GOLDLEAF_SECTION_VOXELS];
+
+static void gl_wire_init_curves_impl(void) {
+    for (int32_t yzx = 0; yzx < GOLDLEAF_SECTION_VOXELS; yzx++) {
+        const int32_t x = yzx & 15;
+        const int32_t z = (yzx >> 4) & 15;
+        const int32_t y = (yzx >> 8) & 15;
+        const int32_t octant6 = ((y >> 2) << 4) | gl_xy_to_hilbert2d_4(x >> 2, z >> 2);
+        g_wire_yzx_to_octant6[yzx] = (uint8_t)octant6;
+
+        /* Curve 0: YZX */
+        g_wire_curve_to_yzx[0][yzx] = yzx;
+        /* Curve 1: H3 */
+        const int32_t h3 = (octant6 << 6) | ((y & 3) << 4) | gl_xy_to_hilbert2d_4(x & 3, z & 3);
+        g_wire_curve_to_yzx[1][h3] = yzx;
+        /* Curve 2: Y_H2 */
+        const int32_t yh2 = (y << 8) | gl_xy_to_hilbert2d_16(x, z);
+        g_wire_curve_to_yzx[2][yh2] = yzx;
+        /* Curve 3: XZY */
+        const int32_t xzy = (x << 8) | (z << 4) | y;
+        g_wire_curve_to_yzx[3][xzy] = yzx;
+    }
+}
+
+#if defined(_WIN32)
+static INIT_ONCE g_wire_curves_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK gl_wire_curves_win(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once; (void)param; (void)ctx;
+    gl_wire_init_curves_impl();
+    return TRUE;
+}
+static inline void gl_wire_ensure_curves(void) {
+    InitOnceExecuteOnce(&g_wire_curves_once, gl_wire_curves_win, NULL, NULL);
+}
+#else
+static pthread_once_t g_wire_curves_once = PTHREAD_ONCE_INIT;
+static inline void gl_wire_ensure_curves(void) {
+    pthread_once(&g_wire_curves_once, gl_wire_init_curves_impl);
+}
+#endif
+
+static inline void gl_wire_acquire_fence(void) {
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+    _ReadBarrier();
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+#else
+    atomic_thread_fence(memory_order_acquire);
+#endif
+}
+
+static inline uint64_t gl_wire_bswap64(uint64_t x) {
+#if defined(_MSC_VER)
+    return _byteswap_uint64(x);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap64(x);
+#else
+    return ((x & 0x00000000000000FFULL) << 56u)
+         | ((x & 0x000000000000FF00ULL) << 40u)
+         | ((x & 0x0000000000FF0000ULL) << 24u)
+         | ((x & 0x00000000FF000000ULL) << 8u)
+         | ((x & 0x000000FF00000000ULL) >> 8u)
+         | ((x & 0x0000FF0000000000ULL) >> 24u)
+         | ((x & 0x00FF000000000000ULL) >> 40u)
+         | ((x & 0xFF00000000000000ULL) >> 56u);
+#endif
+}
+
+static inline void gl_wire_write_u64_be(uint8_t* dst, uint64_t v) {
+    const uint64_t be = gl_wire_bswap64(v);
+    memcpy(dst, &be, sizeof(uint64_t));
+}
+
+static inline int32_t gl_wire_write_varint(uint8_t* out, uint32_t cap, uint32_t* io_pos, int32_t val) {
+    uint32_t u = (uint32_t)val;
+    uint32_t p = *io_pos;
+    while ((u & ~0x7Fu) != 0u) {
+        if (p >= cap) {
+            return GL_ERR_OUTPUT_TOO_SMALL;
+        }
+        out[p++] = (uint8_t)((u & 0x7Fu) | 0x80u);
+        u >>= 7u;
+    }
+    if (p >= cap) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    out[p++] = (uint8_t)u;
+    *io_pos = p;
+    return GL_OK;
+}
+
+static inline int32_t gl_wire_ceil_log2_indirect(int32_t pal_len) {
+    int32_t bits = 4;
+    int32_t cap = 16;
+    while (cap < pal_len && bits < 8) {
+        cap <<= 1;
+        bits++;
+    }
+    return bits;
+}
+
+static void gl_wire_bswap_clamp_flat4_scalar(const uint8_t* src2048, uint8_t* dst2048, int32_t pal_len) {
+    if (pal_len >= 16) {
+        for (int32_t i = 0; i < 2048; i += 8) {
+            uint64_t w;
+            memcpy(&w, src2048 + i, sizeof(uint64_t));
+            gl_wire_write_u64_be(dst2048 + i, w);
+        }
+        return;
+    }
+    for (int32_t i = 0; i < 2048; i += 8) {
+        uint8_t tmp[8];
+        for (int32_t k = 0; k < 8; k++) {
+            const uint8_t b = src2048[i + k];
+            const uint8_t lo = (uint8_t)(b & 0x0Fu);
+            const uint8_t hi = (uint8_t)(b >> 4u);
+            tmp[7 - k] = (uint8_t)((lo < (uint8_t)pal_len ? lo : 0u)
+                | ((hi < (uint8_t)pal_len ? hi : 0u) << 4u));
+        }
+        memcpy(dst2048 + i, tmp, 8u);
+    }
+}
+
+static void gl_wire_bswap_clamp_flat8_scalar(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len) {
+    if (pal_len >= 256) {
+        for (int32_t i = 0; i < 4096; i += 8) {
+            uint64_t w;
+            memcpy(&w, src4096 + i, sizeof(uint64_t));
+            gl_wire_write_u64_be(dst4096 + i, w);
+        }
+        return;
+    }
+    for (int32_t i = 0; i < 4096; i += 8) {
+        uint8_t tmp[8];
+        for (int32_t k = 0; k < 8; k++) {
+            const uint8_t b = src4096[i + k];
+            tmp[7 - k] = (b < (uint8_t)pal_len) ? b : 0u;
+        }
+        memcpy(dst4096 + i, tmp, 8u);
+    }
+}
+
+static void gl_wire_spread_flat1to4_scalar(const uint8_t* src512, uint8_t* dst2048) {
+    static const uint8_t kLut[4] = { 0x00u, 0x01u, 0x10u, 0x11u };
+    for (int32_t i = 0; i < 512; i += 2) {
+        const uint8_t b0 = src512[i];
+        const uint8_t b1 = src512[i + 1];
+        uint8_t* o = dst2048 + (i << 2);
+        o[7] = kLut[b0 & 3u];
+        o[6] = kLut[(b0 >> 2u) & 3u];
+        o[5] = kLut[(b0 >> 4u) & 3u];
+        o[4] = kLut[(b0 >> 6u) & 3u];
+        o[3] = kLut[b1 & 3u];
+        o[2] = kLut[(b1 >> 2u) & 3u];
+        o[1] = kLut[(b1 >> 4u) & 3u];
+        o[0] = kLut[(b1 >> 6u) & 3u];
+    }
+}
+
+static void gl_wire_spread_flat2to4_scalar(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len) {
+    uint8_t lut[16];
+    for (int32_t k = 0; k < 16; k++) {
+        const int32_t v0 = k & 3;
+        const int32_t v1 = (k >> 2) & 3;
+        lut[k] = (uint8_t)((v0 < pal_len ? v0 : 0) | ((v1 < pal_len ? v1 : 0) << 4));
+    }
+    for (int32_t i = 0; i < 1024; i += 4) {
+        const uint8_t b0 = src1024[i];
+        const uint8_t b1 = src1024[i + 1];
+        const uint8_t b2 = src1024[i + 2];
+        const uint8_t b3 = src1024[i + 3];
+        uint8_t* o = dst2048 + (i << 1);
+        o[7] = lut[b0 & 15u];
+        o[6] = lut[b0 >> 4u];
+        o[5] = lut[b1 & 15u];
+        o[4] = lut[b1 >> 4u];
+        o[3] = lut[b2 & 15u];
+        o[2] = lut[b2 >> 4u];
+        o[1] = lut[b3 & 15u];
+        o[0] = lut[b3 >> 4u];
+    }
+}
+
+static inline int32_t gl_wire_halo_face_bit(const uint64_t* halo24, int32_t face, int32_t bit_idx) {
+    const uint64_t word = halo24[(size_t)(face * 4) + (size_t)(bit_idx >> 6)];
+    return ((word >> (uint32_t)(bit_idx & 63)) & 1ULL) != 0ULL ? 1 : 0;
+}
+
+static int32_t gl_wire_antixray_with_halo192(
+    const int32_t* src_ids,
+    int32_t* dst_ids,
+    uint8_t antixray_mode,
+    uint64_t octree_mask64,
+    const uint8_t* hidden_ore_mask,
+    int32_t hidden_mask_len,
+    const uint8_t* opaque_mask,
+    int32_t opaque_mask_len,
+    const int32_t* repl_ids,
+    int32_t repl_len,
+    const uint64_t* halo24
+) {
+    if (opaque_mask == NULL || repl_ids == NULL || halo24 == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (opaque_mask_len <= 0 || repl_len <= 0) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (antixray_mode == GL_WIRE_AX_MODE1 && (hidden_ore_mask == NULL || hidden_mask_len <= 0)) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    memcpy(dst_ids, src_ids, (size_t)GOLDLEAF_SECTION_VOXELS * sizeof(int32_t));
+    if (octree_mask64 == 0ULL) {
+        return GL_OK;
+    }
+
+    /* Precompute 16x16 opaque bitplane once in L1. */
+    uint16_t opq[16][16];
+    for (int32_t y = 0; y < 16; y++) {
+        for (int32_t z = 0; z < 16; z++) {
+            uint16_t row_bits = 0u;
+            const int32_t base = (y << 8) | (z << 4);
+            for (int32_t x = 0; x < 16; x++) {
+                const int32_t id = src_ids[base | x];
+                if ((uint32_t)id < (uint32_t)opaque_mask_len && opaque_mask[id] != 0u) {
+                    row_bits |= (uint16_t)(1u << (uint32_t)x);
+                }
+            }
+            opq[y][z] = row_bits;
+        }
+    }
+
+    const int32_t repl0 = repl_ids[0];
+    int32_t repl_cursor = 0;
+
+    for (int32_t y = 0; y < 16; y++) {
+        const uint32_t oct_y = (uint32_t)((y >> 2) << 4);
+        for (int32_t z = 0; z < 16; z++) {
+            const uint32_t oct_yz = oct_y | (uint32_t)((z >> 2) << 2);
+            const uint32_t row_oct = (uint32_t)((octree_mask64 >> oct_yz) & 0xFu);
+            if (row_oct == 0u) {
+                continue;
+            }
+            const int32_t row_base = (y << 8) | (z << 4);
+            const uint16_t r_cur = opq[y][z];
+            const uint16_t r_ym = (y > 0) ? opq[y - 1][z] : 0u;
+            const uint16_t r_yp = (y < 15) ? opq[y + 1][z] : 0u;
+            const uint16_t r_zm = (z > 0) ? opq[y][z - 1] : 0u;
+            const uint16_t r_zp = (z < 15) ? opq[y][z + 1] : 0u;
+
+            for (int32_t x = 0; x < 16; x++) {
+                if (((row_oct >> (uint32_t)(x >> 2)) & 1u) == 0u) {
+                    continue;
+                }
+                const int32_t idx = row_base | x;
+                const int32_t id = src_ids[idx];
+                if (antixray_mode == GL_WIRE_AX_MODE1) {
+                    if ((uint32_t)id >= (uint32_t)hidden_mask_len || hidden_ore_mask[id] == 0u) {
+                        continue;
+                    }
+                } else {
+                    if ((r_cur & (uint16_t)(1u << (uint32_t)x)) == 0u) {
+                        continue;
+                    }
+                }
+
+                const int32_t n_xm = (x > 0) ? (((r_cur >> (uint32_t)(x - 1)) & 1u) != 0u) : gl_wire_halo_face_bit(halo24, 0, (y << 4) | z);
+                if (!n_xm) continue;
+                const int32_t n_xp = (x < 15) ? (((r_cur >> (uint32_t)(x + 1)) & 1u) != 0u) : gl_wire_halo_face_bit(halo24, 1, (y << 4) | z);
+                if (!n_xp) continue;
+                const int32_t n_ym = (y > 0) ? (((r_ym >> (uint32_t)x) & 1u) != 0u) : gl_wire_halo_face_bit(halo24, 2, (z << 4) | x);
+                if (!n_ym) continue;
+                const int32_t n_yp = (y < 15) ? (((r_yp >> (uint32_t)x) & 1u) != 0u) : gl_wire_halo_face_bit(halo24, 3, (z << 4) | x);
+                if (!n_yp) continue;
+                const int32_t n_zm = (z > 0) ? (((r_zm >> (uint32_t)x) & 1u) != 0u) : gl_wire_halo_face_bit(halo24, 4, (y << 4) | x);
+                if (!n_zm) continue;
+                const int32_t n_zp = (z < 15) ? (((r_zp >> (uint32_t)x) & 1u) != 0u) : gl_wire_halo_face_bit(halo24, 5, (y << 4) | x);
+                if (!n_zp) continue;
+
+                if (antixray_mode == GL_WIRE_AX_MODE1) {
+                    dst_ids[idx] = repl0;
+                } else {
+                    dst_ids[idx] = repl_ids[repl_cursor];
+                    repl_cursor++;
+                    if (repl_cursor >= repl_len) {
+                        repl_cursor = 0;
+                    }
+                }
+            }
+        }
+    }
+    return GL_OK;
+}
+
+static int32_t gl_wire_pack_ints_be(
+    const int32_t* values4096,
+    int32_t bits,
+    uint8_t* out,
+    uint32_t cap,
+    uint32_t* io_pos
+) {
+    if (bits < 1 || bits > 32) {
+        return GL_ERR_INVALID_ARG;
+    }
+    const int32_t entries_per_long = 64 / bits;
+    const int32_t num_longs = (GOLDLEAF_SECTION_VOXELS + entries_per_long - 1) / entries_per_long;
+    const uint32_t needed = (uint32_t)num_longs * 8u;
+    if (*io_pos > cap || needed > cap - *io_pos) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    const uint64_t val_mask = (bits >= 32) ? 0xFFFFFFFFULL : ((1ULL << (uint32_t)bits) - 1ULL);
+    uint8_t* dst = out + *io_pos;
+    int32_t idx = 0;
+    for (int32_t w = 0; w < num_longs; w++) {
+        uint64_t word = 0ULL;
+        uint32_t shift = 0u;
+        for (int32_t e = 0; e < entries_per_long && idx < GOLDLEAF_SECTION_VOXELS; e++, idx++) {
+            word |= (((uint64_t)(uint32_t)values4096[idx]) & val_mask) << shift;
+            shift += (uint32_t)bits;
+        }
+        gl_wire_write_u64_be(dst + ((size_t)w << 3u), word);
+    }
+    *io_pos += needed;
+    return GL_OK;
+}
+
+static int32_t gl_wire_emit_deduped_runtime_ids(
+    const int32_t* runtime_ids4096,
+    uint32_t global_bits,
+    uint8_t* out,
+    uint32_t cap,
+    uint32_t* io_pos
+) {
+    /* Open-addressed 512-slot stack table for O(1) first-appearance distinct palette deduplication. */
+    int32_t hash_key[512];
+    int16_t hash_ord[512];
+    int32_t distinct_ids[256];
+    int32_t ordinals[GOLDLEAF_SECTION_VOXELS];
+    memset(hash_ord, 0xFF, sizeof(hash_ord));
+
+    int32_t distinct_len = 0;
+    int32_t overflow = 0;
+    int32_t last_id = runtime_ids4096[0] ^ 1;
+    int32_t last_ord = 0;
+
+    for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+        const int32_t id = runtime_ids4096[i];
+        if (id == last_id) {
+            ordinals[i] = last_ord;
+            continue;
+        }
+        uint32_t slot = (((uint32_t)id) * 0x9E3779B9u) >> 23u;
+        int32_t found = -1;
+        for (int32_t p = 0; p < 512; p++) {
+            const int16_t ord = hash_ord[slot];
+            if (ord < 0) {
+                break;
+            }
+            if (hash_key[slot] == id) {
+                found = (int32_t)ord;
+                break;
+            }
+            slot = (slot + 1u) & 511u;
+        }
+        if (found < 0) {
+            if (distinct_len >= 256) {
+                overflow = 1;
+                break;
+            }
+            found = distinct_len++;
+            distinct_ids[found] = id;
+            hash_key[slot] = id;
+            hash_ord[slot] = (int16_t)found;
+        }
+        last_id = id;
+        last_ord = found;
+        ordinals[i] = found;
+    }
+
+    if (!overflow) {
+        if (distinct_len == 1) {
+            if (*io_pos >= cap) {
+                return GL_ERR_OUTPUT_TOO_SMALL;
+            }
+            out[(*io_pos)++] = 0u;
+            return gl_wire_write_varint(out, cap, io_pos, distinct_ids[0]);
+        }
+        const int32_t bits = gl_wire_ceil_log2_indirect(distinct_len);
+        if (*io_pos >= cap) {
+            return GL_ERR_OUTPUT_TOO_SMALL;
+        }
+        out[(*io_pos)++] = (uint8_t)bits;
+        int32_t rc = gl_wire_write_varint(out, cap, io_pos, distinct_len);
+        if (rc != GL_OK) return rc;
+        for (int32_t k = 0; k < distinct_len; k++) {
+            rc = gl_wire_write_varint(out, cap, io_pos, distinct_ids[k]);
+            if (rc != GL_OK) return rc;
+        }
+        return gl_wire_pack_ints_be(ordinals, bits, out, cap, io_pos);
+    }
+
+    /* GlobalPalette overflow (> 256 distinct states in section). */
+    if (global_bits < 1u || global_bits > 32u) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (*io_pos >= cap) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    out[(*io_pos)++] = (uint8_t)global_bits;
+    return gl_wire_pack_ints_be(runtime_ids4096, (int32_t)global_bits, out, cap, io_pos);
+}
+
+static int32_t gl_wire_encode_one_section(
+    const GlWireSectionDesc* d,
+    uint8_t* out,
+    uint32_t cap,
+    uint32_t* io_pos,
+    int32_t active_isa
+) {
+    if (d->biome_len > 0u && d->biome_bytes_ptr == NULL) {
+        return GL_ERR_NULL;
+    }
+    if (*io_pos > cap || 4u > cap - *io_pos) {
+        return GL_ERR_OUTPUT_TOO_SMALL;
+    }
+    out[(*io_pos)++] = (uint8_t)(d->non_empty_count >> 8u);
+    out[(*io_pos)++] = (uint8_t)(d->non_empty_count & 0xFFu);
+    out[(*io_pos)++] = (uint8_t)(d->fluid_count >> 8u);
+    out[(*io_pos)++] = (uint8_t)(d->fluid_count & 0xFFu);
+
+    const int32_t has_dirty = (d->dirty_entries != NULL && d->dirty_slot_cap > 0u) ? 1 : 0;
+    const uint8_t ax_mode = d->antixray_mode;
+    if (ax_mode > GL_WIRE_AX_MODE2) {
+        return GL_ERR_INVALID_ARG;
+    }
+
+    /* Fast Path 1: UNIFORM or clean single-entry section (SingleValuePalette, bits = 0). */
+    if (!has_dirty && ax_mode == GL_WIRE_AX_NONE) {
+        if (d->mode == GL_WIRE_SEC_UNIFORM) {
+            if (*io_pos >= cap) return GL_ERR_OUTPUT_TOO_SMALL;
+            out[(*io_pos)++] = 0u;
+            const int32_t rc = gl_wire_write_varint(out, cap, io_pos, d->uniform_state_id);
+            if (rc != GL_OK) return rc;
+            goto append_biomes;
+        }
+        if (d->pal_len == 1u && d->mode != GL_WIRE_SEC_HOT_LONGS) {
+            if (d->palette_ids == NULL) return GL_ERR_NULL;
+            if (*io_pos >= cap) return GL_ERR_OUTPUT_TOO_SMALL;
+            out[(*io_pos)++] = 0u;
+            const int32_t rc = gl_wire_write_varint(out, cap, io_pos, d->palette_ids[0]);
+            if (rc != GL_OK) return rc;
+            goto append_biomes;
+        }
+    }
+
+    /* Fast Path 2: Clean HOT_LONGS pass-through (exact PalettedContainer#write byte parity). */
+    if (d->mode == GL_WIRE_SEC_HOT_LONGS && !has_dirty && ax_mode == GL_WIRE_AX_NONE) {
+        const int32_t bits = (int32_t)d->bits_or_curve;
+        if (bits < 1 || bits > 32) return GL_ERR_INVALID_ARG;
+        if (d->payload_ptr == NULL) return GL_ERR_NULL;
+        const int32_t entries_per_long = 64 / bits;
+        const int32_t num_longs = (GOLDLEAF_SECTION_VOXELS + entries_per_long - 1) / entries_per_long;
+        const uint32_t data_bytes = (uint32_t)num_longs * 8u;
+        if (d->payload_len < data_bytes) return GL_ERR_BOUNDS;
+        if (*io_pos >= cap) return GL_ERR_OUTPUT_TOO_SMALL;
+        out[(*io_pos)++] = (uint8_t)bits;
+        if (d->pal_len > 0u) {
+            if (d->palette_ids == NULL || d->pal_len > 256u) return GL_ERR_INVALID_ARG;
+            int32_t rc = gl_wire_write_varint(out, cap, io_pos, (int32_t)d->pal_len);
+            if (rc != GL_OK) return rc;
+            for (uint16_t k = 0u; k < d->pal_len; k++) {
+                rc = gl_wire_write_varint(out, cap, io_pos, d->palette_ids[k]);
+                if (rc != GL_OK) return rc;
+            }
+        }
+        if (*io_pos > cap || data_bytes > cap - *io_pos) return GL_ERR_OUTPUT_TOO_SMALL;
+        uint8_t* dst = out + *io_pos;
+        for (int32_t w = 0; w < num_longs; w++) {
+            uint64_t lw;
+            memcpy(&lw, d->payload_ptr + ((size_t)w << 3u), sizeof(uint64_t));
+            gl_wire_write_u64_be(dst + ((size_t)w << 3u), lw);
+        }
+        *io_pos += data_bytes;
+        goto append_biomes;
+    }
+
+    /* Fast Path 3: Clean non-Anti-Xray FLAT_BITPACK zero-unpack SIMD paths (1, 2, 4, 8 bit). */
+    if (d->mode == GL_WIRE_SEC_FLAT_BITPACK && !has_dirty && ax_mode == GL_WIRE_AX_NONE) {
+        const int32_t fb = (int32_t)d->bits_or_curve;
+        const int32_t pal_len = (int32_t)d->pal_len;
+        if (fb < 1 || fb > 12 || pal_len < 2) return GL_ERR_INVALID_ARG;
+        if (d->payload_ptr == NULL || d->palette_ids == NULL) return GL_ERR_NULL;
+        const uint32_t req_bytes = (uint32_t)((GOLDLEAF_SECTION_VOXELS * fb + 7) >> 3);
+        if (d->payload_len < req_bytes) return GL_ERR_BOUNDS;
+
+        if ((fb == 4 && pal_len <= 16)
+            || (fb == 8 && pal_len >= 129 && pal_len <= 256)
+            || (fb == 1 && pal_len == 2)
+            || (fb == 2 && pal_len <= 4)) {
+            const int32_t wire_bits = (fb == 8) ? 8 : 4;
+            const uint32_t wire_bytes = (fb == 8) ? 4096u : 2048u;
+            if (*io_pos >= cap) return GL_ERR_OUTPUT_TOO_SMALL;
+            out[(*io_pos)++] = (uint8_t)wire_bits;
+            int32_t rc = gl_wire_write_varint(out, cap, io_pos, pal_len);
+            if (rc != GL_OK) return rc;
+            for (int32_t k = 0; k < pal_len; k++) {
+                rc = gl_wire_write_varint(out, cap, io_pos, d->palette_ids[k]);
+                if (rc != GL_OK) return rc;
+            }
+            if (*io_pos > cap || wire_bytes > cap - *io_pos) return GL_ERR_OUTPUT_TOO_SMALL;
+            uint8_t* dst = out + *io_pos;
+            if (fb == 4) {
+#if defined(__x86_64__) || defined(_M_X64)
+                if (active_isa >= GL_ISA_AVX512) {
+                    gl_wire_bswap_clamp_flat4_avx512(d->payload_ptr, dst, pal_len);
+                } else if (active_isa >= GL_ISA_AVX2) {
+                    gl_wire_bswap_clamp_flat4_avx2(d->payload_ptr, dst, pal_len);
+                } else {
+                    gl_wire_bswap_clamp_flat4_scalar(d->payload_ptr, dst, pal_len);
+                }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                if (active_isa >= GL_ISA_NEON) {
+                    gl_wire_bswap_clamp_flat4_neon(d->payload_ptr, dst, pal_len);
+                } else {
+                    gl_wire_bswap_clamp_flat4_scalar(d->payload_ptr, dst, pal_len);
+                }
+#else
+                (void)active_isa;
+                gl_wire_bswap_clamp_flat4_scalar(d->payload_ptr, dst, pal_len);
+#endif
+            } else if (fb == 8) {
+#if defined(__x86_64__) || defined(_M_X64)
+                if (active_isa >= GL_ISA_AVX512) {
+                    gl_wire_bswap_clamp_flat8_avx512(d->payload_ptr, dst, pal_len);
+                } else if (active_isa >= GL_ISA_AVX2) {
+                    gl_wire_bswap_clamp_flat8_avx2(d->payload_ptr, dst, pal_len);
+                } else {
+                    gl_wire_bswap_clamp_flat8_scalar(d->payload_ptr, dst, pal_len);
+                }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                if (active_isa >= GL_ISA_NEON) {
+                    gl_wire_bswap_clamp_flat8_neon(d->payload_ptr, dst, pal_len);
+                } else {
+                    gl_wire_bswap_clamp_flat8_scalar(d->payload_ptr, dst, pal_len);
+                }
+#else
+                gl_wire_bswap_clamp_flat8_scalar(d->payload_ptr, dst, pal_len);
+#endif
+            } else if (fb == 1) {
+#if defined(__x86_64__) || defined(_M_X64)
+                if (active_isa >= GL_ISA_AVX512) {
+                    gl_wire_spread_flat1to4_avx512(d->payload_ptr, dst);
+                } else if (active_isa >= GL_ISA_AVX2) {
+                    gl_wire_spread_flat1to4_avx2(d->payload_ptr, dst);
+                } else {
+                    gl_wire_spread_flat1to4_scalar(d->payload_ptr, dst);
+                }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                if (active_isa >= GL_ISA_NEON) {
+                    gl_wire_spread_flat1to4_neon(d->payload_ptr, dst);
+                } else {
+                    gl_wire_spread_flat1to4_scalar(d->payload_ptr, dst);
+                }
+#else
+                gl_wire_spread_flat1to4_scalar(d->payload_ptr, dst);
+#endif
+            } else { /* fb == 2 */
+#if defined(__x86_64__) || defined(_M_X64)
+                if (active_isa >= GL_ISA_AVX512) {
+                    gl_wire_spread_flat2to4_avx512(d->payload_ptr, dst, pal_len);
+                } else if (active_isa >= GL_ISA_AVX2) {
+                    gl_wire_spread_flat2to4_avx2(d->payload_ptr, dst, pal_len);
+                } else {
+                    gl_wire_spread_flat2to4_scalar(d->payload_ptr, dst, pal_len);
+                }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                if (active_isa >= GL_ISA_NEON) {
+                    gl_wire_spread_flat2to4_neon(d->payload_ptr, dst, pal_len);
+                } else {
+                    gl_wire_spread_flat2to4_scalar(d->payload_ptr, dst, pal_len);
+                }
+#else
+                gl_wire_spread_flat2to4_scalar(d->payload_ptr, dst, pal_len);
+#endif
+            }
+            *io_pos += wire_bytes;
+            goto append_biomes;
+        }
+    }
+
+    /* General L1-scratch path: DELTA_ROARING, non-fast FLAT_BITPACK, dirty, or Anti-Xray Mode 1/2. */
+    {
+        int32_t scratch_ids[GOLDLEAF_SECTION_VOXELS];
+        int32_t scratch_ax[GOLDLEAF_SECTION_VOXELS];
+        int32_t unpacked_as_ordinals = 0;
+
+        if (d->mode == GL_WIRE_SEC_UNIFORM) {
+            for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+                scratch_ids[i] = d->uniform_state_id;
+            }
+        } else if (d->mode == GL_WIRE_SEC_FLAT_BITPACK) {
+            if (d->payload_ptr == NULL || d->palette_ids == NULL) return GL_ERR_NULL;
+            const int32_t fb = (int32_t)d->bits_or_curve;
+            const int32_t pal_len = (int32_t)d->pal_len;
+            if (fb < 1 || fb > 12 || pal_len < 1) return GL_ERR_INVALID_ARG;
+            const int32_t rc = gl_lca_unpack_flat_ordinals(
+                d->payload_ptr, (int32_t)d->payload_len, fb, pal_len, scratch_ids, GOLDLEAF_SECTION_VOXELS
+            );
+            if (rc != GL_OK) return rc;
+            unpacked_as_ordinals = 1;
+        } else if (d->mode == GL_WIRE_SEC_DELTA_ROARING) {
+            if (d->payload_ptr == NULL || d->palette_ids == NULL) return GL_ERR_NULL;
+            const int32_t curve_id = (int32_t)d->bits_or_curve;
+            const int32_t pal_len = (int32_t)d->pal_len;
+            if (curve_id < 0 || curve_id > 3 || pal_len < 1) return GL_ERR_INVALID_ARG;
+            if (pal_len > 1 && d->dr_aux_ptr == NULL) return GL_ERR_NULL;
+            const int32_t rc = gl_lca_unpack_delta_roaring(
+                d->payload_ptr,
+                (int32_t)d->payload_len,
+                (const int16_t*)d->dr_aux_ptr,
+                pal_len - 1,
+                curve_id,
+                d->octree_mask64,
+                g_wire_curve_to_yzx[curve_id],
+                GOLDLEAF_SECTION_VOXELS,
+                scratch_ids,
+                GOLDLEAF_SECTION_VOXELS
+            );
+            if (rc != GL_OK) return rc;
+            unpacked_as_ordinals = 1;
+        } else if (d->mode == GL_WIRE_SEC_HOT_LONGS) {
+            const int32_t bits = (int32_t)d->bits_or_curve;
+            if (bits < 1 || bits > 32) return GL_ERR_INVALID_ARG;
+            if (d->payload_ptr == NULL) return GL_ERR_NULL;
+            if (d->pal_len > 0u && d->palette_ids == NULL) return GL_ERR_NULL;
+            const int32_t entries_per_long = 64 / bits;
+            const int32_t num_longs = (GOLDLEAF_SECTION_VOXELS + entries_per_long - 1) / entries_per_long;
+            if (d->payload_len < (uint32_t)num_longs * 8u) return GL_ERR_BOUNDS;
+            const uint64_t mask = (bits >= 32) ? 0xFFFFFFFFULL : ((1ULL << (uint32_t)bits) - 1ULL);
+            const int32_t pal_len = (int32_t)d->pal_len;
+            int32_t idx = 0;
+            for (int32_t w = 0; w < num_longs; w++) {
+                uint64_t lw;
+                memcpy(&lw, d->payload_ptr + ((size_t)w << 3u), sizeof(uint64_t));
+                for (int32_t e = 0; e < entries_per_long && idx < GOLDLEAF_SECTION_VOXELS; e++, idx++) {
+                    const uint32_t raw_v = (uint32_t)(lw & mask);
+                    lw >>= (uint32_t)bits;
+                    if (pal_len > 0) {
+                        scratch_ids[idx] = d->palette_ids[raw_v < (uint32_t)pal_len ? raw_v : 0u];
+                    } else {
+                        scratch_ids[idx] = (int32_t)raw_v;
+                    }
+                }
+            }
+        } else {
+            return GL_ERR_INVALID_ARG;
+        }
+
+        /* Clean indirect ordinals fast emit (no dedup needed, exact vanilla palette order). */
+        if (unpacked_as_ordinals && !has_dirty && ax_mode == GL_WIRE_AX_NONE && d->pal_len <= 256u) {
+            const int32_t pal_len = (int32_t)d->pal_len;
+            const int32_t bits = gl_wire_ceil_log2_indirect(pal_len);
+            if (*io_pos >= cap) return GL_ERR_OUTPUT_TOO_SMALL;
+            out[(*io_pos)++] = (uint8_t)bits;
+            int32_t rc = gl_wire_write_varint(out, cap, io_pos, pal_len);
+            if (rc != GL_OK) return rc;
+            for (int32_t k = 0; k < pal_len; k++) {
+                rc = gl_wire_write_varint(out, cap, io_pos, d->palette_ids[k]);
+                if (rc != GL_OK) return rc;
+            }
+            rc = gl_wire_pack_ints_be(scratch_ids, bits, out, cap, io_pos);
+            if (rc != GL_OK) return rc;
+            goto append_biomes;
+        }
+
+        if (unpacked_as_ordinals) {
+            const int32_t pal_len = (int32_t)d->pal_len;
+            const int32_t* pal = d->palette_ids;
+            for (int32_t i = 0; i < GOLDLEAF_SECTION_VOXELS; i++) {
+                const int32_t ord = scratch_ids[i];
+                scratch_ids[i] = pal[(uint32_t)ord < (uint32_t)pal_len ? ord : 0];
+            }
+            /* Clean > 256 palette without dirty/AX goes straight to GlobalPalette. */
+            if (!has_dirty && ax_mode == GL_WIRE_AX_NONE) {
+                if (d->global_bits < 1u || d->global_bits > 32u) return GL_ERR_INVALID_ARG;
+                if (*io_pos >= cap) return GL_ERR_OUTPUT_TOO_SMALL;
+                out[(*io_pos)++] = (uint8_t)d->global_bits;
+                const int32_t rc = gl_wire_pack_ints_be(scratch_ids, (int32_t)d->global_bits, out, cap, io_pos);
+                if (rc != GL_OK) return rc;
+                goto append_biomes;
+            }
+        }
+
+        /* Overlay 8-byte pooled OffHeapDirtyOverlay entries with acquire loads (ZCR-03). */
+        uint64_t dirty_octree = 0ULL;
+        if (has_dirty) {
+            const uint32_t dcap = d->dirty_slot_cap;
+            if (d->dirty_is_linear != 0u) {
+                if (dcap > 8u) return GL_ERR_INVALID_ARG;
+            } else {
+                if ((dcap & (dcap - 1u)) != 0u || dcap > 4096u) return GL_ERR_INVALID_ARG;
+            }
+            for (uint32_t i = 0u; i < dcap; i++) {
+                const uint64_t entry = gl_load_u64_acquire(&d->dirty_entries[i]);
+                const int32_t pos12 = (int32_t)(entry >> GL_DIRTY64_POS_SHIFT) - 1;
+                if ((uint32_t)pos12 < (uint32_t)GOLDLEAF_SECTION_VOXELS) {
+                    scratch_ids[pos12] = (int32_t)(entry & GL_DIRTY64_STATE_MASK);
+                    dirty_octree |= 1ULL << (uint32_t)g_wire_yzx_to_octant6[pos12];
+                }
+            }
+        }
+
+        const int32_t* final_ids = scratch_ids;
+        if (ax_mode != GL_WIRE_AX_NONE) {
+            uint64_t eff_octree = d->octree_mask64 | dirty_octree;
+            if ((d->mode == GL_WIRE_SEC_UNIFORM || d->mode == GL_WIRE_SEC_HOT_LONGS) && d->octree_mask64 == 0ULL) {
+                eff_octree = ~0ULL;
+            }
+            int32_t ax_rc;
+            if ((d->ax_flags & GL_WIRE_AX_FLAG_USE_BORDER_HALO_192) != 0u && d->ax_border_halo_ptr != NULL) {
+                ax_rc = gl_wire_antixray_with_halo192(
+                    scratch_ids,
+                    scratch_ax,
+                    ax_mode,
+                    eff_octree,
+                    d->ax_hidden_ore_mask,
+                    d->ax_hidden_mask_len,
+                    d->ax_opaque_mask,
+                    d->ax_opaque_mask_len,
+                    d->ax_repl_ids,
+                    d->ax_repl_len,
+                    d->ax_border_halo_ptr
+                );
+            } else {
+                const int32_t assume_bnd = (d->ax_flags & GL_WIRE_AX_FLAG_ASSUME_BOUNDARY_OPAQUE) != 0u ? 1 : 0;
+                int32_t stats3[3] = { 0, 0, 0 };
+                if (ax_mode == GL_WIRE_AX_MODE1) {
+                    if (d->ax_repl_ids == NULL || d->ax_repl_len <= 0) return GL_ERR_INVALID_ARG;
+                    ax_rc = gl_antixray_obfuscate_mode1(
+                        scratch_ids, scratch_ax, GOLDLEAF_SECTION_VOXELS, eff_octree,
+                        d->ax_hidden_ore_mask, d->ax_hidden_mask_len,
+                        d->ax_opaque_mask, d->ax_opaque_mask_len,
+                        d->ax_repl_ids[0], assume_bnd, stats3
+                    );
+                } else {
+                    ax_rc = gl_antixray_obfuscate_mode2(
+                        scratch_ids, scratch_ax, GOLDLEAF_SECTION_VOXELS, eff_octree,
+                        d->ax_opaque_mask, d->ax_opaque_mask_len,
+                        d->ax_repl_ids, d->ax_repl_len, assume_bnd, stats3
+                    );
+                }
+            }
+            if (ax_rc != GL_OK) return ax_rc;
+            final_ids = scratch_ax;
+        }
+
+        const int32_t rc = gl_wire_emit_deduped_runtime_ids(final_ids, d->global_bits, out, cap, io_pos);
+        if (rc != GL_OK) return rc;
+    }
+
+append_biomes:
+    if (d->biome_len > 0u) {
+        if (*io_pos > cap || (uint32_t)d->biome_len > cap - *io_pos) {
+            return GL_ERR_OUTPUT_TOO_SMALL;
+        }
+        memcpy(out + *io_pos, d->biome_bytes_ptr, (size_t)d->biome_len);
+        *io_pos += (uint32_t)d->biome_len;
+    }
+    return GL_OK;
+}
+
+GL_EXPORT int32_t gl_lca_encode_chunk_sections_direct(
+    const GlWireSectionDesc* sections,
+    int32_t                  section_count,
+    uint8_t*                 out_buf,
+    uint32_t                 out_cap,
+    uint32_t*                out_written
+) {
+    if (out_written == NULL) {
+        return GL_ERR_NULL;
+    }
+    *out_written = 0u;
+    if (section_count == 0) {
+        return GL_OK;
+    }
+    if (section_count < 0 || section_count > 128) {
+        return GL_ERR_INVALID_ARG;
+    }
+    if (sections == NULL || (out_cap > 0u && out_buf == NULL)) {
+        return GL_ERR_NULL;
+    }
+    gl_wire_ensure_curves();
+    gl_wire_acquire_fence();
+    const int32_t active_isa = gl_get_active_isa();
+    uint32_t pos = 0u;
+    for (int32_t s = 0; s < section_count; s++) {
+        const int32_t rc = gl_wire_encode_one_section(&sections[s], out_buf, out_cap, &pos, active_isa);
+        if (rc != GL_OK) {
+            return rc;
+        }
+    }
+    *out_written = pos;
+    return GL_OK;
 }

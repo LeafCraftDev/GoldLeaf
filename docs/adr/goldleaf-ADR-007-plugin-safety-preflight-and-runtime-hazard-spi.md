@@ -1,7 +1,7 @@
 # goldleaf-ADR-007 — Off-Thread Plugin Safety Preflight and Opt-In Runtime Hazard SPI
 
-**Status:** In Progress
-**Date:** 2026-11-21
+**Status:** Accepted (Implemented)
+**Date:** 2026-12-13
 
 ## Context
 
@@ -42,6 +42,7 @@ All Layer 1 hooks reside in `dev.leafcraft.goldleaf.diagnostics.*` behind 1–3 
      - **Tick-Stall Budget Breach (`TICK_STALL`):** Fired when a region or global tick exceeds `diagnostics.runtime-hazard-stall-threshold-ms` (default `100 ms`), reporting `(regionId, durationNanos, tickPhase)`.
      - **Region-Ownership Violation (`WRONG_REGION_ACCESS`):** Incremented when a guard in `TickThread#ensureTickThread` rejects a cross-region entity, block, or chunk mutation (`F-001`..`F-003`).
    - Listener callbacks execute non-blockingly and must never perform I/O (`S-005`); exceptions thrown by a listener are logged once at `WARNING` and automatically quarantine the faulty listener rather than crashing the tick thread (`S-004`).
+   - **Off-Tick Async Wrong-Region Blame Worker & Compatibility Counters (Amendment 2026-12-13):** On wrong-region fault slow paths, `TickHazardMonitor` captures a strictly bounded stack snapshot (`MAX_BLAME_STACK_FRAMES = 16`) and offers it non-blockingly to a bounded `ArrayBlockingQueue` (`BLAME_QUEUE_CAPACITY = 64`) drained by a single daemon worker using a lock-free `ClassOwnerResolver` (`setClassOwnerResolver`) to emit `WrongRegionBlame` attribution off-tick (`S-005`). `TickHazardMonitor` additionally maintains zero-lock `LongAdder` counters for Paper-compat wound-wait deadlocks (`recordCompatDeadlockWound`), blocking calls (`recordCompatBlockingCall`), and strict-locality QA signals (`recordLocalityImplicitRead`, `recordLocalityAutoRoutedMutation`, `goldleaf-ADR-044`).
 
 ### 2. Layer 2 — `:bytecode-api` Preflight Report & `LeafFuzz` CI Gate
 
@@ -75,6 +76,34 @@ diagnostics:
 1. **Zero-Classloading & Boot-Time Budget Gate:** Verify `PluginPreflightDiscoveryHook` completes off-thread without loading any scanned plugin classes (`Instrumentation` / classloader assertion) and adds zero post-boot tick overhead.
 2. **Fail-Closed Corrupt-JAR Gate (`S-004`):** Feed a truncated/corrupt `.jar` alongside valid plugins and verify structured `WARNING` logging, an `UNREADABLE_ARCHIVE` finding, continued scanning of valid JARs when `fail-closed: false`, and deterministic boot abort when `fail-closed: true`.
 3. **Idle & Active Hazard Gate:** Verify `runtime-hazard-hooks: false` incurs `~0 ns` overhead on hot tick loops, and verify `LeafFuzz` receives exact `SYNC_CHUNK_LOAD`, `TICK_STALL`, and `WRONG_REGION_ACCESS` counts when enabled.
+
+## Invariants & Prohibitions
+
+- **GOAL-GL-007-1 (Off-Thread Zero-Classloading Preflight & Fail-Closed Archive Handling):** `PluginPreflightDiscoveryHook` and `BytecodeFoliaPreflightProvider` inspect `plugins/*.jar` bytes strictly off-thread without classloading plugins and isolate corrupt archives as `UNREADABLE_ARCHIVE` (`S-004`, `S-005`).
+- **GOAL-GL-007-2 (Bounded Non-Blocking Runtime Hazard & Async Blame Attribution):** `TickHazardMonitor` keeps `runtime-hazard-hooks = false` by default (`~0 ns` idle), bounds wrong-region stack capture (`MAX_BLAME_STACK_FRAMES = 16`) and async blame queue depth (`BLAME_QUEUE_CAPACITY = 64`), and quarantines throwing listeners after one `WARNING`.
+- **PROHIBIT-GL-007-1 (No Tick-Thread Blocking I/O in Hazard Diagnostics):** `TickHazardMonitor` shall never block a tick thread waiting on blame resolution (`ArrayBlockingQueue#put` is prohibited on tick paths; use non-blocking `offer`). [forbid-pattern: BLAME_QUEUE.put( in GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/diagnostics/TickHazardMonitor.java]
+
+```adr-contract
+contract_version: 1
+scope:
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/diagnostics/**"
+require:
+  - symbol: "TickHazardMonitor#setClassOwnerResolver"
+  - symbol: "TickHazardMonitor#recordWrongRegionAccess"
+  - symbol: "TickHazardMonitor#recordSyncChunkLoad"
+  - symbol: "TickHazardMonitor#recordTickIfStalled"
+  - symbol: "TickHazardMonitor#recordCompatDeadlockWound"
+  - fields:
+      owner: "WrongRegionBlame"
+      must_have: [callerClass, ownerDescription, reason, context, workerThreadName]
+  - test_binding:
+      goal: "GOAL-GL-007-2"
+      tests: ["PluginPreflightAndHazardTest", "DeviationBoundaryPreflightTest"]
+forbid:
+  - pattern:
+      in: "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/diagnostics/TickHazardMonitor.java"
+      pattern: "BLAME_QUEUE.put("
+```
 
 ## Alternatives Considered
 

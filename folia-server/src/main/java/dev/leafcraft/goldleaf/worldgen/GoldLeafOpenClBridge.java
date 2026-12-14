@@ -2,6 +2,7 @@ package dev.leafcraft.goldleaf.worldgen;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -33,6 +34,7 @@ import org.slf4j.LoggerFactory;
 public final class GoldLeafOpenClBridge {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(GoldLeafOpenClBridge.class);
+    private static final Cleaner VRAM_SLAB_CLEANER = Cleaner.create();
     private static final String BUNDLED_NATIVE_RESOURCE = "META-INF/native/linux-x86_64/libgoldleaf_opencl.so";
     private static final String NATIVE_LIB_PROPERTY = "goldleaf.opencl.lib";
 
@@ -917,6 +919,133 @@ public final class GoldLeafOpenClBridge {
         }
     }
 
+    /**
+     * Returns total global VRAM capacity in bytes for {@code deviceIndex}, or {@code 0L} when
+     * unavailable.
+     */
+    public static long deviceGlobalMemBytes(final int deviceIndex) {
+        if (!isInitializedAndAvailable() || deviceIndex < 0 || deviceIndex >= deviceCount()) {
+            return 0L;
+        }
+        try {
+            return Math.max(0L, nativeDeviceGlobalMemBytes(deviceIndex));
+        } catch (final UnsatisfiedLinkError err) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Allocates a zero-host-RAM {@code CL_MEM_READ_WRITE} discrete VRAM chunk-tier slab on
+     * {@code deviceIndex}. Automatically returns {@code null} on CPU-only hosts and unified-memory
+     * GPUs/APUs ({@link #deviceIsUnifiedMemory(int)}) so host RAM is never duplicated ({@code S-002}).
+     */
+    public static @Nullable VramTierSlab allocVramTierSlab(final int deviceIndex, final int sizeBytes) {
+        if (!isAvailable() || sizeBytes <= 0 || deviceIndex < 0 || deviceIndex >= deviceCount()) {
+            return null;
+        }
+        if (deviceIsUnifiedMemory(deviceIndex)) {
+            return null;
+        }
+        final long handle;
+        try {
+            handle = nativeAllocVramSlab(deviceIndex, sizeBytes);
+        } catch (final UnsatisfiedLinkError err) {
+            LOGGER.warn("[GoldLeaf-OpenCL S-004] nativeAllocVramSlab unavailable in loaded native library: {}", err.getMessage());
+            return null;
+        }
+        if (handle == 0L) {
+            return null;
+        }
+        return new VramTierSlab(deviceIndex, sizeBytes, handle);
+    }
+
+    /**
+     * Discrete-GPU VRAM chunk-tier slab backed by a dedicated per-device OpenCL {@code vram_io_queue}
+     * with idempotent {@link #close()} and {@link Cleaner} fallback teardown ({@code S-002}, {@code S-004}).
+     */
+    public static final class VramTierSlab implements AutoCloseable {
+        private final int deviceIndex;
+        private final int sizeBytes;
+        private final AtomicLong nativeHandle;
+        private final Cleaner.Cleanable cleanable;
+
+        private VramTierSlab(final int deviceIndex, final int sizeBytes, final long nativeHandle) {
+            this.deviceIndex = deviceIndex;
+            this.sizeBytes = sizeBytes;
+            this.nativeHandle = new AtomicLong(nativeHandle);
+            this.cleanable = VRAM_SLAB_CLEANER.register(this, new ReleaseAction(this.nativeHandle));
+        }
+
+        private static final class ReleaseAction implements Runnable {
+            private final AtomicLong handleRef;
+
+            ReleaseAction(final AtomicLong handleRef) {
+                this.handleRef = handleRef;
+            }
+
+            @Override
+            public void run() {
+                final long h = this.handleRef.getAndSet(0L);
+                if (h != 0L) {
+                    nativeReleaseVramSlab(h);
+                }
+            }
+        }
+
+        public int deviceIndex() {
+            return this.deviceIndex;
+        }
+
+        public int sizeBytes() {
+            return this.sizeBytes;
+        }
+
+        public boolean isClosed() {
+            return this.nativeHandle.get() == 0L;
+        }
+
+        public boolean writeSlice(
+            final int vramOffset,
+            final ByteBuffer srcDirectBuf,
+            final int srcOffset,
+            final int length
+        ) {
+            final long h = this.nativeHandle.get();
+            if (h == 0L || srcDirectBuf == null || !srcDirectBuf.isDirect()
+                || vramOffset < 0 || srcOffset < 0 || length <= 0
+                || vramOffset > this.sizeBytes - length
+                || srcOffset > srcDirectBuf.capacity() - length) {
+                return false;
+            }
+            return nativeWriteVramSlab(h, vramOffset, srcDirectBuf, srcOffset, length) == 0;
+        }
+
+        public boolean readSlice(
+            final int vramOffset,
+            final ByteBuffer dstDirectBuf,
+            final int dstOffset,
+            final int length
+        ) {
+            final long h = this.nativeHandle.get();
+            if (h == 0L || dstDirectBuf == null || !dstDirectBuf.isDirect()
+                || vramOffset < 0 || dstOffset < 0 || length <= 0
+                || vramOffset > this.sizeBytes - length
+                || dstOffset > dstDirectBuf.capacity() - length) {
+                return false;
+            }
+            return nativeReadVramSlab(h, vramOffset, dstDirectBuf, dstOffset, length) == 0;
+        }
+
+        @Override
+        public void close() {
+            final long h = this.nativeHandle.getAndSet(0L);
+            if (h != 0L) {
+                nativeReleaseVramSlab(h);
+            }
+            this.cleanable.clean();
+        }
+    }
+
     private static native int nativeInit();
 
     private static native int nativeDeviceCount();
@@ -928,6 +1057,28 @@ public final class GoldLeafOpenClBridge {
     private static native boolean nativeDeviceSupportsFp64(int deviceIndex);
 
     private static native boolean nativeDeviceIsUnifiedMemory(int deviceIndex);
+
+    private static native long nativeDeviceGlobalMemBytes(int deviceIndex);
+
+    private static native long nativeAllocVramSlab(int deviceIndex, int sizeBytes);
+
+    private static native int nativeWriteVramSlab(
+        long slabHandle,
+        int vramOffset,
+        ByteBuffer srcDirectBuf,
+        int srcOffset,
+        int length
+    );
+
+    private static native int nativeReadVramSlab(
+        long slabHandle,
+        int vramOffset,
+        ByteBuffer dstDirectBuf,
+        int dstOffset,
+        int length
+    );
+
+    private static native void nativeReleaseVramSlab(long slabHandle);
 
     private static native void nativeSetUnifiedMemoryOverrideForTest(int deviceIndex, int overrideVal);
 
@@ -1244,7 +1395,7 @@ public final class GoldLeafOpenClBridge {
         }
 
         /**
-         * Executes the VRAM pipeline and DMAs the variable-length compacted Mode A stream directly
+         * Executes the VRAM pipeline and DMAs the variable-length compacted `.lca` stream directly
          * into the caller's active pinned slab memory at {@code outActiveSlabBuf + outVoxelsByteOffset},
          * with zero intermediate staging copy and zero 4 KiB stride padding ({@code goldleaf-ADR-017}).
          */

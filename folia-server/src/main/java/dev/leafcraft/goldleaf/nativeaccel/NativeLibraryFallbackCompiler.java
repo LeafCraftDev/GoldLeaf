@@ -106,6 +106,92 @@ public final class NativeLibraryFallbackCompiler {
         return "/META-INF/native/" + normOs + "-" + normArch + "/" + sharedLibraryFileName(libraryBaseName, osName);
     }
 
+    @FunctionalInterface
+    public interface LibraryLoader<T> {
+        T load(Path libraryPath) throws IOException;
+    }
+
+    public record LoadedLibrary<T>(Path path, T handle, boolean compiledFromSource) {
+    }
+
+    /**
+     * Extracts the bundled precompiled binary for the host OS/arch into the deterministic cache,
+     * or returns {@code null} if no prebuilt resource is bundled for this platform.
+     */
+    public static Path extractBundledPrebuilt(
+        final String libraryBaseName,
+        final Class<?> resourceAnchor,
+        final String osName,
+        final String osArch,
+        final Path cacheRoot
+    ) throws IOException {
+        final String resourcePath = resolveBundledResourcePath(libraryBaseName, osName, osArch);
+        if (resourcePath != null) {
+            try (InputStream in = resourceAnchor.getResourceAsStream(resourcePath)) {
+                if (in != null) {
+                    final byte[] bytes = in.readAllBytes();
+                    final String fileName = resourcePath.substring(resourcePath.lastIndexOf('/') + 1);
+                    return extractToPrivateCache(cacheRoot, bytes, fileName);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Loads a bundled precompiled native library using {@code loader}, automatically retrying by
+     * compiling the bundled C11 sources when the prebuilt fails to load with
+     * {@link UnsatisfiedLinkError} (for example, on older glibc or musl Linux distributions).
+     */
+    public static <T> LoadedLibrary<T> loadWithSourceFallback(
+        final String libraryBaseName,
+        final Class<?> resourceAnchor,
+        final String osName,
+        final String osArch,
+        final LibraryLoader<T> loader
+    ) throws IOException {
+        return loadWithSourceFallback(libraryBaseName, resourceAnchor, osName, osArch, defaultCacheRoot(), loader);
+    }
+
+    public static <T> LoadedLibrary<T> loadWithSourceFallback(
+        final String libraryBaseName,
+        final Class<?> resourceAnchor,
+        final String osName,
+        final String osArch,
+        final Path cacheRoot,
+        final LibraryLoader<T> loader
+    ) throws IOException {
+        if (loader == null) {
+            throw new IllegalArgumentException("loader must not be null");
+        }
+        final Path prebuilt = extractBundledPrebuilt(libraryBaseName, resourceAnchor, osName, osArch, cacheRoot);
+        if (prebuilt != null) {
+            try {
+                final T handle = loader.load(prebuilt);
+                if (handle != null) {
+                    return new LoadedLibrary<>(prebuilt, handle, false);
+                }
+            } catch (final UnsatisfiedLinkError ule) {
+                if (Boolean.getBoolean("goldleaf.native.disableSourceFallback")) {
+                    throw ule;
+                }
+                LOGGER.warn(
+                    "[GoldLeafNative S-004] Precompiled {} binary {} failed to load on {}/{} ({}); retrying by compiling bundled C11 sources.",
+                    libraryBaseName, prebuilt, osName, osArch, ule.getMessage()
+                );
+            }
+        }
+        if (Boolean.getBoolean("goldleaf.native.disableSourceFallback")) {
+            return null;
+        }
+        final Path compiled = compileFromBundledSources(libraryBaseName, resourceAnchor, osName, osArch, cacheRoot);
+        if (compiled == null) {
+            return null;
+        }
+        final T handle = loader.load(compiled);
+        return handle == null ? null : new LoadedLibrary<>(compiled, handle, true);
+    }
+
     /**
      * Resolves a bundled precompiled binary for the host OS/arch, falling back to compiling
      * bundled portable C11 sources via host {@code gcc} or {@code clang} on unrecognized
@@ -117,20 +203,15 @@ public final class NativeLibraryFallbackCompiler {
         final String osName,
         final String osArch
     ) throws IOException {
-        final String resourcePath = resolveBundledResourcePath(libraryBaseName, osName, osArch);
-        if (resourcePath != null) {
-            try (InputStream in = resourceAnchor.getResourceAsStream(resourcePath)) {
-                if (in != null) {
-                    final byte[] bytes = in.readAllBytes();
-                    final String fileName = resourcePath.substring(resourcePath.lastIndexOf('/') + 1);
-                    return extractToDeterministicCache(bytes, fileName);
-                }
-            }
+        final Path cacheRoot = defaultCacheRoot();
+        final Path prebuilt = extractBundledPrebuilt(libraryBaseName, resourceAnchor, osName, osArch, cacheRoot);
+        if (prebuilt != null) {
+            return prebuilt;
         }
         if (Boolean.getBoolean("goldleaf.native.disableSourceFallback")) {
             return null;
         }
-        return compileFromBundledSources(libraryBaseName, resourceAnchor, osName, osArch, defaultCacheRoot());
+        return compileFromBundledSources(libraryBaseName, resourceAnchor, osName, osArch, cacheRoot);
     }
 
     /**
@@ -210,6 +291,7 @@ public final class NativeLibraryFallbackCompiler {
         final String normOs = normalizeOs(osName);
         final String normArch = normalizeArch(osArch);
         final boolean isWindows = "windows".equals(normOs);
+        final boolean isLinux = "linux".equals(normOs);
         final boolean isX86_64 = "x86_64".equals(normArch);
         final boolean isAarch64 = "aarch64".equals(normArch);
         final String libFileName = sharedLibraryFileName(libraryBaseName, osName);
@@ -316,7 +398,14 @@ public final class NativeLibraryFallbackCompiler {
             }
             linkCmd.add("-lm");
             if (!isWindows) {
-                linkCmd.add("-lpthread");
+                if ("goldleaf_native".equals(libraryBaseName)) {
+                    linkCmd.add("-lpthread");
+                    if (isLinux) {
+                        linkCmd.add("-ldl");
+                    }
+                } else if (!"goldleaf_worldgen_vanilla".equals(libraryBaseName)) {
+                    linkCmd.add("-lpthread");
+                }
             }
             linkCmd.add("-o");
             linkCmd.add(tmpLib.toString());

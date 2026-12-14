@@ -309,6 +309,7 @@ public final class K4PathMlpModel implements AutoCloseable {
     private final MemorySegment b2Seg;
     private final MemorySegment w3Seg;
     private final MemorySegment b3Seg;
+    private final MemorySegment modelDesc80Seg;
     private final byte[] packedWeightBlob;
     private final int offW1;
     private final int offB1;
@@ -427,6 +428,31 @@ public final class K4PathMlpModel implements AutoCloseable {
         this.b2Seg = slab.asSlice(this.offB2, (long) b2.length * 4L);
         this.w3Seg = slab.asSlice(this.offW3, w3.length);
         this.b3Seg = slab.asSlice(this.offB3, (long) b3.length * 4L);
+
+        final ValueLayout.OfLong longLe = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+        this.modelDesc80Seg = this.arena.allocate(GoldLeafNativeBridge.GL_K4_MODEL_DESC_BYTES, 64L);
+        this.modelDesc80Seg.set(longLe, 0L, this.w1Seg.address());
+        this.modelDesc80Seg.set(longLe, 8L, this.b1Seg.address());
+        this.modelDesc80Seg.set(longLe, 16L, this.w2Seg.address());
+        this.modelDesc80Seg.set(longLe, 24L, this.b2Seg.address());
+        this.modelDesc80Seg.set(longLe, 32L, this.w3Seg.address());
+        this.modelDesc80Seg.set(longLe, 40L, this.b3Seg.address());
+        this.modelDesc80Seg.set(INT_LE, 48L, this.dIn);
+        this.modelDesc80Seg.set(INT_LE, 52L, this.h1);
+        this.modelDesc80Seg.set(INT_LE, 56L, this.h2);
+        this.modelDesc80Seg.set(INT_LE, 60L, this.dOut);
+        this.modelDesc80Seg.set(INT_LE, 64L, this.m1);
+        this.modelDesc80Seg.set(INT_LE, 68L, this.sh1);
+        this.modelDesc80Seg.set(INT_LE, 72L, this.m2);
+        this.modelDesc80Seg.set(INT_LE, 76L, this.sh2);
+    }
+
+    /**
+     * Returns the persistent 80-byte off-heap {@code GlK4ModelDesc80} descriptor for
+     * {@link NativeComputeRing#enqueueK4Int8Infer} ({@code goldleaf-ADR-049} {@code TICKLESS-05}).
+     */
+    public MemorySegment nativeModelDesc80() {
+        return this.modelDesc80Seg;
     }
 
     private static int align4(final int v) {
@@ -797,17 +823,15 @@ public final class K4PathMlpModel implements AutoCloseable {
         if (this.closed.get() || n <= 0) {
             return false;
         }
-        final int rc = GoldLeafNativeBridge.entityK4MlpEvalBatch(
+        final NativeComputeRing ring = NativeComputeRing.forCurrentThread();
+        final int rc = ring.enqueueK4Int8Infer(
+            30L,
             xInSeg,
-            this.w1Seg, this.b1Seg,
-            this.w2Seg, this.b2Seg,
-            this.w3Seg, this.b3Seg,
             outLogitsSeg,
             outPackedSeg,
-            n,
-            this.dIn, this.h1, this.h2, this.dOut,
-            this.m1, this.sh1, this.m2, this.sh2
-        );
+            this.modelDesc80Seg,
+            n
+        ) ? ring.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
         return rc == GoldLeafNativeBridge.GL_OK;
     }
 

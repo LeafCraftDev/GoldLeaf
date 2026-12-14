@@ -238,9 +238,6 @@ public final class DiagnosticsBootstrapRegistrar {
                 configuredThreads,
                 resolvedThreads,
                 cfg.storage.format,
-                "mode-b".equalsIgnoreCase(cfg.storage.lcaMode)
-                    || "archival".equalsIgnoreCase(cfg.storage.lcaMode)
-                    || cfg.storage.lcaModeBLcd2,
                 safeCount,
                 warnCount,
                 hazardCount

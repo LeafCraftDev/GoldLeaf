@@ -45,7 +45,8 @@ public final class OfflinePluginAuditCli {
         @Nullable Path jsonOut,
         @Nullable Path markdownOut,
         boolean failOnWarn,
-        OutputFormat format
+        OutputFormat format,
+        boolean sharded
     ) {
         public Options {
             Objects.requireNonNull(pluginsDir, "pluginsDir");
@@ -58,7 +59,17 @@ public final class OfflinePluginAuditCli {
             final @Nullable Path markdownOut,
             final boolean failOnWarn
         ) {
-            this(pluginsDir, jsonOut, markdownOut, failOnWarn, OutputFormat.TEXT);
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, OutputFormat.TEXT, false);
+        }
+
+        public Options(
+            final Path pluginsDir,
+            final @Nullable Path jsonOut,
+            final @Nullable Path markdownOut,
+            final boolean failOnWarn,
+            final OutputFormat format
+        ) {
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, false);
         }
     }
 
@@ -76,8 +87,8 @@ public final class OfflinePluginAuditCli {
         final AuditResult result = run(options);
         final PluginPreflightDiscoveryHook.PreflightReport report = result.report();
         switch (options.format()) {
-            case JSON -> System.out.println(PluginPreflightDiscoveryHook.toJson(report));
-            case MARKDOWN -> System.out.println(PluginPreflightDiscoveryHook.toMarkdown(report));
+            case JSON -> System.out.println(PluginPreflightDiscoveryHook.toJson(report, options.sharded()));
+            case MARKDOWN -> System.out.println(PluginPreflightDiscoveryHook.toMarkdown(report, options.sharded()));
             case TEXT -> {
                 System.out.printf(
                     "GoldLeaf Plugin Audit: scanned=%d SAFE=%d WARN=%d HAZARD=%d exit=%d%n",
@@ -109,6 +120,7 @@ public final class OfflinePluginAuditCli {
         Path jsonOut = null;
         Path markdownOut = null;
         boolean failOnWarn = false;
+        boolean sharded = false;
         OutputFormat format = OutputFormat.TEXT;
 
         for (int i = 0; i < args.length; i++) {
@@ -119,6 +131,7 @@ public final class OfflinePluginAuditCli {
                 case "--markdown", "--md" -> markdownOut = Path.of(requireArg(args, ++i, arg));
                 case "--format" -> format = OutputFormat.parse(requireArg(args, ++i, arg));
                 case "--fail-on-warn", "--strict" -> failOnWarn = true;
+                case "--sharded" -> sharded = true;
                 default -> {
                     if (arg.startsWith("-")) {
                         throw new IllegalArgumentException("Unknown --audit-plugins option: " + arg);
@@ -127,7 +140,7 @@ public final class OfflinePluginAuditCli {
                 }
             }
         }
-        return new Options(pluginsDir, jsonOut, markdownOut, failOnWarn, format);
+        return new Options(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded);
     }
 
     public static AuditResult run(final Options options) {
@@ -173,10 +186,10 @@ public final class OfflinePluginAuditCli {
 
         try {
             if (options.jsonOut() != null) {
-                writeUtf8(options.jsonOut(), PluginPreflightDiscoveryHook.toJson(report));
+                writeUtf8(options.jsonOut(), PluginPreflightDiscoveryHook.toJson(report, options.sharded()));
             }
             if (options.markdownOut() != null) {
-                writeUtf8(options.markdownOut(), PluginPreflightDiscoveryHook.toMarkdown(report));
+                writeUtf8(options.markdownOut(), PluginPreflightDiscoveryHook.toMarkdown(report, options.sharded()));
             }
         } catch (final IOException ex) {
             System.err.println("Failed to write audit report: " + ex.getMessage());

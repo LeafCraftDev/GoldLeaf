@@ -69,13 +69,13 @@ public interface SectionLifecycleSpi {
     }
 
     /**
-     * Returns {@code true} when strict active off-heap Mode A residency
-     * ({@code storage.lca-active-mode-a-strict}) is enabled, preventing active sections from
+     * Returns {@code true} when strict active off-heap `.lca` residency
+     * ({@code storage.lca-active-strict}) is enabled, preventing active sections from
      * unpacking to Java-heap {@code SimpleBitStorage} ({@code goldleaf-ADR-040}).
      *
-     * @return {@code true} if strict active Mode A residency is enabled
+     * @return {@code true} if strict active `.lca` residency is enabled
      */
-    default boolean isStrictActiveModeAEnabled() {
+    default boolean isStrictActiveLcaEnabled() {
         return false;
     }
 
@@ -146,9 +146,9 @@ public interface SectionLifecycleSpi {
         }
     }
 
-    static boolean strictActiveModeAEnabled() {
+    static boolean strictActiveLcaEnabled() {
         final SectionLifecycleSpi spi = Holder.current;
-        return spi != null && spi.isStrictActiveModeAEnabled();
+        return spi != null && spi.isStrictActiveLcaEnabled();
     }
 
     static boolean requestActiveOffHeapRepack(

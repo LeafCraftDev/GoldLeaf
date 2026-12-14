@@ -3,7 +3,7 @@ package dev.leafcraft.goldleaf.compute;
 import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
-import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import io.papermc.paper.spi.PaperVoxelArenaSpi;
 import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
 import java.lang.foreign.MemorySegment;
@@ -126,18 +126,18 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
     }
 
     /**
-     * RAII pin scope owning every {@link GoldLeafOffHeapModeABlockSectionBacking#tryPinForGatherWrite()}
+     * RAII pin scope owning every {@link GoldLeafOffHeapBlockSectionBacking#tryPinForGatherWrite()}
      * pin acquired while building a live {@code GlVoxelGridView} ({@code goldleaf-ADR-040}, {@code DSN-2},
      * {@code S-002}). Must be closed via {@code try-with-resources} immediately after the C11 call returns.
      */
     public static final class LiveGridPinScope implements AutoCloseable {
         private final @Nullable MemorySegment gridView;
-        private final @Nullable List<GoldLeafOffHeapModeABlockSectionBacking> pinnedBackings;
+        private final @Nullable List<GoldLeafOffHeapBlockSectionBacking> pinnedBackings;
         private boolean closed;
 
         LiveGridPinScope(
             final @Nullable MemorySegment gridView,
-            final @Nullable List<GoldLeafOffHeapModeABlockSectionBacking> pinnedBackings
+            final @Nullable List<GoldLeafOffHeapBlockSectionBacking> pinnedBackings
         ) {
             this.gridView = gridView;
             this.pinnedBackings = pinnedBackings;
@@ -174,8 +174,8 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         final NativeOffHeapAllocator.NativeBlock outLenBlock;
         final byte[] stage2048 = new byte[TILE_BYTES];
         final Reference2ByteOpenHashMap<BlockState> stateClassCache = new Reference2ByteOpenHashMap<>(64);
-        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView liveViewTmp =
-            new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView();
+        final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView liveViewTmp =
+            new GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView();
         boolean closed;
 
         ThreadScratch() {
@@ -567,14 +567,19 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         gv.set(LONG_LE, 40L, 0L);
 
         final int maxOut = Math.min(MAX_ASTAR_OUT_NODES, outXyzDest.length / 3);
-        final int rc = GoldLeafNativeBridge.voxelAStarWalk(
+        final NativeComputeRing ring = NativeComputeRing.forCurrentThread();
+        int rc = ring.enqueueSingleVoxelAStar(
+            40L,
             gv,
             startX, startY, startZ,
             goalX, goalY, goalZ,
             mobWidth, mobHeight, maxFall,
             maxNodes, reachDist,
             ts.outXyzBlock.segment(), maxOut, ts.outLenBlock.segment()
-        );
+        ) ? ring.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
+        if (rc < 0) {
+            rc = GoldLeafNativeBridge.GL_ASTAR_FALLBACK_SPECIAL;
+        }
         final int len = ts.outLenBlock.segment().get(INT_LE, 0L);
         outLenDest[0] = len;
         if (rc == GoldLeafNativeBridge.GL_ASTAR_OK && len > 0 && len <= maxOut) {
@@ -654,18 +659,18 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
     private static void writeLiveFlatDesc(
         final MemorySegment liveDescsSeg,
         final int idx,
-        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view
+        final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView view
     ) {
         final long base = (long) idx * LIVE_DESC_BYTES;
         liveDescsSeg.set(LONG_LE, base, view.payloadAddr);
         liveDescsSeg.set(LONG_LE, base + 8L, view.paletteFlagsAddr);
         liveDescsSeg.set(LONG_LE, base + 16L, view.dirtyEntriesAddr);
-        liveDescsSeg.set(SHORT_LE, base + 24L, (short) view.dirtyCount);
+        liveDescsSeg.set(SHORT_LE, base + 24L, (short) view.dirtySlotCap);
         liveDescsSeg.set(SHORT_LE, base + 26L, (short) view.palLen);
         liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 28L, (byte) view.flatBits);
         liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 29L, view.tileMode);
         liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 30L, view.summaryMask);
-        liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, (byte) 0);
+        liveDescsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, view.dirtyIsLinear);
     }
 
     private static void writeShadowTileDesc(final MemorySegment liveDescsSeg, final int idx) {
@@ -690,7 +695,7 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         final int secIdx,
         final int gridIdx,
         final ThreadScratch ts,
-        final List<GoldLeafOffHeapModeABlockSectionBacking> pinnedOut
+        final List<GoldLeafOffHeapBlockSectionBacking> pinnedOut
     ) {
         final MemorySegment liveDescsSeg = ts.liveDescsBlock.segment();
         final MemorySegment ptrsSeg = ts.ptrsBlock.segment();
@@ -709,9 +714,9 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
             this.liveUniformReads.incrementAndGet();
             return true;
         }
-        // 2. Direct live off-heap Mode A slab (FLAT_BITPACK, DELTA_ROARING, or collapsed UNIFORM) -> RAII pin with zero shadow tile
+        // 2. Direct live off-heap `.lca` slab (FLAT_BITPACK, DELTA_ROARING, or collapsed UNIFORM) -> RAII pin with zero shadow tile
         final ColdSectionBackingSpi<BlockState> directSpi = chunk.paper$getDirectBacking(secIdx);
-        if (directSpi instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap
+        if (directSpi instanceof GoldLeafOffHeapBlockSectionBacking offHeap
             && offHeap.tryPinForNativeRead(ts.liveViewTmp)) {
             pinnedOut.add(offHeap);
             writeLiveFlatDesc(liveDescsSeg, gridIdx, ts.liveViewTmp);
@@ -800,7 +805,7 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         final MemorySegment liveDescsSeg = ts.liveDescsBlock.segment();
         final MemorySegment ptrsSeg = ts.ptrsBlock.segment();
         final MemorySegment masksSeg = ts.masksBlock.segment();
-        final List<GoldLeafOffHeapModeABlockSectionBacking> pinned = new ArrayList<>(16);
+        final List<GoldLeafOffHeapBlockSectionBacking> pinned = new ArrayList<>(16);
         int populated = 0;
         boolean success = false;
         try {
@@ -872,7 +877,7 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
             return GoldLeafNativeBridge.GL_ASTAR_FALLBACK_BOUNDS;
         }
         final ThreadScratch ts = this.threadScratch.get();
-        final List<GoldLeafOffHeapModeABlockSectionBacking> pinned = new ArrayList<>(Math.min(totalSecs, 16));
+        final List<GoldLeafOffHeapBlockSectionBacking> pinned = new ArrayList<>(Math.min(totalSecs, 16));
         final int strideY = dimX * dimZ;
         try {
             for (int sz = 0; sz < dimZ; sz++) {
@@ -907,14 +912,19 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
             gv.set(LONG_LE, 40L, ts.liveDescsBlock.segment().address());
 
             final int maxOut = Math.min(MAX_ASTAR_OUT_NODES, outXyzDest.length / 3);
-            final int rc = GoldLeafNativeBridge.voxelAStarWalk(
+            final NativeComputeRing ring = NativeComputeRing.forCurrentThread();
+            int rc = ring.enqueueSingleVoxelAStar(
+                41L,
                 gv,
                 startX, startY, startZ,
                 goalX, goalY, goalZ,
                 mobWidth, mobHeight, maxFall,
                 maxNodes, reachDist,
                 ts.outXyzBlock.segment(), maxOut, ts.outLenBlock.segment()
-            );
+            ) ? ring.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
+            if (rc < 0) {
+                rc = GoldLeafNativeBridge.GL_ASTAR_FALLBACK_SPECIAL;
+            }
             final int len = ts.outLenBlock.segment().get(INT_LE, 0L);
             outLenDest[0] = len;
             if (rc == GoldLeafNativeBridge.GL_ASTAR_OK && len > 0 && len <= maxOut) {

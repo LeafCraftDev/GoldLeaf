@@ -1,0 +1,249 @@
+package dev.leafcraft.goldleaf.network;
+
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+
+/**
+ * Auto pressure-gated 3-ring cosmetic broadcast Level-of-Detail (LOD) controller for
+ * {@link SharedBroadcastPacketEncoder} ({@code goldleaf-ADR-036}, {@code goldleaf-ADR-051}).
+ *
+ * <p>Remains in {@link Mode#NORMAL} with zero overhead during standard gameplay. When viewer
+ * density or region EWMA MSPT crosses the enter threshold, transitions with hysteresis into
+ * {@link Mode#CROWD_LOD} and decimates strictly cosmetic movement/look/velocity packets by
+ * horizontal distance while pinning close-range ({@code 0–24b}), combat-active, and vehicle
+ * interactions at full {@code 20 Hz} and always bypassing critical state packets (spawn/destroy,
+ * teleport, position sync, metadata, equipment, damage, animations; {@code S-001}).</p>
+ *
+ * <p>Strictly confined to the owning Folia region {@code TickThread} ({@code F-001}). Holds no
+ * entity or connection references ({@code S-002}).</p>
+ *
+ * @governedBy goldleaf-ADR-036, goldleaf-ADR-051, goldleaf-ADR-009, ADR-115
+ * @trace S-001, S-002, S-004, F-001
+ */
+public final class BroadcastLodController {
+
+    public enum Mode {
+        NORMAL,
+        CROWD_LOD
+    }
+
+    public static final byte PACKET_CRITICAL = 0;
+    public static final byte PACKET_COSMETIC_POS = 1;
+    public static final byte PACKET_COSMETIC_STATELESS = 2;
+
+    public static final int RING_1 = 1;
+    public static final int RING_2 = 2;
+    public static final int RING_3 = 3;
+
+    private static final int COMBAT_PIN_WINDOW_TICKS = 100;
+    private static final int RING2_MODERATE_STRIDE = 2; // 10 Hz
+    private static final int RING2_SEVERE_STRIDE = 4;   // 5 Hz
+    private static final int RING3_STRIDE = 10;         // 2 Hz
+
+    private Mode mode = Mode.NORMAL;
+    private boolean severeLoad;
+    private boolean enabled = true;
+    private int enterViewers = 128;
+    private int exitViewers = 96;
+    private double enterMspt = 30.0D;
+    private double exitMspt = 22.0D;
+    private double ring1RadiusSq = 24.0D * 24.0D;
+    private double ring2RadiusSq = 64.0D * 64.0D;
+
+    private int peakViewersInTick;
+    private double lastEwmaMspt;
+
+    /**
+     * Classifies a broadcast-eligible packet as critical (never decimated), cosmetic relative
+     * position (uses drift-free position sync on Ring 2/3 stride ticks), or cosmetic stateless.
+     */
+    public static byte classifyPacket(final Packet<?> packet) {
+        if (packet instanceof ClientboundMoveEntityPacket move) {
+            return move.hasPosition() ? PACKET_COSMETIC_POS : PACKET_COSMETIC_STATELESS;
+        }
+        if (packet instanceof ClientboundRotateHeadPacket
+            || packet instanceof ClientboundSetEntityMotionPacket) {
+            return PACKET_COSMETIC_STATELESS;
+        }
+        return PACKET_CRITICAL;
+    }
+
+    /**
+     * Returns {@code true} if {@code source} is actively engaged in combat or riding/carrying
+     * passengers and should receive Ring-1 priority out to {@code ring2Radius}.
+     */
+    public static boolean isCombatOrVehiclePinned(final Entity source) {
+        if (source == null) {
+            return false;
+        }
+        if (source.isVehicle() || source.isPassenger()) {
+            return true;
+        }
+        if (source instanceof LivingEntity living) {
+            if (living.hurtTime > 0 || living.isSwinging()) {
+                return true;
+            }
+            final int lastHurtBy = living.getLastHurtByMobTimestamp();
+            if (lastHurtBy > 0 && (living.tickCount - lastHurtBy) <= COMBAT_PIN_WINDOW_TICKS) {
+                return true;
+            }
+            final int lastHurt = living.getLastHurtMobTimestamp();
+            if (lastHurt > 0 && (living.tickCount - lastHurt) <= COMBAT_PIN_WINDOW_TICKS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Updates hysteresis state at the start of a region tracker tick using {@link GoldLeafConfig}.
+     */
+    public void beginTrackerTick(final int regionPlayerCount, final double ewmaMspt) {
+        final GoldLeafConfig.Network net = GoldLeafConfig.get().network;
+        this.beginTrackerTickWithConfig(
+            regionPlayerCount,
+            ewmaMspt,
+            net.broadcastLodEnabled,
+            net.broadcastLodEnterViewers,
+            net.broadcastLodExitViewers,
+            net.broadcastLodEnterMspt,
+            net.broadcastLodExitMspt,
+            net.broadcastLodRing1Radius,
+            net.broadcastLodRing2Radius
+        );
+    }
+
+    /**
+     * Deterministic config-parameterized hysteresis update for production and unit tests.
+     */
+    public void beginTrackerTickWithConfig(
+        final int observedViewers,
+        final double ewmaMspt,
+        final boolean enabled,
+        final int enterViewers,
+        final int exitViewers,
+        final double enterMspt,
+        final double exitMspt,
+        final int ring1Radius,
+        final int ring2Radius
+    ) {
+        this.enabled = enabled;
+        this.enterViewers = Math.max(16, enterViewers);
+        this.exitViewers = Math.max(8, Math.min(exitViewers, this.enterViewers));
+        this.enterMspt = Math.max(5.0D, enterMspt);
+        this.exitMspt = Math.max(1.0D, Math.min(exitMspt, this.enterMspt));
+        final double r1 = Math.max(8.0D, ring1Radius);
+        final double r2 = Math.max(r1 + 8.0D, ring2Radius);
+        this.ring1RadiusSq = r1 * r1;
+        this.ring2RadiusSq = r2 * r2;
+        this.lastEwmaMspt = ewmaMspt;
+
+        final int effectiveViewers = Math.max(observedViewers, this.peakViewersInTick);
+        this.peakViewersInTick = observedViewers;
+
+        if (!this.enabled) {
+            this.mode = Mode.NORMAL;
+            this.severeLoad = false;
+            return;
+        }
+
+        if (this.mode == Mode.NORMAL) {
+            if (effectiveViewers >= this.enterViewers || ewmaMspt >= this.enterMspt) {
+                this.mode = Mode.CROWD_LOD;
+            }
+        } else {
+            if (effectiveViewers <= this.exitViewers && ewmaMspt <= this.exitMspt) {
+                this.mode = Mode.NORMAL;
+            }
+        }
+        this.severeLoad = this.mode == Mode.CROWD_LOD
+            && (effectiveViewers >= (this.enterViewers << 1) || ewmaMspt >= (this.enterMspt + 10.0D));
+    }
+
+    /**
+     * Checks whether LOD is active for a broadcast wave targeting {@code viewerCount} viewers;
+     * engages immediately mid-tick if a sudden spike crosses {@code enterViewers}.
+     */
+    public boolean isLodActiveForViewerCount(final int viewerCount) {
+        if (!this.enabled) {
+            return false;
+        }
+        if (viewerCount > this.peakViewersInTick) {
+            this.peakViewersInTick = viewerCount;
+        }
+        if (this.mode == Mode.NORMAL && viewerCount >= this.enterViewers) {
+            this.mode = Mode.CROWD_LOD;
+            this.severeLoad = viewerCount >= (this.enterViewers << 1) || this.lastEwmaMspt >= (this.enterMspt + 10.0D);
+        }
+        return this.mode == Mode.CROWD_LOD;
+    }
+
+    /** Returns the most recently sampled region EWMA MSPT. */
+    public double lastEwmaMspt() {
+        return this.lastEwmaMspt;
+    }
+
+    /** Returns the current hysteresis mode. */
+    public Mode mode() {
+        return this.mode;
+    }
+
+    /** Returns {@code true} when Ring 2 uses severe 5 Hz stride instead of moderate 10 Hz stride. */
+    public boolean isSevereLoad() {
+        return this.severeLoad;
+    }
+
+    /** Returns the active Ring 2 tick stride ({@code 2} at moderate load, {@code 4} at severe load). */
+    public int ring2Stride() {
+        return this.severeLoad ? RING2_SEVERE_STRIDE : RING2_MODERATE_STRIDE;
+    }
+
+    /** Returns the squared horizontal radius in blocks² for lossless Ring 1 ({@code 20 Hz}). */
+    public double ring1RadiusSq() {
+        return this.ring1RadiusSq;
+    }
+
+    /** Returns the squared horizontal radius in blocks² for Ring 2 (also combat-pinned Ring 1). */
+    public double ring2RadiusSq() {
+        return this.ring2RadiusSq;
+    }
+
+    /** Classifies horizontal squared distance into Ring 1, Ring 2, or Ring 3. */
+    public int ringForDistanceSq(final double horizontalDistSq, final boolean combatPinned) {
+        if (horizontalDistSq <= this.ring1RadiusSq) {
+            return RING_1;
+        }
+        if (horizontalDistSq <= this.ring2RadiusSq) {
+            return combatPinned ? RING_1 : RING_2;
+        }
+        return combatPinned ? RING_2 : RING_3;
+    }
+
+    /**
+     * Deterministic per-entity stride decision so entity updates spread uniformly across ticks
+     * rather than synchronizing into periodic burst spikes.
+     */
+    public boolean shouldDeliverToRing(final int ring, final int entityId, final long gameTime) {
+        if (ring <= RING_1) {
+            return true;
+        }
+        final long phase = Math.floorMod(gameTime + (long) entityId, 20L);
+        if (ring == RING_2) {
+            return (phase % this.ring2Stride()) == 0L;
+        }
+        return (phase % RING3_STRIDE) == 0L;
+    }
+
+    /** Resets hysteresis state on region merge/split/reset ({@code S-002}). */
+    public void reset() {
+        this.mode = Mode.NORMAL;
+        this.severeLoad = false;
+        this.peakViewersInTick = 0;
+        this.lastEwmaMspt = 0.0D;
+    }
+}

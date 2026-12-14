@@ -190,7 +190,7 @@ class DirectLcaVisualStreamerTest {
         final Path regionDir = tempDir.resolve("region");
         Files.createDirectories(regionDir);
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             storage.writeChunkCompound(5, -3, buildFullLitChunkNbt(5, -3, "minecraft:full", true));
             storage.writeChunkCompound(6, -3, buildFullLitChunkNbt(6, -3, "minecraft:full", false));
             storage.writeChunkCompound(7, -3, buildFullLitChunkNbt(7, -3, "minecraft:features", true));
@@ -200,7 +200,7 @@ class DirectLcaVisualStreamerTest {
             assertEquals(LcaRegionFileStorage.PresenceState.PRESENT, storage.tryCheckPresenceNonBlocking(5, -3));
             assertEquals(LcaRegionFileStorage.PresenceState.ABSENT, storage.tryCheckPresenceNonBlocking(9, -3));
             assertEquals(LcaRegionFileStorage.PresenceState.ABSENT, storage.tryCheckPresenceNonBlocking(9, 9));
-            try (LcaRegionFileStorage coldStorage = new LcaRegionFileStorage(regionDir, false)) {
+            try (LcaRegionFileStorage coldStorage = new LcaRegionFileStorage(regionDir)) {
                 LcaRegionReader.invalidateFileCache(regionDir.resolve("r.0.-1.lca"));
                 assertEquals(LcaRegionFileStorage.PresenceState.UNKNOWN_COLD_REGION, coldStorage.tryCheckPresenceNonBlocking(5, -3));
                 assertEquals(LcaRegionFileStorage.PresenceState.ABSENT, coldStorage.tryCheckPresenceNonBlocking(9, 9));
@@ -367,7 +367,7 @@ class DirectLcaVisualStreamerTest {
         blockEntities.add(sign);
         chunkTag.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, blockEntities));
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             storage.writeChunkCompound(12, 0, chunkTag);
             storage.flush();
             final LcaRegionReader.DirectOffHeapChunkView bound = storage.readDirectOffHeapChunkView(
@@ -398,7 +398,7 @@ class DirectLcaVisualStreamerTest {
     void nonBlockingPresenceDistinguishesFreshAbsentChunksFromPersistedLcaChunks(@TempDir final Path tempDir) throws Exception {
         final Path regionDir = tempDir.resolve("region_presence");
         Files.createDirectories(regionDir);
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             assertEquals(
                 LcaRegionFileStorage.PresenceState.ABSENT,
                 storage.tryCheckPresenceNonBlocking(16, 16),
@@ -525,7 +525,7 @@ class DirectLcaVisualStreamerTest {
 
         chunkA.put("block_entities", new Nbt.NbtList(Nbt.TAG_COMPOUND, besA));
 
-        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir, false)) {
+        try (LcaRegionFileStorage storage = new LcaRegionFileStorage(regionDir)) {
             storage.writeChunkCompound(20, 0, chunkA);
             // 2. Complex stateful BEs must fail closed (return null -> Moonrise hydration)
             final String[] fallbackTypes = {

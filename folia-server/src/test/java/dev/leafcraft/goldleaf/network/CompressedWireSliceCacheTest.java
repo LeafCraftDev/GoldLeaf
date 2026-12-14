@@ -2,6 +2,7 @@ package dev.leafcraft.goldleaf.network;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -219,5 +220,73 @@ final class CompressedWireSliceCacheTest {
             speedup >= 1.15,
             String.format("Expected Gate 10 >= 1.15x speedup for libdeflate vs JDK Deflater, got %.2fx", speedup)
         );
+    }
+
+    @Test
+    void viewerGatedReuseSkipsSoloExplorersAndAdmitsMultiViewerChunks() {
+        assertFalse(DefaultOffTickChunkPacketController.shouldReuseWireSlice(true, 0));
+        assertFalse(DefaultOffTickChunkPacketController.shouldReuseWireSlice(true, 1));
+        assertTrue(DefaultOffTickChunkPacketController.shouldReuseWireSlice(true, 2));
+        assertTrue(DefaultOffTickChunkPacketController.shouldReuseWireSlice(true, 200));
+        assertFalse(DefaultOffTickChunkPacketController.shouldReuseWireSlice(false, 200));
+    }
+
+    @Test
+    void viewerGatedReuseEliminatesSoloExplorationThrashAndPreservesHubHits() {
+        try (CompressedWireSliceCache cache = new CompressedWireSliceCache(
+            PooledByteBufAllocator.DEFAULT, 64, 4L * 1024L * 1024L, 4, true
+        )) {
+            // 1. Solo exploration: 500 unique chunks with 1 active viewer must admit 0 entries and 0 ByteBufs.
+            for (int cx = 0; cx < 500; cx++) {
+                if (DefaultOffTickChunkPacketController.shouldReuseWireSlice(true, 1)) {
+                    final CompressedWireSliceCache.SliceKey key =
+                        new CompressedWireSliceCache.SliceKey("minecraft:overworld", cx, 1000, 1L);
+                    cache.putEncodedSections(key, syntheticChunkWirePayload(4096, cx), false);
+                }
+            }
+            assertEquals(0, cache.activeEntries(), "Solo explorers must not consume wire-slice cache RAM");
+            assertEquals(0L, cache.evictions(), "Solo explorers must cause zero cache evictions");
+            assertEquals(0L, cache.ownedBufAcquires(), "Uncompressed viewer-gated path must allocate 0 pooled ByteBufs");
+
+            // 2. Multi-viewer hub join: 25 spawn chunks shared across 50 viewers yields >= 95% reuse with 0 ByteBufs.
+            final int hubChunks = 25;
+            final int hubViewers = 50;
+            int hubHits = 0;
+            int hubSends = 0;
+            for (int v = 0; v < hubViewers; v++) {
+                for (int cx = 0; cx < hubChunks; cx++) {
+                    hubSends++;
+                    final CompressedWireSliceCache.SliceKey key =
+                        new CompressedWireSliceCache.SliceKey("minecraft:overworld", cx, 0, 7L);
+                    if (DefaultOffTickChunkPacketController.shouldReuseWireSlice(true, hubViewers)) {
+                        byte[] encoded = cache.getEncodedSections(key);
+                        if (encoded != null) {
+                            hubHits++;
+                        } else {
+                            cache.putEncodedSections(key, syntheticChunkWirePayload(4096, 900L + cx), false);
+                        }
+                    }
+                }
+            }
+            assertEquals(hubChunks, cache.activeEntries());
+            assertTrue((double) hubHits / hubSends >= 0.95, "Hub join storm must achieve >= 95% reuse");
+            assertEquals(0L, cache.evictions(), "Hub entries fit cleanly without eviction");
+            assertEquals(0L, cache.ownedBufAcquires(), "Unused native deflate ByteBuf path must stay unallocated");
+
+            // 3. Mixed SMP: 500 more solo explorer chunks must not evict a single hot hub chunk.
+            for (int cx = 500; cx < 1000; cx++) {
+                if (DefaultOffTickChunkPacketController.shouldReuseWireSlice(true, 1)) {
+                    final CompressedWireSliceCache.SliceKey key =
+                        new CompressedWireSliceCache.SliceKey("minecraft:overworld", cx, 2000, 1L);
+                    cache.putEncodedSections(key, syntheticChunkWirePayload(4096, cx), false);
+                }
+            }
+            assertEquals(0L, cache.evictions(), "Solo explorer traffic must never evict hot multi-viewer hub chunks");
+            for (int cx = 0; cx < hubChunks; cx++) {
+                final CompressedWireSliceCache.SliceKey key =
+                    new CompressedWireSliceCache.SliceKey("minecraft:overworld", cx, 0, 7L);
+                assertNotNull(cache.getEncodedSections(key), "Hot hub chunk must remain resident after explorer wave");
+            }
+        }
     }
 }

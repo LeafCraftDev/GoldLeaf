@@ -168,6 +168,22 @@ public final class NetworkBootstrapRegistrar {
             }
 
             @Override
+            public void beginTrackerTickBroadcastBatch() {
+                final BroadcastPacketEncoder encoder = BroadcastPacketEncoder.get();
+                if (encoder != null) {
+                    encoder.beginTrackerTickBatch();
+                }
+            }
+
+            @Override
+            public void endTrackerTickBroadcastBatch() {
+                final BroadcastPacketEncoder encoder = BroadcastPacketEncoder.get();
+                if (encoder != null) {
+                    encoder.endTrackerTickBatch();
+                }
+            }
+
+            @Override
             public boolean trySendChunk(
                 final ServerGamePacketListenerImpl connection,
                 final ServerLevel level,
@@ -215,6 +231,9 @@ public final class NetworkBootstrapRegistrar {
                 }
                 if (QuicksilverChunkRefSender.CHANNEL.equals(channel)) {
                     return QuicksilverChunkRefSender.global().handleCustomPayload(connection, data);
+                }
+                if (QuicksilverEntityFanOutSender.CHANNEL.equals(channel)) {
+                    return QuicksilverEntityFanOutSender.global().handleCustomPayload(connection, data);
                 }
                 final ChunkStreamInterceptor interceptor = ChunkStreamInterceptor.get();
                 if (!(interceptor instanceof LcaNetWireEngine engine)) {
@@ -279,6 +298,7 @@ public final class NetworkBootstrapRegistrar {
                     engine.unregisterConnection(playerId);
                 }
                 QuicksilverChunkRefSender.global().onPlayerQuit(playerId);
+                QuicksilverEntityFanOutSender.global().onPlayerQuit(playerId);
                 TechnicalProtocolRegistry.global().onPlayerQuit(playerId);
                 ChunkLoadBackpressurePolicy.get().onPlayerQuit(playerId);
                 DecodeTimePacketGuard.global().onPlayerQuit(playerId);
@@ -316,6 +336,14 @@ public final class NetworkBootstrapRegistrar {
             public boolean isChatSigningDisabled() {
                 final GoldLeafConfig cfg = GoldLeafConfig.get();
                 return cfg != null && cfg.security != null && cfg.security.disableChatSigning;
+            }
+
+            @Override
+            public int connectionPacketRingSize() {
+                final GoldLeafConfig cfg = GoldLeafConfig.get();
+                return cfg != null && cfg.network != null
+                    ? cfg.network.connectionPacketRingSize
+                    : io.papermc.paper.network.ConnectionPacketRing.DEFAULT_RING_CAPACITY;
             }
         });
     }

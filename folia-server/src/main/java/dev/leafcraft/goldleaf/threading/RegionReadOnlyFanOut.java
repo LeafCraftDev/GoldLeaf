@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.threading;
 
 import com.mojang.logging.LogUtils;
+import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
 import io.papermc.paper.threadedregions.ThreadedRegionizer;
 import io.papermc.paper.threadedregions.TickRegionScheduler;
 import io.papermc.paper.threadedregions.TickRegions;
@@ -209,6 +210,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
             offset = sliceEnd;
             try {
                 pool.execute(() -> {
+                    QsbrReclaimer.enterOnline();
                     try {
                         if (firstFailure.get() == null) {
                             rangeAction.accept(sliceStart, sliceEnd);
@@ -216,6 +218,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
                     } catch (final Throwable t) {
                         firstFailure.compareAndSet(null, t);
                     } finally {
+                        QsbrReclaimer.exitToQuiescent();
                         latch.countDown();
                     }
                 });
@@ -232,10 +235,13 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
 
         // Owning TickThread executes slice 0 immediately so it never idles while workers run
         if (firstFailure.get() == null) {
+            QsbrReclaimer.enterOnline();
             try {
                 rangeAction.accept(0, ownerEnd);
             } catch (final Throwable t) {
                 firstFailure.compareAndSet(null, t);
+            } finally {
+                QsbrReclaimer.exitToQuiescent();
             }
         }
 

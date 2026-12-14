@@ -8,8 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena;
-import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import java.nio.ByteBuffer;
@@ -283,7 +283,7 @@ class OffTickAntiXrayTest {
                 }
             }
         }
-        final LcaModeABlockSection encodedDr = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection encodedDr = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encodedDr);
 
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(1024 * 1024, 2L * 1024L * 1024L, 2);
@@ -300,8 +300,8 @@ class OffTickAntiXrayTest {
             for (int i = 0; i < drPalIds.length; i++) {
                 drPal[i] = Block.stateById(drPalIds[i]);
             }
-            final GoldLeafOffHeapModeABlockSectionBacking drBacking =
-                GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+            final GoldLeafOffHeapBlockSectionBacking drBacking =
+                GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                     slab,
                     slabBuf,
                     drOff,
@@ -351,8 +351,8 @@ class OffTickAntiXrayTest {
             for (int i = 0; i < flatPacked.length; i++) {
                 slabBuf.put(flatOff + i, flatPacked[i]);
             }
-            final GoldLeafOffHeapModeABlockSectionBacking flatBacking =
-                GoldLeafOffHeapModeABlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
+            final GoldLeafOffHeapBlockSectionBacking flatBacking =
+                GoldLeafOffHeapBlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
                     slab,
                     slabBuf,
                     flatOff,
@@ -389,7 +389,7 @@ class OffTickAntiXrayTest {
     }
 
     private static void assertVanillaWireParity(
-        final GoldLeafOffHeapModeABlockSectionBacking backing,
+        final GoldLeafOffHeapBlockSectionBacking backing,
         final PalettedContainer<BlockState> refContainer
     ) {
         final int expectedSize = backing.getSerializedSize(Block.BLOCK_STATE_REGISTRY);
@@ -421,7 +421,7 @@ class OffTickAntiXrayTest {
             final int[] voxels = new int[4096];
             Arrays.fill(voxels, 0, 2048, Block.getId(stone));
             Arrays.fill(voxels, 2048, 4096, Block.getId(air));
-            final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+            final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
             assertNotNull(encoded);
             final int payLen = encoded.payloadByteLength();
             final byte[] wire = encoded.toWireSectionFrameBytes();
@@ -429,8 +429,8 @@ class OffTickAntiXrayTest {
             slab.buffer().put(off, wire, wire.length - payLen, payLen);
             final int[] pIds = encoded.paletteRuntimeIds();
             final BlockState[] pal = new BlockState[] {Block.stateById(pIds[0]), Block.stateById(pIds[1])};
-            final GoldLeafOffHeapModeABlockSectionBacking backing =
-                GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+            final GoldLeafOffHeapBlockSectionBacking backing =
+                GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                     slab, slab.buffer(), off, payLen, encoded.curveId(), encoded.blockMode(), encoded.octreeMask64(), pal, pIds, "test"
                 );
             assertNotNull(backing);
@@ -457,7 +457,19 @@ class OffTickAntiXrayTest {
                     new ClientboundLevelChunkPacketData.SectionEncodeSnapshot((short) 2048, (short) 0, snap1, Block.BLOCK_STATE_REGISTRY, null, dummyBiomes)
                 }
             );
-            final Connection conn1 = Mockito.mock(Connection.class);
+            final java.util.concurrent.atomic.AtomicInteger flush1 = new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicInteger disc1 = new java.util.concurrent.atomic.AtomicInteger();
+            final Connection conn1 = new Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND) {
+                @Override
+                public void flushChannel() {
+                    flush1.incrementAndGet();
+                }
+
+                @Override
+                public void disconnect(final Component disconnectReason) {
+                    disc1.incrementAndGet();
+                }
+            };
             final byte[] expectedWire = new byte[] {1, 2, 3, 4};
             controller.completeDeferredOnWorker(
                 def1,
@@ -470,8 +482,8 @@ class OffTickAntiXrayTest {
             assertTrue(pkt1.isReady(), "Fallback must flip ready=true after publishing buffer");
             assertTrue(data1.hasBuffer());
             assertEquals(1, slab.liveRefCount(), "Snapshot lease must be deterministically released in finally (S-002)");
-            Mockito.verify(conn1, Mockito.times(1)).flushChannel();
-            Mockito.verify(conn1, Mockito.never()).disconnect(Mockito.any(Component.class));
+            assertEquals(1, flush1.get());
+            assertEquals(0, disc1.get());
             assertEquals(1L, controller.deferredEncodeFallbackCount());
             assertEquals(1L, controller.deferredEncodeCompletedCount());
 
@@ -487,7 +499,19 @@ class OffTickAntiXrayTest {
                     new ClientboundLevelChunkPacketData.SectionEncodeSnapshot((short) 2048, (short) 0, snap2, Block.BLOCK_STATE_REGISTRY, null, dummyBiomes)
                 }
             );
-            final Connection conn2 = Mockito.mock(Connection.class);
+            final java.util.concurrent.atomic.AtomicInteger flush2 = new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicInteger disc2 = new java.util.concurrent.atomic.AtomicInteger();
+            final Connection conn2 = new Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND) {
+                @Override
+                public void flushChannel() {
+                    flush2.incrementAndGet();
+                }
+
+                @Override
+                public void disconnect(final Component disconnectReason) {
+                    disc2.incrementAndGet();
+                }
+            };
             controller.completeDeferredOnWorker(
                 def2,
                 conn2,
@@ -501,8 +525,8 @@ class OffTickAntiXrayTest {
             assertFalse(pkt2.isReady(), "Double failure must NEVER flip ready=true with null buffer (S-001)");
             assertFalse(data2.hasBuffer());
             assertEquals(1, slab.liveRefCount(), "Snapshot lease must be released even on double failure (S-002)");
-            Mockito.verify(conn2, Mockito.times(1)).disconnect(Mockito.any(Component.class));
-            Mockito.verify(conn2, Mockito.times(1)).flushChannel();
+            assertEquals(1, disc2.get());
+            assertEquals(1, flush2.get());
 
             backing.releaseSnapshotLease();
             assertEquals(0, slab.liveRefCount());

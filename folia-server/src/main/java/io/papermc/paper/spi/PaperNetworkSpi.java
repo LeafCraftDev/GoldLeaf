@@ -1,5 +1,6 @@
 package io.papermc.paper.spi;
 
+import io.papermc.paper.network.ConnectionPacketRing;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -37,6 +38,12 @@ public final class PaperNetworkSpi {
             final Packet<? super ClientGamePacketListener> packet
         ) {
             return false;
+        }
+
+        default void beginTrackerTickBroadcastBatch() {
+        }
+
+        default void endTrackerTickBroadcastBatch() {
         }
 
         default boolean trySendChunk(
@@ -101,6 +108,10 @@ public final class PaperNetworkSpi {
         default boolean isChatSigningDisabled() {
             return false;
         }
+
+        default int connectionPacketRingSize() {
+            return ConnectionPacketRing.DEFAULT_RING_CAPACITY;
+        }
     }
 
     private static volatile @Nullable Provider provider;
@@ -137,6 +148,20 @@ public final class PaperNetworkSpi {
     ) {
         final Provider p = provider;
         return p != null && p.tryBroadcast(entity, seenBy, packet);
+    }
+
+    public static void beginTrackerTickBroadcastBatch() {
+        final Provider p = provider;
+        if (p != null) {
+            p.beginTrackerTickBroadcastBatch();
+        }
+    }
+
+    public static void endTrackerTickBroadcastBatch() {
+        final Provider p = provider;
+        if (p != null) {
+            p.endTrackerTickBroadcastBatch();
+        }
     }
 
     public static boolean trySendChunk(
@@ -211,5 +236,13 @@ public final class PaperNetworkSpi {
     public static boolean isChatSigningDisabled() {
         final Provider p = provider;
         return p != null && p.isChatSigningDisabled();
+    }
+
+    public static int connectionPacketRingSize() {
+        final Provider p = provider;
+        final int configured = p != null ? p.connectionPacketRingSize() : ConnectionPacketRing.DEFAULT_RING_CAPACITY;
+        return ConnectionPacketRing.isValidCapacity(configured)
+            ? configured
+            : ConnectionPacketRing.DEFAULT_RING_CAPACITY;
     }
 }

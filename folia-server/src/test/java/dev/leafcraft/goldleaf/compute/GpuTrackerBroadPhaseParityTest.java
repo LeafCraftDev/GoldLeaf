@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
 import dev.leafcraft.goldleaf.worldgen.OpenClFailureCircuitBreaker;
 import java.nio.file.Path;
 import java.util.Random;
@@ -74,6 +75,7 @@ final class GpuTrackerBroadPhaseParityTest {
         try (GoldLeafComputeServiceImpl service = newService(this.tempDir, arbiter)) {
             final OpenClFailureCircuitBreaker cb = new OpenClFailureCircuitBreaker("tracker-test", 3, TimeUnit.SECONDS.toNanos(60), System::nanoTime);
             final long now = System.nanoTime();
+            final long ringLeasesBefore = GpuTrackerBroadPhaseCoordinator.totalRingWaveLeases();
 
             final var gpuT0 = GpuTrackerBroadPhaseCoordinator.evaluatePairs(
                 entT0, entities, plT0, players, service, arbiter, cb, 10_000, now
@@ -84,7 +86,18 @@ final class GpuTrackerBroadPhaseParityTest {
             if (service.isGpuAvailable()) {
                 assertTrue(gpuT0.executedOnGpu());
                 assertTrue(gpuT1.executedOnGpu());
+                assertTrue(
+                    GpuTrackerBroadPhaseCoordinator.totalRingWaveLeases() >= ringLeasesBefore + 2L,
+                    "TICKLESS-06: GPU tracker broad-phase dispatches must pin NativeComputeRing AsyncWaveLease"
+                );
             }
+            assertEquals(0, NativeComputeRing.forCurrentThread().inFlightAsyncLeaseCount(), "S-002: no leaked ring wave leases");
+            QsbrReclaimer.drainQuiescentForTests();
+            assertEquals(
+                QsbrReclaimer.currentEpoch(),
+                QsbrReclaimer.cachedSafeEpoch(),
+                "S-002: safe QSBR epoch must catch up with zero leaked async wave leases"
+            );
 
             final int[] cpuT0 = GpuTrackerBroadPhaseCoordinator.evaluatePairsCpu(entT0, entities, plT0, players);
             final int[] cpuT1 = GpuTrackerBroadPhaseCoordinator.evaluatePairsCpu(entT1, entities, plT0, players);

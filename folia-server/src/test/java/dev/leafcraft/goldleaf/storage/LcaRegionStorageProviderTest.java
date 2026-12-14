@@ -59,8 +59,6 @@ class LcaRegionStorageProviderTest {
     void roundTripsRegionEntitiesAndPoiLosslesslyAcrossColdReopen(@TempDir final Path worldDir) throws Exception {
         final GoldLeafConfig.Storage cfg = new GoldLeafConfig.Storage();
         cfg.format = "lca";
-        cfg.lcaMode = "mode-a";
-        cfg.lcaModeBLcd2 = false;
         cfg.autoMigrateMca = false;
 
         final String[] folders = {"region", "entities", "poi"};
@@ -125,12 +123,10 @@ class LcaRegionStorageProviderTest {
         Files.writeString(validLca, """
             storage:
               format: LCA
-              lca-mode-b-lcd2: true
               max-open-regions: 64
             """);
         final GoldLeafConfig loaded = GoldLeafConfig.load(validLca);
         assertEquals("lca", loaded.storage.format);
-        assertTrue(loaded.storage.lcaModeBLcd2);
         assertEquals(64, loaded.storage.maxOpenRegions);
 
         final Path invalidFormat = tempDir.resolve("invalid-format.yml");
@@ -147,14 +143,6 @@ class LcaRegionStorageProviderTest {
               max-open-regions: 0
             """);
         assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(invalidOpenLimit));
-
-        final Path invalidMode = tempDir.resolve("invalid-mode.yml");
-        Files.writeString(invalidMode, """
-            storage:
-              format: lca
-              lca-mode: turbo-invalid
-            """);
-        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(invalidMode));
     }
 
     @Test
@@ -180,31 +168,19 @@ class LcaRegionStorageProviderTest {
     }
 
     @Test
-    void modeAAndModeBKeepStandardLcaCompressionWithoutForcingFlatBitPack(@TempDir final Path worldDir) throws Exception {
-        final Path regionDirA = worldDir.resolve("mode_a").resolve("region");
-        final Path regionDirB = worldDir.resolve("mode_b").resolve("region");
-        final Path entitiesDirA = worldDir.resolve("mode_a").resolve("entities");
-        Files.createDirectories(regionDirA);
-        Files.createDirectories(regionDirB);
-        Files.createDirectories(entitiesDirA);
+    void lcaStorageKeepsStandardCompressionWithoutForcingFlatBitPack(@TempDir final Path worldDir) throws Exception {
+        final Path regionDir = worldDir.resolve("lca").resolve("region");
+        final Path entitiesDir = worldDir.resolve("lca").resolve("entities");
+        Files.createDirectories(regionDir);
+        Files.createDirectories(entitiesDir);
 
-        final GoldLeafConfig.Storage cfgA = new GoldLeafConfig.Storage();
-        cfgA.format = "lca";
-        cfgA.lcaMode = "mode-a";
-        cfgA.lcaModeBLcd2 = false;
-        try (LcaRegionStorageProvider providerA = LcaRegionStorageProvider.open(regionDirA, cfgA)) {
-            assertFalse(providerA.delegate().isDirectFlatBitPack(), "Standard Mode A must preserve Delta-Roaring/H3/v3 disk compression");
+        final GoldLeafConfig.Storage cfg = new GoldLeafConfig.Storage();
+        cfg.format = "lca";
+        try (LcaRegionStorageProvider provider = LcaRegionStorageProvider.open(regionDir, cfg)) {
+            assertFalse(provider.delegate().isDirectFlatBitPack(), "Standard LCA must preserve Delta-Roaring/H3/v3 disk compression");
         }
-        try (LcaRegionStorageProvider entitiesA = LcaRegionStorageProvider.open(entitiesDirA, cfgA)) {
-            assertFalse(entitiesA.delegate().isDirectFlatBitPack(), "Entities folder must not enable voxel directFlatBitPack");
-        }
-
-        final GoldLeafConfig.Storage cfgB = new GoldLeafConfig.Storage();
-        cfgB.format = "lca";
-        cfgB.lcaMode = "mode-b";
-        cfgB.lcaModeBLcd2 = true;
-        try (LcaRegionStorageProvider providerB = LcaRegionStorageProvider.open(regionDirB, cfgB)) {
-            assertFalse(providerB.delegate().isDirectFlatBitPack(), "Mode B region storage must keep directFlatBitPack disabled");
+        try (LcaRegionStorageProvider entities = LcaRegionStorageProvider.open(entitiesDir, cfg)) {
+            assertFalse(entities.delegate().isDirectFlatBitPack(), "Entities folder must not enable voxel directFlatBitPack");
         }
     }
 }

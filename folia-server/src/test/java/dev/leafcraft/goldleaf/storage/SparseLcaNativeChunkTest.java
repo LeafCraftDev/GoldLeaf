@@ -503,7 +503,7 @@ class SparseLcaNativeChunkTest {
     }
 
     @Test
-    void strictModeAPromotesAndCompactsIntoOffHeapActiveSlabFlatBitPackWithZeroSimpleBitStorage() {
+    void strictLcaPromotesAndCompactsIntoOffHeapActiveSlabFlatBitPackWithZeroSimpleBitStorage() {
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
             4 * 1024 * 1024, 16L * 1024L * 1024L, 2, 16L * 1024L * 1024L
         );
@@ -524,12 +524,12 @@ class SparseLcaNativeChunkTest {
         }
 
         // 1. Direct off-heap ActiveSlab FLAT_BITPACK encoding via C11/Java fallback
-        final GoldLeafOffHeapModeABlockSectionBacking.OffHeapCompactionResult encoded =
-            GoldLeafOffHeapModeABlockSectionBacking.encodeFlatBitPackToActiveSlab(
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult encoded =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
                 voxels, arena, Block::stateById, Block::getId, "minecraft:overworld"
             );
         assertNotNull(encoded);
-        final GoldLeafOffHeapModeABlockSectionBacking initialFlat = encoded.compactedBacking();
+        final GoldLeafOffHeapBlockSectionBacking initialFlat = encoded.compactedBacking();
         assertNotNull(initialFlat);
         assertTrue(initialFlat.isFlatBitPack());
         assertEquals(0, initialFlat.dirtyCount());
@@ -549,7 +549,7 @@ class SparseLcaNativeChunkTest {
             }
 
             @Override
-            public boolean isStrictActiveModeAEnabled() {
+            public boolean isStrictActiveLcaEnabled() {
                 return true;
             }
         });
@@ -585,8 +585,8 @@ class SparseLcaNativeChunkTest {
             assertTrue(swapped);
             assertNull(chunk.paper$getSectionIfMaterialized(4), "Active compaction must not materialize LevelChunkSection");
             final ColdSectionBackingSpi<BlockState> nextSpi = chunk.paper$getDirectBacking(4);
-            assertInstanceOf(GoldLeafOffHeapModeABlockSectionBacking.class, nextSpi);
-            final GoldLeafOffHeapModeABlockSectionBacking nextBacking = (GoldLeafOffHeapModeABlockSectionBacking) nextSpi;
+            assertInstanceOf(GoldLeafOffHeapBlockSectionBacking.class, nextSpi);
+            final GoldLeafOffHeapBlockSectionBacking nextBacking = (GoldLeafOffHeapBlockSectionBacking) nextSpi;
             assertTrue(nextBacking.isFlatBitPack());
             assertEquals(0, nextBacking.dirtyCount());
             for (int k = 0; k < 70; k++) {
@@ -609,7 +609,7 @@ class SparseLcaNativeChunkTest {
             try {
                 assertTrue(tinyArena.isOverOffHeapBudget());
                 assertNull(
-                    GoldLeafOffHeapModeABlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                    GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
                         voxels, tinyArena, Block::stateById, Block::getId, "minecraft:overworld"
                     ),
                     "Over-budget arena must back off cleanly"
@@ -642,16 +642,16 @@ class SparseLcaNativeChunkTest {
         final int[] sparse2 = new int[4096];
         java.util.Arrays.fill(sparse2, airId);
         sparse2[1] = stoneId;
-        final GoldLeafOffHeapModeABlockSectionBacking.OffHeapCompactionResult r2 =
-            GoldLeafOffHeapModeABlockSectionBacking.encodeFlatBitPackToActiveSlab(
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult r2 =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
                 sparse2, arena, Block::stateById, Block::getId, "minecraft:overworld"
             );
         assertNotNull(r2);
-        final GoldLeafOffHeapModeABlockSectionBacking b2 = r2.compactedBacking();
+        final GoldLeafOffHeapBlockSectionBacking b2 = r2.compactedBacking();
         assertNotNull(b2);
         try {
             assertTrue(b2.isDirectGatherWriteCompatible(), "2-state palette has exact ceilLog2=1 == flatBits=1");
-            assertEquals(1L, b2.toDirectModeASectionRef().octreeMask64(),
+            assertEquals(1L, b2.toDirectSectionRef().octreeMask64(),
                 "Octree mask must reflect only octant 0 (never hardcoded -1L)");
         } finally {
             b2.releaseSnapshotLease();
@@ -665,19 +665,19 @@ class SparseLcaNativeChunkTest {
         sparse5[2] = dirtId;
         sparse5[3] = oakId;
         sparse5[4] = glassId;
-        final GoldLeafOffHeapModeABlockSectionBacking.OffHeapCompactionResult r5 =
-            GoldLeafOffHeapModeABlockSectionBacking.encodeFlatBitPackToActiveSlab(
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult r5 =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
                 sparse5, arena, Block::stateById, Block::getId, "minecraft:overworld"
             );
         assertNotNull(r5);
-        final GoldLeafOffHeapModeABlockSectionBacking b5 = r5.compactedBacking();
+        final GoldLeafOffHeapBlockSectionBacking b5 = r5.compactedBacking();
         assertNotNull(b5);
         try {
             assertFalse(b5.isDirectGatherWriteCompatible(),
                 "Padded flatBits=4 for 5-state palette (ceilLog2=3) must fall back to materialized Mode A");
-            assertEquals(3L, b5.toDirectModeASectionRef().octreeMask64(),
+            assertEquals(3L, b5.toDirectSectionRef().octreeMask64(),
                 "x=1..3 sit in octant 0 and x=4 sits in octant 1 -> exact octreeMask64 == 0b11 (3L)");
-            final io.github.dailystruggle.anvil.LcaModeABlockSection mat = b5.toMaterializedModeASection();
+            final io.github.dailystruggle.anvil.LcaBlockSection mat = b5.toMaterializedLcaSection();
             assertNotNull(mat);
             assertEquals(5, mat.paletteRuntimeIds().length);
             for (int i = 0; i < 4096; i++) {
@@ -698,11 +698,11 @@ class SparseLcaNativeChunkTest {
         for (int i = 0; i < 64; i++) {
             voxels[i] = (i & 1) == 0 ? stoneId : dirtId;
         }
-        final GoldLeafModeABlockSectionBacking onHeapModeA = GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(
+        final GoldLeafDirectBlockSectionBacking onHeapLca = GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(
             voxels, "minecraft:overworld", Block::stateById, Block::getId
         );
-        assertNotNull(onHeapModeA);
-        assertFalse(onHeapModeA.supportsWriteVanillaWithPresets());
+        assertNotNull(onHeapLca);
+        assertFalse(onHeapLca.supportsWriteVanillaWithPresets());
 
         // Construct PalettedContainer with Anti-Xray presetValues (distinct from backing's palette)
         final BlockState[] presets = new BlockState[] {
@@ -715,7 +715,7 @@ class SparseLcaNativeChunkTest {
             net.minecraft.world.level.chunk.Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
             presets
         );
-        container.paper$attachColdBacking(onHeapModeA, Blocks.AIR.defaultBlockState());
+        container.paper$attachColdBacking(onHeapLca, Blocks.AIR.defaultBlockState());
 
         final int expectedSize = container.getSerializedSize();
         final ByteBuf buf = Unpooled.buffer(expectedSize);

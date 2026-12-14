@@ -2,7 +2,7 @@ package dev.leafcraft.goldleaf.nativeaccel;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.network.LcaAntiXrayFastPath;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaNativeCodecSpi;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -183,14 +183,14 @@ class GoldLeafNativeBridgeTest {
 
             // Pure Java reference
             GoldLeafConfig.get().nativeAccel.lcaCodec = false;
-            final byte[] javaEncoded = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, raw);
+            final byte[] javaEncoded = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, raw);
             assertNotNull(javaEncoded);
 
             // Native scalar & auto (AVX2)
             GoldLeafConfig.get().nativeAccel.lcaCodec = true;
             for (final int isa : new int[]{GoldLeafNativeBridge.ISA_SCALAR, GoldLeafNativeBridge.ISA_AUTO}) {
                 GoldLeafNativeBridge.setIsaOverride(isa);
-                final byte[] nativeEncoded = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, raw);
+                final byte[] nativeEncoded = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palette, storageBits, raw);
                 assertArrayEquals(
                     javaEncoded, nativeEncoded,
                     "LCA flat-bitpack mismatch for storageBits=" + storageBits + " palLen=" + palLen + " isa=" + isa
@@ -431,7 +431,7 @@ class GoldLeafNativeBridgeTest {
         }
 
         for (final int[] pattern : new int[][]{sparse, layered}) {
-            final LcaModeABlockSection section = LcaModeABlockSection.encodeFromRuntimeVoxels(pattern);
+            final LcaBlockSection section = LcaBlockSection.encodeFromRuntimeVoxels(pattern);
             assertNotNull(section);
 
             GoldLeafConfig.get().nativeAccel.lcaCodec = false;
@@ -514,8 +514,8 @@ class GoldLeafNativeBridgeTest {
                     raw[i / epl] |= ((long) ord) << ((i % epl) * bits);
                 }
                 GoldLeafConfig.get().nativeAccel.lcaCodec = false;
-                final byte[] javaEnc = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palIds, bits, raw);
-                final LcaModeABlockSection sec = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+                final byte[] javaEnc = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palIds, bits, raw);
+                final LcaBlockSection sec = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
                 assertNotNull(sec);
                 final int[] javaUnp = new int[4096];
                 sec.materializeOrdinals(javaUnp);
@@ -526,7 +526,7 @@ class GoldLeafNativeBridgeTest {
                         continue;
                     }
                     GoldLeafNativeBridge.setIsaOverride(isa);
-                    final byte[] natEnc = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(palIds, bits, raw);
+                    final byte[] natEnc = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(palIds, bits, raw);
                     assertArrayEquals(javaEnc, natEnc, "FLAT_BITPACK encode mismatch bits=" + bits + " isa=" + isa);
                     final int[] natUnp = new int[4096];
                     sec.materializeOrdinals(natUnp);
@@ -571,6 +571,75 @@ class GoldLeafNativeBridgeTest {
             final java.nio.file.Path safeFallback = NativeLibraryFallbackCompiler.extractToPrivateCache(symlinkRoot, authentic, "libmock.so");
             assertFalse(safeFallback.startsWith(symlinkRoot), "Symlink cache root must be refused fail-closed");
             assertArrayEquals(authentic, java.nio.file.Files.readAllBytes(safeFallback));
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (final java.io.IOException ignored) {
+                        // cleanup
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    void testUnsatisfiedLinkErrorOnPrebuiltRetriesBundledSourceCompile() throws Throwable {
+        final String osName = System.getProperty("os.name", "");
+        final String osArch = System.getProperty("os.arch", "");
+        if (NativeLibraryFallbackCompiler.resolveHostCompiler(osName) == null) {
+            return;
+        }
+        final java.nio.file.Path tempRoot = java.nio.file.Files.createTempDirectory("goldleaf-ule-fallback-");
+        try {
+            final java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+            try (var arena = java.lang.foreign.Arena.ofConfined()) {
+                final var loaded = NativeLibraryFallbackCompiler.loadWithSourceFallback(
+                    "goldleaf_native",
+                    GoldLeafNativeBridge.class,
+                    osName,
+                    osArch,
+                    tempRoot,
+                    path -> {
+                        if (attempts.getAndIncrement() == 0) {
+                            throw new UnsatisfiedLinkError("simulated GLIBC_2.38 not found for " + path);
+                        }
+                        return java.lang.foreign.SymbolLookup.libraryLookup(path, arena);
+                    }
+                );
+                assertNotNull(loaded, "Fallback source compile must recover from prebuilt UnsatisfiedLinkError");
+                assertTrue(loaded.compiledFromSource(), "Second attempt must come from bundled C11 source compile");
+                assertEquals(2, attempts.get(), "Loader must try prebuilt first and then source-compiled library");
+                final var abiFn = java.lang.foreign.Linker.nativeLinker().downcallHandle(
+                    loaded.handle().findOrThrow("goldleaf_native_abi_version"),
+                    java.lang.foreign.FunctionDescriptor.of(ValueLayout.JAVA_INT)
+                );
+                assertEquals(GoldLeafNativeBridge.EXPECTED_ABI_VERSION, (int) abiFn.invokeExact());
+            }
+
+            // disableSourceFallback=true must fail closed without compiling when prebuilt throws UnsatisfiedLinkError
+            System.setProperty("goldleaf.native.disableSourceFallback", "true");
+            try {
+                final java.util.concurrent.atomic.AtomicInteger disabledAttempts = new java.util.concurrent.atomic.AtomicInteger();
+                assertThrows(
+                    UnsatisfiedLinkError.class,
+                    () -> NativeLibraryFallbackCompiler.loadWithSourceFallback(
+                        "goldleaf_native",
+                        GoldLeafNativeBridge.class,
+                        osName,
+                        osArch,
+                        tempRoot,
+                        path -> {
+                            disabledAttempts.incrementAndGet();
+                            throw new UnsatisfiedLinkError("simulated incompatible libc");
+                        }
+                    )
+                );
+                assertEquals(1, disabledAttempts.get(), "disableSourceFallback must not retry source compile");
+            } finally {
+                System.clearProperty("goldleaf.native.disableSourceFallback");
+            }
         } finally {
             try (var walk = java.nio.file.Files.walk(tempRoot)) {
                 walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {

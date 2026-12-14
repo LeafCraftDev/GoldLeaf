@@ -35,9 +35,13 @@ import org.jspecify.annotations.Nullable;
  * occupy {@code 1,536 B}, and {@code 4}-bit sections occupy {@code 2,048 B} (byte-for-byte
  * identical to {@code CompactSurfaceWritebackBuffer} and {@code SimpleBitStorage(4, 4096)}).</p>
  *
- * @governedBy goldleaf-ADR-005, goldleaf-ADR-017, anvil-api-ADR-003
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-017, goldleaf-ADR-045, anvil-api-ADR-003
  * @trace S-004, S-005
+ * @deprecated Superseded for live chunk residency by {@link GoldLeafOffHeapBlockSectionBacking}
+ *             backed by {@link GoldLeafActivePinnedArena.ActiveSlab} ({@code goldleaf-ADR-045}
+ *             {@code ZCR-01}). Retained solely for legacy cold-test and read-only compatibility.
  */
+@Deprecated(forRemoval = false)
 public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBackingSpi<BlockState> {
 
     private static final int SECTION_VOXELS = 4096;
@@ -208,7 +212,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
 
     /**
      * Wraps a zero-decode {@link RawChunkFrameSnapshot.FlatBitPackSection} extracted directly from
-     * an {@code .lca} Mode A slab, returning {@code null} if any runtime state ID cannot be resolved.
+     * an {@code .lca} slab, returning {@code null} if any runtime state ID cannot be resolved.
      */
     public static @Nullable GoldLeafFlatBlockSectionBacking fromExtracted(
         final RawChunkFrameSnapshot.FlatBitPackSection extracted
@@ -244,7 +248,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
     }
 
     /**
-     * Builds a 2-bit ({@code 1,024 B}) Mode A flat backing directly from GPU
+     * Builds a 2-bit ({@code 1,024 B}) `.lca` flat backing directly from GPU
      * {@code CompactSectionWritebackBuffer} little-endian 32-bit YZX row words (zero bit-scatter).
      */
     public static GoldLeafFlatBlockSectionBacking fromPacked2BitWords(
@@ -269,7 +273,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
     }
 
     /**
-     * Builds a 4-bit ({@code 2,048 B}) Mode A flat backing directly from GPU
+     * Builds a 4-bit ({@code 2,048 B}) `.lca` flat backing directly from GPU
      * {@code CompactSurfaceWritebackBuffer} little-endian 64-bit YZX row longs (zero bit-scatter).
      */
     public static GoldLeafFlatBlockSectionBacking fromPacked4BitLongs(
@@ -294,7 +298,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
     }
 
     /**
-     * Wraps a GPU-compacted {@code 1/2/3/4}-bit YZX Mode A flat section buffer alongside its
+     * Wraps a GPU-compacted {@code 1/2/3/4}-bit YZX `.lca` flat section buffer alongside its
      * GPU-computed Hilbert {@code octreeMask64} and DMA-resolved {@code .lca} dictionary IDs.
      */
     public static GoldLeafFlatBlockSectionBacking fromGpuPackedFlatBytes(
@@ -546,7 +550,7 @@ public final class GoldLeafFlatBlockSectionBacking implements ColdSectionBacking
         }
         final byte[] out = new byte[1 + 8 + palVarIntBytes + flatByteCount];
         out[0] = (byte) ((0 << 6) | (2 << 4)); // CURVE_YZX (00) | BLOCK_MODE_FLAT_BITPACK (10)
-        // octreeMask64 = -1L (all octants active; LcaModeABlockSection flat reader ignores octreeMask64)
+        // octreeMask64 = -1L (all octants active; LcaBlockSection flat reader ignores octreeMask64)
         for (int i = 1; i <= 8; i++) {
             out[i] = (byte) 0xFF;
         }

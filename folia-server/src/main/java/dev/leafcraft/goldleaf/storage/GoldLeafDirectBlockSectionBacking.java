@@ -2,7 +2,7 @@ package dev.leafcraft.goldleaf.storage;
 
 import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import java.util.Arrays;
 import java.util.Objects;
@@ -21,22 +21,29 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Layer 2 {@link ColdSectionBackingSpi} implementation backed directly by an unmodified standard
- * LCA Mode A {@link LcaModeABlockSection} (~451 B/section average on disk and in memory) plus a
+ * `.lca` {@link LcaBlockSection} (~451 B/section average on disk and in memory) plus a
  * lazily allocated 4-byte sparse dirty overlay ({@code goldleaf-ADR-005}, {@code anvil-api-ADR-003}).
  *
  * <p>Eliminates VarInt palette rewriting, {@code int[4096]} warm-reload unpacking, and
- * {@code CompactBaseIndex} sidecar allocations while preserving standard LCA Mode A disk
+ * {@code CompactBaseIndex} sidecar allocations while preserving standard `.lca` disk
  * compression ({@code ~0.59x} of {@code .mca}).</p>
+ *
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-045, anvil-api-ADR-003
+ * @trace S-004, S-005
+ * @deprecated Superseded for live chunk residency by {@link GoldLeafOffHeapBlockSectionBacking}
+ *             backed by {@link GoldLeafActivePinnedArena.ActiveSlab} ({@code goldleaf-ADR-045}
+ *             {@code ZCR-01}). Retained solely for legacy unit tests and read-only compatibility.
  */
-public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackingSpi<BlockState> {
+@Deprecated(forRemoval = false)
+public final class GoldLeafDirectBlockSectionBacking implements ColdSectionBackingSpi<BlockState> {
 
-    private static final int SECTION_VOXELS = LcaModeABlockSection.SECTION_VOXELS;
+    private static final int SECTION_VOXELS = LcaBlockSection.SECTION_VOXELS;
     private static final int STATE_ID_MASK = 0x7FFFF;
     private static final int INITIAL_DIRTY_TABLE_CAP = 16;
 
     private static volatile int cachedGlobalBits;
 
-    private final LcaModeABlockSection base;
+    private final LcaBlockSection base;
     private final BlockState[] palette;
     private final int hotPromoteDirtyThreshold;
     private final IntFunction<BlockState> stateById;
@@ -49,21 +56,21 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
     private final AtomicInteger dirtyCount = new AtomicInteger();
 
     public record CompactionResult(
-        @Nullable GoldLeafModeABlockSectionBacking compactedBacking,
+        @Nullable GoldLeafDirectBlockSectionBacking compactedBacking,
         BlockState uniformFallback
     ) {
     }
 
-    public GoldLeafModeABlockSectionBacking(
-        final LcaModeABlockSection base,
+    public GoldLeafDirectBlockSectionBacking(
+        final LcaBlockSection base,
         final BlockState[] palette,
         final @Nullable String worldId
     ) {
         this(base, palette, resolveConfiguredHotPromoteThreshold(), Block::stateById, Block::getId, worldId);
     }
 
-    public GoldLeafModeABlockSectionBacking(
-        final LcaModeABlockSection base,
+    public GoldLeafDirectBlockSectionBacking(
+        final LcaBlockSection base,
         final BlockState[] palette,
         final int hotPromoteDirtyThreshold,
         final IntFunction<BlockState> stateById,
@@ -81,15 +88,15 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
         this.worldId = worldId;
     }
 
-    public static @Nullable GoldLeafModeABlockSectionBacking fromExtracted(
-        final @Nullable LcaModeABlockSection extracted,
+    public static @Nullable GoldLeafDirectBlockSectionBacking fromExtracted(
+        final @Nullable LcaBlockSection extracted,
         final @Nullable String worldId
     ) {
         return fromExtracted(extracted, worldId, Block::stateById, Block::getId);
     }
 
-    public static @Nullable GoldLeafModeABlockSectionBacking fromExtracted(
-        final @Nullable LcaModeABlockSection extracted,
+    public static @Nullable GoldLeafDirectBlockSectionBacking fromExtracted(
+        final @Nullable LcaBlockSection extracted,
         final @Nullable String worldId,
         final IntFunction<BlockState> stateById,
         final ToIntFunction<BlockState> idByState
@@ -106,7 +113,7 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
             }
             states[i] = st;
         }
-        return new GoldLeafModeABlockSectionBacking(
+        return new GoldLeafDirectBlockSectionBacking(
             extracted,
             states,
             resolveConfiguredHotPromoteThreshold(),
@@ -116,13 +123,13 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
         );
     }
 
-    public static @Nullable GoldLeafModeABlockSectionBacking fromRuntimeVoxels(
+    public static @Nullable GoldLeafDirectBlockSectionBacking fromRuntimeVoxels(
         final int[] voxels4096,
         final @Nullable String worldId,
         final IntFunction<BlockState> stateById,
         final ToIntFunction<BlockState> idByState
     ) {
-        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels4096);
+        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels4096);
         return fromExtracted(encoded, worldId, stateById, idByState);
     }
 
@@ -134,7 +141,7 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
         return 64;
     }
 
-    public LcaModeABlockSection baseSection() {
+    public LcaBlockSection baseSection() {
         return this.base;
     }
 
@@ -149,7 +156,7 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
     /**
      * Exports sparse dirty-table edits directly in {@code LCA_NET_V1} packed 32-bit
      * {@code dirtyOverlay} format ({@code ((pos12 + 1) << 19) | (stateId & 0x7FFFF)}) without
-     * decompressing the underlying {@link LcaModeABlockSection} ({@code goldleaf-ADR-005},
+     * decompressing the underlying {@link LcaBlockSection} ({@code goldleaf-ADR-005},
      * {@code S-005}).
      */
     public int[] exportDirtyOverlayEntries() {
@@ -198,7 +205,7 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
             return null;
         }
         final int[] voxels = materializeRuntimeVoxels(table);
-        final GoldLeafModeABlockSectionBacking compacted =
+        final GoldLeafDirectBlockSectionBacking compacted =
             fromRuntimeVoxels(voxels, this.worldId, this.stateById, this.idByState);
         if (compacted == null) {
             final BlockState uniformState = this.stateById.apply(voxels[0]);
@@ -527,13 +534,13 @@ public final class GoldLeafModeABlockSectionBacking implements ColdSectionBackin
 
     @Override
     public boolean tryDemoteCleanToCold() {
-        // Already compact standard LCA Mode A in memory with zero sidecar index.
+        // Already compact standard `.lca` in memory with zero sidecar index.
         return false;
     }
 
     @Override
     public synchronized ColdSectionBackingSpi<BlockState> snapshotCopy() {
-        final GoldLeafModeABlockSectionBacking copy = new GoldLeafModeABlockSectionBacking(
+        final GoldLeafDirectBlockSectionBacking copy = new GoldLeafDirectBlockSectionBacking(
             this.base,
             this.palette,
             this.hotPromoteDirtyThreshold,

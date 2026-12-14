@@ -438,6 +438,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     private final LongAdder coalescedWaves = new LongAdder();
     private final LongAdder gpuAcceleratedChunks = new LongAdder();
     private final LongAdder cpuFallbackChunks = new LongAdder();
+    private final LongAdder gpuWaveOffHeapSpills = new LongAdder();
     private final LongAdder surfaceSpecialFallbackChunks = new LongAdder();
     private final LongAdder totalGpuKernelNanos = new LongAdder();
     private final LongAdder totalReadbackNanos = new LongAdder();
@@ -452,6 +453,10 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     public long hybridCpuTerrainChunks() {
         return this.hybridCpuTerrainChunks.sum();
+    }
+
+    public long gpuWaveOffHeapSpills() {
+        return this.gpuWaveOffHeapSpills.sum();
     }
 
     public IrOpenClTerrainAccelerator(final Path cacheDir) {
@@ -475,7 +480,9 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final int bgPriority = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 2);
         final int gpuDispatchPriority = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1);
         final AtomicInteger threadIds = new AtomicInteger(1);
-        this.compilerExecutor = Executors.newFixedThreadPool(2, runnable -> {
+        // Single compiler thread per GPU: g_compile_mutex already serializes clBuildProgram, and 1 thread avoids
+        // multi-arena glibc RSS inflation inside libnvidia-nvvm (goldleaf-ADR-017, goldleaf-ADR-037, S-002).
+        this.compilerExecutor = Executors.newSingleThreadExecutor(runnable -> {
             final Thread t = new Thread(runnable, "goldleaf-ir-opencl-compiler" + gpuTag + "-" + threadIds.getAndIncrement());
             t.setDaemon(true);
             t.setPriority(bgPriority);
@@ -2134,7 +2141,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         return new WaveResult(flags, 0L, 0L, 0L);
     }
 
-    private boolean isEligibleForGpuVolume(final TerrainTask task) {
+    private static boolean isEligibleForGpuVolume(final TerrainTask task) {
         if (!task.blender().isEmpty()) {
             return false;
         }
@@ -2145,7 +2152,10 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         return volume.stepBlockX() == 1 && volume.stepBlockY() == 1 && volume.stepBlockZ() == 1;
     }
 
-    private boolean isEligibleForGpuSectionFill(final TerrainTask task) {
+    static boolean isEligibleForGpuSectionFill(final TerrainTask task) {
+        if (task.settings().aquifers().isPresent()) {
+            return false;
+        }
         if (task.beardifier() != null && task.beardifier() != Beardifier.EMPTY) {
             return false;
         }
@@ -2241,6 +2251,10 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 }
                 return dispatchVanillaSurfaceWaveBatchAsync(wrapped, vanillaSurface);
             }
+        }
+        if (first.settings().aquifers().isPresent()) {
+            this.cpuFallbackChunks.add(n);
+            return results;
         }
         final CompletableFuture<@Nullable CompiledDensityKernel> kernelFuture =
             getOrScheduleRouterKernelFuture(first, mode);
@@ -3046,15 +3060,33 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         return true;
     }
 
+    static String vanillaSurfaceCacheKey(
+        final String dimId,
+        final long seed,
+        final NoiseGeneratorSettings settings,
+        final boolean flatBedrock,
+        final ParityMode mode
+    ) {
+        return dimId + ":" + seed
+            + ":" + System.identityHashCode(settings)
+            + ":" + settings.hashCode()
+            + ":" + flatBedrock
+            + ":" + mode.name() + ":vanilla_surface_u8_2pass";
+    }
+
     private @Nullable CompiledVanillaSurfaceKernel getOrScheduleVanillaSurfaceKernel(
         final TerrainTask sampleTask,
         final ParityMode mode
     ) {
         final String dimId = sampleTask.level().dimension().identifier().toString();
-        final String key = dimId + ":" + sampleTask.level().getSeed()
-            + ":" + System.identityHashCode(sampleTask.settings())
-            + ":" + sampleTask.settings().hashCode()
-            + ":" + mode.name() + ":vanilla_surface_u8_2pass";
+        final boolean flatBedrock = sampleTask.level().paperConfig().environment.generateFlatBedrock;
+        final String key = vanillaSurfaceCacheKey(
+            dimId,
+            sampleTask.level().getSeed(),
+            sampleTask.settings(),
+            flatBedrock,
+            mode
+        );
         final CompletableFuture<@Nullable CompiledVanillaSurfaceKernel> future = this.routerVanillaSurfaceKernels.computeIfAbsent(
             key,
             ignored -> CompletableFuture.supplyAsync(() -> {
@@ -3062,7 +3094,6 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 final String baseName = "goldleaf_" + dimId.replace(':', '_').replace('/', '_') + "_vsurf";
                 final net.minecraft.world.level.levelgen.WorldGenerationContext wgCtx =
                     new net.minecraft.world.level.levelgen.WorldGenerationContext(sampleTask.generator(), sampleTask.level());
-                final boolean flatBedrock = sampleTask.level().paperConfig().environment.generateFlatBedrock;
                 final GoldLeafConfig cfg = GoldLeafConfig.get();
                 final boolean macroNoise = cfg != null && cfg.worldgen != null && cfg.worldgen.macroNoiseOctaves;
                 final boolean gpuCarverMaskOpt = cfg == null || cfg.worldgen == null || cfg.worldgen.gpuCarverMask;
@@ -3516,7 +3547,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
         CompactVanillaSurfaceWritebackBuffer pooled = this.vanillaSurfaceBufferPool.pollFirst();
         if (pooled == null) {
-            pooled = new CompactVanillaSurfaceWritebackBuffer(waveSize * sectionCount);
+            pooled = CompactVanillaSurfaceWritebackBuffer.createCompactStreamBuffer(waveSize * sectionCount);
         }
         final CompactVanillaSurfaceWritebackBuffer waveBuffer = pooled;
         // Per-wave output metadata arrays because PrimedFusedWaveHandle outlives this dispatch call until NOISE applies each chunk
@@ -3539,7 +3570,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         }
         final DispatchStats stats;
         try {
-            waveBuffer.ensureCapacity(waveSize, sectionCount);
+            waveBuffer.ensureCompactCapacity(waveSize, sectionCount);
             if (useVramLight) {
                 waveBuffer.ensureVramLightCapacity(waveSize, sectionCount);
             }
@@ -3547,7 +3578,20 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena activeArena =
                 dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
             final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
-                activeArena.checkoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
+                activeArena.tryCheckoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
+            if (activeSlab == null) {
+                this.gpuWaveOffHeapSpills.increment();
+                waveBuffer.clearActiveSlab();
+                if (this.vanillaSurfaceBufferPool.size() < 32) {
+                    this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
+                }
+                for (final int origIdx : eligibleIndices) {
+                    final FusedPrimeRequest req = batch.get(origIdx);
+                    req.biomeFuture().complete(null);
+                    req.terrainFuture().complete(null);
+                }
+                return results;
+            }
             final long[] timings = new long[2];
             try {
                 final int waveSlabOffset = activeSlab.bumpCursor();
@@ -3831,7 +3875,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
         CompactVanillaSurfaceWritebackBuffer pooled = this.vanillaSurfaceBufferPool.pollFirst();
         if (pooled == null) {
-            pooled = new CompactVanillaSurfaceWritebackBuffer(waveSize * sectionCount);
+            pooled = CompactVanillaSurfaceWritebackBuffer.createCompactStreamBuffer(waveSize * sectionCount);
         }
         final CompactVanillaSurfaceWritebackBuffer waveBuffer = pooled;
         final byte[] outChunkFlags = scratch.outChunkFlags;
@@ -3881,7 +3925,7 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final DispatchStats stats;
         try {
             if (useVramStageProgram) {
-                waveBuffer.ensureCapacity(waveSize, sectionCount);
+                waveBuffer.ensureCompactCapacity(waveSize, sectionCount);
                 if (useVramLight) {
                     waveBuffer.ensureVramLightCapacity(waveSize, sectionCount);
                 }
@@ -3889,7 +3933,14 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena activeArena =
                     dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
                 final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
-                    activeArena.checkoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
+                    activeArena.tryCheckoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
+                if (activeSlab == null) {
+                    this.gpuWaveOffHeapSpills.increment();
+                    waveBuffer.clearActiveSlab();
+                    this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
+                    this.cpuFallbackChunks.add(n);
+                    return results;
+                }
                 final long[] timings = new long[2];
                 final int[] outStreamBytes1 = new int[1];
                 try {

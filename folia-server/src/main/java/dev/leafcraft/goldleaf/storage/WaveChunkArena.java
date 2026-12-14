@@ -19,14 +19,18 @@ import org.jspecify.annotations.Nullable;
  *   <li>{@code 0 = STATE_FREE}: available for immediate wave reuse</li>
  *   <li>{@code 1 = STATE_GPU_GEN}: owned by an in-flight GPU terrain/surface/feature wave</li>
  *   <li>{@code 2 = STATE_LIVE}: attached to a live chunk during CPU features, lighting, or viewing</li>
- *   <li>{@code 3 = STATE_SAVE_IN_FLIGHT}: pinned while Mode A serialization / NVMe {@code pwrite} runs</li>
+ *   <li>{@code 3 = STATE_SAVE_IN_FLIGHT}: pinned while `.lca` serialization / NVMe {@code pwrite} runs</li>
  *   <li>{@code 4 = STATE_UNLOADED_SAVING}: chunk unloaded while save was still in flight; reclaimed to
  *       {@code STATE_FREE} only when {@link #completeSave(int)} fires</li>
  * </ul>
  *
- * @governedBy goldleaf-ADR-005, goldleaf-ADR-017, anvil-api-ADR-003
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-017, goldleaf-ADR-045, anvil-api-ADR-003
  * @trace S-002, S-004, S-005
+ * @deprecated Retired from live chunk residency in favor of
+ *             {@link GoldLeafActivePinnedArena.ActiveSlab} + {@link GoldLeafOffHeapBlockSectionBacking}
+ *             ({@code goldleaf-ADR-045} {@code ZCR-01}). Retained solely for legacy unit tests.
  */
+@Deprecated(forRemoval = false)
 public final class WaveChunkArena {
 
     public static final byte STATE_FREE = 0;
@@ -168,7 +172,7 @@ public final class WaveChunkArena {
     }
 
     /**
-     * Returns the reusable {@code 2,048 B} 4-bit Mode A {@code FlatBitPack} section buffer for
+     * Returns the reusable {@code 2,048 B} 4-bit `.lca` {@code FlatBitPack} section buffer for
      * {@code (slotId, sectionIdx)}, lazily initializing it once per slot and reusing it across
      * all subsequent waves with zero heap allocation.
      */
@@ -196,7 +200,7 @@ public final class WaveChunkArena {
 
     /**
      * Transitions {@code STATE_LIVE (2) -> STATE_SAVE_IN_FLIGHT (3)} before handing the slot to
-     * Mode A disk serialization / NVMe {@code pwrite}.
+     * `.lca` disk serialization / NVMe {@code pwrite}.
      */
     public boolean tryBeginSave(final int slotId) {
         if (slotId < 0 || slotId >= this.slotCount) {
@@ -246,7 +250,7 @@ public final class WaveChunkArena {
     }
 
     /**
-     * Completes an in-flight Mode A save:
+     * Completes an in-flight `.lca` save:
      * <ul>
      *   <li>{@code STATE_SAVE_IN_FLIGHT (3) -> STATE_LIVE (2)} if the chunk is still loaded</li>
      *   <li>{@code STATE_UNLOADED_SAVING (4) -> STATE_FREE (0)} if the chunk unloaded while I/O

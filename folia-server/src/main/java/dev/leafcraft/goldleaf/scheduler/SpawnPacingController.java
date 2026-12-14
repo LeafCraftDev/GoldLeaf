@@ -110,6 +110,122 @@ public final class SpawnPacingController {
     }
 
     /**
+     * Returns {@code true} if at least one non-spectator player in {@code localPlayers} is currently
+     * sustained fast-traveling. When {@code false}, no chunk in the region can have all nearby
+     * players fast-traveling, allowing callers to skip per-chunk {@code dx*dx + dz*dz} scans in
+     * {@code O(1)} ({@code goldleaf-ADR-041}).
+     */
+    public static boolean hasAnyFastTravelingPlayer(
+        final @Nullable List<ServerPlayer> localPlayers,
+        final double speedThresholdBps,
+        final int sustainTicks
+    ) {
+        if (localPlayers == null || localPlayers.isEmpty()) {
+            return false;
+        }
+        for (int i = 0, len = localPlayers.size(); i < len; i++) {
+            final ServerPlayer player = localPlayers.get(i);
+            if (player != null && !player.isSpectator()
+                && player.goldleaf$isFastTraveling(speedThresholdBps, sustainTicks)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Collects the region's currently fast-traveling players once per tick into
+     * {@link dev.leafcraft.goldleaf.threading.SpawnRateBudget} so per-chunk checks can reject chunks
+     * outside {@code 128} blocks of all fast-travelers in {@code O(fastTravelers)} instead of
+     * scanning all {@code inRange} walking players ({@code goldleaf-ADR-041}).
+     */
+    public static boolean prepareTickFastTravelers(
+        final @Nullable RegionizedWorldData worldData,
+        final long currentGameTime,
+        final @Nullable List<ServerPlayer> localPlayers,
+        final double speedThresholdBps,
+        final int sustainTicks
+    ) {
+        if (localPlayers == null || localPlayers.isEmpty()) {
+            return false;
+        }
+        if (worldData != null && worldData.paper$extensions != null) {
+            final dev.leafcraft.goldleaf.threading.SpawnRateBudget budget =
+                dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.SPAWN_RATE_BUDGET.get(worldData);
+            if (budget != null) {
+                final java.util.ArrayList<ServerPlayer> ft = budget.tickFastTravelersForUpdate(currentGameTime);
+                for (int i = 0, len = localPlayers.size(); i < len; i++) {
+                    final ServerPlayer player = localPlayers.get(i);
+                    if (player != null && !player.isSpectator()
+                        && player.goldleaf$isFastTraveling(speedThresholdBps, sustainTicks)) {
+                        ft.add(player);
+                    }
+                }
+                return !ft.isEmpty();
+            }
+        }
+        return hasAnyFastTravelingPlayer(localPlayers, speedThresholdBps, sustainTicks);
+    }
+
+    /**
+     * Per-chunk, per-tick cached wrapper over {@link #areAllNearbyPlayersFastTraveling} backed by
+     * {@link dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals#SPAWN_RATE_BUDGET}.
+     */
+    public static boolean areAllNearbyPlayersFastTravelingCached(
+        final @Nullable RegionizedWorldData worldData,
+        final long currentGameTime,
+        final int chunkX,
+        final int chunkZ,
+        final @Nullable ReferenceList<ServerPlayer> inRange,
+        final @Nullable List<ServerPlayer> localPlayers,
+        final double speedThresholdBps,
+        final int sustainTicks
+    ) {
+        if (worldData != null && worldData.paper$extensions != null) {
+            final dev.leafcraft.goldleaf.threading.SpawnRateBudget budget =
+                dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.SPAWN_RATE_BUDGET.get(worldData);
+            if (budget != null) {
+                final long chunkKey = (((long) chunkX) << 32) | (chunkZ & 0xFFFF_FFFFL);
+                final byte cached = budget.lookupChunkFastTravel(currentGameTime, chunkKey);
+                if (cached != 0) {
+                    return cached == 2;
+                }
+                final java.util.ArrayList<ServerPlayer> ft = budget.tickFastTravelersIfCurrent(currentGameTime);
+                if (ft != null) {
+                    if (ft.isEmpty()) {
+                        budget.storeChunkFastTravel(currentGameTime, chunkKey, false);
+                        return false;
+                    }
+                    final double centerX = (chunkX << 4) + 8.0D;
+                    final double centerZ = (chunkZ << 4) + 8.0D;
+                    boolean anyFtNearby = false;
+                    for (int i = 0, len = ft.size(); i < len; i++) {
+                        final ServerPlayer fp = ft.get(i);
+                        final double dx = fp.getX() - centerX;
+                        final double dz = fp.getZ() - centerZ;
+                        if (dx * dx + dz * dz <= FARM_SAFE_CHECK_RADIUS_SQ) {
+                            anyFtNearby = true;
+                            break;
+                        }
+                    }
+                    if (!anyFtNearby) {
+                        budget.storeChunkFastTravel(currentGameTime, chunkKey, false);
+                        return false;
+                    }
+                }
+                final boolean res = areAllNearbyPlayersFastTraveling(
+                    chunkX, chunkZ, inRange, localPlayers, speedThresholdBps, sustainTicks
+                );
+                budget.storeChunkFastTravel(currentGameTime, chunkKey, res);
+                return res;
+            }
+        }
+        return areAllNearbyPlayersFastTraveling(
+            chunkX, chunkZ, inRange, localPlayers, speedThresholdBps, sustainTicks
+        );
+    }
+
+    /**
      * Evaluates whether every non-spectator player within 128 blocks of chunk {@code (chunkX, chunkZ)}
      * is currently sustained fast-traveling. Returns {@code false} if any stationary, walking, or
      * AFK player is nearby (preserving 100% vanilla farm parity) or if no players are in range.
@@ -194,15 +310,17 @@ public final class SpawnPacingController {
         final long currentGameTime,
         final GoldLeafConfig.Entities cfg
     ) {
-        worldData.goldleafSpawnedThisTick = 0;
+        final dev.leafcraft.goldleaf.threading.SpawnRateBudget budget =
+            dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.SPAWN_RATE_BUDGET.get(worldData);
+        budget.spawnedThisTick = 0;
         if (!cfg.regionSpawnRateLimitEnabled) {
             return Integer.MAX_VALUE;
         }
-        if (worldData.goldleafSpawnRateWindowTick == Long.MIN_VALUE
-            || currentGameTime < worldData.goldleafSpawnRateWindowTick
-            || (currentGameTime - worldData.goldleafSpawnRateWindowTick) >= RATE_WINDOW_TICKS) {
-            worldData.goldleafSpawnRateWindowTick = currentGameTime;
-            worldData.goldleafSpawnedInWindow = 0;
+        if (budget.windowTick == Long.MIN_VALUE
+            || currentGameTime < budget.windowTick
+            || (currentGameTime - budget.windowTick) >= RATE_WINDOW_TICKS) {
+            budget.windowTick = currentGameTime;
+            budget.spawnedInWindow = 0;
         }
         final double mspt = TickRegionScheduler.getCurrentRegionRollingMspt5s();
         return computeRemainingTickBudget(
@@ -211,7 +329,7 @@ public final class SpawnPacingController {
             cfg.regionSpawnRateLimitMaxPerTick,
             cfg.regionSpawnRateLimitMaxPerSecond,
             mspt,
-            worldData.goldleafSpawnedInWindow,
+            budget.spawnedInWindow,
             0
         );
     }
@@ -228,8 +346,10 @@ public final class SpawnPacingController {
         if (spawnedCount <= 0) {
             return previousBudget;
         }
-        worldData.goldleafSpawnedThisTick += spawnedCount;
-        worldData.goldleafSpawnedInWindow += spawnedCount;
+        final dev.leafcraft.goldleaf.threading.SpawnRateBudget budget =
+            dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.SPAWN_RATE_BUDGET.get(worldData);
+        budget.spawnedThisTick += spawnedCount;
+        budget.spawnedInWindow += spawnedCount;
         if (previousBudget == Integer.MAX_VALUE) {
             return Integer.MAX_VALUE;
         }

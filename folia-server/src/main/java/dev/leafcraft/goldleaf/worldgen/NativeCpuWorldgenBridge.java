@@ -65,8 +65,9 @@ public final class NativeCpuWorldgenBridge {
     public static final int STAGE_BIOME = 0;
     public static final int STAGE_TERRAIN = 1;
     public static final int STAGE_SURFACE = 2;
+    public static final int STAGE_AQUIFER = 3;
 
-    /** Per-slab capacity (64 KiB) holds 5x5x5 float corners + 4096 uint16 ordinals + 8 KiB packed Mode A bytes. */
+    /** Per-slab capacity (64 KiB) holds 5x5x5 float corners + 4096 uint16 ordinals + 8 KiB packed `.lca` bytes. */
     public static final long DEFAULT_SLAB_BYTES = 64L * 1024L;
 
     private static final Logger LOGGER = LogUtils.getClassLogger();
@@ -92,14 +93,15 @@ public final class NativeCpuWorldgenBridge {
         MethodHandle vanillaTerrainU8Chunk,
         MethodHandle vanillaTerrainU8ChunkBeard,
         MethodHandle carverMaskChunk,
-        MethodHandle vanillaApplySurfaceChunk
+        MethodHandle vanillaApplySurfaceChunk,
+        @Nullable MethodHandle vanillaApplyAquiferChunk
     ) {
     }
 
     public record SectionFillResult(
         short[] ordinals,
         int nonAirCount,
-        byte[] packedModeABytes,
+        byte[] packedLcaBytes,
         boolean executedNative
     ) {
         @Override
@@ -107,7 +109,7 @@ public final class NativeCpuWorldgenBridge {
             return this == obj || (obj instanceof SectionFillResult other
                 && java.util.Arrays.equals(this.ordinals, other.ordinals)
                 && this.nonAirCount == other.nonAirCount
-                && java.util.Arrays.equals(this.packedModeABytes, other.packedModeABytes)
+                && java.util.Arrays.equals(this.packedLcaBytes, other.packedLcaBytes)
                 && this.executedNative == other.executedNative);
         }
 
@@ -115,7 +117,7 @@ public final class NativeCpuWorldgenBridge {
         public int hashCode() {
             int result = java.util.Arrays.hashCode(this.ordinals);
             result = 31 * result + Integer.hashCode(this.nonAirCount);
-            result = 31 * result + java.util.Arrays.hashCode(this.packedModeABytes);
+            result = 31 * result + java.util.Arrays.hashCode(this.packedLcaBytes);
             return 31 * result + Boolean.hashCode(this.executedNative);
         }
 
@@ -123,7 +125,7 @@ public final class NativeCpuWorldgenBridge {
         public String toString() {
             return "SectionFillResult[ordinals=" + java.util.Arrays.toString(this.ordinals)
                 + ", nonAirCount=" + this.nonAirCount
-                + ", packedModeABytes=" + java.util.Arrays.toString(this.packedModeABytes)
+                + ", packedLcaBytes=" + java.util.Arrays.toString(this.packedLcaBytes)
                 + ", executedNative=" + this.executedNative + "]";
         }
     }
@@ -259,7 +261,7 @@ public final class NativeCpuWorldgenBridge {
     }
 
     /**
-     * Runs trilinear 16x16x16 section fill and flat-bitpack Mode A encoding in a single pooled
+     * Runs trilinear 16x16x16 section fill and flat-bitpack `.lca` encoding in a single pooled
      * off-heap slab with zero intermediate Java heap allocations on the native path.
      */
     public static SectionFillResult fillAndPackSection(
@@ -280,7 +282,7 @@ public final class NativeCpuWorldgenBridge {
         // Slab layout (64-byte aligned offsets):
         // [0..512): 125 floats (500 bytes)
         // [512..8704): 4096 uint16 ordinals (8192 bytes)
-        // [8704..16896): packed Mode A bytes (<= 6144 bytes)
+        // [8704..16896): packed `.lca` bytes (<= 6144 bytes)
         // [16896..16960): outNonAir (4 bytes) + outWrittenBytes (4 bytes)
         final long requiredBytes = 16960L;
         if (h != null && slabPool != null && requiredBytes <= slabPool.slabBytes()) {
@@ -490,12 +492,12 @@ public final class NativeCpuWorldgenBridge {
 
     private static @Nullable Handles loadHandlesLocked() {
         try {
-            final Path libPath = resolveLibraryPath();
-            if (libPath == null) {
+            final NativeLibraryFallbackCompiler.LoadedLibrary<SymbolLookup> loaded = loadNativeLookup();
+            if (loaded == null) {
                 warnOnce("libgoldleaf_worldgen_vanilla.so not found; falling back to Tier 0 Java", null);
                 return null;
             }
-            final SymbolLookup lookup = SymbolLookup.libraryLookup(libPath, Arena.global());
+            final SymbolLookup lookup = loaded.handle();
             final Linker linker = Linker.nativeLinker();
 
             // Strictly NON-CRITICAL downcalls (zero Linker.Option.critical(true)) per goldleaf-ADR-029 §1.3.
@@ -611,6 +613,21 @@ public final class NativeCpuWorldgenBridge {
                     ValueLayout.JAVA_INT
                 )
             );
+            final MethodHandle vanillaApplyAquiferChunk = lookup.find("gl_wg_vanilla_apply_aquifer_chunk")
+                .map(sym -> linker.downcallHandle(
+                    sym,
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                    )
+                ))
+                .orElse(null);
 
             final String isaProp = System.getProperty("goldleaf.native.isa");
             if (isaProp != null && !isaProp.isBlank()) {
@@ -638,7 +655,8 @@ public final class NativeCpuWorldgenBridge {
                 vanillaTerrainU8Chunk,
                 vanillaTerrainU8ChunkBeard,
                 carverMaskChunk,
-                vanillaApplySurfaceChunk
+                vanillaApplySurfaceChunk,
+                vanillaApplyAquiferChunk
             );
         } catch (final Throwable t) {
             warnOnce("Failed initializing NativeCpuWorldgenBridge; falling back to Tier 0 Java", t);
@@ -822,6 +840,45 @@ public final class NativeCpuWorldgenBridge {
         }
     }
 
+    public static boolean invokeVanillaApplyAquiferChunk(
+        final int dimensionId,
+        final MemorySegment outVoxels,
+        final int originBx,
+        final int originBy,
+        final int originBz,
+        final int sectionCount,
+        final int seaLevel,
+        final int deepFluidY,
+        final int defaultFluidIsAir,
+        final long aqSeedLo,
+        final long aqSeedHi,
+        final MemorySegment outFluidEvents,
+        final int maxFluidEvents,
+        final MemorySegment outFluidEventCount,
+        final MemorySegment perlinPAdj,
+        final MemorySegment perlinOrigins
+    ) {
+        final Handles h = ensureInitialized();
+        if (h == null || h.vanillaApplyAquiferChunk() == null) {
+            return false;
+        }
+        try {
+            final int rc = (int) h.vanillaApplyAquiferChunk().invokeExact(
+                dimensionId,
+                outVoxels,
+                originBx, originBy, originBz,
+                sectionCount, seaLevel, deepFluidY, defaultFluidIsAir,
+                aqSeedLo, aqSeedHi,
+                outFluidEvents, maxFluidEvents, outFluidEventCount,
+                perlinPAdj, perlinOrigins
+            );
+            return rc == GL_WG_OK;
+        } catch (final Throwable t) {
+            warnOnce("gl_wg_vanilla_apply_aquifer_chunk failed", t);
+            return false;
+        }
+    }
+
     public static long structuralHash64(final String text) {
         try {
             final byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
@@ -839,19 +896,24 @@ public final class NativeCpuWorldgenBridge {
         return NativeLibraryFallbackCompiler.resolveBundledResourcePath("goldleaf_worldgen_vanilla", osName, osArch);
     }
 
-    private static @Nullable Path resolveLibraryPath() throws IOException {
+    private static NativeLibraryFallbackCompiler.@Nullable LoadedLibrary<SymbolLookup> loadNativeLookup() throws IOException {
         final String explicit = System.getProperty("goldleaf.worldgen.native.lib");
         if (explicit != null && !explicit.isBlank()) {
-            final Path p = Path.of(explicit);
+            final Path p = Path.of(explicit.trim());
             if (Files.isRegularFile(p)) {
-                return p;
+                return new NativeLibraryFallbackCompiler.LoadedLibrary<>(
+                    p,
+                    SymbolLookup.libraryLookup(p, Arena.global()),
+                    false
+                );
             }
         }
-        return NativeLibraryFallbackCompiler.resolveOrCompile(
+        return NativeLibraryFallbackCompiler.loadWithSourceFallback(
             "goldleaf_worldgen_vanilla",
             NativeCpuWorldgenBridge.class,
             System.getProperty("os.name", ""),
-            System.getProperty("os.arch", "")
+            System.getProperty("os.arch", ""),
+            path -> SymbolLookup.libraryLookup(path, Arena.global())
         );
     }
 

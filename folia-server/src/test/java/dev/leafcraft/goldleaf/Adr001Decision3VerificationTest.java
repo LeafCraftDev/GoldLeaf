@@ -151,14 +151,14 @@ class Adr001Decision3VerificationTest {
         }
 
         final LcaMigrationCli.Report toMca = LcaMigrationCli.run(new LcaMigrationCli.Options(
-            LcaMigrationCli.Format.LCA, LcaMigrationCli.Format.MCA, lcaWorld, mcaWorld, false, true, false
+            LcaMigrationCli.Format.LCA, LcaMigrationCli.Format.MCA, lcaWorld, mcaWorld, false, true
         ));
         assertTrue(toMca.isSuccess(), "LCA -> MCA migration must succeed: " + toMca.errors());
         assertEquals(4, toMca.chunksConverted());
         assertEquals(0, toMca.verifyMismatches());
 
         final LcaMigrationCli.Report backToLca = LcaMigrationCli.run(new LcaMigrationCli.Options(
-            LcaMigrationCli.Format.MCA, LcaMigrationCli.Format.LCA, mcaWorld, roundTripLcaWorld, false, true, false
+            LcaMigrationCli.Format.MCA, LcaMigrationCli.Format.LCA, mcaWorld, roundTripLcaWorld, false, true
         ));
         assertTrue(backToLca.isSuccess(), "MCA -> LCA migration must succeed: " + backToLca.errors());
         assertEquals(4, backToLca.chunksConverted());

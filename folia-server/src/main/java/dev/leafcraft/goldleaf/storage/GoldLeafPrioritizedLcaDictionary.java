@@ -16,7 +16,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Dynamic, declarative prioritized integer dictionary mapping observed runtime block states and
- * biomes to dense {@code 0}-based dictionary IDs for zero-allocation {@code .lca} Mode A gather
+ * biomes to dense {@code 0}-based dictionary IDs for zero-allocation {@code .lca} gather
  * writes ({@code goldleaf-ADR-030}, {@code anvil-api-ADR-007}).
  *
  * <p>Zero vanilla block or biome catalogs are hardcoded. Slot {@code 0} is seeded solely with

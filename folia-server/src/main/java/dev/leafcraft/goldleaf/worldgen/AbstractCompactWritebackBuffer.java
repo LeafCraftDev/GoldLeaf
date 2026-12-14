@@ -111,12 +111,7 @@ abstract class AbstractCompactWritebackBuffer {
 
     static boolean isDirectFlatColdBackingEnabled() {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
-        if (cfg == null || cfg.storage == null || !cfg.storage.lcaNativeSectionBacking) {
-            return false;
-        }
-        return !("mode-b".equalsIgnoreCase(cfg.storage.lcaMode)
-            || "archival".equalsIgnoreCase(cfg.storage.lcaMode)
-            || cfg.storage.lcaModeBLcd2);
+        return cfg != null && cfg.storage != null && cfg.storage.lcaNativeSectionBacking;
     }
 
     static int resolveUniformHeightmap(

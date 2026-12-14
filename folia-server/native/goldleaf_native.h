@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define GOLDLEAF_NATIVE_ABI_VERSION 1u
+#define GOLDLEAF_NATIVE_ABI_VERSION 3u
 #define GOLDLEAF_SECTION_VOXELS 4096
 
 /* Structured error codes (goldleaf-ADR-028 §3.2, S-004). */
@@ -221,16 +221,23 @@ GL_EXPORT int32_t gl_lca_unpack_delta_roaring(
 #define GL_TILE_MODE_UNIFORM              3u
 #define GL_TILE_MODE_LIVE_DELTA_ROARING   4u
 
+/* Unified 8-byte OffHeapDirtyOverlay slot layout (goldleaf-ADR-045 §3.1). */
+#define GL_DIRTY64_POS_SHIFT         48u
+#define GL_DIRTY64_FLAGS_SHIFT       44u
+#define GL_DIRTY64_LIGHT_SHIFT       36u
+#define GL_DIRTY64_COND_OPAQUE_BIT   (1ULL << 35)
+#define GL_DIRTY64_STATE_MASK        0xFFFFFFFFULL
+
 typedef struct {
     const uint8_t*  payload_ptr;      /* ActiveSlab FLAT_BITPACK or DELTA_ROARING slice (RAII pinned) */
     const uint8_t*  palette_flags;    /* 256 B LUT (FLAT_BITPACK) or GlDeltaRoaringAuxHeader* (DELTA_ROARING) */
-    const uint32_t* dirty_entries;    /* Optional off-heap dirty overrides: pos12 | (flags4 << 12) */
-    uint16_t        dirty_count;      /* 0 when clean */
+    const uint64_t* dirty_entries;    /* Optional 8-byte pooled OffHeapDirtyOverlay entries (GL_DIRTY64_*) */
+    uint16_t        dirty_slot_cap;   /* 0 when clean; active count when linear; power-of-two cap when hash */
     uint16_t        pal_len;          /* palette length (<= 256) */
     uint8_t         flat_bits;        /* 1, 2, 4, or 8 (FLAT_BITPACK); curve_id 0..3 (DELTA_ROARING) */
     uint8_t         mode;             /* GL_TILE_MODE_* */
     uint8_t         summary_mask;     /* GL_TILE_SUMMARY_* (or uniform 4-bit flag in UNIFORM mode) */
-    uint8_t         reserved;
+    uint8_t         dirty_is_linear;  /* 1 = linear [0..dirty_slot_cap); 0 = Fibonacci open-addressed hash */
 } GlLiveSectionDesc;
 
 /* Off-heap auxiliary header for GL_TILE_MODE_LIVE_DELTA_ROARING (pointed to by
@@ -517,6 +524,162 @@ GL_EXPORT int32_t gl_deflate_decompress(
     uint32_t* out_len
 );
 
+/* Single-pass direct off-heap chunk section MC 26.3 wire encoder (goldleaf-ADR-045 ZCR-05). */
+#define GL_WIRE_SEC_UNIFORM          0u
+#define GL_WIRE_SEC_FLAT_BITPACK     1u
+#define GL_WIRE_SEC_DELTA_ROARING    2u
+#define GL_WIRE_SEC_HOT_LONGS        3u  /* Off-heap staged SimpleBitStorage longs; never a Java heap pointer */
+
+#define GL_WIRE_AX_NONE              0u
+#define GL_WIRE_AX_MODE1             1u
+#define GL_WIRE_AX_MODE2             2u
+
+#define GL_WIRE_AX_FLAG_ASSUME_BOUNDARY_OPAQUE  (1u << 0)
+#define GL_WIRE_AX_FLAG_USE_BORDER_HALO_192     (1u << 1)
+
+/* Naturally aligned descending-size layout (0 implicit padding, 2 x 64 B cache lines). */
+typedef struct {
+    const uint8_t*  payload_ptr;        /* [0]   ActiveSlab slice (FLAT/DR) or off-heap staged longs (HOT_LONGS); NULL if UNIFORM */
+    const int32_t*  palette_ids;        /* [8]   Native runtime state IDs (len == pal_len); NULL if UNIFORM/GLOBAL */
+    const void*     dr_aux_ptr;         /* [16]  int16_t container_offsets[pal_len - 1] (DELTA_ROARING only) */
+    const uint64_t* dirty_entries;      /* [24]  OffHeapDirtyOverlay* (NULL if clean) */
+    const uint8_t*  biome_bytes_ptr;    /* [32]  Per-worker off-heap staged MC 26.3 biome container bytes */
+    const uint8_t*  ax_hidden_ore_mask; /* [40]  Optional Anti-Xray hidden-ore bitmask */
+    const uint8_t*  ax_opaque_mask;     /* [48]  Optional Anti-Xray opaque bitmask */
+    const int32_t*  ax_repl_ids;        /* [56]  Replacement state ID(s) for Mode 1 (len 1) or Mode 2 (len ax_repl_len) */
+    uint64_t        octree_mask64;      /* [64]  H3 64-octant occupancy mask (Anti-Xray Mode 1/2 & DELTA_ROARING) */
+    const uint64_t* ax_border_halo_ptr; /* [72]  Optional 6-face neighbor opacity halo (192 B = 24 x uint64_t; NULL if unused) */
+    uint32_t        payload_len;        /* [80]  Byte length of payload_ptr */
+    uint32_t        dirty_slot_cap;     /* [84]  Active count (linear) or power-of-2 capacity (hash) */
+    int32_t         uniform_state_id;   /* [88]  Global BlockState ID when mode == GL_WIRE_SEC_UNIFORM */
+    int32_t         ax_hidden_mask_len; /* [92]  Length of ax_hidden_ore_mask */
+    int32_t         ax_opaque_mask_len; /* [96]  Length of ax_opaque_mask */
+    int32_t         ax_repl_len;        /* [100] Length of ax_repl_ids */
+    uint32_t        global_bits;        /* [104] Global palette bits-per-entry (e.g., 15) */
+    uint32_t        ax_flags;           /* [108] GL_WIRE_AX_FLAG_* */
+    uint16_t        non_empty_count;    /* [112] Vanilla section nonEmptyBlockCount */
+    uint16_t        fluid_count;        /* [114] Vanilla section fluidCount */
+    uint16_t        pal_len;            /* [116] Palette entry count (<= 256 for indirect; 0 for global) */
+    uint16_t        biome_len;          /* [118] Byte length of biome_bytes_ptr */
+    uint8_t         mode;               /* [120] GL_WIRE_SEC_* */
+    uint8_t         bits_or_curve;      /* [121] FLAT/HOT: bits-per-entry (1..12,globalBits); DR: curve_id (0..3) */
+    uint8_t         dirty_is_linear;    /* [122] 1 = linear scan [0..dirty_slot_cap), 0 = hash scan [0..dirty_slot_cap) */
+    uint8_t         antixray_mode;      /* [123] GL_WIRE_AX_* */
+    uint8_t         reserved[4];        /* [124] Explicit zero padding to 128 B */
+} GlWireSectionDesc;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(UINTPTR_MAX) && UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(GlWireSectionDesc) == 128, "GlWireSectionDesc must be 128 bytes on 64-bit targets (goldleaf-ADR-028)");
+#endif
+
+/* Bound as a STANDARD (non-critical) FFM downcall in GoldLeafNativeBridge to prevent JVM GC safepoint stalls. */
+GL_EXPORT int32_t gl_lca_encode_chunk_sections_direct(
+    const GlWireSectionDesc* sections,
+    int32_t                  section_count,
+    uint8_t*                 out_buf,
+    uint32_t                 out_cap,
+    uint32_t*                out_written
+);
+
+/* Unified io_uring-style off-heap SQ/CQ Native Compute Ring ABI (goldleaf-ADR-049 TICKLESS-05..07). */
+#define GL_OP_NOP                     0x00u
+#define GL_OP_MOB_STEP                0x01u
+#define GL_OP_KINEMATIC_STEP          0x02u
+#define GL_OP_VOXEL_ASTAR             0x03u
+#define GL_OP_TRACKER_DELTA           0x04u
+#define GL_OP_K4_INT8_INFER           0x05u
+
+#define GL_SQE_FLAG_NONE              0x0000u
+#define GL_SQE_FLAG_SLAB_K1K2K3       (1u << 0)  /* GL_OP_KINEMATIC_STEP: dispatch gl_entity_slab_eval_k1k2k3_range */
+#define GL_SQE_FLAG_SLAB_BUILD_CELLS  (1u << 1)  /* GL_OP_KINEMATIC_STEP: dispatch gl_entity_slab_build_cells */
+#define GL_SQE_FLAG_SINGLE_GRID_ASTAR (1u << 2)  /* GL_OP_VOXEL_ASTAR: dispatch single-query gl_voxel_astar_walk */
+
+#define GL_RING_FLAG_NONE             0x00000000u
+#define GL_RING_FLAG_SINGLE_PRODUCER  (1u << 0)  /* Strictly thread-confined producer (F-001, DSN-1) */
+#define GL_RING_FLAG_STOP_ON_ERROR    (1u << 1)  /* Abort remaining SQEs in batch on first negative status */
+
+/* 64-byte cache-line-aligned Submission Queue Entry (TICKLESS-05). */
+typedef struct {
+    uint16_t opcode;          /* [0]  GL_OP_* */
+    uint16_t flags;           /* [2]  GL_SQE_FLAG_* */
+    uint32_t item_count;      /* [4]  Logical item count for telemetry / batch ops */
+    uint64_t user_data;       /* [8]  Caller correlation tag echoed in GlComputeCqe */
+    uint64_t input_ptr;       /* [16] Off-heap input buffer pointer */
+    uint64_t output_ptr;      /* [24] Off-heap output buffer pointer */
+    uint64_t aux_ptr;         /* [32] Auxiliary buffer / GlSlabEvalAux48* / players* / out_xyz* */
+    uint64_t desc_table_ptr;  /* [40] GlSparseVoxelGrid* / GlVoxelGridView* / GlK4ModelDesc80* */
+    uint64_t param0;          /* [48] Packed opcode-specific parameters */
+    uint64_t param1;          /* [56] Packed opcode-specific parameters */
+} GlComputeSqe;
+
+/* 16-byte Completion Queue Entry (TICKLESS-05). */
+typedef struct {
+    uint64_t user_data;       /* [0]  Echoed from GlComputeSqe.user_data */
+    int32_t  status;          /* [8]  GL_OK (0), opcode status (>0), or negative GL_ERR_* */
+    uint32_t result_count;    /* [12] Processed item count or path length */
+} GlComputeCqe;
+
+/* 64-byte cache-line-aligned Ring Control Header (TICKLESS-05, DSN-1). */
+typedef struct {
+    uint64_t sq_entries_ptr;  /* [0]  GlComputeSqe* (capacity = sq_mask + 1) */
+    uint64_t cq_entries_ptr;  /* [8]  GlComputeCqe* (capacity = cq_mask + 1) */
+    uint32_t sq_mask;         /* [16] Power-of-two SQ capacity - 1 */
+    uint32_t cq_mask;         /* [20] Power-of-two CQ capacity - 1 */
+    uint32_t sq_head;         /* [24] Native consumer cursor (monotonic uint32_t, release/acquire) */
+    uint32_t sq_tail;         /* [28] Java producer cursor (monotonic uint32_t, release/acquire) */
+    uint32_t cq_head;         /* [32] Java consumer cursor (monotonic uint32_t, release/acquire) */
+    uint32_t cq_tail;         /* [36] Native producer cursor (monotonic uint32_t, release/acquire) */
+    uint32_t abi_version;     /* [40] Must equal GOLDLEAF_NATIVE_ABI_VERSION (3u) */
+    uint32_t flags;           /* [44] GL_RING_FLAG_* */
+    uint64_t submitted_total; /* [48] Cumulative SQEs executed */
+    uint64_t failed_total;    /* [56] Cumulative SQEs returning status < 0 */
+} GlComputeRing;
+
+/* 48-byte auxiliary descriptor for GL_OP_KINEMATIC_STEP slab K1/K2/K3/K5 & build_cells modes. */
+typedef struct {
+    uint64_t ext_cell_head_ptr;   /* [0]  int32_t* (nullable for single-slice eval) */
+    uint64_t ext_cell_next_ptr;   /* [8]  int32_t* (nullable for single-slice eval) */
+    uint64_t out_bucket_mask_ptr; /* [16] int32_t* (used by GL_SQE_FLAG_SLAB_BUILD_CELLS) */
+    int32_t  cap;                 /* [24] Slab entity capacity */
+    int32_t  n_entities;          /* [28] Active entity count */
+    int32_t  n_players;           /* [32] Active player count */
+    int32_t  n_archetypes;        /* [36] Behavior archetype count */
+    int32_t  mode_flags;          /* [40] Packed EntityComputeSlab mode flags */
+    uint32_t ext_bucket_mask;     /* [44] External cell hash bucket mask */
+} GlSlabEvalAux48;
+
+/* 80-byte persistent off-heap model descriptor for GL_OP_K4_INT8_INFER. */
+typedef struct {
+    uint64_t w1_ptr;              /* [0]  const int8_t* */
+    uint64_t b1_ptr;              /* [8]  const int32_t* */
+    uint64_t w2_ptr;              /* [16] const int8_t* */
+    uint64_t b2_ptr;              /* [24] const int32_t* */
+    uint64_t w3_ptr;              /* [32] const int8_t* */
+    uint64_t b3_ptr;              /* [40] const int32_t* */
+    int32_t  d_in;                /* [48] Input feature width */
+    int32_t  h1;                  /* [52] Hidden layer 1 width */
+    int32_t  h2;                  /* [56] Hidden layer 2 width */
+    int32_t  d_out;               /* [60] Output logit count */
+    int32_t  m1;                  /* [64] Layer 1 requantization multiplier */
+    int32_t  sh1;                 /* [68] Layer 1 requantization shift */
+    int32_t  m2;                  /* [72] Layer 2 requantization multiplier */
+    int32_t  sh2;                 /* [76] Layer 2 requantization shift */
+} GlK4ModelDesc80;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(GlComputeSqe) == 64, "GlComputeSqe must be 64 bytes (goldleaf-ADR-049 TICKLESS-05)");
+_Static_assert(sizeof(GlComputeCqe) == 16, "GlComputeCqe must be 16 bytes (goldleaf-ADR-049 TICKLESS-05)");
+_Static_assert(sizeof(GlComputeRing) == 64, "GlComputeRing must be 64 bytes (goldleaf-ADR-049 TICKLESS-05)");
+_Static_assert(sizeof(GlSlabEvalAux48) == 48, "GlSlabEvalAux48 must be 48 bytes (goldleaf-ADR-049 TICKLESS-05)");
+_Static_assert(sizeof(GlK4ModelDesc80) == 80, "GlK4ModelDesc80 must be 80 bytes (goldleaf-ADR-049 TICKLESS-05)");
+#endif
+
+/* Single non-critical FFM doorbell submitting [ring->sq_head, sq_tail) (goldleaf-ADR-049 TICKLESS-05). */
+GL_EXPORT int32_t gl_compute_ring_submit(
+    GlComputeRing* ring,
+    uint32_t       sq_tail
+);
+
 /* Internal scalar / AVX2 implementations wired by goldleaf_native_core.c. */
 int32_t gl_antixray_octree_mask64_scalar(const int32_t* block_ids, int32_t len, int32_t air_id, uint64_t* out_mask);
 int32_t gl_antixray_obfuscate_mode1_scalar(
@@ -562,6 +725,10 @@ int32_t gl_entity_k4_mlp_eval_batch_avx2(
     int32_t* out_logits, int32_t* out_packed,
     int32_t n, int32_t d_in, int32_t h1, int32_t h2, int32_t d_out,
     int32_t m1, int32_t sh1, int32_t m2, int32_t sh2);
+void gl_wire_bswap_clamp_flat4_avx2(const uint8_t* src2048, uint8_t* dst2048, int32_t pal_len);
+void gl_wire_bswap_clamp_flat8_avx2(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len);
+void gl_wire_spread_flat1to4_avx2(const uint8_t* src512, uint8_t* dst2048);
+void gl_wire_spread_flat2to4_avx2(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len);
 
 int32_t gl_antixray_octree_mask64_avx512(const int32_t* block_ids, int32_t len, int32_t air_id, uint64_t* out_mask);
 int32_t gl_antixray_obfuscate_mode1_avx512(
@@ -597,6 +764,10 @@ int32_t gl_entity_k4_mlp_eval_batch_avx512(
     int32_t m1, int32_t sh1, int32_t m2, int32_t sh2, int32_t use_vnni);
 int32_t gl_entity_tracker_eval_batch_avx512(
     const uint8_t* in_records64, uint8_t* out_flags, int32_t count);
+void gl_wire_bswap_clamp_flat4_avx512(const uint8_t* src2048, uint8_t* dst2048, int32_t pal_len);
+void gl_wire_bswap_clamp_flat8_avx512(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len);
+void gl_wire_spread_flat1to4_avx512(const uint8_t* src512, uint8_t* dst2048);
+void gl_wire_spread_flat2to4_avx512(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len);
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -630,6 +801,10 @@ int32_t gl_entity_k4_mlp_eval_batch_neon(
     int32_t m1, int32_t sh1, int32_t m2, int32_t sh2, int32_t use_dotprod);
 int32_t gl_entity_tracker_eval_batch_neon(
     const uint8_t* in_records64, uint8_t* out_flags, int32_t count);
+void gl_wire_bswap_clamp_flat4_neon(const uint8_t* src2048, uint8_t* dst2048, int32_t pal_len);
+void gl_wire_bswap_clamp_flat8_neon(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len);
+void gl_wire_spread_flat1to4_neon(const uint8_t* src512, uint8_t* dst2048);
+void gl_wire_spread_flat2to4_neon(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len);
 #endif
 
 #ifdef __cplusplus

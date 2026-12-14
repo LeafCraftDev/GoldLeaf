@@ -145,16 +145,12 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         Objects.requireNonNull(folder, "folder");
         Objects.requireNonNull(storageConfig, "storageConfig");
         final int storageKind = LcaRegionFileStorage.inferStorageKindFromPath(folder);
-        final boolean useLcd2 = "mode-b".equalsIgnoreCase(storageConfig.lcaMode)
-            || "archival".equalsIgnoreCase(storageConfig.lcaMode)
-            || storageConfig.lcaModeBLcd2;
         final LcaRegionFileStorage lca = new LcaRegionFileStorage(
             folder,
             storageKind,
             DEFAULT_MIN_SECTION_Y,
             DEFAULT_SECTION_COUNT,
             DEFAULT_DATA_VERSION,
-            useLcd2,
             storageConfig.autoMigrateMca,
             storageConfig.backupMigratedMca,
             Math.max(1, storageConfig.maxOpenRegions),
@@ -346,9 +342,20 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
      * ({@code S-005}).
      */
     public record VisualStreamReadPayload(
-        LcaRegionReader.DirectOffHeapChunkView view,
-        LcaDecodedChunkMeta meta
+        LcaRegionReader.@Nullable DirectOffHeapChunkView view,
+        LcaDecodedChunkMeta meta,
+        VramChunkTierCache.@Nullable VramCachedChunk vramChunk
     ) {
+        public VisualStreamReadPayload(
+            final LcaRegionReader.DirectOffHeapChunkView view,
+            final LcaDecodedChunkMeta meta
+        ) {
+            this(view, meta, null);
+        }
+
+        public static VisualStreamReadPayload fromVram(final VramChunkTierCache.VramCachedChunk vramChunk) {
+            return new VisualStreamReadPayload(null, vramChunk.meta(), vramChunk);
+        }
     }
 
     public @Nullable VisualStreamReadPayload readDirectOffHeapForVisualStream(
@@ -357,6 +364,11 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     ) throws IOException {
         if (this.closed.get() || !this.isRegionVoxelStorage) {
             return null;
+        }
+        final VramChunkTierCache vram = VramChunkTierCache.global();
+        final VramChunkTierCache.VramCachedChunk vramHit = vram.tryRead(this.worldId, chunkX, chunkZ);
+        if (vramHit != null) {
+            return VisualStreamReadPayload.fromVram(vramHit);
         }
         final LcaRegionReader.DirectOffHeapChunkView raw = this.storage.readDirectOffHeapChunkView(
             chunkX,
@@ -370,7 +382,11 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         if (bound == null || bound.directMeta() == null) {
             return null;
         }
-        return new VisualStreamReadPayload(bound, bound.directMeta());
+        final LcaDecodedChunkMeta meta = bound.directMeta();
+        if (isFullChunkStatus(meta.statusName()) && vram.isActive()) {
+            vram.putCleanFrame(this.worldId, chunkX, chunkZ, bound.materializeSnapshot(), meta);
+        }
+        return new VisualStreamReadPayload(bound, meta);
     }
 
     @Override
@@ -428,9 +444,13 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                 MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
                 null,
                 ignoredRegionFile -> {
+                    final VramChunkTierCache vram = VramChunkTierCache.global();
+                    final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+                    boolean ssdTouched = false;
                     try {
                         syncPrioritizedDictionaryIfNeeded();
-                        this.storage.writeFreshChunkDirectOffHeapModeA(
+                        ssdTouched = true;
+                        this.storage.writeFreshChunkDirectOffHeap(
                             chunkX,
                             chunkZ,
                             freshPayload.dataVersion(),
@@ -438,8 +458,8 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                             freshPayload.inhabitedTime(),
                             freshPayload.statusName(),
                             freshPayload.blockPalettes(),
-                            freshPayload.offHeapModeA(),
-                            freshPayload.preEncodedModeA(),
+                            freshPayload.offHeapLca(),
+                            freshPayload.preEncodedLca(),
                             freshPayload.preEncodedFlatBytes(),
                             freshPayload.preEncodedFlatBits(),
                             freshPayload.preResolvedDictIds(),
@@ -461,7 +481,9 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                         } else {
                             installColdFrameIfResidencyActive(chunkX, chunkZ);
                         }
+                        commitVramAfterSsdWrite(vram, writeToken, chunkX, chunkZ, isFullStatus);
                     } catch (final Throwable t) {
+                        vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
                         freshPayload.releaseResources();
                         throw t;
                     }
@@ -481,14 +503,24 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.WRITE,
             null,
             ignoredRegionFile -> {
-                this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
-                notifyDirtyRegionForColdSync(chunkX, chunkZ);
-                if (!isFullStatus || !shouldPopulateResidencyOnIo()) {
-                    // Never pin incomplete ProtoChunk frames into residency, and skip post-write disk
-                    // read-back when native cold backing is active with zero connected LCA_NET_V1 clients.
-                    LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
-                } else {
-                    installColdFrameIfResidencyActive(chunkX, chunkZ);
+                final VramChunkTierCache vram = VramChunkTierCache.global();
+                final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+                boolean ssdTouched = false;
+                try {
+                    ssdTouched = true;
+                    this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
+                    notifyDirtyRegionForColdSync(chunkX, chunkZ);
+                    if (!isFullStatus || !shouldPopulateResidencyOnIo()) {
+                        // Never pin incomplete ProtoChunk frames into residency, and skip post-write disk
+                        // read-back when native cold backing is active with zero connected LCA_NET_V1 clients.
+                        LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                    } else {
+                        installColdFrameIfResidencyActive(chunkX, chunkZ);
+                    }
+                    commitVramAfterSsdWrite(vram, writeToken, chunkX, chunkZ, isFullStatus);
+                } catch (final Throwable t) {
+                    vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
+                    throw t;
                 }
             }
         );
@@ -501,11 +533,51 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final MoonriseRegionFileIO.RegionDataController.WriteData writeData
     ) throws IOException {
         if (writeData.result() == MoonriseRegionFileIO.RegionDataController.WriteData.WriteResult.DELETE) {
-            this.storage.removeChunk(chunkX, chunkZ);
-            LcaResidencyManager.global().evictResidencyCacheOnly(worldId(), chunkX, chunkZ);
+            final VramChunkTierCache vram = VramChunkTierCache.global();
+            final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+            boolean ssdTouched = false;
+            try {
+                ssdTouched = true;
+                this.storage.removeChunk(chunkX, chunkZ);
+                LcaResidencyManager.global().evictResidencyCacheOnly(worldId(), chunkX, chunkZ);
+                vram.commitWrite(writeToken, this.worldId, chunkX, chunkZ, null, null);
+            } catch (final Throwable t) {
+                vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
+                throw t;
+            }
             return;
         }
         writeData.write().run(null);
+    }
+
+    private void commitVramAfterSsdWrite(
+        final VramChunkTierCache vram,
+        final long writeToken,
+        final int chunkX,
+        final int chunkZ,
+        final boolean isFullStatus
+    ) {
+        if (!isFullStatus || !this.isRegionVoxelStorage || !vram.isActive()) {
+            vram.commitWrite(writeToken, this.worldId, chunkX, chunkZ, null, null);
+            return;
+        }
+        try {
+            final LcaRegionReader.RawChunkFrameWithDirectMeta paired = this.storage.readRawChunkFrameWithDirectMeta(
+                chunkX,
+                chunkZ,
+                LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+            );
+            if (paired != null && paired.frame() != null && paired.directMeta() != null) {
+                vram.commitWrite(writeToken, this.worldId, chunkX, chunkZ, paired.frame(), paired.directMeta());
+                return;
+            }
+        } catch (final IOException ex) {
+            LOGGER.warn(
+                "[GoldLeaf-VRAM S-004] Post-SSD read-back for VRAM populate failed for {} ({}, {}); evicting VRAM entry",
+                this.worldId, chunkX, chunkZ, ex
+            );
+        }
+        vram.commitWrite(writeToken, this.worldId, chunkX, chunkZ, null, null);
     }
 
     @Override
@@ -515,6 +587,18 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     ) throws IOException {
         hydrateFromColdStoreIfMissing(chunkX, chunkZ);
         if (isNativeColdBackingReadEligible()) {
+            if (this.isRegionVoxelStorage) {
+                final VramChunkTierCache.VramCachedChunk vramHit =
+                    VramChunkTierCache.global().tryRead(this.worldId, chunkX, chunkZ);
+                if (vramHit != null && isFrameDirectDeserializeReady(vramHit.frame())) {
+                    return new MoonriseRegionFileIO.RegionDataController.ReadData(
+                        MoonriseRegionFileIO.RegionDataController.ReadData.ReadResult.HAS_DATA,
+                        new VramHitReadStream(vramHit),
+                        null,
+                        0
+                    );
+                }
+            }
             final LcaRegionReader.DirectOffHeapChunkView directOffHeapView =
                 this.storage.readDirectOffHeapChunkView(
                     chunkX,
@@ -575,6 +659,17 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         if (readData.input() == null) {
             return null;
         }
+        if (readData.input() instanceof VramHitReadStream vramStream) {
+            final VramChunkTierCache.VramCachedChunk cached = vramStream.cached;
+            if (shouldPopulateResidencyOnIo()) {
+                if (isFullChunkStatus(cached.meta().statusName())) {
+                    LcaResidencyManager.global().installBaseFrame(this.worldId, chunkX, chunkZ, cached.frame());
+                } else {
+                    LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                }
+            }
+            return buildDirectLoadCompoundTag(chunkX, chunkZ, cached.frame(), cached.meta());
+        }
         if (readData.input() instanceof DirectOffHeapViewReadStream offHeapStream) {
             LcaRegionReader.DirectOffHeapChunkView decodedView = null;
             final long bindStart = System.nanoTime();
@@ -595,12 +690,20 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                 final LcaDecodedChunkMeta directMeta = decodedView.directMeta();
                 if (shouldPopulateResidencyOnIo()) {
                     if (isFullChunkStatus(directMeta.statusName())) {
-                        LcaResidencyManager.global().installBaseFrame(
-                            this.worldId, chunkX, chunkZ, decodedView.materializeSnapshot()
-                        );
+                        final RawChunkFrameSnapshot snap = decodedView.materializeSnapshot();
+                        LcaResidencyManager.global().installBaseFrame(this.worldId, chunkX, chunkZ, snap);
+                        if (this.isRegionVoxelStorage && VramChunkTierCache.global().isActive()) {
+                            VramChunkTierCache.global().putCleanFrame(this.worldId, chunkX, chunkZ, snap, directMeta);
+                        }
                     } else {
                         LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
                     }
+                } else if (this.isRegionVoxelStorage
+                    && isFullChunkStatus(directMeta.statusName())
+                    && VramChunkTierCache.global().isActive()) {
+                    VramChunkTierCache.global().putCleanFrame(
+                        this.worldId, chunkX, chunkZ, decodedView.materializeSnapshot(), directMeta
+                    );
                 }
                 return buildDirectOffHeapLoadCompoundTag(chunkX, chunkZ, decodedView, directMeta);
             }
@@ -841,6 +944,16 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         }
     }
 
+    private static final class VramHitReadStream extends DataInputStream {
+        private static final InputStream EMPTY = InputStream.nullInputStream();
+        final VramChunkTierCache.VramCachedChunk cached;
+
+        VramHitReadStream(final VramChunkTierCache.VramCachedChunk cached) {
+            super(EMPTY);
+            this.cached = cached;
+        }
+    }
+
     record DirectOffHeapLcaLoadPayload(
         LcaRegionReader.DirectOffHeapChunkView view,
         LcaDecodedChunkMeta directMeta,
@@ -912,8 +1025,18 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             return;
         }
         if (compound == null) {
-            this.storage.removeChunk(chunkX, chunkZ);
-            LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+            final VramChunkTierCache vram = VramChunkTierCache.global();
+            final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+            boolean ssdTouched = false;
+            try {
+                ssdTouched = true;
+                this.storage.removeChunk(chunkX, chunkZ);
+                LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
+                vram.commitWrite(writeToken, this.worldId, chunkX, chunkZ, null, null);
+            } catch (final Throwable t) {
+                vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
+                throw t;
+            }
             return;
         }
         if (compound.getBooleanOr(LcaRegionFileStorage.DIRECT_COW_COMMITTED_TAG, false)) {
@@ -922,9 +1045,14 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         }
         final Object directAttachment = compound.paper$getDirectLoadAttachment();
         if (directAttachment instanceof LcaDirectSectionSerializer.DirectFreshLcaWritePayload freshPayload) {
+            final VramChunkTierCache vram = VramChunkTierCache.global();
+            final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+            final boolean isFullStatus = isFullChunkStatus(freshPayload.statusName());
+            boolean ssdTouched = false;
             try {
                 syncPrioritizedDictionaryIfNeeded();
-                this.storage.writeFreshChunkDirectOffHeapModeA(
+                ssdTouched = true;
+                this.storage.writeFreshChunkDirectOffHeap(
                     chunkX,
                     chunkZ,
                     freshPayload.dataVersion(),
@@ -932,8 +1060,8 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                     freshPayload.inhabitedTime(),
                     freshPayload.statusName(),
                     freshPayload.blockPalettes(),
-                    freshPayload.offHeapModeA(),
-                    freshPayload.preEncodedModeA(),
+                    freshPayload.offHeapLca(),
+                    freshPayload.preEncodedLca(),
                     freshPayload.preEncodedFlatBytes(),
                     freshPayload.preEncodedFlatBits(),
                     freshPayload.preResolvedDictIds(),
@@ -950,13 +1078,15 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                 );
                 this.directCoWWriteBypasses.incrementAndGet();
                 notifyDirtyRegionForColdSync(chunkX, chunkZ);
-                if (!isFullChunkStatus(freshPayload.statusName()) || !shouldPopulateResidencyOnIo()) {
+                if (!isFullStatus || !shouldPopulateResidencyOnIo()) {
                     LcaResidencyManager.global().evictResidencyCacheOnly(this.worldId, chunkX, chunkZ);
                 } else {
                     installColdFrameIfResidencyActive(chunkX, chunkZ);
                 }
+                commitVramAfterSsdWrite(vram, writeToken, chunkX, chunkZ, isFullStatus);
                 trackWrittenRegionForPageCacheEviction(chunkX, chunkZ);
             } catch (final Throwable t) {
+                vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
                 freshPayload.releaseResources();
                 throw t;
             }
@@ -967,10 +1097,21 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             NbtIo.write(compound, dataOut);
         }
         final byte[] nbtBytes = rawOut.toByteArray();
-        this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
-        notifyDirtyRegionForColdSync(chunkX, chunkZ);
-        installOrEvictColdFrameForStatus(chunkX, chunkZ, compound);
-        trackWrittenRegionForPageCacheEviction(chunkX, chunkZ);
+        final boolean isFullStatus = isFullChunkStatus(compound.getStringOr("Status", ""));
+        final VramChunkTierCache vram = VramChunkTierCache.global();
+        final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+        boolean ssdTouched = false;
+        try {
+            ssdTouched = true;
+            this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
+            notifyDirtyRegionForColdSync(chunkX, chunkZ);
+            installOrEvictColdFrameForStatus(chunkX, chunkZ, compound);
+            commitVramAfterSsdWrite(vram, writeToken, chunkX, chunkZ, isFullStatus);
+            trackWrittenRegionForPageCacheEviction(chunkX, chunkZ);
+        } catch (final Throwable t) {
+            vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
+            throw t;
+        }
     }
 
     private void trackWrittenRegionForPageCacheEviction(final int chunkX, final int chunkZ) {
@@ -1080,18 +1221,30 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             this.fencedRemoteWritesSkipped.increment();
             return null;
         }
-        final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
-            chunkX,
-            chunkZ,
-            coldChunkFrame,
-            dirtySectionMask,
-            dirtySectionVoxels,
-            updatedResidualNbtOrNull
-        );
-        if (result != null) {
-            notifyDirtyRegionForColdSync(chunkX, chunkZ);
+        final VramChunkTierCache vram = VramChunkTierCache.global();
+        final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+        boolean ssdTouched = false;
+        try {
+            ssdTouched = true;
+            final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
+                chunkX,
+                chunkZ,
+                coldChunkFrame,
+                dirtySectionMask,
+                dirtySectionVoxels,
+                updatedResidualNbtOrNull
+            );
+            if (result != null) {
+                notifyDirtyRegionForColdSync(chunkX, chunkZ);
+                commitVramAfterSsdWrite(vram, writeToken, chunkX, chunkZ, true);
+            } else {
+                vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, true);
+            }
+            return result;
+        } catch (final Throwable t) {
+            vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
+            throw t;
         }
-        return result;
     }
 
     public byte @Nullable [] commitAndGetSplicedChunkFrameCoW(
@@ -1108,20 +1261,32 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             this.fencedRemoteWritesSkipped.increment();
             return null;
         }
-        final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
-            chunkX,
-            chunkZ,
-            coldChunkFrame,
-            dirtySectionMask,
-            dirtySectionVoxels,
-            updatedSectionSkyLight,
-            updatedSectionBlockLight,
-            updatedResidualNbtOrNull
-        );
-        if (result != null) {
-            notifyDirtyRegionForColdSync(chunkX, chunkZ);
+        final VramChunkTierCache vram = VramChunkTierCache.global();
+        final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+        boolean ssdTouched = false;
+        try {
+            ssdTouched = true;
+            final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
+                chunkX,
+                chunkZ,
+                coldChunkFrame,
+                dirtySectionMask,
+                dirtySectionVoxels,
+                updatedSectionSkyLight,
+                updatedSectionBlockLight,
+                updatedResidualNbtOrNull
+            );
+            if (result != null) {
+                notifyDirtyRegionForColdSync(chunkX, chunkZ);
+                commitVramAfterSsdWrite(vram, writeToken, chunkX, chunkZ, true);
+            } else {
+                vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, true);
+            }
+            return result;
+        } catch (final Throwable t) {
+            vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
+            throw t;
         }
-        return result;
     }
 
     /**
@@ -1157,8 +1322,18 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         if (rawNbtBytes.length == 0 || this.closed.get()) {
             return;
         }
-        this.storage.writeChunkNbtBytes(chunkX, chunkZ, rawNbtBytes, 0, rawNbtBytes.length);
-        this.overlapDeltasApplied.increment();
+        final VramChunkTierCache vram = VramChunkTierCache.global();
+        final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
+        boolean ssdTouched = false;
+        try {
+            ssdTouched = true;
+            this.storage.writeChunkNbtBytes(chunkX, chunkZ, rawNbtBytes, 0, rawNbtBytes.length);
+            this.overlapDeltasApplied.increment();
+            vram.commitWrite(writeToken, this.worldId, chunkX, chunkZ, null, null);
+        } catch (final Throwable t) {
+            vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
+            throw t;
+        }
     }
 
     /**
@@ -1220,6 +1395,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         this.subscribedRemoteRegions.clear();
         if (this.isRegionVoxelStorage) {
             LcaResidencyManager.global().unregisterStorageProvider(this.worldId, this);
+            VramChunkTierCache.global().invalidateWorld(this.worldId);
         }
         this.storage.close();
     }

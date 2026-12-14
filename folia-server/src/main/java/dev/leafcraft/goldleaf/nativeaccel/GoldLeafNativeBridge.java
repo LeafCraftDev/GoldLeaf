@@ -31,7 +31,7 @@ import org.slf4j.Logger;
  */
 public final class GoldLeafNativeBridge {
 
-    public static final int EXPECTED_ABI_VERSION = 1;
+    public static final int EXPECTED_ABI_VERSION = 3;
     public static final int GL_OK = 0;
     public static final int GL_ERR_NULL = -1;
     public static final int GL_ERR_INVALID_ARG = -2;
@@ -57,6 +57,43 @@ public final class GoldLeafNativeBridge {
     public static final int GL_INT8_CAP_XDNA_XRT = 1 << 6;
     public static final int GL_INT8_CAP_INTEL_NPU = 1 << 7;
     public static final int GL_INT8_CAP_COREML = 1 << 8;
+
+    /* Single-pass direct off-heap MC 26.3 wire encoder constants (goldleaf-ADR-045 ZCR-05). */
+    public static final int GL_WIRE_SEC_UNIFORM = 0;
+    public static final int GL_WIRE_SEC_FLAT_BITPACK = 1;
+    public static final int GL_WIRE_SEC_DELTA_ROARING = 2;
+    public static final int GL_WIRE_SEC_HOT_LONGS = 3;
+
+    public static final int GL_WIRE_AX_NONE = 0;
+    public static final int GL_WIRE_AX_MODE1 = 1;
+    public static final int GL_WIRE_AX_MODE2 = 2;
+
+    public static final int GL_WIRE_AX_FLAG_ASSUME_BOUNDARY_OPAQUE = 1 << 0;
+    public static final int GL_WIRE_AX_FLAG_USE_BORDER_HALO_192 = 1 << 1;
+    public static final int GL_WIRE_DESC_BYTES = 128;
+
+    /* Unified io_uring-style off-heap SQ/CQ Native Compute Ring constants (goldleaf-ADR-049 TICKLESS-05..07). */
+    public static final int GL_OP_NOP = 0x00;
+    public static final int GL_OP_MOB_STEP = 0x01;
+    public static final int GL_OP_KINEMATIC_STEP = 0x02;
+    public static final int GL_OP_VOXEL_ASTAR = 0x03;
+    public static final int GL_OP_TRACKER_DELTA = 0x04;
+    public static final int GL_OP_K4_INT8_INFER = 0x05;
+
+    public static final int GL_SQE_FLAG_NONE = 0;
+    public static final int GL_SQE_FLAG_SLAB_K1K2K3 = 1 << 0;
+    public static final int GL_SQE_FLAG_SLAB_BUILD_CELLS = 1 << 1;
+    public static final int GL_SQE_FLAG_SINGLE_GRID_ASTAR = 1 << 2;
+
+    public static final int GL_RING_FLAG_NONE = 0;
+    public static final int GL_RING_FLAG_SINGLE_PRODUCER = 1 << 0;
+    public static final int GL_RING_FLAG_STOP_ON_ERROR = 1 << 1;
+
+    public static final int GL_COMPUTE_SQE_BYTES = 64;
+    public static final int GL_COMPUTE_CQE_BYTES = 16;
+    public static final int GL_COMPUTE_RING_BYTES = 64;
+    public static final int GL_SLAB_EVAL_AUX_BYTES = 48;
+    public static final int GL_K4_MODEL_DESC_BYTES = 80;
 
     public static String isaDisplayName(final int isa) {
         return switch (isa) {
@@ -111,7 +148,9 @@ public final class GoldLeafNativeBridge {
         MethodHandle deflateCompressBound,
         MethodHandle deflateCompress,
         MethodHandle deflateDecompress,
-        MethodHandle int8AccelProbe
+        MethodHandle int8AccelProbe,
+        MethodHandle lcaEncodeChunkSectionsDirect,
+        MethodHandle computeRingSubmit
     ) {
     }
 
@@ -121,11 +160,16 @@ public final class GoldLeafNativeBridge {
         private MemorySegment dstSeg;
         private MemorySegment outLenSeg;
 
-        void ensureCapacity(final int srcCap, final int dstCap) {
+        MemorySegment ensureOutLen() {
             if (this.arena == null) {
                 this.arena = Arena.ofAuto();
                 this.outLenSeg = this.arena.allocate(ValueLayout.JAVA_INT);
             }
+            return this.outLenSeg;
+        }
+
+        void ensureCapacity(final int srcCap, final int dstCap) {
+            this.ensureOutLen();
             if (this.srcSeg == null || this.srcSeg.byteSize() < srcCap) {
                 final int alloc = Math.max(4096, Integer.highestOneBit(Math.max(1, srcCap - 1)) << 1);
                 this.srcSeg = this.arena.allocate(alloc);
@@ -1161,6 +1205,189 @@ public final class GoldLeafNativeBridge {
         }
     }
 
+    /**
+     * Zero-copy direct-to-direct RFC 1950 zlib compression over off-heap native
+     * {@link MemorySegment}s via {@code libdeflate} ({@code goldleaf-ADR-045} ZCR-06).
+     *
+     * @return non-negative compressed byte length on success, or negative {@code GL_ERR_*} code
+     */
+    public static int deflateCompressDirect(
+        final MemorySegment src,
+        final int srcLen,
+        final MemorySegment dst,
+        final int dstCap,
+        final int level
+    ) {
+        if (dst == null || (srcLen > 0 && src == null)) {
+            return GL_ERR_NULL;
+        }
+        if (srcLen < 0 || dstCap < 0 || level < 0 || level > 12) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if ((srcLen > 0 && !src.isNative()) || !dst.isNative()) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if ((src != null && srcLen > src.byteSize()) || dstCap > dst.byteSize()) {
+            return GL_ERR_BOUNDS;
+        }
+        if (dstCap == 0) {
+            return GL_ERR_OUTPUT_TOO_SMALL;
+        }
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || h.deflateCompress() == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            final MemorySegment outLenSeg = DEFLATE_SCRATCH.get().ensureOutLen();
+            final MemorySegment inSeg = srcLen == 0 ? MemorySegment.NULL : src;
+            final int rc = (int) h.deflateCompress().invokeExact(
+                inSeg, srcLen, dst, dstCap, level, outLenSeg
+            );
+            if (rc != GL_OK) {
+                return rc;
+            }
+            final int outLen = outLenSeg.get(ValueLayout.JAVA_INT, 0L);
+            return (outLen >= 0 && outLen <= dstCap) ? outLen : GL_ERR_BOUNDS;
+        } catch (final Throwable t) {
+            warnOnce("gl_deflate_compress direct FFM invocation failed; falling back to JDK Deflater", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Zero-copy direct-to-direct RFC 1950 zlib decompression over off-heap native
+     * {@link MemorySegment}s via {@code libdeflate} ({@code goldleaf-ADR-045} ZCR-06).
+     *
+     * @return non-negative decompressed byte length on success, or negative {@code GL_ERR_*} code
+     */
+    public static int deflateDecompressDirect(
+        final MemorySegment src,
+        final int srcLen,
+        final MemorySegment dst,
+        final int dstCap
+    ) {
+        if (src == null || (dstCap > 0 && dst == null)) {
+            return GL_ERR_NULL;
+        }
+        if (srcLen < 0 || dstCap < 0) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (!src.isNative() || (dstCap > 0 && !dst.isNative())) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (srcLen > src.byteSize() || (dst != null && dstCap > dst.byteSize())) {
+            return GL_ERR_BOUNDS;
+        }
+        if (srcLen == 0) {
+            return GL_ERR_CORRUPT;
+        }
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || h.deflateDecompress() == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            final MemorySegment outLenSeg = DEFLATE_SCRATCH.get().ensureOutLen();
+            final MemorySegment outSeg = dstCap == 0 ? MemorySegment.NULL : dst;
+            final int rc = (int) h.deflateDecompress().invokeExact(
+                src, srcLen, outSeg, dstCap, outLenSeg
+            );
+            if (rc != GL_OK) {
+                return rc;
+            }
+            final int outLen = outLenSeg.get(ValueLayout.JAVA_INT, 0L);
+            return (outLen >= 0 && outLen <= dstCap) ? outLen : GL_ERR_BOUNDS;
+        } catch (final Throwable t) {
+            warnOnce("gl_deflate_decompress direct FFM invocation failed; falling back to JDK Inflater", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Single-pass direct off-heap MC 26.3 chunk-section wire encoder
+     * ({@code goldleaf-ADR-045} ZCR-05, non-critical FFM downcall).
+     *
+     * @return {@link #GL_OK} on success (writing exact byte count into {@code outWritten[0]}),
+     *         or negative {@code GL_ERR_*} code on error
+     */
+    public static int lcaEncodeChunkSectionsDirect(
+        final MemorySegment sectionDescs,
+        final int sectionCount,
+        final MemorySegment outBuf,
+        final int outCap,
+        final MemorySegment outWritten
+    ) {
+        if (outWritten == null) {
+            return GL_ERR_NULL;
+        }
+        if (sectionCount == 0) {
+            if (!outWritten.isNative() || outWritten.byteSize() < 4L) {
+                return GL_ERR_INVALID_ARG;
+            }
+            outWritten.set(ValueLayout.JAVA_INT, 0L, 0);
+            return GL_OK;
+        }
+        if (sectionDescs == null || (outCap > 0 && outBuf == null)) {
+            return GL_ERR_NULL;
+        }
+        if (sectionCount < 0 || sectionCount > 128 || outCap < 0) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (!sectionDescs.isNative() || !outWritten.isNative() || (outCap > 0 && !outBuf.isNative())) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (sectionDescs.byteSize() < (long) sectionCount * GL_WIRE_DESC_BYTES
+            || (outBuf != null && outBuf.byteSize() < outCap)
+            || outWritten.byteSize() < 4L) {
+            return GL_ERR_BOUNDS;
+        }
+        final Handles h = isLcaCodecEnabled() ? ensureInitialized() : null;
+        if (h == null || h.lcaEncodeChunkSectionsDirect() == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            final MemorySegment outArg = outCap == 0 ? MemorySegment.NULL : outBuf;
+            return (int) h.lcaEncodeChunkSectionsDirect().invokeExact(
+                sectionDescs,
+                sectionCount,
+                outArg,
+                outCap,
+                outWritten
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lca_encode_chunk_sections_direct FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Rings the single non-critical FFM doorbell submitting {@code [ring->sq_head, sqTail)} on an
+     * off-heap {@code GlComputeRing} ({@code goldleaf-ADR-049} {@code TICKLESS-05}).
+     *
+     * @return {@link #GL_OK} if the ring wave executed (individual SQE outcomes live in CQEs),
+     *         or a negative {@code GL_ERR_*} code on header/ABI/bounds failure
+     */
+    public static int computeRingSubmit(
+        final MemorySegment ringHeader,
+        final int sqTail
+    ) {
+        if (ringHeader == null) {
+            return GL_ERR_NULL;
+        }
+        if (!ringHeader.isNative() || ringHeader.byteSize() < GL_COMPUTE_RING_BYTES) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = isAvailable() ? ensureInitialized() : null;
+        if (h == null || h.computeRingSubmit() == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.computeRingSubmit().invokeExact(ringHeader, sqTail);
+        } catch (final Throwable t) {
+            warnOnce("gl_compute_ring_submit FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
     public static long[] threadLocalLong1() {
         return MASK_SCRATCH.get().outLong1;
     }
@@ -1188,12 +1415,13 @@ public final class GoldLeafNativeBridge {
 
     private static Handles loadAndBindOnce() {
         try {
-            final Path libPath = resolveLibraryPath();
-            if (libPath == null || !Files.isRegularFile(libPath)) {
+            final NativeLibraryFallbackCompiler.LoadedLibrary<SymbolLookup> loaded = loadNativeLookup();
+            if (loaded == null) {
                 warnOnce("Bundled libgoldleaf_native shared library unavailable for this platform; using pure-Java fallback", null);
                 return null;
             }
-            final SymbolLookup lookup = SymbolLookup.libraryLookup(libPath, Arena.global());
+            final Path libPath = loaded.path();
+            final SymbolLookup lookup = loaded.handle();
             final Linker linker = Linker.nativeLinker();
             final Linker.Option criticalHeap = Linker.Option.critical(true);
 
@@ -1493,6 +1721,29 @@ public final class GoldLeafNativeBridge {
                 linker, lookup, "gl_int8_accel_probe",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT)
             );
+            // Non-critical FFM downcall: multi-section wire + Anti-Xray encode must not stall JVM GC safepoints (ADR-028, ADR-045).
+            final MethodHandle lcaEncodeChunkSectionsDirectFn = bindRequired(
+                linker, lookup, "gl_lca_encode_chunk_sections_direct",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
+                ),
+                false
+            );
+            // Non-critical FFM downcall: unified io_uring-style SQ/CQ compute ring doorbell (goldleaf-ADR-049 TICKLESS-05).
+            final MethodHandle computeRingSubmitFn = bindRequired(
+                linker, lookup, "gl_compute_ring_submit",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT
+                ),
+                false
+            );
 
             final int detectedIsa = (int) activeIsaFn.invokeExact();
             LOGGER.info(
@@ -1506,7 +1757,7 @@ public final class GoldLeafNativeBridge {
                 voxelAStarWalkFn, entityK4MlpFn, entityTrackerEvalFn, parallelMobStepRangeFn,
                 parallelKinematicStepRangeFn, sparseVoxelAStarWalkRangeFn, sampleLiveDescBatchFn,
                 deflateAvailableFn, deflateCompressBoundFn, deflateCompressFn, deflateDecompressFn,
-                int8AccelProbeFn
+                int8AccelProbeFn, lcaEncodeChunkSectionsDirectFn, computeRingSubmitFn
             );
         } catch (final Throwable t) {
             warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);
@@ -1547,19 +1798,24 @@ public final class GoldLeafNativeBridge {
         return NativeLibraryFallbackCompiler.resolveBundledResourcePath("goldleaf_native", osName, osArch);
     }
 
-    private static Path resolveLibraryPath() throws IOException {
+    private static NativeLibraryFallbackCompiler.LoadedLibrary<SymbolLookup> loadNativeLookup() throws IOException {
         final String override = System.getProperty("goldleaf.native.lib");
         if (override != null && !override.isBlank()) {
             final Path p = Path.of(override.trim());
             if (Files.isRegularFile(p)) {
-                return p;
+                return new NativeLibraryFallbackCompiler.LoadedLibrary<>(
+                    p,
+                    SymbolLookup.libraryLookup(p, Arena.global()),
+                    false
+                );
             }
         }
-        return NativeLibraryFallbackCompiler.resolveOrCompile(
+        return NativeLibraryFallbackCompiler.loadWithSourceFallback(
             "goldleaf_native",
             GoldLeafNativeBridge.class,
             System.getProperty("os.name", ""),
-            System.getProperty("os.arch", "")
+            System.getProperty("os.arch", ""),
+            path -> SymbolLookup.libraryLookup(path, Arena.global())
         );
     }
 

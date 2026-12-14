@@ -209,7 +209,10 @@ public final class RegionEntityTrackerSlab implements AutoCloseable {
             return false;
         }
         TOTAL_BATCH_EVALUATED.addAndGet(count);
-        final int rc = GoldLeafNativeBridge.entityTrackerEvalBatch(in, out, count);
+        final NativeComputeRing ring = NativeComputeRing.forCurrentThread();
+        final int rc = ring.enqueueTrackerDelta(20L, in, out, count)
+            ? ring.submitSingleAndPollStatus()
+            : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
         if (rc == GoldLeafNativeBridge.GL_OK) {
             return true;
         }

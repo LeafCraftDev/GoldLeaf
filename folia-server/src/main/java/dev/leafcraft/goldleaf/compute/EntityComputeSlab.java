@@ -352,6 +352,7 @@ public final class EntityComputeSlab implements AutoCloseable {
     private NativeOffHeapAllocator.@Nullable NativeBlock parallelCellHeadBlock;
     private NativeOffHeapAllocator.@Nullable NativeBlock parallelCellNextBlock;
     private NativeOffHeapAllocator.@Nullable NativeBlock parallelBucketMaskBlock;
+    private @Nullable NativeComputeRing ownedRing;
 
     private final boolean gpuEnabled;
     private long gpuQueueHandle;
@@ -616,6 +617,10 @@ public final class EntityComputeSlab implements AutoCloseable {
         return this.inSegments[bufIdx].get(FLOAT_LE, (long) slot * ENTITY_IN_STRIDE);
     }
 
+    public float readInPosY(final int bufIdx, final int slot) {
+        return this.inSegments[bufIdx].get(FLOAT_LE, (long) slot * ENTITY_IN_STRIDE + 4L);
+    }
+
     public float readInPosZ(final int bufIdx, final int slot) {
         return this.inSegments[bufIdx].get(FLOAT_LE, (long) slot * ENTITY_IN_STRIDE + 8L);
     }
@@ -753,7 +758,13 @@ public final class EntityComputeSlab implements AutoCloseable {
             }
         }
 
-        final int rc = GoldLeafNativeBridge.entitySlabEvalK1K2K3Range(
+        NativeComputeRing ring = this.ownedRing;
+        if (ring == null || ring.isClosed()) {
+            ring = NativeComputeRing.createUnpooled(16, 16);
+            this.ownedRing = ring;
+        }
+        final int rc = ring.enqueueSlabEvalK1K2K3(
+            10L,
             inSeg,
             outSeg,
             this.capacity,
@@ -767,7 +778,7 @@ public final class EntityComputeSlab implements AutoCloseable {
             null,
             0,
             optVoxelGrid
-        );
+        ) ? ring.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
         if (rc == GoldLeafNativeBridge.GL_OK) {
             this.bufStates[bufIdx].set(STATE_READY);
             return true;
@@ -795,7 +806,13 @@ public final class EntityComputeSlab implements AutoCloseable {
         final MemorySegment cellNextSeg = this.parallelCellNextBlock.segment();
         final MemorySegment bucketMaskSeg = this.parallelBucketMaskBlock.segment();
 
-        final int buildRc = GoldLeafNativeBridge.entitySlabBuildCells(
+        NativeComputeRing buildRing = this.ownedRing;
+        if (buildRing == null || buildRing.isClosed()) {
+            buildRing = NativeComputeRing.createUnpooled(16, 16);
+            this.ownedRing = buildRing;
+        }
+        final int buildRc = buildRing.enqueueSlabBuildCells(
+            11L,
             inSeg,
             this.capacity,
             nEntities,
@@ -803,13 +820,15 @@ public final class EntityComputeSlab implements AutoCloseable {
             cellHeadSeg,
             cellNextSeg,
             bucketMaskSeg
-        );
+        ) ? buildRing.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
         if (buildRc != GoldLeafNativeBridge.GL_OK) {
             return false;
         }
         final int bucketMask = bucketMaskSeg.get(INT_LE, 0L);
         return RegionReadFanOutSpi.dispatchRange(nEntities, 256, (startIdx, endIdx) -> {
-            final int rc = GoldLeafNativeBridge.entitySlabEvalK1K2K3Range(
+            final NativeComputeRing sliceRing = NativeComputeRing.forCurrentThread();
+            final int rc = sliceRing.enqueueSlabEvalK1K2K3(
+                12L,
                 inSeg,
                 outSeg,
                 this.capacity,
@@ -823,7 +842,7 @@ public final class EntityComputeSlab implements AutoCloseable {
                 bucketMask > 0 ? cellNextSeg : null,
                 bucketMask,
                 optVoxelGrid
-            );
+            ) ? sliceRing.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
             if (rc != GoldLeafNativeBridge.GL_OK) {
                 throw new IllegalStateException("gl_entity_slab_eval_k1k2k3_range failed with rc=" + rc);
             }
@@ -1066,6 +1085,10 @@ public final class EntityComputeSlab implements AutoCloseable {
         if (this.parallelBucketMaskBlock != null) {
             this.parallelBucketMaskBlock.freeNow();
             this.parallelBucketMaskBlock = null;
+        }
+        if (this.ownedRing != null) {
+            this.ownedRing.close();
+            this.ownedRing = null;
         }
     }
 }

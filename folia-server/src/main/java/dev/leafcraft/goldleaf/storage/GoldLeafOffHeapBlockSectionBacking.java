@@ -6,8 +6,9 @@ import dev.leafcraft.goldleaf.compute.SectionVoxelTileArena;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
+import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
 import io.github.dailystruggle.anvil.LcaDeltaRoaringReadIndex;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandles;
@@ -39,7 +40,7 @@ import net.minecraft.world.level.chunk.PalettedContainer;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Zero-copy off-heap {@link ColdSectionBackingSpi} backed directly by an LCA Mode A Delta-Roaring
+ * Zero-copy off-heap {@link ColdSectionBackingSpi} backed directly by an `.lca` Delta-Roaring
  * slice inside an OpenCL DMA-pinned {@link GoldLeafActivePinnedArena.ActiveSlab}
  * ({@code goldleaf-ADR-005}, {@code goldleaf-ADR-017}, {@code S-002}).
  *
@@ -48,23 +49,59 @@ import org.jspecify.annotations.Nullable;
  * wire encoding, and {@code LCA_NET_V1} wire exports operate directly over absolute offsets in the
  * pinned {@link ByteBuffer} plus a lazily allocated 4-byte sparse dirty overlay.</p>
  *
- * @governedBy goldleaf-ADR-005, goldleaf-ADR-017, goldleaf-ADR-030, goldleaf-ADR-031, goldleaf-ADR-040, anvil-api-ADR-007
+ * @governedBy goldleaf-ADR-005, goldleaf-ADR-017, goldleaf-ADR-030, goldleaf-ADR-031, goldleaf-ADR-040, goldleaf-ADR-045, anvil-api-ADR-007
  * @trace S-002, S-004, S-005, F-001
  */
-public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectionBackingSpi<BlockState> {
+public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBackingSpi<BlockState> {
 
-    public static final int SECTION_VOXELS = LcaModeABlockSection.SECTION_VOXELS;
-    private static final int STATE_ID_MASK = 0x7FFFF;
-    private static final VarHandle INT_ARRAY_VH = MethodHandles.arrayElementVarHandle(int[].class);
+    public static final int SECTION_VOXELS = LcaBlockSection.SECTION_VOXELS;
+    private static final int LCAS_WIRE_STATE_ID_MASK = 0x7FFFF;
+
+    /* Unified 8-byte OffHeapDirtyOverlay bit layout (goldleaf-ADR-045 §3.1, matching GL_DIRTY64_*). */
+    static final int DIRTY64_POS_SHIFT = 48;
+    static final int DIRTY64_FLAGS_SHIFT = 44;
+    static final int DIRTY64_LIGHT_SHIFT = 36;
+    static final long DIRTY64_COND_OPAQUE_BIT = 1L << 35;
+    static final long DIRTY64_STATE_MASK = 0xFFFF_FFFFL;
+
+    private static final ValueLayout.OfLong LONG_LE_ALIGNED = ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle SEG_LONG_LE_VH = LONG_LE_ALIGNED.varHandle();
+    private static final VarHandle RELEASER_DIRTY_VH;
+    private static final VarHandle RELEASER_AUX_VH;
+    private static final VarHandle OVERLAY_COUNT_VH;
+    private static final VarHandle OVERLAY_FROZEN_EPOCH_VH;
+
+    static {
+        try {
+            final MethodHandles.Lookup lookup = MethodHandles.lookup();
+            RELEASER_DIRTY_VH = lookup.findVarHandle(OffHeapReleaserState.class, "dirtyOverlay", OffHeapDirtyOverlay.class);
+            RELEASER_AUX_VH = lookup.findVarHandle(OffHeapReleaserState.class, "nativeVoxelAux", NativeVoxelAuxHolder.class);
+            OVERLAY_COUNT_VH = lookup.findVarHandle(OffHeapDirtyOverlay.class, "count", int.class);
+            OVERLAY_FROZEN_EPOCH_VH = lookup.findVarHandle(OffHeapDirtyOverlay.class, "frozenEpoch", long.class);
+        } catch (final ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /**
+     * Bounded power-of-two {@link NativeOffHeapAllocator.SegmentPool} backing 8-byte pooled
+     * {@link OffHeapDirtyOverlay} tables ({@code 64 B} linear = 8 slots up to {@code 32 KiB} hash = 4,096 slots).
+     */
+    private static final NativeOffHeapAllocator.SegmentPool DIRTY_OVERLAY_POOL =
+        new NativeOffHeapAllocator.SegmentPool(64L, 32_768L, 1024, 32L * 1024L * 1024L, 64L);
+
+    static {
+        NativeOffHeapAllocator.registerReclaimHook(DIRTY_OVERLAY_POOL::trimIdleBytes);
+    }
 
     static final int CURVE_YZX = 0;
     static final int CURVE_H3 = 1;
     static final int CURVE_Y_H2 = 2;
     static final int CURVE_XZY = 3;
 
-    static final int BLOCK_MODE_DELTA_ROARING = 1;
-    static final int BLOCK_MODE_FLAT_BITPACK = 2;
-    static final int BLOCK_MODE_DELTA_ROARING_FULL_MASK = 3;
+    public static final int BLOCK_MODE_DELTA_ROARING = 1;
+    public static final int BLOCK_MODE_FLAT_BITPACK = 2;
+    public static final int BLOCK_MODE_DELTA_ROARING_FULL_MASK = 3;
     private static final short[] EMPTY_SHORTS = new short[0];
     private static final java.util.concurrent.atomic.AtomicLong TOTAL_MATERIALIZED_COPIES =
         new java.util.concurrent.atomic.AtomicLong();
@@ -105,6 +142,10 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
     }
 
+    public static int octant6ForYzx(final int yzx) {
+        return YZX_TO_OCTANT6[yzx];
+    }
+
     public static int resolveReadCacheSlotsForConfig(final int configuredMaxSlots, final long maxHeapBytes) {
         return 0;
     }
@@ -140,8 +181,8 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             return this.payloadBytes;
         }
 
-        java.lang.ref.@Nullable WeakReference<GoldLeafOffHeapModeABlockSectionBacking> cachedDirtyOwner;
-        @Nullable DirtyOverlay cachedDirtyOverlay;
+        java.lang.ref.@Nullable WeakReference<GoldLeafOffHeapBlockSectionBacking> cachedDirtyOwner;
+        @Nullable OffHeapDirtyOverlay cachedDirtyOverlay;
         int cachedDirtyVersion = -1;
         int cachedDistinctLen = -1;
 
@@ -153,11 +194,11 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
 
         boolean matchesDirtyCache(
-            final GoldLeafOffHeapModeABlockSectionBacking owner,
-            final DirtyOverlay overlay,
+            final GoldLeafOffHeapBlockSectionBacking owner,
+            final OffHeapDirtyOverlay overlay,
             final int dirtyVersion
         ) {
-            final java.lang.ref.WeakReference<GoldLeafOffHeapModeABlockSectionBacking> ref = this.cachedDirtyOwner;
+            final java.lang.ref.WeakReference<GoldLeafOffHeapBlockSectionBacking> ref = this.cachedDirtyOwner;
             return ref != null
                 && ref.refersTo(owner)
                 && this.cachedDirtyOverlay == overlay
@@ -340,111 +381,84 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     private final AtomicBoolean leaseReleased = new AtomicBoolean(false);
     private final AtomicBoolean activeRepackEnqueued = new AtomicBoolean(false);
     private final Object nativeAuxLock = new Object();
-    private volatile @Nullable NativeVoxelAuxHolder nativeVoxelAux;
-    private Cleaner.@Nullable Cleanable nativeVoxelAuxCleanable;
+    private final OffHeapReleaserState offHeapState = new OffHeapReleaserState();
+    private final AtomicBoolean cleanerRegistered = new AtomicBoolean(false);
+    private volatile Cleaner.@Nullable Cleanable offHeapCleanable;
 
-    private static final Cleaner NATIVE_VOXEL_AUX_CLEANER = Cleaner.create();
+    private static final Cleaner OFF_HEAP_BACKING_CLEANER = Cleaner.create();
     private static final ValueLayout.OfShort SHORT_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfInt INT_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final ValueLayout.OfLong LONG_LE = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     private static final long DELTA_ROARING_AUX_HEADER_BYTES = 272L;
 
     /**
+     * Indirect mutable holder registered once with {@link #OFF_HEAP_BACKING_CLEANER} so overlay
+     * growth/CoW never leaves a {@link Cleaner} pointing at a recycled {@link NativeOffHeapAllocator.NativeBlock},
+     * and both {@link #releaseSnapshotLease()} and GC reclamation detach atomically and retire
+     * strictly through {@link QsbrReclaimer#retire} ({@code goldleaf-ADR-045}, {@code S-002}).
+     */
+    private static final class OffHeapReleaserState implements Runnable {
+        volatile @Nullable OffHeapDirtyOverlay dirtyOverlay;
+        volatile @Nullable NativeVoxelAuxHolder nativeVoxelAux;
+
+        @Override
+        public void run() {
+            final OffHeapDirtyOverlay ov = (OffHeapDirtyOverlay) RELEASER_DIRTY_VH.getAndSet(this, null);
+            if (ov != null && ov.block != null) {
+                QsbrReclaimer.retire(ov.block, DIRTY_OVERLAY_POOL);
+            }
+            final NativeVoxelAuxHolder aux = (NativeVoxelAuxHolder) RELEASER_AUX_VH.getAndSet(this, null);
+            if (aux != null) {
+                QsbrReclaimer.retire(aux.paletteFlagLut, null);
+            }
+        }
+    }
+
+    private void ensureOffHeapCleanerRegistered() {
+        if (this.cleanerRegistered.compareAndSet(false, true)) {
+            this.offHeapCleanable = OFF_HEAP_BACKING_CLEANER.register(this, this.offHeapState);
+        }
+    }
+
+    /**
      * Reusable output view populated by {@link #tryPinForNativeRead(NativeLiveFlatView)} for direct
-     * zero-copy C11 {@code GlLiveSectionDesc} binding ({@code goldleaf-ADR-030}, {@code goldleaf-ADR-040},
-     * {@code DSN-2}).
+     * zero-copy C11 {@code GlLiveSectionDesc} ABI v2 binding ({@code goldleaf-ADR-030},
+     * {@code goldleaf-ADR-040}, {@code goldleaf-ADR-045}, {@code DSN-2}).
      */
     public static final class NativeLiveFlatView {
         public long payloadAddr;
         public long paletteFlagsAddr;
         public long dirtyEntriesAddr;
         public int dirtyCount;
+        public int dirtySlotCap;
         public int palLen;
         public int flatBits;
         public byte tileMode;
         public byte summaryMask;
+        public byte dirtyIsLinear;
     }
 
-    private static final class NativeVoxelAuxHolder implements Runnable {
+    private static final class NativeVoxelAuxHolder {
         final NativeOffHeapAllocator.NativeBlock paletteFlagLut;
+        final long paletteIdsByteOffset;
         final byte summaryMask;
         final byte uniformFlags4;
-        NativeOffHeapAllocator.@Nullable NativeBlock dirtyMirrorBlock;
-        int dirtyMirrorCap;
-        int syncedDirtyVersion = Integer.MIN_VALUE;
-        int syncedDirtyCount;
-        private final AtomicBoolean freed = new AtomicBoolean(false);
 
         NativeVoxelAuxHolder(
             final NativeOffHeapAllocator.NativeBlock paletteFlagLut,
+            final long paletteIdsByteOffset,
             final byte summaryMask,
             final byte uniformFlags4
         ) {
             this.paletteFlagLut = paletteFlagLut;
+            this.paletteIdsByteOffset = paletteIdsByteOffset;
             this.summaryMask = summaryMask;
             this.uniformFlags4 = uniformFlags4;
-        }
-
-        synchronized void syncDirtyOverlay(final @Nullable DirtyOverlay ov, final IntFunction<BlockState> stateById) {
-            if (this.freed.get()) {
-                return;
-            }
-            if (ov == null || ov.count == 0) {
-                this.syncedDirtyCount = 0;
-                this.syncedDirtyVersion = 0;
-                return;
-            }
-            final int ver = ov.version;
-            if (ver == this.syncedDirtyVersion) {
-                return;
-            }
-            final int[] slots = ov.slots;
-            final int count = ov.count;
-            if (this.dirtyMirrorBlock == null || this.dirtyMirrorCap < count) {
-                final int newCap = Math.max(16, Integer.highestOneBit(Math.max(1, count - 1)) << 1);
-                final NativeOffHeapAllocator.NativeBlock old = this.dirtyMirrorBlock;
-                this.dirtyMirrorBlock = NativeOffHeapAllocator.allocateZeroed((long) newCap * 4L, 64L, true);
-                this.dirtyMirrorCap = newCap;
-                if (old != null) {
-                    old.freeNow();
-                }
-            }
-            final MemorySegment dst = this.dirtyMirrorBlock.segment();
-            int written = 0;
-            final int scanLimit = ov.linear ? count : slots.length;
-            for (int i = 0; i < scanLimit && written < this.dirtyMirrorCap; i++) {
-                final int entry = slots[i];
-                if (entry == 0) {
-                    continue;
-                }
-                final int pos12 = (entry >>> 19) - 1;
-                final int stateId = entry & STATE_ID_MASK;
-                final BlockState st = stateById.apply(stateId);
-                final int flags4 = SectionVoxelTileArena.classifyBlockState(st) & 0x0F;
-                final int packed = (pos12 & 0xFFF) | (flags4 << 12) | 0x10000;
-                dst.set(INT_LE, (long) written * 4L, packed);
-                written++;
-            }
-            this.syncedDirtyCount = written;
-            this.syncedDirtyVersion = ver;
-        }
-
-        @Override
-        public synchronized void run() {
-            if (!this.freed.compareAndSet(false, true)) {
-                return;
-            }
-            this.paletteFlagLut.freeNow();
-            if (this.dirtyMirrorBlock != null) {
-                this.dirtyMirrorBlock.freeNow();
-                this.dirtyMirrorBlock = null;
-                this.dirtyMirrorCap = 0;
-            }
         }
     }
 
     public record OffHeapCompactionResult(
-        @Nullable GoldLeafOffHeapModeABlockSectionBacking compactedBacking,
+        @Nullable GoldLeafOffHeapBlockSectionBacking compactedBacking,
         BlockState uniformFallback
     ) {
     }
@@ -462,68 +476,107 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     private final byte blockMode;
     private final byte flatBits;
     /**
-     * Atomically published two-tier ({@code int[8]} linear -> power-of-two Fibonacci open-addressing hash
-     * starting at {@code 32}) sparse dirty overlay with an H3 64-bit {@code octantMask} fast reject.
-     * In-place slot updates use {@link #INT_ARRAY_VH} acquire/release; spills and rehashes publish a
-     * fresh {@code DirtyOverlay} via a single volatile reference swap for lock-free readers.
+     * Unified 8-byte off-heap sparse dirty overlay ({@code 64 B} linear = 8 slots -> power-of-two
+     * Fibonacci open-addressing hash starting at {@code 256 B} = 32 slots) backed by
+     * {@link #DIRTY_OVERLAY_POOL} and reclaimed strictly via {@link QsbrReclaimer}
+     * ({@code goldleaf-ADR-045}, {@code S-001}, {@code S-002}).
+     *
+     * <p>Hybrid zeroing: {@code 64 B} linear blocks skip zeroing on recycle (readers scan strictly
+     * {@code [0..count)}); {@code >= 256 B} hash blocks are zeroed before publication.</p>
      */
-    private static final class DirtyOverlay {
+    private static final class OffHeapDirtyOverlay {
         static final int LINEAR_CAP = 8;
         static final int INITIAL_HASH_CAP = 32;
 
-        final int[] slots;
+        final NativeOffHeapAllocator.@Nullable NativeBlock block;
+        final MemorySegment segment;
+        final int slotCap;
         final boolean linear;
         volatile int count;
         volatile int version;
         volatile long octantMask;
+        volatile long frozenEpoch;
 
-        DirtyOverlay(final int[] slots, final boolean linear, final int count, final int version, final long octantMask) {
-            this.slots = slots;
+        OffHeapDirtyOverlay(
+            final NativeOffHeapAllocator.@Nullable NativeBlock block,
+            final MemorySegment segment,
+            final int slotCap,
+            final boolean linear,
+            final int count,
+            final int version,
+            final long octantMask
+        ) {
+            this.block = block;
+            this.segment = segment;
+            this.slotCap = slotCap;
             this.linear = linear;
             this.count = count;
             this.version = version;
             this.octantMask = octantMask;
+            this.frozenEpoch = 0L;
         }
 
-        int lookup(final int pos12) {
+        static OffHeapDirtyOverlay create(
+            final NativeOffHeapAllocator.@Nullable NativeBlock block,
+            final int slotCap,
+            final boolean linear,
+            final int count,
+            final int version,
+            final long octantMask
+        ) {
+            final MemorySegment seg = block != null ? block.segment() : MemorySegment.ofArray(new long[slotCap]);
+            return new OffHeapDirtyOverlay(block, seg, slotCap, linear, count, version, octantMask);
+        }
+
+        long lookupEntry(final int pos12) {
             final long oBit = 1L << YZX_TO_OCTANT6[pos12];
             if ((this.octantMask & oBit) == 0L) {
-                return -1;
+                return 0L;
             }
-            final int[] s = this.slots;
-            final int key = pos12 + 1;
+            final MemorySegment seg = this.segment;
+            final long key = (long) (pos12 + 1);
             if (this.linear) {
-                final int n = Math.min(this.count, s.length);
+                final int n = Math.min((int) OVERLAY_COUNT_VH.getAcquire(this), this.slotCap);
                 for (int i = 0; i < n; i++) {
-                    final int entry = (int) INT_ARRAY_VH.getAcquire(s, i);
-                    if ((entry >>> 19) == key) {
-                        return entry & STATE_ID_MASK;
+                    final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) i << 3);
+                    if ((entry >>> DIRTY64_POS_SHIFT) == key) {
+                        return entry;
                     }
                 }
-                return -1;
+                return 0L;
             }
-            final int mask = s.length - 1;
+            final int mask = this.slotCap - 1;
             int slot = ((pos12 * 0x9E3779B9) >>> 20) & mask;
-            for (int probes = 0; probes < s.length; probes++) {
-                final int entry = (int) INT_ARRAY_VH.getAcquire(s, slot);
-                if (entry == 0) {
-                    return -1;
+            for (int probes = 0; probes < this.slotCap; probes++) {
+                final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) slot << 3);
+                final long entryKey = entry >>> DIRTY64_POS_SHIFT;
+                if (entryKey == 0L) {
+                    return 0L;
                 }
-                if ((entry >>> 19) == key) {
-                    return entry & STATE_ID_MASK;
+                if (entryKey == key) {
+                    return entry;
                 }
                 slot = (slot + 1) & mask;
             }
-            return -1;
+            return 0L;
         }
 
-        DirtyOverlay copy() {
-            final int[] s = this.slots;
-            final int[] cloned = new int[s.length];
-            for (int i = 0; i < s.length; i++) {
-                cloned[i] = (int) INT_ARRAY_VH.getAcquire(s, i);
+        OffHeapDirtyOverlay copyToFreshBlock() {
+            final long byteSize = (long) this.slotCap << 3;
+            final NativeOffHeapAllocator.@Nullable NativeBlock fresh = DIRTY_OVERLAY_POOL.tryAcquireBudgeted(byteSize);
+            final MemorySegment dst = fresh != null ? fresh.segment() : MemorySegment.ofArray(new long[this.slotCap]);
+            if (fresh != null && !this.linear) {
+                dst.asSlice(0L, byteSize).fill((byte) 0);
             }
-            return new DirtyOverlay(cloned, this.linear, this.count, this.version, this.octantMask);
+            final int n = (int) OVERLAY_COUNT_VH.getAcquire(this);
+            final int limit = this.linear ? Math.min(n, this.slotCap) : this.slotCap;
+            for (int i = 0; i < limit; i++) {
+                final long entry = (long) SEG_LONG_LE_VH.getAcquire(this.segment, (long) i << 3);
+                if (entry != 0L) {
+                    SEG_LONG_LE_VH.set(dst, (long) i << 3, entry);
+                }
+            }
+            return new OffHeapDirtyOverlay(fresh, dst, this.slotCap, this.linear, n, this.version, this.octantMask);
         }
     }
 
@@ -543,13 +596,12 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     private final ToIntFunction<BlockState> idByState;
     private final @Nullable String worldId;
 
-    private volatile @Nullable DirtyOverlay dirtyOverlay;
     private volatile @Nullable LcaDeltaRoaringReadIndex readIndex;
     private int deltaRoaringReadHits;
     private boolean hotReadPromoteReady;
     private volatile boolean outerRingReadOnly;
 
-    private GoldLeafOffHeapModeABlockSectionBacking(
+    private GoldLeafOffHeapBlockSectionBacking(
         final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
         final ByteBuffer slabBuf,
         final int payloadOffset,
@@ -623,13 +675,13 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     /**
-     * Validates and activates a zero-copy off-heap Mode A Delta-Roaring section directly over
+     * Validates and activates a zero-copy off-heap `.lca` Delta-Roaring section directly over
      * {@code slabBuf[payloadOffset .. payloadOffset + payloadLength)}. Allocates zero {@code byte[]}
      * copies and retains a {@link Cleaner}-managed safe-memory-reclamation lease on {@code slab}.
      *
      * @return activated backing, or {@code null} if the payload header/containers fail validation
      */
-    public static @Nullable GoldLeafOffHeapModeABlockSectionBacking tryActivateFromOffHeap(
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking tryActivateFromOffHeap(
         final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
         final ByteBuffer slabBuf,
         final int payloadOffset,
@@ -658,7 +710,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         );
     }
 
-    public static @Nullable GoldLeafOffHeapModeABlockSectionBacking tryActivateFromOffHeap(
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking tryActivateFromOffHeap(
         final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
         final ByteBuffer slabBuf,
         final int payloadOffset,
@@ -703,7 +755,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if (validatedLen <= 0 || validatedLen > Short.MAX_VALUE) {
             return null;
         }
-        final GoldLeafOffHeapModeABlockSectionBacking backing = new GoldLeafOffHeapModeABlockSectionBacking(
+        final GoldLeafOffHeapBlockSectionBacking backing = new GoldLeafOffHeapBlockSectionBacking(
             slab,
             slabBuf,
             payloadOffset,
@@ -728,10 +780,10 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     /**
-     * Validates and activates a zero-copy off-heap Mode A Flat-Bitpack section directly over
+     * Validates and activates a zero-copy off-heap `.lca` Flat-Bitpack section directly over
      * {@code slabBuf[payloadOffset .. payloadOffset + payloadLength)} ({@code goldleaf-ADR-031} §2.1).
      */
-    public static @Nullable GoldLeafOffHeapModeABlockSectionBacking tryActivateFlatBitpackFromOffHeap(
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking tryActivateFlatBitpackFromOffHeap(
         final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
         final ByteBuffer slabBuf,
         final int payloadOffset,
@@ -754,7 +806,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         );
     }
 
-    public static @Nullable GoldLeafOffHeapModeABlockSectionBacking tryActivateFlatBitpackFromOffHeap(
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking tryActivateFlatBitpackFromOffHeap(
         final GoldLeafActivePinnedArena.@Nullable ActiveSlab slab,
         final ByteBuffer slabBuf,
         final int payloadOffset,
@@ -775,7 +827,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if (payloadLength < requiredBytes) {
             return null;
         }
-        final GoldLeafOffHeapModeABlockSectionBacking backing = new GoldLeafOffHeapModeABlockSectionBacking(
+        final GoldLeafOffHeapBlockSectionBacking backing = new GoldLeafOffHeapBlockSectionBacking(
             slab,
             slabBuf,
             payloadOffset,
@@ -834,13 +886,13 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     /**
-     * Activates a zero-copy off-heap Mode A (Delta-Roaring or FlatBitPack) section directly over
-     * a disk-read off-heap {@link LcaModeABlockSection.OffHeapModeASlice} ({@code goldleaf-ADR-030},
+     * Activates a zero-copy off-heap `.lca` (Delta-Roaring or FlatBitPack) section directly over
+     * a disk-read off-heap {@link LcaBlockSection.OffHeapSectionSlice} ({@code goldleaf-ADR-030},
      * {@code anvil-api-ADR-007}). Allocates zero {@code byte[]} copies and retains a strong
      * reference to {@code slice.slabBuf()} until this backing is GC'd (zero {@code S-002} leak).
      */
-    public static @Nullable GoldLeafOffHeapModeABlockSectionBacking fromDiskOffHeapSlice(
-        final LcaModeABlockSection.OffHeapModeASlice slice,
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromDiskOffHeapSlice(
+        final LcaBlockSection.OffHeapSectionSlice slice,
         final @Nullable String worldId
     ) {
         return fromDiskOffHeapSlice(
@@ -852,13 +904,16 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         );
     }
 
-    public static @Nullable GoldLeafOffHeapModeABlockSectionBacking fromDiskOffHeapSlice(
-        final LcaModeABlockSection.OffHeapModeASlice slice,
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromDiskOffHeapSlice(
+        final LcaBlockSection.OffHeapSectionSlice slice,
         final int hotPromoteDirtyThreshold,
         final IntFunction<BlockState> stateById,
         final ToIntFunction<BlockState> idByState,
         final @Nullable String worldId
     ) {
+        // Zero-allocation view over LcaRegionReader's already-mapped disk buffer (slab == null):
+        // never reject on NativeOffHeapAllocator.isOverGlobalBudget(), which would force fallback
+        // to heap PalettedContainer + recalcBlockCounts() while freeing 0 off-heap bytes (S-002).
         if (slice == null) {
             return null;
         }
@@ -895,7 +950,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 return null;
             }
         }
-        return new GoldLeafOffHeapModeABlockSectionBacking(
+        return new GoldLeafOffHeapBlockSectionBacking(
             null,
             slice.slabBuf(),
             slice.payloadOffset(),
@@ -911,6 +966,195 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             hotPromoteDirtyThreshold,
             stateById,
             idByState,
+            worldId
+        );
+    }
+
+    /**
+     * Copies a validated {@link LcaBlockSection.OffHeapSectionSlice} (e.g. from a
+     * {@link VramChunkTierCache} clean frame hit) directly into an unpinned
+     * {@link GoldLeafActivePinnedArena.ActiveSlab} while preserving {@code paletteVoxelCounts}
+     * and {@code containerOffsets} for O(paletteSize) cold construction without retaining the
+     * source chunk-frame {@code byte[]} on the Java heap ({@code goldleaf-ADR-038},
+     * {@code goldleaf-ADR-045}, {@code S-002}, {@code S-004}).
+     */
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromOffHeapSectionSliceToActiveSlab(
+        final LcaBlockSection.OffHeapSectionSlice slice,
+        final @Nullable String worldId,
+        final GoldLeafActivePinnedArena arena
+    ) {
+        return fromOffHeapSectionSliceToActiveSlab(
+            slice,
+            resolveConfiguredHotPromoteThreshold(),
+            Block::stateById,
+            Block::getId,
+            worldId,
+            arena
+        );
+    }
+
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromOffHeapSectionSliceToActiveSlab(
+        final LcaBlockSection.OffHeapSectionSlice slice,
+        final int hotPromoteDirtyThreshold,
+        final IntFunction<BlockState> stateById,
+        final ToIntFunction<BlockState> idByState,
+        final @Nullable String worldId,
+        final GoldLeafActivePinnedArena arena
+    ) {
+        if (slice == null || arena == null || arena.isOverOffHeapBudget()) {
+            return null;
+        }
+        final int payloadLen = slice.payloadLength();
+        final int payloadOff = slice.payloadOffset();
+        final ByteBuffer srcBuf = slice.slabBuf();
+        if (srcBuf == null || payloadLen <= 0 || payloadOff < 0 || payloadOff + payloadLen > srcBuf.capacity()) {
+            return null;
+        }
+        final int bMode = slice.blockMode() & 3;
+        if (bMode != BLOCK_MODE_DELTA_ROARING
+            && bMode != BLOCK_MODE_DELTA_ROARING_FULL_MASK
+            && bMode != BLOCK_MODE_FLAT_BITPACK) {
+            return null;
+        }
+        final int[] runtimeIds = slice.paletteRuntimeIds();
+        if (runtimeIds == null || runtimeIds.length < 2) {
+            return null;
+        }
+        final BlockState[] palette = new BlockState[runtimeIds.length];
+        for (int i = 0; i < runtimeIds.length; i++) {
+            final BlockState st = stateById.apply(runtimeIds[i]);
+            if (st == null) {
+                return null;
+            }
+            palette[i] = st;
+        }
+        final short[] offsets;
+        final int fBits;
+        if (bMode == BLOCK_MODE_FLAT_BITPACK) {
+            fBits = slice.flatBits();
+            if (fBits <= 0 || fBits > 12) {
+                return null;
+            }
+            offsets = EMPTY_SHORTS;
+        } else {
+            fBits = 0;
+            offsets = slice.containerOffsets();
+            if (offsets == null || offsets.length != runtimeIds.length - 1) {
+                return null;
+            }
+        }
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.tryCheckoutWriterSlab(-1, payloadLen);
+        if (slab == null) {
+            return null;
+        }
+        try {
+            final int dstOff = slab.bumpCursor();
+            final ByteBuffer slabBuf = slab.buffer();
+            MemorySegment.copy(
+                MemorySegment.ofBuffer(srcBuf),
+                payloadOff,
+                MemorySegment.ofBuffer(slabBuf),
+                dstOff,
+                payloadLen
+            );
+            final GoldLeafOffHeapBlockSectionBacking backing = new GoldLeafOffHeapBlockSectionBacking(
+                slab,
+                slabBuf,
+                dstOff,
+                payloadLen,
+                slice.curveId() & 3,
+                bMode,
+                fBits,
+                slice.octreeMask64(),
+                palette,
+                runtimeIds,
+                offsets,
+                slice.paletteVoxelCounts(),
+                hotPromoteDirtyThreshold,
+                stateById,
+                idByState,
+                worldId
+            );
+            slab.commitBytes(payloadLen);
+            arena.recordZeroCopySectionActivated();
+            return backing;
+        } finally {
+            arena.returnWriterSlab(slab);
+        }
+    }
+
+    /**
+     * Fail-closed compact heap fallback for {@link #fromOffHeapSectionSliceToActiveSlab} when the
+     * Global CAS Off-Heap Budget is saturated: copies only the section's exact compressed payload
+     * ({@code ~200 B - 2 KiB}) into a dedicated {@code byte[]}-backed {@link ByteBuffer} (allocating
+     * {@code 0} off-heap bytes) while preserving {@code paletteVoxelCounts} and sparse
+     * {@link LcaNativeChunkDescriptor} residency without {@code recalcBlockCounts()} ({@code S-002},
+     * {@code S-004}).
+     */
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromCompactHeapSectionSlice(
+        final LcaBlockSection.OffHeapSectionSlice slice,
+        final @Nullable String worldId
+    ) {
+        if (slice == null) {
+            return null;
+        }
+        final int payloadLen = slice.payloadLength();
+        final int payloadOff = slice.payloadOffset();
+        final ByteBuffer srcBuf = slice.slabBuf();
+        if (srcBuf == null || payloadLen <= 0 || payloadOff < 0 || payloadOff + payloadLen > srcBuf.capacity()) {
+            return null;
+        }
+        final int bMode = slice.blockMode() & 3;
+        if (bMode != BLOCK_MODE_DELTA_ROARING
+            && bMode != BLOCK_MODE_DELTA_ROARING_FULL_MASK
+            && bMode != BLOCK_MODE_FLAT_BITPACK) {
+            return null;
+        }
+        final int[] runtimeIds = slice.paletteRuntimeIds();
+        if (runtimeIds == null || runtimeIds.length < 2) {
+            return null;
+        }
+        final BlockState[] palette = new BlockState[runtimeIds.length];
+        for (int i = 0; i < runtimeIds.length; i++) {
+            final BlockState st = Block.stateById(runtimeIds[i]);
+            if (st == null) {
+                return null;
+            }
+            palette[i] = st;
+        }
+        final short[] offsets;
+        final int fBits;
+        if (bMode == BLOCK_MODE_FLAT_BITPACK) {
+            fBits = slice.flatBits();
+            if (fBits <= 0 || fBits > 12) {
+                return null;
+            }
+            offsets = EMPTY_SHORTS;
+        } else {
+            fBits = 0;
+            offsets = slice.containerOffsets();
+            if (offsets == null || offsets.length != runtimeIds.length - 1) {
+                return null;
+            }
+        }
+        final byte[] exactCopy = new byte[payloadLen];
+        srcBuf.get(payloadOff, exactCopy, 0, payloadLen);
+        return new GoldLeafOffHeapBlockSectionBacking(
+            null,
+            ByteBuffer.wrap(exactCopy),
+            0,
+            payloadLen,
+            slice.curveId() & 3,
+            bMode,
+            fBits,
+            slice.octreeMask64(),
+            palette,
+            runtimeIds,
+            offsets,
+            slice.paletteVoxelCounts(),
+            resolveConfiguredHotPromoteThreshold(),
+            Block::stateById,
+            Block::getId,
             worldId
         );
     }
@@ -1026,7 +1270,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     /**
      * Lock-free off-tick sparse-slab evacuation helper called by
      * {@link GoldLeafActivePinnedArena#evacuateSparseSlabs}: copies this section's immutable
-     * Mode A payload direct-to-direct into {@code destSlab} and atomically swaps
+     * `.lca` payload direct-to-direct into {@code destSlab} and atomically swaps
      * {@link #sliceView} so the old sparse slab can recycle once in-flight readers finish
      * ({@code S-002}, {@code S-005}).
      */
@@ -1090,8 +1334,304 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     public int dirtyOverlayCapacity() {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        return ov != null ? ov.slots.length : 0;
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        return ov != null ? ov.slotCap : 0;
+    }
+
+    /**
+     * Stamps {@code frozenEpoch = max(frozenEpoch, leaseEpoch)} atomically on the current dirty
+     * overlay for a queued async lease ({@code goldleaf-ADR-045} ZCR-03).
+     *
+     * @return the stamped epoch, or {@code 0L} if this section currently has no dirty overlay
+     */
+    public long stampFrozenEpochForLease(final long leaseEpoch) {
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        if (ov == null) {
+            return 0L;
+        }
+        return stampOverlayFrozenEpochCas(ov, leaseEpoch);
+    }
+
+    private static long stampOverlayFrozenEpochCas(final OffHeapDirtyOverlay ov, final long leaseEpoch) {
+        while (true) {
+            final long cur = (long) OVERLAY_FROZEN_EPOCH_VH.getAcquire(ov);
+            if (leaseEpoch <= cur) {
+                return cur;
+            }
+            if (OVERLAY_FROZEN_EPOCH_VH.compareAndSet(ov, cur, leaseEpoch)) {
+                return leaseEpoch;
+            }
+        }
+    }
+
+    /**
+     * Immutable zero-copy off-heap wire-lease snapshot of a single section captured under a
+     * chunk-level {@link QsbrReclaimer.EpochPinCounter} ({@code goldleaf-ADR-045} ZCR-04, Fork 2).
+     * Holds a strong {@link SlabSliceView} reference and an active {@link #tryPinForGatherWrite()}
+     * I/O pin until {@link #release()} is invoked ({@code S-002}).
+     */
+    public static final class WireLeaseSlot {
+        public final GoldLeafOffHeapBlockSectionBacking owner;
+        @SuppressWarnings("unused")
+        private final SlabSliceView pinnedSliceView;
+        public final long payloadAddr;
+        public final int payloadLen;
+        public final long nativePaletteIdsAddr;
+        public final int[] paletteRuntimeIds;
+        public final short[] containerOffsets;
+        public final long dirtyEntriesAddr;
+        public final int dirtySlotCap;
+        public final boolean dirtyIsLinear;
+        public final long octreeMask64;
+        public final int blockMode;
+        public final int flatBits;
+        public final int curveId;
+
+        WireLeaseSlot(
+            final GoldLeafOffHeapBlockSectionBacking owner,
+            final SlabSliceView pinnedSliceView,
+            final long payloadAddr,
+            final int payloadLen,
+            final long nativePaletteIdsAddr,
+            final int[] paletteRuntimeIds,
+            final short[] containerOffsets,
+            final long dirtyEntriesAddr,
+            final int dirtySlotCap,
+            final boolean dirtyIsLinear,
+            final long octreeMask64,
+            final int blockMode,
+            final int flatBits,
+            final int curveId
+        ) {
+            this.owner = owner;
+            this.pinnedSliceView = pinnedSliceView;
+            this.payloadAddr = payloadAddr;
+            this.payloadLen = payloadLen;
+            this.nativePaletteIdsAddr = nativePaletteIdsAddr;
+            this.paletteRuntimeIds = paletteRuntimeIds;
+            this.containerOffsets = containerOffsets;
+            this.dirtyEntriesAddr = dirtyEntriesAddr;
+            this.dirtySlotCap = dirtySlotCap;
+            this.dirtyIsLinear = dirtyIsLinear;
+            this.octreeMask64 = octreeMask64;
+            this.blockMode = blockMode;
+            this.flatBits = flatBits;
+            this.curveId = curveId;
+        }
+
+        public void release() {
+            this.owner.releaseGatherWritePin();
+        }
+    }
+
+    /**
+     * Captures a zero-{@code snapshotCopy()}, zero-{@code Cleaner} off-heap wire lease slot for
+     * {@code gl_lca_encode_chunk_sections_direct} ({@code goldleaf-ADR-045} ZCR-04, Fork 2,
+     * {@code S-002}).
+     *
+     * <p>Pins the backing {@link GoldLeafActivePinnedArena.ActiveSlab} via
+     * {@link #tryPinForGatherWrite()}, stamps {@code frozenEpoch} on any live dirty overlay so
+     * concurrent region-thread edits CoW-clone onto a fresh block instead of mutating in place,
+     * and reuses {@code nativeVoxelAux} palette IDs if already allocated without eagerly creating
+     * persistent off-heap aux memory for visual-only sections (Fork 2).</p>
+     *
+     * @param leaseEpoch epoch of the caller's active {@link QsbrReclaimer.EpochPinCounter}
+     * @return pinned {@link WireLeaseSlot}, or {@code null} fail-closed if released or unpinnable
+     */
+    public @Nullable WireLeaseSlot tryCaptureWireLeaseSlot(final long leaseEpoch) {
+        if (this.leaseReleased.get()) {
+            return null;
+        }
+        if (!tryPinForGatherWrite()) {
+            return null;
+        }
+        boolean success = false;
+        try {
+            if (this.leaseReleased.get()) {
+                return null;
+            }
+            final SlabSliceView view = this.sliceView;
+            if (view == null || view.slabBuf == null || !view.slabBuf.isDirect()) {
+                return null;
+            }
+            final long payloadAddr = MemorySegment.ofBuffer(view.slabBuf).address() + view.payloadOffset;
+            final NativeVoxelAuxHolder aux = this.offHeapState.nativeVoxelAux;
+            final long nativePaletteAddr = aux != null
+                ? aux.paletteFlagLut.segment().address() + aux.paletteIdsByteOffset
+                : 0L;
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            long dirtyAddr = 0L;
+            int dirtyCap = 0;
+            boolean dirtyLin = true;
+            if (ov != null) {
+                stampOverlayFrozenEpochCas(ov, leaseEpoch);
+                final int ovCount = (int) OVERLAY_COUNT_VH.getAcquire(ov);
+                if (ovCount > 0) {
+                    if (!ov.segment.isNative()) {
+                        return null;
+                    }
+                    dirtyAddr = ov.segment.address();
+                    dirtyLin = ov.linear;
+                    dirtyCap = dirtyLin ? Math.min(ovCount, ov.slotCap) : ov.slotCap;
+                }
+            }
+            final WireLeaseSlot slot = new WireLeaseSlot(
+                this,
+                view,
+                payloadAddr,
+                this.payloadLength,
+                nativePaletteAddr,
+                this.paletteRuntimeIds,
+                this.containerOffsets,
+                dirtyAddr,
+                dirtyCap,
+                dirtyLin,
+                this.octreeMask64,
+                this.blockMode & 3,
+                this.flatBits & 0xFF,
+                this.curveId & 3
+            );
+            success = true;
+            return slot;
+        } finally {
+            if (!success) {
+                releaseGatherWritePin();
+            }
+        }
+    }
+
+    /**
+     * Pure-Java Tier-0 wire fallback for an active {@link WireLeaseSlot} that reads strictly from
+     * the lease's frozen {@code dirtyEntriesAddr} overlay (rather than {@code owner}'s live
+     * overlay) so point-in-time {@code ZCR-03} snapshot semantics hold even when native FFM is
+     * disabled ({@code S-001}, {@code S-004}).
+     */
+    public static void writeVanillaFromLeaseSlot(
+        final WireLeaseSlot slot,
+        final FriendlyByteBuf out,
+        final IdMap<BlockState> globalMap
+    ) {
+        final int globalBits = Math.max(1, 32 - Integer.numberOfLeadingZeros(Math.max(2, globalMap.size()) - 1));
+        if (slot.dirtyEntriesAddr == 0L || slot.dirtySlotCap <= 0) {
+            slot.owner.writeCleanWire(out, globalBits);
+            return;
+        }
+        final int[] voxels = slot.owner.unpackCleanBaseRuntimeVoxels();
+        final MemorySegment dirtySeg = MemorySegment.ofAddress(slot.dirtyEntriesAddr)
+            .reinterpret((long) slot.dirtySlotCap << 3);
+        final VarHandle longAcquireVh = ValueLayout.JAVA_LONG.varHandle();
+        for (int i = 0; i < slot.dirtySlotCap; i++) {
+            final long entry = (long) longAcquireVh.getAcquire(dirtySeg, (long) i << 3);
+            final int pos12 = ((int) (entry >>> DIRTY64_POS_SHIFT)) - 1;
+            if (pos12 >= 0 && pos12 < SECTION_VOXELS) {
+                voxels[pos12] = (int) (entry & DIRTY64_STATE_MASK);
+            }
+        }
+        writeMaterializedVoxelsVanilla(voxels, out, globalBits);
+    }
+
+    private int[] unpackCleanBaseRuntimeVoxels() {
+        final int[] ordinals = new int[SECTION_VOXELS];
+        materializeOrdinals(ordinals);
+        final int[] ids = this.paletteRuntimeIds;
+        final int palLen = ids.length;
+        for (int i = 0; i < SECTION_VOXELS; i++) {
+            final int ord = ordinals[i];
+            ordinals[i] = ids[ord >= 0 && ord < palLen ? ord : 0];
+        }
+        return ordinals;
+    }
+
+    private static void writeMaterializedVoxelsVanilla(
+        final int[] voxels4096,
+        final FriendlyByteBuf out,
+        final int globalBits
+    ) {
+        final int[] distinct = new int[256];
+        final int[] ordinals = new int[SECTION_VOXELS];
+        int distinctLen = 0;
+        boolean overflow = false;
+        for (int i = 0; i < SECTION_VOXELS; i++) {
+            final int id = voxels4096[i];
+            int found = -1;
+            for (int k = 0; k < distinctLen; k++) {
+                if (distinct[k] == id) {
+                    found = k;
+                    break;
+                }
+            }
+            if (found < 0) {
+                if (distinctLen >= 256) {
+                    overflow = true;
+                    break;
+                }
+                found = distinctLen++;
+                distinct[found] = id;
+            }
+            ordinals[i] = found;
+        }
+        if (!overflow) {
+            if (distinctLen == 1) {
+                out.writeByte(0);
+                out.writeVarInt(distinct[0]);
+                return;
+            }
+            final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(distinctLen - 1));
+            out.writeByte(bits);
+            out.writeVarInt(distinctLen);
+            for (int k = 0; k < distinctLen; k++) {
+                out.writeVarInt(distinct[k]);
+            }
+            writePackedIntsBE(ordinals, bits, out);
+            return;
+        }
+        out.writeByte(globalBits);
+        writePackedIntsBE(voxels4096, globalBits, out);
+    }
+
+    private static void writePackedIntsBE(final int[] vals4096, final int bits, final FriendlyByteBuf out) {
+        final int entriesPerLong = 64 / bits;
+        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+        final long mask = bits >= 32 ? 0xFFFF_FFFFL : ((1L << bits) - 1L);
+        int idx = 0;
+        for (int w = 0; w < numLongs; w++) {
+            long word = 0L;
+            int shift = 0;
+            for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                word |= (((long) vals4096[idx]) & mask) << shift;
+                shift += bits;
+            }
+            out.writeLong(word);
+        }
+    }
+
+    /** Deterministically drains all pooled dirty overlay blocks on shutdown ({@code S-002}). */
+    public static void drainDirtyOverlayPoolForShutdown() {
+        DIRTY_OVERLAY_POOL.drainAll();
+    }
+
+    public static long dirtyOverlayPoolBytesForTest() {
+        return DIRTY_OVERLAY_POOL.pooledBytes();
+    }
+
+    public boolean isDirtyOverlayLinearForTest() {
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        return ov != null && ov.linear;
+    }
+
+    public long dirtyOverlayAddressForTest() {
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        return ov != null ? ov.segment.address() : 0L;
+    }
+
+    public long dirtyOverlayFrozenEpochForTest() {
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        return ov != null ? (long) OVERLAY_FROZEN_EPOCH_VH.getAcquire(ov) : 0L;
+    }
+
+    public long nativeVoxelAuxPaletteIdsAddressForTest() {
+        final NativeVoxelAuxHolder aux = this.offHeapState.nativeVoxelAux;
+        return aux != null ? aux.paletteFlagLut.segment().address() + aux.paletteIdsByteOffset : 0L;
     }
 
     @Override
@@ -1149,35 +1689,33 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 outVoxelInfo[secBase + i] = lut[ord < palLen ? ord : 0];
             }
         }
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov != null && ov.count > 0) {
-            final int[] slots = ov.slots;
-            final int limit = ov.linear ? Math.min(ov.count, slots.length) : slots.length;
-            final IntFunction<BlockState> lookup = this.stateById;
-            for (int i = 0; i < limit; i++) {
-                final int entry = (int) INT_ARRAY_VH.getAcquire(slots, i);
-                if (entry == 0) {
-                    continue;
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov != null) {
+                final int ovCount = (int) OVERLAY_COUNT_VH.getAcquire(ov);
+                if (ovCount > 0) {
+                    final MemorySegment seg = ov.segment;
+                    final int limit = ov.linear ? Math.min(ovCount, ov.slotCap) : ov.slotCap;
+                    for (int i = 0; i < limit; i++) {
+                        final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) i << 3);
+                        final int pos12 = (int) (entry >>> DIRTY64_POS_SHIFT) - 1;
+                        if (pos12 < 0 || pos12 >= SECTION_VOXELS) {
+                            continue;
+                        }
+                        if ((entry & DIRTY64_COND_OPAQUE_BIT) != 0L) {
+                            return -1;
+                        }
+                        final int lightHint8 = (int) ((entry >>> DIRTY64_LIGHT_SHIFT) & 0xFFL);
+                        if ((lightHint8 & 0xF0) != 0) {
+                            hasEmission = true;
+                        }
+                        outVoxelInfo[secBase + pos12] = (byte) lightHint8;
+                    }
                 }
-                final int pos12 = (entry >>> 19) - 1;
-                if (pos12 < 0 || pos12 >= SECTION_VOXELS) {
-                    continue;
-                }
-                final BlockState st = lookup.apply(entry & STATE_ID_MASK);
-                if (st == null) {
-                    continue;
-                }
-                if (((ca.spottedleaf.moonrise.patches.starlight.blockstate.StarlightAbstractBlockState) st)
-                    .starlight$isConditionallyFullOpaque()) {
-                    return -1;
-                }
-                final int op = st.getLightDampening() & 0x0F;
-                final int em = st.getLightEmission() & 0x0F;
-                if (em > 0) {
-                    hasEmission = true;
-                }
-                outVoxelInfo[secBase + pos12] = (byte) ((em << 4) | op);
             }
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
         return hasEmission ? 1 : 0;
     }
@@ -1187,17 +1725,17 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     public boolean isUniformCleanBase() {
-        return this.palette.length == 1 && this.dirtyOverlay == null;
+        return this.palette.length == 1 && this.offHeapState.dirtyOverlay == null;
     }
 
     /**
-     * Batch-applies solid non-ticking ore replacements under a single synchronized lock, resolving
-     * base voxels via precomputed {@code paletteReplacementIds} and avoiding per-voxel lock
-     * acquisition and {@code BlockState} indirection ({@code goldleaf-ADR-030}).
+     * Batch-applies solid non-ticking ore replacements on the single-writer region/worldgen thread,
+     * resolving base voxels via precomputed {@code paletteReplacementIds} and avoiding per-voxel
+     * {@code BlockState} indirection ({@code goldleaf-ADR-030}, {@code goldleaf-ADR-045}).
      *
      * @return number of voxels mutated
      */
-    public synchronized int applyMappedOreBatch(
+    public int applyMappedOreBatch(
         final int[] pos12Buf,
         final int count,
         final int[] paletteReplacementIds,
@@ -1207,58 +1745,72 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             return 0;
         }
         final int palLen = this.palette.length;
-        final DirtyOverlay initialOv = this.dirtyOverlay;
+        final OffHeapDirtyOverlay initialOv = this.offHeapState.dirtyOverlay;
         if (palLen == 1 && initialOv == null) {
             final int replId = paletteReplacementIds[0];
             if (replId < 0) {
                 return 0;
             }
-            if (count > DirtyOverlay.LINEAR_CAP) {
-                int cap = DirtyOverlay.INITIAL_HASH_CAP;
+            final BlockState replState = this.stateById.apply(replId);
+            if (count > OffHeapDirtyOverlay.LINEAR_CAP) {
+                int cap = OffHeapDirtyOverlay.INITIAL_HASH_CAP;
                 while ((count + 1) * 4 >= cap * 3 && cap < 4096) {
                     cap <<= 1;
                 }
-                final int[] table = new int[cap];
+                final long byteSize = (long) cap << 3;
+                final NativeOffHeapAllocator.@Nullable NativeBlock block = DIRTY_OVERLAY_POOL.tryAcquireBudgeted(byteSize);
+                final MemorySegment seg = block != null ? block.segment() : MemorySegment.ofArray(new long[cap]);
+                if (block != null) {
+                    seg.asSlice(0L, byteSize).fill((byte) 0);
+                }
                 final int mask = cap - 1;
+                final long metaBits = packDirtyMetaBits(replId, replState);
                 long oMask = 0L;
                 int inserted = 0;
                 for (int i = 0; i < count; i++) {
                     final int pos12 = pos12Buf[i] & 0xFFF;
-                    final int key = pos12 + 1;
-                    final int encoded = (key << 19) | (replId & STATE_ID_MASK);
+                    final long key = (long) (pos12 + 1);
+                    final long encoded = (key << DIRTY64_POS_SHIFT) | metaBits;
                     int slot = ((pos12 * 0x9E3779B9) >>> 20) & mask;
                     while (true) {
-                        final int cur = table[slot];
-                        if (cur == 0) {
-                            table[slot] = encoded;
+                        final long cur = (long) SEG_LONG_LE_VH.get(seg, (long) slot << 3);
+                        final long curKey = cur >>> DIRTY64_POS_SHIFT;
+                        if (curKey == 0L) {
+                            SEG_LONG_LE_VH.set(seg, (long) slot << 3, encoded);
                             inserted++;
                             oMask |= 1L << YZX_TO_OCTANT6[pos12];
                             break;
                         }
-                        if ((cur >>> 19) == key) {
-                            table[slot] = encoded;
+                        if (curKey == key) {
+                            SEG_LONG_LE_VH.set(seg, (long) slot << 3, encoded);
                             break;
                         }
                         slot = (slot + 1) & mask;
                     }
                 }
-                this.dirtyOverlay = new DirtyOverlay(table, false, inserted, 1, oMask);
+                if (block != null) {
+                    ensureOffHeapCleanerRegistered();
+                }
+                RELEASER_DIRTY_VH.setVolatile(
+                    this.offHeapState,
+                    new OffHeapDirtyOverlay(block, seg, cap, false, inserted, 1, oMask)
+                );
                 return inserted;
             }
             for (int i = 0; i < count; i++) {
-                putDirtyLocked(pos12Buf[i] & 0xFFF, replId);
+                putDirty(pos12Buf[i] & 0xFFF, replId, replState);
             }
             return count;
         }
         int mutated = 0;
         for (int i = 0; i < count; i++) {
             final int pos12 = pos12Buf[i] & 0xFFF;
-            final DirtyOverlay ov = this.dirtyOverlay;
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
             final int replId;
             if (ov != null) {
-                final int dirtyId = ov.lookup(pos12);
-                if (dirtyId >= 0) {
-                    replId = dirtyStateIdMapper.applyAsInt(dirtyId);
+                final long dirtyEntry = ov.lookupEntry(pos12);
+                if (dirtyEntry != 0L) {
+                    replId = dirtyStateIdMapper.applyAsInt((int) dirtyEntry);
                 } else {
                     final int ord = queryVoxelOrdinal(pos12);
                     replId = (ord >= 0 && ord < palLen) ? paletteReplacementIds[ord] : -1;
@@ -1268,7 +1820,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 replId = (ord >= 0 && ord < palLen) ? paletteReplacementIds[ord] : -1;
             }
             if (replId >= 0) {
-                putDirtyLocked(pos12, replId);
+                putDirty(pos12, replId, this.stateById.apply(replId));
                 mutated++;
             }
         }
@@ -1276,7 +1828,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     /**
-     * Returns a zero-copy {@link ByteBuffer} slice of this section's Mode A payload.
+     * Returns a zero-copy {@link ByteBuffer} slice of this section's `.lca` payload.
      */
     public ByteBuffer sliceDirectPayloadBuffer() {
         final SlabSliceView view = this.sliceView;
@@ -1285,12 +1837,12 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
 
     /**
      * Returns {@code true} if this off-heap slice's wire layout is strictly compatible with
-     * on-disk {@code .lca} Mode A CBIT T6b validation for zero-copy gather-writes.
+     * on-disk {@code .lca} CBIT T6b validation for zero-copy gather-writes.
      *
      * <p>Active in-memory C11 {@code BLOCK_MODE_FLAT_BITPACK} slabs pad {@code flatBits} to
      * power-of-2 widths ({@code 1, 2, 4, 8, 12}) for branchless SIMD reads, whereas the on-disk
      * {@code .lca} format requires exact {@code ceilLog2(paletteLen)}. When padded, callers fall
-     * back cleanly to {@link #toMaterializedModeASection()} ({@code goldleaf-ADR-040}, {@code S-004}).</p>
+     * back cleanly to {@link #toMaterializedLcaSection()} ({@code goldleaf-ADR-040}, {@code S-004}).</p>
      */
     public boolean isDirectGatherWriteCompatible() {
         if ((this.blockMode & 3) != BLOCK_MODE_FLAT_BITPACK) {
@@ -1305,13 +1857,13 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     /**
-     * Emits a zero-copy {@link LcaModeABlockSection.DirectModeASectionRef} for ordered vectored
+     * Emits a zero-copy {@link LcaBlockSection.DirectSectionRef} for ordered vectored
      * {@code FileChannel.write(ByteBuffer[])} gather writes ({@code goldleaf-ADR-030}). Performs
      * zero {@code byte[]} allocations or copies.
      */
-    public LcaModeABlockSection.DirectModeASectionRef toDirectModeASectionRef() {
+    public LcaBlockSection.DirectSectionRef toDirectSectionRef() {
         final SlabSliceView view = this.sliceView;
-        return new LcaModeABlockSection.DirectModeASectionRef(
+        return new LcaBlockSection.DirectSectionRef(
             this.curveId & 3,
             this.blockMode & 3,
             this.flatBits & 0xFF,
@@ -1326,7 +1878,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     /**
      * Pins the backing GPU slab (if any) for the duration of a vectored gather write
      * ({@code S-002}). Disk-read off-heap backings keep their {@link ByteBuffer} alive via
-     * {@link LcaModeABlockSection.DirectModeASectionRef} and return {@code true}.
+     * {@link LcaBlockSection.DirectSectionRef} and return {@code true}.
      */
     public boolean tryPinForGatherWrite() {
         synchronized (this.gatherPinEvacLock) {
@@ -1408,15 +1960,17 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             if (aux == null) {
                 return false;
             }
-            // Single volatile capture on owning region TickThread guarantees consistent snapshot for
-            // uniform-flag collapse and dirty_entries mirror (S-001, S-005).
-            final DirtyOverlay ov = this.dirtyOverlay;
-            aux.syncDirtyOverlay(ov, this.stateById);
-            if (aux.uniformFlags4 >= 0 && aux.syncedDirtyCount == 0) {
+            // Single volatile capture on owning region TickThread binds C11 directly to the live
+            // 8-byte pooled OffHeapDirtyOverlay under QSBR with zero mirror copy (goldleaf-ADR-045).
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            final int ovCount = ov != null ? (int) OVERLAY_COUNT_VH.getAcquire(ov) : 0;
+            if (aux.uniformFlags4 >= 0 && ovCount == 0) {
                 outView.payloadAddr = 0L;
                 outView.paletteFlagsAddr = 0L;
                 outView.dirtyEntriesAddr = 0L;
                 outView.dirtyCount = 0;
+                outView.dirtySlotCap = 0;
+                outView.dirtyIsLinear = 0;
                 outView.palLen = palLen;
                 outView.flatBits = 0;
                 outView.tileMode = SectionVoxelTileArena.TILE_MODE_UNIFORM;
@@ -1427,10 +1981,19 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             final MemorySegment slabSeg = MemorySegment.ofBuffer(view.slabBuf);
             outView.payloadAddr = slabSeg.address() + view.payloadOffset;
             outView.paletteFlagsAddr = aux.paletteFlagLut.segment().address();
-            outView.dirtyCount = aux.syncedDirtyCount;
-            outView.dirtyEntriesAddr = (aux.syncedDirtyCount > 0 && aux.dirtyMirrorBlock != null)
-                ? aux.dirtyMirrorBlock.segment().address()
-                : 0L;
+            outView.dirtyCount = ovCount;
+            if (ov != null && ovCount > 0) {
+                if (!ov.segment.isNative()) {
+                    return false;
+                }
+                outView.dirtyEntriesAddr = ov.segment.address();
+                outView.dirtySlotCap = ov.linear ? Math.min(ovCount, ov.slotCap) : ov.slotCap;
+                outView.dirtyIsLinear = ov.linear ? (byte) 1 : (byte) 0;
+            } else {
+                outView.dirtyEntriesAddr = 0L;
+                outView.dirtySlotCap = 0;
+                outView.dirtyIsLinear = 0;
+            }
             outView.palLen = palLen;
             outView.flatBits = flatMode ? fb : (this.curveId & 3);
             outView.tileMode = flatMode
@@ -1447,12 +2010,12 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     private @Nullable NativeVoxelAuxHolder getOrCreateNativeVoxelAux() {
-        NativeVoxelAuxHolder aux = this.nativeVoxelAux;
+        NativeVoxelAuxHolder aux = this.offHeapState.nativeVoxelAux;
         if (aux != null) {
             return aux;
         }
         synchronized (this.nativeAuxLock) {
-            aux = this.nativeVoxelAux;
+            aux = this.offHeapState.nativeVoxelAux;
             if (aux != null) {
                 return aux;
             }
@@ -1495,10 +2058,15 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                     }
                 }
             }
-            final long blockBytes = deltaRoaringMode
+            final long paletteIdsByteOffset = deltaRoaringMode
                 ? (DELTA_ROARING_AUX_HEADER_BYTES + (long) diffCount * 4L)
                 : 256L;
-            final NativeOffHeapAllocator.NativeBlock lut = NativeOffHeapAllocator.allocateZeroed(blockBytes, 64L, true);
+            final long blockBytes = paletteIdsByteOffset + (long) palLen * 4L;
+            final NativeOffHeapAllocator.@Nullable NativeBlock lut =
+                NativeOffHeapAllocator.tryAllocateZeroed(blockBytes, 64L, false);
+            if (lut == null) {
+                return null;
+            }
             final MemorySegment seg = lut.segment();
             for (int i = 0; i < palLen; i++) {
                 seg.set(ValueLayout.JAVA_BYTE, i, palFlags[i]);
@@ -1519,6 +2087,9 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                     }
                 }
             }
+            for (int i = 0; i < palLen; i++) {
+                seg.set(INT_LE, paletteIdsByteOffset + (long) i * 4L, this.paletteRuntimeIds[i]);
+            }
             byte summary = 0;
             if (!anyNonAir) {
                 summary |= SectionVoxelTileArena.TILE_SUMMARY_ALL_AIR;
@@ -1530,9 +2101,9 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 summary |= SectionVoxelTileArena.TILE_SUMMARY_HAS_SPECIAL;
             }
             final byte uniformFlags4 = allSameFlags ? (byte) (firstFlags & 0x0F) : (byte) -1;
-            aux = new NativeVoxelAuxHolder(lut, summary, uniformFlags4);
-            this.nativeVoxelAux = aux;
-            this.nativeVoxelAuxCleanable = NATIVE_VOXEL_AUX_CLEANER.register(this, aux);
+            aux = new NativeVoxelAuxHolder(lut, paletteIdsByteOffset, summary, uniformFlags4);
+            ensureOffHeapCleanerRegistered();
+            RELEASER_AUX_VH.setVolatile(this.offHeapState, aux);
             return aux;
         }
     }
@@ -1570,19 +2141,19 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     /**
-     * Materializes an {@link LcaModeABlockSection} wrapper on demand for {@code anvil-api:1.0.0}
-     * disk serialization ({@code writeFreshChunkDirectModeA}) by slicing only the compact Mode A
+     * Materializes an {@link LcaBlockSection} wrapper on demand for {@code anvil-api:1.0.0}
+     * disk serialization ({@code writeFreshChunkDirect}) by slicing only the compact Mode A
      * payload bytes (zero voxel decompression or re-encoding).
      */
-    public @Nullable LcaModeABlockSection toMaterializedModeASection() {
+    public @Nullable LcaBlockSection toMaterializedLcaSection() {
         TOTAL_MATERIALIZED_COPIES.incrementAndGet();
         if ((this.blockMode & 3) == BLOCK_MODE_FLAT_BITPACK) {
-            return LcaModeABlockSection.encodeFromRuntimeVoxels(materializeRuntimeVoxels(null));
+            return LcaBlockSection.encodeFromRuntimeVoxels(materializeRuntimeVoxels(null));
         }
         final SlabSliceView view = this.sliceView;
         final byte[] compactCopy = new byte[this.payloadLength];
         view.slabBuf.get(view.payloadOffset, compactCopy, 0, this.payloadLength);
-        return LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+        return LcaBlockSection.fromPreEncodedDeltaRoaring(
             compactCopy,
             0,
             this.payloadLength,
@@ -1596,7 +2167,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     /**
      * Emits a standalone {@code .lca} {@code SectionFrame} directly from the pinned off-heap slab
      * for {@code LCA_NET_V1} wire streaming without inflating voxels or allocating an intermediate
-     * {@link LcaModeABlockSection}.
+     * {@link LcaBlockSection}.
      */
     public byte[] toWireSectionFrameBytes() {
         final int palLen = this.paletteRuntimeIds.length;
@@ -1632,42 +2203,60 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     public int[] exportDirtyOverlayEntries() {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null) {
-            return new int[0];
-        }
-        final int count = ov.count;
-        if (count <= 0) {
-            return new int[0];
-        }
-        final int[] slots = ov.slots;
-        final int limit = ov.linear ? Math.min(count, slots.length) : slots.length;
-        final int[] out = new int[count];
-        int n = 0;
-        for (int i = 0; i < limit; i++) {
-            final int entry = (int) INT_ARRAY_VH.getAcquire(slots, i);
-            if (entry != 0) {
-                if (n == out.length) {
-                    return Arrays.copyOf(out, n);
-                }
-                out[n++] = entry;
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null) {
+                return new int[0];
             }
+            final int count = (int) OVERLAY_COUNT_VH.getAcquire(ov);
+            if (count <= 0) {
+                return new int[0];
+            }
+            final MemorySegment seg = ov.segment;
+            final int limit = ov.linear ? Math.min(count, ov.slotCap) : ov.slotCap;
+            final int[] out = new int[count];
+            int n = 0;
+            for (int i = 0; i < limit; i++) {
+                final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) i << 3);
+                final int key = (int) (entry >>> DIRTY64_POS_SHIFT);
+                if (key != 0) {
+                    if (n == out.length) {
+                        return Arrays.copyOf(out, n);
+                    }
+                    final int stateId = (int) entry;
+                    out[n++] = (key << 19) | (stateId & LCAS_WIRE_STATE_ID_MASK);
+                }
+            }
+            return n == out.length ? out : Arrays.copyOf(out, n);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
-        return n == out.length ? out : Arrays.copyOf(out, n);
     }
 
-    synchronized int @Nullable [] snapshotDirtyMergedVoxels() {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null || ov.count == 0) {
-            return null;
+    int @Nullable [] snapshotDirtyMergedVoxels() {
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                return null;
+            }
+            return materializeRuntimeVoxels(ov);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
-        return materializeRuntimeVoxels(ov);
     }
 
-    public synchronized @Nullable OffHeapCompactionResult promoteToOffHeapFlatBitPack(
+    public @Nullable OffHeapCompactionResult promoteToOffHeapFlatBitPack(
         final GoldLeafActivePinnedArena arena
     ) {
-        final int[] voxels = materializeRuntimeVoxels(this.dirtyOverlay);
+        final int[] voxels;
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            voxels = materializeRuntimeVoxels(this.offHeapState.dirtyOverlay);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
+        }
         return encodeFlatBitPackToActiveSlab(
             voxels,
             arena,
@@ -1677,14 +2266,20 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         );
     }
 
-    public synchronized @Nullable OffHeapCompactionResult compactDirtyToOffHeapSlabOffThread(
+    public @Nullable OffHeapCompactionResult compactDirtyToOffHeapSlabOffThread(
         final GoldLeafActivePinnedArena arena
     ) {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null || ov.count == 0) {
-            return null;
+        final int[] voxels;
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                return null;
+            }
+            voxels = materializeRuntimeVoxels(ov);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
-        final int[] voxels = materializeRuntimeVoxels(ov);
         return encodeFlatBitPackToActiveSlab(
             voxels,
             arena,
@@ -1713,10 +2308,10 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if (runtimeVoxels4096 == null || runtimeVoxels4096.length != SECTION_VOXELS || arena == null) {
             return null;
         }
-        final int firstId = runtimeVoxels4096[0] & STATE_ID_MASK;
+        final int firstId = runtimeVoxels4096[0];
         boolean allUniform = true;
         for (int i = 1; i < SECTION_VOXELS; i++) {
-            if ((runtimeVoxels4096[i] & STATE_ID_MASK) != firstId) {
+            if (runtimeVoxels4096[i] != firstId) {
                 allUniform = false;
                 break;
             }
@@ -1742,7 +2337,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         int hashMask = hashCap - 1;
 
         for (int i = 0; i < SECTION_VOXELS; i++) {
-            final int id = runtimeVoxels4096[i] & STATE_ID_MASK;
+            final int id = runtimeVoxels4096[i];
             int slot = (id * 0x9E3779B9) & hashMask;
             int ord = -1;
             while (true) {
@@ -1802,7 +2397,10 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
 
         final int requiredBytes = (SECTION_VOXELS * flatBits + 7) >>> 3;
-        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.checkoutWriterSlab(-1, requiredBytes);
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.tryCheckoutWriterSlab(-1, requiredBytes);
+        if (slab == null) {
+            return null;
+        }
         try {
             final int payloadOffset = slab.bumpCursor();
             final ByteBuffer slabBuf = slab.buffer();
@@ -1824,7 +2422,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 octreeMask = packOrdinalsFlatBitpackJava(ordinals, flatBits, slabBuf, payloadOffset, requiredBytes);
             }
             slab.commitBytes(requiredBytes);
-            final GoldLeafOffHeapModeABlockSectionBacking backing = new GoldLeafOffHeapModeABlockSectionBacking(
+            final GoldLeafOffHeapBlockSectionBacking backing = new GoldLeafOffHeapBlockSectionBacking(
                 slab,
                 slabBuf,
                 payloadOffset,
@@ -1942,12 +2540,407 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         return octreeMask;
     }
 
-    public synchronized GoldLeafModeABlockSectionBacking.@Nullable CompactionResult compactDirtyOffThread() {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null || ov.count == 0) {
+    /**
+     * Activates a 2-bit ({@code 1,024 B}) GPU terrain writeback section directly into an off-heap
+     * {@link GoldLeafActivePinnedArena.ActiveSlab} with zero Java-heap {@code byte[]} allocations
+     * ({@code goldleaf-ADR-045} {@code ZCR-01}, {@code S-002}, {@code S-004}).
+     *
+     * @return unified off-heap backing, or {@code null} fail-closed if inputs are invalid or
+     *         {@code arena} is over its off-heap budget
+     */
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromPacked2BitWordsToActiveSlab(
+        final int[] words256,
+        final BlockState[] palette,
+        final @Nullable String worldId,
+        final GoldLeafActivePinnedArena arena
+    ) {
+        if (words256 == null || words256.length != 256
+            || palette == null || palette.length < 2 || palette.length > 4
+            || arena == null || arena.isOverOffHeapBudget()) {
             return null;
         }
-        final int[] voxels = materializeRuntimeVoxels(ov);
+        final int[] runtimeIds = resolvePaletteRuntimeIds(palette);
+        if (runtimeIds == null) {
+            return null;
+        }
+        final int requiredBytes = 1024;
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.tryCheckoutWriterSlab(-1, requiredBytes);
+        if (slab == null) {
+            return null;
+        }
+        try {
+            final int payloadOffset = slab.bumpCursor();
+            final ByteBuffer slabBuf = slab.buffer();
+            final MemorySegment dstSeg = MemorySegment.ofBuffer(slabBuf);
+            long octreeMask = 0L;
+            for (int w = 0; w < 256; w++) {
+                final int word = words256[w];
+                dstSeg.set(INT_LE, (long) payloadOffset + ((long) w << 2), word);
+                if (word != 0) {
+                    final int yzBase = w << 4;
+                    int rem = word;
+                    for (int lx = 0; lx < 16 && rem != 0; lx++, rem >>>= 2) {
+                        if ((rem & 3) != 0) {
+                            octreeMask |= 1L << YZX_TO_OCTANT6[yzBase | lx];
+                        }
+                    }
+                }
+            }
+            slab.commitBytes(requiredBytes);
+            final GoldLeafOffHeapBlockSectionBacking backing = new GoldLeafOffHeapBlockSectionBacking(
+                slab,
+                slabBuf,
+                payloadOffset,
+                requiredBytes,
+                CURVE_YZX,
+                BLOCK_MODE_FLAT_BITPACK,
+                2,
+                octreeMask,
+                palette.clone(),
+                runtimeIds,
+                EMPTY_SHORTS,
+                null,
+                resolveConfiguredHotPromoteThreshold(),
+                Block::stateById,
+                Block::getId,
+                worldId
+            );
+            slab.registerEvacuableBacking(backing);
+            arena.recordZeroCopySectionActivated();
+            return backing;
+        } finally {
+            arena.returnWriterSlab(slab);
+        }
+    }
+
+    /**
+     * Activates a 4-bit ({@code 2,048 B}) GPU surface writeback section directly into an off-heap
+     * {@link GoldLeafActivePinnedArena.ActiveSlab} with zero Java-heap {@code byte[]} allocations
+     * ({@code goldleaf-ADR-045} {@code ZCR-01}, {@code S-002}, {@code S-004}).
+     */
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromPacked4BitLongsToActiveSlab(
+        final long[] longs256,
+        final BlockState[] palette,
+        final @Nullable String worldId,
+        final GoldLeafActivePinnedArena arena
+    ) {
+        if (longs256 == null || longs256.length != 256
+            || palette == null || palette.length < 2 || palette.length > 16
+            || arena == null || arena.isOverOffHeapBudget()) {
+            return null;
+        }
+        final int[] runtimeIds = resolvePaletteRuntimeIds(palette);
+        if (runtimeIds == null) {
+            return null;
+        }
+        final int requiredBytes = 2048;
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.tryCheckoutWriterSlab(-1, requiredBytes);
+        if (slab == null) {
+            return null;
+        }
+        try {
+            final int payloadOffset = slab.bumpCursor();
+            final ByteBuffer slabBuf = slab.buffer();
+            final MemorySegment dstSeg = MemorySegment.ofBuffer(slabBuf);
+            long octreeMask = 0L;
+            for (int w = 0; w < 256; w++) {
+                final long word = longs256[w];
+                dstSeg.set(LONG_LE, (long) payloadOffset + ((long) w << 3), word);
+                if (word != 0L) {
+                    final int yzBase = w << 4;
+                    long rem = word;
+                    for (int lx = 0; lx < 16 && rem != 0L; lx++, rem >>>= 4) {
+                        if ((rem & 0xFL) != 0L) {
+                            octreeMask |= 1L << YZX_TO_OCTANT6[yzBase | lx];
+                        }
+                    }
+                }
+            }
+            slab.commitBytes(requiredBytes);
+            final GoldLeafOffHeapBlockSectionBacking backing = new GoldLeafOffHeapBlockSectionBacking(
+                slab,
+                slabBuf,
+                payloadOffset,
+                requiredBytes,
+                CURVE_YZX,
+                BLOCK_MODE_FLAT_BITPACK,
+                4,
+                octreeMask,
+                palette.clone(),
+                runtimeIds,
+                EMPTY_SHORTS,
+                null,
+                resolveConfiguredHotPromoteThreshold(),
+                Block::stateById,
+                Block::getId,
+                worldId
+            );
+            slab.registerEvacuableBacking(backing);
+            arena.recordZeroCopySectionActivated();
+            return backing;
+        } finally {
+            arena.returnWriterSlab(slab);
+        }
+    }
+
+    /**
+     * Copies a GPU-packed {@code BLOCK_MODE_FLAT_BITPACK} slice from {@code srcBuf} directly into
+     * an off-heap {@link GoldLeafActivePinnedArena.ActiveSlab} with zero Java-heap {@code byte[]}
+     * allocations ({@code goldleaf-ADR-045} {@code ZCR-01}, {@code S-002}, {@code S-004}).
+     */
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromOffHeapFlatBufferToActiveSlab(
+        final ByteBuffer srcBuf,
+        final int srcOffset,
+        final int flatBits,
+        final BlockState[] palette,
+        final long octreeOccupancyMask64,
+        final @Nullable String worldId,
+        final GoldLeafActivePinnedArena arena
+    ) {
+        return fromOffHeapFlatBufferToActiveSlab(
+            srcBuf,
+            srcOffset,
+            flatBits,
+            palette,
+            octreeOccupancyMask64 >= 0L,
+            octreeOccupancyMask64,
+            worldId,
+            arena
+        );
+    }
+
+    /**
+     * Copies a {@code BLOCK_MODE_FLAT_BITPACK} slice from {@code srcBuf} directly into an
+     * unpinned ({@code deviceIndex = -1}) off-heap {@link GoldLeafActivePinnedArena.ActiveSlab}
+     * with an explicit {@code hasOctreeOccupancyMask} flag so full 64-bit masks with bit 63 set
+     * never trigger a redundant 4,096-voxel rescan ({@code goldleaf-ADR-045} {@code ZCR-01}, {@code S-001}, {@code S-002}).
+     */
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromOffHeapFlatBufferToActiveSlab(
+        final ByteBuffer srcBuf,
+        final int srcOffset,
+        final int flatBits,
+        final BlockState[] palette,
+        final boolean hasOctreeOccupancyMask,
+        final long octreeOccupancyMask64,
+        final @Nullable String worldId,
+        final GoldLeafActivePinnedArena arena
+    ) {
+        if (srcBuf == null || palette == null || palette.length < 2
+            || flatBits < 1 || flatBits > 12
+            || arena == null || arena.isOverOffHeapBudget()) {
+            return null;
+        }
+        final int requiredBytes = (SECTION_VOXELS * flatBits + 7) >>> 3;
+        if (srcOffset < 0 || srcOffset + requiredBytes > srcBuf.capacity()) {
+            return null;
+        }
+        final int[] runtimeIds = resolvePaletteRuntimeIds(palette);
+        if (runtimeIds == null) {
+            return null;
+        }
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.tryCheckoutWriterSlab(-1, requiredBytes);
+        if (slab == null) {
+            return null;
+        }
+        try {
+            final int payloadOffset = slab.bumpCursor();
+            final ByteBuffer slabBuf = slab.buffer();
+            MemorySegment.copy(
+                MemorySegment.ofBuffer(srcBuf),
+                srcOffset,
+                MemorySegment.ofBuffer(slabBuf),
+                payloadOffset,
+                requiredBytes
+            );
+            final long octreeMask = hasOctreeOccupancyMask
+                ? octreeOccupancyMask64
+                : computeFlatBitpackOctreeMask(slabBuf, payloadOffset, requiredBytes, flatBits);
+            slab.commitBytes(requiredBytes);
+            final GoldLeafOffHeapBlockSectionBacking backing = new GoldLeafOffHeapBlockSectionBacking(
+                slab,
+                slabBuf,
+                payloadOffset,
+                requiredBytes,
+                CURVE_YZX,
+                BLOCK_MODE_FLAT_BITPACK,
+                flatBits,
+                octreeMask,
+                palette.clone(),
+                runtimeIds,
+                EMPTY_SHORTS,
+                null,
+                resolveConfiguredHotPromoteThreshold(),
+                Block::stateById,
+                Block::getId,
+                worldId
+            );
+            slab.registerEvacuableBacking(backing);
+            arena.recordZeroCopySectionActivated();
+            return backing;
+        } finally {
+            arena.returnWriterSlab(slab);
+        }
+    }
+
+    /**
+     * Copies a pre-encoded {@code BLOCK_MODE_DELTA_ROARING*} slice from {@code srcBuf} directly
+     * into an off-heap {@link GoldLeafActivePinnedArena.ActiveSlab} and validates/activates it
+     * without allocating a heap {@code byte[]} or legacy {@code GoldLeafDirectBlockSectionBacking}
+     * ({@code goldleaf-ADR-045} {@code ZCR-01}, {@code S-002}, {@code S-004}).
+     */
+    public static @Nullable GoldLeafOffHeapBlockSectionBacking fromOffHeapDeltaRoaringToActiveSlab(
+        final ByteBuffer srcBuf,
+        final int srcOffset,
+        final int payloadLength,
+        final int curveId,
+        final int blockMode,
+        final long octreeOccupancyMask64,
+        final BlockState[] palette,
+        final int[] paletteRuntimeIds,
+        final @Nullable String worldId,
+        final GoldLeafActivePinnedArena arena
+    ) {
+        if (srcBuf == null || payloadLength <= 0 || srcOffset < 0 || srcOffset + payloadLength > srcBuf.capacity()
+            || palette == null || paletteRuntimeIds == null
+            || palette.length < 2 || palette.length != paletteRuntimeIds.length
+            || arena == null || arena.isOverOffHeapBudget()) {
+            return null;
+        }
+        final GoldLeafActivePinnedArena.ActiveSlab slab = arena.tryCheckoutWriterSlab(-1, payloadLength);
+        if (slab == null) {
+            return null;
+        }
+        try {
+            final int payloadOffset = slab.bumpCursor();
+            final ByteBuffer slabBuf = slab.buffer();
+            MemorySegment.copy(
+                MemorySegment.ofBuffer(srcBuf),
+                srcOffset,
+                MemorySegment.ofBuffer(slabBuf),
+                payloadOffset,
+                payloadLength
+            );
+            final GoldLeafOffHeapBlockSectionBacking backing = tryActivateFromOffHeap(
+                slab,
+                slabBuf,
+                payloadOffset,
+                payloadLength,
+                curveId,
+                blockMode,
+                octreeOccupancyMask64,
+                palette.clone(),
+                paletteRuntimeIds.clone(),
+                worldId
+            );
+            if (backing == null) {
+                return null;
+            }
+            slab.commitBytes(payloadLength);
+            arena.recordZeroCopySectionActivated();
+            return backing;
+        } finally {
+            arena.returnWriterSlab(slab);
+        }
+    }
+
+    private static int @Nullable [] resolvePaletteRuntimeIds(final BlockState[] palette) {
+        final int[] ids = new int[palette.length];
+        for (int i = 0; i < palette.length; i++) {
+            final BlockState st = palette[i];
+            if (st == null) {
+                return null;
+            }
+            ids[i] = Block.getId(st);
+        }
+        return ids;
+    }
+
+    /**
+     * Expands a clean {@code BLOCK_MODE_FLAT_BITPACK} off-heap section ({@code flatBits} in
+     * {@code 1..4}) directly from its {@link GoldLeafActivePinnedArena.ActiveSlab} into a
+     * {@code long[256]} 4-bit row array for GPU wire encoding without intermediate {@code byte[]}
+     * copies ({@code goldleaf-ADR-045} {@code ZCR-01}, {@code ZCR-07}).
+     *
+     * @return expanded 4-bit rows, or {@code null} fail-closed if dirty or incompatible
+     */
+    public long @Nullable [] extractFlatBitpackTo4BitLongs() {
+        if ((this.blockMode & 3) != BLOCK_MODE_FLAT_BITPACK || dirtyCount() != 0) {
+            return null;
+        }
+        final int bpv = this.flatBits & 0xFF;
+        if (bpv < 1 || bpv > 4) {
+            return null;
+        }
+        final SlabSliceView view = this.sliceView;
+        final MemorySegment seg = MemorySegment.ofBuffer(view.slabBuf);
+        final long baseOff = view.payloadOffset;
+        final long[] longs = new long[256];
+        if (bpv == 4) {
+            for (int w = 0; w < 256; w++) {
+                longs[w] = seg.get(LONG_LE, baseOff + ((long) w << 3));
+            }
+            return longs;
+        }
+        if (bpv == 2) {
+            for (int w = 0; w < 256; w++) {
+                longs[w] = dev.leafcraft.goldleaf.worldgen.CompactSectionWritebackApplier.spread2To4(
+                    seg.get(INT_LE, baseOff + ((long) w << 2))
+                );
+            }
+            return longs;
+        }
+        if (bpv == 1) {
+            for (int w = 0; w < 256; w++) {
+                final int bits16 = Short.toUnsignedInt(seg.get(SHORT_LE, baseOff + ((long) w << 1)));
+                long acc = 0L;
+                for (int i = 0; i < 16; i++) {
+                    if (((bits16 >>> i) & 1) != 0) {
+                        acc |= (1L << (i << 2));
+                    }
+                }
+                longs[w] = acc;
+            }
+            return longs;
+        }
+        // bpv == 3
+        final int requiredBytes = (SECTION_VOXELS * 3) >>> 3;
+        for (int w = 0; w < 256; w++) {
+            final int rowBitBase = w * 48;
+            long acc = 0L;
+            for (int px = 0; px < 16; px++) {
+                final int bitPos = rowBitBase + px * 3;
+                final int byteIdx = bitPos >>> 3;
+                final int shift = bitPos & 7;
+                int raw = Byte.toUnsignedInt(seg.get(ValueLayout.JAVA_BYTE, baseOff + byteIdx)) >>> shift;
+                if (shift + 3 > 8 && byteIdx + 1 < requiredBytes) {
+                    raw |= Byte.toUnsignedInt(seg.get(ValueLayout.JAVA_BYTE, baseOff + byteIdx + 1)) << (8 - shift);
+                }
+                acc |= ((long) (raw & 7)) << (px << 2);
+            }
+            longs[w] = acc;
+        }
+        return longs;
+    }
+
+    /**
+     * @deprecated Legacy heap {@link GoldLeafDirectBlockSectionBacking} compaction path retained
+     *             only for legacy unit tests; production callers must use
+     *             {@link #compactDirtyToOffHeapSlabOffThread(GoldLeafActivePinnedArena)}
+     *             ({@code goldleaf-ADR-045} {@code ZCR-01}).
+     */
+    @Deprecated(forRemoval = false)
+    public GoldLeafDirectBlockSectionBacking.@Nullable CompactionResult compactDirtyOffThread() {
+        final int[] voxels;
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                return null;
+            }
+            voxels = materializeRuntimeVoxels(ov);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
+        }
         final int firstId = voxels[0];
         boolean uniform = true;
         for (int i = 1; i < SECTION_VOXELS; i++) {
@@ -1958,12 +2951,12 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
         if (uniform) {
             final BlockState uniformState = this.stateById.apply(firstId);
-            return new GoldLeafModeABlockSectionBacking.CompactionResult(
+            return new GoldLeafDirectBlockSectionBacking.CompactionResult(
                 null,
                 uniformState != null ? uniformState : this.palette[0]
             );
         }
-        final GoldLeafModeABlockSectionBacking compacted = GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(
+        final GoldLeafDirectBlockSectionBacking compacted = GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(
             voxels,
             this.worldId,
             this.stateById,
@@ -1972,12 +2965,12 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         if (compacted == null) {
             return null;
         }
-        return new GoldLeafModeABlockSectionBacking.CompactionResult(compacted, compacted.uniformFallback());
+        return new GoldLeafDirectBlockSectionBacking.CompactionResult(compacted, compacted.uniformFallback());
     }
 
     public int @Nullable [] extractCleanDictVoxels(final int[] paletteDictIds) {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov != null && ov.count > 0) {
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        if (ov != null && (int) OVERLAY_COUNT_VH.getAcquire(ov) > 0) {
             return null;
         }
         if (paletteDictIds == null || paletteDictIds.length < this.palette.length) {
@@ -2001,18 +2994,31 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     @Override
     public BlockState getByIndex(final int index) {
         final int pos12 = index & 0xFFF;
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov != null) {
-            final int overrideId = ov.lookup(pos12);
-            if (overrideId >= 0) {
-                final BlockState st = this.stateById.apply(overrideId);
-                return st != null ? st : this.palette[0];
+        // Clean-section QSBR bypass: skip enterAdHocRead/exitAdHocRead completely when no overlay exists (S-002).
+        final OffHeapDirtyOverlay fastOv = this.offHeapState.dirtyOverlay;
+        if (fastOv != null) {
+            final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+            try {
+                final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+                if (ov != null) {
+                    final long overrideEntry = ov.lookupEntry(pos12);
+                    if (overrideEntry != 0L) {
+                        final BlockState st = this.stateById.apply((int) overrideEntry);
+                        return st != null ? st : this.palette[0];
+                    }
+                }
+            } finally {
+                QsbrReclaimer.exitAdHocRead(qsbrEntered);
             }
         }
+        final BlockState[] pal = this.palette;
+        if (pal.length == 1) {
+            return pal[0];
+        }
         final int ord = queryVoxelOrdinal(pos12);
-        return (ord >= 0 && ord < this.palette.length)
-            ? this.palette[ord]
-            : (this.palette.length > 0 ? this.palette[0] : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+        return (ord >= 0 && ord < pal.length)
+            ? pal[ord]
+            : (pal.length > 0 ? pal[0] : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
     }
 
     @Override
@@ -2021,20 +3027,20 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     @Override
-    public synchronized void setByIndex(final int index, final BlockState value) {
+    public void setByIndex(final int index, final BlockState value) {
         Objects.requireNonNull(value, "value");
         final int pos12 = index & 0xFFF;
-        final int newId = this.idByState.applyAsInt(value) & STATE_ID_MASK;
-        putDirtyLocked(pos12, newId);
+        final int newId = this.idByState.applyAsInt(value);
+        putDirty(pos12, newId, value);
     }
 
     @Override
-    public synchronized BlockState getAndSet(final int x, final int y, final int z, final BlockState value) {
+    public BlockState getAndSet(final int x, final int y, final int z, final BlockState value) {
         Objects.requireNonNull(value, "value");
         final int pos12 = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
         final BlockState previous = getByIndex(pos12);
-        final int newId = this.idByState.applyAsInt(value) & STATE_ID_MASK;
-        putDirtyLocked(pos12, newId);
+        final int newId = this.idByState.applyAsInt(value);
+        putDirty(pos12, newId, value);
         return previous;
     }
 
@@ -2046,19 +3052,28 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 return true;
             }
         }
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov != null) {
-            final int[] slots = ov.slots;
-            final int limit = ov.linear ? Math.min(ov.count, slots.length) : slots.length;
-            for (int i = 0; i < limit; i++) {
-                final int entry = (int) INT_ARRAY_VH.getAcquire(slots, i);
-                if (entry != 0) {
-                    final BlockState st = this.stateById.apply(entry & STATE_ID_MASK);
-                    if (st != null && predicate.test(st)) {
-                        return true;
+        if (this.offHeapState.dirtyOverlay == null) {
+            return false;
+        }
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov != null) {
+                final int ovCount = (int) OVERLAY_COUNT_VH.getAcquire(ov);
+                final MemorySegment seg = ov.segment;
+                final int limit = ov.linear ? Math.min(ovCount, ov.slotCap) : ov.slotCap;
+                for (int i = 0; i < limit; i++) {
+                    final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) i << 3);
+                    if ((entry >>> DIRTY64_POS_SHIFT) != 0L) {
+                        final BlockState st = this.stateById.apply((int) entry);
+                        if (st != null && predicate.test(st)) {
+                            return true;
+                        }
                     }
                 }
             }
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
         return false;
     }
@@ -2067,22 +3082,19 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     public void count(final PalettedContainer.CountConsumer<BlockState> output) {
         Objects.requireNonNull(output, "output");
         final int palLen = this.palette.length;
-        final DirtyOverlay ov = this.dirtyOverlay;
-        final int ovCount = ov != null ? ov.count : 0;
-        if ((ov == null || ovCount == 0)
-            && this.precomputedPaletteVoxelCounts != null
-            && this.precomputedPaletteVoxelCounts.length == palLen) {
-            for (int i = 0; i < palLen; i++) {
-                final int c = this.precomputedPaletteVoxelCounts[i];
-                if (c > 0) {
-                    output.accept(this.palette[i], c);
+        if (this.offHeapState.dirtyOverlay == null) {
+            if (this.precomputedPaletteVoxelCounts != null
+                && this.precomputedPaletteVoxelCounts.length == palLen) {
+                for (int i = 0; i < palLen; i++) {
+                    final int c = this.precomputedPaletteVoxelCounts[i];
+                    if (c > 0) {
+                        output.accept(this.palette[i], c);
+                    }
                 }
+                return;
             }
-            return;
-        }
-        final int[] counts = new int[palLen];
-        countOrdinals(counts);
-        if (ov == null || ovCount == 0) {
+            final int[] counts = new int[palLen];
+            countOrdinals(counts);
             for (int i = 0; i < palLen; i++) {
                 if (counts[i] > 0) {
                     output.accept(this.palette[i], counts[i]);
@@ -2090,65 +3102,94 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             }
             return;
         }
-        int[] extraIds = new int[Math.max(4, ovCount)];
-        int[] extraCounts = new int[extraIds.length];
-        int extraLen = 0;
-
-        final int[] slots = ov.slots;
-        final int limit = ov.linear ? Math.min(ovCount, slots.length) : slots.length;
-        for (int s = 0; s < limit; s++) {
-            final int entry = (int) INT_ARRAY_VH.getAcquire(slots, s);
-            if (entry == 0) {
-                continue;
-            }
-            final int pos12 = (entry >>> 19) - 1;
-            final int newId = entry & STATE_ID_MASK;
-            final int baseOrd = queryVoxelOrdinal(pos12);
-            if (baseOrd < palLen) {
-                counts[baseOrd]--;
-            }
-            int matchedPal = -1;
-            for (int i = 0; i < palLen; i++) {
-                if (this.paletteRuntimeIds[i] == newId) {
-                    matchedPal = i;
-                    break;
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            final int ovCount = ov != null ? (int) OVERLAY_COUNT_VH.getAcquire(ov) : 0;
+            if ((ov == null || ovCount == 0)
+                && this.precomputedPaletteVoxelCounts != null
+                && this.precomputedPaletteVoxelCounts.length == palLen) {
+                for (int i = 0; i < palLen; i++) {
+                    final int c = this.precomputedPaletteVoxelCounts[i];
+                    if (c > 0) {
+                        output.accept(this.palette[i], c);
+                    }
                 }
+                return;
             }
-            if (matchedPal >= 0) {
-                counts[matchedPal]++;
-            } else {
-                int extraIdx = -1;
-                for (int i = 0; i < extraLen; i++) {
-                    if (extraIds[i] == newId) {
-                        extraIdx = i;
+            final int[] counts = new int[palLen];
+            countOrdinals(counts);
+            if (ov == null || ovCount == 0) {
+                for (int i = 0; i < palLen; i++) {
+                    if (counts[i] > 0) {
+                        output.accept(this.palette[i], counts[i]);
+                    }
+                }
+                return;
+            }
+            int[] extraIds = new int[Math.max(4, ovCount)];
+            int[] extraCounts = new int[extraIds.length];
+            int extraLen = 0;
+
+            final MemorySegment seg = ov.segment;
+            final int limit = ov.linear ? Math.min(ovCount, ov.slotCap) : ov.slotCap;
+            for (int s = 0; s < limit; s++) {
+                final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) s << 3);
+                final int key = (int) (entry >>> DIRTY64_POS_SHIFT);
+                if (key == 0) {
+                    continue;
+                }
+                final int pos12 = key - 1;
+                final int newId = (int) entry;
+                final int baseOrd = queryVoxelOrdinal(pos12);
+                if (baseOrd < palLen) {
+                    counts[baseOrd]--;
+                }
+                int matchedPal = -1;
+                for (int i = 0; i < palLen; i++) {
+                    if (this.paletteRuntimeIds[i] == newId) {
+                        matchedPal = i;
                         break;
                     }
                 }
-                if (extraIdx >= 0) {
-                    extraCounts[extraIdx]++;
+                if (matchedPal >= 0) {
+                    counts[matchedPal]++;
                 } else {
-                    if (extraLen == extraIds.length) {
-                        extraIds = Arrays.copyOf(extraIds, extraIds.length << 1);
-                        extraCounts = Arrays.copyOf(extraCounts, extraCounts.length << 1);
+                    int extraIdx = -1;
+                    for (int i = 0; i < extraLen; i++) {
+                        if (extraIds[i] == newId) {
+                            extraIdx = i;
+                            break;
+                        }
                     }
-                    extraIds[extraLen] = newId;
-                    extraCounts[extraLen] = 1;
-                    extraLen++;
+                    if (extraIdx >= 0) {
+                        extraCounts[extraIdx]++;
+                    } else {
+                        if (extraLen == extraIds.length) {
+                            extraIds = Arrays.copyOf(extraIds, extraIds.length << 1);
+                            extraCounts = Arrays.copyOf(extraCounts, extraCounts.length << 1);
+                        }
+                        extraIds[extraLen] = newId;
+                        extraCounts[extraLen] = 1;
+                        extraLen++;
+                    }
                 }
             }
-        }
-        for (int i = 0; i < palLen; i++) {
-            if (counts[i] > 0) {
-                output.accept(this.palette[i], counts[i]);
-            }
-        }
-        for (int i = 0; i < extraLen; i++) {
-            if (extraCounts[i] > 0) {
-                final BlockState st = this.stateById.apply(extraIds[i]);
-                if (st != null) {
-                    output.accept(st, extraCounts[i]);
+            for (int i = 0; i < palLen; i++) {
+                if (counts[i] > 0) {
+                    output.accept(this.palette[i], counts[i]);
                 }
             }
+            for (int i = 0; i < extraLen; i++) {
+                if (extraCounts[i] > 0) {
+                    final BlockState st = this.stateById.apply(extraIds[i]);
+                    if (st != null) {
+                        output.accept(st, extraCounts[i]);
+                    }
+                }
+            }
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
     }
 
@@ -2166,91 +3207,101 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     public void forEachMatchingCoordinate(final Predicate<BlockState> predicate, final IntConsumer pos12Consumer) {
         Objects.requireNonNull(predicate, "predicate");
         Objects.requireNonNull(pos12Consumer, "pos12Consumer");
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null || ov.count == 0) {
-            final int palLen = this.palette.length;
-            final boolean[] matching = new boolean[palLen];
-            boolean anyMatch = false;
-            for (int i = 0; i < palLen; i++) {
-                if (predicate.test(this.palette[i])) {
-                    matching[i] = true;
-                    anyMatch = true;
-                }
-            }
-            if (!anyMatch) {
-                return;
-            }
-            if (matching[0] || (this.blockMode & 3) == BLOCK_MODE_FLAT_BITPACK) {
-                final int[] ordinals = new int[SECTION_VOXELS];
-                materializeOrdinals(ordinals);
-                for (int yzx = 0; yzx < SECTION_VOXELS; yzx++) {
-                    final int ord = ordinals[yzx];
-                    if (ord < palLen && matching[ord]) {
-                        pos12Consumer.accept(yzx);
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                final int palLen = this.palette.length;
+                final boolean[] matching = new boolean[palLen];
+                boolean anyMatch = false;
+                for (int i = 0; i < palLen; i++) {
+                    if (predicate.test(this.palette[i])) {
+                        matching[i] = true;
+                        anyMatch = true;
                     }
                 }
+                if (!anyMatch) {
+                    return;
+                }
+                if (matching[0] || (this.blockMode & 3) == BLOCK_MODE_FLAT_BITPACK) {
+                    final int[] ordinals = new int[SECTION_VOXELS];
+                    materializeOrdinals(ordinals);
+                    for (int yzx = 0; yzx < SECTION_VOXELS; yzx++) {
+                        final int ord = ordinals[yzx];
+                        if (ord < palLen && matching[ord]) {
+                            pos12Consumer.accept(yzx);
+                        }
+                    }
+                    return;
+                }
+                final int cId = this.curveId & 3;
+                final int[] curveToYzx = CURVE_TO_YZX[cId];
+                final int[] chunkBase = buildChunkBase(cId, this.octreeMask64);
+                final int chunkShift = (cId == CURVE_H3) ? 6 : 10;
+                final int chunkMask = (1 << chunkShift) - 1;
+                final SlabSliceView view = this.sliceView;
+                final int limit = view.payloadOffset + this.payloadLength;
+                for (int i = 0; i < this.containerOffsets.length; i++) {
+                    if (!matching[i + 1]) {
+                        continue;
+                    }
+                    emitContainerCoordinates(
+                        view.slabBuf,
+                        view.littleEndianBuf,
+                        view.payloadOffset + (this.containerOffsets[i] & 0x7FFF),
+                        limit,
+                        curveToYzx,
+                        chunkBase,
+                        chunkShift,
+                        chunkMask,
+                        pos12Consumer
+                    );
+                }
                 return;
             }
-            final int cId = this.curveId & 3;
-            final int[] curveToYzx = CURVE_TO_YZX[cId];
-            final int[] chunkBase = buildChunkBase(cId, this.octreeMask64);
-            final int chunkShift = (cId == CURVE_H3) ? 6 : 10;
-            final int chunkMask = (1 << chunkShift) - 1;
-            final SlabSliceView view = this.sliceView;
-            final int limit = view.payloadOffset + this.payloadLength;
-            for (int i = 0; i < this.containerOffsets.length; i++) {
-                if (!matching[i + 1]) {
-                    continue;
+            final int[] voxels = materializeRuntimeVoxels(ov);
+            for (int i = 0; i < SECTION_VOXELS; i++) {
+                final BlockState st = this.stateById.apply(voxels[i]);
+                if (st != null && predicate.test(st)) {
+                    pos12Consumer.accept(i);
                 }
-                emitContainerCoordinates(
-                    view.slabBuf,
-                    view.littleEndianBuf,
-                    view.payloadOffset + (this.containerOffsets[i] & 0x7FFF),
-                    limit,
-                    curveToYzx,
-                    chunkBase,
-                    chunkShift,
-                    chunkMask,
-                    pos12Consumer
-                );
             }
-            return;
-        }
-        final int[] voxels = materializeRuntimeVoxels(ov);
-        for (int i = 0; i < SECTION_VOXELS; i++) {
-            final BlockState st = this.stateById.apply(voxels[i]);
-            if (st != null && predicate.test(st)) {
-                pos12Consumer.accept(i);
-            }
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
     }
 
     @Override
     public int getSerializedSize(final IdMap<BlockState> globalMap) {
         final int globalBits = resolveGlobalPaletteBits(globalMap);
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null || ov.count == 0) {
-            return computeCleanWireSize(globalBits);
-        }
-        final int currentVersion = ov.version;
-        final WireScratch scratch = WIRE_SCRATCH.get();
-        final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
-        if (distinctLen == 1) {
-            return 1 + varIntSize(scratch.distinctIds[0]);
-        }
-        if (distinctLen <= 256) {
-            final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(distinctLen - 1));
-            final int entriesPerLong = 64 / bits;
-            final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
-            int size = 1 + varIntSize(distinctLen);
-            for (int i = 0; i < distinctLen; i++) {
-                size += varIntSize(scratch.distinctIds[i]);
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                return computeCleanWireSize(globalBits);
             }
-            return size + (numLongs << 3);
+            final int currentVersion = ov.version;
+            final WireScratch scratch = WIRE_SCRATCH.get();
+            final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
+            if (distinctLen == 1) {
+                return 1 + varIntSize(scratch.distinctIds[0]);
+            }
+            if (distinctLen <= 256) {
+                final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(distinctLen - 1));
+                final int entriesPerLong = 64 / bits;
+                final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                int size = 1 + varIntSize(distinctLen);
+                for (int i = 0; i < distinctLen; i++) {
+                    size += varIntSize(scratch.distinctIds[i]);
+                }
+                return size + (numLongs << 3);
+            }
+            final int entriesPerLong = 64 / globalBits;
+            final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+            return 1 + (numLongs << 3);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
-        final int entriesPerLong = 64 / globalBits;
-        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
-        return 1 + (numLongs << 3);
     }
 
     @Override
@@ -2259,36 +3310,41 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             return getSerializedSize(globalMap);
         }
         final int globalBits = resolveGlobalPaletteBits(globalMap);
-        final DirtyOverlay ov = this.dirtyOverlay;
-        final WireScratch scratch = WIRE_SCRATCH.get();
-        if (ov == null || ov.count == 0) {
-            final int baseLen = this.paletteRuntimeIds.length;
-            if (baseLen == 1 && this.palette[0] == Blocks.AIR.defaultBlockState()) {
-                return 1 + varIntSize(this.paletteRuntimeIds[0]);
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            final WireScratch scratch = WIRE_SCRATCH.get();
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                final int baseLen = this.paletteRuntimeIds.length;
+                if (baseLen == 1 && this.palette[0] == Blocks.AIR.defaultBlockState()) {
+                    return 1 + varIntSize(this.paletteRuntimeIds[0]);
+                }
+                if (baseLen > 256) {
+                    final int entriesPerLong = 64 / globalBits;
+                    final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                    return 1 + (numLongs << 3);
+                }
+                final int mergedLen = mergePaletteIds(this.paletteRuntimeIds, baseLen, presetValues, globalMap, scratch.mergedIds, null, false);
+                return computeMergedWireSize(scratch.mergedIds, mergedLen, globalBits);
             }
-            if (baseLen > 256) {
+            final int currentVersion = ov.version;
+            final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
+            if (distinctLen == 1) {
+                final BlockState single = this.stateById.apply(scratch.distinctIds[0]);
+                if (single == Blocks.AIR.defaultBlockState()) {
+                    return 1 + varIntSize(scratch.distinctIds[0]);
+                }
+            }
+            if (distinctLen > 256) {
                 final int entriesPerLong = 64 / globalBits;
                 final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
                 return 1 + (numLongs << 3);
             }
-            final int mergedLen = mergePaletteIds(this.paletteRuntimeIds, baseLen, presetValues, globalMap, scratch.mergedIds, null, false);
+            final int mergedLen = mergePaletteIds(scratch.distinctIds, distinctLen, presetValues, globalMap, scratch.mergedIds, null, false);
             return computeMergedWireSize(scratch.mergedIds, mergedLen, globalBits);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
-        final int currentVersion = ov.version;
-        final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
-        if (distinctLen == 1) {
-            final BlockState single = this.stateById.apply(scratch.distinctIds[0]);
-            if (single == Blocks.AIR.defaultBlockState()) {
-                return 1 + varIntSize(scratch.distinctIds[0]);
-            }
-        }
-        if (distinctLen > 256) {
-            final int entriesPerLong = 64 / globalBits;
-            final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
-            return 1 + (numLongs << 3);
-        }
-        final int mergedLen = mergePaletteIds(scratch.distinctIds, distinctLen, presetValues, globalMap, scratch.mergedIds, null, false);
-        return computeMergedWireSize(scratch.mergedIds, mergedLen, globalBits);
     }
 
     @Override
@@ -2309,105 +3365,111 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             return true;
         }
         final int globalBits = resolveGlobalPaletteBits(globalMap);
-        final DirtyOverlay ov = this.dirtyOverlay;
-        final WireScratch scratch = WIRE_SCRATCH.get();
-        final boolean needPalette = chunkPacketInfo != null;
-        if (ov == null || ov.count == 0) {
-            writeCleanWireWithPresets(buffer, globalMap, globalBits, chunkPacketInfo, chunkSectionIndex, presetValues, scratch, needPalette);
-            return true;
-        }
-        final int currentVersion = ov.version;
-        final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
-        final int[] voxels = scratch.ordinals;
-        if (distinctLen == 1) {
-            final int singleId = scratch.distinctIds[0];
-            final BlockState singleState = this.stateById.apply(singleId);
-            if (presetValues == null || presetValues.length == 0 || singleState == Blocks.AIR.defaultBlockState()) {
-                buffer.writeByte(0);
-                buffer.writeVarInt(singleId);
-                if (chunkPacketInfo != null) {
-                    chunkPacketInfo.setBits(chunkSectionIndex, 0);
-                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
-                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
-                }
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            final WireScratch scratch = WIRE_SCRATCH.get();
+            final boolean needPalette = chunkPacketInfo != null;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                writeCleanWireWithPresets(buffer, globalMap, globalBits, chunkPacketInfo, chunkSectionIndex, presetValues, scratch, needPalette);
                 return true;
             }
-        }
-        if (distinctLen <= 256) {
-            final int mergedLen = mergePaletteIds(
-                scratch.distinctIds,
-                distinctLen,
-                presetValues,
-                globalMap,
-                scratch.mergedIds,
-                needPalette ? scratch.mergedStates : null,
-                false
-            );
-            if (mergedLen == 1) {
-                buffer.writeByte(0);
-                buffer.writeVarInt(scratch.mergedIds[0]);
-                if (chunkPacketInfo != null) {
-                    chunkPacketInfo.setBits(chunkSectionIndex, 0);
-                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
-                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
-                }
-                return true;
-            }
-            if (mergedLen <= 256) {
-                final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(mergedLen - 1));
-                buffer.writeByte(bits);
-                buffer.writeVarInt(mergedLen);
-                for (int i = 0; i < mergedLen; i++) {
-                    buffer.writeVarInt(scratch.mergedIds[i]);
-                }
-                if (chunkPacketInfo != null) {
-                    final BlockState[] statesCopy = Arrays.copyOf(scratch.mergedStates, mergedLen);
-                    chunkPacketInfo.setBits(chunkSectionIndex, bits);
-                    chunkPacketInfo.setPalette(chunkSectionIndex, new ColdAntiXrayPalette(statesCopy));
-                    chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
-                    chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
-                }
-                final int entriesPerLong = 64 / bits;
-                final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
-                if (distinctLen == 1) {
-                    for (int w = 0; w < numLongs; w++) {
-                        buffer.writeLong(0L);
+            final int currentVersion = ov.version;
+            final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
+            final int[] voxels = scratch.ordinals;
+            if (distinctLen == 1) {
+                final int singleId = scratch.distinctIds[0];
+                final BlockState singleState = this.stateById.apply(singleId);
+                if (presetValues == null || presetValues.length == 0 || singleState == Blocks.AIR.defaultBlockState()) {
+                    buffer.writeByte(0);
+                    buffer.writeVarInt(singleId);
+                    if (chunkPacketInfo != null) {
+                        chunkPacketInfo.setBits(chunkSectionIndex, 0);
+                        chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                        chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
                     }
-                } else {
-                    int idx = 0;
-                    for (int w = 0; w < numLongs; w++) {
-                        long word = 0L;
-                        int shift = 0;
-                        for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
-                            word |= ((long) scratch.lookupOrdinal(voxels[idx])) << shift;
-                            shift += bits;
+                    return true;
+                }
+            }
+            if (distinctLen <= 256) {
+                final int mergedLen = mergePaletteIds(
+                    scratch.distinctIds,
+                    distinctLen,
+                    presetValues,
+                    globalMap,
+                    scratch.mergedIds,
+                    needPalette ? scratch.mergedStates : null,
+                    false
+                );
+                if (mergedLen == 1) {
+                    buffer.writeByte(0);
+                    buffer.writeVarInt(scratch.mergedIds[0]);
+                    if (chunkPacketInfo != null) {
+                        chunkPacketInfo.setBits(chunkSectionIndex, 0);
+                        chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                        chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+                    }
+                    return true;
+                }
+                if (mergedLen <= 256) {
+                    final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(mergedLen - 1));
+                    buffer.writeByte(bits);
+                    buffer.writeVarInt(mergedLen);
+                    for (int i = 0; i < mergedLen; i++) {
+                        buffer.writeVarInt(scratch.mergedIds[i]);
+                    }
+                    if (chunkPacketInfo != null) {
+                        final BlockState[] statesCopy = Arrays.copyOf(scratch.mergedStates, mergedLen);
+                        chunkPacketInfo.setBits(chunkSectionIndex, bits);
+                        chunkPacketInfo.setPalette(chunkSectionIndex, new ColdAntiXrayPalette(statesCopy));
+                        chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                        chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
+                    }
+                    final int entriesPerLong = 64 / bits;
+                    final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                    if (distinctLen == 1) {
+                        for (int w = 0; w < numLongs; w++) {
+                            buffer.writeLong(0L);
                         }
-                        buffer.writeLong(word);
+                    } else {
+                        int idx = 0;
+                        for (int w = 0; w < numLongs; w++) {
+                            long word = 0L;
+                            int shift = 0;
+                            for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                                word |= ((long) scratch.lookupOrdinal(voxels[idx])) << shift;
+                                shift += bits;
+                            }
+                            buffer.writeLong(word);
+                        }
                     }
+                    return true;
                 }
-                return true;
             }
-        }
-        buffer.writeByte(globalBits);
-        if (chunkPacketInfo != null) {
-            chunkPacketInfo.setBits(chunkSectionIndex, globalBits);
-            chunkPacketInfo.setPalette(chunkSectionIndex, resolveGlobalBlockPalette(globalMap));
-            chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
-            chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
-        }
-        final int entriesPerLong = 64 / globalBits;
-        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
-        int idx = 0;
-        for (int w = 0; w < numLongs; w++) {
-            long word = 0L;
-            int shift = 0;
-            for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
-                word |= ((long) (voxels[idx] & STATE_ID_MASK)) << shift;
-                shift += globalBits;
+            buffer.writeByte(globalBits);
+            if (chunkPacketInfo != null) {
+                chunkPacketInfo.setBits(chunkSectionIndex, globalBits);
+                chunkPacketInfo.setPalette(chunkSectionIndex, resolveGlobalBlockPalette(globalMap));
+                chunkPacketInfo.setIndex(chunkSectionIndex, buffer.writerIndex());
+                chunkPacketInfo.setPresetValues(chunkSectionIndex, presetValues);
             }
-            buffer.writeLong(word);
+            final int entriesPerLong = 64 / globalBits;
+            final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+            final long globalMask = globalBits >= 32 ? DIRTY64_STATE_MASK : ((1L << globalBits) - 1L);
+            int idx = 0;
+            for (int w = 0; w < numLongs; w++) {
+                long word = 0L;
+                int shift = 0;
+                for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                    word |= (((long) voxels[idx]) & globalMask) << shift;
+                    shift += globalBits;
+                }
+                buffer.writeLong(word);
+            }
+            return true;
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
-        return true;
     }
 
     private void writeCleanWireWithPresets(
@@ -2512,6 +3574,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
         final int entriesPerLong = 64 / globalBits;
         final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+        final long globalMask = globalBits >= 32 ? DIRTY64_STATE_MASK : ((1L << globalBits) - 1L);
         if ((this.blockMode & 3) == BLOCK_MODE_FLAT_BITPACK) {
             int idx = 0;
             for (int w = 0; w < numLongs; w++) {
@@ -2520,7 +3583,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
                     final int ord = readFlatOrdinal(idx);
                     final int stateId = this.paletteRuntimeIds[ord < palLen ? ord : 0];
-                    word |= ((long) (stateId & STATE_ID_MASK)) << shift;
+                    word |= (((long) stateId) & globalMask) << shift;
                     shift += globalBits;
                 }
                 buffer.writeLong(word);
@@ -2537,7 +3600,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
                 final int ord = ordinals[idx];
                 final int stateId = this.paletteRuntimeIds[ord < palLen ? ord : 0];
-                word |= ((long) (stateId & STATE_ID_MASK)) << shift;
+                word |= (((long) stateId) & globalMask) << shift;
                 shift += globalBits;
             }
             buffer.writeLong(word);
@@ -2619,57 +3682,63 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     @Override
     public void writeVanilla(final FriendlyByteBuf buffer, final IdMap<BlockState> globalMap) {
         final int globalBits = resolveGlobalPaletteBits(globalMap);
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null || ov.count == 0) {
-            writeCleanWire(buffer, globalBits);
-            return;
-        }
-        final int currentVersion = ov.version;
-        final WireScratch scratch = WIRE_SCRATCH.get();
-        final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
-        final int[] voxels = scratch.ordinals;
-        if (distinctLen == 1) {
-            buffer.writeByte(0);
-            buffer.writeVarInt(scratch.distinctIds[0]);
-            return;
-        }
-        if (distinctLen <= 256) {
-            final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(distinctLen - 1));
-            buffer.writeByte(bits);
-            buffer.writeVarInt(distinctLen);
-            for (int i = 0; i < distinctLen; i++) {
-                buffer.writeVarInt(scratch.distinctIds[i]);
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                writeCleanWire(buffer, globalBits);
+                return;
             }
-            final int entriesPerLong = 64 / bits;
+            final int currentVersion = ov.version;
+            final WireScratch scratch = WIRE_SCRATCH.get();
+            final int distinctLen = prepareDirtyWire(scratch, ov, currentVersion);
+            final int[] voxels = scratch.ordinals;
+            if (distinctLen == 1) {
+                buffer.writeByte(0);
+                buffer.writeVarInt(scratch.distinctIds[0]);
+                return;
+            }
+            if (distinctLen <= 256) {
+                final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(distinctLen - 1));
+                buffer.writeByte(bits);
+                buffer.writeVarInt(distinctLen);
+                for (int i = 0; i < distinctLen; i++) {
+                    buffer.writeVarInt(scratch.distinctIds[i]);
+                }
+                final int entriesPerLong = 64 / bits;
+                final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                int idx = 0;
+                for (int w = 0; w < numLongs; w++) {
+                    long word = 0L;
+                    int shift = 0;
+                    for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                        word |= ((long) scratch.lookupOrdinal(voxels[idx])) << shift;
+                        shift += bits;
+                    }
+                    buffer.writeLong(word);
+                }
+                return;
+            }
+            buffer.writeByte(globalBits);
+            final int entriesPerLong = 64 / globalBits;
             final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+            final long globalMask = globalBits >= 32 ? DIRTY64_STATE_MASK : ((1L << globalBits) - 1L);
             int idx = 0;
             for (int w = 0; w < numLongs; w++) {
                 long word = 0L;
                 int shift = 0;
                 for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
-                    word |= ((long) scratch.lookupOrdinal(voxels[idx])) << shift;
-                    shift += bits;
+                    word |= (((long) voxels[idx]) & globalMask) << shift;
+                    shift += globalBits;
                 }
                 buffer.writeLong(word);
             }
-            return;
-        }
-        buffer.writeByte(globalBits);
-        final int entriesPerLong = 64 / globalBits;
-        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
-        int idx = 0;
-        for (int w = 0; w < numLongs; w++) {
-            long word = 0L;
-            int shift = 0;
-            for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
-                word |= ((long) (voxels[idx] & STATE_ID_MASK)) << shift;
-                shift += globalBits;
-            }
-            buffer.writeLong(word);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
     }
 
-    private int prepareDirtyWire(final WireScratch scratch, final DirtyOverlay overlay, final int currentVersion) {
+    private int prepareDirtyWire(final WireScratch scratch, final OffHeapDirtyOverlay overlay, final int currentVersion) {
         if (scratch.matchesDirtyCache(this, overlay, currentVersion)) {
             return scratch.cachedDistinctLen;
         }
@@ -2681,15 +3750,14 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             final int ord = voxels[i];
             voxels[i] = this.paletteRuntimeIds[ord < palLen ? ord : 0];
         }
-        final int[] slots = overlay.slots;
-        final int limit = overlay.linear ? Math.min(overlay.count, slots.length) : slots.length;
+        final MemorySegment seg = overlay.segment;
+        final int ovCount = (int) OVERLAY_COUNT_VH.getAcquire(overlay);
+        final int limit = overlay.linear ? Math.min(ovCount, overlay.slotCap) : overlay.slotCap;
         for (int i = 0; i < limit; i++) {
-            final int entry = (int) INT_ARRAY_VH.getAcquire(slots, i);
-            if (entry != 0) {
-                final int pos12 = (entry >>> 19) - 1;
-                if (pos12 >= 0 && pos12 < SECTION_VOXELS) {
-                    voxels[pos12] = entry & STATE_ID_MASK;
-                }
+            final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) i << 3);
+            final int pos12 = (int) (entry >>> DIRTY64_POS_SHIFT) - 1;
+            if (pos12 >= 0 && pos12 < SECTION_VOXELS) {
+                voxels[pos12] = (int) entry;
             }
         }
         final int distinctLen = scratch.buildDistinctTable();
@@ -2712,34 +3780,39 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
 
     @Override
     public void copyInto(final PalettedContainer<BlockState> destination) {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov == null || ov.count == 0) {
-            final int[] ordinals = new int[SECTION_VOXELS];
-            materializeOrdinals(ordinals);
-            final int palLen = this.palette.length;
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov == null || (int) OVERLAY_COUNT_VH.getAcquire(ov) == 0) {
+                final int[] ordinals = new int[SECTION_VOXELS];
+                materializeOrdinals(ordinals);
+                final int palLen = this.palette.length;
+                for (int i = 0; i < SECTION_VOXELS; i++) {
+                    final int ord = ordinals[i];
+                    destination.set(i, this.palette[ord < palLen ? ord : 0]);
+                }
+                return;
+            }
+            final int[] voxels = materializeRuntimeVoxels(ov);
+            int lastId = -1;
+            BlockState lastState = null;
             for (int i = 0; i < SECTION_VOXELS; i++) {
-                final int ord = ordinals[i];
-                destination.set(i, this.palette[ord < palLen ? ord : 0]);
+                final int id = voxels[i];
+                if (id != lastId) {
+                    lastId = id;
+                    lastState = this.stateById.apply(id);
+                }
+                destination.set(i, lastState != null ? lastState : this.palette[0]);
             }
-            return;
-        }
-        final int[] voxels = materializeRuntimeVoxels(ov);
-        int lastId = -1;
-        BlockState lastState = null;
-        for (int i = 0; i < SECTION_VOXELS; i++) {
-            final int id = voxels[i];
-            if (id != lastId) {
-                lastId = id;
-                lastState = this.stateById.apply(id);
-            }
-            destination.set(i, lastState != null ? lastState : this.palette[0]);
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
     }
 
     @Override
     public int dirtyCount() {
-        final DirtyOverlay ov = this.dirtyOverlay;
-        return ov != null ? ov.count : 0;
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        return ov != null ? (int) OVERLAY_COUNT_VH.getAcquire(ov) : 0;
     }
 
     @Override
@@ -2760,16 +3833,27 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
 
     @Override
     public boolean shouldPromoteToHotMutable() {
-        if (SectionLifecycleSpi.strictActiveModeAEnabled()) {
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+        final int dirty = ov != null ? (int) OVERLAY_COUNT_VH.getAcquire(ov) : 0;
+        if (ov != null && !ov.segment.isNative()) {
+            // Keep small heap-spilled overlays (64-256 B, 0 B off-heap) cold under off-heap budget
+            // pressure; only promote once dirty edits reach threshold or 2 KiB PalettedContainer
+            // break-even so budget saturation never causes a dirty==1 PalettedContainer storm (S-002).
+            final int effectiveThreshold = this.hotPromoteDirtyThreshold > 0
+                ? this.hotPromoteDirtyThreshold
+                : OffHeapDirtyOverlay.INITIAL_HASH_CAP;
+            return dirty >= effectiveThreshold || ov.slotCap >= 256;
+        }
+        if (SectionLifecycleSpi.strictActiveLcaEnabled()) {
             return false;
         }
         final int threshold = this.hotPromoteDirtyThreshold;
-        return threshold > 0 && dirtyCount() >= threshold;
+        return threshold > 0 && dirty >= threshold;
     }
 
     @Override
     public boolean shouldPromoteOnHotRead() {
-        if (SectionLifecycleSpi.strictActiveModeAEnabled()) {
+        if (SectionLifecycleSpi.strictActiveLcaEnabled()) {
             return false;
         }
         return !this.outerRingReadOnly && this.hotReadPromoteReady;
@@ -2791,9 +3875,9 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     }
 
     @Override
-    public synchronized ColdSectionBackingSpi<BlockState> snapshotCopy() {
+    public ColdSectionBackingSpi<BlockState> snapshotCopy() {
         final SlabSliceView view = this.sliceView;
-        final GoldLeafOffHeapModeABlockSectionBacking copy = new GoldLeafOffHeapModeABlockSectionBacking(
+        final GoldLeafOffHeapBlockSectionBacking copy = new GoldLeafOffHeapBlockSectionBacking(
             view.slab,
             view.slabBuf,
             view.payloadOffset,
@@ -2811,9 +3895,15 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             this.idByState,
             this.worldId
         );
-        final DirtyOverlay ov = this.dirtyOverlay;
-        if (ov != null && ov.count > 0) {
-            copy.dirtyOverlay = ov.copy();
+        final boolean qsbrEntered = QsbrReclaimer.enterAdHocRead();
+        try {
+            final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
+            if (ov != null && (int) OVERLAY_COUNT_VH.getAcquire(ov) > 0) {
+                copy.ensureOffHeapCleanerRegistered();
+                RELEASER_DIRTY_VH.setVolatile(copy.offHeapState, ov.copyToFreshBlock());
+            }
+        } finally {
+            QsbrReclaimer.exitAdHocRead(qsbrEntered);
         }
         copy.readIndex = this.readIndex;
         return copy;
@@ -2822,20 +3912,18 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
     @Override
     public void releaseSnapshotLease() {
         final Cleaner.Cleanable lease;
-        final Cleaner.Cleanable auxCleanable;
         synchronized (this.gatherPinEvacLock) {
             if (!this.leaseReleased.compareAndSet(false, true)) {
                 return;
             }
             lease = this.sliceView.slabLease;
         }
-        synchronized (this.nativeAuxLock) {
-            auxCleanable = this.nativeVoxelAuxCleanable;
-            this.nativeVoxelAuxCleanable = null;
-            this.nativeVoxelAux = null;
-        }
-        if (auxCleanable != null) {
-            auxCleanable.clean();
+        final Cleaner.Cleanable cleanable = this.offHeapCleanable;
+        this.offHeapCleanable = null;
+        if (cleanable != null) {
+            cleanable.clean();
+        } else {
+            this.offHeapState.run();
         }
         if (lease != null) {
             lease.clean();
@@ -2871,7 +3959,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
                 return 0;
             }
         }
-        if (!SectionLifecycleSpi.strictActiveModeAEnabled()) {
+        if (!SectionLifecycleSpi.strictActiveLcaEnabled()) {
             final int readThresh = this.hotPromoteReadThreshold;
             if (readThresh > 0 && !this.outerRingReadOnly && !this.hotReadPromoteReady) {
                 final int hits = ++this.deltaRoaringReadHits;
@@ -2948,6 +4036,15 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
 
     public void materializeOrdinals(final int[] outYzx4096) {
         materializeOrdinals(outYzx4096, WIRE_SCRATCH.get());
+    }
+
+    void materializeOrdinalsInto(final short[] outYzx4096) {
+        final WireScratch scratch = WIRE_SCRATCH.get();
+        final int[] tmp = scratch.ordinals;
+        materializeOrdinals(tmp, scratch);
+        for (int i = 0; i < SECTION_VOXELS; i++) {
+            outYzx4096[i] = (short) tmp[i];
+        }
     }
 
     private void materializeOrdinals(final int[] outYzx4096, final WireScratch scratch) {
@@ -3064,6 +4161,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         buffer.writeByte(globalBits);
         final int entriesPerLong = 64 / globalBits;
         final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+        final long globalMask = globalBits >= 32 ? DIRTY64_STATE_MASK : ((1L << globalBits) - 1L);
         int idx = 0;
         for (int w = 0; w < numLongs; w++) {
             long word = 0L;
@@ -3071,7 +4169,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
                 final int ord = ordinals[idx];
                 final int stateId = this.paletteRuntimeIds[ord < palLen ? ord : 0];
-                word |= ((long) (stateId & STATE_ID_MASK)) << shift;
+                word |= (((long) stateId) & globalMask) << shift;
                 shift += globalBits;
             }
             buffer.writeLong(word);
@@ -3104,6 +4202,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         buffer.writeByte(globalBits);
         final int entriesPerLong = 64 / globalBits;
         final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+        final long globalMask = globalBits >= 32 ? DIRTY64_STATE_MASK : ((1L << globalBits) - 1L);
         int idx = 0;
         for (int w = 0; w < numLongs; w++) {
             long word = 0L;
@@ -3111,7 +4210,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
                 final int ord = readFlatOrdinal(idx);
                 final int stateId = this.paletteRuntimeIds[ord < palLen ? ord : 0];
-                word |= ((long) (stateId & STATE_ID_MASK)) << shift;
+                word |= (((long) stateId) & globalMask) << shift;
                 shift += globalBits;
             }
             buffer.writeLong(word);
@@ -3160,7 +4259,7 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         }
     }
 
-    private int[] materializeRuntimeVoxels(final @Nullable DirtyOverlay overlay) {
+    private int[] materializeRuntimeVoxels(final @Nullable OffHeapDirtyOverlay overlay) {
         final int[] ordinals = new int[SECTION_VOXELS];
         materializeOrdinals(ordinals);
         final int palLen = this.paletteRuntimeIds.length;
@@ -3169,15 +4268,14 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
             ordinals[i] = this.paletteRuntimeIds[ord < palLen ? ord : 0];
         }
         if (overlay != null) {
-            final int[] slots = overlay.slots;
-            final int limit = overlay.linear ? Math.min(overlay.count, slots.length) : slots.length;
+            final MemorySegment seg = overlay.segment;
+            final int ovCount = (int) OVERLAY_COUNT_VH.getAcquire(overlay);
+            final int limit = overlay.linear ? Math.min(ovCount, overlay.slotCap) : overlay.slotCap;
             for (int i = 0; i < limit; i++) {
-                final int entry = (int) INT_ARRAY_VH.getAcquire(slots, i);
-                if (entry != 0) {
-                    final int pos12 = (entry >>> 19) - 1;
-                    if (pos12 >= 0 && pos12 < SECTION_VOXELS) {
-                        ordinals[pos12] = entry & STATE_ID_MASK;
-                    }
+                final long entry = (long) SEG_LONG_LE_VH.getAcquire(seg, (long) i << 3);
+                final int pos12 = (int) (entry >>> DIRTY64_POS_SHIFT) - 1;
+                if (pos12 >= 0 && pos12 < SECTION_VOXELS) {
+                    ordinals[pos12] = (int) entry;
                 }
             }
         }
@@ -3872,95 +4970,278 @@ public final class GoldLeafOffHeapModeABlockSectionBacking implements ColdSectio
         return size;
     }
 
-    private void putDirtyLocked(final int pos12, final int stateId) {
-        final int key = pos12 + 1;
-        final int encoded = (key << 19) | (stateId & STATE_ID_MASK);
+    private static long packDirtyMetaBits(final int stateId, final @Nullable BlockState state) {
+        final int flags4;
+        final int lightHint8;
+        final long condOpaqueBit;
+        if (state != null) {
+            flags4 = SectionVoxelTileArena.classifyBlockState(state) & 0x0F;
+            final int op = state.getLightDampening() & 0x0F;
+            final int em = state.getLightEmission() & 0x0F;
+            lightHint8 = (em << 4) | op;
+            condOpaqueBit = ((ca.spottedleaf.moonrise.patches.starlight.blockstate.StarlightAbstractBlockState) state)
+                .starlight$isConditionallyFullOpaque() ? DIRTY64_COND_OPAQUE_BIT : 0L;
+        } else {
+            flags4 = 0;
+            lightHint8 = 0;
+            condOpaqueBit = 0L;
+        }
+        return (((long) flags4) << DIRTY64_FLAGS_SHIFT)
+            | (((long) lightHint8) << DIRTY64_LIGHT_SHIFT)
+            | condOpaqueBit
+            | (stateId & DIRTY64_STATE_MASK);
+    }
+
+    private void putDirty(final int pos12, final int stateId, final @Nullable BlockState state) {
+        final long key = (long) (pos12 + 1);
+        final long encoded = (key << DIRTY64_POS_SHIFT) | packDirtyMetaBits(stateId, state);
         final long oBit = 1L << YZX_TO_OCTANT6[pos12];
-        final DirtyOverlay ov = this.dirtyOverlay;
+        final OffHeapDirtyOverlay ov = this.offHeapState.dirtyOverlay;
 
         if (ov == null) {
-            final int[] slots = new int[DirtyOverlay.LINEAR_CAP];
-            slots[0] = encoded;
-            this.dirtyOverlay = new DirtyOverlay(slots, true, 1, 1, oBit);
+            // Hybrid zeroing (Fork 1): 64 B linear block skips zeroing; readers scan strictly [0..count).
+            // Fails closed to a tiny heap long[] segment when the Global CAS Ledger is saturated (S-004).
+            final NativeOffHeapAllocator.@Nullable NativeBlock block =
+                DIRTY_OVERLAY_POOL.tryAcquireBudgeted((long) OffHeapDirtyOverlay.LINEAR_CAP << 3);
+            final OffHeapDirtyOverlay created = OffHeapDirtyOverlay.create(
+                block, OffHeapDirtyOverlay.LINEAR_CAP, true, 1, 1, oBit
+            );
+            SEG_LONG_LE_VH.set(created.segment, 0L, encoded);
+            if (block != null) {
+                ensureOffHeapCleanerRegistered();
+            }
+            RELEASER_DIRTY_VH.setVolatile(this.offHeapState, created);
             return;
         }
 
-        final int[] slots = ov.slots;
+        // Epoch-gated frozenEpoch CoW (goldleaf-ADR-045 ZCR-03): zero CoW once frozenEpoch < cachedSafeEpoch.
+        final long frozen = (long) OVERLAY_FROZEN_EPOCH_VH.getAcquire(ov);
+        if (frozen != 0L) {
+            if (frozen < QsbrReclaimer.cachedSafeEpoch()) {
+                OVERLAY_FROZEN_EPOCH_VH.setRelease(ov, 0L);
+            } else {
+                putDirtyCoWClone(ov, pos12, key, encoded, oBit);
+                return;
+            }
+        }
+
+        final MemorySegment seg = ov.segment;
         if (ov.linear) {
             final int n = ov.count;
             for (int i = 0; i < n; i++) {
-                if ((slots[i] >>> 19) == key) {
-                    INT_ARRAY_VH.setRelease(slots, i, encoded);
-                    ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this); avoids CAS overhead
+                final long cur = (long) SEG_LONG_LE_VH.get(seg, (long) i << 3);
+                if ((cur >>> DIRTY64_POS_SHIFT) == key) {
+                    SEG_LONG_LE_VH.setRelease(seg, (long) i << 3, encoded);
+                    ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer confined to region TickThread
                     return;
                 }
             }
-            if (n < DirtyOverlay.LINEAR_CAP) {
-                INT_ARRAY_VH.setRelease(slots, n, encoded);
-                ov.count = n + 1;
+            if (n < OffHeapDirtyOverlay.LINEAR_CAP) {
+                SEG_LONG_LE_VH.setRelease(seg, (long) n << 3, encoded);
+                OVERLAY_COUNT_VH.setRelease(ov, n + 1);
                 if ((ov.octantMask & oBit) == 0L) {
                     ov.octantMask |= oBit; // NOSONAR java:S3078 single-writer under synchronized(this)
                 }
-                ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this)
+                ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer confined to region TickThread
                 return;
             }
-            // Spill int[8] linear buffer to 32-slot open-addressing hash and publish atomically.
-            final int[] next = new int[DirtyOverlay.INITIAL_HASH_CAP];
-            final int nextMask = DirtyOverlay.INITIAL_HASH_CAP - 1;
-            for (int i = 0; i < n; i++) {
-                insertHashEntry(next, nextMask, slots[i]);
+            // Spill 64 B linear block to zeroed 256 B (32-slot) Fibonacci hash table and retire old block via QSBR.
+            final int hashCap = OffHeapDirtyOverlay.INITIAL_HASH_CAP;
+            final long hashBytes = (long) hashCap << 3;
+            final NativeOffHeapAllocator.@Nullable NativeBlock nextBlock = DIRTY_OVERLAY_POOL.tryAcquireBudgeted(hashBytes);
+            final MemorySegment nextSeg = nextBlock != null ? nextBlock.segment() : MemorySegment.ofArray(new long[hashCap]);
+            if (nextBlock != null) {
+                nextSeg.asSlice(0L, hashBytes).fill((byte) 0);
+                ensureOffHeapCleanerRegistered();
             }
-            insertHashEntry(next, nextMask, encoded);
-            this.dirtyOverlay = new DirtyOverlay(next, false, n + 1, ov.version + 1, ov.octantMask | oBit);
+            final int nextMask = hashCap - 1;
+            for (int i = 0; i < n; i++) {
+                insertHashEntry64(nextSeg, nextMask, (long) SEG_LONG_LE_VH.get(seg, (long) i << 3));
+            }
+            insertHashEntry64(nextSeg, nextMask, encoded);
+            RELEASER_DIRTY_VH.setVolatile(
+                this.offHeapState,
+                new OffHeapDirtyOverlay(nextBlock, nextSeg, hashCap, false, n + 1, ov.version + 1, ov.octantMask | oBit)
+            );
+            if (ov.block != null) {
+                QsbrReclaimer.retire(ov.block, DIRTY_OVERLAY_POOL);
+            }
             return;
         }
 
-        final int mask = slots.length - 1;
+        final int mask = ov.slotCap - 1;
         int slot = ((pos12 * 0x9E3779B9) >>> 20) & mask;
         while (true) {
-            final int entry = slots[slot];
-            if (entry == 0) {
+            final long entry = (long) SEG_LONG_LE_VH.get(seg, (long) slot << 3);
+            final long entryKey = entry >>> DIRTY64_POS_SHIFT;
+            if (entryKey == 0L) {
                 break;
             }
-            if ((entry >>> 19) == key) {
-                INT_ARRAY_VH.setRelease(slots, slot, encoded);
-                ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this)
+            if (entryKey == key) {
+                SEG_LONG_LE_VH.setRelease(seg, (long) slot << 3, encoded);
+                ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer confined to region TickThread
                 return;
             }
             slot = (slot + 1) & mask;
         }
 
         final int curCount = ov.count;
-        if ((curCount + 1) * 4 < slots.length * 3) {
-            INT_ARRAY_VH.setRelease(slots, slot, encoded);
-            ov.count = curCount + 1;
+        if ((curCount + 1) * 4 < ov.slotCap * 3) {
+            SEG_LONG_LE_VH.setRelease(seg, (long) slot << 3, encoded);
+            OVERLAY_COUNT_VH.setRelease(ov, curCount + 1);
             if ((ov.octantMask & oBit) == 0L) {
-                ov.octantMask |= oBit; // NOSONAR java:S3078 single-writer under synchronized(this)
+                ov.octantMask |= oBit; // NOSONAR java:S3078 single-writer confined to region TickThread
             }
-            ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer under synchronized(this)
+            ov.version = ov.version + 1; // NOSONAR java:S3078 single-writer confined to region TickThread
             return;
         }
 
-        // Rehash to 2x capacity in a new DirtyOverlay and publish atomically.
-        final int newCap = slots.length << 1;
-        final int[] next = new int[newCap];
+        // Rehash to 2x capacity in a zeroed pooled NativeBlock (or heap fallback if over budget) and retire old block via QSBR.
+        final int newCap = ov.slotCap << 1;
+        final long newBytes = (long) newCap << 3;
+        final NativeOffHeapAllocator.@Nullable NativeBlock nextBlock = DIRTY_OVERLAY_POOL.tryAcquireBudgeted(newBytes);
+        final MemorySegment nextSeg = nextBlock != null ? nextBlock.segment() : MemorySegment.ofArray(new long[newCap]);
+        if (nextBlock != null) {
+            nextSeg.asSlice(0L, newBytes).fill((byte) 0);
+            ensureOffHeapCleanerRegistered();
+        }
         final int nextMask = newCap - 1;
-        for (final int entry : slots) {
-            if (entry != 0) {
-                insertHashEntry(next, nextMask, entry);
+        for (int i = 0; i < ov.slotCap; i++) {
+            final long entry = (long) SEG_LONG_LE_VH.get(seg, (long) i << 3);
+            if ((entry >>> DIRTY64_POS_SHIFT) != 0L) {
+                insertHashEntry64(nextSeg, nextMask, entry);
             }
         }
-        insertHashEntry(next, nextMask, encoded);
-        this.dirtyOverlay = new DirtyOverlay(next, false, curCount + 1, ov.version + 1, ov.octantMask | oBit);
+        insertHashEntry64(nextSeg, nextMask, encoded);
+        RELEASER_DIRTY_VH.setVolatile(
+            this.offHeapState,
+            new OffHeapDirtyOverlay(nextBlock, nextSeg, newCap, false, curCount + 1, ov.version + 1, ov.octantMask | oBit)
+        );
+        if (ov.block != null) {
+            QsbrReclaimer.retire(ov.block, DIRTY_OVERLAY_POOL);
+        }
     }
 
-    private static void insertHashEntry(final int[] table, final int mask, final int entry) {
-        final int pos12 = (entry >>> 19) - 1;
+    private void putDirtyCoWClone(
+        final OffHeapDirtyOverlay ov,
+        final int pos12,
+        final long key,
+        final long encoded,
+        final long oBit
+    ) {
+        final MemorySegment oldSeg = ov.segment;
+        if (ov.linear) {
+            final int n = ov.count;
+            int existingIdx = -1;
+            for (int i = 0; i < n; i++) {
+                if (((long) SEG_LONG_LE_VH.get(oldSeg, (long) i << 3) >>> DIRTY64_POS_SHIFT) == key) {
+                    existingIdx = i;
+                    break;
+                }
+            }
+            if (existingIdx >= 0 || n < OffHeapDirtyOverlay.LINEAR_CAP) {
+                final NativeOffHeapAllocator.@Nullable NativeBlock nextBlock =
+                    DIRTY_OVERLAY_POOL.tryAcquireBudgeted((long) OffHeapDirtyOverlay.LINEAR_CAP << 3);
+                final MemorySegment nextSeg = nextBlock != null
+                    ? nextBlock.segment()
+                    : MemorySegment.ofArray(new long[OffHeapDirtyOverlay.LINEAR_CAP]);
+                if (nextBlock != null) {
+                    ensureOffHeapCleanerRegistered();
+                }
+                for (int i = 0; i < n; i++) {
+                    final long val = (i == existingIdx) ? encoded : (long) SEG_LONG_LE_VH.get(oldSeg, (long) i << 3);
+                    SEG_LONG_LE_VH.set(nextSeg, (long) i << 3, val);
+                }
+                final int nextCount;
+                if (existingIdx < 0) {
+                    SEG_LONG_LE_VH.set(nextSeg, (long) n << 3, encoded);
+                    nextCount = n + 1;
+                } else {
+                    nextCount = n;
+                }
+                RELEASER_DIRTY_VH.setVolatile(
+                    this.offHeapState,
+                    new OffHeapDirtyOverlay(nextBlock, nextSeg, OffHeapDirtyOverlay.LINEAR_CAP, true, nextCount, ov.version + 1, ov.octantMask | oBit)
+                );
+                if (ov.block != null) {
+                    QsbrReclaimer.retire(ov.block, DIRTY_OVERLAY_POOL);
+                }
+                return;
+            }
+            final int hashCap = OffHeapDirtyOverlay.INITIAL_HASH_CAP;
+            final long hashBytes = (long) hashCap << 3;
+            final NativeOffHeapAllocator.@Nullable NativeBlock nextBlock = DIRTY_OVERLAY_POOL.tryAcquireBudgeted(hashBytes);
+            final MemorySegment nextSeg = nextBlock != null ? nextBlock.segment() : MemorySegment.ofArray(new long[hashCap]);
+            if (nextBlock != null) {
+                nextSeg.asSlice(0L, hashBytes).fill((byte) 0);
+                ensureOffHeapCleanerRegistered();
+            }
+            final int nextMask = hashCap - 1;
+            for (int i = 0; i < n; i++) {
+                insertHashEntry64(nextSeg, nextMask, (long) SEG_LONG_LE_VH.get(oldSeg, (long) i << 3));
+            }
+            insertHashEntry64(nextSeg, nextMask, encoded);
+            RELEASER_DIRTY_VH.setVolatile(
+                this.offHeapState,
+                new OffHeapDirtyOverlay(nextBlock, nextSeg, hashCap, false, n + 1, ov.version + 1, ov.octantMask | oBit)
+            );
+            if (ov.block != null) {
+                QsbrReclaimer.retire(ov.block, DIRTY_OVERLAY_POOL);
+            }
+            return;
+        }
+
+        // Hash mode CoW clone: check whether pos12 already exists to decide count and capacity
+        final int oldCap = ov.slotCap;
+        final int oldMask = oldCap - 1;
+        boolean exists = false;
+        int probeSlot = ((pos12 * 0x9E3779B9) >>> 20) & oldMask;
+        for (int p = 0; p < oldCap; p++) {
+            final long cur = (long) SEG_LONG_LE_VH.get(oldSeg, (long) probeSlot << 3);
+            final long curKey = cur >>> DIRTY64_POS_SHIFT;
+            if (curKey == 0L) {
+                break;
+            }
+            if (curKey == key) {
+                exists = true;
+                break;
+            }
+            probeSlot = (probeSlot + 1) & oldMask;
+        }
+        final int nextCount = exists ? ov.count : (ov.count + 1);
+        final int nextCap = (!exists && nextCount * 4 >= oldCap * 3) ? (oldCap << 1) : oldCap;
+        final long nextBytes = (long) nextCap << 3;
+        final NativeOffHeapAllocator.@Nullable NativeBlock nextBlock = DIRTY_OVERLAY_POOL.tryAcquireBudgeted(nextBytes);
+        final MemorySegment nextSeg = nextBlock != null ? nextBlock.segment() : MemorySegment.ofArray(new long[nextCap]);
+        if (nextBlock != null) {
+            nextSeg.asSlice(0L, nextBytes).fill((byte) 0);
+            ensureOffHeapCleanerRegistered();
+        }
+        final int nextMask = nextCap - 1;
+        for (int i = 0; i < oldCap; i++) {
+            final long entry = (long) SEG_LONG_LE_VH.get(oldSeg, (long) i << 3);
+            final long eKey = entry >>> DIRTY64_POS_SHIFT;
+            if (eKey != 0L && eKey != key) {
+                insertHashEntry64(nextSeg, nextMask, entry);
+            }
+        }
+        insertHashEntry64(nextSeg, nextMask, encoded);
+        RELEASER_DIRTY_VH.setVolatile(
+            this.offHeapState,
+            new OffHeapDirtyOverlay(nextBlock, nextSeg, nextCap, false, nextCount, ov.version + 1, ov.octantMask | oBit)
+        );
+        if (ov.block != null) {
+            QsbrReclaimer.retire(ov.block, DIRTY_OVERLAY_POOL);
+        }
+    }
+
+    private static void insertHashEntry64(final MemorySegment table, final int mask, final long entry) {
+        final int pos12 = (int) (entry >>> DIRTY64_POS_SHIFT) - 1;
         int slot = ((pos12 * 0x9E3779B9) >>> 20) & mask;
-        while (table[slot] != 0) {
+        while (((long) SEG_LONG_LE_VH.get(table, (long) slot << 3) >>> DIRTY64_POS_SHIFT) != 0L) {
             slot = (slot + 1) & mask;
         }
-        table[slot] = entry;
+        SEG_LONG_LE_VH.set(table, (long) slot << 3, entry);
     }
 
     private static int resolveGlobalPaletteBits(final IdMap<BlockState> globalMap) {

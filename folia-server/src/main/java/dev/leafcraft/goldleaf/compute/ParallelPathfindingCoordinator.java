@@ -5,7 +5,7 @@ import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
 import com.mojang.logging.LogUtils;
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
-import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
@@ -43,7 +43,7 @@ import org.slf4j.Logger;
  * standard {@link GroundPathNavigation} mobs ({@code goldleaf-ADR-039}, {@code goldleaf-ADR-041}).
  *
  * <p>Solves pending {@code hasDelayedRecomputation} paths and active target-pursuit requests
- * concurrently across borrowed idle tick threads over RAII-pinned live {@code .lca} Mode A slabs
+ * concurrently across borrowed idle tick threads over RAII-pinned live {@code .lca} slabs
  * ({@code FLAT_BITPACK}, {@code DELTA_ROARING}, {@code UNIFORM}, and cached {@code 2 KiB} fallback
  * tiles). Any special terrain (fluid, door, fence, hazard, ice, slime, slab/stair floor) fails
  * closed with {@code GL_ASTAR_FALLBACK_SPECIAL} so vanilla {@code PathFinder} handles it verbatim.
@@ -120,13 +120,13 @@ public final class ParallelPathfindingCoordinator {
         final ArrayList<BlockPos> reqGoalPositions = new ArrayList<>(128);
         int[] reqReaches = new int[128];
 
-        final ArrayList<GoldLeafOffHeapModeABlockSectionBacking> pinnedBackings = new ArrayList<>(128);
+        final ArrayList<GoldLeafOffHeapBlockSectionBacking> pinnedBackings = new ArrayList<>(128);
         final LongOpenHashSet seenSectionKeys = new LongOpenHashSet(512);
         final LongArrayList sectionCoords = new LongArrayList(512);
         final byte[] stage2048 = new byte[SectionVoxelTileArena.TILE_BYTES];
         final Reference2ByteOpenHashMap<BlockState> classifyCache = new Reference2ByteOpenHashMap<>(64);
-        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView liveViewTmp =
-            new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView();
+        final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView liveViewTmp =
+            new GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView();
 
         final ArrayList<PathNavigation> installedNavs = new ArrayList<>(128);
         boolean closed;
@@ -510,9 +510,9 @@ public final class ParallelPathfindingCoordinator {
                     continue;
                 }
                 final ColdSectionBackingSpi<BlockState> directSpi = chunk.paper$getDirectBacking(secIdx);
-                if (directSpi instanceof GoldLeafOffHeapModeABlockSectionBacking modeABacking
-                    && modeABacking.tryPinForNativeRead(ts.liveViewTmp)) {
-                    ts.pinnedBackings.add(modeABacking);
+                if (directSpi instanceof GoldLeafOffHeapBlockSectionBacking lcaBacking
+                    && lcaBacking.tryPinForNativeRead(ts.liveViewTmp)) {
+                    ts.pinnedBackings.add(lcaBacking);
                     keysSeg.set(LONG_LE, (long) slot * 8L, key);
                     writeLiveDesc(descsSeg, descBase, ts.liveViewTmp);
                     continue;
@@ -563,9 +563,11 @@ public final class ParallelPathfindingCoordinator {
             final MemorySegment outPoolSeg = ts.outPoolBlock.segment();
             final AtomicInteger nativeErr = new AtomicInteger(0);
 
-            // Parallel read-only C11 A* fan-out across borrowed idle tick threads (goldleaf-ADR-039, goldleaf-ADR-041)
+            // Parallel read-only C11 A* fan-out across borrowed idle tick threads via NativeComputeRing (goldleaf-ADR-039, ADR-041, ADR-049)
             final RegionReadFanOutSpi.RangeTask worker = (startIdx, endIdx) -> {
-                final int rc = GoldLeafNativeBridge.sparseVoxelAStarWalkRange(
+                final NativeComputeRing ring = NativeComputeRing.forCurrentThread();
+                final int rc = ring.enqueueSparseVoxelAStar(
+                    3L,
                     gridSeg,
                     worldMinY,
                     worldMaxY,
@@ -575,7 +577,7 @@ public final class ParallelPathfindingCoordinator {
                     STRIDE_NODES,
                     startIdx,
                     endIdx
-                );
+                ) ? ring.submitSingleAndPollStatus() : GoldLeafNativeBridge.GL_ERR_OUTPUT_TOO_SMALL;
                 if (rc != GoldLeafNativeBridge.GL_OK) {
                     nativeErr.compareAndSet(0, rc);
                 }
@@ -679,17 +681,17 @@ public final class ParallelPathfindingCoordinator {
     private static void writeLiveDesc(
         final MemorySegment descsSeg,
         final long base,
-        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view
+        final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView view
     ) {
         descsSeg.set(LONG_LE, base, view.payloadAddr);
         descsSeg.set(LONG_LE, base + 8L, view.paletteFlagsAddr);
         descsSeg.set(LONG_LE, base + 16L, view.dirtyEntriesAddr);
-        descsSeg.set(SHORT_LE, base + 24L, (short) view.dirtyCount);
+        descsSeg.set(SHORT_LE, base + 24L, (short) view.dirtySlotCap);
         descsSeg.set(SHORT_LE, base + 26L, (short) view.palLen);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 28L, (byte) view.flatBits);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 29L, view.tileMode);
         descsSeg.set(ValueLayout.JAVA_BYTE, base + 30L, view.summaryMask);
-        descsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, (byte) 0);
+        descsSeg.set(ValueLayout.JAVA_BYTE, base + 31L, view.dirtyIsLinear);
     }
 
     private static void writeNibbleDescRelative(

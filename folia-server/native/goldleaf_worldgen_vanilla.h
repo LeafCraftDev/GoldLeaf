@@ -29,6 +29,7 @@ extern "C" {
 #define GL_WG_STAGE_BIOME 0
 #define GL_WG_STAGE_TERRAIN 1
 #define GL_WG_STAGE_SURFACE 2
+#define GL_WG_STAGE_AQUIFER 3
 
 #if defined(_WIN32)
 #define GL_WG_EXPORT __declspec(dllexport)
@@ -241,6 +242,30 @@ GL_WG_EXPORT int32_t gl_wg_vanilla_apply_surface_chunk(
     const uint8_t* GL_WG_RESTRICT gl_clay_bands,
     const uint64_t* GL_WG_RESTRICT gl_rng_seeds,
     int32_t generate_flat_bedrock
+);
+
+/**
+ * Applies seed-independent Vanilla 26.3 NoiseBasedAquifer resolution in-place over quantized
+ * negative-density voxels ({@code 128..255}) before surface rules run, recording fluid
+ * post-processing coordinates into {@code out_fluid_events}.
+ */
+GL_WG_EXPORT int32_t gl_wg_vanilla_apply_aquifer_chunk(
+    int32_t dimension_id,
+    uint8_t* GL_WG_RESTRICT out_voxels,
+    int32_t origin_bx,
+    int32_t origin_by,
+    int32_t origin_bz,
+    int32_t section_count,
+    int32_t sea_level,
+    int32_t deep_fluid_y,
+    int32_t default_fluid_is_air,
+    uint64_t aq_seed_lo,
+    uint64_t aq_seed_hi,
+    uint32_t* GL_WG_RESTRICT out_fluid_events,
+    int32_t max_fluid_events,
+    int32_t* GL_WG_RESTRICT out_fluid_event_count,
+    const int32_t* GL_WG_RESTRICT gl_perlin_padj_all,
+    const double* GL_WG_RESTRICT gl_perlin_origins
 );
 
 #ifdef __cplusplus

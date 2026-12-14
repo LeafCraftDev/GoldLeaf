@@ -6,16 +6,21 @@ import dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter;
 import dev.leafcraft.goldleaf.compute.GpuChunkWirePipeline;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.storage.GoldLeafFlatBlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import dev.leafcraft.goldleaf.worldgen.CompactSectionWritebackApplier;
 import dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
+import io.netty.util.ReferenceCountUtil;
 import io.papermc.paper.configuration.WorldConfiguration;
 import io.papermc.paper.configuration.type.EngineMode;
+import java.lang.foreign.MemorySegment;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
@@ -32,6 +37,7 @@ import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.level.ChunkPos;
@@ -179,6 +185,25 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
         return this.dispatchPreparedPacket(connection, chunk, plan, packet);
     }
 
+    static boolean shouldReuseWireSlice(final boolean wireSliceCacheEnabled, final int activeViewerCount) {
+        return wireSliceCacheEnabled && activeViewerCount >= 2;
+    }
+
+    private static int countActiveChunkViewers(final ServerLevel level, final LevelChunk chunk) {
+        final var nearbyPlayers = level.moonrise$getNearbyPlayers();
+        if (nearbyPlayers == null) {
+            return 0;
+        }
+        final var trackedChunk = nearbyPlayers.getChunk(chunk.getPos());
+        if (trackedChunk == null) {
+            return 0;
+        }
+        final var players = trackedChunk.getPlayers(
+            ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.VIEW_DISTANCE
+        );
+        return players != null ? players.size() : 0;
+    }
+
     /**
      * Clean (non-Anti-Xray) deferred off-tick packet path ({@code goldleaf-ADR-031} §3.1):
      * captures immutable section snapshots on the owning Folia region tick thread, enqueues the
@@ -192,7 +217,7 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
     ) {
         final GoldLeafConfig.Network netCfg = GoldLeafConfig.get().network;
         CompressedWireSliceCache.SliceKey cacheKey = null;
-        if (netCfg.wireSliceCacheEnabled) {
+        if (shouldReuseWireSlice(netCfg.wireSliceCacheEnabled, countActiveChunkViewers(level, chunk))) {
             final String worldId = level.dimension().identifier().toString();
             final long contentHash = QuicksilverChunkRefSender.computeChunkContentHash(worldId, chunk);
             cacheKey = new CompressedWireSliceCache.SliceKey(
@@ -201,6 +226,35 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
                 chunk.getPos().z(),
                 contentHash
             );
+            if (netCfg.directChunkWireBuffers) {
+                final ByteBuf cachedDirect = CompressedWireSliceCache.global().acquireUncompressedSlice(cacheKey);
+                if (cachedDirect != null) {
+                    ClientboundLevelChunkWithLightPacket cachedPacket = null;
+                    try {
+                        cachedPacket = ClientboundLevelChunkWithLightPacket.createFromEncodedSections(
+                            chunk,
+                            level.getLightEngine(),
+                            cachedDirect
+                        );
+                        connection.send(cachedPacket);
+                        this.offTickSentCount.incrementAndGet();
+                        this.wireSliceCacheHitCount.incrementAndGet();
+                        return true;
+                    } catch (final RuntimeException error) {
+                        if (cachedPacket != null) {
+                            cachedPacket.goldleaf$releaseDirectResources();
+                        } else {
+                            ReferenceCountUtil.safeRelease(cachedDirect);
+                        }
+                        LOGGER.warn(
+                            "Cached direct wire-slice packet assembly failed for ({}, {}); falling back to deferred encode",
+                            chunk.getPos().x(),
+                            chunk.getPos().z(),
+                            error
+                        );
+                    }
+                }
+            }
             final byte[] cachedSections = CompressedWireSliceCache.global().getEncodedSections(cacheKey);
             if (cachedSections != null) {
                 try {
@@ -224,12 +278,26 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
                 }
             }
         }
-        final ClientboundLevelChunkWithLightPacket.DeferredChunkPacket deferred;
+        // Section-only reuse reads cached wire bytes; avoid unused native deflate + pooled ByteBuf retention.
+        final boolean compressSlice = false;
+        final Connection netConn = connection.connection;
+        final CompressedWireSliceCache.SliceKey finalCacheKey = cacheKey;
+
+        // Primary zero-snapshotCopy() ChunkWireLease + single-pass C11 SIMD wire path (goldleaf-ADR-045 ZCR-04/ZCR-05/ZCR-07).
+        // Clean wire encoding (MODE_CLEAN_WIRE) routes directly to single-pass C11 SIMD, reserving GpuChunkWirePipeline
+        // for heavy Anti-Xray Mode 1/2 batches.
+        final ChunkWireLease lease;
+        final ClientboundLevelChunkWithLightPacket packet;
         try {
-            deferred = ClientboundLevelChunkWithLightPacket.createDeferred(chunk, level.getLightEngine());
+            final ChunkPos chunkPos = chunk.getPos();
+            final ClientboundLevelChunkPacketData data = ClientboundLevelChunkPacketData.createDeferred(chunk);
+            final ClientboundLightUpdatePacketData light =
+                new ClientboundLightUpdatePacketData(chunkPos, level.getLightEngine(), null, null);
+            lease = DeferredChunkSectionCodec.captureChunkWireLease(chunk);
+            packet = new ClientboundLevelChunkWithLightPacket(chunkPos.x(), chunkPos.z(), data, light);
         } catch (final RuntimeException error) {
             LOGGER.warn(
-                "Deferred off-tick chunk snapshot capture failed for ({}, {}); falling back to synchronous send",
+                "Deferred off-tick ChunkWireLease capture failed for ({}, {}); falling back to synchronous send",
                 chunk.getPos().x(),
                 chunk.getPos().z(),
                 error
@@ -238,9 +306,10 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             return false;
         }
         try {
-            connection.send(deferred.packet());
+            connection.send(packet);
         } catch (final RuntimeException error) {
-            deferred.releaseSnapshots();
+            lease.release();
+            packet.goldleaf$releaseDirectResources();
             LOGGER.warn(
                 "Deferred off-tick chunk packet enqueue failed for ({}, {}); falling back to synchronous send",
                 chunk.getPos().x(),
@@ -251,37 +320,30 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             return false;
         }
         this.offTickSentCount.incrementAndGet();
-        final Connection netConn = connection.connection;
-        final CompressedWireSliceCache.SliceKey finalCacheKey = cacheKey;
-        final boolean compressSlice = netCfg.wireSliceCacheEnabled && netCfg.wireSliceNativeDeflateEnabled;
-        if (netCfg.gpuChunkWirePipelineEnabled) {
-            final GpuChunkWirePipeline.AsyncBatcher batcher = this.getOrCreateGpuBatcher(netCfg);
-            if (batcher != null) {
-                final List<GpuChunkWirePipeline.PalettedWireSectionInput> gpuSections =
-                    this.tryBuildGpuWireSections(deferred.sections(), level, chunk, false);
-                if (gpuSections != null && this.submitDeferredViaGpuPipeline(
-                    deferred,
+        final boolean useDirectWire = netCfg.directChunkWireBuffers;
+        OffTickChunkPacketController.submitDeferredEncode(() -> {
+            if (useDirectWire) {
+                this.completeDeferredLeaseDirectOnWorker(
+                    packet,
+                    lease,
                     netConn,
-                    gpuSections,
-                    batcher,
+                    l -> DeferredChunkSectionCodec.encodeChunkWireLeaseToDirect(l, PooledByteBufAllocator.DEFAULT),
+                    DeferredChunkSectionCodec::encodeChunkWireLeaseJavaFallback,
                     finalCacheKey,
-                    compressSlice,
-                    ClientboundLevelChunkPacketData::encodeSections
-                )) {
-                    return true;
-                }
+                    compressSlice
+                );
+            } else {
+                this.completeDeferredLeaseOnWorker(
+                    packet,
+                    lease,
+                    netConn,
+                    DeferredChunkSectionCodec::encodeChunkWireLeaseToBytes,
+                    DeferredChunkSectionCodec::encodeChunkWireLeaseJavaFallback,
+                    finalCacheKey,
+                    compressSlice
+                );
             }
-        }
-        OffTickChunkPacketController.submitDeferredEncode(() ->
-            this.completeDeferredOnWorker(
-                deferred,
-                netConn,
-                ClientboundLevelChunkPacketData::encodeSections,
-                ClientboundLevelChunkPacketData::encodeSections,
-                finalCacheKey,
-                compressSlice
-            )
-        );
+        });
         return true;
     }
 
@@ -296,7 +358,7 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             return false;
         }
         CompressedWireSliceCache.SliceKey cacheKey = null;
-        if (netCfg.wireSliceCacheEnabled) {
+        if (shouldReuseWireSlice(netCfg.wireSliceCacheEnabled, countActiveChunkViewers(level, chunk))) {
             final String worldId = level.dimension().identifier().toString() + "#ax";
             final long contentHash = QuicksilverChunkRefSender.computeChunkContentHash(worldId, chunk);
             cacheKey = new CompressedWireSliceCache.SliceKey(
@@ -305,6 +367,35 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
                 chunk.getPos().z(),
                 contentHash
             );
+            if (netCfg.directChunkWireBuffers) {
+                final ByteBuf cachedDirect = CompressedWireSliceCache.global().acquireUncompressedSlice(cacheKey);
+                if (cachedDirect != null) {
+                    ClientboundLevelChunkWithLightPacket cachedPacket = null;
+                    try {
+                        cachedPacket = ClientboundLevelChunkWithLightPacket.createFromEncodedSections(
+                            chunk,
+                            level.getLightEngine(),
+                            cachedDirect
+                        );
+                        connection.send(cachedPacket);
+                        this.offTickSentCount.incrementAndGet();
+                        this.wireSliceCacheHitCount.incrementAndGet();
+                        return true;
+                    } catch (final RuntimeException error) {
+                        if (cachedPacket != null) {
+                            cachedPacket.goldleaf$releaseDirectResources();
+                        } else {
+                            ReferenceCountUtil.safeRelease(cachedDirect);
+                        }
+                        LOGGER.warn(
+                            "Cached direct Anti-Xray wire-slice assembly failed for ({}, {}); falling back",
+                            chunk.getPos().x(),
+                            chunk.getPos().z(),
+                            error
+                        );
+                    }
+                }
+            }
             final byte[] cachedSections = CompressedWireSliceCache.global().getEncodedSections(cacheKey);
             if (cachedSections != null) {
                 try {
@@ -332,12 +423,18 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             this.gpuWireRejectColdCount.incrementAndGet();
             return false;
         }
-        final ClientboundLevelChunkWithLightPacket.DeferredChunkPacket deferred;
+        final ChunkWireLease lease;
+        final ClientboundLevelChunkWithLightPacket packet;
         try {
-            deferred = ClientboundLevelChunkWithLightPacket.createDeferred(chunk, level.getLightEngine());
+            final ChunkPos chunkPos = chunk.getPos();
+            final ClientboundLevelChunkPacketData data = ClientboundLevelChunkPacketData.createDeferred(chunk);
+            final ClientboundLightUpdatePacketData light =
+                new ClientboundLightUpdatePacketData(chunkPos, level.getLightEngine(), null, null);
+            lease = DeferredChunkSectionCodec.captureChunkWireLease(chunk);
+            packet = new ClientboundLevelChunkWithLightPacket(chunkPos.x(), chunkPos.z(), data, light);
         } catch (final RuntimeException error) {
             LOGGER.warn(
-                "Deferred Anti-Xray snapshot capture failed for ({}, {}); falling back to CPU Anti-Xray",
+                "Deferred Anti-Xray ChunkWireLease capture failed for ({}, {}); falling back to CPU Anti-Xray",
                 chunk.getPos().x(),
                 chunk.getPos().z(),
                 error
@@ -345,15 +442,17 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             return false;
         }
         final List<GpuChunkWirePipeline.PalettedWireSectionInput> gpuSections =
-            this.tryBuildGpuWireSections(deferred.sections(), level, chunk, true);
+            this.tryBuildGpuWireSectionsFromLease(lease, level, chunk, true);
         if (gpuSections == null) {
-            deferred.releaseSnapshots();
+            lease.release();
+            packet.goldleaf$releaseDirectResources();
             return false;
         }
         try {
-            connection.send(deferred.packet());
+            connection.send(packet);
         } catch (final RuntimeException error) {
-            deferred.releaseSnapshots();
+            lease.release();
+            packet.goldleaf$releaseDirectResources();
             LOGGER.warn(
                 "Deferred Anti-Xray GPU packet enqueue failed for ({}, {}); falling back to CPU Anti-Xray",
                 chunk.getPos().x(),
@@ -365,33 +464,27 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
         this.offTickSentCount.incrementAndGet();
         final Connection netConn = connection.connection;
         final CompressedWireSliceCache.SliceKey finalCacheKey = cacheKey;
-        final boolean compressSlice = netCfg.wireSliceCacheEnabled && netCfg.wireSliceNativeDeflateEnabled;
-        final Function<ClientboundLevelChunkPacketData.SectionEncodeSnapshot[], byte[]> antiXrayCpuFallback =
-            ignoredSnapshots -> GpuChunkWirePipeline.executeChunksBatch(
-                List.of(gpuSections),
-                null,
-                GoldLeafWorkloadArbiter.global(),
-                null,
-                1,
-                System.nanoTime()
-            ).get(0).chunkWireBytes();
-        if (!this.submitDeferredViaGpuPipeline(
-            deferred,
+        final boolean compressSlice = false;
+        final boolean directBuffers = netCfg.directChunkWireBuffers;
+        if (!this.submitDeferredLeaseViaGpuPipeline(
+            packet,
+            lease,
             netConn,
             gpuSections,
             batcher,
             finalCacheKey,
             compressSlice,
-            antiXrayCpuFallback
+            directBuffers
         )) {
             OffTickChunkPacketController.submitDeferredEncode(() ->
-                this.completeDeferredOnWorker(
-                    deferred,
+                this.completeAntiXrayLeaseFallbackOnWorker(
+                    packet,
+                    lease,
                     netConn,
-                    antiXrayCpuFallback,
-                    antiXrayCpuFallback,
+                    gpuSections,
                     finalCacheKey,
-                    compressSlice
+                    compressSlice,
+                    directBuffers
                 )
             );
         }
@@ -546,17 +639,194 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
                 cold = chunk.getSection(i).getStates().paper$getColdBacking();
             }
             if (cold != null) {
-                if (!(cold instanceof GoldLeafFlatBlockSectionBacking flat)
-                    || flat.dirtyCount() != 0
-                    || flat.paletteRuntimeIds().length < 2
-                    || flat.paletteRuntimeIds().length > 16
-                    || flat.bitsPerVoxel() < 1
-                    || flat.bitsPerVoxel() > 4) {
+                if (!isColdBackingGpuWireEligible(cold)) {
                     return false;
                 }
             }
         }
         return true;
+    }
+
+    /**
+     * Builds GPU wire section inputs directly from a zero-{@code snapshotCopy()}
+     * {@link ChunkWireLease}, binding clean {@code BLOCK_MODE_FLAT_BITPACK} {@code ActiveSlab}
+     * slices as off-heap {@link MemorySegment}s with zero heap {@code long[256]} extraction
+     * ({@code goldleaf-ADR-045} ZCR-07, {@code S-001}, {@code S-002}).
+     */
+    @Nullable List<GpuChunkWirePipeline.PalettedWireSectionInput> tryBuildGpuWireSectionsFromLease(
+        final ChunkWireLease lease,
+        final ServerLevel level,
+        final LevelChunk chunk,
+        final boolean shouldModifyAntiXray
+    ) {
+        final WorldAntiXrayProfile profile = shouldModifyAntiXray ? this.getOrBuildAntiXrayProfile(level) : null;
+        final int count = lease.sectionCount();
+        final byte[] packedBiomes = lease.packedBiomeBytes();
+        final List<GpuChunkWirePipeline.PalettedWireSectionInput> out = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            final int bioOff = lease.biomeOffset(i);
+            final int bioLen = lease.biomeLength(i);
+            final byte[] biomeBytes = Arrays.copyOfRange(packedBiomes, bioOff, bioOff + bioLen);
+
+            final int sectionBottomY = chunk.getSectionYFromSectionIndex(i) << 4;
+            final boolean applyAntiXray = profile != null && sectionBottomY < profile.maxBlockHeight();
+            final int secMode = applyAntiXray ? profile.engineMode() : GpuChunkWirePipeline.MODE_CLEAN_WIRE;
+            final int[] replIds;
+            if (!applyAntiXray) {
+                replIds = null;
+            } else if (secMode == GpuChunkWirePipeline.MODE_ANTIXRAY_1) {
+                replIds = switch (level.getWorld().getEnvironment()) {
+                    case NETHER -> profile.netherrackRepl();
+                    case THE_END -> profile.endStoneRepl();
+                    default -> sectionBottomY < 0 ? profile.deepslateRepl() : profile.stoneRepl();
+                };
+            } else {
+                replIds = profile.replacementIdsMode2();
+            }
+
+            final GoldLeafOffHeapBlockSectionBacking.WireLeaseSlot offSlot = lease.offHeapSlot(i);
+            final GpuChunkWirePipeline.PalettedWireSectionInput gpuSec;
+            if (offSlot != null) {
+                if (offSlot.blockMode == GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                    && offSlot.dirtySlotCap == 0
+                    && offSlot.paletteRuntimeIds.length >= 2
+                    && offSlot.paletteRuntimeIds.length <= GpuChunkWirePipeline.MAX_LOCAL_PALETTE
+                    && isSupportedOffHeapGpuFlatBits(offSlot.flatBits)
+                    && offSlot.payloadAddr != 0L
+                    && offSlot.payloadLen > 0) {
+                    final MemorySegment offSeg = MemorySegment.ofAddress(offSlot.payloadAddr)
+                        .reinterpret(offSlot.payloadLen);
+                    gpuSec = GpuChunkWirePipeline.fromOffHeapFlatSection(
+                        lease.nonEmptyCount(i),
+                        lease.fluidCount(i),
+                        offSlot.paletteRuntimeIds,
+                        offSlot.flatBits,
+                        offSeg,
+                        biomeBytes,
+                        secMode,
+                        applyAntiXray ? profile.hiddenOreMask() : null,
+                        applyAntiXray ? profile.opaqueMask() : null,
+                        null,
+                        replIds,
+                        null,
+                        false,
+                        false
+                    );
+                } else {
+                    this.gpuWireRejectColdCount.incrementAndGet();
+                    return null;
+                }
+            } else if (lease.legacyColdSnapshot(i) != null) {
+                if (lease.legacyColdSnapshot(i) instanceof GoldLeafFlatBlockSectionBacking flat
+                    && flat.dirtyCount() == 0
+                    && flat.paletteRuntimeIds().length >= 2
+                    && flat.paletteRuntimeIds().length <= 16
+                    && flat.bitsPerVoxel() >= 1
+                    && flat.bitsPerVoxel() <= 4) {
+                    gpuSec = GpuChunkWirePipeline.fromPalettedSection(
+                        lease.nonEmptyCount(i),
+                        lease.fluidCount(i),
+                        flat.paletteRuntimeIds(),
+                        4,
+                        extractFlatBackingTo4BitLongs(flat),
+                        biomeBytes,
+                        secMode,
+                        applyAntiXray ? profile.hiddenOreMask() : null,
+                        applyAntiXray ? profile.opaqueMask() : null,
+                        null,
+                        replIds,
+                        null,
+                        false,
+                        false
+                    );
+                } else {
+                    this.gpuWireRejectColdCount.incrementAndGet();
+                    return null;
+                }
+            } else if (lease.hotStateSnapshot(i) != null) {
+                final PalettedContainer.Data<BlockState> data = lease.hotStateSnapshot(i).data;
+                final int bits = data.storage().getBits();
+                if (bits == 0) {
+                    gpuSec = GpuChunkWirePipeline.fromPalettedSection(
+                        lease.nonEmptyCount(i),
+                        lease.fluidCount(i),
+                        new int[] { Block.getId(data.palette().valueFor(0)) },
+                        0,
+                        new long[0],
+                        biomeBytes,
+                        secMode,
+                        applyAntiXray ? profile.hiddenOreMask() : null,
+                        applyAntiXray ? profile.opaqueMask() : null,
+                        null,
+                        replIds,
+                        null,
+                        false,
+                        false
+                    );
+                } else if (bits >= 4
+                    && bits <= 8
+                    && !(data.configuration() instanceof Configuration.Global)) {
+                    final Palette<BlockState> pal = data.palette();
+                    final int palSize = pal.getSize();
+                    if (palSize <= 0 || palSize > GpuChunkWirePipeline.MAX_LOCAL_PALETTE) {
+                        this.gpuWireRejectPaletteCount.incrementAndGet();
+                        return null;
+                    }
+                    final int[] paletteGlobalIds = new int[palSize];
+                    for (int p = 0; p < palSize; p++) {
+                        paletteGlobalIds[p] = Block.getId(pal.valueFor(p));
+                    }
+                    gpuSec = GpuChunkWirePipeline.fromPalettedSection(
+                        lease.nonEmptyCount(i),
+                        lease.fluidCount(i),
+                        paletteGlobalIds,
+                        bits,
+                        data.storage().getRaw(),
+                        biomeBytes,
+                        secMode,
+                        applyAntiXray ? profile.hiddenOreMask() : null,
+                        applyAntiXray ? profile.opaqueMask() : null,
+                        null,
+                        replIds,
+                        null,
+                        false,
+                        false
+                    );
+                } else {
+                    this.gpuWireRejectPaletteCount.incrementAndGet();
+                    return null;
+                }
+            } else if (lease.uniformStateId(i) >= 0) {
+                gpuSec = GpuChunkWirePipeline.fromPalettedSection(
+                    lease.nonEmptyCount(i),
+                    lease.fluidCount(i),
+                    new int[] { lease.uniformStateId(i) },
+                    0,
+                    new long[0],
+                    biomeBytes,
+                    secMode,
+                    applyAntiXray ? profile.hiddenOreMask() : null,
+                    applyAntiXray ? profile.opaqueMask() : null,
+                    null,
+                    replIds,
+                    null,
+                    false,
+                    false
+                );
+            } else {
+                return null;
+            }
+            if (gpuSec == null) {
+                this.gpuWireRejectPaletteCount.incrementAndGet();
+                return null;
+            }
+            out.add(gpuSec);
+        }
+        return out;
+    }
+
+    static boolean isSupportedOffHeapGpuFlatBits(final int flatBits) {
+        return flatBits == 1 || flatBits == 2 || flatBits == 3 || flatBits == 4 || flatBits == 8;
     }
 
     private @Nullable List<GpuChunkWirePipeline.PalettedWireSectionInput> tryBuildGpuWireSections(
@@ -601,7 +871,22 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             final int inputBits;
             final long[] packedLongs;
             if (snap.coldBackingSnapshot() != null) {
-                if (snap.coldBackingSnapshot() instanceof GoldLeafFlatBlockSectionBacking flat
+                if (snap.coldBackingSnapshot() instanceof GoldLeafOffHeapBlockSectionBacking offHeap
+                    && offHeap.blockMode() == GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                    && offHeap.dirtyCount() == 0
+                    && offHeap.paletteRuntimeIds().length >= 2
+                    && offHeap.paletteRuntimeIds().length <= 16
+                    && offHeap.flatBits() >= 1
+                    && offHeap.flatBits() <= 4) {
+                    final long[] extracted = offHeap.extractFlatBitpackTo4BitLongs();
+                    if (extracted == null) {
+                        this.gpuWireRejectColdCount.incrementAndGet();
+                        return null;
+                    }
+                    paletteGlobalIds = offHeap.paletteRuntimeIds();
+                    inputBits = 4;
+                    packedLongs = extracted;
+                } else if (snap.coldBackingSnapshot() instanceof GoldLeafFlatBlockSectionBacking flat
                     && flat.dirtyCount() == 0
                     && flat.paletteRuntimeIds().length >= 2
                     && flat.paletteRuntimeIds().length <= 16
@@ -671,6 +956,22 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             out.add(gpuSec);
         }
         return out;
+    }
+
+    public static boolean isColdBackingGpuWireEligible(final ColdSectionBackingSpi<BlockState> cold) {
+        if (cold instanceof GoldLeafOffHeapBlockSectionBacking offHeap) {
+            return offHeap.blockMode() == GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                && offHeap.dirtyCount() == 0
+                && offHeap.paletteRuntimeIds().length >= 2
+                && offHeap.paletteRuntimeIds().length <= GpuChunkWirePipeline.MAX_LOCAL_PALETTE
+                && isSupportedOffHeapGpuFlatBits(offHeap.flatBits());
+        }
+        return cold instanceof GoldLeafFlatBlockSectionBacking flat
+            && flat.dirtyCount() == 0
+            && flat.paletteRuntimeIds().length >= 2
+            && flat.paletteRuntimeIds().length <= 16
+            && flat.bitsPerVoxel() >= 1
+            && flat.bitsPerVoxel() <= 4;
     }
 
     private static long[] extractFlatBackingTo4BitLongs(final GoldLeafFlatBlockSectionBacking flat) {
@@ -807,6 +1108,164 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
     }
 
     /**
+     * Worker-side completion for zero-copy {@link ChunkWireLease} deferred chunk packets
+     * ({@code goldleaf-ADR-045} ZCR-04/ZCR-05, {@code S-001}, {@code S-002}, {@code S-004}).
+     */
+    void completeDeferredLeaseOnWorker(
+        final ClientboundLevelChunkWithLightPacket packet,
+        final ChunkWireLease lease,
+        final @Nullable Connection netConn,
+        final Function<ChunkWireLease, byte[]> primaryEncoder,
+        final Function<ChunkWireLease, byte[]> fallbackEncoder,
+        final CompressedWireSliceCache.@Nullable SliceKey cacheKey,
+        final boolean compressSlice
+    ) {
+        try {
+            final byte[] encoded = Objects.requireNonNull(primaryEncoder.apply(lease), "encoded");
+            packet.chunkData().completeDeferredBuffer(encoded);
+            if (cacheKey != null) {
+                try {
+                    CompressedWireSliceCache.global().putEncodedSections(cacheKey, encoded, compressSlice);
+                } catch (final Throwable cacheErr) {
+                    LOGGER.warn(
+                        "Failed to populate CompressedWireSliceCache for ({}, {}); continuing uncached",
+                        packet.x(),
+                        packet.z(),
+                        cacheErr
+                    );
+                }
+            }
+            this.deferredEncodeCompletedCount.incrementAndGet();
+        } catch (final Throwable primaryErr) {
+            this.deferredEncodeFallbackCount.incrementAndGet();
+            LOGGER.warn(
+                "Deferred ChunkWireLease native encode failed for ({}, {}); attempting Tier 0 Java fallback",
+                packet.x(),
+                packet.z(),
+                primaryErr
+            );
+            try {
+                final byte[] fallback = Objects.requireNonNull(fallbackEncoder.apply(lease), "fallback");
+                packet.chunkData().completeDeferredBuffer(fallback);
+                this.deferredEncodeCompletedCount.incrementAndGet();
+            } catch (final Throwable fallbackErr) {
+                LOGGER.warn(
+                    "Deferred ChunkWireLease Tier 0 fallback failed for ({}, {}); disconnecting client cleanly (S-001, S-004)",
+                    packet.x(),
+                    packet.z(),
+                    fallbackErr
+                );
+                if (netConn != null) {
+                    try {
+                        netConn.disconnect(Component.translatable("multiplayer.disconnect.generic"));
+                    } catch (final Throwable disconnectErr) {
+                        LOGGER.warn(
+                            "Failed to disconnect connection after double chunk-encode failure for ({}, {})",
+                            packet.x(),
+                            packet.z(),
+                            disconnectErr
+                        );
+                    }
+                }
+            }
+        } finally {
+            lease.release();
+            if (netConn != null) {
+                try {
+                    netConn.flushChannel();
+                } catch (final Throwable flushErr) {
+                    LOGGER.warn(
+                        "Failed to flush Netty channel after deferred ChunkWireLease encode for ({}, {})",
+                        packet.x(),
+                        packet.z(),
+                        flushErr
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * Worker-side completion for zero-heap-copy pooled direct {@link ByteBuf} {@link ChunkWireLease}
+     * deferred chunk packets ({@code goldleaf-ADR-045} ZCR-06, {@code S-001}, {@code S-002},
+     * {@code S-004}).
+     */
+    void completeDeferredLeaseDirectOnWorker(
+        final ClientboundLevelChunkWithLightPacket packet,
+        final ChunkWireLease lease,
+        final @Nullable Connection netConn,
+        final Function<ChunkWireLease, ByteBuf> primaryDirectEncoder,
+        final Function<ChunkWireLease, byte[]> fallbackEncoder,
+        final CompressedWireSliceCache.@Nullable SliceKey cacheKey,
+        final boolean compressSlice
+    ) {
+        try {
+            final ByteBuf encodedDirect = Objects.requireNonNull(primaryDirectEncoder.apply(lease), "encodedDirect");
+            if (cacheKey != null) {
+                try {
+                    CompressedWireSliceCache.global().putEncodedSectionsDirect(cacheKey, encodedDirect, compressSlice);
+                } catch (final Throwable cacheErr) {
+                    LOGGER.warn(
+                        "Failed to populate direct CompressedWireSliceCache for ({}, {}); continuing uncached",
+                        packet.x(),
+                        packet.z(),
+                        cacheErr
+                    );
+                }
+            }
+            packet.chunkData().completeDeferredDirectBuffer(encodedDirect);
+            this.deferredEncodeCompletedCount.incrementAndGet();
+        } catch (final Throwable primaryErr) {
+            this.deferredEncodeFallbackCount.incrementAndGet();
+            LOGGER.warn(
+                "Deferred direct ChunkWireLease native encode failed for ({}, {}); attempting Tier 0 Java fallback",
+                packet.x(),
+                packet.z(),
+                primaryErr
+            );
+            try {
+                final byte[] fallback = Objects.requireNonNull(fallbackEncoder.apply(lease), "fallback");
+                packet.chunkData().completeDeferredBuffer(fallback);
+                this.deferredEncodeCompletedCount.incrementAndGet();
+            } catch (final Throwable fallbackErr) {
+                packet.goldleaf$releaseDirectResources();
+                LOGGER.warn(
+                    "Deferred direct ChunkWireLease Tier 0 fallback failed for ({}, {}); disconnecting client cleanly (S-001, S-004)",
+                    packet.x(),
+                    packet.z(),
+                    fallbackErr
+                );
+                if (netConn != null) {
+                    try {
+                        netConn.disconnect(Component.translatable("multiplayer.disconnect.generic"));
+                    } catch (final Throwable disconnectErr) {
+                        LOGGER.warn(
+                            "Failed to disconnect connection after double direct chunk-encode failure for ({}, {})",
+                            packet.x(),
+                            packet.z(),
+                            disconnectErr
+                        );
+                    }
+                }
+            }
+        } finally {
+            lease.release();
+            if (netConn != null) {
+                try {
+                    netConn.flushChannel();
+                } catch (final Throwable flushErr) {
+                    LOGGER.warn(
+                        "Failed to flush Netty channel after deferred direct ChunkWireLease encode for ({}, {})",
+                        packet.x(),
+                        packet.z(),
+                        flushErr
+                    );
+                }
+            }
+        }
+    }
+
+    /**
      * Runs off-tick packet preparation on {@link OffTickChunkPacketController#submitOffTick}
      * daemon workers ({@code S-005}) and dispatches the resulting packet only if the captured
      * {@code sectionEpoch} snapshot is still fresh ({@code S-004}).
@@ -838,15 +1297,18 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
         final ClientboundLevelChunkWithLightPacket packet
     ) {
         if (!connection.isAcceptingMessages()) {
+            packet.goldleaf$releaseDirectResources();
             return false;
         }
         if (plan.isStale(chunk)) {
+            packet.goldleaf$releaseDirectResources();
             this.staleFallbackCount.incrementAndGet();
             return false;
         }
         try {
             connection.send(packet);
         } catch (final RuntimeException error) {
+            packet.goldleaf$releaseDirectResources();
             LOGGER.warn(
                 "Off-tick chunk packet send failed for ({}, {}); falling back to synchronous send",
                 plan.chunkX(),
@@ -979,11 +1441,216 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
         return gpuBatcher.submit(job);
     }
 
+    public boolean submitDeferredLeaseViaGpuPipeline(
+        final ClientboundLevelChunkWithLightPacket packet,
+        final ChunkWireLease lease,
+        final @Nullable Connection netConn,
+        final List<GpuChunkWirePipeline.PalettedWireSectionInput> gpuSections,
+        final GpuChunkWirePipeline.AsyncBatcher gpuBatcher,
+        final CompressedWireSliceCache.@Nullable SliceKey cacheKey,
+        final boolean compressSlice,
+        final boolean preferDirectBuffers
+    ) {
+        Objects.requireNonNull(packet, "packet");
+        Objects.requireNonNull(lease, "lease");
+        Objects.requireNonNull(gpuSections, "gpuSections");
+        Objects.requireNonNull(gpuBatcher, "gpuBatcher");
+        final AtomicBoolean handled = new AtomicBoolean(false);
+        final GpuChunkWirePipeline.ChunkWireJob job = new GpuChunkWirePipeline.ChunkWireJob(
+            gpuSections,
+            result -> {
+                if (!handled.compareAndSet(false, true)) {
+                    result.releaseDirectWireBuffer();
+                    return;
+                }
+                try {
+                    publishGpuWireResult(packet, result, cacheKey, compressSlice, preferDirectBuffers);
+                    this.deferredEncodeCompletedCount.incrementAndGet();
+                    if (result.executedOnGpu()) {
+                        final long gpuDone = this.gpuWireCompletedCount.incrementAndGet();
+                        if (gpuDone == 1L || (gpuDone % 250L) == 0L) {
+                            LOGGER.info(
+                                "[GoldLeaf-GpuWirePipe] gpuChunks={}, gpuSections={}, cpuFallbackSections={}, offTickSent={}, cacheHits={}, rejectCold={}, rejectPal={}",
+                                gpuDone,
+                                GpuChunkWirePipeline.totalGpuSections(),
+                                GpuChunkWirePipeline.totalCpuFallbackSections(),
+                                this.offTickSentCount.get(),
+                                this.wireSliceCacheHitCount.get(),
+                                this.gpuWireRejectColdCount.get(),
+                                this.gpuWireRejectPaletteCount.get()
+                            );
+                        }
+                    }
+                } finally {
+                    result.releaseDirectWireBuffer();
+                    lease.release();
+                    if (netConn != null) {
+                        try {
+                            netConn.flushChannel();
+                        } catch (final Throwable flushErr) {
+                            LOGGER.warn(
+                                "Failed to flush Netty channel after GPU wire lease encode for ({}, {})",
+                                packet.x(),
+                                packet.z(),
+                                flushErr
+                            );
+                        }
+                    }
+                }
+            },
+            err -> {
+                if (!handled.compareAndSet(false, true)) {
+                    return;
+                }
+                this.deferredEncodeFallbackCount.incrementAndGet();
+                LOGGER.warn(
+                    "GPU fire-and-forget chunk wire lease encode failed for ({}, {}); falling back to CPU worker",
+                    packet.x(),
+                    packet.z(),
+                    err
+                );
+                OffTickChunkPacketController.submitDeferredEncode(() ->
+                    this.completeAntiXrayLeaseFallbackOnWorker(
+                        packet,
+                        lease,
+                        netConn,
+                        gpuSections,
+                        cacheKey,
+                        compressSlice,
+                        preferDirectBuffers
+                    )
+                );
+            },
+            System.nanoTime(),
+            preferDirectBuffers
+        );
+        return gpuBatcher.submit(job);
+    }
+
+    private void completeAntiXrayLeaseFallbackOnWorker(
+        final ClientboundLevelChunkWithLightPacket packet,
+        final ChunkWireLease lease,
+        final @Nullable Connection netConn,
+        final List<GpuChunkWirePipeline.PalettedWireSectionInput> gpuSections,
+        final CompressedWireSliceCache.@Nullable SliceKey cacheKey,
+        final boolean compressSlice,
+        final boolean preferDirectBuffers
+    ) {
+        try {
+            final GpuChunkWirePipeline.ChunkWireResult cpuResult = GpuChunkWirePipeline.executeChunksBatch(
+                List.of(gpuSections),
+                preferDirectBuffers ? new boolean[] { true } : null,
+                null,
+                GoldLeafWorkloadArbiter.global(),
+                null,
+                1,
+                System.nanoTime()
+            ).get(0);
+            try {
+                publishGpuWireResult(packet, cpuResult, cacheKey, compressSlice, preferDirectBuffers);
+            } finally {
+                cpuResult.releaseDirectWireBuffer();
+            }
+            this.deferredEncodeCompletedCount.incrementAndGet();
+        } catch (final Throwable primaryErr) {
+            this.deferredEncodeFallbackCount.incrementAndGet();
+            LOGGER.warn(
+                "Anti-Xray GPU CPU-fallback failed for ({}, {}); falling back to ChunkWireLease Java encoder",
+                packet.x(),
+                packet.z(),
+                primaryErr
+            );
+            try {
+                final byte[] wire = DeferredChunkSectionCodec.encodeChunkWireLeaseJavaFallback(lease);
+                packet.chunkData().completeDeferredBuffer(wire);
+                this.deferredEncodeCompletedCount.incrementAndGet();
+            } catch (final Throwable fatalErr) {
+                LOGGER.error(
+                    "Double-fallback failure encoding deferred Anti-Xray chunk ({}, {}); disconnecting viewer cleanly",
+                    packet.x(),
+                    packet.z(),
+                    fatalErr
+                );
+                packet.goldleaf$releaseDirectResources();
+                if (netConn != null) {
+                    netConn.disconnect(Component.literal("Chunk serialization error"));
+                }
+            }
+        } finally {
+            lease.release();
+            if (netConn != null) {
+                try {
+                    netConn.flushChannel();
+                } catch (final Throwable flushErr) {
+                    LOGGER.warn(
+                        "Failed to flush Netty channel after Anti-Xray fallback encode for ({}, {})",
+                        packet.x(),
+                        packet.z(),
+                        flushErr
+                    );
+                }
+            }
+        }
+    }
+
+    private static void publishGpuWireResult(
+        final ClientboundLevelChunkWithLightPacket packet,
+        final GpuChunkWirePipeline.ChunkWireResult result,
+        final CompressedWireSliceCache.@Nullable SliceKey cacheKey,
+        final boolean compressSlice,
+        final boolean preferDirectBuffers
+    ) {
+        final ByteBuf directWire = preferDirectBuffers ? result.claimDirectWireBuffer() : null;
+        if (directWire != null) {
+            try {
+                if (cacheKey != null) {
+                    try {
+                        CompressedWireSliceCache.global().putEncodedSectionsDirect(cacheKey, directWire, compressSlice);
+                    } catch (final Throwable cacheErr) {
+                        LOGGER.warn(
+                            "Failed to populate direct CompressedWireSliceCache from GPU wire pipeline for ({}, {}); continuing uncached",
+                            packet.x(),
+                            packet.z(),
+                            cacheErr
+                        );
+                    }
+                }
+                packet.chunkData().completeDeferredDirectBuffer(directWire);
+            } catch (final Throwable t) {
+                ReferenceCountUtil.safeRelease(directWire);
+                throw t;
+            }
+            return;
+        }
+        final byte[] wire = Objects.requireNonNull(result.chunkWireBytes(), "chunkWireBytes");
+        packet.chunkData().completeDeferredBuffer(wire);
+        if (cacheKey != null) {
+            try {
+                CompressedWireSliceCache.global().putEncodedSections(cacheKey, wire, compressSlice);
+            } catch (final Throwable cacheErr) {
+                LOGGER.warn(
+                    "Failed to populate CompressedWireSliceCache from GPU wire pipeline for ({}, {}); continuing uncached",
+                    packet.x(),
+                    packet.z(),
+                    cacheErr
+                );
+            }
+        }
+    }
+
     public long wireSliceCacheHitCount() {
         return this.wireSliceCacheHitCount.get();
     }
 
     public long gpuWireCompletedCount() {
         return this.gpuWireCompletedCount.get();
+    }
+
+    public long gpuWireRejectColdCount() {
+        return this.gpuWireRejectColdCount.get();
+    }
+
+    public long gpuWireRejectPaletteCount() {
+        return this.gpuWireRejectPaletteCount.get();
     }
 }

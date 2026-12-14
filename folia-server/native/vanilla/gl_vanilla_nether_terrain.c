@@ -50,6 +50,76 @@ GL_INLINE int64_t gl_i64_shr(int64_t a, int64_t b) { return a >> ((uint32_t)b & 
 GL_INLINE int64_t gl_i64_ushr(int64_t a, int64_t b) { return (int64_t)((uint64_t)a >> ((uint32_t)b & 63u)); }
 GL_INLINE int32_t gl_i32_abs(int32_t a) { return a < 0 ? gl_i32_neg(a) : a; }
 GL_INLINE int64_t gl_i64_abs(int64_t a) { return a < 0 ? gl_i64_neg(a) : a; }
+GL_INLINE float gl_fmodf(float x, float y) {
+    uint32_t ux = 0u, uy = 0u;
+    memcpy(&ux, &x, sizeof(ux));
+    memcpy(&uy, &y, sizeof(uy));
+    int32_t ex = (int32_t)((ux >> 23) & 0xFFu);
+    int32_t ey = (int32_t)((uy >> 23) & 0xFFu);
+    uint32_t sx = ux & 0x80000000u;
+    uint32_t uxi = ux & 0x7FFFFFFFu;
+    uint32_t uyi = uy & 0x7FFFFFFFu;
+    if (uyi == 0u || uyi > 0x7F800000u || uxi >= 0x7F800000u) { return (float)NAN; }
+    if (uxi <= uyi) {
+        if (uxi == uyi) { float r = 0.0f; memcpy(&r, &sx, sizeof(r)); return r; }
+        return x;
+    }
+    uint32_t mx = uxi & 0x007FFFFFu;
+    uint32_t my = uyi & 0x007FFFFFu;
+    if (ex == 0) { while ((mx & 0x00800000u) == 0u) { mx <<= 1; ex--; } ex++; } else { mx |= 0x00800000u; }
+    if (ey == 0) { while ((my & 0x00800000u) == 0u) { my <<= 1; ey--; } ey++; } else { my |= 0x00800000u; }
+    for (; ex > ey; ex--) {
+        if (mx >= my) { mx -= my; if (mx == 0u) { float r = 0.0f; memcpy(&r, &sx, sizeof(r)); return r; } }
+        mx <<= 1;
+    }
+    if (mx >= my) { mx -= my; if (mx == 0u) { float r = 0.0f; memcpy(&r, &sx, sizeof(r)); return r; } }
+    while ((mx & 0x00800000u) == 0u) { mx <<= 1; ex--; }
+    uint32_t out_bits;
+    if (ex > 0) {
+        out_bits = sx | ((uint32_t)ex << 23) | (mx & 0x007FFFFFu);
+    } else {
+        int32_t shift = 1 - ex;
+        out_bits = sx | (shift >= 32 ? 0u : (mx >> (uint32_t)shift));
+    }
+    float res = 0.0f;
+    memcpy(&res, &out_bits, sizeof(res));
+    return res;
+}
+GL_INLINE double gl_fmod(double x, double y) {
+    uint64_t ux = 0ULL, uy = 0ULL;
+    memcpy(&ux, &x, sizeof(ux));
+    memcpy(&uy, &y, sizeof(uy));
+    int32_t ex = (int32_t)((ux >> 52) & 0x7FFu);
+    int32_t ey = (int32_t)((uy >> 52) & 0x7FFu);
+    uint64_t sx = ux & 0x8000000000000000ULL;
+    uint64_t uxi = ux & 0x7FFFFFFFFFFFFFFFULL;
+    uint64_t uyi = uy & 0x7FFFFFFFFFFFFFFFULL;
+    if (uyi == 0ULL || uyi > 0x7FF0000000000000ULL || uxi >= 0x7FF0000000000000ULL) { return (double)NAN; }
+    if (uxi <= uyi) {
+        if (uxi == uyi) { double r = 0.0; memcpy(&r, &sx, sizeof(r)); return r; }
+        return x;
+    }
+    uint64_t mx = uxi & 0x000FFFFFFFFFFFFFULL;
+    uint64_t my = uyi & 0x000FFFFFFFFFFFFFULL;
+    if (ex == 0) { while ((mx & 0x0010000000000000ULL) == 0ULL) { mx <<= 1; ex--; } ex++; } else { mx |= 0x0010000000000000ULL; }
+    if (ey == 0) { while ((my & 0x0010000000000000ULL) == 0ULL) { my <<= 1; ey--; } ey++; } else { my |= 0x0010000000000000ULL; }
+    for (; ex > ey; ex--) {
+        if (mx >= my) { mx -= my; if (mx == 0ULL) { double r = 0.0; memcpy(&r, &sx, sizeof(r)); return r; } }
+        mx <<= 1;
+    }
+    if (mx >= my) { mx -= my; if (mx == 0ULL) { double r = 0.0; memcpy(&r, &sx, sizeof(r)); return r; } }
+    while ((mx & 0x0010000000000000ULL) == 0ULL) { mx <<= 1; ex--; }
+    uint64_t out_bits;
+    if (ex > 0) {
+        out_bits = sx | ((uint64_t)(uint32_t)ex << 52) | (mx & 0x000FFFFFFFFFFFFFULL);
+    } else {
+        int32_t shift = 1 - ex;
+        out_bits = sx | (shift >= 64 ? 0ULL : (mx >> (uint32_t)shift));
+    }
+    double res = 0.0;
+    memcpy(&res, &out_bits, sizeof(res));
+    return res;
+}
 #if defined(_MSC_VER)
 GL_INLINE int32_t gl_popcount32(uint32_t v) { return (int32_t)__popcnt(v); }
 GL_INLINE int32_t gl_popcount64(int64_t v) { return (int32_t)__popcnt64((uint64_t)v); }
@@ -1607,6 +1677,14 @@ static inline float gl_cpu_eval_beardifier(
     return total;
 }
 
+static inline uint8_t gl_cpu_encode_aquifer_density(const float d) {
+    const float nd = (d < 0.0f) ? -d : 0.0f;
+    int32_t qd = (nd < 1.0f) ? (int32_t)(nd * 64.0f + 0.5f) : (64 + (int32_t)((nd - 1.0f) * 8.0f + 0.5f));
+    if (qd < 0) qd = 0;
+    if (qd > 127) qd = 127;
+    return (uint8_t)(128 + qd);
+}
+
 static int32_t gl_cpu_terrain_u8_chunk_impl(
     int32_t origin_bx,
     int32_t origin_by,
@@ -1624,6 +1702,8 @@ static int32_t gl_cpu_terrain_u8_chunk_impl(
     if (out_voxels == NULL || section_count <= 0 || section_count > 64 || beard_count < 0 || (beard_count > 0 && beard_items8 == NULL)) {
         return -1;
     }
+    const int32_t fluid_is_air = (default_fluid_is_air & 1) != 0 ? 1 : 0;
+    const int32_t use_aquifer = (default_fluid_is_air & 2) != 0 ? 1 : 0;
     const int32_t total_cy = section_count * 2 + 1;
     const size_t col_stride = ((size_t)total_cy + 7u) & ~(size_t)7u;
     const size_t ch_stride = (size_t)25u * col_stride;
@@ -1705,14 +1785,22 @@ static int32_t gl_cpu_terrain_u8_chunk_impl(
                             v_d = _mm256_add_ps(v_d, _mm256_load_ps(beard8));
                         }
                         const int solid_mask = _mm256_movemask_ps(_mm256_cmp_ps(v_d, _mm256_setzero_ps(), _CMP_GT_OQ));
-                        const uint8_t bg_code = (by < deep_fluid_y) ? 3u : ((by < sea_level && default_fluid_is_air == 0) ? 2u : 0u);
                         uint8_t* GL_RESTRICT dst8 = sec_voxels + ((size_t)ly << 8) + ((size_t)lz << 4) + (size_t)lx_base;
                         if (solid_mask == 0xFF) {
                             for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = 1u; }
-                        } else if (solid_mask == 0) {
-                            for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = bg_code; }
+                        } else if (use_aquifer != 0 && by >= deep_fluid_y) {
+                            GL_ALIGNAS(32) float d8[8];
+                            _mm256_store_ps(d8, v_d);
+                            for (int32_t bi = 0; bi < 8; ++bi) {
+                                dst8[bi] = ((solid_mask >> bi) & 1) ? 1u : gl_cpu_encode_aquifer_density(d8[bi]);
+                            }
                         } else {
-                            for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = ((solid_mask >> bi) & 1) ? 1u : bg_code; }
+                            const uint8_t bg_code = (by < deep_fluid_y) ? 3u : ((by < sea_level && fluid_is_air == 0) ? 2u : 0u);
+                            if (solid_mask == 0) {
+                                for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = bg_code; }
+                            } else {
+                                for (int32_t bi = 0; bi < 8; ++bi) { dst8[bi] = ((solid_mask >> bi) & 1) ? 1u : bg_code; }
+                            }
                         }
                     }
                 }
@@ -1763,7 +1851,9 @@ static int32_t gl_cpu_terrain_u8_chunk_impl(
                             code = 1u;
                         } else if (by < deep_fluid_y) {
                             code = 3u;
-                        } else if (by < sea_level && default_fluid_is_air == 0) {
+                        } else if (use_aquifer != 0) {
+                            code = gl_cpu_encode_aquifer_density(d);
+                        } else if (by < sea_level && fluid_is_air == 0) {
                             code = 2u;
                         } else {
                             code = 0u;
