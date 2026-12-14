@@ -23,3 +23,7 @@ build
 *.hprof
 hs_err_pid*
 replay_pid*
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]

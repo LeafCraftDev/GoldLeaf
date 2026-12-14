@@ -427,6 +427,8 @@ def compute_worktree_digest(repo_root: Path, diff_base: str = "HEAD") -> dict[st
         "docs",
     )
     for rel in sorted(p.strip() for p in untracked.splitlines() if p.strip()):
+        if "__pycache__/" in rel or rel.endswith((".pyc", ".pyo")):
+            continue
         fp = repo_root / rel
         if fp.is_file():
             h.update(b"\n--NEW:" + rel.encode("utf-8") + b"--\n")
