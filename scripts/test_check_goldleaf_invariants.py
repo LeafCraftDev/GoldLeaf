@@ -335,6 +335,13 @@ class GoldLeafInvariantGateTest(unittest.TestCase):
             self.assertEqual(f4, [])
             self.assertEqual(s4["verified_test_classes"], ["SampleInvariantTest"])
 
+            # 4b. Python __pycache__ created after tests must not invalidate receipt
+            pycache = root / "scripts" / "__pycache__"
+            pycache.mkdir(parents=True, exist_ok=True)
+            (pycache / "check_goldleaf_invariants.cpython-312.pyc").write_bytes(b"\x00\x01bytecode")
+            f4b, _ = gate.evaluate_all(root, junit_dir, receipt, "HEAD", True, False, True)
+            self.assertEqual(f4b, [])
+
             # 5. Editing source after receipt invalidates receipt -> GL-INV-016
             spi.write_text(spi.read_text(encoding="utf-8") + "// another edit\n", encoding="utf-8")
             f5, _ = gate.evaluate_all(root, junit_dir, receipt, "HEAD", True, False, True)
