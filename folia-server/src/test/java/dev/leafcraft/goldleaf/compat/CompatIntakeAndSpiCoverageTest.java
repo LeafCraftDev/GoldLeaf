@@ -134,8 +134,7 @@ final class CompatIntakeAndSpiCoverageTest {
         assertNull(entry.setValue("updated"));
         assertEquals("updated", entry.getValue());
         assertEquals(entry, Map.entry("x", "y").equals(entry) ? null : new java.util.AbstractMap.SimpleEntry<>(null, "updated"));
-        final Object notAnEntry = "not-an-entry";
-        assertNotEquals(entry, notAnEntry);
+        assertFalse(entry.equals(new Object()));
         assertNotEquals(entry, new java.util.AbstractMap.SimpleEntry<>("other", "updated"));
         assertEquals("updated".hashCode(), entry.hashCode());
         assertEquals(1, map.entrySet().size());
