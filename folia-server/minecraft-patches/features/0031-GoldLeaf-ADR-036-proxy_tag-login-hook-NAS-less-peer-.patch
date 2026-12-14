@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:00:05 -0600
+Subject: [PATCH] GoldLeaf: ADR-036 proxy_tag login hook, NAS-less peer
+ playerdata backup, and Folia regionizer/spawner fixes
+
+
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index 77552a1deff259339d1e83cf646b6d8b1faa25d8..f5c610fa5b30176b92d56c311c74f8bbc9148b20 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -345,10 +345,10 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                     // we need to ensure the section exists
+                     if (neighbourSection != null) {
+                         // nothing else to do
+-                        neighbourSection.incrementNonEmptyNeighbours();
++                        neighbourSection.incrementNonEmptyNeighbours(-dx, -dz);
+                         continue;
+                     }
+-                    neighbourSection = new ThreadedRegionSection<>(neighbourX, neighbourZ, this, 1);
++                    neighbourSection = ThreadedRegionSection.createEmptyWithNeighbour(neighbourX, neighbourZ, this, -dx, -dz);
+                     if (null != this.sections.put(neighbourKey, neighbourSection)) {
+                         throw new IllegalStateException("Failed to insert new section");
+                     }
+@@ -479,7 +479,6 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             section.removeChunk(chunkX, chunkZ);
+ 
+             final int searchRadius = this.emptySectionCreateRadius;
+-            final io.papermc.paper.threadedregions.spi.RegionShardFence shardFence = io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+             for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
+                 for (int dz = -searchRadius; dz <= searchRadius; ++dz) {
+                     if ((dx | dz) == 0) {
+@@ -488,9 +487,6 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+ 
+                     final int neighbourX = dx + sectionX;
+                     final int neighbourZ = dz + sectionZ;
+-                    if (shardFence != null && shardFence.isMergeFenced(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
+-                        continue;
+-                    }
+                     final long neighbourKey = CoordinateUtils.getChunkKey(neighbourX, neighbourZ);
+ 
+                     final ThreadedRegionSection<R, S> neighbourSection = this.sections.get(neighbourKey);
+@@ -498,7 +494,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                         continue;
+                     }
+ 
+-                    neighbourSection.decrementNonEmptyNeighbours();
++                    neighbourSection.decrementNonEmptyNeighbours(-dx, -dz);
+                 }
+             }
+         } catch (final Throwable throwable) {
+@@ -1050,6 +1046,7 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+         private final long[] chunksBitset;
+         private int chunkCount;
+         private int nonEmptyNeighbours;
++        private long nonEmptyNeighbourBits;
+ 
+         private ThreadedRegion<R, S> region;
+         private static final VarHandle REGION_HANDLE = ConcurrentUtil.getVarHandle(ThreadedRegionSection.class, "region", ThreadedRegion.class);
+@@ -1096,12 +1093,25 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             this.chunksBitset[initIndex >>> 6] = 1L << (initIndex & (Long.SIZE - 1)); // index / Long.SIZE
+         }
+ 
+-        // creates an empty section with the specified number of non-empty neighbours
+-        private ThreadedRegionSection(final int sectionX, final int sectionZ, final ThreadedRegionizer<R, S> regioniser,
+-                                      final int nonEmptyNeighbours) {
+-            this(sectionX, sectionZ, regioniser);
++        // creates an empty section with an initial non-empty neighbour at relative offset (relX, relZ)
++        private static <R extends ThreadedRegionData<R, S>, S extends ThreadedRegionSectionData> ThreadedRegionSection<R, S> createEmptyWithNeighbour(
++            final int sectionX,
++            final int sectionZ,
++            final ThreadedRegionizer<R, S> regioniser,
++            final int relX,
++            final int relZ
++        ) {
++            final ThreadedRegionSection<R, S> created = new ThreadedRegionSection<>(sectionX, sectionZ, regioniser);
++            created.nonEmptyNeighbourBits = created.neighbourBit(relX, relZ);
++            created.nonEmptyNeighbours = 1;
++            return created;
++        }
+ 
+-            this.nonEmptyNeighbours = nonEmptyNeighbours;
++        private long neighbourBit(final int relX, final int relZ) {
++            final int r = this.regioniser.emptySectionCreateRadius;
++            final int side = r * 2 + 1;
++            final int idx = (relX + r) * side + (relZ + r);
++            return (idx >= 0 && idx < Long.SIZE) ? (1L << idx) : 0L;
+         }
+ 
+         public LongArrayList getChunks() {
+@@ -1174,7 +1184,14 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             this.getRegionPlain().addDeadSection(this);
+         }
+ 
+-        private void incrementNonEmptyNeighbours() {
++        private void incrementNonEmptyNeighbours(final int relX, final int relZ) {
++            final long bit = this.neighbourBit(relX, relZ);
++            if (bit != 0L) {
++                if ((this.nonEmptyNeighbourBits & bit) != 0L) {
++                    return;
++                }
++                this.nonEmptyNeighbourBits |= bit;
++            }
+             if (++this.nonEmptyNeighbours == 1 && this.chunkCount == 0) {
+                 this.markAlive();
+             }
+@@ -1184,7 +1201,14 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             }
+         }
+ 
+-        private void decrementNonEmptyNeighbours() {
++        private void decrementNonEmptyNeighbours(final int relX, final int relZ) {
++            final long bit = this.neighbourBit(relX, relZ);
++            if (bit != 0L) {
++                if ((this.nonEmptyNeighbourBits & bit) == 0L) {
++                    return;
++                }
++                this.nonEmptyNeighbourBits &= ~bit;
++            }
+             if (--this.nonEmptyNeighbours == 0 && this.chunkCount == 0) {
+                 this.markDead();
+             }
+diff --git a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+index eae5096f5ce28aa4bbe1cde689cb6de93fe53038..62add8938b1a4b803123574418d8c61068a06af4 100644
+--- a/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerLoginPacketListenerImpl.java
+@@ -68,6 +68,7 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+     public final boolean transferred; // Paper
+     public boolean iKnowThisMayNotBeTheBestIdeaButPleaseDisableUsernameValidation = false; // Paper - username validation overriding
+     private int velocityLoginMessageId = -1; // Paper - Add Velocity IP Forwarding Support
++    private int goldleafProxyTagMessageId = -1; // GoldLeaf - Owner-Proxy Tagging (ADR-036 A.5)
+     public java.util.@Nullable UUID requestedUuid; // Paper
+     private final io.papermc.paper.connection.PaperPlayerLoginConnection paperLoginConnection; // Paper - Config API
+ 
+@@ -367,6 +368,8 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+         } else {
+             if (asyncEvent.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+                 this.disconnect(io.papermc.paper.adventure.PaperAdventure.asVanilla(asyncEvent.kickMessage())); // Paper - Adventure
++            } else if (this.connection.isConnected()) {
++                this.server.getPlayerList().playerIo.prefetchPeerBackupIfMissing(uniqueId); // GoldLeaf - off-tick NAS-less 0x22 playerdata prefetch (S-005)
+             }
+         }
+         return gameprofile; // Paper - Add more fields to AsyncPlayerPreLoginEvent
+@@ -413,25 +416,76 @@ public class ServerLoginPacketListenerImpl implements ServerLoginPacketListener,
+ 
+             this.authenticatedProfile = com.destroystokyo.paper.proxy.VelocityProxy.createProfile(buf);
+ 
++            // GoldLeaf start - Owner-Proxy Tagging (ADR-036 A.5)
++            final dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine shardEngine =
++                dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar.getActiveEngine();
++            if (shardEngine != null) {
++                int msgId = java.util.concurrent.ThreadLocalRandom.current().nextInt();
++                if (msgId == -1 || msgId == this.velocityLoginMessageId) {
++                    msgId = this.velocityLoginMessageId ^ 0x5A5A5A5A;
++                }
++                this.goldleafProxyTagMessageId = msgId;
++                final net.minecraft.network.FriendlyByteBuf tagQueryBuf =
++                    new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.EMPTY_BUFFER);
++                this.connection.send(new net.minecraft.network.protocol.login.ClientboundCustomQueryPacket(
++                    this.goldleafProxyTagMessageId,
++                    new net.minecraft.network.protocol.login.ClientboundCustomQueryPacket.PlayerInfoChannelPayload(
++                        net.minecraft.resources.Identifier.fromNamespaceAndPath("goldleaf", "proxy_tag"),
++                        tagQueryBuf
++                    )
++                ));
++                return;
++            }
++            // GoldLeaf end - Owner-Proxy Tagging
++
+             //TODO Update handling for lazy sessions, might not even have to do anything?
+ 
+             // Proceed with login
+-            authenticatorPool.execute(() -> {
+-                try {
+-                    final GameProfile gameprofile = this.callPlayerPreLoginEvents(this.authenticatedProfile);
+-                    ServerLoginPacketListenerImpl.LOGGER.info("UUID of player {} is {}", gameprofile.name(), gameprofile.id());
+-                    ServerLoginPacketListenerImpl.this.startClientVerification(gameprofile);
+-                } catch (Exception ex) {
+-                    disconnect("Failed to verify username!");
+-                    server.server.getLogger().log(java.util.logging.Level.WARNING, "Exception verifying " + this.authenticatedProfile.name(), ex);
++            this.proceedWithVelocityAuthenticatedLogin();
++            return;
++        }
++        // GoldLeaf start - Owner-Proxy Tagging response (ADR-036 A.5)
++        if (this.goldleafProxyTagMessageId != -1 && packet.transactionId() == this.goldleafProxyTagMessageId) {
++            this.goldleafProxyTagMessageId = -1;
++            final dev.leafcraft.goldleaf.sharding.GoldLeafShardEngine shardEngine =
++                dev.leafcraft.goldleaf.sharding.ShardingBootstrapRegistrar.getActiveEngine();
++            final ServerboundCustomQueryAnswerPacket.QueryAnswerPayload payload =
++                (ServerboundCustomQueryAnswerPacket.QueryAnswerPayload) packet.payload();
++            if (shardEngine != null && this.authenticatedProfile != null) {
++                if (payload == null) {
++                    // Legacy proxy without goldleaf:proxy_tag support: bind global fallback (ADR-036 A.5)
++                    shardEngine.bindPlayerProxy(this.authenticatedProfile.id(), null, "global");
++                } else {
++                    final net.minecraft.network.FriendlyByteBuf tagBuf = payload.buffer;
++                    final byte[] rawTag = new byte[tagBuf.readableBytes()];
++                    tagBuf.readBytes(rawTag);
++                    if (!shardEngine.handleInboundProxyTag(this.authenticatedProfile.id(), rawTag)) {
++                        this.disconnect("Unable to verify proxy tag");
++                        return;
++                    }
+                 }
+-            });
++            }
++            this.proceedWithVelocityAuthenticatedLogin();
+             return;
+         }
++        // GoldLeaf end - Owner-Proxy Tagging response
+         // Paper end - Add Velocity IP Forwarding Support
+         this.disconnect(ServerCommonPacketListenerImpl.DISCONNECT_UNEXPECTED_QUERY);
+     }
+ 
++    private void proceedWithVelocityAuthenticatedLogin() {
++        authenticatorPool.execute(() -> {
++            try {
++                final GameProfile gameprofile = this.callPlayerPreLoginEvents(this.authenticatedProfile);
++                ServerLoginPacketListenerImpl.LOGGER.info("UUID of player {} is {}", gameprofile.name(), gameprofile.id());
++                ServerLoginPacketListenerImpl.this.startClientVerification(gameprofile);
++            } catch (Exception ex) {
++                disconnect("Failed to verify username!");
++                server.server.getLogger().log(java.util.logging.Level.WARNING, "Exception verifying " + this.authenticatedProfile.name(), ex);
++            }
++        });
++    }
++
+     @Override
+     public void handleLoginAcknowledgement(final ServerboundLoginAcknowledgedPacket packet) {
+         net.minecraft.network.protocol.PacketUtils.ensureRunningOnSameThread(packet, this, this.server.packetProcessor()); // CraftBukkit
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index c9217d494c7cafd455c2bb75de1c31f4067be05b..7714c3704961411a0720a23d2b95ed12d302fb61 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -283,7 +283,7 @@ public final class NaturalSpawner {
+                     Player nearestPlayer = level.getNearestPlayer(xx, yStart, zz, -1.0, false);
+                     if (nearestPlayer != null) {
+                         double nearestPlayerDistanceSqr = nearestPlayer.distanceToSqr(xx, yStart, zz);
+-                        if (level.isLoadedAndInBounds(pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn
++                        if (level.isLoadedAndInBounds(pos) && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos) && isRightDistanceToPlayerAndSpawnPoint(level, chunk, pos, nearestPlayerDistanceSqr)) { // Paper - don't load chunks for mob spawn // GoldLeaf - guard Folia region boundary random-walk
+                             if (currentSpawnData == null) {
+                                 Optional<MobSpawnSettings.SpawnerData> nextSpawnData = getRandomSpawnMobAt(
+                                     level, structureManager, generator, mobCategory, level.random, pos
+diff --git a/net/minecraft/world/level/storage/PlayerDataStorage.java b/net/minecraft/world/level/storage/PlayerDataStorage.java
+index 2e333aad173c83c5a7f0e740bfd43e95d4a62a53..396279ba1319f023b5db3a23c8f9c87ead94db8c 100644
+--- a/net/minecraft/world/level/storage/PlayerDataStorage.java
++++ b/net/minecraft/world/level/storage/PlayerDataStorage.java
+@@ -22,9 +22,86 @@ import org.slf4j.Logger;
+ public class PlayerDataStorage {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static volatile @org.jspecify.annotations.Nullable File sharedPlayerDirOverride;
++    private static volatile @org.jspecify.annotations.Nullable PeerBackupHook peerBackupHook;
+     private final File playerDir;
+     protected final DataFixer fixerUpper;
+ 
++    /**
++     * Optional NAS-less peer-replication hook for {@code playerdata/<uuid>.dat}
++     * ({@code goldleaf-ADR-036} §3.7, {@code S-004}, {@code S-005}).
++     */
++    public interface PeerBackupHook {
++        void onPlayerDataSaved(java.util.UUID playerId, byte[] compressedNbt);
++
++        default @org.jspecify.annotations.Nullable byte[] getCachedPeerBackup(final java.util.UUID playerId) {
++            return null;
++        }
++
++        @org.jspecify.annotations.Nullable byte[] fetchPeerBackup(java.util.UUID playerId);
++    }
++
++    /**
++     * Off-tick pre-login peer playerdata hydration invoked from {@code ServerLoginPacketListenerImpl}'s
++     * virtual authenticator thread so Folia tick threads never block on UDP {@code 0x22} RPCs ({@code S-005}).
++     */
++    public void prefetchPeerBackupIfMissing(final java.util.UUID playerId) {
++        if (playerId == null || sharedPlayerDirOverride != null) {
++            return;
++        }
++        final PeerBackupHook backupHook = peerBackupHook;
++        if (backupHook == null) {
++            return;
++        }
++        final File dir = this.effectivePlayerDir();
++        if (new File(dir, playerId + ".dat").isFile() || new File(dir, playerId + ".dat_old").isFile()) {
++            return;
++        }
++        final byte[] peerBytes = backupHook.fetchPeerBackup(playerId);
++        if (peerBytes != null && peerBytes.length > 0) {
++            this.hydratePeerBackupBytes(playerId, playerId.toString(), peerBytes);
++        }
++    }
++
++    private Optional<CompoundTag> hydratePeerBackupBytes(
++        final java.util.UUID playerId,
++        final String playerName,
++        final byte[] peerBytes
++    ) {
++        Path tmpFile = null;
++        try {
++            final CompoundTag peerTag = NbtIo.readCompressed(
++                new java.io.ByteArrayInputStream(peerBytes),
++                NbtAccounter.defaultQuota()
++            );
++            final Path playerDirPath = this.effectivePlayerDir().toPath();
++            tmpFile = Files.createTempFile(playerDirPath, playerId + "-peer-", ".dat");
++            Files.write(tmpFile, peerBytes); // goldleaf-audit-ok: GL-PATCH-007 playerdata peer-backup disk I/O path
++            final Path realFile = playerDirPath.resolve(playerId + ".dat");
++            final Path oldFile = playerDirPath.resolve(playerId + ".dat_old");
++            Util.safeReplaceFile(realFile, tmpFile, oldFile);
++            tmpFile = null;
++            return Optional.of(peerTag);
++        } catch (final Exception ex) {
++            if (tmpFile != null) {
++                try {
++                    Files.deleteIfExists(tmpFile);
++                } catch (final Exception cleanupEx) {
++                    ex.addSuppressed(cleanupEx);
++                }
++            }
++            LOGGER.warn("Failed to hydrate peer playerdata backup for {}", playerName, ex);
++            return Optional.empty();
++        }
++    }
++
++    public static void setPeerBackupHook(final @org.jspecify.annotations.Nullable PeerBackupHook hook) {
++        peerBackupHook = hook;
++    }
++
++    public static @org.jspecify.annotations.Nullable PeerBackupHook getPeerBackupHook() {
++        return peerBackupHook;
++    }
++
+     public static void setSharedPlayerDirOverride(final @org.jspecify.annotations.Nullable Path sharedDir) {
+         if (sharedDir == null) {
+             sharedPlayerDirOverride = null;
+@@ -62,6 +139,10 @@ public class PlayerDataStorage {
+             Path realFile = playerDirPath.resolve(player.getStringUUID() + ".dat");
+             Path oldFile = playerDirPath.resolve(player.getStringUUID() + ".dat_old");
+             Util.safeReplaceFile(realFile, tmpFile, oldFile);
++            final PeerBackupHook backupHook = peerBackupHook;
++            if (sharedPlayerDirOverride == null && backupHook != null && Files.isRegularFile(realFile)) {
++                backupHook.onPlayerDataSaved(player.getUUID(), Files.readAllBytes(realFile)); // goldleaf-audit-ok: GL-PATCH-007 playerdata save disk I/O path
++            }
+         } catch (Exception ignored) {
+             LOGGER.warn("Failed to save player data for {}", player.getPlainTextName(), ignored); // Paper - Print exception
+         }
+@@ -116,7 +197,19 @@ public class PlayerDataStorage {
+             this.backup(nameAndId, ".dat");
+         }
+ 
+-        return optTag.or(() -> this.load(nameAndId, ".dat_old")).map(tag -> {
++        Optional<CompoundTag> resolved = optTag.or(() -> this.load(nameAndId, ".dat_old"));
++        if (resolved.isEmpty() && sharedPlayerDirOverride == null) {
++            final PeerBackupHook backupHook = peerBackupHook;
++            if (backupHook != null) {
++                // Non-blocking local replica lookup only on tick threads; network 0x22 prefetch runs off-tick in login (S-005).
++                final byte[] peerBytes = backupHook.getCachedPeerBackup(nameAndId.id());
++                if (peerBytes != null && peerBytes.length > 0) {
++                    resolved = this.hydratePeerBackupBytes(nameAndId.id(), nameAndId.name(), peerBytes);
++                }
++            }
++        }
++
++        return resolved.map(tag -> {
+             int version = NbtUtils.getDataVersion(tag);
+             return ca.spottedleaf.dataconverter.minecraft.MCDataConverter.convertTag(ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry.PLAYER, DataFixTypes.PLAYER, tag, version, ca.spottedleaf.dataconverter.minecraft.util.Version.getCurrentVersion());
+         });

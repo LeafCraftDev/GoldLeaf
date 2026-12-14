@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:35:42 -0600
+Subject: [PATCH] Fix deprecated PluginDescriptionFile usage in
+ FoliaGlobalRegionScheduler
+
+
+diff --git a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java
+index 7def17031595913b25d8ebe53ed6635a1a25535a..7ea7a27cb8f9d6c322f8a0b6e8af1c29bcf9d0ef 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java
+@@ -62,7 +62,7 @@ public class FoliaGlobalRegionScheduler implements GlobalRegionScheduler {
+             try {
+                 run.run();
+             } catch (final Throwable throwable) {
+-                plugin.getLogger().log(Level.WARNING, "Immediate global task for " + plugin.getDescription().getFullName() + " generated an exception", throwable);
++                plugin.getLogger().log(Level.WARNING, "Immediate global task for " + plugin.getPluginMeta().getDisplayName() + " generated an exception", throwable);
+             }
+         });
+     }

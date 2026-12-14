@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:13:10 -0600
+Subject: [PATCH] Paper Layer 1: Outline PalettedContainer cold-backing paths
+ for C2 inlining
+
+
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 4b3a7eb4dd24fb611f1023578fb9c8993ffc0e53..a081fa54e83a2e3e70f50c82f914f07080170cb7 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -350,39 +350,35 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public void set(final int index, final T value) { // Paper - optimise chunk generation - public
+-        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+-        if (backing != null) {
+-            backing.setByIndex(index, value);
+-            if (backing.shouldPromoteToHotMutable()) {
+-                this.paper$promoteColdBackingToMutable();
+-            }
++        if (this.paper$coldBacking != null) {
++            this.paper$setCold(index, value);
+             return;
+         }
+         int id = this.data.palette.idFor(value, this);
+         this.data.storage.set(index, id);
+     }
+ 
+-    @Override
+-    public T get(final int x, final int y, final int z) {
++    private void paper$setCold(final int index, final T value) {
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+-        if (backing != null) {
+-            final T state = backing.get(x, y, z);
+-            if (backing.shouldPromoteOnHotRead()) {
+-                this.paper$promoteColdBackingToMutable();
+-            }
+-            return state;
++        if (backing == null) {
++            int id = this.data.palette.idFor(value, this);
++            this.data.storage.set(index, id);
++            return;
++        }
++        backing.setByIndex(index, value);
++        if (backing.shouldPromoteToHotMutable()) {
++            this.paper$promoteColdBackingToMutable();
+         }
++    }
++
++    @Override
++    public T get(final int x, final int y, final int z) {
+         return this.get(this.strategy.getIndex(x, y, z));
+     }
+ 
+     public T get(final int index) { // Paper - public
+-        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+-        if (backing != null) {
+-            final T state = backing.getByIndex(index);
+-            if (backing.shouldPromoteOnHotRead()) {
+-                this.paper$promoteColdBackingToMutable();
+-            }
+-            return state;
++        if (this.paper$coldBacking != null) {
++            return this.paper$getCold(index);
+         }
+         // Paper start - optimise palette reads
+         final PalettedContainer.Data<T> data = this.data;
+@@ -390,6 +386,19 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         // Paper end - optimise palette reads
+     }
+ 
++    private T paper$getCold(final int index) {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
++        if (backing == null) {
++            final PalettedContainer.Data<T> data = this.data;
++            return readPalette(data, data.storage.get(index));
++        }
++        final T state = backing.getByIndex(index);
++        if (backing.shouldPromoteOnHotRead()) {
++            this.paper$promoteColdBackingToMutable();
++        }
++        return state;
++    }
++
+     @Override
+     public void getAll(final Consumer<T> consumer) {
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;

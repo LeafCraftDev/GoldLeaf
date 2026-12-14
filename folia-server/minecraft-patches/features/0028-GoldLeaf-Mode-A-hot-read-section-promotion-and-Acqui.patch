@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:58:36 -0600
+Subject: [PATCH] GoldLeaf: Mode A hot-read section promotion and AcquirePoi
+ negative reachability cache
+
+Co-authored-by: Junie <junie@jetbrains.com>
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+index f6eb2d397e3474889ac72fc41043bf6cbe842f64..1e016ed4f6f85e1858c83d9ddae9e8994efac345 100644
+--- a/io/papermc/paper/threadedregions/RegionizedWorldData.java
++++ b/io/papermc/paper/threadedregions/RegionizedWorldData.java
+@@ -439,6 +439,7 @@ public final class RegionizedWorldData {
+     @Nullable
+     public dev.leafcraft.goldleaf.compute.RegionEntitySlabState goldleafSlabState; // GoldLeaf - write-through DMA entity slab (ADR-027)
+     public final dev.leafcraft.goldleaf.compute.EntityOverflowGovernor goldleafOverflowGovernor = new dev.leafcraft.goldleaf.compute.EntityOverflowGovernor(); // GoldLeaf - per-region Tier 3 overflow governor (ADR-035)
++    public final dev.leafcraft.goldleaf.compute.AcquirePoiReachabilityCache goldleafPoiNegCache = new dev.leafcraft.goldleaf.compute.AcquirePoiReachabilityCache(); // GoldLeaf - per-region AcquirePoi negative reachability cache (ADR-035)
+     // GoldLeaf end - lazy RegionizedWorldData heavy subsystems (ADR-003)
+     public final List<LevelChunk> temporaryChunkTickList = new java.util.ArrayList<>();
+     public final Set<ChunkHolder> chunkHoldersToBroadcast = new ReferenceLinkedOpenHashSet<>();
+diff --git a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+index 019a5cbef59465147cbc59e2b8580624cac379e8..4c4e438ad0cdd38e2ee48abe1622d528fb1aa057 100644
+--- a/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
++++ b/net/minecraft/world/entity/ai/behavior/AcquirePoi.java
+@@ -81,7 +81,12 @@ public class AcquirePoi {
+                         if (level.paperConfig().entities.behavior.stuckEntityPoiRetryDelay.enabled() && body.getNavigation().isStuck()) nextScheduledStart.add(level.paperConfig().entities.behavior.stuckEntityPoiRetryDelay.intValue()); // Paper - Next stuck check delay config
+                         PoiManager poiManager = level.getPoiManager();
+                         batchCache.long2ObjectEntrySet().removeIf(entry -> !entry.getValue().isStillValid(timestamp));
++                        final dev.leafcraft.goldleaf.compute.AcquirePoiReachabilityCache regionPoiCache = level.getCurrentWorldData().goldleafPoiNegCache;
++                        final BlockPos bodyPos = body.blockPosition();
+                         Predicate<BlockPos> cacheTest = pos -> {
++                            if (regionPoiCache.isNegativelyCached(bodyPos, pos, timestamp)) {
++                                return false;
++                            }
+                             AcquirePoi.JitteredLinearRetry retryMarker = batchCache.get(pos.asLong());
+                             if (retryMarker == null) {
+                                 return true;
+@@ -96,7 +101,7 @@ public class AcquirePoi {
+                         };
+                         // Paper start - optimise POI searches
+                         java.util.List<Pair<Holder<PoiType>, BlockPos>> poiPositionsRaw = new java.util.ArrayList<>();
+-                        ca.spottedleaf.moonrise.patches.poi_lookup.PoiAccess.findNearestPoiPositions(poiManager, poiType, cacheTest, body.blockPosition(), SCAN_RANGE, (double)((long)SCAN_RANGE * (long)SCAN_RANGE), PoiManager.Occupancy.HAS_SPACE, ca.spottedleaf.moonrise.patches.poi_lookup.PoiAccess.LOAD_FOR_SEARCHING, 5, poiPositionsRaw);
++                        ca.spottedleaf.moonrise.patches.poi_lookup.PoiAccess.findNearestPoiPositions(poiManager, poiType, cacheTest, bodyPos, SCAN_RANGE, (double)((long)SCAN_RANGE * (long)SCAN_RANGE), PoiManager.Occupancy.HAS_SPACE, ca.spottedleaf.moonrise.patches.poi_lookup.PoiAccess.LOAD_FOR_SEARCHING, 5, poiPositionsRaw);
+                         Set<Pair<Holder<PoiType>, BlockPos>> poiPositions = new java.util.HashSet<>(poiPositionsRaw.size());
+                         for (Pair<Holder<PoiType>, BlockPos> pair : poiPositionsRaw) {
+                             if (validPoi.test(level, pair.getSecond())) {
+@@ -117,6 +122,7 @@ public class AcquirePoi {
+                         } else {
+                             for (Pair<Holder<PoiType>, BlockPos> p : poiPositions) {
+                                 batchCache.computeIfAbsent(p.getSecond().asLong(), key -> new AcquirePoi.JitteredLinearRetry(random, timestamp));
++                                regionPoiCache.recordUnreachable(bodyPos, p.getSecond(), timestamp);
+                             }
+                         }
+ 
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 6518114a492ad0decb23e77bdfc03950157da65f..d6d49a0778330f12726e4958ba6d8275bccd1822 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -353,7 +353,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public T get(final int x, final int y, final int z) {
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+         if (backing != null) {
+-            return backing.get(x, y, z);
++            final T state = backing.get(x, y, z);
++            if (backing.shouldPromoteOnHotRead()) {
++                this.paper$promoteColdBackingToMutable();
++            }
++            return state;
+         }
+         return this.get(this.strategy.getIndex(x, y, z));
+     }
+@@ -361,7 +365,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public T get(final int index) { // Paper - public
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+         if (backing != null) {
+-            return backing.getByIndex(index);
++            final T state = backing.getByIndex(index);
++            if (backing.shouldPromoteOnHotRead()) {
++                this.paper$promoteColdBackingToMutable();
++            }
++            return state;
+         }
+         // Paper start - optimise palette reads
+         final PalettedContainer.Data<T> data = this.data;

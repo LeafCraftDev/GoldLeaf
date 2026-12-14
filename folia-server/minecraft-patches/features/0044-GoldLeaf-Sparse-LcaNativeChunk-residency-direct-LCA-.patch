@@ -1,0 +1,2684 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:58:35 -0600
+Subject: [PATCH] GoldLeaf: Sparse LcaNativeChunk residency, direct LCA
+ streaming, and read-elevator hooks
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+index e9dc38d934ede23f17e18893ee207d9fbbd26449..9e71142cef98ce599cc246f930c4f4a02af10ef2 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/io/MoonriseRegionFileIO.java
+@@ -958,6 +958,7 @@ public final class MoonriseRegionFileIO {
+         private final int chunkZ;
+         private Priority priority;
+         private PrioritisedExecutor.PrioritisedTask currentTask;
++        private dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.QueuedReadHandle goldleaf$queuedReadHandle;
+ 
+         private final InProgressRead inProgressRead;
+         private volatile InProgressWrite inProgressWrite;
+@@ -989,6 +990,9 @@ public final class MoonriseRegionFileIO {
+             if (this.currentTask != null) {
+                 this.currentTask.setPriority(priority);
+             }
++            if (this.goldleaf$queuedReadHandle != null) {
++                this.goldleaf$queuedReadHandle.updatePriority(priority);
++            }
+             for (final InProgressWrite write : this.allPendingWrites) {
+                 if (write.writeTask != null) {
+                     write.writeTask.setPriority(priority);
+@@ -1049,6 +1053,31 @@ public final class MoonriseRegionFileIO {
+         }
+ 
+         public void scheduleReadIO() {
++            // GoldLeaf start - cross-region C-SCAN async read elevator (ADR-038, S-005)
++            final dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher readElevator =
++                this.regionDataController.goldleaf$getReadElevator();
++            if (readElevator != null) {
++                final Priority initialPriority;
++                synchronized (this) {
++                    initialPriority = this.priority;
++                }
++                if (dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.shouldBatchPriority(initialPriority)) {
++                    final dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.QueuedReadHandle handle =
++                        readElevator.enqueue(this.chunkX, this.chunkZ, this::performReadIO, initialPriority);
++                    final Priority concurrentRaise;
++                    synchronized (this) {
++                        this.goldleaf$queuedReadHandle = handle;
++                        concurrentRaise = dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.shouldBatchPriority(this.priority)
++                            ? null
++                            : this.priority;
++                    }
++                    if (concurrentRaise != null) {
++                        handle.updatePriority(concurrentRaise);
++                    }
++                    return;
++                }
++            }
++            // GoldLeaf end - cross-region C-SCAN async read elevator (ADR-038, S-005)
+             final PrioritisedExecutor.PrioritisedTask task;
+             synchronized (this) {
+                 task = this.regionDataController.createRegionIoTask(this.chunkX, this.chunkZ, this::performReadIO, this.priority);
+@@ -1504,6 +1533,8 @@ public final class MoonriseRegionFileIO {
+         private final AreaDependentQueue regionIoQueue;
+ 
+         private final AtomicLong inProgressTasks = new AtomicLong();
++        private volatile boolean goldleaf$readElevatorInitialized;
++        private volatile dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher goldleaf$readElevator;
+ 
+         public RegionDataController(final RegionFileType type, final PrioritisedExecutor ioExecutor,
+                                     final PrioritisedExecutor compressionExecutor) {
+@@ -1512,6 +1543,59 @@ public final class MoonriseRegionFileIO {
+             this.regionIoQueue = new AreaDependentQueue(ioExecutor, 5); // same as regionfile shift
+         }
+ 
++        // GoldLeaf start - lazy rotational-aware CHUNK_DATA region read coalescer (ADR-038, S-005)
++        final dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher goldleaf$getReadElevator() {
++            if (this.goldleaf$readElevatorInitialized) {
++                return this.goldleaf$readElevator;
++            }
++            synchronized (this) {
++                if (this.goldleaf$readElevatorInitialized) {
++                    return this.goldleaf$readElevator;
++                }
++                final dev.leafcraft.goldleaf.config.GoldLeafConfig cfg =
++                    dev.leafcraft.goldleaf.config.GoldLeafConfig.get();
++                if (cfg != null && this.type == RegionFileType.CHUNK_DATA) {
++                    final RegionFileStorage storage = this.getCache();
++                    final java.nio.file.Path folder = storage != null ? storage.goldleaf$getFolder() : null;
++                    final String mode = cfg.storage.ioReadRegionElevatorMode;
++                    final Boolean resolved =
++                        dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.tryResolveEnabledNonBlocking(mode, folder);
++                    if (resolved == null) {
++                        // Off-tick rotational probe still running; stay uninitialized so next read picks up result (S-005).
++                        return null;
++                    }
++                    if (resolved.booleanValue()) {
++                        final dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.Config elevatorCfg =
++                            new dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.Config(
++                                true,
++                                cfg.storage.ioReadElevatorMaxBurstPerRegion,
++                                cfg.storage.ioReadElevatorMaxConcurrentRegions
++                            );
++                        this.goldleaf$readElevator = new dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher(
++                            elevatorCfg,
++                            (cx, cz, run, priority) -> {
++                                final PrioritisedExecutor.PrioritisedTask scheduled =
++                                    this.createRegionIoTask(cx, cz, run, priority);
++                                scheduled.queue();
++                                return scheduled::raisePriority;
++                            }
++                        );
++                        LOGGER.info(
++                            "[GoldLeaf-IoElevator] Enabled region-coalesced read batcher for {} ({}, mode={}, burst={}, concurrentRegions={})",
++                            this.type.name(),
++                            folder,
++                            mode,
++                            elevatorCfg.maxBurstPerRegion(),
++                            elevatorCfg.maxConcurrentRegions()
++                        );
++                    }
++                }
++                this.goldleaf$readElevatorInitialized = true;
++                return this.goldleaf$readElevator;
++            }
++        }
++        // GoldLeaf end - lazy rotational-aware CHUNK_DATA region read coalescer (ADR-038, S-005)
++
+ 
+         public PrioritisedExecutor.PrioritisedTask createRegionIoTask(final int chunkX, final int chunkZ, final Runnable run,
+                                                                       final Priority priority) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 976c86f9407eaceeb5107c6b3caaf6c5197bb754..41e5a1621b9a7282769ff7147989479a179175a7 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -482,6 +482,7 @@ public final class RegionizedPlayerChunkLoader {
+         private static final byte CHUNK_TICKET_STAGE_GENERATED      = 4;
+         private static final byte CHUNK_TICKET_STAGE_TICK           = 5;
+         private static final byte CHUNK_TICKET_STAGE_GHOST          = 6;
++        private static final byte CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING = 7;
+         private static final int[] TICKET_STAGE_TO_LEVEL = new int[] {
+             ChunkHolderManager.MAX_TICKET_LEVEL + 1,
+             LOADED_TICKET_LEVEL,
+@@ -489,8 +490,38 @@ public final class RegionizedPlayerChunkLoader {
+             GENERATED_TICKET_LEVEL,
+             GENERATED_TICKET_LEVEL,
+             TICK_TICKET_LEVEL,
++            ChunkHolderManager.MAX_TICKET_LEVEL + 1,
+             ChunkHolderManager.MAX_TICKET_LEVEL + 1
+         };
++        private final it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue paper$directVisualStreamQueue =
++            new it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue();
++        private long paper$directStreamSessionGen = 1L;
++
++        private void paper$onDirectVisualStreamSent(final long chunkKey, final long lcaDigest, final long sessionGen) {
++            if (this.removed || sessionGen != this.paper$directStreamSessionGen) {
++                return;
++            }
++            if (this.chunkTicketStage.get(chunkKey) != CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING) {
++                if (!this.sentChunks.contains(chunkKey) && !this.chunkTicketStage.containsKey(chunkKey) && !this.player.silentHaloChunkTransfer) {
++                    this.player.connection.send(new ClientboundForgetLevelChunkPacket(
++                        new ChunkPos(CoordinateUtils.getChunkX(chunkKey), CoordinateUtils.getChunkZ(chunkKey))
++                    ));
++                }
++                return;
++            }
++            this.chunkTicketStage.put(chunkKey, CHUNK_TICKET_STAGE_GHOST);
++            this.goldleaf$ghostViewRingTracker.markGhosted(chunkKey, lcaDigest);
++        }
++
++        private void paper$onDirectVisualStreamFallback(final long chunkKey, final long sessionGen) {
++            if (this.removed || sessionGen != this.paper$directStreamSessionGen) {
++                return;
++            }
++            if (this.chunkTicketStage.get(chunkKey) == CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING) {
++                this.chunkTicketStage.put(chunkKey, CHUNK_TICKET_STAGE_NONE);
++                this.loadQueue.enqueue(chunkKey);
++            }
++        }
+         // GoldLeaf start - Tier-2 Ghost View-Ring per-player tracker (goldleaf-ADR-038)
+         private final dev.leafcraft.goldleaf.storage.GhostViewRingTracker goldleaf$ghostViewRingTracker =
+             new dev.leafcraft.goldleaf.storage.GhostViewRingTracker(
+@@ -901,6 +932,39 @@ public final class RegionizedPlayerChunkLoader {
+             return true;
+         }
+ 
++        private boolean areNeighboursGeneratedForSend(final int chunkX, final int chunkZ, final int radius) {
++            final boolean directActive = ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.isDirectStreamingEnabled()
++                && !(this.world.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
++            for (int dz = -radius; dz <= radius; ++dz) {
++                for (int dx = -radius; dx <= radius; ++dx) {
++                    if ((dx | dz) == 0) {
++                        continue;
++                    }
++
++                    final int nx = dx + chunkX;
++                    final int nz = dz + chunkZ;
++                    final long neighbour = CoordinateUtils.getChunkKey(nx, nz);
++                    final byte stage = this.chunkTicketStage.get(neighbour);
++
++                    if (stage == CHUNK_TICKET_STAGE_GENERATED
++                        || stage == CHUNK_TICKET_STAGE_TICK
++                        || stage == CHUNK_TICKET_STAGE_GHOST) {
++                        continue;
++                    }
++                    // When zero-hydration outer streaming is active, outer-ring chunks outside
++                    // sendViewDistance intentionally skip load-halo ticket creation (!sendChunk),
++                    // and in-flight direct-streamed neighbors are already persisted FULL on disk.
++                    if (directActive && (stage == CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING
++                        || (stage == CHUNK_TICKET_STAGE_NONE && !this.wantChunkSent(nx, nz)))) {
++                        continue;
++                    }
++                    return false;
++                }
++            }
++
++            return true;
++        }
++
+         // GoldLeaf start - ADR-033 zero-allocation forward lookahead ray probe for WaterFillingAllocator
+         double computeForwardLookaheadWeight() {
+             final int sendDist = Math.max(1, this.lastSendDistance);
+@@ -964,6 +1028,13 @@ public final class RegionizedPlayerChunkLoader {
+                 io.papermc.paper.threadedregions.spi.RegionShardFence.get();
+             final int rawRegionShift = shardFence != null ? io.papermc.paper.threadedregions.TickRegions.getRegionChunkShift() : 4;
+             final int regionShift = rawRegionShift >= 31 ? 4 : rawRegionShift;
++            final dev.leafcraft.goldleaf.config.GoldLeafConfig loadSortCfg =
++                dev.leafcraft.goldleaf.config.GoldLeafConfig.get();
++            final boolean regionBatchSortEnabled = loadSortCfg != null
++                && loadSortCfg.storage.regionSortedRecallBatchingEnabled;
++            final int maxOutOfOrderLoadSkips = (regionBatchSortEnabled
++                || (loadSortCfg != null && !"false".equals(loadSortCfg.storage.ioReadRegionElevatorMode))) ? 32 : 0;
++            int outOfOrderLoadSkips = 0;
+             LongArrayList deferredLoads = null;
+             while (!this.loadingQueue.isEmpty()) {
+                 final long pendingLoadChunk = this.loadingQueue.firstLong();
+@@ -979,6 +1050,14 @@ public final class RegionizedPlayerChunkLoader {
+                         deferredLoads.add(this.loadingQueue.dequeueLong());
+                         continue;
+                     }
++                    if (outOfOrderLoadSkips < maxOutOfOrderLoadSkips) {
++                        if (deferredLoads == null) {
++                            deferredLoads = new LongArrayList();
++                        }
++                        deferredLoads.add(this.loadingQueue.dequeueLong());
++                        outOfOrderLoadSkips++;
++                        continue;
++                    }
+                     // nothing to do here
+                     break;
+                 }
+@@ -1002,6 +1081,46 @@ public final class RegionizedPlayerChunkLoader {
+             }
+             // GoldLeaf end - prevent fenced remote halo chunks from head-of-line stalling local chunks
+ 
++            // Drain pending zero-hydration outer visual-horizon .lca -> wire stream queue (goldleaf-ADR-040)
++            if (!this.paper$directVisualStreamQueue.isEmpty()) {
++                final long directSessionGen = this.paper$directStreamSessionGen;
++                final boolean directEnabled = ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.isDirectStreamingEnabled()
++                    && !(this.world.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
++                while (!this.paper$directVisualStreamQueue.isEmpty()) {
++                    final long chunkKey = this.paper$directVisualStreamQueue.firstLong();
++                    if (this.chunkTicketStage.get(chunkKey) != CHUNK_TICKET_STAGE_NONE) {
++                        this.paper$directVisualStreamQueue.dequeueLong();
++                        continue;
++                    }
++                    if (!directEnabled) {
++                        this.paper$directVisualStreamQueue.dequeueLong();
++                        this.loadQueue.enqueue(chunkKey);
++                        continue;
++                    }
++                    final int dcx = CoordinateUtils.getChunkX(chunkKey);
++                    final int dcz = CoordinateUtils.getChunkZ(chunkKey);
++                    if (((ChunkSystemLevel) this.world).moonrise$getAnyChunkIfLoaded(dcx, dcz) != null) {
++                        this.paper$directVisualStreamQueue.dequeueLong();
++                        this.loadQueue.enqueue(chunkKey);
++                        continue;
++                    }
++                    if (!ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.submitVisualStream(
++                        this.world,
++                        this.player,
++                        dcx,
++                        dcz,
++                        directSessionGen,
++                        (sentKey, digest) -> this.paper$onDirectVisualStreamSent(sentKey, digest, directSessionGen),
++                        missedKey -> this.paper$onDirectVisualStreamFallback(missedKey, directSessionGen)
++                    )) {
++                        // In-flight cap temporarily saturated: pace cleanly until next tick instead of hydrating!
++                        break;
++                    }
++                    this.paper$directVisualStreamQueue.dequeueLong();
++                    this.chunkTicketStage.put(chunkKey, CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING);
++                }
++            }
++
+             // try to push more chunk loads
+             final long maxLoads = Math.max(0L, Math.min(MAX_RATE, Math.min(this.loadQueue.size(), this.getMaxChunkLoads())));
+             final int maxLoadsThisTick = (int)this.chunkLoadTicketLimiter.takeAllocation(maxLoads);
+@@ -1035,6 +1154,12 @@ public final class RegionizedPlayerChunkLoader {
+                     return;
+                 }
+ 
++                // GoldLeaf start - priority-anchored region batch sorting for chunk loads and ghost recalls (ADR-038)
++                if (regionBatchSortEnabled && maxLoadsThisTick > 1) {
++                    dev.leafcraft.goldleaf.storage.RegionRecallBatchSorter.sortPriorityAnchoredByRegion(chunks);
++                }
++                // GoldLeaf end - priority-anchored region batch sorting for chunk loads and ghost recalls (ADR-038)
++
+                 for (int i = 0; i < maxLoadsThisTick; ++i) {
+                     final long queuedLoadChunk = chunks.getLong(i);
+                     final int queuedChunkX = CoordinateUtils.getChunkX(queuedLoadChunk);
+@@ -1196,7 +1321,7 @@ public final class RegionizedPlayerChunkLoader {
+                 final int pendingSendX = CoordinateUtils.getChunkX(pendingSend);
+                 final int pendingSendZ = CoordinateUtils.getChunkZ(pendingSend);
+                 final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(pendingSendX, pendingSendZ);
+-                if (!this.areNeighboursGenerated(pendingSendX, pendingSendZ, 1)) {
++                if (!this.areNeighboursGeneratedForSend(pendingSendX, pendingSendZ, 1)) {
+                     break;
+                 }
+                 if (!TickThread.isTickThreadFor(this.world, pendingSendX, pendingSendZ)) {
+@@ -1359,7 +1484,7 @@ public final class RegionizedPlayerChunkLoader {
+             this.update(Integer.MAX_VALUE, null);
+         }
+ 
+-        void update(final int dynamicSimCap, final dev.leafcraft.goldleaf.scheduler.@Nullable RegionChunkPacer pacer) {
++        void update(final int dynamicSimCap, final dev.leafcraft.goldleaf.scheduler.@org.jspecify.annotations.Nullable RegionChunkPacer pacer) {
+             TickThread.ensureTickThread(this.player, "Cannot update player asynchronously");
+             if (this.removed) {
+                 throw new IllegalStateException("Updating removed player chunk loader");
+@@ -1447,6 +1572,7 @@ public final class RegionizedPlayerChunkLoader {
+             this.genQueue.clear();
+             this.loadingQueue.clear();
+             this.loadQueue.clear();
++            this.paper$directVisualStreamQueue.clear();
+             // GoldLeaf start - ADR-020 snapshot heading only while all 6 heaps are empty
+             this.headingSnapshot.snapshot(this.player.getYRot(), dirTick, dirSettings);
+             // GoldLeaf end - ADR-020 snapshot heading only while all 6 heaps are empty
+@@ -1481,6 +1607,11 @@ public final class RegionizedPlayerChunkLoader {
+             final ChunkHolderManager chunkHolderManager = ghostViewEnabled
+                 ? ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                 : null;
++            final boolean directVisualStreamEnabled =
++                ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.isDirectStreamingEnabled()
++                    && !(this.world.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
++            final int directStreamRecallMargin = Math.max(1, ghostViewRingConfigFromGoldLeaf().evictMarginBeyondSim());
++            final long directSessionGen = this.paper$directStreamSessionGen;
+             // the iteration order is by increasing manhattan distance - so, we do NOT need to
+             // sort anything in the queue!
+             for (final long deltaChunk : toIterate) {
+@@ -1509,10 +1640,36 @@ public final class RegionizedPlayerChunkLoader {
+                 final byte stage = this.chunkTicketStage.get(chunk);
+                 switch (stage) {
+                     case CHUNK_TICKET_STAGE_NONE: {
++                        // Zero-hydration outer visual-horizon .lca -> wire streamer (goldleaf-ADR-040)
++                        if (directVisualStreamEnabled
++                            && squareDistance > tickViewDistance + directStreamRecallMargin
++                            && ((ChunkSystemLevel) this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ) == null) {
++                            if (!sendChunk) {
++                                // Outer load-only halo beyond sendViewDistance is unnecessary for direct-streamed chunks
++                                break;
++                            }
++                            if (!sentChunk) {
++                                final ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.Presence presence =
++                                    ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.queryPresenceNonBlocking(this.world, chunkX, chunkZ);
++                                if (presence != ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.Presence.ABSENT) {
++                                    this.paper$directVisualStreamQueue.enqueue(chunk);
++                                    break;
++                                }
++                            }
++                        }
+                         // we want the chunk to be at least loaded
+                         this.loadQueue.enqueue(chunk);
+                         break;
+                     }
++                    case CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING: {
++                        if (!sendChunk) {
++                            this.chunkTicketStage.remove(chunk);
++                        } else if (!directVisualStreamEnabled || squareDistance <= tickViewDistance + directStreamRecallMargin) {
++                            this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_NONE);
++                            this.loadQueue.enqueue(chunk);
++                        }
++                        break;
++                    }
+                     case CHUNK_TICKET_STAGE_LOADING: {
+                         this.loadingQueue.enqueue(chunk);
+                         break;
+@@ -1585,7 +1742,7 @@ public final class RegionizedPlayerChunkLoader {
+                                 );
+                                 this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
+                             }
+-                        } else if (!ghostViewEnabled || this.goldleaf$ghostViewRingTracker.shouldRecallFromGhost(
++                        } else if ((!ghostViewEnabled && !directVisualStreamEnabled) || this.goldleaf$ghostViewRingTracker.shouldRecallFromGhost(
+                             dx, dz, tickViewDistance, dynamicDirX, dynamicDirZ, dynamicMovingFast
+                         )) {
+                             final long recalledDigest = this.goldleaf$ghostViewRingTracker.pollRecallDigest(chunk);
+@@ -1646,6 +1803,9 @@ public final class RegionizedPlayerChunkLoader {
+                 throw new IllegalStateException("Removing removed player chunk loader");
+             }
+             this.removed = true;
++            this.paper$directStreamSessionGen++;
++            this.paper$directVisualStreamQueue.clear();
++            ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.notifyCancelPlayerStreams(this.player.getUUID());
+             if (this.player.silentHaloChunkTransfer) {
+                 final LongOpenHashSet snapshot = new LongOpenHashSet(this.sentChunks);
+                 for (final Long unsent : this.pendingCrossRegionSends) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 5fb674fd3d2bc3040aac97cc08898e351fc0019e..4ad79f3fd15ae4d47cbd8f0f7056bb978c8ddc92 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -1365,9 +1365,13 @@ public final class ChunkHolderManager {
+     }
+ 
+     private void removeChunkHolder(final NewChunkHolder holder) {
+-        if (holder.getCurrentChunk() instanceof net.minecraft.world.level.chunk.LevelChunk unloadedChunk) {
++        final net.minecraft.world.level.chunk.ChunkAccess unloaded = holder.getCurrentChunk();
++        if (unloaded instanceof net.minecraft.world.level.chunk.LevelChunk unloadedChunk) {
+             io.papermc.paper.spi.PaperVoxelArenaSpi.onChunkUnloaded(this.world, unloadedChunk);
+         }
++        if (unloaded != null) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.notifyChunkUnloaded(this.world, unloaded);
++        }
+         holder.onUnload();
+         final boolean inRegioniser = holder.paper$isInRegioniser();
+         if (inRegioniser) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 87b094a35f81bdcd56e0d45ed5a8a54c63816caa..02220c09df505a61926818cba45950654daf79fd 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -1908,15 +1908,17 @@ public final class NewChunkHolder {
+     }
+ 
+     private static void goldleaf$releaseUnloadedChunkColdBackings(final ChunkAccess chunk) {
+-        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
+-        if (sections == null) {
+-            return;
+-        }
+-        for (final net.minecraft.world.level.chunk.LevelChunkSection section : sections) {
+-            if (section != null) {
++        final int count = chunk.paper$getSectionCountRaw();
++        for (int i = 0; i < count; i++) {
++            final net.minecraft.world.level.chunk.LevelChunkSection section = chunk.paper$getSectionIfMaterialized(i);
++            if (section != null && section.paper$hasMaterializedStates()) {
+                 section.getStates().paper$releaseColdBackingOnUnload();
+             }
+         }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++        if (desc != null) {
++            desc.releaseOffHeapResources();
++        }
+     }
+ 
+     private static void goldleaf$releaseSerializedSectionSnapshots(final SerializableChunkData chunkData) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+index cc6f2a23923efe921e4f361e3aab16090165646c..b8507a741a8b88ed0f26da83355dd51734819aef 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLoadTask.java
+@@ -358,6 +358,8 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+                 // GoldLeaf end - direct off-heap .lca chunk activation
+ 
+                 // run converters
++                final boolean wasCurrentDataVersion =
++                    data.getIntOr("DataVersion", -1) == net.minecraft.SharedConstants.getCurrentVersion().dataVersion().version();
+                 final CompoundTag converted = this.world.getChunkSource().chunkMap.upgradeChunkTag(data);
+ 
+                 // unpack the data
+@@ -375,6 +377,30 @@ public final class ChunkLoadTask extends ChunkProgressionTask {
+                     new ChunkPos(this.chunkX, this.chunkZ)
+                 );
+ 
++                // GoldLeaf start - clear deserialization-induced unsaved flag on unmodified disk reloads (ADR-038)
++                if (wasCurrentDataVersion
++                    && chunk instanceof net.minecraft.world.level.chunk.ImposterProtoChunk imposter
++                    && chunkData != null
++                    && chunkData.lightCorrect()
++                    && chunkData.upgradeData().isEmpty()
++                    && imposter.getWrapped().isLightCorrect()) {
++                    boolean cleanReload = chunkData.heightmaps().keySet().containsAll(
++                        imposter.getWrapped().getPersistedStatus().heightmapsAfter()
++                    );
++                    if (cleanReload) {
++                        for (final it.unimi.dsi.fastutil.shorts.ShortList pp : chunkData.postProcessingSections()) {
++                            if (pp != null && !pp.isEmpty()) {
++                                cleanReload = false;
++                                break;
++                            }
++                        }
++                    }
++                    if (cleanReload) {
++                        imposter.getWrapped().goldleaf$clearDeserializationUnsaved();
++                    }
++                }
++                // GoldLeaf end - clear deserialization-induced unsaved flag on unmodified disk reloads (ADR-038)
++
+                 return new TaskResult<>(new ReadChunk(chunk, chunkData), null);
+             } catch (final Throwable thr2) {
+                 LOGGER.error("Failed to parse chunk data for task: " + this.toString() + ", chunk data will be lost", thr2);
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 0582eac54eb4327db5465292ef6f1065a9aa337f..78275d40a1bc2a16fbfdb648c92d32246493782c 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -2011,24 +2011,29 @@ public final class CollisionUtil {
+                     continue;
+                 }
+ 
+-                final LevelChunkSection[] sections = chunk.getSections();
++                final int sectionsLen = chunk.paper$getSectionCountRaw();
+ 
+                 // bound y
+                 for (int currChunkY = minChunkY; currChunkY <= maxChunkY; ++currChunkY) {
+                     final int sectionIdx = currChunkY - minSection;
+-                    if (sectionIdx < 0 || sectionIdx >= sections.length) {
++                    if (sectionIdx < 0 || sectionIdx >= sectionsLen) {
+                         continue;
+                     }
+-                    final LevelChunkSection section = sections[sectionIdx];
+-                    if (section.hasOnlyAir()) {
++                    if (chunk.paper$isSectionEmpty(sectionIdx)) {
+                         // empty
+                         continue;
+                     }
+ 
+-                    final boolean hasSpecial = ((BlockCountingChunkSection)section).moonrise$hasSpecialCollidingBlocks();
++                    final boolean hasSpecial = chunk.paper$hasSpecialCollidingBlocks(sectionIdx);
+                     final int sectionAdjust = !hasSpecial ? 1 : 0;
+ 
+-                    final PalettedContainer<BlockState> blocks = section.getStates();
++                    final LevelChunkSection matSection = chunk.paper$getSectionIfMaterialized(sectionIdx);
++                    final PalettedContainer<BlockState> blocks =
++                        (matSection != null && matSection.paper$hasMaterializedStates()) ? matSection.getStates() : null;
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> directBacking =
++                        blocks == null ? chunk.paper$getDirectBacking(sectionIdx) : null;
++                    final BlockState uniformState =
++                        (blocks == null && directBacking == null) ? chunk.paper$getUniformState(sectionIdx) : null;
+ 
+                     final int minXIterate = currChunkX == minChunkX ? (minBlockX & 15) + sectionAdjust : 0;
+                     final int maxXIterate = currChunkX == maxChunkX ? (maxBlockX & 15) - sectionAdjust : 15;
+@@ -2052,7 +2057,14 @@ public final class CollisionUtil {
+                                     continue;
+                                 }
+ 
+-                                final BlockState blockData = blocks.get(localBlockIndex);
++                                final BlockState blockData;
++                                if (blocks != null) {
++                                    blockData = blocks.get(localBlockIndex);
++                                } else if (directBacking != null) {
++                                    blockData = directBacking.getByIndex(localBlockIndex);
++                                } else {
++                                    blockData = uniformState != null ? uniformState : Blocks.AIR.defaultBlockState();
++                                }
+ 
+                                 if (((CollisionBlockState)blockData).moonrise$emptyContextCollisionShape()) {
+                                     continue;
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+index 1d99141c9601a77662e383cc398787f598812119..1f686a233d88284f271e4615540ad64bb5c66569 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightEngine.java
+@@ -787,15 +787,11 @@ public abstract class StarLightEngine {
+     }
+ 
+     public static Boolean[] getEmptySectionsForChunk(final ChunkAccess chunk) {
+-        final LevelChunkSection[] sections = chunk.getSections();
+-        final Boolean[] ret = new Boolean[sections.length];
++        final int sectionsLen = chunk.paper$getSectionCountRaw();
++        final Boolean[] ret = new Boolean[sectionsLen];
+ 
+-        for (int i = 0; i < sections.length; ++i) {
+-            if (sections[i] == null || sections[i].hasOnlyAir()) {
+-                ret[i] = Boolean.TRUE;
+-            } else {
+-                ret[i] = Boolean.FALSE;
+-            }
++        for (int i = 0; i < sectionsLen; ++i) {
++            ret[i] = chunk.paper$isSectionEmpty(i) ? Boolean.TRUE : Boolean.FALSE;
+         }
+ 
+         return ret;
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+index 1ff4d0355e21407ceefe03e8acf8b4f443c9b8e7..c357199a2e0a5a4b732edff6bd61284249fda102 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+@@ -135,7 +135,14 @@ public final class StarLightInterface {
+                     return null;
+                 }
+ 
+-                return ((StarlightChunk)chunk).starlight$getSkyNibbles()[sectionY - StarLightInterface.this.minLightSection].toVanillaNibble();
++                final int lightIdx = sectionY - StarLightInterface.this.minLightSection;
++                if (chunk.paper$getSkyNibblesIfMaterialized() == null) {
++                    final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++                    if (desc != null && desc.hasCompactSkyLight()) {
++                        return desc.toVanillaLightLayer(true, lightIdx);
++                    }
++                }
++                return ((StarlightChunk)chunk).starlight$getSkyNibbles()[lightIdx].toVanillaNibble();
+             }
+ 
+             @Override
+@@ -183,7 +190,14 @@ public final class StarLightInterface {
+                     return null;
+                 }
+ 
+-                return ((StarlightChunk)chunk).starlight$getBlockNibbles()[pos.getY() - StarLightInterface.this.minLightSection].toVanillaNibble();
++                final int lightIdx = pos.getY() - StarLightInterface.this.minLightSection;
++                if (chunk.paper$getBlockNibblesIfMaterialized() == null) {
++                    final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++                    if (desc != null && desc.hasCompactBlockLight()) {
++                        return desc.toVanillaLightLayer(false, lightIdx);
++                    }
++                }
++                return ((StarlightChunk)chunk).starlight$getBlockNibbles()[lightIdx].toVanillaNibble();
+             }
+ 
+             @Override
+@@ -248,6 +262,45 @@ public final class StarLightInterface {
+             y = sectionY << 4;
+         }
+ 
++        if (chunk.paper$getSkyNibblesIfMaterialized() == null) {
++            final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++            if (desc != null && desc.hasCompactSkyLight()) {
++                final int compactVal = desc.getSkyLightValue(sectionY - minLightSection, x, y, z);
++                if (compactVal >= 0) {
++                    return compactVal;
++                }
++                if (compactVal == ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi.LIGHT_NULL_VISIBLE) {
++                    final boolean[] emptinessMap = ((StarlightChunk)chunk).starlight$getSkyEmptinessMap();
++                    if (emptinessMap == null) {
++                        return 15;
++                    }
++                    int lowestY = minLightSection - 1;
++                    for (int currY = maxSection; currY >= minSection; --currY) {
++                        if (emptinessMap[currY - minSection]) {
++                            continue;
++                        }
++                        lowestY = currY;
++                        break;
++                    }
++                    if (sectionY > lowestY) {
++                        return 15;
++                    }
++                    for (int currY = sectionY + 1; currY <= maxLightSection; ++currY) {
++                        final int above = desc.getSkyLightValue(currY - minLightSection, x, 0, z);
++                        if (above >= 0) {
++                            return above;
++                        }
++                        if (above == ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi.LIGHT_MATERIALIZED) {
++                            break;
++                        }
++                    }
++                    if (desc.hasCompactSkyLight()) {
++                        return 15;
++                    }
++                }
++            }
++        }
++
+         final SWMRNibbleArray[] nibbles = ((StarlightChunk)chunk).starlight$getSkyNibbles();
+         final SWMRNibbleArray immediate = nibbles[sectionY - minLightSection];
+ 
+@@ -308,6 +361,16 @@ public final class StarLightInterface {
+             return 0;
+         }
+ 
++        if (chunk.paper$getBlockNibblesIfMaterialized() == null) {
++            final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++            if (desc != null && desc.hasCompactBlockLight()) {
++                final int compactVal = desc.getBlockLightValue(cy - minLightSection, blockPos.getX(), y, blockPos.getZ());
++                if (compactVal >= 0) {
++                    return compactVal;
++                }
++            }
++        }
++
+         final SWMRNibbleArray nibble = ((StarlightChunk)chunk).starlight$getBlockNibbles()[cy - minLightSection];
+         return nibble.getVisible(blockPos.getX(), y, blockPos.getZ());
+     }
+@@ -431,6 +494,9 @@ public final class StarLightInterface {
+     }
+ 
+     public void forceLoadInChunk(final ChunkAccess chunk, final Boolean[] emptySections) {
++        if (this.paper$tryFastLoadCompactLightChunk(chunk, emptySections)) {
++            return;
++        }
+         final SkyStarLightEngine skyEngine = this.getSkyLightEngine();
+         final BlockStarLightEngine blockEngine = this.getBlockLightEngine();
+ 
+@@ -447,6 +513,50 @@ public final class StarLightInterface {
+         }
+     }
+ 
++    private boolean paper$tryFastLoadCompactLightChunk(final ChunkAccess chunk, final Boolean[] emptySections) {
++        if (chunk == null || !chunk.isLightCorrect() || chunk.isUnsaved() || this.lightAccess == null) {
++            return false;
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++        if (desc == null || !desc.hasCompactLight() || emptySections == null) {
++            return false;
++        }
++        final int totalSections = this.maxSection - this.minSection + 1;
++        if (emptySections.length != totalSections) {
++            return false;
++        }
++        final int chunkX = chunk.getPos().x();
++        final int chunkZ = chunk.getPos().z();
++        // Only require Starlight neighbor nibble initialization when a loaded 3x3 neighbor is unlit or dirty;
++        // clean persisted .lca chunks already carry consistent Starlight sky/block light across saved borders.
++        for (int dz = -1; dz <= 1; dz++) {
++            for (int dx = -1; dx <= 1; dx++) {
++                if (dx == 0 && dz == 0) {
++                    continue;
++                }
++                final net.minecraft.world.level.chunk.LightChunk raw =
++                    this.lightAccess.getChunkForLighting(chunkX + dx, chunkZ + dz);
++                if (raw == null) {
++                    continue;
++                }
++                if (!(raw instanceof ChunkAccess neigh) || !neigh.isLightCorrect() || neigh.isUnsaved()) {
++                    return false;
++                }
++            }
++        }
++        final boolean[] emptiness = new boolean[totalSections];
++        for (int i = 0; i < totalSections; i++) {
++            emptiness[i] = emptySections[i] == null || emptySections[i].booleanValue();
++        }
++        if (this.hasSkyLight) {
++            ((StarlightChunk) chunk).starlight$setSkyEmptinessMap(emptiness);
++        }
++        if (this.hasBlockLight) {
++            ((StarlightChunk) chunk).starlight$setBlockEmptinessMap(emptiness.clone());
++        }
++        return true;
++    }
++
+     public void loadInChunk(final int chunkX, final int chunkZ, final Boolean[] emptySections) {
+         final SkyStarLightEngine skyEngine = this.getSkyLightEngine();
+         final BlockStarLightEngine blockEngine = this.getBlockLightEngine();
+@@ -497,12 +607,20 @@ public final class StarLightInterface {
+             return false;
+         }
+ 
+-        final SWMRNibbleArray[] centerSky = checkSky ? ((StarlightChunk) center).starlight$getSkyNibbles() : null;
+-        final SWMRNibbleArray[] centerBlock = checkBlock ? ((StarlightChunk) center).starlight$getBlockNibbles() : null;
+-        if (checkSky && (centerSky == null || centerSky.length < lightSections)) {
++        final boolean centerUsesCompactSky = checkSky
++            && center.paper$getSkyNibblesIfMaterialized() == null
++            && center.paper$getSparseDescriptor() != null
++            && center.paper$getSparseDescriptor().hasCompactSkyLight();
++        final boolean centerUsesCompactBlock = checkBlock
++            && center.paper$getBlockNibblesIfMaterialized() == null
++            && center.paper$getSparseDescriptor() != null
++            && center.paper$getSparseDescriptor().hasCompactBlockLight();
++        final SWMRNibbleArray[] centerSky = (checkSky && !centerUsesCompactSky) ? ((StarlightChunk) center).starlight$getSkyNibbles() : null;
++        final SWMRNibbleArray[] centerBlock = (checkBlock && !centerUsesCompactBlock) ? ((StarlightChunk) center).starlight$getBlockNibbles() : null;
++        if (checkSky && !centerUsesCompactSky && (centerSky == null || centerSky.length < lightSections)) {
+             return false;
+         }
+-        if (checkBlock && (centerBlock == null || centerBlock.length < lightSections)) {
++        if (checkBlock && !centerUsesCompactBlock && (centerBlock == null || centerBlock.length < lightSections)) {
+             return false;
+         }
+ 
+@@ -512,9 +630,11 @@ public final class StarLightInterface {
+         final boolean[] skyAnyNullArr = (checkSky && !useSkyBitmask) ? new boolean[lightSections] : null;
+         final boolean[] skyAnyNonNullArr = (checkSky && !useSkyBitmask) ? new boolean[lightSections] : null;
+         if (checkSky) {
++            final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi centerDesc = centerUsesCompactSky ? center.paper$getSparseDescriptor() : null;
+             for (int i = 0; i < lightSections; i++) {
+-                final SWMRNibbleArray n = centerSky[i];
+-                final boolean isNull = (n == null || n.isNullNibbleUpdating());
++                final boolean isNull = centerDesc != null
++                    ? centerDesc.isSkyNibbleNullVisible(i)
++                    : (centerSky[i] == null || centerSky[i].isNullNibbleUpdating());
+                 if (useSkyBitmask) {
+                     if (isNull) {
+                         skyAnyNullMask |= (1L << i);
+@@ -554,13 +674,17 @@ public final class StarLightInterface {
+                     if (!(nc instanceof StarlightChunk sc)) {
+                         return false;
+                     }
+-                    final SWMRNibbleArray[] nSky = sc.starlight$getSkyNibbles();
+-                    if (nSky == null || nSky.length < lightSections) {
++                    final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi nDesc =
++                        nc.paper$getSkyNibblesIfMaterialized() == null ? nc.paper$getSparseDescriptor() : null;
++                    final boolean nCompact = nDesc != null && nDesc.hasCompactSkyLight();
++                    final SWMRNibbleArray[] nSky = nCompact ? null : sc.starlight$getSkyNibbles();
++                    if (!nCompact && (nSky == null || nSky.length < lightSections)) {
+                         return false;
+                     }
+                     for (int i = 0; i < lightSections; i++) {
+-                        final SWMRNibbleArray n = nSky[i];
+-                        final boolean isNull = (n == null || n.isNullNibbleUpdating());
++                        final boolean isNull = nCompact
++                            ? nDesc.isSkyNibbleNullVisible(i)
++                            : (nSky[i] == null || nSky[i].isNullNibbleUpdating());
+                         if (useSkyBitmask) {
+                             if (isNull) {
+                                 skyAnyNullMask |= (1L << i);
+@@ -604,17 +728,16 @@ public final class StarLightInterface {
+             return true;
+         }
+ 
+-        final net.minecraft.world.level.chunk.LevelChunkSection[] centerSections = center.getSections();
+-        if (east != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, east, 1, 0, lightSections)) {
++        if (east != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirtSparse(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, center, east, 1, 0, lightSections)) {
+             return false;
+         }
+-        if (west != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, west, -1, 0, lightSections)) {
++        if (west != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirtSparse(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, center, west, -1, 0, lightSections)) {
+             return false;
+         }
+-        if (south != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, south, 0, 1, lightSections)) {
++        if (south != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirtSparse(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, center, south, 0, 1, lightSections)) {
+             return false;
+         }
+-        if (north != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirt(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, centerSections, centerSky, centerBlock, north, 0, -1, lightSections)) {
++        if (north != null && !dev.leafcraft.goldleaf.light.StarLightReloadVerifier.verifyBorderSkirtSparse(this.hasSkyLight, this.hasBlockLight, this.minLightSection, this.minSection, center, north, 0, -1, lightSections)) {
+             return false;
+         }
+         return true;
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index f7ad52234ad225ed30714e010e35a070009c3204..190fc6c4e88e72bb7be18e0f36a084f83e78586f 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -125,12 +125,35 @@ public class ClientboundLevelChunkPacketData {
+         ca.spottedleaf.moonrise.spi.@Nullable ColdSectionBackingSpi<net.minecraft.world.level.block.state.BlockState> coldBackingSnapshot,
+         net.minecraft.core.@Nullable IdMap<net.minecraft.world.level.block.state.BlockState> blockGlobalMap,
+         net.minecraft.world.level.chunk.@Nullable PalettedContainer<net.minecraft.world.level.block.state.BlockState> hotStatesSnapshot,
+-        net.minecraft.world.level.chunk.PalettedContainerRO<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> biomesSnapshot
++        net.minecraft.world.level.chunk.PalettedContainerRO<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> biomesSnapshot,
++        net.minecraft.world.level.block.state.@Nullable BlockState uniformState
+     ) {
++        public SectionEncodeSnapshot(
++            final short nonEmptyBlockCount,
++            final short fluidCount,
++            final ca.spottedleaf.moonrise.spi.@Nullable ColdSectionBackingSpi<net.minecraft.world.level.block.state.BlockState> coldBackingSnapshot,
++            final net.minecraft.core.@Nullable IdMap<net.minecraft.world.level.block.state.BlockState> blockGlobalMap,
++            final net.minecraft.world.level.chunk.@Nullable PalettedContainer<net.minecraft.world.level.block.state.BlockState> hotStatesSnapshot,
++            final net.minecraft.world.level.chunk.PalettedContainerRO<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> biomesSnapshot
++        ) {
++            this(nonEmptyBlockCount, fluidCount, coldBackingSnapshot, blockGlobalMap, hotStatesSnapshot, biomesSnapshot, null);
++        }
++
+         public int serializedSize() {
+-            final int statesSize = this.coldBackingSnapshot != null
+-                ? this.coldBackingSnapshot.getSerializedSize(this.blockGlobalMap)
+-                : this.hotStatesSnapshot.getSerializedSize();
++            final int statesSize;
++            if (this.coldBackingSnapshot != null) {
++                statesSize = this.coldBackingSnapshot.getSerializedSize(this.blockGlobalMap);
++            } else if (this.hotStatesSnapshot != null) {
++                statesSize = this.hotStatesSnapshot.getSerializedSize();
++            } else {
++                final net.minecraft.world.level.block.state.BlockState st = this.uniformState != null
++                    ? this.uniformState
++                    : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++                final net.minecraft.core.IdMap<net.minecraft.world.level.block.state.BlockState> map = this.blockGlobalMap != null
++                    ? this.blockGlobalMap
++                    : net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY;
++                statesSize = 1 + net.minecraft.network.VarInt.getByteSize(map.getId(st));
++            }
+             return 4 + statesSize + this.biomesSnapshot.getSerializedSize();
+         }
+ 
+@@ -139,8 +162,17 @@ public class ClientboundLevelChunkPacketData {
+             buffer.writeShort(this.fluidCount);
+             if (this.coldBackingSnapshot != null) {
+                 this.coldBackingSnapshot.writeVanilla(buffer, this.blockGlobalMap);
+-            } else {
++            } else if (this.hotStatesSnapshot != null) {
+                 this.hotStatesSnapshot.write(buffer, null, sectionIndex);
++            } else {
++                final net.minecraft.world.level.block.state.BlockState st = this.uniformState != null
++                    ? this.uniformState
++                    : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++                final net.minecraft.core.IdMap<net.minecraft.world.level.block.state.BlockState> map = this.blockGlobalMap != null
++                    ? this.blockGlobalMap
++                    : net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY;
++                buffer.writeByte(0);
++                buffer.writeVarInt(map.getId(st));
+             }
+             this.biomesSnapshot.write(buffer, null, sectionIndex);
+         }
+@@ -207,13 +239,56 @@ public class ClientboundLevelChunkPacketData {
+         this.blockEntitiesData = blockEntitiesData;
+     }
+ 
++    /**
++     * Constructs a {@link ClientboundLevelChunkPacketData} directly from off-tick encoded
++     * heightmaps, Vanilla section wire bytes, and block-entity entries without hydrating a
++     * {@link LevelChunk} ({@code goldleaf-ADR-040}).
++     */
++    public static ClientboundLevelChunkPacketData createFromDirectEncoded(
++        final Map<Heightmap.Types, long[]> heightmaps,
++        final byte[] buffer,
++        final List<ClientboundLevelChunkPacketData.BlockEntityInfo> blockEntitiesData
++    ) {
++        return new ClientboundLevelChunkPacketData(heightmaps, buffer, blockEntitiesData);
++    }
++
++    public static ClientboundLevelChunkPacketData.BlockEntityInfo createBlockEntityInfo(
++        final byte packedXZ,
++        final short y,
++        final BlockEntityType<?> type,
++        final @Nullable CompoundTag tag
++    ) {
++        return new ClientboundLevelChunkPacketData.BlockEntityInfo(
++            packedXZ,
++            y,
++            type,
++            (tag == null || tag.isEmpty()) ? Optional.empty() : Optional.of(tag)
++        );
++    }
++
+     private static int calculateChunkSize(final LevelChunk chunk) {
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++        if (desc == null) {
++            int total = 0;
++            for (LevelChunkSection section : chunk.getSections()) {
++                total += section.getSerializedSize();
++            }
++            return total;
++        }
+         int total = 0;
+-
+-        for (LevelChunkSection section : chunk.getSections()) {
+-            total += section.getSerializedSize();
++        final int count = chunk.paper$getSectionCountRaw();
++        final net.minecraft.core.IdMap<net.minecraft.world.level.block.state.BlockState> blockMap =
++            net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY;
++        final net.minecraft.core.IdMap<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> biomeMap =
++            chunk.getLevel().registryAccess().lookupOrThrow(Registries.BIOME).asHolderIdMap();
++        for (int i = 0; i < count; i++) {
++            final LevelChunkSection mat = chunk.paper$getSectionIfMaterialized(i);
++            if (mat != null) {
++                total += mat.getSerializedSize();
++            } else {
++                total += desc.getSectionSerializedSize(i, blockMap, biomeMap);
++            }
+         }
+-
+         return total;
+     }
+ 
+@@ -229,11 +304,28 @@ public class ClientboundLevelChunkPacketData {
+         extractChunkData(buffer, chunk, null);
+     }
+     public static void extractChunkData(final FriendlyByteBuf buffer, final LevelChunk chunk, final io.papermc.paper.antixray.ChunkPacketInfo<net.minecraft.world.level.block.state.BlockState> chunkPacketInfo) {
+-        int chunkSectionIndex = 0;
+-        for (LevelChunkSection section : chunk.getSections()) {
+-            section.write(buffer, chunkPacketInfo, chunkSectionIndex);
+-            chunkSectionIndex++;
+-            // Paper end - Anti-Xray - Add chunk packet info
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
++        if (desc == null) {
++            int chunkSectionIndex = 0;
++            for (LevelChunkSection section : chunk.getSections()) {
++                section.write(buffer, chunkPacketInfo, chunkSectionIndex);
++                chunkSectionIndex++;
++                // Paper end - Anti-Xray - Add chunk packet info
++            }
++        } else {
++            final int count = chunk.paper$getSectionCountRaw();
++            final net.minecraft.core.IdMap<net.minecraft.world.level.block.state.BlockState> blockMap =
++                net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY;
++            final net.minecraft.core.IdMap<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> biomeMap =
++                chunk.getLevel().registryAccess().lookupOrThrow(Registries.BIOME).asHolderIdMap();
++            for (int i = 0; i < count; i++) {
++                final LevelChunkSection mat = chunk.paper$getSectionIfMaterialized(i);
++                if (mat != null) {
++                    mat.write(buffer, chunkPacketInfo, i);
++                } else {
++                    desc.writeSectionVanilla(i, buffer, blockMap, biomeMap, chunkPacketInfo, i);
++                }
++            }
+         }
+ 
+         if (buffer.writerIndex() != buffer.capacity()) {
+@@ -262,7 +354,7 @@ public class ClientboundLevelChunkPacketData {
+         return this.heightmaps;
+     }
+ 
+-    private record BlockEntityInfo(byte packedXZ, short y, BlockEntityType<?> type, Optional<CompoundTag> tag) {
++    public record BlockEntityInfo(byte packedXZ, short y, BlockEntityType<?> type, Optional<CompoundTag> tag) {
+         public static final StreamCodec<RegistryFriendlyByteBuf, ClientboundLevelChunkPacketData.BlockEntityInfo> STREAM_CODEC = StreamCodec.composite(
+             ByteBufCodecs.BYTE,
+             ClientboundLevelChunkPacketData.BlockEntityInfo::packedXZ,
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index b6ecfbee90dbbd331b1f9d646c1f5723960125c6..bcdcb633e925677c10dd7b199903c0e9103c66cc 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1124,7 +1124,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     private final io.papermc.paper.threadedregions.util.SimpleThreadLocalRandomSource simpleRandom = io.papermc.paper.threadedregions.util.SimpleThreadLocalRandomSource.INSTANCE; // Folia - region threading
+ 
+     private void optimiseRandomTick(final LevelChunk chunk, final int tickSpeed) {
+-        final LevelChunkSection[] sections = chunk.getSections();
++        final int sectionsLen = chunk.paper$getSectionCountRaw();
+         final int minSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMinSection((ServerLevel)(Object)this);
+         final io.papermc.paper.threadedregions.util.SimpleThreadLocalRandomSource simpleRandom = this.simpleRandom; // Folia - region threading
+         final boolean doubleTickFluids = !ca.spottedleaf.moonrise.common.PlatformHooks.get().configFixMC224294();
+@@ -1133,42 +1133,63 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         final int offsetX = cpos.x() << 4;
+         final int offsetZ = cpos.z() << 4;
+ 
+-        for (int sectionIndex = 0, sectionsLen = sections.length; sectionIndex < sectionsLen; sectionIndex++) {
+-            final int offsetY = (sectionIndex + minSection) << 4;
+-            final LevelChunkSection section = sections[sectionIndex];
+-            final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states = section.getStates();
+-            if (!section.isRandomlyTickingBlocks()) {
+-                continue;
++        if (sectionsLen <= 32) {
++            int tickMask = chunk.paper$getTickingSectionBitmask();
++            while (tickMask != 0) {
++                final int sectionIndex = Integer.numberOfTrailingZeros(tickMask);
++                tickMask &= (tickMask - 1);
++                this.paper$optimiseRandomTickSection(chunk, sectionIndex, minSection, offsetX, offsetZ, tickSpeed, simpleRandom, doubleTickFluids);
+             }
++            return;
++        }
+ 
+-            final ca.spottedleaf.moonrise.common.list.ShortList tickList = ((ca.spottedleaf.moonrise.patches.block_counting.BlockCountingChunkSection)section).moonrise$getTickingBlockList();
++        for (int sectionIndex = 0; sectionIndex < sectionsLen; sectionIndex++) {
++            this.paper$optimiseRandomTickSection(chunk, sectionIndex, minSection, offsetX, offsetZ, tickSpeed, simpleRandom, doubleTickFluids);
++        }
++    }
++
++    private void paper$optimiseRandomTickSection(
++        final LevelChunk chunk,
++        final int sectionIndex,
++        final int minSection,
++        final int offsetX,
++        final int offsetZ,
++        final int tickSpeed,
++        final io.papermc.paper.threadedregions.util.SimpleThreadLocalRandomSource simpleRandom,
++        final boolean doubleTickFluids
++    ) {
++        final ca.spottedleaf.moonrise.common.list.ShortList tickList = chunk.paper$getTickingBlockList(sectionIndex);
++        if (tickList == null || tickList.size() == 0) {
++            return;
++        }
++        final int offsetY = (sectionIndex + minSection) << 4;
++        final LevelChunkSection matSection = chunk.paper$getSectionIfMaterialized(sectionIndex);
++        final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> states =
++            (matSection != null && matSection.paper$hasMaterializedStates()) ? matSection.getStates() : null;
+ 
+-            for (int i = 0; i < tickSpeed; ++i) {
+-                final int tickingBlocks = tickList.size();
+-                final int index = simpleRandom.nextInt() & ((16 * 16 * 16) - 1);
++        for (int i = 0; i < tickSpeed; ++i) {
++            final int tickingBlocks = tickList.size();
++            final int index = simpleRandom.nextInt() & ((16 * 16 * 16) - 1);
+ 
+-                if (index >= tickingBlocks) {
+-                    // most of the time we fall here
+-                    continue;
+-                }
++            if (index >= tickingBlocks) {
++                // most of the time we fall here
++                continue;
++            }
+ 
+-                final int location = (int)tickList.getRaw(index) & 0xFFFF;
+-                final BlockState state = states.get(location);
++            final int location = (int)tickList.getRaw(index) & 0xFFFF;
++            final BlockState state = states != null ? states.get(location) : chunk.paper$getBlockStateByIndex(sectionIndex, location);
+ 
+-                // do not use a mutable pos, as some random tick implementations store the input without calling immutable()!
+-                final BlockPos pos = new BlockPos((location & 15) | offsetX, ((location >>> (4 + 4)) & 15) | offsetY, ((location >>> 4) & 15) | offsetZ);
++            // do not use a mutable pos, as some random tick implementations store the input without calling immutable()!
++            final BlockPos pos = new BlockPos((location & 15) | offsetX, ((location >>> (4 + 4)) & 15) | offsetY, ((location >>> 4) & 15) | offsetZ);
+ 
+-                state.randomTick((ServerLevel)(Object)this, pos, simpleRandom);
+-                if (doubleTickFluids) {
+-                    final FluidState fluidState = state.getFluidState();
+-                    if (fluidState.isRandomlyTicking()) {
+-                        fluidState.randomTick((ServerLevel)(Object)this, pos, simpleRandom);
+-                    }
++            state.randomTick((ServerLevel)(Object)this, pos, simpleRandom);
++            if (doubleTickFluids) {
++                final FluidState fluidState = state.getFluidState();
++                if (fluidState.isRandomlyTicking()) {
++                    fluidState.randomTick((ServerLevel)(Object)this, pos, simpleRandom);
+                 }
+             }
+         }
+-
+-        return;
+     }
+     // Paper end - optimise random ticking
+ 
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 5144360e388b0d31b63d4a44340899df1dffdec1..7a9341325dee292787207e5abc544895a5cff531 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1791,9 +1791,9 @@ public abstract class Entity
+                 final net.minecraft.world.level.chunk.LevelChunk supportChunk = chunkSystemLevel.moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
+                 if (supportChunk != null) {
+                     final int sectionIdx = supportChunk.getSectionIndex(supportBlockY);
+-                    final net.minecraft.world.level.chunk.LevelChunkSection[] sections = supportChunk.getSections();
+-                    if (sectionIdx >= 0 && sectionIdx < sections.length) {
+-                        final net.minecraft.world.level.chunk.LevelChunkSection supportSection = sections[sectionIdx];
++                    if (sectionIdx >= 0 && sectionIdx < supportChunk.paper$getSectionCountRaw()) {
++                        final net.minecraft.world.level.chunk.LevelChunkSection supportSection =
++                            supportChunk.paper$getSectionIfMaterialized(sectionIdx);
+                         if (supportSection != null && !supportSection.hasOnlyAir()) {
+                             dev.leafcraft.goldleaf.compute.StationaryFloorCollisionGuard guard = this.goldleaf$floorCollisionGuard;
+                             if (guard == null) {
+@@ -2066,8 +2066,7 @@ public abstract class Entity
+                 final net.minecraft.world.level.chunk.LevelChunk chunk = airCheckLevel.getChunkIfLoaded(cx, cz);
+                 if (chunk != null) {
+                     final int secIdx = chunk.getSectionIndex(minBy);
+-                    final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
+-                    if (secIdx >= 0 && secIdx < sections.length && sections[secIdx].hasOnlyAir()) {
++                    if (secIdx >= 0 && secIdx < chunk.paper$getSectionCountRaw() && chunk.paper$isSectionEmpty(secIdx)) {
+                         return 0;
+                     }
+                 }
+@@ -3315,20 +3314,26 @@ public abstract class Entity
+ 
+         for (int currChunkZ = minChunkZ; currChunkZ <= maxChunkZ; ++currChunkZ) {
+             for (int currChunkX = minChunkX; currChunkX <= maxChunkX; ++currChunkX) {
+-                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunkSource.getChunk(currChunkX, currChunkZ, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true).getSections();
++                final net.minecraft.world.level.chunk.ChunkAccess chunk = chunkSource.getChunk(currChunkX, currChunkZ, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
++                final int sectionsLen = chunk.paper$getSectionCountRaw();
+ 
+                 for (int currChunkY = minChunkY; currChunkY <= maxChunkY; ++currChunkY) {
+                     final int sectionIdx = currChunkY - minSection;
+-                    if (sectionIdx < 0 || sectionIdx >= sections.length) {
++                    if (sectionIdx < 0 || sectionIdx >= sectionsLen) {
+                         continue;
+                     }
+-                    final net.minecraft.world.level.chunk.LevelChunkSection section = sections[sectionIdx];
+-                    if (section.hasOnlyAir()) {
++                    if (chunk.paper$isSectionEmpty(sectionIdx)) {
+                         // empty
+                         continue;
+                     }
+ 
+-                    final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> blocks = section.getStates();
++                    final net.minecraft.world.level.chunk.LevelChunkSection matSection = chunk.paper$getSectionIfMaterialized(sectionIdx);
++                    final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> blocks =
++                        (matSection != null && matSection.paper$hasMaterializedStates()) ? matSection.getStates() : null;
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> directBacking =
++                        blocks == null ? chunk.paper$getDirectBacking(sectionIdx) : null;
++                    final BlockState uniformState =
++                        (blocks == null && directBacking == null) ? chunk.paper$getUniformState(sectionIdx) : null;
+ 
+                     final int minXIterate = currChunkX == minChunkX ? (minBlockX & 15) : 0;
+                     final int maxXIterate = currChunkX == maxChunkX ? (maxBlockX & 15) : 15;
+@@ -3347,7 +3352,15 @@ public abstract class Entity
+                                 final int blockX = currX | (currChunkX << 4);
+                                 mutablePos.setX(blockX);
+ 
+-                                final BlockState blockState = blocks.get((currX) | (currZ << 4) | ((currY) << 8));
++                                final int localIdx = (currX) | (currZ << 4) | ((currY) << 8);
++                                final BlockState blockState;
++                                if (blocks != null) {
++                                    blockState = blocks.get(localIdx);
++                                } else if (directBacking != null) {
++                                    blockState = directBacking.getByIndex(localIdx);
++                                } else {
++                                    blockState = uniformState != null ? uniformState : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++                                }
+ 
+                                 if (((ca.spottedleaf.moonrise.patches.collisions.block.CollisionBlockState)blockState).moonrise$emptyCollisionShape()
+                                     || !blockState.isSuffocating(world, mutablePos)) {
+diff --git a/net/minecraft/world/entity/EntityFluidInteraction.java b/net/minecraft/world/entity/EntityFluidInteraction.java
+index 33d58649d3b863b9d37ff11378c63e16d94282fd..734f8824cde7c9651c1a28dc5bb3a8e248c2f99d 100644
+--- a/net/minecraft/world/entity/EntityFluidInteraction.java
++++ b/net/minecraft/world/entity/EntityFluidInteraction.java
+@@ -202,12 +202,12 @@ public class EntityFluidInteraction {
+                     return false;
+                 }
+ 
+-                LevelChunkSection[] sections = chunk.getSections();
++                final int sectionsLen = chunk.paper$getSectionCountRaw();
+ 
+                 for (int sectionY = sectionY0; sectionY <= sectionY1; sectionY++) {
+                     int sectionIndex = chunk.getSectionIndexFromSectionY(sectionY);
+-                    if (sectionIndex >= 0 && sectionIndex < sections.length) {
+-                        hasFluid |= sections[sectionIndex].hasFluid();
++                    if (sectionIndex >= 0 && sectionIndex < sectionsLen) {
++                        hasFluid |= chunk.paper$hasFluidInSection(sectionIndex);
+                     }
+                 }
+             }
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 7486841666cb4f8c7edc887287a0615cd0f2277a..f906b297d10ebbbb9ab87c9425067f3305bd70db 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -926,11 +926,11 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+                     return null;
+                 }
+                 final int baseSectionIdx = chunk.getSectionIndex(centerBlockY);
+-                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                final int sectionsLen = chunk.paper$getSectionCountRaw();
+                 for (int dy = -1; dy <= 1; dy++) {
+                     final int sIdx = baseSectionIdx + dy;
+-                    if (sIdx >= 0 && sIdx < sections.length && sections[sIdx] != null) {
+-                        epochs[idx++] = sections[sIdx].paper$getSectionEpoch();
++                    if (sIdx >= 0 && sIdx < sectionsLen) {
++                        epochs[idx++] = chunk.paper$getSectionEpoch(sIdx);
+                     } else {
+                         epochs[idx++] = 0;
+                     }
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+index e9a5423edaaba67d3ed9dc1cf82a3089990b96b3..f05e3cad73c50acaaa612d926776b8bad881f55c 100644
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -108,7 +108,6 @@ public class GoalSelector {
+         profiler.push("goalCleanup");
+         this.goldleaf$bitmaskGate.tick(this.availableGoals, this.goalTypes.getBackingSet(), goldleafMobStateBits);
+         profiler.pop();
+-        this.tickRunningGoals(true);
+     }
+     // GoldLeaf end - pure-CPU GoalSelector bitmask gate with captured mob state (goldleaf-ADR-038)
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index a90fa67b68fc8c410f753f787b7c07d8ac6a5476..64969b34cc936fdddf19bd9efc2c86fc5575c78a 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -405,8 +405,12 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         double normalizedCurrY = normalizedDiffY * (diffY > 0.0 ? (1.0 - Mth.frac(fromYAdj)) : Mth.frac(fromYAdj));
+         double normalizedCurrZ = normalizedDiffZ * (diffZ > 0.0 ? (1.0 - Mth.frac(fromZAdj)) : Mth.frac(fromZAdj));
+ 
+-        net.minecraft.world.level.chunk.LevelChunkSection[] lastChunk = null;
++        ChunkAccess lastChunkObj = null;
++        int lastSectionIdx = -1;
+         net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> lastSection = null;
++        ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> lastDirectBacking = null;
++        BlockState lastUniformState = null;
++        boolean lastSectionEmpty = true;
+         int lastChunkX = Integer.MIN_VALUE;
+         int lastChunkY = Integer.MIN_VALUE;
+         int lastChunkZ = Integer.MIN_VALUE;
+@@ -425,10 +429,29 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+             if ((chunkDiff | chunkYDiff) != 0) {
+                 if (chunkDiff != 0) {
+-                    lastChunk = level.getChunk(newChunkX, newChunkZ).getSections();
++                    lastChunkObj = level.getChunk(newChunkX, newChunkZ);
+                 }
+                 final int sectionY = newChunkY - minSection;
+-                lastSection = sectionY >= 0 && sectionY < lastChunk.length ? lastChunk[sectionY].getStates() : null;
++                lastSectionIdx = sectionY;
++                if (lastChunkObj != null && sectionY >= 0 && sectionY < lastChunkObj.paper$getSectionCountRaw()
++                    && !lastChunkObj.paper$isSectionEmpty(sectionY)) {
++                    lastSectionEmpty = false;
++                    final net.minecraft.world.level.chunk.LevelChunkSection mat = lastChunkObj.paper$getSectionIfMaterialized(sectionY);
++                    if (mat != null && mat.paper$hasMaterializedStates()) {
++                        lastSection = mat.getStates();
++                        lastDirectBacking = null;
++                        lastUniformState = null;
++                    } else {
++                        lastSection = null;
++                        lastDirectBacking = lastChunkObj.paper$getDirectBacking(sectionY);
++                        lastUniformState = lastDirectBacking == null ? lastChunkObj.paper$getUniformState(sectionY) : null;
++                    }
++                } else {
++                    lastSectionEmpty = true;
++                    lastSection = null;
++                    lastDirectBacking = null;
++                    lastUniformState = null;
++                }
+ 
+                 lastChunkX = newChunkX;
+                 lastChunkY = newChunkY;
+@@ -436,7 +459,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+ 
+             final BlockState blockState;
+-            if (lastSection != null && !(blockState = lastSection.get((currX & 15) | ((currZ & 15) << 4) | ((currY & 15) << (4+4)))).isAir()) {
++            if (!lastSectionEmpty) {
++                final int localIdx = (currX & 15) | ((currZ & 15) << 4) | ((currY & 15) << (4+4));
++                if (lastSection != null) {
++                    blockState = lastSection.get(localIdx);
++                } else if (lastDirectBacking != null) {
++                    blockState = lastDirectBacking.getByIndex(localIdx);
++                } else {
++                    blockState = lastUniformState != null ? lastUniformState : Blocks.AIR.defaultBlockState();
++                }
++            } else {
++                blockState = Blocks.AIR.defaultBlockState();
++            }
++            if (!blockState.isAir()) {
+                 final VoxelShape blockCollision = clipContext.getBlockShape(blockState, level, currPos);
+ 
+                 final net.minecraft.world.phys.BlockHitResult blockHit = blockCollision.isEmpty() ? null : level.clipWithInteractionOverride(from, to, currPos, blockCollision, blockState);
+@@ -633,24 +668,29 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+                     continue;
+                 }
+ 
+-                final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
++                final int sectionsLen = chunk.paper$getSectionCountRaw();
+ 
+                 // bound y
+                 for (int currChunkY = minChunkY; currChunkY <= maxChunkY; ++currChunkY) {
+                     final int sectionIdx = currChunkY - minSection;
+-                    if (sectionIdx < 0 || sectionIdx >= sections.length) {
++                    if (sectionIdx < 0 || sectionIdx >= sectionsLen) {
+                         continue;
+                     }
+-                    final net.minecraft.world.level.chunk.LevelChunkSection section = sections[sectionIdx];
+-                    if (section.hasOnlyAir()) {
++                    if (chunk.paper$isSectionEmpty(sectionIdx)) {
+                         // empty
+                         continue;
+                     }
+ 
+-                    final boolean hasSpecial = ((ca.spottedleaf.moonrise.patches.block_counting.BlockCountingChunkSection)section).moonrise$hasSpecialCollidingBlocks();
++                    final boolean hasSpecial = chunk.paper$hasSpecialCollidingBlocks(sectionIdx);
+                     final int sectionAdjust = !hasSpecial ? 1 : 0;
+ 
+-                    final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> blocks = section.getStates();
++                    final net.minecraft.world.level.chunk.LevelChunkSection matSection = chunk.paper$getSectionIfMaterialized(sectionIdx);
++                    final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.world.level.block.state.BlockState> blocks =
++                        (matSection != null && matSection.paper$hasMaterializedStates()) ? matSection.getStates() : null;
++                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> directBacking =
++                        blocks == null ? chunk.paper$getDirectBacking(sectionIdx) : null;
++                    final BlockState uniformState =
++                        (blocks == null && directBacking == null) ? chunk.paper$getUniformState(sectionIdx) : null;
+ 
+                     final int minXIterate = currChunkX == minChunkX ? (minBlockX & 15) + sectionAdjust : 0;
+                     final int maxXIterate = currChunkX == maxChunkX ? (maxBlockX & 15) - sectionAdjust : 15;
+@@ -682,7 +722,14 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+                                     continue;
+                                 }
+ 
+-                                final BlockState blockData = blocks.get(localBlockIndex);
++                                final BlockState blockData;
++                                if (blocks != null) {
++                                    blockData = blocks.get(localBlockIndex);
++                                } else if (directBacking != null) {
++                                    blockData = directBacking.getByIndex(localBlockIndex);
++                                } else {
++                                    blockData = uniformState != null ? uniformState : Blocks.AIR.defaultBlockState();
++                                }
+ 
+                                 if (((ca.spottedleaf.moonrise.patches.collisions.block.CollisionBlockState)blockData).moonrise$emptyContextCollisionShape()) {
+                                     continue;
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 35b0f92cf6c91bdf4ecb2dda052ccec3a527fc19..d3d67f569a4ca2cc99a1dbfa777ca49d5f6c112a 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -455,11 +455,10 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             return Integer.MIN_VALUE;
+         }
+         final int sectionIndex = chunk.getSectionIndex(pos.getY());
+-        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
+-        if (sectionIndex < 0 || sectionIndex >= sections.length) {
++        if (sectionIndex < 0 || sectionIndex >= chunk.paper$getSectionCountRaw()) {
+             return Integer.MIN_VALUE;
+         }
+-        return sections[sectionIndex].paper$getSectionEpoch();
++        return chunk.paper$getSectionEpoch(sectionIndex);
+     }
+     // GoldLeaf end - ADR-013
+ 
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 7678ce82f8f6a7306b2c7502bdcd45eb5a83fcdf..d471c4312e8b411aefae9fc13ade5dadb07f7acb 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -92,10 +92,207 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     private volatile ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles;
+     private volatile boolean[] skyEmptinessMap;
+     private volatile boolean[] blockEmptinessMap;
++    // GoldLeaf start - goldleaf-ADR-040 sparse .lca-native chunk residency
++    protected volatile ca.spottedleaf.moonrise.spi.@Nullable SparseLcaChunkDescriptorSpi paper$sparseDescriptor;
++    protected final PalettedContainerFactory paper$containerFactory;
++    private volatile boolean paper$allSectionsMaterialized;
++    private final Object paper$sparseMaterializeLock = new Object();
++
++    public ca.spottedleaf.moonrise.spi.@Nullable SparseLcaChunkDescriptorSpi paper$getSparseDescriptor() {
++        return this.paper$sparseDescriptor;
++    }
++
++    public @Nullable LevelChunkSection paper$getSectionIfMaterialized(final int sectionIdx) {
++        return this.sections[sectionIdx];
++    }
++
++    public int paper$getSectionCountRaw() {
++        return this.sections.length;
++    }
++
++    public boolean paper$isSectionEmpty(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.hasOnlyAir();
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc == null || desc.isSectionEmpty(sectionIdx);
++    }
++
++    public boolean paper$hasFluidInSection(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.hasFluid();
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null && desc.hasFluidInSection(sectionIdx);
++    }
++
++    public boolean paper$hasSpecialCollidingBlocks(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.moonrise$hasSpecialCollidingBlocks();
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null && desc.hasSpecialCollidingBlocks(sectionIdx);
++    }
++
++    public ca.spottedleaf.moonrise.spi.@Nullable ColdSectionBackingSpi<BlockState> paper$getDirectBacking(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.paper$getDirectBacking();
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null ? desc.getDirectBacking(sectionIdx) : null;
++    }
++
++    public @Nullable BlockState paper$getUniformState(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.paper$getUniformState();
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null ? desc.getUniformState(sectionIdx) : null;
++    }
++
++    public BlockState paper$getBlockStateByIndex(final int sectionIdx, final int localIndex) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            if (s.hasOnlyAir()) {
++                return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++            }
++            return s.getBlockState(localIndex & 15, (localIndex >>> 8) & 15, (localIndex >>> 4) & 15);
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null ? desc.getBlockStateByIndex(sectionIdx, localIndex) : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++    }
++
++    public byte paper$getLightOpacityHint(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.goldleaf$lightOpacityHint();
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null ? desc.getLightOpacityHint(sectionIdx) : LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING;
++    }
++
++    public int paper$getSectionEpoch(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.paper$getSectionEpoch();
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null ? desc.getSectionEpoch(sectionIdx) : 0;
++    }
++
++    public int paper$getTickingSectionBitmask() {
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        if (desc == null) {
++            int mask = 0;
++            final int lim = Math.min(this.sections.length, 32);
++            for (int i = 0; i < lim; i++) {
++                final LevelChunkSection s = this.sections[i];
++                if (s != null && s.isRandomlyTickingBlocks()) {
++                    mask |= (1 << i);
++                }
++            }
++            return mask;
++        }
++        int mask = desc.tickingSectionBitmask();
++        final int lim = Math.min(this.sections.length, 32);
++        for (int i = 0; i < lim; i++) {
++            final LevelChunkSection s = this.sections[i];
++            if (s != null) {
++                if (s.isRandomlyTickingBlocks()) {
++                    mask |= (1 << i);
++                } else {
++                    mask &= ~(1 << i);
++                }
++            }
++        }
++        return mask;
++    }
++
++    public ca.spottedleaf.moonrise.common.list.@Nullable ShortList paper$getTickingBlockList(final int sectionIdx) {
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.isRandomlyTickingBlocks() ? s.moonrise$getTickingBlockList() : null;
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null ? desc.getTickingBlockList(sectionIdx) : null;
++    }
++
++    public boolean paper$swapSectionBacking(
++        final int sectionIdx,
++        final int expectedEpoch,
++        final ca.spottedleaf.moonrise.spi.@Nullable ColdSectionBackingSpi<BlockState> next,
++        final @Nullable BlockState uniformFallback
++    ) {
++        if (sectionIdx < 0 || sectionIdx >= this.sections.length) {
++            return false;
++        }
++        final LevelChunkSection s = this.sections[sectionIdx];
++        if (s != null) {
++            return s.paper$swapDirectBacking(expectedEpoch, next, uniformFallback);
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        return desc != null && desc.swapSectionBacking(sectionIdx, expectedEpoch, next, uniformFallback);
++    }
++
++    public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray @Nullable [] paper$getBlockNibblesIfMaterialized() {
++        return this.blockNibbles;
++    }
++
++    public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray @Nullable [] paper$getSkyNibblesIfMaterialized() {
++        return this.skyNibbles;
++    }
++
++    private LevelChunkSection paper$materializeSingleSection(final int sectionIndex) {
++        synchronized (this.paper$sparseMaterializeLock) {
++            LevelChunkSection section = this.sections[sectionIndex];
++            if (section != null) {
++                return section;
++            }
++            final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++            final net.minecraft.world.level.Level lvl = this.levelHeightAccessor instanceof net.minecraft.world.level.Level l ? l : null;
++            final int sectionY = this.getSectionYFromSectionIndex(sectionIndex);
++            if (desc != null) {
++                section = desc.materializeSection(sectionIndex, this.paper$containerFactory, lvl, this.chunkPos, sectionY);
++            } else {
++                section = new LevelChunkSection(this.paper$containerFactory, lvl, this.chunkPos, sectionY);
++            }
++            this.sections[sectionIndex] = section;
++            return section;
++        }
++    }
++
++    private ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] paper$materializeLightNibbles(final boolean sky) {
++        synchronized (this.paper$sparseMaterializeLock) {
++            ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] existing = sky ? this.skyNibbles : this.blockNibbles;
++            if (existing != null) {
++                return existing;
++            }
++            final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++            final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] materialized = desc != null
++                ? desc.materializeLightNibbles(sky)
++                : ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(this.levelHeightAccessor);
++            if (sky) {
++                this.skyNibbles = materialized;
++            } else {
++                this.blockNibbles = materialized;
++            }
++            return materialized;
++        }
++    }
++    // GoldLeaf end - goldleaf-ADR-040 sparse .lca-native chunk residency
+ 
+     @Override
+     public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] starlight$getBlockNibbles() {
+-        return this.blockNibbles;
++        ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] nibbles = this.blockNibbles;
++        if (nibbles == null && this.paper$sparseDescriptor != null) {
++            nibbles = this.paper$materializeLightNibbles(false);
++        }
++        return nibbles;
+     }
+ 
+     @Override
+@@ -105,7 +302,11 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+ 
+     @Override
+     public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] starlight$getSkyNibbles() {
+-        return this.skyNibbles;
++        ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] nibbles = this.skyNibbles;
++        if (nibbles == null && this.paper$sparseDescriptor != null) {
++            nibbles = this.paper$materializeLightNibbles(true);
++        }
++        return nibbles;
+     }
+ 
+     @Override
+@@ -154,6 +355,19 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         final long inhabitedTime,
+         final LevelChunkSection @Nullable [] sections,
+         final @Nullable BlendingData blendingData
++    ) {
++        this(chunkPos, upgradeData, levelHeightAccessor, containerFactory, inhabitedTime, sections, blendingData, null);
++    }
++
++    protected ChunkAccess(
++        final ChunkPos chunkPos,
++        final UpgradeData upgradeData,
++        final LevelHeightAccessor levelHeightAccessor,
++        final PalettedContainerFactory containerFactory,
++        final long inhabitedTime,
++        final LevelChunkSection @Nullable [] sections,
++        final @Nullable BlendingData blendingData,
++        final ca.spottedleaf.moonrise.spi.@Nullable SparseLcaChunkDescriptorSpi sparseDescriptor
+     ) {
+         // Paper start - getblock optimisations - cache world height/sections
+         this.minY = levelHeightAccessor.getMinY();
+@@ -167,6 +381,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         this.chunkPos = chunkPos; this.coordinateKey = ChunkPos.pack(this.locX, this.locZ); // Paper - cache long key
+         this.upgradeData = upgradeData;
+         this.levelHeightAccessor = levelHeightAccessor;
++        this.paper$containerFactory = containerFactory;
++        this.paper$sparseDescriptor = sparseDescriptor;
+         this.sections = new LevelChunkSection[levelHeightAccessor.getSectionsCount()];
+         this.inhabitedTime = inhabitedTime;
+         this.postProcessing = new ShortList[levelHeightAccessor.getSectionsCount()];
+@@ -180,9 +396,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             }
+         }
+ 
+-        this.replaceMissingSections(containerFactory, this.sections); // Paper - Anti-Xray - make it a non-static method
++        final boolean isImposter = (Object) this instanceof ImposterProtoChunk;
++        if (sparseDescriptor == null && !isImposter) {
++            this.replaceMissingSections(containerFactory, this.sections); // Paper - Anti-Xray - make it a non-static method
++            this.paper$allSectionsMaterialized = true;
++        } else {
++            this.paper$allSectionsMaterialized = false;
++        }
+         // Paper start - rewrite chunk system
+-        if (!((Object)this instanceof ImposterProtoChunk)) {
++        if (!isImposter && (sparseDescriptor == null || !sparseDescriptor.hasCompactLight())) {
+             this.starlight$setBlockNibbles(ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(levelHeightAccessor));
+             this.starlight$setSkyNibbles(ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine.getFilledEmptyLight(levelHeightAccessor));
+         }
+@@ -218,11 +440,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public abstract void addEntity(Entity entity);
+ 
+     public int getHighestFilledSectionIndex() {
+-        LevelChunkSection[] sections = this.getSections();
+-
+-        for (int sectionIndex = sections.length - 1; sectionIndex >= 0; sectionIndex--) {
+-            LevelChunkSection section = sections[sectionIndex];
+-            if (!section.hasOnlyAir()) {
++        for (int sectionIndex = this.sections.length - 1; sectionIndex >= 0; sectionIndex--) {
++            if (!this.paper$isSectionEmpty(sectionIndex)) {
+                 return sectionIndex;
+             }
+         }
+@@ -243,10 +462,29 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public LevelChunkSection[] getSections() {
++        if (this.paper$sparseDescriptor != null && !this.paper$allSectionsMaterialized) {
++            synchronized (this.paper$sparseMaterializeLock) {
++                if (!this.paper$allSectionsMaterialized) {
++                    for (int i = 0; i < this.sections.length; i++) {
++                        if (this.sections[i] == null) {
++                            this.paper$materializeSingleSection(i);
++                        }
++                    }
++                    this.paper$allSectionsMaterialized = true;
++                }
++            }
++        }
+         return this.sections;
+     }
+ 
+     public LevelChunkSection getSection(final int sectionIndex) {
++        final LevelChunkSection section = this.sections[sectionIndex];
++        if (section != null) {
++            return section;
++        }
++        if (this.paper$sparseDescriptor != null) {
++            return this.paper$materializeSingleSection(sectionIndex);
++        }
+         return this.getSections()[sectionIndex];
+     }
+ 
+@@ -364,6 +602,13 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         return this.unsaved || this.persistentDataContainer.dirty(); // CraftBukkit - SPIGOT-6814: chunk is unsaved if pdc was mutated
+     }
+ 
++    // GoldLeaf start - clear deserialization-induced unsaved flag off-tick on clean disk reload (ADR-038)
++    public void goldleaf$clearDeserializationUnsaved() {
++        this.unsaved = false;
++        this.persistentDataContainer.dirty(false);
++    }
++    // GoldLeaf end - clear deserialization-induced unsaved flag off-tick on clean disk reload (ADR-038)
++
+     // GoldLeaf start - fresh/unmodified cold-chunk save tracking
+     public boolean goldleaf$isGeneratedFresh() {
+         return this.goldleaf$generatedFresh;
+@@ -470,7 +715,21 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         int max = 15;
+ 
+         for (int sectionY = this.getMinSectionY(); sectionY <= this.getMaxSectionY(); sectionY++) {
+-            LevelChunkSection section = this.getSection(this.getSectionIndexFromSectionY(sectionY));
++            final int sectionIdx = this.getSectionIndexFromSectionY(sectionY);
++            if (this.paper$sparseDescriptor != null && this.sections[sectionIdx] == null) {
++                final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$sparseDescriptor.getDirectBacking(sectionIdx);
++                if (backing != null) {
++                    if (!backing.maybeHas(predicate)) {
++                        continue;
++                    }
++                } else {
++                    final BlockState uniform = this.paper$sparseDescriptor.getUniformState(sectionIdx);
++                    if (!predicate.test(uniform != null ? uniform : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState())) {
++                        continue;
++                    }
++                }
++            }
++            LevelChunkSection section = this.getSection(sectionIdx);
+             if (section.maybeHas(predicate)) {
+                 BlockPos origin = SectionPos.of(this.chunkPos, sectionY).origin();
+                 BlockScanUtils.findBlocksInSection(section, origin, 0, 0, 0, 15, 15, 15, predicate, blockStateConsumer);
+@@ -483,8 +742,14 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     public abstract TickContainerAccess<Fluid> getFluidTicks();
+ 
+     public void collectBiomesInPalette(final Set<Holder<Biome>> output) {
+-        for (LevelChunkSection section : this.sections) {
+-            section.getBiomes().forEachInPalette(output::add);
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        for (int i = 0; i < this.sections.length; i++) {
++            final LevelChunkSection section = this.sections[i];
++            if (section != null) {
++                section.getBiomes().forEachInPalette(output::add);
++            } else if (desc != null) {
++                desc.collectBiomesInPalette(i, output);
++            }
+         }
+     }
+ 
+@@ -624,7 +889,15 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             rel = QuartPos.MASK;
+         }
+ 
+-        return sections[sectionY].getNoiseBiome(quartX & QuartPos.MASK, rel, quartZ & QuartPos.MASK);
++        final LevelChunkSection section = sections[sectionY];
++        if (section != null) {
++            return section.getNoiseBiome(quartX & QuartPos.MASK, rel, quartZ & QuartPos.MASK);
++        }
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        if (desc != null) {
++            return desc.getNoiseBiome(sectionY, quartX & QuartPos.MASK, rel, quartZ & QuartPos.MASK);
++        }
++        return this.getSection(sectionY).getNoiseBiome(quartX & QuartPos.MASK, rel, quartZ & QuartPos.MASK);
+         // Paper end - get block chunk optimisation
+     }
+ 
+@@ -635,7 +908,14 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+             int quartMaxY = quartMinY + QuartPos.fromBlock(this.getHeight()) - 1;
+             int clampedQuartY = Mth.clamp(quartY, quartMinY, quartMaxY);
+             int sectionIndex = this.getSectionIndex(QuartPos.toBlock(clampedQuartY));
+-            this.sections[sectionIndex].setNoiseBiome(quartX & 3, clampedQuartY & 3, quartZ & 3, biome);
++            final LevelChunkSection section = this.sections[sectionIndex];
++            if (section != null) {
++                section.setNoiseBiome(quartX & 3, clampedQuartY & 3, quartZ & 3, biome);
++            } else if (this.paper$sparseDescriptor != null) {
++                this.paper$sparseDescriptor.setNoiseBiome(sectionIndex, quartX & 3, clampedQuartY & 3, quartZ & 3, biome);
++            } else {
++                this.getSection(sectionIndex).setNoiseBiome(quartX & 3, clampedQuartY & 3, quartZ & 3, biome);
++            }
+         } catch (Throwable throwable) {
+             CrashReport report = CrashReport.forThrowable(throwable, "Setting biome");
+             CrashReportCategory category = report.addCategory("Biome being set");
+diff --git a/net/minecraft/world/level/chunk/ImposterProtoChunk.java b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+index 04db1c0b0e33c0789778896b9f0ecab02ed1f1d6..d8d2948085fd9469cc2a699d24e639b0eb9ece48 100644
+--- a/net/minecraft/world/level/chunk/ImposterProtoChunk.java
++++ b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+@@ -37,6 +37,73 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+         this.allowWrites = allowWrites;
+     }
+ 
++    // GoldLeaf start - goldleaf-ADR-040 sparse descriptor delegation to wrapped LevelChunk
++    @Override
++    public ca.spottedleaf.moonrise.spi.@Nullable SparseLcaChunkDescriptorSpi paper$getSparseDescriptor() {
++        return this.wrapped.paper$getSparseDescriptor();
++    }
++
++    @Override
++    public @Nullable LevelChunkSection paper$getSectionIfMaterialized(final int sectionIdx) {
++        return this.wrapped.paper$getSectionIfMaterialized(sectionIdx);
++    }
++
++    @Override
++    public int paper$getSectionCountRaw() {
++        return this.wrapped.paper$getSectionCountRaw();
++    }
++
++    @Override
++    public boolean paper$isSectionEmpty(final int sectionIdx) {
++        return this.wrapped.paper$isSectionEmpty(sectionIdx);
++    }
++
++    @Override
++    public boolean paper$hasFluidInSection(final int sectionIdx) {
++        return this.wrapped.paper$hasFluidInSection(sectionIdx);
++    }
++
++    @Override
++    public boolean paper$hasSpecialCollidingBlocks(final int sectionIdx) {
++        return this.wrapped.paper$hasSpecialCollidingBlocks(sectionIdx);
++    }
++
++    @Override
++    public ca.spottedleaf.moonrise.spi.@Nullable ColdSectionBackingSpi<BlockState> paper$getDirectBacking(final int sectionIdx) {
++        return this.wrapped.paper$getDirectBacking(sectionIdx);
++    }
++
++    @Override
++    public @Nullable BlockState paper$getUniformState(final int sectionIdx) {
++        return this.wrapped.paper$getUniformState(sectionIdx);
++    }
++
++    @Override
++    public BlockState paper$getBlockStateByIndex(final int sectionIdx, final int localIndex) {
++        return this.wrapped.paper$getBlockStateByIndex(sectionIdx, localIndex);
++    }
++
++    @Override
++    public byte paper$getLightOpacityHint(final int sectionIdx) {
++        return this.wrapped.paper$getLightOpacityHint(sectionIdx);
++    }
++
++    @Override
++    public int paper$getSectionEpoch(final int sectionIdx) {
++        return this.wrapped.paper$getSectionEpoch(sectionIdx);
++    }
++
++    @Override
++    public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray @Nullable [] paper$getBlockNibblesIfMaterialized() {
++        return this.wrapped.paper$getBlockNibblesIfMaterialized();
++    }
++
++    @Override
++    public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray @Nullable [] paper$getSkyNibblesIfMaterialized() {
++        return this.wrapped.paper$getSkyNibblesIfMaterialized();
++    }
++    // GoldLeaf end - goldleaf-ADR-040 sparse descriptor delegation to wrapped LevelChunk
++
+     // Paper start - rewrite chunk system
+     @Override
+     public ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] starlight$getBlockNibbles() {
+@@ -120,7 +187,7 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+ 
+     @Override
+     public LevelChunkSection getSection(final int sectionIndex) {
+-        return this.allowWrites ? this.wrapped.getSection(sectionIndex) : super.getSection(sectionIndex);
++        return this.wrapped.getSection(sectionIndex);
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index bbc1362248a87c5e1e486f1665bd11b409f29514..53bb44bc76bafff48a0a6d01adbc59df4aba9723 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -231,7 +231,62 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         final LevelChunk.@Nullable PostLoadProcessor postLoad,
+         final @Nullable BlendingData blendingData
+     ) {
+-        super(pos, upgradeData, level, PalettedContainerFactory.create(net.minecraft.server.MinecraftServer.getServer().registryAccess()), inhabitedTime, sections, blendingData); // Paper - Anti-Xray - The world isn't ready yet, use server singleton for registry
++        this(
++            level,
++            pos,
++            upgradeData,
++            blockTicks,
++            fluidTicks,
++            inhabitedTime,
++            PalettedContainerFactory.create(net.minecraft.server.MinecraftServer.getServer().registryAccess()),
++            sections,
++            null,
++            postLoad,
++            blendingData
++        );
++    }
++
++    public LevelChunk(
++        final Level level,
++        final ChunkPos pos,
++        final UpgradeData upgradeData,
++        final LevelChunkTicks<Block> blockTicks,
++        final LevelChunkTicks<Fluid> fluidTicks,
++        final long inhabitedTime,
++        final PalettedContainerFactory containerFactory,
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi sparseDescriptor,
++        final LevelChunk.@Nullable PostLoadProcessor postLoad,
++        final @Nullable BlendingData blendingData
++    ) {
++        this(
++            level,
++            pos,
++            upgradeData,
++            blockTicks,
++            fluidTicks,
++            inhabitedTime,
++            containerFactory,
++            null,
++            sparseDescriptor,
++            postLoad,
++            blendingData
++        );
++    }
++
++    private LevelChunk(
++        final Level level,
++        final ChunkPos pos,
++        final UpgradeData upgradeData,
++        final LevelChunkTicks<Block> blockTicks,
++        final LevelChunkTicks<Fluid> fluidTicks,
++        final long inhabitedTime,
++        final PalettedContainerFactory containerFactory,
++        final LevelChunkSection @Nullable [] sections,
++        final ca.spottedleaf.moonrise.spi.@Nullable SparseLcaChunkDescriptorSpi sparseDescriptor,
++        final LevelChunk.@Nullable PostLoadProcessor postLoad,
++        final @Nullable BlendingData blendingData
++    ) {
++        super(pos, upgradeData, level, containerFactory, inhabitedTime, sections, blendingData, sparseDescriptor); // Paper - Anti-Xray - The world isn't ready yet, use server singleton for registry
+         this.level = (ServerLevel) level; // CraftBukkit - type
+         this.gameEventListenerRegistrySections = new Int2ObjectOpenHashMap<>();
+ 
+@@ -249,7 +304,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this.maxSection = ca.spottedleaf.moonrise.common.util.WorldUtil.getMaxSection(level);
+ 
+         final boolean empty = ((Object)this instanceof EmptyLevelChunk);
+-        this.debug = !empty && this.level.isDebug();
++        this.debug = !empty && this.level != null && this.level.isDebug();
+         this.defaultBlockState = empty ? VOID_AIR_BLOCKSTATE : AIR_BLOCKSTATE;
+         // Paper end - get block chunk optimisation
+     }
+@@ -373,13 +428,46 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     }
+ 
+     public BlockState getBlockStateFinal(final int x, final int y, final int z) {
+-        // Copied and modified from below
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++        if (desc != null) {
++            return this.paper$getBlockStateSparse(desc, x, y, z);
++        }
++        return this.paper$getBlockStateHydrated(x, y, z);
++    }
++
++    private BlockState paper$getBlockStateHydrated(final int x, final int y, final int z) {
+         final int sectionIndex = this.getSectionIndex(y);
+         if (sectionIndex < 0 || sectionIndex >= this.sections.length
+             || this.sections[sectionIndex].nonEmptyBlockCount == 0) {
+             return Blocks.AIR.defaultBlockState();
+         }
+-        return this.sections[sectionIndex].getStates().get((y & 15) << 8 | (z & 15) << 4 | x & 15);
++        return this.sections[sectionIndex].getBlockState(x & 15, y & 15, z & 15);
++    }
++
++    private BlockState paper$getBlockStateSparse(
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc,
++        final int x,
++        final int y,
++        final int z
++    ) {
++        final int sectionIndex = this.getSectionIndex(y);
++        if (sectionIndex < 0 || sectionIndex >= this.sections.length) {
++            return Blocks.AIR.defaultBlockState();
++        }
++        final LevelChunkSection materialized = this.sections[sectionIndex];
++        if (materialized != null) {
++            return materialized.nonEmptyBlockCount == 0
++                ? Blocks.AIR.defaultBlockState()
++                : materialized.getBlockState(x & 15, y & 15, z & 15);
++        }
++        final BlockState result = desc.getBlockStateByIndex(sectionIndex, ((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = desc.getDirectBacking(sectionIndex);
++        if (backing != null && backing.shouldPromoteToOffHeapFlatBitPack()) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.requestActiveOffHeapRepack(
++                this.level, this, sectionIndex, desc.getSectionEpoch(sectionIndex), backing, false
++            );
++        }
++        return result;
+     }
+ 
+     @Override
+@@ -444,8 +532,15 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             int sectionIndex = this.getSectionIndex(y);
+             if (sectionIndex >= 0 && sectionIndex < this.sections.length) {
+                 LevelChunkSection currentSection = this.sections[sectionIndex];
+-                if (!currentSection.hasOnlyAir()) {
+-                    return currentSection.getStates().get((y & 15) << 8 | (z & 15) << 4 | x & 15).getFluidState(); // Paper - Perf: Optimise Chunk#getFluid
++                if (currentSection != null) {
++                    if (!currentSection.hasOnlyAir()) {
++                        return currentSection.getFluidState(x & 15, y & 15, z & 15); // Paper - Perf: Optimise Chunk#getFluid
++                    }
++                } else {
++                    final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++                    if (desc != null) {
++                        return desc.getFluidStateByIndex(sectionIndex, ((y & 15) << 8) | ((z & 15) << 4) | (x & 15));
++                    }
+                 }
+             }
+ 
+@@ -464,19 +559,44 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     public @Nullable BlockState setBlockState(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int flags) {
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Updating block asynchronously"); // Folia - region threading
+         int y = pos.getY();
+-        LevelChunkSection section = this.getSection(this.getSectionIndex(y));
+-        boolean wasEmpty = section.hasOnlyAir();
+-        if (wasEmpty && state.isAir()) {
+-            return null;
+-        }
+-
++        int sectionIndex = this.getSectionIndex(y);
+         int localX = pos.getX() & 15;
+         int localY = y & 15;
+         int localZ = pos.getZ() & 15;
+-        BlockState oldState = section.setBlockState(localX, localY, localZ, state);
++        LevelChunkSection section = this.sections[sectionIndex];
++        boolean wasEmpty;
++        BlockState oldState;
++        if (section == null && this.paper$sparseDescriptor != null) {
++            final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
++            wasEmpty = desc.isSectionEmpty(sectionIndex);
++            if (wasEmpty && state.isAir()) {
++                return null;
++            }
++            oldState = desc.setBlockStateInPlace(sectionIndex, localX, localY, localZ, state);
++            if (oldState == null) {
++                section = this.getSection(sectionIndex);
++                oldState = section.setBlockState(localX, localY, localZ, state);
++            }
++        } else {
++            if (section == null) {
++                section = this.getSection(sectionIndex);
++            }
++            wasEmpty = section.hasOnlyAir();
++            if (wasEmpty && state.isAir()) {
++                return null;
++            }
++            oldState = section.setBlockState(localX, localY, localZ, state);
++        }
+         if (oldState == state) {
+             return null;
+         }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> directBackingAfterWrite =
++            this.paper$getDirectBacking(sectionIndex);
++        if (directBackingAfterWrite != null && directBackingAfterWrite.shouldCompactActiveDirtyOverlay()) {
++            ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.requestActiveOffHeapRepack(
++                this.level, this, sectionIndex, this.paper$getSectionEpoch(sectionIndex), directBackingAfterWrite, true
++            );
++        }
+         // Paper start - cold-section residency and dirty-voxel halo SPI notifications
+         final ca.spottedleaf.moonrise.spi.ChunkResidencySpi residencySpi = ca.spottedleaf.moonrise.spi.ChunkResidencySpi.get();
+         final boolean haloActive = io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink.isActive();
+@@ -515,7 +635,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(localX, y, localZ, state);
+         this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).update(localX, y, localZ, state);
+         this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).update(localX, y, localZ, state);
+-        boolean isEmpty = section.hasOnlyAir();
++        boolean isEmpty = section != null ? section.hasOnlyAir() : this.paper$isSectionEmpty(sectionIndex);
+         if (wasEmpty != isEmpty) {
+             this.level.getChunkSource().getLightEngine().updateSectionStatus(pos, isEmpty);
+             this.level.getChunkSource().onSectionEmptinessChanged(this.chunkPos.x(), SectionPos.blockToSectionCoord(y), this.chunkPos.z(), isEmpty);
+@@ -550,7 +670,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             oldState.affectNeighborsAfterRemoval(serverLevel, pos, movedByPiston);
+         }
+ 
+-        if (!section.getBlockState(localX, localY, localZ).is(newBlock)) {
++        if (!(section != null ? section.getBlockState(localX, localY, localZ) : this.getBlockStateFinal(pos.getX(), y, pos.getZ())).is(newBlock)) {
+             return null;
+         }
+ 
+@@ -558,7 +678,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             state.onPlace(this.level, pos, oldState, movedByPiston);
+         }
+ 
+-        if (state.hasBlockEntity() && section.getBlockState(localX, localY, localZ).is(newBlock)) {
++        if (state.hasBlockEntity() && (section != null ? section.getBlockState(localX, localY, localZ) : this.getBlockStateFinal(pos.getX(), y, pos.getZ())).is(newBlock)) {
+             BlockEntity blockEntity = this.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+             if (blockEntity != null && !blockEntity.isValidBlockState(state)) {
+                 LOGGER.warn("Found mismatched block entity @ {}: type = {}, state = {}", pos, blockEntity.typeHolder().getRegisteredName(), state);
+@@ -578,6 +698,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+ 
+         this.markUnsaved();
++        if (!this.level.isClientSide()) {
++            ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi.notifyChunkMutated(
++                ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(this.chunkPos.x(), this.chunkPos.z())
++            );
++        }
+         return oldState;
+     }
+ 
+@@ -855,6 +980,13 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+         return true;
+     }
++
++    @Override
++    public void goldleaf$clearDeserializationUnsaved() {
++        ((ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks)this.blockTicks).moonrise$clearDirty();
++        ((ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks)this.fluidTicks).moonrise$clearDirty();
++        super.goldleaf$clearDeserializationUnsaved();
++    }
+     // Paper end - rewrite chunk system
+     // CraftBukkit end
+ 
+@@ -867,7 +999,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         Map<Heightmap.Types, long[]> heightmaps = chunkData.getHeightmaps();
+         this.clearAllBlockEntities();
+ 
+-        for (LevelChunkSection section : this.sections) {
++        for (LevelChunkSection section : this.getSections()) {
+             section.read(buffer);
+         }
+ 
+@@ -885,7 +1017,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+     }
+ 
+     public void replaceBiomes(final FriendlyByteBuf buffer) {
+-        for (LevelChunkSection section : this.sections) {
++        for (LevelChunkSection section : this.getSections()) {
+             section.readBiomes(buffer);
+         }
+     }
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index c07742a8c292b4d84f6a8752544a104cb6344c68..8aa21cf87dc182e9da3e7222c0b6732d6634f7e7 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -14,7 +14,13 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     private short fluidCount;
+     private short tickingBlockCount;
+     private short tickingFluidCount;
+-    private final PalettedContainer<BlockState> states;
++    private volatile @org.jspecify.annotations.Nullable PalettedContainer<BlockState> states;
++    private volatile ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> paper$directBacking;
++    private @org.jspecify.annotations.Nullable BlockState paper$uniformState;
++    private @org.jspecify.annotations.Nullable PalettedContainerFactory paper$lazyFactory;
++    private net.minecraft.world.level.@org.jspecify.annotations.Nullable Level paper$lazyLevel;
++    private net.minecraft.world.level.@org.jspecify.annotations.Nullable ChunkPos paper$lazyPos;
++    private int paper$lazySectionY;
+     private PalettedContainer<Holder<Biome>> biomes; // CraftBukkit - read/write
+     private volatile int paper$sectionEpoch; // GoldLeaf - ADR-009 section mutation epoch
+     // GoldLeaf start - O(1) Starlight section opacity hint (0=mixed/dirty, 1=all-opaque non-emitting, 2=all-transparent non-emitting)
+@@ -52,7 +58,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+ 
+     // GoldLeaf start - section-epoch-fenced 4-bit PathType cache (goldleaf-ADR-038)
+-    private dev.leafcraft.goldleaf.compute.@Nullable ChunkEpochPathTypeCache goldleaf$pathTypeCache;
++    private dev.leafcraft.goldleaf.compute.@org.jspecify.annotations.Nullable ChunkEpochPathTypeCache goldleaf$pathTypeCache;
+ 
+     public dev.leafcraft.goldleaf.compute.ChunkEpochPathTypeCache goldleaf$getOrCreatePathTypeCache() {
+         dev.leafcraft.goldleaf.compute.ChunkEpochPathTypeCache cache = this.goldleaf$pathTypeCache;
+@@ -76,7 +82,11 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             || ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(state)) {
+             return false;
+         }
+-        this.states.paper$installUniform(state);
++        this.paper$directBacking = null;
++        this.paper$uniformState = state;
++        if (this.states != null) {
++            this.states.paper$installUniform(state);
++        }
+         this.nonEmptyBlockCount = nonEmptyCount;
+         this.fluidCount = fluidCount;
+         this.tickingBlockCount = 0;
+@@ -98,6 +108,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         if (!this.hasOnlyAir() || raw4BitLongs.length != 256 || uniquePalette.size() < 2 || uniquePalette.size() > 16) {
+             return false;
+         }
++        this.paper$directBacking = null;
++        this.paper$uniformState = null;
++        final PalettedContainer<BlockState> targetStates = this.getStates();
+         int tickingMask = 0;
+         int specialMask = 0;
+         for (int i = 0; i < uniquePalette.size(); i++) {
+@@ -109,7 +122,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                 specialMask |= (1 << i);
+             }
+         }
+-        this.states.paper$installLinear4Bit(uniquePalette, raw4BitLongs);
++        targetStates.paper$installLinear4Bit(uniquePalette, raw4BitLongs);
+         this.nonEmptyBlockCount = nonEmptyCount;
+         this.fluidCount = fluidCount;
+         this.tickingFluidCount = tickingFluidCount;
+@@ -178,6 +191,81 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             coldBacking
+         );
+     }
++
++    public static LevelChunkSection paper$createDirectBackedLazy(
++        final PalettedContainerFactory factory,
++        final net.minecraft.world.level.@org.jspecify.annotations.Nullable Level level,
++        final net.minecraft.world.level.@org.jspecify.annotations.Nullable ChunkPos pos,
++        final int sectionY,
++        final PalettedContainer<Holder<Biome>> biomes,
++        final ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> directBacking,
++        final @org.jspecify.annotations.Nullable BlockState uniformState,
++        final short nonEmptyBlockCount,
++        final short fluidCount,
++        final short tickingBlockCount,
++        final short tickingFluidCount,
++        final short specialCollidingBlocks,
++        final byte lightOpacityHint,
++        final ca.spottedleaf.moonrise.common.list.@org.jspecify.annotations.Nullable ShortList sharedTickingBlocks,
++        final int initialEpoch
++    ) {
++        PAPER_COLD_BACKED_FAST_CONSTRUCTS.incrementAndGet();
++        return new LevelChunkSection(
++            factory,
++            level,
++            pos,
++            sectionY,
++            biomes,
++            directBacking,
++            uniformState,
++            nonEmptyBlockCount,
++            fluidCount,
++            tickingBlockCount,
++            tickingFluidCount,
++            specialCollidingBlocks,
++            lightOpacityHint,
++            sharedTickingBlocks,
++            initialEpoch
++        );
++    }
++
++    public boolean paper$hasMaterializedStates() {
++        return this.states != null;
++    }
++
++    public ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> paper$getDirectBacking() {
++        final PalettedContainer<BlockState> s = this.states;
++        return s != null ? s.paper$getColdBacking() : this.paper$directBacking;
++    }
++
++    public @org.jspecify.annotations.Nullable BlockState paper$getUniformState() {
++        return this.states == null && this.paper$directBacking == null ? this.paper$uniformState : null;
++    }
++
++    public boolean paper$swapDirectBacking(
++        final int expectedEpoch,
++        final ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> next,
++        final @org.jspecify.annotations.Nullable BlockState uniformFallback
++    ) {
++        if (this.paper$sectionEpoch != expectedEpoch) {
++            return false;
++        }
++        this.paper$directBacking = next;
++        this.paper$uniformState = next == null ? uniformFallback : null;
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            if (next != null) {
++                s.paper$attachColdBacking(next, uniformFallback != null ? uniformFallback : next.uniformFallback());
++            } else if (uniformFallback != null) {
++                s.paper$installUniform(uniformFallback);
++            }
++        }
++        if (next != null) {
++            this.goldleaf$lightOpacityHint = next.lightOpacityHint();
++        }
++        this.paper$sectionEpoch++;
++        return true;
++    }
+     // GoldLeaf end - O(paletteSize) cold-backed reload construction bypassing recalcBlockCounts()
+ 
+     public boolean paper$installBulkColdBacking(
+@@ -204,7 +292,11 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                 hasSpecial = true;
+             }
+         }
+-        this.states.paper$attachColdBacking(coldBacking, palette[0]);
++        this.paper$directBacking = coldBacking;
++        this.paper$uniformState = null;
++        if (this.states != null) {
++            this.states.paper$attachColdBacking(coldBacking, palette[0]);
++        }
+         this.nonEmptyBlockCount = nonEmptyCount;
+         this.fluidCount = fluidCount;
+         this.tickingFluidCount = tickingFluidCount;
+@@ -254,7 +346,14 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+ 
+     public void paper$setSolidNonTickingBlockState(final int lx, final int ly, final int lz, final BlockState state) {
+-        this.states.set((ly << 8) | (lz << 4) | lx, state);
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            s.set((ly << 8) | (lz << 4) | lx, state);
++        } else if (this.paper$directBacking != null) {
++            this.paper$directBacking.set(lx, ly, lz, state);
++        } else {
++            this.getStates().set((ly << 8) | (lz << 4) | lx, state);
++        }
+         this.goldleaf$lightOpacityHint = LIGHT_OPACITY_HINT_MIXED;
+         this.paper$sectionEpoch++;
+     }
+@@ -289,11 +388,72 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.fluidCount = source.fluidCount;
+         this.tickingBlockCount = source.tickingBlockCount;
+         this.tickingFluidCount = source.tickingFluidCount;
+-        this.states = source.states.copy();
++        this.specialCollidingBlocks = source.specialCollidingBlocks;
++        final PalettedContainer<BlockState> srcStates = source.states;
++        if (srcStates != null) {
++            this.states = srcStates.copy();
++        } else {
++            this.paper$lazyFactory = source.paper$lazyFactory;
++            this.paper$lazyLevel = source.paper$lazyLevel;
++            this.paper$lazyPos = source.paper$lazyPos;
++            this.paper$lazySectionY = source.paper$lazySectionY;
++            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> srcBacking = source.paper$directBacking;
++            if (srcBacking != null) {
++                final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> snap = srcBacking.snapshotCopy();
++                if (snap != null) {
++                    this.paper$directBacking = snap;
++                } else {
++                    this.states = source.getStates().copy();
++                }
++            } else {
++                this.paper$uniformState = source.paper$uniformState;
++            }
++        }
+         this.biomes = source.biomes.copy();
+         this.goldleaf$lightOpacityHint = source.goldleaf$lightOpacityHint;
+     }
+ 
++    private LevelChunkSection(
++        final PalettedContainerFactory factory,
++        final net.minecraft.world.level.@org.jspecify.annotations.Nullable Level level,
++        final net.minecraft.world.level.@org.jspecify.annotations.Nullable ChunkPos pos,
++        final int sectionY,
++        final PalettedContainer<Holder<Biome>> biomes,
++        final ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> directBacking,
++        final @org.jspecify.annotations.Nullable BlockState uniformState,
++        final short nonEmptyBlockCount,
++        final short fluidCount,
++        final short tickingBlockCount,
++        final short tickingFluidCount,
++        final short specialCollidingBlocks,
++        final byte lightOpacityHint,
++        final ca.spottedleaf.moonrise.common.list.@org.jspecify.annotations.Nullable ShortList sharedTickingBlocks,
++        final int initialEpoch
++    ) {
++        this.states = null;
++        this.paper$lazyFactory = factory;
++        this.paper$lazyLevel = level;
++        this.paper$lazyPos = pos;
++        this.paper$lazySectionY = sectionY;
++        this.paper$directBacking = directBacking;
++        this.paper$uniformState = directBacking == null ? uniformState : null;
++        this.biomes = biomes;
++        this.nonEmptyBlockCount = nonEmptyBlockCount;
++        this.fluidCount = fluidCount;
++        this.tickingBlockCount = tickingBlockCount;
++        this.tickingFluidCount = tickingFluidCount;
++        this.specialCollidingBlocks = specialCollidingBlocks;
++        this.goldleaf$lightOpacityHint = lightOpacityHint;
++        this.paper$sectionEpoch = initialEpoch;
++        if (sharedTickingBlocks != null && sharedTickingBlocks.size() > 0) {
++            final int sz = sharedTickingBlocks.size();
++            this.tickingBlocks.setMinCapacity(sz);
++            for (int i = 0; i < sz; i++) {
++                this.tickingBlocks.add(sharedTickingBlocks.getRaw(i));
++            }
++        }
++    }
++
+     private LevelChunkSection(
+         final PalettedContainer<BlockState> states,
+         final PalettedContainer<Holder<Biome>> biomes,
+@@ -378,19 +538,35 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+ 
+     public BlockState getBlockState(final int sectionX, final int sectionY, final int sectionZ) {
+-        return this.states.get(sectionX, sectionY, sectionZ);
++        final PalettedContainer<BlockState> s = this.states;
++        return s != null ? s.get(sectionX, sectionY, sectionZ) : this.paper$getBlockStateDirect(sectionX, sectionY, sectionZ);
++    }
++
++    private BlockState paper$getBlockStateDirect(final int sectionX, final int sectionY, final int sectionZ) {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
++        if (backing != null) {
++            return backing.getByIndex((sectionY << 8) | (sectionZ << 4) | sectionX);
++        }
++        final BlockState uniform = this.paper$uniformState;
++        return uniform != null ? uniform : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+     }
+ 
+     public FluidState getFluidState(final int sectionX, final int sectionY, final int sectionZ) {
+-        return this.states.get(sectionX, sectionY, sectionZ).getFluidState(); // Paper - Perf: Optimise LevelChunk#getFluidState; diff on change - we expect this to be effectively just get(x, y, z).getFluidState(). If this changes we need to check other patches that use BlockBehaviour#getFluidState.
++        return this.getBlockState(sectionX, sectionY, sectionZ).getFluidState(); // Paper - Perf: Optimise LevelChunk#getFluidState; diff on change - we expect this to be effectively just get(x, y, z).getFluidState(). If this changes we need to check other patches that use BlockBehaviour#getFluidState.
+     }
+ 
+     public void acquire() {
+-        this.states.acquire();
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            s.acquire();
++        }
+     }
+ 
+     public void release() {
+-        this.states.release();
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            s.release();
++        }
+     }
+ 
+     public BlockState setBlockState(final int sectionX, final int sectionY, final int sectionZ, final BlockState state) {
+@@ -438,10 +614,33 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+ 
+     public BlockState setBlockState(final int sectionX, final int sectionY, final int sectionZ, final BlockState state, final boolean checkThreading) {
+         BlockState previous;
+-        if (checkThreading) {
+-            previous = this.states.getAndSet(sectionX, sectionY, sectionZ, state);
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            if (checkThreading) {
++                previous = s.getAndSet(sectionX, sectionY, sectionZ, state);
++            } else {
++                previous = s.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++            }
+         } else {
+-            previous = this.states.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
++            if (backing != null) {
++                previous = backing.getByIndex((sectionY << 8) | (sectionZ << 4) | sectionX);
++                if (previous != state) {
++                    backing.set(sectionX, sectionY, sectionZ, state);
++                }
++            } else {
++                final BlockState uniform = this.paper$uniformState;
++                final BlockState current = uniform != null ? uniform : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++                if (current == state) {
++                    return current;
++                }
++                final PalettedContainer<BlockState> materialized = this.getStates();
++                if (checkThreading) {
++                    previous = materialized.getAndSet(sectionX, sectionY, sectionZ, state);
++                } else {
++                    previous = materialized.getAndSetUnchecked(sectionX, sectionY, sectionZ, state);
++                }
++            }
+         }
+ 
+         if (!previous.isAir()) {
+@@ -516,7 +715,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.tickingBlocks.clear();
+ 
+         // GoldLeaf start - ADR-005 Stage 4 cold-section block counting without SimpleBitStorage unpack
+-        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> coldBacking = this.states.paper$getColdBacking();
++        final PalettedContainer<BlockState> curStates = this.states;
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> coldBacking =
++            curStates != null ? curStates.paper$getColdBacking() : this.paper$directBacking;
+         if (coldBacking != null) {
+             coldBacking.count((final BlockState state, final int paletteCount) -> {
+                 if (state.isAir() || paletteCount <= 0) {
+@@ -544,6 +745,28 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+             return;
+         }
++        if (curStates == null) {
++            final BlockState uniform = this.paper$uniformState;
++            if (uniform != null && !uniform.isAir()) {
++                this.nonEmptyBlockCount = (short) 4096;
++                final FluidState fluid = uniform.getFluidState();
++                if (!fluid.isEmpty()) {
++                    this.fluidCount = (short) 4096;
++                    this.tickingFluidCount = fluid.isRandomlyTicking() ? (short) 4096 : (short) 0;
++                }
++                if (ca.spottedleaf.moonrise.patches.collisions.CollisionUtil.isSpecialCollidingBlock(uniform)) {
++                    this.specialCollidingBlocks = (short) 4096;
++                }
++                if (uniform.isRandomlyTicking()) {
++                    this.tickingBlockCount = (short) 4096;
++                    this.tickingBlocks.setMinCapacity(4096);
++                    for (int i = 0; i < 4096; i++) {
++                        this.tickingBlocks.add((short) i);
++                    }
++                }
++            }
++            return;
++        }
+         // GoldLeaf end - ADR-005 Stage 4 cold-section block counting without SimpleBitStorage unpack
+ 
+         if (this.maybeHas((final BlockState state) -> !state.isAir())) {
+@@ -603,7 +826,33 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     }
+ 
+     public PalettedContainer<BlockState> getStates() {
+-        return this.states;
++        final PalettedContainer<BlockState> s = this.states;
++        return s != null ? s : this.paper$materializeStates();
++    }
++
++    private synchronized PalettedContainer<BlockState> paper$materializeStates() {
++        PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            return s;
++        }
++        final PalettedContainerFactory factory = this.paper$lazyFactory;
++        if (factory != null) {
++            s = factory.createForBlockStates(this.paper$lazyLevel, this.paper$lazyPos, this.paper$lazySectionY);
++        } else {
++            s = new PalettedContainer<>(
++                net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
++                Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY),
++                null
++            );
++        }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
++        if (backing != null) {
++            s.paper$attachColdBacking(backing, backing.uniformFallback());
++        } else if (this.paper$uniformState != null) {
++            s.paper$installUniform(this.paper$uniformState);
++        }
++        this.states = s;
++        return s;
+     }
+ 
+     public PalettedContainerRO<Holder<Biome>> getBiomes() {
+@@ -613,7 +862,9 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     public void read(final FriendlyByteBuf buffer) {
+         this.nonEmptyBlockCount = buffer.readShort();
+         this.fluidCount = buffer.readShort();
+-        this.states.read(buffer);
++        this.paper$directBacking = null;
++        this.paper$uniformState = null;
++        this.getStates().read(buffer);
+         PalettedContainer<Holder<Biome>> biomes = this.biomes.recreate();
+         biomes.read(buffer);
+         this.biomes = biomes;
+@@ -640,12 +891,42 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         // Paper end - Anti-Xray - Add parameters
+         buffer.writeShort(this.nonEmptyBlockCount);
+         buffer.writeShort(this.fluidCount);
+-        this.states.write(buffer, chunkPacketInfo, chunkSectionIndex); // Paper - Anti-Xray
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            s.write(buffer, chunkPacketInfo, chunkSectionIndex); // Paper - Anti-Xray
++        } else if (this.paper$directBacking != null) {
++            final net.minecraft.core.IdMap<BlockState> globalMap = net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY;
++            if (chunkPacketInfo != null) {
++                if (!this.paper$directBacking.writeVanillaWithPresets(buffer, globalMap, chunkPacketInfo, chunkSectionIndex, null)) {
++                    this.getStates().write(buffer, chunkPacketInfo, chunkSectionIndex);
++                }
++            } else {
++                this.paper$directBacking.writeVanilla(buffer, globalMap);
++            }
++        } else {
++            final BlockState uniform = this.paper$uniformState != null
++                ? this.paper$uniformState
++                : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++            buffer.writeByte(0);
++            buffer.writeVarInt(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(uniform));
++        }
+         this.biomes.write(buffer, null, chunkSectionIndex); // Paper - Anti-Xray
+     }
+ 
+     public int getSerializedSize() {
+-        return 4 + this.states.getSerializedSize() + this.biomes.getSerializedSize();
++        final PalettedContainer<BlockState> s = this.states;
++        final int statesSize;
++        if (s != null) {
++            statesSize = s.getSerializedSize();
++        } else if (this.paper$directBacking != null) {
++            statesSize = this.paper$directBacking.getSerializedSize(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
++        } else {
++            final BlockState uniform = this.paper$uniformState != null
++                ? this.paper$uniformState
++                : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++            statesSize = 1 + net.minecraft.network.VarInt.getByteSize(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(uniform));
++        }
++        return 4 + statesSize + this.biomes.getSerializedSize();
+     }
+ 
+     // GoldLeaf start - goldleaf-ADR-031 deferred off-tick chunk wire encoding accessors
+@@ -659,7 +940,18 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     // GoldLeaf end - goldleaf-ADR-031 deferred off-tick chunk wire encoding accessors
+ 
+     public boolean maybeHas(final Predicate<BlockState> predicate) {
+-        return this.states.maybeHas(predicate);
++        final PalettedContainer<BlockState> s = this.states;
++        if (s != null) {
++            return s.maybeHas(predicate);
++        }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = this.paper$directBacking;
++        if (backing != null) {
++            return backing.maybeHas(predicate);
++        }
++        final BlockState uniform = this.paper$uniformState != null
++            ? this.paper$uniformState
++            : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
++        return predicate.test(uniform);
+     }
+ 
+     public Holder<Biome> getNoiseBiome(final int quartX, final int quartY, final int quartZ) {
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index a081fa54e83a2e3e70f50c82f914f07080170cb7..7b1fd0e5bed180d7c6032bae5ed353a34f7ad7cf 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -634,9 +634,13 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     public int getSerializedSize() {
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing = this.paper$coldBacking;
+         if (backing != null) {
+-            return this.presetValues != null
+-                ? backing.getSerializedSize(this.strategy.globalMap(), this.presetValues)
+-                : backing.getSerializedSize(this.strategy.globalMap());
++            if (this.presetValues != null) {
++                if (backing.supportsWriteVanillaWithPresets()) {
++                    return backing.getSerializedSize(this.strategy.globalMap(), this.presetValues);
++                }
++                return this.paper$materializeEphemeralCopy(backing).getSerializedSize();
++            }
++            return backing.getSerializedSize(this.strategy.globalMap());
+         }
+         return this.data.getSerializedSize(this.strategy.globalMap());
+     }
+diff --git a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+index cd8222ce6e8ee6ca20fddd0437019a0c98782b86..6e8abf3e1b87b0516886ce658d09eb6789100aef 100644
+--- a/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
++++ b/net/minecraft/world/level/chunk/storage/RegionFileStorage.java
+@@ -255,6 +255,11 @@ public class RegionFileStorage implements AutoCloseable, ca.spottedleaf.moonrise
+         // Paper start - pluggable RegionStorageSpi
+         this.storageSpi = ca.spottedleaf.moonrise.spi.RegionStorageSpi.createFor(info, folder);
+         // Paper end - pluggable RegionStorageSpi
++        dev.leafcraft.goldleaf.storage.RegionSortedIoReadBatcher.prewarmRotationalProbeAsync(folder);
++    }
++
++    public Path goldleaf$getFolder() {
++        return this.folder;
+     }
+ 
+     private @Nullable RegionFile getRegionFile(final ChunkPos pos, final boolean create) throws IOException {
+diff --git a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+index 140f489e404319dcdad85bd834659da4171ba026..a140d6998efc49e843aea201b5c48cf02b4be868 100644
+--- a/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
++++ b/net/minecraft/world/level/chunk/storage/SerializableChunkData.java
+@@ -443,17 +443,26 @@ public record SerializableChunkData(
+ 
+         final boolean copy = !ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder.DO_NOT_COPY_SAVED_DATA.get().booleanValue();
+ 
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi sparseDesc = chunk.paper$getSparseDescriptor();
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] matBlockNibbles = chunk.paper$getBlockNibblesIfMaterialized();
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] matSkyNibbles = chunk.paper$getSkyNibblesIfMaterialized();
++        final boolean useCompactBlock = matBlockNibbles == null && sparseDesc != null && sparseDesc.hasCompactBlockLight();
++        final boolean useCompactSky = matSkyNibbles == null && sparseDesc != null && sparseDesc.hasCompactSkyLight();
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] blockNibbles =
++            useCompactBlock ? null : ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)chunk).starlight$getBlockNibbles();
++        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles =
++            useCompactSky ? null : ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)chunk).starlight$getSkyNibbles();
+         final LevelChunkSection[] chunkSections = chunk.getSections();
+-        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] blockNibbles = ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)chunk).starlight$getBlockNibbles();
+-        final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] skyNibbles = ((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)chunk).starlight$getSkyNibbles();
+ 
+         for (int lightSection = minLightSection; lightSection <= maxLightSection; ++lightSection) {
+             final int lightSectionIdx = lightSection - minLightSection;
+             final int blockSectionIdx = lightSection - minBlockSection;
+ 
+             final LevelChunkSection chunkSection = (blockSectionIdx >= 0 && blockSectionIdx < chunkSections.length) ? (copy ? chunkSections[blockSectionIdx].copy() : chunkSections[blockSectionIdx]) : null;
+-            final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray.SaveState blockNibble = blockNibbles[lightSectionIdx].getSaveState();
+-            final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray.SaveState skyNibble = skyNibbles[lightSectionIdx].getSaveState();
++            final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray.SaveState blockNibble =
++                useCompactBlock ? sparseDesc.getLightSaveState(false, lightSectionIdx) : blockNibbles[lightSectionIdx].getSaveState();
++            final ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray.SaveState skyNibble =
++                useCompactSky ? sparseDesc.getLightSaveState(true, lightSectionIdx) : skyNibbles[lightSectionIdx].getSaveState();
+ 
+             if (chunkSection == null && blockNibble == null && skyNibble == null) {
+                 continue;
+diff --git a/net/minecraft/world/level/pathfinder/PathfindingContext.java b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+index da87957e073aae849a7276b2c3d783bfec4b76fd..2138ff56513bc8fa133129ea0442d5772338de60 100644
+--- a/net/minecraft/world/level/pathfinder/PathfindingContext.java
++++ b/net/minecraft/world/level/pathfinder/PathfindingContext.java
+@@ -53,14 +53,16 @@ public class PathfindingContext {
+             return PathType.OPEN;
+         }
+         final int sectionIdx = chunk.getSectionIndex(y);
+-        final net.minecraft.world.level.chunk.LevelChunkSection[] sections = chunk.getSections();
+-        if (sectionIdx < 0 || sectionIdx >= sections.length) {
++        if (sectionIdx < 0 || sectionIdx >= chunk.paper$getSectionCountRaw()) {
+             return PathType.OPEN;
+         }
+-        final net.minecraft.world.level.chunk.LevelChunkSection section = sections[sectionIdx];
+-        if (section == null || section.hasOnlyAir()) {
++        if (chunk.paper$isSectionEmpty(sectionIdx)) {
+             return PathType.OPEN;
+         }
++        final net.minecraft.world.level.chunk.LevelChunkSection section = chunk.paper$getSectionIfMaterialized(sectionIdx);
++        if (section == null) {
++            return null;
++        }
+         return section.goldleaf$getOrCreatePathTypeCache().getOrComputePathType(section, x, y, z);
+     }
+ 

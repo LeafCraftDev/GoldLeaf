@@ -1,0 +1,178 @@
+# goldleaf-ADR-050 — Zero-Allocation Bounded `Connection` Packet Ring Buffer and VFS Extent-Latched `.lca` Concurrent I/O
+
+**Status:** Accepted (Implemented — Milestones 1 & 2, Gates 1A & 2A verified)
+**Date:** 2026-12-12
+**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `api/anvil-api` (`LcaRegionFileStorage`, `LcaRegionReader`, `LcaRegionWriter`, Java 17), `anvil-api-ADR-007`, `anvil-api-ADR-008`, `goldleaf-ADR-021`, `goldleaf-ADR-039`, `goldleaf-ADR-043`, `goldleaf-ADR-045`, `docs/dev/POTENTIAL_BUGS.md`, `S-002`, `S-004`, `S-005`.
+
+---
+
+## Context
+
+Two low-level networking and storage hot paths still leave avoidable per-packet allocation churn and a verified concurrent-I/O race open:
+
+1. **`Connection#pendingActions` Per-Packet Object Allocation (`Connection.java`, patch `0042`):**
+   - `goldleaf-ADR-039` / patch `0042-Paper-Layer-1-zero-lambda-Connection-hot-loop-allocs.patch` eliminated the capturing lambdas previously allocated inside `Connection#send` (`68.9%` of tick allocations on entity-broadcast benchmarks) by introducing `PacketSendAction extends WrappedConsumer implements Runnable`.
+   - However, `Connection` still allocates `new PacketSendAction(packet, listener, flush)` on every queued packet (`this.pendingActions.add(...)`) and every off-event-loop `this.channel.eventLoop().execute(...)` hop. Under `100+` players during chunk streaming (`goldleaf-ADR-045`) or high-density entity tracker waves, steady-state `PacketSendAction` churn still feeds Young-Gen GC unnecessarily.
+   - High-throughput OS/JVM I/O queues (LMAX Disruptor, Linux `io_uring` submission ring) eliminate per-message queue-node allocation by using a **bounded power-of-two pre-allocated slot ring** with overflow spill only under extreme bursts.
+2. **Verified Concurrent `.lca` Pregen + Readback Race (`docs/dev/POTENTIAL_BUGS.md` — `408` `MoonriseRegionFileIO` Read Failures):**
+   - During the `bamboo` Chunky 10k `HEAD` benchmark (`goldleaf-gpu-1x`), GoldLeaf logged **`408` `MoonriseRegionFileIO: Failed to read chunk data ... chunk data will be lost`** errors (not GPU errors), whereas an isolated re-run succeeded with `0` errors at `2,359.3 cps`.
+   - Direct source inspection of `api/anvil-api/src/main/java/io/github/dailystruggle/anvil/LcaRegionFileStorage.java` (`L1088–1168`, `L2184–2260`) exposes the exact classic OS filesystem **concurrent directory-mutation / compaction vs. `pread` race**:
+     - `LcaRegionFileStorage#readChunkCompound` (`L1088–1122`) and four sibling read methods (`readRawChunkFrameWithMetadata` `L1186`, `readRawChunkFrameWithDirectMeta` `L1248`, `readDeferredChunkSlab` `L1311`, `readDirectOffHeapChunkView` `L1378`) obtain `cached = getOpenRegionIfCached(regionX, regionZ)` or `resolveReadHeader(...)` + `FileChannel ch = getOrOpenReadChannel(...)` **completely outside `regionLock(key)`** and lack a read-latch fencing concurrent eviction/compaction.
+     - `LcaRegionFileStorage#readRawChunkFrame` (`L1130–1168`) similarly calls `getOpenRegionIfCached` outside `regionLock(key)` and only catches `CorruptRegionEntryException | ClosedChannelException` on the cold read-channel branch (not when `cached` itself is concurrently closed or compacted).
+     - Meanwhile, `evictExcessRegions` (`L2184–2193`) -> `closeArchiveQuietlyWithCompaction` (`L2240–2260`) -> `archive.compactIfFragmented(...)`, `getOrOpenReadChannel`'s LRU eviction (`L618`), `invalidateRegionCacheState` (`L2268`), `compactOpenRegions` (`L2318`), and `close()` (`L2356`) compact, rewrite, invalidate, or close `r.<rx>.<rz>.lca` / cached `FileChannel`s while concurrent readers are mid-`pread` on the old `cached` archive or stale `CachedFileHeader` / `FileChannel` offsets!
+   - Production OS filesystems (Linux XFS `i_rwsem`, Btrfs CoW extent trees) eliminate this race structurally: readers never race in-place compaction or file-descriptor closure—every `(directory lookup -> pread -> CRC verify)` executes under a **shared reader-writer extent latch (`StampedLock#readLock()`)** while writers/compactors execute **epoch-fenced CoW compaction with atomic directory-root swap under `writeLock()`**.
+
+---
+
+## Decision
+
+GoldLeaf and `api/anvil-api` shall (1) replace `Connection#pendingActions`'s per-packet `PacketSendAction` allocations with a **zero-allocation bounded per-connection MPSC packet ring buffer** (`ConnectionPacketRing`), and (2) harden `LcaRegionFileStorage` / `LcaRegionReader` / `LcaRegionWriter` with **striped per-region `StampedLock` extent-snapshot latching + immutable CoW compaction**, enforcing six normative invariants (`NETVFS-01..06`).
+
+### 1. Normative Specifications & Invariants (`NETVFS-01..06`)
+
+1. **`NETVFS-01` (Zero-Allocation Bounded Per-Connection MPSC Packet Ring with Protocol Barriers & `isReady()` Stalling (`Connection.java`)):**
+   - Each `Connection` shall own a compact power-of-two pre-allocated MPSC ring buffer (`DEFAULT_RING_CAPACITY = 256` slots; configurable via `network.connection-packet-ring-size`) storing parallel flat arrays (`Object[] payloads` holding `Packet<?>`, `Consumer<Connection>`, or `Runnable`; `ChannelFutureListener[] listeners`; `byte[] flags` encoding entry kind `KIND_PACKET | KIND_CONSUMER_BARRIER | KIND_TASK_BARRIER` plus `FLUSH` / `DIRECT_RELEASE`) with cache-line-padded `producerIndex` / `consumerIndex` counters (LMAX Disruptor / JCTools MPSC pattern).
+   - **Protocol-Barrier FIFO Fidelity (`MC-308621`):** Non-packet `pendingActions` entries (`runOnceConnected(Consumer<Connection>)`, `flushChannel()`, `scheduleNettyTask`, and `sendPacketAndScheduleNettyTask` compression/encryption/protocol-state barriers) shall occupy slots in the **same** FIFO ring sequence as packets so protocol-state transitions can never reorder past queued packets.
+   - **Atomic `extraPackets` Batches & `packet.isReady()` Head-of-Line Stalling:** Multi-packet `extraPackets` sends shall enqueue atomically without cross-thread interleaving (attaching `listener` and `flush` to the final packet, matching patch `0042` / vanilla `Connection`), and the Netty drain loop shall **peek** the head slot before advancing `consumerIndex` and stall immediately when `!packet.isReady()` (preserving Paper Anti-Xray readiness semantics).
+   - Steady-state single-packet sends from Folia region `TickThread`s and off-tick chunk encoders (`goldleaf-ADR-045`) shall claim a ring slot via lock-free CAS, populate `listeners[idx]` and `flags[idx]` strictly **before** publishing `payloads[idx]` via `VarHandle#setRelease` (or per-slot Vyukov/JCTools publication sequence numbers) so out-of-order multi-producer completion never exposes half-written slots, with **zero heap object allocation** (eliminating `new PacketSendAction(...)` on the hot path).
+   - Only when the ring is completely full under extreme burst (e.g., login chunk storm > `256` unsent entries) shall producers spill seamlessly into the fallback overflow queue without blocking any tick thread (`S-005`) and preserving strict **per-connection FIFO ordering** (`MC-308621`): once any producer spills into overflow, subsequent producers shall remain fenced onto the overflow queue until the consumer drains the ring and empties overflow (preventing a later producer from grabbing a newly freed ring slot ahead of an earlier overflowed packet), and atomic `extraPackets` batches shall never split across the ring/overflow boundary.
+2. **`NETVFS-02` (Deterministic `ByteBuf` Ownership & Disconnect Drain on Ring Slots (`S-002`, `goldleaf-ADR-021`)):**
+   - When the Netty event loop drains a slot, it shall null out `payloads[idx]` and `listeners[idx]` immediately after write/flush so the ring never retains stale packet/player references across GC cycles.
+   - On channel close or disconnect (`Connection#handleDisconnection`, `goldleaf-ADR-021`), the ring drain shall iterate all unconsumed slots (ring + overflow), invoke deterministic `ByteBuf` release on any `ClientboundLevelChunkPacketData` direct buffer (`goldleaf-ADR-045` `ZCR-06`) and closed-channel fallback guards without invoking blocked listeners (`S-002`, `S-004`).
+3. **`NETVFS-03` (Striped Per-Region `StampedLock` Extent-Snapshot Latch in `LcaRegionFileStorage` (`api/anvil-api`)):**
+   - `LcaRegionFileStorage` shall replace its raw `Object[] regionLockStripes` (`256` stripes) across all read, write, invalidation, eviction, compaction, and close paths with `StampedLock[] regionReadWriteLocks` (`256` stripes, one per region stripe key):
+     - **Parallel Shared-Lock Disk/Archive Readers (`readChunkCompound`, `readRawChunkFrame`, `readRawChunkFrameWithMetadata`, `readRawChunkFrameWithDirectMeta`, `readDeferredChunkSlab`, `readDirectOffHeapChunkView`, `readChunkNbtBytes`):** Acquire a **shared read lock (`readLock()`)** across `(archive/header lookup -> offset resolve -> pread -> CRC-32C check)` and release via `unlockRead(stamp)` in `finally`. `tryOptimisticRead()` shall **never** be used across `FileChannel` `pread` or `LcaLiveArchive` access because optimistic reads do not block `writeLock()` and still allow concurrent `FileChannel#close()` to throw `ClosedChannelException` mid-read; `readLock()` keeps parallel readers completely non-blocking with respect to each other (~`5–10 ns` vs. NVMe `pread`) while strictly fencing writers, evictors, and compactors.
+     - **Pure In-Memory Non-Blocking Probe (`tryCheckPresenceNonBlocking`):** Uses `tryOptimisticRead()` / `tryReadLock()` strictly against in-memory metadata (never dereferencing a closable `FileChannel` without a held read lock) and returns `PresenceState.UNKNOWN_COLD_REGION` if a write lock is actively held (`S-005`).
+     - **Non-Reentrant Read-Ahead, `autoMigrateLegacy` & Read-Channel LRU Discipline (Zero Self-Deadlock / AB-BA Deadlock):**
+       - Internal read-path helpers (`getOrPromoteReadAheadRegionBytes`, `getOrPromoteReadAheadDirectBuffer`, `resolveReadHeader`) execute while the caller already holds `readLock(key)` and shall **never** acquire `writeLock(key)` or nested `synchronized` locks on the same stripe; read-ahead map population uses lock-free `ConcurrentHashMap#putIfAbsent` under the held `readLock(key)`.
+       - When a read method falls through to `autoMigrateLegacy` (`getOrOpenRegion(regionX, regionZ, false)`), it shall **release `readLock(key)` first** before opening/migrating the region under `writeLock(key)`, then re-acquire `readLock(key)` to read from the opened archive.
+       - Inside `getOrOpenReadChannel`, the read-channel LRU trim loop executes while the caller holds `readLock(key)` and shall **never** call blocking `writeLock(eldestKey)` (which would self-deadlock when `stripe(eldestKey) == stripe(key)` or AB-BA deadlock across two concurrent readers); instead it skips `stripe(eldestKey) == stripe(key)` and uses non-blocking `tryWriteLock()` on other stripes before closing evicted `FileChannel`s (leaving busy stripes for a subsequent trim).
+     - **Exclusive Writers, Evictors, Invalidators, Flushers & Compactors (`writeChunk*`, `removeChunk`, `evictExcessRegions`, `closeArchiveQuietlyWithCompaction`, `invalidateRegionCacheState`, `flushRegion`, `flush`, `closeRegion`, `compactOpenRegions`, `close()`):** Acquire the stripe's **exclusive write lock (`writeLock()`)** strictly *outside* `LcaLiveArchive`'s synchronized monitor (fixed lock hierarchy `StampedLock -> LcaLiveArchive`, never inverted) *before* mutating the live archive's header table, flushing, swapping a compacted `.lca` file via atomic rename, invalidating `LcaRegionReader`'s `CachedFileHeader`, or closing any cached read `FileChannel` / `LcaLiveArchive` (including closing `readChannelCache` entries per-key under `writeLock(key)` inside `close()`).
+   - No `LcaLiveArchive` or cached read `FileChannel` shall ever be closed or compacted while any reader holds a `StampedLock` `readLock()` stamp on that stripe (`S-002`, `S-004`).
+4. **`NETVFS-04` (Write-Epoch-Fenced CoW Extent Compaction, Pre-Rename FD Closure & Atomic Swap in `LcaRegionWriter`):**
+   - `LcaLiveArchive#compactIfFragmented` shall never truncate or overwrite chunk extents in place while the target `.lca` file is visible to readers, and shall **never** overwrite concurrent `writeChunk*` commits (`S-004`):
+     - Each open region tracks a monotonic `long writeGeneration` incremented under `writeLock()` on every `writeChunk*`.
+     - Compaction either executes strictly inside `writeLock()` (on eviction/close where no further writes can race) **or** snapshots `(writeGeneration = G)` under `readLock()`, writes the compacted image to a sibling temp file (`r.<rx>.<rz>.lca.compact.tmp`), calls `FileChannel#force(true)` (when durable sync is enabled), and then acquires `writeLock()` to verify `currentWriteGeneration == G` before swapping—if any `writeChunk*` committed while compaction ran (`currentWriteGeneration != G`), compaction aborts/deletes `.compact.tmp` (or replays the delta under `writeLock()`) and never silently drops a concurrent write (`S-004`).
+     - **Cross-Platform Pre-Rename FD Closure (Windows `AccessDeniedException` & Linux Unlinked-Inode Safety):** Strictly inside `writeLock()` and **before** `Files#move(tmp, target, ATOMIC_MOVE, REPLACE_EXISTING)`, `LcaRegionFileStorage` / `LcaLiveArchive` shall close both `LcaLiveArchive#channel` (if open) and any cached read `FileChannel` for `(rx, rz)`, invalidate `LcaRegionReader`'s `CachedFileHeader`, execute the atomic `Files#move`, and (for live regions remaining open, e.g., `compactOpenRegions`) reopen `LcaLiveArchive#channel` on the newly swapped inode before releasing `writeLock()`.
+   - If compaction fails mid-write (disk full, I/O fault), the original `r.<rx>.<rz>.lca` remains intact and the partial `.compact.tmp` is deleted and logged at `WARNING` (`S-004`).
+5. **`NETVFS-05` (Fail-Closed CRC Validation & Zero Silent Chunk Loss (`S-004`)):**
+   - Because `StampedLock#readLock()` eliminates concurrent compaction/close races structurally, any `CorruptRegionEntryException` observed *inside* a held `readLock()` represents genuine on-disk corruption rather than a benign race; `LcaRegionFileStorage` and `LcaRegionStorageProvider` shall never silently mask real corruption or silently discard valid freshly generated chunks (`S-004`).
+   - `api/anvil-api` stays strictly Java 17 compatible with zero platform/Folia imports (`ADR-115`, `ADR-126`).
+6. **`NETVFS-06` (No Tick-Thread Blocking (`S-005`)):**
+   - All blocking `LcaRegionFileStorage` `StampedLock` acquisitions execute strictly on Moonrise/GoldLeaf async region-I/O worker threads (`RegionFileIOThread` / `DirectLcaVisualStreamer` / `AutosaveLcaPackCoordinator`), never on Folia `TickThread`s (`S-005`). `tryCheckPresenceNonBlocking` uses non-blocking `tryOptimisticRead()` / `tryReadLock()` on in-memory metadata only and returns `PresenceState.UNKNOWN_COLD_REGION` if a write lock is actively held, preserving non-blocking tick-thread callers.
+
+---
+
+### 2. System Architecture
+
+```text
+1. Zero-Allocation Per-Connection MPSC Packet Ring (Connection.java)
+--------------------------------------------------------------------
+Folia TickThreads / Off-Tick Chunk Encoders (ADR-045)
+   |  Lock-free MPSC slot claim (0 PacketSendAction allocs)
+   v
++-----------------------------------------------------------------------+
+| ConnectionPacketRing (256 slots: Object[] payload, Listener[], flags[]) |
+|   payload: Packet<?> | Consumer<Connection> | Runnable (MC-308621)    |
+|   producerIndex (padded) ---> [ slot 0 ... slot 255 ]                 |
+|   consumerIndex (padded) <--- Netty EventLoop peek-isReady() drain    |
+|   (Overflow MPSC queue ONLY if ring full; strict FIFO preserved)      |
++-----------------------------------------------------------------------+
+   |  Batch write + single channel.flush(); null slots; S-002 release on close
+   v
+Netty Pipeline (Direct ByteBuf chunk wire slices, ADR-045)
+
+2. VFS Extent-Latched .lca Concurrent I/O (api/anvil-api LcaRegionFileStorage)
+--------------------------------------------------------------------
+Parallel Async Readers (Chunky readback / DirectLcaVisualStreamer / LoadTask)
+   |  stripeLock = regionReadWriteLocks[stripe(rx, rz)]
+   |  stamp = stripeLock.readLock()   [tryOptimisticRead ONLY for in-mem presence]
+   |    1. Resolve LcaLiveArchive or CachedFileHeader + FileChannel
+   |    2. Positional pread(offset, len) + CRC-32C verify
+   |    3. stripeLock.unlockRead(stamp) in finally
+   v  (Concurrent readers run in full parallel — 0 contention with each other!)
+
+Concurrent Writer / Evictor / Compactor (Autosave / Chunky Pregen / Eviction)
+   |  1. Snapshot writeGen=G; build .lca.compact.tmp + force(true)
+   |  2. wstamp = stripeLock.writeLock()
+   |       - Verify writeGen == G (abort/retry if concurrent writeChunk* ran)
+   |       - Close LcaLiveArchive#channel + cached read FileChannel
+   |       - Invalidate CachedFileHeader
+   |       - Atomic Files.move(tmp -> r.X.Z.lca, ATOMIC_MOVE, REPLACE_EXISTING)
+   |       - Reopen LcaLiveArchive#channel on new inode if region stays open
+   |     stripeLock.unlockWrite(wstamp)
+   v  (ZERO torn reads, ZERO ClosedChannelException, ZERO lost writes/chunks)
+```
+
+---
+
+### 3. Affected Classes & Module Scope
+
+This ADR spans two modules cleanly along `ADR-115` / `ADR-126` boundaries (standalone SDK `api/anvil-api` first, then `:GoldLeaf:folia-server`):
+
+- **Standalone SDK (`api/anvil-api`, Java 17, zero platform imports):**
+  - `io.github.dailystruggle.anvil.LcaRegionFileStorage` (replace `Object[] regionLockStripes` with `StampedLock[] regionReadWriteLocks`; latch all read methods `readChunkCompound`, `readRawChunkFrame`, `readRawChunkFrameWithMetadata`, `readRawChunkFrameWithDirectMeta`, `readDeferredChunkSlab`, `readDirectOffHeapChunkView`, `readChunkNbtBytes`, and in-memory `tryCheckPresenceNonBlocking`; convert read-ahead promotion helpers `getOrPromoteReadAheadRegionBytes` / `getOrPromoteReadAheadDirectBuffer` / `resolveReadHeader` to safe non-reentrant lock conversion; latch all write/evict/invalidate/compact/close paths `writeChunk*`, `evictExcessRegions`, `closeArchiveQuietlyWithCompaction`, `getOrOpenReadChannel` LRU eviction, `invalidateRegionCacheState`, `compactOpenRegions`, `close()`).
+  - `io.github.dailystruggle.anvil.LcaRegionWriter` (`LcaLiveArchive#compactIfFragmented` atomic `.compact.tmp` swap + fail-closed cleanup).
+  - `io.github.dailystruggle.anvil.LcaRegionReader` (cache-invalidation hook invoked under `writeLock()`).
+- **Server (`:GoldLeaf:folia-server`, JDK 25):**
+  - Layer 1 patch `0061-Paper-Layer-1-ADR-050-zero-alloc-ConnectionPacketRing.patch` (stacking cleanly on `0042`/`0052`/`0056`; `net.minecraft.network.Connection`: integrate `ConnectionPacketRing`, coalesced zero-alloc event-loop drain, and deterministic `S-002` disconnect drain).
+  - New Layer 1 `io.papermc.paper.network.ConnectionPacketRing` + `io.papermc.paper.spi.PaperNetworkSpi#connectionPacketRingSize`.
+  - `dev.leafcraft.goldleaf.config.GoldLeafConfig.Network#connectionPacketRingSize` (`network.connection-packet-ring-size`, power-of-two in `[16, 4096]`, default `256`), `NetworkBootstrapRegistrar` wiring, and `GoldLeafReflectionIntake` (`packetRing` protection).
+  - `dev.leafcraft.goldleaf.storage.LcaRegionStorageProvider` (propagate fail-closed read diagnostics cleanly).
+
+---
+
+### 4. Staged Delivery & Mandatory Verification Gates
+
+1. **Milestone 1 — `LcaRegionFileStorage` `StampedLock` Extent Latch & CoW Compaction (`NETVFS-03..06`, Closes `POTENTIAL_BUGS.md` Chunky Readback Race):**
+   - Implement `StampedLock[]` striped extent-snapshot latching across all read/write/evict/compact paths in `LcaRegionFileStorage` and atomic `.compact.tmp` replacement in `LcaRegionWriter`.
+   - **Gate 1A (`:anvil-api`):** Write `LcaConcurrentPregenReadbackTest` first (Gate 1 failing reproduction test) hammering a small set of `.lca` regions with `8` concurrent writer/evictor/compactor threads and `8` concurrent readers covering `readChunkCompound`, `readRawChunkFrame`, `readRawChunkFrameWithMetadata`, `readRawChunkFrameWithDirectMeta`, `readDeferredChunkSlab`, `readDirectOffHeapChunkView`, and `tryCheckPresenceNonBlocking` (`50,000+` ops with aggressive `compactFragmentationThreshold`, read-ahead promotion enabled, and tiny FD cache cap to force continuous eviction + compaction). Verify it reproduces `ClosedChannelException` / `CorruptRegionEntryException` before the fix and passes with **`0` read failures, `0` deadlocks, and `0` lost writes/chunks** after the fix (`S-002`, `S-004`).
+   - Delete the resolved `2026-12-12` `MoonriseRegionFileIO` Chunky pregen race entry from `docs/dev/POTENTIAL_BUGS.md` upon live verification (per `POTENTIAL_BUGS.md` hygiene policy).
+2. **Milestone 2 — Zero-Allocation `ConnectionPacketRing` (`NETVFS-01`, `NETVFS-02`):**
+   - Implement `ConnectionPacketRing` and wire it into `Connection.java` (patch `0042`), preserving strict FIFO ordering across packets, `Consumer<Connection>`/`Runnable` protocol barriers (`MC-308621`), atomic `extraPackets` batches, `!packet.isReady()` head-of-line stalling, and deterministic `S-002` direct-`ByteBuf` release on disconnect.
+   - **Gate 2A (`:GoldLeaf:folia-server`):** `ConnectionPacketRingTest` verifying: (i) multi-producer concurrent FIFO ordering across wraparound, burst overflow, `extraPackets` batches, and interleaved compression/encryption/protocol-state barriers (`100,000+` entries), (ii) `!packet.isReady()` head-of-line stalling (Paper Anti-Xray parity), (iii) `0` steady-state object allocations per packet send via allocation-counter check, (iv) deterministic release of all queued `ClientboundLevelChunkPacketData` direct `ByteBuf`s on mid-burst disconnect (`S-002`, `goldleaf-ADR-021`, `goldleaf-ADR-045`), and (v) JMH / live broadcast allocation-rate reduction vs. `PacketSendAction`.
+
+---
+
+## Alternatives Considered
+
+| Alternative | Why Rejected |
+|---|---|
+| **Keep `try { read } catch (CorruptRegionEntryException | ClosedChannelException)` Retry Hacks in `LcaRegionFileStorage`** | Does not protect `readChunkCompound`, masks genuine on-disk corruption as a transient race (`S-004`), still allows a reader to observe torn bytes if an extent is compacted mid-read before CRC fails, and generates exception-allocation storms under high Chunky pregen concurrency. |
+| **Use Exclusive `synchronized (regionLock(key))` Around Every `.lca` Read** | Serializes parallel chunk readers on the same `32x32`-chunk region (hurting multi-player login and `DirectLcaVisualStreamer` read throughput on NVMe). `StampedLock` shared `readLock()` for disk/archive reads + optimistic reads for in-memory presence probes keep readers fully parallel while strictly fencing writers/compactors. |
+| **Use an Unbounded MPSC Ring (`MpscUnboundedArrayQueue`) Without Fixed Pre-Allocated Value Slots in `Connection`** | Still requires allocating a `PacketSendAction` wrapper object per queued packet because Java queues store single object references. A parallel-array slot ring (`Object[] payloads`, `Listener[]`, `flags[]`) eliminates the wrapper allocation completely while still encoding protocol barriers in FIFO order. |
+
+---
+
+## Consequences
+
+- **Positive:**
+  - Structurally closes the open `POTENTIAL_BUGS.md` `408`-error `MoonriseRegionFileIO` concurrent Chunky pregen readback race while keeping parallel NVMe `.lca` readers concurrent (`StampedLock#readLock()`) and in-memory presence checks lock-free (`tryOptimisticRead()`).
+  - Eliminates steady-state per-packet `PacketSendAction` GC allocation in `Connection.java`, composing cleanly with `goldleaf-ADR-045`'s zero-copy direct `ByteBuf` chunk wire pipeline.
+  - Protects `.lca` archives from partial-write corruption during unexpected JVM crashes or disk-full faults via atomic `.compact.tmp` replacement (`S-004`).
+- **Negative / Trade-offs:**
+  - Each active `Connection` pre-allocates its `256`-slot ring arrays (`~2.5 KiB` per player, `~250 KiB` for `100` players — negligible compared to Netty channel buffers, and bounded).
+  - `StampedLock` is non-reentrant; `LcaRegionFileStorage` helper methods called under an active stripe write lock must follow strict `*Locked` internal naming discipline to prevent accidental self-deadlock (enforced by unit tests and `Gate 1A`).
+
+---
+
+## References
+
+- Related ADRs & Bug Tracker:
+  - `docs/dev/POTENTIAL_BUGS.md` (`2026-12-12` — `408` `MoonriseRegionFileIO` concurrent read failures during Chunky 10k pregen)
+  - `api/anvil-api/docs/adr/anvil-api-ADR-007-zero-copy-offheap-mode-a-io-gather-write-and-prioritized-dictionaries.md`
+  - `api/anvil-api/docs/adr/anvil-api-ADR-008-single-authoritative-on-disk-lca-format.md`
+  - `GoldLeaf/docs/adr/goldleaf-ADR-021-closed-channel-packet-fallback-guard.md`
+  - `GoldLeaf/docs/adr/goldleaf-ADR-039-networking-allocations-regionizer-fanout-and-c11-voxel-arena.md`
+  - `GoldLeaf/docs/adr/goldleaf-ADR-043-always-on-host-storage-daemon-and-wal-raid-plane.md`
+  - `GoldLeaf/docs/adr/goldleaf-ADR-045-unified-zero-copy-chunk-residency-and-single-pass-native-wire-pipeline.md`
+- Verified Source Seams & Patches:
+  - `api/anvil-api/src/main/java/io/github/dailystruggle/anvil/LcaRegionFileStorage.java` (`L193–213`, `L1088–1168`, `L2184–2260`)
+  - `api/anvil-api/src/main/java/io/github/dailystruggle/anvil/LcaRegionReader.java`
+  - `api/anvil-api/src/main/java/io/github/dailystruggle/anvil/LcaRegionWriter.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/LcaRegionStorageProvider.java`
+  - `GoldLeaf/folia-server/minecraft-patches/features/0020-Avoid-blocking-close-on-io_uring-event-loop-in-Conne.patch`
+  - `GoldLeaf/folia-server/minecraft-patches/features/0042-Paper-Layer-1-zero-lambda-Connection-hot-loop-allocs.patch` (`Connection.java` `PacketSendAction`)
+- Foundational OS & Systems Literature:
+  - M. Thompson et al., *"LMAX Disruptor: High Performance Alternative to Bounded Queues for Exchanging Data Between Concurrent Threads,"* 2011 (pre-allocated slot ring buffers).
+  - Linux XFS (`i_rwsem` extent latching) and Btrfs Copy-on-Write extent trees with atomic root swap; D. Lea, `java.util.concurrent.locks.StampedLock` (optimistic reader-writer latching).

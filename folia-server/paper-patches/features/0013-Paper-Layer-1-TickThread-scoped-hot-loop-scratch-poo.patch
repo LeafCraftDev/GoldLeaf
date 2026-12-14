@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:04:19 -0600
+Subject: [PATCH] Paper Layer 1: TickThread-scoped hot-loop scratch pool
+
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+index 51c00631fc8a1806e02d4e9c96d6f71838a5ffca..9338b228e4a84430e6f03eea682a62865b19a41f 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+@@ -126,6 +126,14 @@ public class TickThread extends Thread {
+     }
+ 
+     public final int id; /* We don't override getId as the spec requires that it be unique (with respect to all other threads) */
++    // Paper start - TickThread-scoped hot-loop scratch pool
++    private final io.papermc.paper.threadedregions.spi.TickThreadScratchPool scratchPool =
++        new io.papermc.paper.threadedregions.spi.TickThreadScratchPool();
++
++    public io.papermc.paper.threadedregions.spi.TickThreadScratchPool getScratchPool() {
++        return this.scratchPool;
++    }
++    // Paper end - TickThread-scoped hot-loop scratch pool
+ 
+     private static final AtomicInteger ID_GENERATOR = new AtomicInteger();
+ 
