@@ -26,6 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongConsumer;
@@ -431,15 +432,19 @@ class NativeOffHeapAllocatorAndGcFixesTest {
         NativeOffHeapAllocator.registerReclaimHook(poolReclaimHook);
         final ExecutorService exec = Executors.newFixedThreadPool(16);
         try {
+            final CountDownLatch readyGate = new CountDownLatch(16);
             final CountDownLatch startGate = new CountDownLatch(1);
+            final Phaser holdPhaser = new Phaser(16);
             final List<Callable<Integer>> workers = new ArrayList<>(16);
             for (int t = 0; t < 16; t++) {
                 final int tid = t;
                 workers.add(() -> {
+                    readyGate.countDown();
                     startGate.await();
                     int spills = 0;
                     final List<NativeOffHeapAllocator.NativeBlock> blocks = new ArrayList<>();
                     final List<NativeOffHeapAllocator.ExternalReservation> tokens = new ArrayList<>();
+                    boolean arrivedAtHold = false;
                     try {
                         for (int iter = 0; iter < 40; iter++) {
                             if ((iter + tid) % 3 == 0) {
@@ -476,7 +481,14 @@ class NativeOffHeapAllocatorAndGcFixesTest {
                                 tok.close(); // idempotent double-close must not drift ledger
                             }
                         }
+                        // Hold steady-state reservations across all 16 workers simultaneously so low-core CI runners
+                        // cannot serialize worker lifecycles below the 16 MiB hard cap (16 * 3.5 MiB = 56 MiB > 16 MiB).
+                        arrivedAtHold = true;
+                        holdPhaser.arriveAndAwaitAdvance();
                     } finally {
+                        if (!arrivedAtHold) {
+                            holdPhaser.arriveAndDeregister();
+                        }
                         for (final NativeOffHeapAllocator.NativeBlock b : blocks) {
                             b.freeNow();
                         }
@@ -492,6 +504,7 @@ class NativeOffHeapAllocatorAndGcFixesTest {
             for (final Callable<Integer> w : workers) {
                 futures.add(exec.submit(w));
             }
+            assertTrue(readyGate.await(10L, TimeUnit.SECONDS), "All 16 workers must start before releasing startGate");
             startGate.countDown();
             int totalWorkerSpills = 0;
             for (final Future<Integer> f : futures) {
