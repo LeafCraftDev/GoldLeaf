@@ -1,5 +1,7 @@
 package io.papermc.paper.spi;
 
+import io.papermc.paper.threadedregions.spi.RegionLocalRegistry;
+import io.papermc.paper.threadedregions.spi.RegionTickPhaseSpi;
 import java.nio.file.Path;
 import java.util.ServiceLoader;
 
@@ -33,5 +35,7 @@ public final class PaperBootstrapSpi {
         for (final Provider provider : ServiceLoader.load(Provider.class, PaperBootstrapSpi.class.getClassLoader())) {
             provider.bootstrap(configDir);
         }
+        RegionLocalRegistry.freeze();
+        RegionTickPhaseSpi.freeze();
     }
 }

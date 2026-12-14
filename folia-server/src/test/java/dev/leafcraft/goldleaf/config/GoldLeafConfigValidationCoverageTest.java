@@ -108,14 +108,14 @@ class GoldLeafConfigValidationCoverageTest {
     void validateRejectsInvalidStorageAndThreadingSettings() throws Exception {
         assertInvalid(c -> c.storage.format = null);
         assertInvalid(c -> c.storage.format = "bogus");
-        assertInvalid(c -> c.storage.lcaMode = null);
-        assertInvalid(c -> c.storage.lcaMode = "invalid");
         assertInvalid(c -> c.storage.maxOpenRegions = 0);
         assertInvalid(c -> c.storage.regionFileIdleTimeoutSeconds = -1);
         assertInvalid(c -> c.storage.coldChunkMinInhabitedTicks = -1L);
         assertInvalid(c -> c.storage.coldChunkMinRevisits = -1);
         assertInvalid(c -> c.storage.offheapReadCacheSlots = 2);
         assertInvalid(c -> c.storage.maxOffheapSlabMb = 8);
+        assertInvalid(c -> c.storage.vramChunkTierMaxMb = 32);
+        assertInvalid(c -> c.storage.vramChunkTierMaxMb = -2);
         assertInvalid(c -> c.storage.slabPoolIdleTtlSeconds = -1);
         assertInvalid(c -> c.storage.slabDefragOccupancyThreshold = Double.NaN);
         assertInvalid(c -> c.storage.slabDefragOccupancyThreshold = -0.1);
@@ -132,14 +132,12 @@ class GoldLeafConfigValidationCoverageTest {
 
         final GoldLeafConfig valid = GoldLeafConfig.defaults();
         valid.storage.format = "MCA";
-        valid.storage.lcaMode = "ARCHIVAL";
         valid.storage.offheapReadCacheSlots = 0;
         valid.storage.maxOffheapSlabMb = 0;
         valid.storage.lcaCompactGeneratedOuterRingMode = "always";
         valid.threading.maxAutoThreads = 8;
         valid.validate();
         assertEquals("mca", valid.storage.format);
-        assertEquals("archival", valid.storage.lcaMode);
         assertEquals("always", valid.storage.lcaCompactGeneratedOuterRingMode);
     }
 

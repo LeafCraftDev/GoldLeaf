@@ -816,4 +816,121 @@ int32_t gl_entity_k4_mlp_eval_batch_avx2(
     return GL_OK;
 }
 
+/* =========================================================================
+ * Single-pass MC 26.3 wire fast paths (AVX2, goldleaf-ADR-045 ZCR-05)
+ * ========================================================================= */
+
+void gl_wire_bswap_clamp_flat4_avx2(const uint8_t* src2048, uint8_t* dst2048, int32_t pal_len) {
+    const __m256i v_bswap = _mm256_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    );
+    if (pal_len >= 16) {
+        for (int32_t i = 0; i < 2048; i += 32) {
+            const __m256i v = _mm256_loadu_si256((const __m256i*)(src2048 + i));
+            _mm256_storeu_si256((__m256i*)(dst2048 + i), _mm256_shuffle_epi8(v, v_bswap));
+        }
+        return;
+    }
+    const __m256i v_nmask = _mm256_set1_epi8(0x0F);
+    const __m256i v_pal = _mm256_set1_epi8((char)pal_len);
+    for (int32_t i = 0; i < 2048; i += 32) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)(src2048 + i));
+        __m256i lo = _mm256_and_si256(v, v_nmask);
+        __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), v_nmask);
+        lo = _mm256_and_si256(lo, _mm256_cmpgt_epi8(v_pal, lo));
+        hi = _mm256_and_si256(hi, _mm256_cmpgt_epi8(v_pal, hi));
+        const __m256i merged = _mm256_or_si256(lo, _mm256_slli_epi16(hi, 4));
+        _mm256_storeu_si256((__m256i*)(dst2048 + i), _mm256_shuffle_epi8(merged, v_bswap));
+    }
+}
+
+void gl_wire_bswap_clamp_flat8_avx2(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len) {
+    const __m256i v_bswap = _mm256_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    );
+    if (pal_len >= 256) {
+        for (int32_t i = 0; i < 4096; i += 32) {
+            const __m256i v = _mm256_loadu_si256((const __m256i*)(src4096 + i));
+            _mm256_storeu_si256((__m256i*)(dst4096 + i), _mm256_shuffle_epi8(v, v_bswap));
+        }
+        return;
+    }
+    const __m256i v_max = _mm256_set1_epi8((char)(uint8_t)(pal_len - 1));
+    for (int32_t i = 0; i < 4096; i += 32) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)(src4096 + i));
+        const __m256i valid = _mm256_cmpeq_epi8(_mm256_min_epu8(v, v_max), v);
+        const __m256i clamped = _mm256_and_si256(v, valid);
+        _mm256_storeu_si256((__m256i*)(dst4096 + i), _mm256_shuffle_epi8(clamped, v_bswap));
+    }
+}
+
+void gl_wire_spread_flat1to4_avx2(const uint8_t* src512, uint8_t* dst2048) {
+    const __m256i v_lut = _mm256_setr_epi8(
+        0x00, 0x01, 0x10, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0x01, 0x10, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    );
+    const __m256i v_mask2 = _mm256_set1_epi8(0x03);
+    const __m256i v_bswap = _mm256_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    );
+    /* 8 input bytes (64 1-bit voxels) -> 32 output bytes (4 big-endian u64 words). */
+    for (int32_t i = 0; i < 512; i += 8) {
+        const __m128i in8 = _mm_loadl_epi64((const __m128i*)(src512 + i));
+        /* Spread each input byte b[0..7] into 4 copies inside 256-bit lane order:
+         * low 128b: [b0,b0,b0,b0, b1,b1,b1,b1, b2,b2,b2,b2, b3,b3,b3,b3]
+         * hi  128b: [b4,b4,b4,b4, b5,b5,b5,b5, b6,b6,b6,b6, b7,b7,b7,b7]. */
+        const __m128i lo_rep = _mm_shuffle_epi8(in8, _mm_setr_epi8(
+            0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3
+        ));
+        const __m128i hi_rep = _mm_shuffle_epi8(in8, _mm_setr_epi8(
+            4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7
+        ));
+        const __m256i rep = _mm256_set_m128i(hi_rep, lo_rep);
+        /* Extract 2-bit pairs at offsets {0,2,4,6} inside each 4-byte group. */
+        const __m256i sh0 = _mm256_and_si256(rep, v_mask2);
+        const __m256i sh2 = _mm256_and_si256(_mm256_srli_epi16(rep, 2), v_mask2);
+        const __m256i sh4 = _mm256_and_si256(_mm256_srli_epi16(rep, 4), v_mask2);
+        const __m256i sh6 = _mm256_and_si256(_mm256_srli_epi16(rep, 6), v_mask2);
+        const __m256i m01 = _mm256_blendv_epi8(sh0, sh2, _mm256_set1_epi32(0x0000FF00));
+        const __m256i m23 = _mm256_blendv_epi8(sh4, sh6, _mm256_set1_epi32((int)0xFF000000u));
+        const __m256i pairs = _mm256_blendv_epi8(m01, m23, _mm256_set1_epi32((int)0xFFFF0000u));
+        const __m256i nibs = _mm256_shuffle_epi8(v_lut, pairs);
+        _mm256_storeu_si256((__m256i*)(dst2048 + (i << 2)), _mm256_shuffle_epi8(nibs, v_bswap));
+    }
+}
+
+void gl_wire_spread_flat2to4_avx2(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len) {
+    uint8_t lut16[16];
+    for (int32_t k = 0; k < 16; k++) {
+        const int32_t v0 = k & 3;
+        const int32_t v1 = (k >> 2) & 3;
+        const uint8_t c0 = (uint8_t)(v0 < pal_len ? v0 : 0);
+        const uint8_t c1 = (uint8_t)(v1 < pal_len ? v1 : 0);
+        lut16[k] = (uint8_t)(c0 | (c1 << 4));
+    }
+    const __m128i lut_128 = _mm_loadu_si128((const __m128i*)lut16);
+    const __m256i v_lut = _mm256_broadcastsi128_si256(lut_128);
+    const __m256i v_nmask = _mm256_set1_epi8(0x0F);
+    const __m256i v_bswap = _mm256_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    );
+    /* 16 input bytes (64 2-bit voxels) -> 32 output bytes (4 big-endian u64 words). */
+    for (int32_t i = 0; i < 1024; i += 16) {
+        const __m128i in16 = _mm_loadu_si128((const __m128i*)(src1024 + i));
+        /* Place low 8 bytes in lane 0 [0..7] and high 8 bytes in lane 1 [0..7] so unpacklo_epi8
+         * interleaves (lo_byte, hi_byte) cleanly within each 128-bit lane. */
+        const __m256i v = _mm256_set_m128i(_mm_srli_si128(in16, 8), in16);
+        const __m256i lo_idx = _mm256_and_si256(v, v_nmask);
+        const __m256i hi_idx = _mm256_and_si256(_mm256_srli_epi16(v, 4), v_nmask);
+        const __m256i lo_b = _mm256_shuffle_epi8(v_lut, lo_idx);
+        const __m256i hi_b = _mm256_shuffle_epi8(v_lut, hi_idx);
+        const __m256i interleaved = _mm256_unpacklo_epi8(lo_b, hi_b);
+        _mm256_storeu_si256((__m256i*)(dst2048 + (i << 1)), _mm256_shuffle_epi8(interleaved, v_bswap));
+    }
+}
+
 #endif /* __x86_64__ || _M_X64 */

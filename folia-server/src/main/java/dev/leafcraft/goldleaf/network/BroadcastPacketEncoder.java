@@ -29,6 +29,20 @@ public interface BroadcastPacketEncoder {
         Packet<? super ClientGamePacketListener> packet
     );
 
+    /**
+     * Marks the start of a region-thread entity-tracker tick so implementations can coalesce
+     * outbound Netty flushes per touched viewer channel until {@link #endTrackerTickBatch()}.
+     */
+    default void beginTrackerTickBatch() {
+    }
+
+    /**
+     * Flushes all viewer channels touched since {@link #beginTrackerTickBatch()} on the current
+     * region thread (always invoked from {@code finally}).
+     */
+    default void endTrackerTickBatch() {
+    }
+
     static @Nullable BroadcastPacketEncoder get() {
         return Holder.current;
     }

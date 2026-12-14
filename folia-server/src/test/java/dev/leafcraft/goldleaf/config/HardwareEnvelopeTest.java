@@ -33,4 +33,13 @@ class HardwareEnvelopeTest {
         assertTrue(envelope.describe().contains("logicalCores=8"));
         assertTrue(envelope.describe().contains("maxHeapMiB=16384"));
     }
+
+    @Test
+    void clampsNumaCoresToAvailableProcessorsForPinnedOrCgroupDeployments() {
+        assertEquals(8, HardwareEnvelope.resolveEffectiveCores(64, 8));
+        assertEquals(8, HardwareEnvelope.resolveEffectiveCores(8, 64));
+        assertEquals(8, HardwareEnvelope.resolveEffectiveCores(0, 8));
+        assertEquals(16, HardwareEnvelope.resolveEffectiveCores(16, 0));
+        assertEquals(1, HardwareEnvelope.resolveEffectiveCores(0, 0));
+    }
 }

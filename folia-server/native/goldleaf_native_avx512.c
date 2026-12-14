@@ -1621,4 +1621,109 @@ int32_t gl_entity_tracker_eval_batch_avx512(
     return GL_OK;
 }
 
+/* =========================================================================
+ * Single-pass MC 26.3 wire fast paths (AVX-512F/BW/VL, goldleaf-ADR-045 ZCR-05)
+ * ========================================================================= */
+
+void gl_wire_bswap_clamp_flat4_avx512(const uint8_t* src2048, uint8_t* dst2048, int32_t pal_len) {
+    const __m512i v_bswap = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    ));
+    if (pal_len >= 16) {
+        for (int32_t i = 0; i < 2048; i += 64) {
+            const __m512i v = _mm512_loadu_si512((const void*)(src2048 + i));
+            _mm512_storeu_si512((void*)(dst2048 + i), _mm512_shuffle_epi8(v, v_bswap));
+        }
+        return;
+    }
+    const __m512i v_nmask = _mm512_set1_epi8(0x0F);
+    const __m512i v_pal = _mm512_set1_epi8((char)(uint8_t)pal_len);
+    for (int32_t i = 0; i < 2048; i += 64) {
+        const __m512i v = _mm512_loadu_si512((const void*)(src2048 + i));
+        __m512i lo = _mm512_and_si512(v, v_nmask);
+        __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), v_nmask);
+        lo = _mm512_maskz_mov_epi8(_mm512_cmplt_epu8_mask(lo, v_pal), lo);
+        hi = _mm512_maskz_mov_epi8(_mm512_cmplt_epu8_mask(hi, v_pal), hi);
+        const __m512i merged = _mm512_or_si512(lo, _mm512_slli_epi16(hi, 4));
+        _mm512_storeu_si512((void*)(dst2048 + i), _mm512_shuffle_epi8(merged, v_bswap));
+    }
+}
+
+void gl_wire_bswap_clamp_flat8_avx512(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len) {
+    const __m512i v_bswap = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    ));
+    if (pal_len >= 256) {
+        for (int32_t i = 0; i < 4096; i += 64) {
+            const __m512i v = _mm512_loadu_si512((const void*)(src4096 + i));
+            _mm512_storeu_si512((void*)(dst4096 + i), _mm512_shuffle_epi8(v, v_bswap));
+        }
+        return;
+    }
+    const __m512i v_pal = _mm512_set1_epi8((char)(uint8_t)pal_len);
+    for (int32_t i = 0; i < 4096; i += 64) {
+        const __m512i v = _mm512_loadu_si512((const void*)(src4096 + i));
+        const __m512i clamped = _mm512_maskz_mov_epi8(_mm512_cmplt_epu8_mask(v, v_pal), v);
+        _mm512_storeu_si512((void*)(dst4096 + i), _mm512_shuffle_epi8(clamped, v_bswap));
+    }
+}
+
+void gl_wire_spread_flat1to4_avx512(const uint8_t* src512, uint8_t* dst2048) {
+    const __m512i v_lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        0x00, 0x01, 0x10, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ));
+    const __m512i v_mask2 = _mm512_set1_epi8(0x03);
+    const __m512i v_bswap = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    ));
+    const __m128i shuf_0 = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m128i shuf_1 = _mm_setr_epi8(4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+    const __m128i shuf_2 = _mm_setr_epi8(8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11);
+    const __m128i shuf_3 = _mm_setr_epi8(12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15);
+    const __mmask64 km_b1 = 0x2222222222222222ULL;
+    const __mmask64 km_b2 = 0x4444444444444444ULL;
+    const __mmask64 km_b3 = 0x8888888888888888ULL;
+    /* 16 input bytes (128 1-bit voxels) -> 64 output bytes (8 big-endian u64 words). */
+    for (int32_t i = 0; i < 512; i += 16) {
+        const __m128i in16 = _mm_loadu_si128((const __m128i*)(src512 + i));
+        const __m256i lo256 = _mm256_set_m128i(_mm_shuffle_epi8(in16, shuf_1), _mm_shuffle_epi8(in16, shuf_0));
+        const __m256i hi256 = _mm256_set_m128i(_mm_shuffle_epi8(in16, shuf_3), _mm_shuffle_epi8(in16, shuf_2));
+        const __m512i rep = _mm512_inserti64x4(_mm512_castsi256_si512(lo256), hi256, 1);
+        __m512i pairs = _mm512_and_si512(rep, v_mask2);
+        pairs = _mm512_mask_mov_epi8(pairs, km_b1, _mm512_and_si512(_mm512_srli_epi16(rep, 2), v_mask2));
+        pairs = _mm512_mask_mov_epi8(pairs, km_b2, _mm512_and_si512(_mm512_srli_epi16(rep, 4), v_mask2));
+        pairs = _mm512_mask_mov_epi8(pairs, km_b3, _mm512_and_si512(_mm512_srli_epi16(rep, 6), v_mask2));
+        const __m512i nibs = _mm512_shuffle_epi8(v_lut, pairs);
+        _mm512_storeu_si512((void*)(dst2048 + (i << 2)), _mm512_shuffle_epi8(nibs, v_bswap));
+    }
+}
+
+void gl_wire_spread_flat2to4_avx512(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len) {
+    uint8_t lut16[16];
+    for (int32_t k = 0; k < 16; k++) {
+        const int32_t v0 = k & 3;
+        const int32_t v1 = (k >> 2) & 3;
+        const uint8_t c0 = (uint8_t)(v0 < pal_len ? v0 : 0);
+        const uint8_t c1 = (uint8_t)(v1 < pal_len ? v1 : 0);
+        lut16[k] = (uint8_t)(c0 | (c1 << 4));
+    }
+    const __m512i v_lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)lut16));
+    const __m512i v_nmask = _mm512_set1_epi8(0x0F);
+    const __m512i v_bswap = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8
+    ));
+    /* 32 input bytes (128 2-bit voxels) -> 64 output bytes (8 big-endian u64 words). */
+    for (int32_t i = 0; i < 1024; i += 32) {
+        const __m128i q0 = _mm_loadu_si128((const __m128i*)(src1024 + i));
+        const __m128i q1 = _mm_loadu_si128((const __m128i*)(src1024 + i + 16));
+        const __m256i lo256 = _mm256_set_m128i(_mm_srli_si128(q0, 8), q0);
+        const __m256i hi256 = _mm256_set_m128i(_mm_srli_si128(q1, 8), q1);
+        const __m512i v = _mm512_inserti64x4(_mm512_castsi256_si512(lo256), hi256, 1);
+        const __m512i lo_b = _mm512_shuffle_epi8(v_lut, _mm512_and_si512(v, v_nmask));
+        const __m512i hi_b = _mm512_shuffle_epi8(v_lut, _mm512_and_si512(_mm512_srli_epi16(v, 4), v_nmask));
+        const __m512i interleaved = _mm512_unpacklo_epi8(lo_b, hi_b);
+        _mm512_storeu_si512((void*)(dst2048 + (i << 1)), _mm512_shuffle_epi8(interleaved, v_bswap));
+    }
+}
+
 #endif /* __x86_64__ || _M_X64 */

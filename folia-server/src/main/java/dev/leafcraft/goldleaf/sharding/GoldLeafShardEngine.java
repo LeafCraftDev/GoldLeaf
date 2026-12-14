@@ -4678,6 +4678,7 @@ public final class GoldLeafShardEngine implements
         final long renewedExpiresAt = lease.expiresAtMillis() > now
             ? lease.expiresAtMillis()
             : (now + Math.max(10_000L, this.config.leaseTtlMs));
+        final int maxPlayersPerOffload = Math.max(1, Math.max(co.playerThreshold, effectivePlacement().softPlayerCap));
         if (action == CrowdOffloadCoordinator.HysteresisAction.NONE) {
             if (current != null
                 && !currentOffloads.isEmpty()
@@ -4689,7 +4690,7 @@ public final class GoldLeafShardEngine implements
                     sectionZ,
                     localId,
                     lease.leaseEpoch(),
-                    Math.max(1, co.playerThreshold),
+                    maxPlayersPerOffload,
                     renewedExpiresAt,
                     currentOffloads,
                     current.topologyMode(),
@@ -4732,16 +4733,19 @@ public final class GoldLeafShardEngine implements
                     sc.capacityWeightMilli()
                 ));
             }
+            final int remainingSlots = Math.max(1, co.maxOffloadShardsPerSection - updatedOffloads.size());
+            final int burstNeeded = Math.max(1, (combinedPlayers / Math.max(1, co.playerThreshold)) - updatedOffloads.size());
+            final int pickCount = Math.min(remainingSlots, burstNeeded);
             final List<String> picked = CrowdOffloadCoordinator.selectOffloadCandidates(
                 normalizeLocaleGroup(this.config.localeGroup),
                 candidates,
                 co.samePopPreferred,
-                1
+                pickCount
             );
             if (picked.isEmpty()) {
                 return null;
             }
-            updatedOffloads.add(picked.get(0));
+            updatedOffloads.addAll(picked);
         } else {
             if (updatedOffloads.isEmpty()) {
                 return null;
@@ -4759,7 +4763,7 @@ public final class GoldLeafShardEngine implements
             sectionZ,
             localId,
             lease.leaseEpoch(),
-            Math.max(1, co.playerThreshold),
+            maxPlayersPerOffload,
             expiresAt,
             updatedOffloads,
             topologyMode,

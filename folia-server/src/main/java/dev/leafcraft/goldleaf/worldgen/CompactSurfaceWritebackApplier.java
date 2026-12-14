@@ -1,7 +1,8 @@
 package dev.leafcraft.goldleaf.worldgen;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
-import dev.leafcraft.goldleaf.storage.GoldLeafFlatBlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import io.github.dailystruggle.bytecode.transpile.OpenClBackendEmitter;
 import java.util.Arrays;
 import java.util.List;
@@ -496,19 +497,27 @@ public final class CompactSurfaceWritebackApplier {
             final List<BlockState> installPalette = (mask & tickingBlockCodeMask) == 0
                 ? nonTickingPaletteList
                 : fullPaletteList;
-            final boolean installed;
+            boolean installed = false;
             if (useDirectFlatColdBacking) {
                 final BlockState[] flatPalette = installPalette.toArray(BlockState[]::new);
-                final GoldLeafFlatBlockSectionBacking flatBacking =
-                    GoldLeafFlatBlockSectionBacking.fromPacked4BitLongs(raw4BitLongs, flatPalette, null);
-                installed = section.paper$installBulkColdBacking(
-                    flatBacking,
-                    flatPalette,
-                    (short) nonEmptyCount,
-                    (short) fluidCount,
-                    (short) tickingFluidCount
-                );
-            } else {
+                final GoldLeafOffHeapBlockSectionBacking offHeapBacking =
+                    GoldLeafOffHeapBlockSectionBacking.fromPacked4BitLongsToActiveSlab(
+                        raw4BitLongs,
+                        flatPalette,
+                        null,
+                        GoldLeafActivePinnedArena.global()
+                    );
+                if (offHeapBacking != null) {
+                    installed = section.paper$installBulkColdBacking(
+                        offHeapBacking,
+                        flatPalette,
+                        (short) nonEmptyCount,
+                        (short) fluidCount,
+                        (short) tickingFluidCount
+                    );
+                }
+            }
+            if (!installed) {
                 installed = section.paper$installBulk4BitSection(
                     installPalette,
                     raw4BitLongs,

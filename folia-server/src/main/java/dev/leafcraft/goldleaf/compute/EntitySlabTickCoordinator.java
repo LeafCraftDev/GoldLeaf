@@ -27,8 +27,8 @@ import org.slf4j.LoggerFactory;
  * writes up to 128 local players, and enqueues 1 non-blocking 3-stage async GPU dispatch
  * (spatial hash clear + build + fused {@code K2+K3}).</p>
  *
- * @governedBy goldleaf-ADR-008, goldleaf-ADR-027, goldleaf-ADR-028, goldleaf-ADR-029
- * @trace F-001, S-001, S-002, S-004, S-005
+ * @governedBy goldleaf-ADR-008, goldleaf-ADR-027, goldleaf-ADR-028, goldleaf-ADR-029, goldleaf-ADR-049
+ * @trace F-001, S-001, S-002, S-004, S-005, TICKLESS-06
  */
 @NullMarked
 public final class EntitySlabTickCoordinator {
@@ -85,6 +85,7 @@ public final class EntitySlabTickCoordinator {
         int overflowMaxTickInterval = 8;
         @Nullable List<ServerPlayer> activePlayers;
         final GoldLeafWorkloadArbiter.@Nullable Lease[] bufferLeases = new GoldLeafWorkloadArbiter.Lease[2];
+        final NativeComputeRing.@Nullable AsyncWaveLease[] bufferWaveLeases = new NativeComputeRing.AsyncWaveLease[2];
         // Strictly thread-confined (ThreadLocal) per-tick counters flushed once per tick to static AtomicLongs (DSN-1).
         long tickK2PushChecks;
         long tickK2PushSkips;
@@ -135,9 +136,17 @@ public final class EntitySlabTickCoordinator {
 
         void releaseLease(final int bufIdx) {
             final GoldLeafWorkloadArbiter.Lease lease = this.bufferLeases[bufIdx];
-            if (lease != null) {
-                this.bufferLeases[bufIdx] = null;
-                lease.close();
+            final NativeComputeRing.AsyncWaveLease waveLease = this.bufferWaveLeases[bufIdx];
+            this.bufferLeases[bufIdx] = null;
+            this.bufferWaveLeases[bufIdx] = null;
+            try {
+                if (waveLease != null) {
+                    waveLease.close();
+                }
+            } finally {
+                if (lease != null) {
+                    lease.close();
+                }
             }
         }
 
@@ -286,7 +295,7 @@ public final class EntitySlabTickCoordinator {
         ctx.canUseGpuPush = false;
         if (overflowEnabled || k4Enabled) {
             ctx.tickStartNanos = System.nanoTime();
-            ctx.overflowState = regionizedWorldData.goldleafOverflowGovernor.state();
+            ctx.overflowState = dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.OVERFLOW_GOVERNOR.get(regionizedWorldData).state();
             ctx.overflowDabActive = overflowEnabled
                 && (ctx.overflowState == EntityOverflowGovernor.State.HARD_OVERFLOW
                     || ctx.overflowState == EntityOverflowGovernor.State.EMERGENCY);
@@ -326,13 +335,13 @@ public final class EntitySlabTickCoordinator {
         final int minEntities = policy.entitySlabMinEntities();
         final int maxCap = policy.entitySlabMaxCapacity();
 
-        RegionEntitySlabState slabState = regionizedWorldData.goldleafSlabState;
+        RegionEntitySlabState slabState = dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ENTITY_SLAB_STATE.get(regionizedWorldData);
         if (slabState == null || slabState.isClosed() || slabState.capacity() < maxCap) {
             if (slabState != null) {
                 slabState.detachAll();
             }
             slabState = new RegionEntitySlabState(maxCap);
-            regionizedWorldData.goldleafSlabState = slabState;
+            dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ENTITY_SLAB_STATE.set(regionizedWorldData, slabState);
         }
         if (slabState.needsFullSync()) {
             slabState.syncAllFrom(regionizedWorldData);
@@ -407,12 +416,34 @@ public final class EntitySlabTickCoordinator {
                     System.nanoTime()
                 );
             if (admission.admittedGpu() && admission.lease() != null) {
-                if (slab.submitGpuAsync(buf, nEntities, nPlayers, 0, modeFlags)) {
-                    ctx.releaseLease(buf);
-                    ctx.bufferLeases[buf] = admission.lease();
-                    ctx.activeBuf = buf;
-                    TOTAL_GPU_DISPATCHES.incrementAndGet();
-                    return;
+                NativeComputeRing.AsyncWaveLease waveLease = null;
+                try {
+                    final NativeComputeRing ring = NativeComputeRing.forRegion(regionizedWorldData);
+                    waveLease = ring.pinAsyncWave();
+                } catch (final IllegalStateException ringErr) {
+                    LOGGER.warn(
+                        "[GoldLeaf-EntitySlab S-004] NativeComputeRing async wave pin failed; spilling to CPU",
+                        ringErr
+                    );
+                }
+                if (waveLease != null) {
+                    boolean submitted = false;
+                    try {
+                        submitted = slab.submitGpuAsync(buf, nEntities, nPlayers, 0, modeFlags);
+                    } catch (final Throwable submitErr) {
+                        waveLease.close();
+                        admission.lease().close();
+                        throw submitErr;
+                    }
+                    if (submitted) {
+                        ctx.releaseLease(buf);
+                        ctx.bufferLeases[buf] = admission.lease();
+                        ctx.bufferWaveLeases[buf] = waveLease;
+                        ctx.activeBuf = buf;
+                        TOTAL_GPU_DISPATCHES.incrementAndGet();
+                        return;
+                    }
+                    waveLease.close();
                 }
                 admission.lease().close();
                 if (LOGGED_FIRST_SPILL.compareAndSet(false, true)) {
@@ -668,7 +699,7 @@ public final class EntitySlabTickCoordinator {
         THREAD_CONTEXT.get().tickK3aDespawnSkips++;
     }
 
-    private static float lookupNearestPlayerDist2Internal(final RegionSlabContext ctx, final Entity entity) {
+    static float lookupNearestPlayerDist2Internal(final RegionSlabContext ctx, final Entity entity) {
         final RegionEntitySlabState slabState = ctx.activeSlabState;
         if (!ctx.resultsReady || !ctx.playersValidForDespawn || ctx.activeBuf < 0 || ctx.slab == null
             || slabState == null || entity.goldleafSlabState != slabState) {
@@ -676,6 +707,19 @@ public final class EntitySlabTickCoordinator {
         }
         final int slot = entity.goldleafSlabSlot;
         if (slot < 0 || slot >= ctx.entityCount) {
+            return -1.0f;
+        }
+        // Guard against mid-tick O(1) swap-remove in RegionEntitySlabState and mid-tick teleports (S-001).
+        final net.minecraft.world.phys.AABB box = entity.getBoundingBox();
+        final float curX = (float) ((box.minX + box.maxX) * 0.5D);
+        final float curY = (float) ((box.minY + box.maxY) * 0.5D);
+        final float curZ = (float) ((box.minZ + box.maxZ) * 0.5D);
+        final float snapX = ctx.slab.readInPosX(ctx.activeBuf, slot);
+        final float snapY = ctx.slab.readInPosY(ctx.activeBuf, slot);
+        final float snapZ = ctx.slab.readInPosZ(ctx.activeBuf, slot);
+        if (Math.abs(curX - snapX) > TELEPORT_GUARD_DIST
+            || Math.abs(curY - snapY) > TELEPORT_GUARD_DIST
+            || Math.abs(curZ - snapZ) > TELEPORT_GUARD_DIST) {
             return -1.0f;
         }
         final float d2 = ctx.slab.readOutNearestPlayerDist2(ctx.activeBuf, slot);
@@ -751,7 +795,7 @@ public final class EntitySlabTickCoordinator {
             final double hardEnter = overflowEnabled ? policy.entityOverflowEnterMspt() : Double.POSITIVE_INFINITY;
             final double hardExit = overflowEnabled ? policy.entityOverflowExitMspt() : 0.0D;
             final double emergency = overflowEnabled ? policy.entityOverflowEmergencyMspt() : Double.POSITIVE_INFINITY;
-            regionizedWorldData.goldleafOverflowGovernor.recordTickDurationMs(
+            dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.OVERFLOW_GOVERNOR.get(regionizedWorldData).recordTickDurationMs(
                 tickMs,
                 softEnter,
                 softExit,

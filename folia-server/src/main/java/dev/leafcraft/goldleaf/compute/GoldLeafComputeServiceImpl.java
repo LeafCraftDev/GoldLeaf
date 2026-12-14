@@ -190,7 +190,7 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
 
         final Map<String, Function<String, KernelDescriptor>> builtIns = new HashMap<>();
         builtIns.put(BuiltInKernels.MASS_EXPLOSION_RAYCAST, MassExplosionRaycastKernel::builtInDescriptor);
-        builtIns.put(LcaModeAPackKernel.KERNEL_ID, LcaModeAPackKernel::builtInDescriptor);
+        builtIns.put(LcaSectionPackKernel.KERNEL_ID, LcaSectionPackKernel::builtInDescriptor);
         builtIns.put(GpuAntiXrayCoordinator.KERNEL_ID, GpuAntiXrayCoordinator::builtInDescriptor);
         builtIns.put(GpuPathTypeBakeCoordinator.KERNEL_ID, GpuPathTypeBakeCoordinator::builtInDescriptor);
         builtIns.put(GpuTrackerBroadPhaseCoordinator.KERNEL_ID, GpuTrackerBroadPhaseCoordinator::builtInDescriptor);
@@ -585,7 +585,7 @@ public final class GoldLeafComputeServiceImpl implements ComputeService, AutoClo
             if (BuiltInKernels.MASS_EXPLOSION_RAYCAST.equals(kernelId)) {
                 return GoldLeafWorkloadArbiter.PriorityLane.P0_CRITICAL_BURST;
             }
-            if (LcaModeAPackKernel.KERNEL_ID.equals(kernelId)
+            if (LcaSectionPackKernel.KERNEL_ID.equals(kernelId)
                 || GpuAntiXrayCoordinator.KERNEL_ID.equals(kernelId)
                 || GpuPathTypeBakeCoordinator.KERNEL_ID.equals(kernelId)
                 || GpuTrackerBroadPhaseCoordinator.KERNEL_ID.equals(kernelId)

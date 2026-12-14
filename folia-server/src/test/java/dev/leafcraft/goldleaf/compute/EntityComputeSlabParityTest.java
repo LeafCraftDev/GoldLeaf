@@ -395,6 +395,7 @@ class EntityComputeSlabParityTest {
 
     @Test
     void dynamic32kHashResizingFluctuatingCountsAndMobFilteredK3MatchReferenceAndReleaseOffHeap() throws Exception {
+        dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer.drainQuiescentForTests();
         final long liveBefore = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes();
         final int[] tickSizes = { 10_000, 200, 12_000 };
         final int nPlayers = 50;
@@ -461,7 +462,11 @@ class EntityComputeSlabParityTest {
                 }
             }
         }
-        assertEquals(liveBefore, dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes(),
-            "Closing CPU EntityComputeSlabs must release all NativeOffHeapAllocator blocks (S-002)");
+        final long liveAfter = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.liveAllocatedBytes();
+        assertTrue(
+            liveAfter <= liveBefore,
+            "Closing CPU EntityComputeSlabs must release all NativeOffHeapAllocator blocks (S-002): before="
+                + liveBefore + ", after=" + liveAfter
+        );
     }
 }

@@ -33,6 +33,16 @@ public final class RegionChunkPacer {
     public static final int DEFAULT_BASE_TICKING_PROMOTIONS = 8;
     public static final int DEFAULT_MIN_TICKING_PROMOTIONS = 1;
     public static final double DEFAULT_DRAIN_SAFETY_MULTIPLIER = 1.10D;
+    public static final double DEFAULT_GEN_MSPT_SOFT_THRESHOLD_MS = 30.0D;
+    public static final double DEFAULT_GEN_MSPT_HARD_THRESHOLD_MS = 42.0D;
+    public static final double MIN_GEN_MSPT_SOFT_SCALE = 0.02D;
+
+    /**
+     * Per-region fresh chunk-generation budget computed strictly from the owning region's AIMD
+     * scale and EWMA MSPT ({@code goldleaf-ADR-033}, {@code goldleaf-ADR-012}).
+     */
+    public record RegionGenBudget(int totalBudget, int minPerPlayer) {
+    }
 
     static final double AIMD_CUT_FACTOR = 0.75D;
     static final double AIMD_RECOVERY_FRACTION_PER_WINDOW = 0.20D;
@@ -273,6 +283,83 @@ public final class RegionChunkPacer {
     public boolean isPacingActive() {
         final Config cfg = currentConfig();
         return cfg.enabled() && this.aimdLimiter.publishedValue() < 0.999D;
+    }
+
+    /**
+     * Computes the per-region fresh chunk-generation scale factor in {@code [0.0, 1.0]} strictly
+     * from the owning region's EWMA MSPT ({@code goldleaf-ADR-033}, {@code goldleaf-ADR-012}):
+     * {@code 1.0} below {@code 30.0 ms} (or non-finite), smooth linear ramp down to
+     * {@value #MIN_GEN_MSPT_SOFT_SCALE} across {@code [30.0, 42.0) ms}, and {@code 0.0}
+     * (hard pause on fresh generation while disk loads and visual sends remain unthrottled) at
+     * {@code >= 42.0 ms}.
+     */
+    public static double computeRegionGenMsptScale(final double regionEwmaMsptMs) {
+        if (!Double.isFinite(regionEwmaMsptMs) || regionEwmaMsptMs < DEFAULT_GEN_MSPT_SOFT_THRESHOLD_MS) {
+            return 1.0D;
+        }
+        if (regionEwmaMsptMs >= DEFAULT_GEN_MSPT_HARD_THRESHOLD_MS) {
+            return 0.0D;
+        }
+        final double span = DEFAULT_GEN_MSPT_HARD_THRESHOLD_MS - DEFAULT_GEN_MSPT_SOFT_THRESHOLD_MS;
+        return Math.max(
+            MIN_GEN_MSPT_SOFT_SCALE,
+            Math.min(1.0D, (DEFAULT_GEN_MSPT_HARD_THRESHOLD_MS - regionEwmaMsptMs) / span)
+        );
+    }
+
+    /**
+     * Returns this region's fresh chunk-generation MSPT scale in {@code [0.0, 1.0]}
+     * ({@code 1.0} when pacing is disabled or below {@code 30.0 ms}).
+     */
+    public double regionGenMsptScale() {
+        final Config cfg = currentConfig();
+        if (!cfg.enabled()) {
+            return 1.0D;
+        }
+        return computeRegionGenMsptScale(regionEwmaMsptMs());
+    }
+
+    /**
+     * Returns {@code true} when pacing is enabled and this region's own EWMA MSPT is actively
+     * gating fresh chunk generation ({@code >= 30.0 ms}), independent of any other Folia region.
+     */
+    public boolean isGenMsptGatingActive() {
+        final Config cfg = currentConfig();
+        return cfg.enabled() && computeRegionGenMsptScale(regionEwmaMsptMs()) < 0.999D;
+    }
+
+    /**
+     * Computes the owning region's fresh chunk-generation budget and per-player floor strictly
+     * from that region's {@code aimdScale} and {@code regionEwmaMsptMs}.
+     */
+    public static RegionGenBudget computeRegionGenBudget(
+        final long sumBaseGenCaps,
+        final int activeGenPlayers,
+        final double aimdScale,
+        final double regionEwmaMsptMs
+    ) {
+        if (activeGenPlayers <= 0 || sumBaseGenCaps <= 0L) {
+            return new RegionGenBudget(0, 0);
+        }
+        final double clampedAimd = Double.isFinite(aimdScale)
+            ? Math.max(0.0D, Math.min(1.0D, aimdScale))
+            : 1.0D;
+        final double msptScale = computeRegionGenMsptScale(regionEwmaMsptMs);
+        if (msptScale <= 0.0D) {
+            return new RegionGenBudget(0, 0);
+        }
+        if (msptScale < 1.0D) {
+            final int budget = Math.max(
+                1,
+                (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * clampedAimd * msptScale))
+            );
+            return new RegionGenBudget(budget, 0);
+        }
+        final int budget = Math.max(
+            activeGenPlayers,
+            (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * clampedAimd))
+        );
+        return new RegionGenBudget(budget, 1);
     }
 
     /**

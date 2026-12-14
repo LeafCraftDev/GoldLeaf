@@ -599,16 +599,16 @@ class GoldLeafColdSectionBackingTest {
         for (int i = 0; i < 4096; i++) {
             voxels[i] = (i % 16 == 0) ? stoneId : airId;
         }
-        final GoldLeafModeABlockSectionBacking modeA = GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(
+        final GoldLeafDirectBlockSectionBacking directSec = GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(
             voxels, "minecraft:overworld", Block::stateById, Block::getId
         );
-        assertNotNull(modeA);
-        assertFalse(modeA.isOuterRingReadOnly());
-        modeA.setOuterRingReadOnly(true);
-        assertTrue(modeA.isOuterRingReadOnly());
-        assertFalse(modeA.shouldPromoteOnHotRead());
-        modeA.setOuterRingReadOnly(false);
-        assertFalse(modeA.isOuterRingReadOnly());
+        assertNotNull(directSec);
+        assertFalse(directSec.isOuterRingReadOnly());
+        directSec.setOuterRingReadOnly(true);
+        assertTrue(directSec.isOuterRingReadOnly());
+        assertFalse(directSec.shouldPromoteOnHotRead());
+        directSec.setOuterRingReadOnly(false);
+        assertFalse(directSec.isOuterRingReadOnly());
 
         final GoldLeafBlockSectionBacking legacyCold =
             GoldLeafSectionLifecycleManager.encodeVoxelsToColdBacking(voxels, "minecraft:overworld");
@@ -893,7 +893,7 @@ class GoldLeafColdSectionBackingTest {
     }
 
     @Test
-    void modeABlockSectionBackingDirectReadsCountsWireAndCompactionWorkEndToEnd() {
+    void lcaBlockSectionBackingDirectReadsCountsWireAndCompactionWorkEndToEnd() {
         final BlockState air = Blocks.AIR.defaultBlockState();
         final BlockState stone = Blocks.STONE.defaultBlockState();
         final BlockState dirt = Blocks.DIRT.defaultBlockState();
@@ -923,12 +923,12 @@ class GoldLeafColdSectionBackingTest {
             }
         }
 
-        final GoldLeafModeABlockSectionBacking modeA =
-            GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(voxels, "minecraft:overworld", Block::stateById, Block::getId);
-        assertNotNull(modeA);
-        assertEquals("minecraft:overworld", modeA.worldId());
-        assertTrue(modeA.baseSection().payloadByteLength() < 128,
-            "Layered Mode A section should stay ultra-compact in memory: " + modeA.baseSection().payloadByteLength());
+        final GoldLeafDirectBlockSectionBacking directSec =
+            GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(voxels, "minecraft:overworld", Block::stateById, Block::getId);
+        assertNotNull(directSec);
+        assertEquals("minecraft:overworld", directSec.worldId());
+        assertTrue(directSec.baseSection().payloadByteLength() < 128,
+            "Layered .lca section should stay ultra-compact in memory: " + directSec.baseSection().payloadByteLength());
 
         final Strategy<BlockState> strategy = Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
         final PalettedContainer<BlockState> expected = new PalettedContainer<>(air, strategy, null);
@@ -936,7 +936,7 @@ class GoldLeafColdSectionBackingTest {
             expected.set(i, Block.stateById(voxels[i]));
         }
         final PalettedContainer<BlockState> actual = new PalettedContainer<>(air, strategy, null);
-        actual.paper$attachColdBacking(modeA, air);
+        actual.paper$attachColdBacking(directSec, air);
 
         // 1. Voxel read parity across all 4,096 voxels
         for (int i = 0; i < 4096; i++) {
@@ -963,7 +963,7 @@ class GoldLeafColdSectionBackingTest {
         // 4. Sparse dirty edit + count + wire + off-tick compaction
         expected.set(3, 12, 5, sapling);
         actual.set(3, 12, 5, sapling);
-        assertEquals(1, modeA.dirtyCount());
+        assertEquals(1, directSec.dirtyCount());
         assertEquals(sapling, actual.get(3, 12, 5));
 
         final java.util.Map<BlockState, Integer> expCounts = new java.util.HashMap<>();
@@ -972,7 +972,7 @@ class GoldLeafColdSectionBackingTest {
         actual.count((st, cnt) -> actCounts.merge(st, cnt, Integer::sum));
         assertEquals(expCounts, actCounts);
 
-        final GoldLeafModeABlockSectionBacking.CompactionResult compacted = modeA.compactDirtyOffThread();
+        final GoldLeafDirectBlockSectionBacking.CompactionResult compacted = directSec.compactDirtyOffThread();
         assertNotNull(compacted);
         assertNotNull(compacted.compactedBacking());
         assertEquals(0, compacted.compactedBacking().dirtyCount());
@@ -1091,7 +1091,7 @@ class GoldLeafColdSectionBackingTest {
         final BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
         final BlockState oakPlanks = Blocks.OAK_PLANKS.defaultBlockState();
 
-        // 1. GoldLeafModeABlockSectionBacking: clean copy preserves cold backing + worldId, isolates future edits, pack() non-recursive
+        // 1. GoldLeafDirectBlockSectionBacking: clean copy preserves cold backing + worldId, isolates future edits, pack() non-recursive
         final int[] voxels = new int[4096];
         for (int y = 0; y < 16; y++) {
             for (int z = 0; z < 16; z++) {
@@ -1101,38 +1101,38 @@ class GoldLeafColdSectionBackingTest {
                 }
             }
         }
-        final GoldLeafModeABlockSectionBacking modeA =
-            GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(voxels, "minecraft:overworld", Block::stateById, Block::getId);
-        assertNotNull(modeA);
-        final PalettedContainer<BlockState> modeAContainer = new PalettedContainer<>(air, strategy, null);
-        modeAContainer.paper$attachColdBacking(modeA, modeA.uniformFallback());
+        final GoldLeafDirectBlockSectionBacking directSec =
+            GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(voxels, "minecraft:overworld", Block::stateById, Block::getId);
+        assertNotNull(directSec);
+        final PalettedContainer<BlockState> lcaContainer = new PalettedContainer<>(air, strategy, null);
+        lcaContainer.paper$attachColdBacking(directSec, directSec.uniformFallback());
 
-        final PalettedContainer<BlockState> cleanCopy = modeAContainer.copy();
-        org.junit.jupiter.api.Assertions.assertInstanceOf(GoldLeafModeABlockSectionBacking.class, cleanCopy.paper$getColdBacking());
-        org.junit.jupiter.api.Assertions.assertNotSame(modeA, cleanCopy.paper$getColdBacking());
-        assertEquals("minecraft:overworld", ((GoldLeafModeABlockSectionBacking) cleanCopy.paper$getColdBacking()).worldId());
+        final PalettedContainer<BlockState> cleanCopy = lcaContainer.copy();
+        org.junit.jupiter.api.Assertions.assertInstanceOf(GoldLeafDirectBlockSectionBacking.class, cleanCopy.paper$getColdBacking());
+        org.junit.jupiter.api.Assertions.assertNotSame(directSec, cleanCopy.paper$getColdBacking());
+        assertEquals("minecraft:overworld", ((GoldLeafDirectBlockSectionBacking) cleanCopy.paper$getColdBacking()).worldId());
         assertEquals(0, cleanCopy.paper$getColdBacking().dirtyCount());
 
         // Mutating original after copy() must NOT leak into cleanCopy
-        modeAContainer.set(1, 9, 2, dirt);
-        assertEquals(dirt, modeAContainer.get(1, 9, 2));
+        lcaContainer.set(1, 9, 2, dirt);
+        assertEquals(dirt, lcaContainer.get(1, 9, 2));
         assertEquals(air, cleanCopy.get(1, 9, 2));
         assertEquals(0, cleanCopy.paper$getColdBacking().dirtyCount());
 
         // Dirty copy preserves dirty edits and isolates further edits
-        final PalettedContainer<BlockState> dirtyCopy = modeAContainer.copy();
-        org.junit.jupiter.api.Assertions.assertInstanceOf(GoldLeafModeABlockSectionBacking.class, dirtyCopy.paper$getColdBacking());
+        final PalettedContainer<BlockState> dirtyCopy = lcaContainer.copy();
+        org.junit.jupiter.api.Assertions.assertInstanceOf(GoldLeafDirectBlockSectionBacking.class, dirtyCopy.paper$getColdBacking());
         assertEquals(1, dirtyCopy.paper$getColdBacking().dirtyCount());
         assertEquals(dirt, dirtyCopy.get(1, 9, 2));
-        modeAContainer.set(1, 9, 2, oakPlanks);
-        assertEquals(oakPlanks, modeAContainer.get(1, 9, 2));
+        lcaContainer.set(1, 9, 2, oakPlanks);
+        assertEquals(oakPlanks, lcaContainer.get(1, 9, 2));
         assertEquals(dirt, dirtyCopy.get(1, 9, 2));
 
         // pack() must materialize ephemerally and not infinitely recurse
-        final var packedModeA = dirtyCopy.pack(strategy);
-        assertNotNull(packedModeA);
-        assertTrue(packedModeA.paletteEntries().contains(dirt));
-        assertTrue(packedModeA.paletteEntries().contains(stone));
+        final var packedLca = dirtyCopy.pack(strategy);
+        assertNotNull(packedLca);
+        assertTrue(packedLca.paletteEntries().contains(dirt));
+        assertTrue(packedLca.paletteEntries().contains(stone));
 
         // 2. GoldLeafFlatBlockSectionBacking: clean + dirty snapshot isolation + pack() non-recursive
         final int[] flatWords = new int[256];
@@ -1194,7 +1194,7 @@ class GoldLeafColdSectionBackingTest {
     }
 
     @Test
-    void offHeapModeAAntiXrayWriteMatchesSerializedSizePopulatesPacketInfoAndAvoidsMaterialization() {
+    void offHeapLcaAntiXrayWriteMatchesSerializedSizePopulatesPacketInfoAndAvoidsMaterialization() {
         final BlockState air = Blocks.AIR.defaultBlockState();
         final BlockState stone = Blocks.STONE.defaultBlockState();
         final BlockState dirt = Blocks.DIRT.defaultBlockState();
@@ -1214,7 +1214,7 @@ class GoldLeafColdSectionBackingTest {
         try {
             // Case 1: Clean mixed section (Delta-Roaring or Flat-Bitpack) with Anti-Xray presets
             final int[] mixedVoxels = buildMixedSectionVoxels(air, stone, grass, Blocks.WATER.defaultBlockState(), Blocks.OAK_FENCE.defaultBlockState());
-            final GoldLeafOffHeapModeABlockSectionBacking cleanBacking = activateOffHeapSection(slab, mixedVoxels);
+            final GoldLeafOffHeapBlockSectionBacking cleanBacking = activateOffHeapSection(slab, mixedVoxels);
             final PalettedContainer<BlockState> cleanContainer = new PalettedContainer<>(air, blockStrategy, presets);
             cleanContainer.paper$attachColdBacking(cleanBacking, cleanBacking.uniformFallback());
 
@@ -1238,7 +1238,7 @@ class GoldLeafColdSectionBackingTest {
             for (int i = 0; i < 4096; i++) {
                 flatVoxels[i] = Block.getId(flatPalette[rng.nextInt(flatPalette.length)]);
             }
-            final GoldLeafOffHeapModeABlockSectionBacking flatBacking = activateOffHeapSection(slab, flatVoxels);
+            final GoldLeafOffHeapBlockSectionBacking flatBacking = activateOffHeapSection(slab, flatVoxels);
             final PalettedContainer<BlockState> flatContainer = new PalettedContainer<>(air, blockStrategy, presets);
             flatContainer.paper$attachColdBacking(flatBacking, flatBacking.uniformFallback());
             verifyAntiXrayRoundTrip(flatContainer, mockChunk, 2, presets, flatVoxels, true);
@@ -1247,7 +1247,7 @@ class GoldLeafColdSectionBackingTest {
             final int[] nearlyAllStone = new int[4096];
             java.util.Arrays.fill(nearlyAllStone, Block.getId(stone));
             nearlyAllStone[0] = Block.getId(dirt);
-            final GoldLeafOffHeapModeABlockSectionBacking uniformStoneBacking = activateOffHeapSection(slab, nearlyAllStone);
+            final GoldLeafOffHeapBlockSectionBacking uniformStoneBacking = activateOffHeapSection(slab, nearlyAllStone);
             final PalettedContainer<BlockState> stoneContainer = new PalettedContainer<>(air, blockStrategy, presets);
             stoneContainer.paper$attachColdBacking(uniformStoneBacking, uniformStoneBacking.uniformFallback());
             stoneContainer.set(0, 0, 0, stone);
@@ -1259,7 +1259,7 @@ class GoldLeafColdSectionBackingTest {
             final int[] nearlyAllAir = new int[4096];
             java.util.Arrays.fill(nearlyAllAir, Block.getId(air));
             nearlyAllAir[0] = Block.getId(stone);
-            final GoldLeafOffHeapModeABlockSectionBacking uniformAirBacking = activateOffHeapSection(slab, nearlyAllAir);
+            final GoldLeafOffHeapBlockSectionBacking uniformAirBacking = activateOffHeapSection(slab, nearlyAllAir);
             final PalettedContainer<BlockState> airContainer = new PalettedContainer<>(air, blockStrategy, presets);
             airContainer.paper$attachColdBacking(uniformAirBacking, uniformAirBacking.uniformFallback());
             airContainer.set(0, 0, 0, air);
@@ -1297,7 +1297,7 @@ class GoldLeafColdSectionBackingTest {
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, slabBytes * 8L, 2, slabBytes * 8L);
         try {
             final GoldLeafActivePinnedArena.ActiveSlab slab1 = arena.checkoutWriterSlab(-1, 8192);
-            final GoldLeafOffHeapModeABlockSectionBacking backing1 = activateOffHeapSection(slab1, voxels);
+            final GoldLeafOffHeapBlockSectionBacking backing1 = activateOffHeapSection(slab1, voxels);
             final PalettedContainer<BlockState> c1 = new PalettedContainer<>(air, blockStrategy, null);
             c1.paper$attachColdBacking(backing1, backing1.uniformFallback());
             slab1.retire();
@@ -1319,13 +1319,13 @@ class GoldLeafColdSectionBackingTest {
 
             // Fill 3 distinct slabs and release them to verify FIFO pool cap (max 2 pooled, 1 evicted)
             final GoldLeafActivePinnedArena.ActiveSlab sA = arena.checkoutWriterSlab(-1, 8192);
-            final GoldLeafOffHeapModeABlockSectionBacking bA = activateOffHeapSection(sA, voxels);
+            final GoldLeafOffHeapBlockSectionBacking bA = activateOffHeapSection(sA, voxels);
             sA.retire();
             final GoldLeafActivePinnedArena.ActiveSlab sB = arena.checkoutWriterSlab(-1, 8192);
-            final GoldLeafOffHeapModeABlockSectionBacking bB = activateOffHeapSection(sB, voxels);
+            final GoldLeafOffHeapBlockSectionBacking bB = activateOffHeapSection(sB, voxels);
             sB.retire();
             final GoldLeafActivePinnedArena.ActiveSlab sC = arena.checkoutWriterSlab(-1, 8192);
-            final GoldLeafOffHeapModeABlockSectionBacking bC = activateOffHeapSection(sC, voxels);
+            final GoldLeafOffHeapBlockSectionBacking bC = activateOffHeapSection(sC, voxels);
             sC.retire();
 
             bA.releaseSnapshotLease();
@@ -1341,12 +1341,12 @@ class GoldLeafColdSectionBackingTest {
         }
     }
 
-    private static GoldLeafOffHeapModeABlockSectionBacking activateOffHeapSection(
+    private static GoldLeafOffHeapBlockSectionBacking activateOffHeapSection(
         final GoldLeafActivePinnedArena.ActiveSlab slab,
         final int[] voxels
     ) {
-        final io.github.dailystruggle.anvil.LcaModeABlockSection encoded =
-            io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final io.github.dailystruggle.anvil.LcaBlockSection encoded =
+            io.github.dailystruggle.anvil.LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         final int payLen = encoded.payloadByteLength();
         final byte[] wireFrame = encoded.toWireSectionFrameBytes();
@@ -1360,9 +1360,9 @@ class GoldLeafColdSectionBackingTest {
         if (payLen > 0) {
             slab.buffer().put(off, wireFrame, payOff, payLen);
         }
-        final GoldLeafOffHeapModeABlockSectionBacking backing =
-            (encoded.blockMode() & 3) == GoldLeafOffHeapModeABlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
-                ? GoldLeafOffHeapModeABlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking backing =
+            (encoded.blockMode() & 3) == GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                ? GoldLeafOffHeapBlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
                     slab,
                     slab.buffer(),
                     off,
@@ -1372,7 +1372,7 @@ class GoldLeafColdSectionBackingTest {
                     palIds,
                     "minecraft:overworld"
                 )
-                : GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                : GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                     slab,
                     slab.buffer(),
                     off,
@@ -1396,7 +1396,7 @@ class GoldLeafColdSectionBackingTest {
         final int[] expectedVoxelIds,
         final boolean expectAntiXrayWritten
     ) {
-        final long materializedBefore = GoldLeafOffHeapModeABlockSectionBacking.totalMaterializedCopiesForTest();
+        final long materializedBefore = GoldLeafOffHeapBlockSectionBacking.totalMaterializedCopiesForTest();
         final int expectedSize = container.getSerializedSize();
         final byte[] raw = new byte[expectedSize];
         final io.papermc.paper.antixray.ChunkPacketInfo<BlockState> info =
@@ -1409,7 +1409,7 @@ class GoldLeafColdSectionBackingTest {
         assertEquals(expectedSize, buf.writerIndex(), "Anti-Xray write length must exactly match getSerializedSize()");
         assertEquals(
             materializedBefore,
-            GoldLeafOffHeapModeABlockSectionBacking.totalMaterializedCopiesForTest(),
+            GoldLeafOffHeapBlockSectionBacking.totalMaterializedCopiesForTest(),
             "Anti-Xray cold write must not trigger ephemeral PalettedContainer materialization"
         );
         assertEquals(expectAntiXrayWritten, info.isWritten(sectionIdx));

@@ -1148,4 +1148,92 @@ int32_t gl_entity_tracker_eval_batch_neon(
     return GL_OK;
 }
 
+/* =========================================================================
+ * Single-pass MC 26.3 wire fast paths (ARM64 NEON, goldleaf-ADR-045 ZCR-05)
+ * ========================================================================= */
+
+void gl_wire_bswap_clamp_flat4_neon(const uint8_t* src2048, uint8_t* dst2048, int32_t pal_len) {
+    if (pal_len >= 16) {
+        for (int32_t i = 0; i < 2048; i += 16) {
+            const uint8x16_t v = vld1q_u8(src2048 + i);
+            vst1q_u8(dst2048 + i, vrev64q_u8(v));
+        }
+        return;
+    }
+    const uint8x16_t v_nmask = vdupq_n_u8(0x0Fu);
+    const uint8x16_t v_pal = vdupq_n_u8((uint8_t)pal_len);
+    for (int32_t i = 0; i < 2048; i += 16) {
+        const uint8x16_t v = vld1q_u8(src2048 + i);
+        uint8x16_t lo = vandq_u8(v, v_nmask);
+        uint8x16_t hi = vshrq_n_u8(v, 4);
+        lo = vandq_u8(lo, vcltq_u8(lo, v_pal));
+        hi = vandq_u8(hi, vcltq_u8(hi, v_pal));
+        const uint8x16_t merged = vorrq_u8(lo, vshlq_n_u8(hi, 4));
+        vst1q_u8(dst2048 + i, vrev64q_u8(merged));
+    }
+}
+
+void gl_wire_bswap_clamp_flat8_neon(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len) {
+    if (pal_len >= 256) {
+        for (int32_t i = 0; i < 4096; i += 16) {
+            const uint8x16_t v = vld1q_u8(src4096 + i);
+            vst1q_u8(dst4096 + i, vrev64q_u8(v));
+        }
+        return;
+    }
+    const uint8x16_t v_pal = vdupq_n_u8((uint8_t)pal_len);
+    for (int32_t i = 0; i < 4096; i += 16) {
+        const uint8x16_t v = vld1q_u8(src4096 + i);
+        const uint8x16_t clamped = vandq_u8(v, vcltq_u8(v, v_pal));
+        vst1q_u8(dst4096 + i, vrev64q_u8(clamped));
+    }
+}
+
+void gl_wire_spread_flat1to4_neon(const uint8_t* src512, uint8_t* dst2048) {
+    static const uint8_t kLut[16] = {
+        0x00u, 0x01u, 0x10u, 0x11u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+    };
+    const uint8x16_t v_lut = vld1q_u8(kLut);
+    const uint8x16_t v_mask2 = vdupq_n_u8(0x03u);
+    /* 4 input bytes (32 1-bit voxels) -> 16 output bytes (2 big-endian u64 words). */
+    for (int32_t i = 0; i < 512; i += 4) {
+        const uint8_t b0 = src512[i + 0];
+        const uint8_t b1 = src512[i + 1];
+        const uint8_t b2 = src512[i + 2];
+        const uint8_t b3 = src512[i + 3];
+        const uint8_t raw[16] = {
+            (uint8_t)(b0 & 3u), (uint8_t)((b0 >> 2) & 3u), (uint8_t)((b0 >> 4) & 3u), (uint8_t)((b0 >> 6) & 3u),
+            (uint8_t)(b1 & 3u), (uint8_t)((b1 >> 2) & 3u), (uint8_t)((b1 >> 4) & 3u), (uint8_t)((b1 >> 6) & 3u),
+            (uint8_t)(b2 & 3u), (uint8_t)((b2 >> 2) & 3u), (uint8_t)((b2 >> 4) & 3u), (uint8_t)((b2 >> 6) & 3u),
+            (uint8_t)(b3 & 3u), (uint8_t)((b3 >> 2) & 3u), (uint8_t)((b3 >> 4) & 3u), (uint8_t)((b3 >> 6) & 3u)
+        };
+        const uint8x16_t pairs = vandq_u8(vld1q_u8(raw), v_mask2);
+        const uint8x16_t nibs = vqtbl1q_u8(v_lut, pairs);
+        vst1q_u8(dst2048 + (i << 2), vrev64q_u8(nibs));
+    }
+}
+
+void gl_wire_spread_flat2to4_neon(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len) {
+    uint8_t lut16[16];
+    for (int32_t k = 0; k < 16; k++) {
+        const int32_t v0 = k & 3;
+        const int32_t v1 = (k >> 2) & 3;
+        const uint8_t c0 = (uint8_t)(v0 < pal_len ? v0 : 0);
+        const uint8_t c1 = (uint8_t)(v1 < pal_len ? v1 : 0);
+        lut16[k] = (uint8_t)(c0 | (c1 << 4));
+    }
+    const uint8x16_t v_lut = vld1q_u8(lut16);
+    const uint8x16_t v_nmask = vdupq_n_u8(0x0Fu);
+    /* 16 input bytes (64 2-bit voxels) -> 32 output bytes (4 big-endian u64 words). */
+    for (int32_t i = 0; i < 1024; i += 16) {
+        const uint8x16_t v = vld1q_u8(src1024 + i);
+        const uint8x16_t lo_b = vqtbl1q_u8(v_lut, vandq_u8(v, v_nmask));
+        const uint8x16_t hi_b = vqtbl1q_u8(v_lut, vshrq_n_u8(v, 4));
+        const uint8x16_t out0 = vrev64q_u8(vzip1q_u8(lo_b, hi_b));
+        const uint8x16_t out1 = vrev64q_u8(vzip2q_u8(lo_b, hi_b));
+        vst1q_u8(dst2048 + (i << 1), out0);
+        vst1q_u8(dst2048 + (i << 1) + 16, out1);
+    }
+}
+
 #endif /* __aarch64__ || _M_ARM64 */

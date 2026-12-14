@@ -4,11 +4,11 @@ import com.sun.management.ThreadMXBean;
 import dev.leafcraft.goldleaf.compute.DisjointMassExplosionCoordinator;
 import dev.leafcraft.goldleaf.compute.GoldLeafComputeServiceImpl;
 import dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter;
-import dev.leafcraft.goldleaf.compute.LcaModeAPackKernel;
+import dev.leafcraft.goldleaf.compute.LcaSectionPackKernel;
 import dev.leafcraft.goldleaf.compute.MassExplosionRaycastKernel;
 import dev.leafcraft.goldleaf.network.LcaAntiXrayFastPath;
-import dev.leafcraft.goldleaf.storage.AutosaveLcaModeAPackCoordinator;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import dev.leafcraft.goldleaf.storage.AutosaveLcaPackCoordinator;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaNativeCodecSpi;
 import io.papermc.paper.compute.ComputeService;
 import java.util.Set;
@@ -126,11 +126,11 @@ class NativeAccelSteadyStateBenchmarkTest {
                 simpleRaw[li] |= ((long) ord) << bi;
             }
             final int[] unpackOut = new int[4096];
-            final LcaModeABlockSection flatSec = LcaModeABlockSection.encodeFromRuntimeVoxels(flatVoxels);
+            final LcaBlockSection flatSec = LcaBlockSection.encodeFromRuntimeVoxels(flatVoxels);
 
             benchLcaSpiKernel(report, threadBean, tid, ".lca FLAT_BITPACK encode (5-bit)",
                 () -> {
-                    final byte[] enc = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(
+                    final byte[] enc = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(
                         paletteIds, storageBits, simpleRaw);
                     BLACKHOLE ^= enc.length;
                 }, 15_000, 40_000);
@@ -153,7 +153,7 @@ class NativeAccelSteadyStateBenchmarkTest {
             for (int i = 0; i < 60; i++) {
                 terrainVoxels[700 + i * 53 % 3300] = 3; // coal/iron
             }
-            final LcaModeABlockSection deltaSec = LcaModeABlockSection.encodeFromRuntimeVoxels(terrainVoxels);
+            final LcaBlockSection deltaSec = LcaBlockSection.encodeFromRuntimeVoxels(terrainVoxels);
             benchLcaSpiKernel(report, threadBean, tid, ".lca DELTA_ROARING+H3 unpack",
                 () -> {
                     deltaSec.materializeOrdinals(unpackOut);
@@ -307,13 +307,13 @@ class NativeAccelSteadyStateBenchmarkTest {
                 }
                 // 9: Autosave LCA Mode A Packing (CPU vs OpenCL GPU on 16, 32, 64 sections)
                 try (ComputeService.ComputeKernelHandle packHandle = compute.openBuiltInKernel(
-                    "bench:autosave_lca_pack", LcaModeAPackKernel.KERNEL_ID
+                    "bench:autosave_lca_pack", LcaSectionPackKernel.KERNEL_ID
                 )) {
                     for (final int batchSize : new int[] { 16, 32, 64 }) {
-                        final List<LcaModeAPackKernel.SectionInput> secBatch = new ArrayList<>(batchSize);
-                        final int[][] runtimeGrids = new int[batchSize][LcaModeAPackKernel.SECTION_VOXELS];
+                        final List<LcaSectionPackKernel.SectionInput> secBatch = new ArrayList<>(batchSize);
+                        final int[][] runtimeGrids = new int[batchSize][LcaSectionPackKernel.SECTION_VOXELS];
                         for (int s = 0; s < batchSize; s++) {
-                            final byte[] ords = new byte[LcaModeAPackKernel.SECTION_VOXELS];
+                            final byte[] ords = new byte[LcaSectionPackKernel.SECTION_VOXELS];
                             final int[] pal = new int[] { 10, 11, 12, 13, 14, 15, 16, 17 };
                             for (int y = 0; y < 16; y++) {
                                 for (int z = 0; z < 16; z++) {
@@ -340,11 +340,11 @@ class NativeAccelSteadyStateBenchmarkTest {
                                     }
                                 }
                             }
-                            secBatch.add(new LcaModeAPackKernel.SectionInput(ords, pal));
+                            secBatch.add(new LcaSectionPackKernel.SectionInput(ords, pal));
                         }
                         for (int i = 0; i < 10; i++) {
                             for (int s = 0; s < batchSize; s++) {
-                                final LcaModeABlockSection m = LcaModeABlockSection.encodeFromRuntimeVoxels(runtimeGrids[s]);
+                                final LcaBlockSection m = LcaBlockSection.encodeFromRuntimeVoxels(runtimeGrids[s]);
                                 if (m != null) BLACKHOLE ^= m.payloadByteLength();
                             }
                         }
@@ -352,7 +352,7 @@ class NativeAccelSteadyStateBenchmarkTest {
                         final long c0 = System.nanoTime();
                         for (int i = 0; i < iters; i++) {
                             for (int s = 0; s < batchSize; s++) {
-                                final LcaModeABlockSection m = LcaModeABlockSection.encodeFromRuntimeVoxels(runtimeGrids[s]);
+                                final LcaBlockSection m = LcaBlockSection.encodeFromRuntimeVoxels(runtimeGrids[s]);
                                 if (m != null) BLACKHOLE ^= m.payloadByteLength();
                             }
                         }
@@ -362,13 +362,13 @@ class NativeAccelSteadyStateBenchmarkTest {
                         boolean ranGpu = false;
                         if (gpuAvail) {
                             for (int i = 0; i < 10; i++) {
-                                final var r = AutosaveLcaModeAPackCoordinator.packBatch(
+                                final var r = AutosaveLcaPackCoordinator.packBatch(
                                     secBatch, arbiter, compute, packHandle, System.nanoTime());
                                 ranGpu = r.usedGpu();
                             }
                             final long g0 = System.nanoTime();
                             for (int i = 0; i < iters; i++) {
-                                final var r = AutosaveLcaModeAPackCoordinator.packBatch(
+                                final var r = AutosaveLcaPackCoordinator.packBatch(
                                     secBatch, arbiter, compute, packHandle, System.nanoTime());
                                 BLACKHOLE ^= r.gpuPackedCount();
                             }

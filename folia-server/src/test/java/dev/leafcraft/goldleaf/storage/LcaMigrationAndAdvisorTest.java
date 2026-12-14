@@ -57,7 +57,7 @@ class LcaMigrationAndAdvisorTest {
 
         // 1. --dry-run must report counts without creating output or mutating source
         final LcaMigrationCli.Report dryRun = LcaMigrationCli.run(new LcaMigrationCli.Options(
-            LcaMigrationCli.Format.MCA, LcaMigrationCli.Format.LCA, srcWorld, null, true, false, true
+            LcaMigrationCli.Format.MCA, LcaMigrationCli.Format.LCA, srcWorld, null, true, false
         ));
         assertEquals(0, dryRun.exitCode());
         assertEquals(1, dryRun.regionsScanned());
@@ -68,7 +68,7 @@ class LcaMigrationAndAdvisorTest {
 
         // 2. .mca -> .lca with --verify
         final LcaMigrationCli.Report toLca = LcaMigrationCli.run(new LcaMigrationCli.Options(
-            LcaMigrationCli.Format.MCA, LcaMigrationCli.Format.LCA, srcWorld, lcaWorld, false, true, true
+            LcaMigrationCli.Format.MCA, LcaMigrationCli.Format.LCA, srcWorld, lcaWorld, false, true
         ));
         assertEquals(0, toLca.exitCode(), () -> "Errors: " + toLca.errors());
         assertEquals(2, toLca.chunksConverted());
@@ -79,7 +79,7 @@ class LcaMigrationAndAdvisorTest {
 
         // 3. .lca -> .mca reverse migration with --verify
         final LcaMigrationCli.Report backToMca = LcaMigrationCli.run(new LcaMigrationCli.Options(
-            LcaMigrationCli.Format.LCA, LcaMigrationCli.Format.MCA, lcaWorld, restoredMcaWorld, false, true, true
+            LcaMigrationCli.Format.LCA, LcaMigrationCli.Format.MCA, lcaWorld, restoredMcaWorld, false, true
         ));
         assertEquals(0, backToMca.exitCode(), () -> "Errors: " + backToMca.errors());
         assertEquals(2, backToMca.chunksConverted());
@@ -101,8 +101,7 @@ class LcaMigrationAndAdvisorTest {
             corruptWorld,
             tempDir.resolve("out"),
             true,
-            false,
-            true
+            false
         ));
         assertEquals(1, report.exitCode());
         assertTrue(report.corruptChunks() >= 1);
@@ -126,7 +125,7 @@ class LcaMigrationAndAdvisorTest {
         assertTrue(advisories.stream().anyMatch(a -> "LCA_BACKUP_REMINDER".equals(a.code())));
 
         final String summary = GoldLeafStartupSummary.formatWithAdvisories(
-            new GoldLeafStartupSummary.SummaryInput(hw, 12, 4, "lca", true, 5, 0, 0),
+            new GoldLeafStartupSummary.SummaryInput(hw, 12, 4, "lca", 5, 0, 0),
             advisories
         );
         assertTrue(summary.contains("Advisories (ADR-014):"));
@@ -207,8 +206,6 @@ class LcaMigrationAndAdvisorTest {
         assertEquals(-1.0D, chunkLoadingBasic.playerMaxChunkGenerateRate, 1e-9D);
         final GoldLeafConfig defaults = new GoldLeafConfig();
         assertEquals("lca", defaults.storage.format);
-        assertEquals("mode-a", defaults.storage.lcaMode);
-        assertFalse(defaults.storage.lcaModeBLcd2);
         assertFalse(defaults.storage.autoMigrateMca);
         assertTrue(defaults.storage.backupMigratedMca);
     }

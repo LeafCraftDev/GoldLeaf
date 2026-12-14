@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.diagnostics;
 
+import dev.leafcraft.goldleaf.diagnostics.PluginPreflightDiscoveryHook.ArchiveVerdict;
 import dev.leafcraft.goldleaf.diagnostics.PluginPreflightDiscoveryHook.FindingSeverity;
 import dev.leafcraft.goldleaf.diagnostics.PluginPreflightDiscoveryHook.PreflightFinding;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner;
@@ -7,15 +8,25 @@ import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.CausalFinding
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.CausalGraphReport;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.ConfidenceTier;
 import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.FindingKind;
+import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport;
+import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport.CompatDiagnostic;
+import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport.CompatTier;
+import io.github.dailystruggle.bytecode.CompatStaticAnalyzer;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
@@ -51,6 +62,9 @@ public final class BytecodeFoliaPreflightProvider implements PluginPreflightDisc
 
     private static final int MAX_CLASS_BYTES = 2 * 1024 * 1024;
     private static final int MAX_CAUSAL_FINDINGS_PER_JAR = 32;
+    private static final int MAX_REPORT_CACHE_ENTRIES = 512;
+    private static final ConcurrentHashMap<String, CompatStaticAnalysisReport> REPORT_CACHE_BY_SHA256 =
+        new ConcurrentHashMap<>();
     private static final BytecodeFoliaPreflightProvider INSTANCE = new BytecodeFoliaPreflightProvider();
 
     public static BytecodeFoliaPreflightProvider instance() {
@@ -105,19 +119,29 @@ public final class BytecodeFoliaPreflightProvider implements PluginPreflightDisc
             }
         }
 
+        final CompatStaticAnalysisReport compatReport = classifyArchive(archivePath);
+        final CompatTier compatTier = compatReport.compatTier();
+
         if (hasPluginDescriptor && !declaredFoliaSupported) {
+            final FindingSeverity severity = compatTier == CompatTier.COMPAT_AUTO_BRIDGED
+                ? FindingSeverity.INFO
+                : FindingSeverity.WARNING;
             findings.add(new PreflightFinding(
                 archivePath,
                 CODE_FOLIA_UNDECLARED,
-                FindingSeverity.WARNING,
+                severity,
                 "Plugin descriptor does not declare 'folia-supported: true'"
             ));
         }
         if (foundBukkitScheduler) {
+            final FindingSeverity severity = (compatTier == CompatTier.NATIVE_FOLIA
+                || compatTier == CompatTier.COMPAT_AUTO_BRIDGED)
+                ? FindingSeverity.INFO
+                : FindingSeverity.WARNING;
             findings.add(new PreflightFinding(
                 archivePath,
                 CODE_BUKKIT_SCHEDULER_CALL,
-                FindingSeverity.WARNING,
+                severity,
                 "References legacy BukkitScheduler in " + schedulerCaller + " (incompatible with Folia region threading)"
             ));
         }
@@ -131,7 +155,116 @@ public final class BytecodeFoliaPreflightProvider implements PluginPreflightDisc
         }
 
         appendBytecodeApiFindings(archivePath, findings);
+        appendCompatDeviationFindings(archivePath, compatReport, findings);
         return findings;
+    }
+
+    /**
+     * Classifies an archive into GoldLeaf ADR-044's deterministic 5-tier model, {@code DEVIATION_*}
+     * codes, and additive {@code clusterCompatibility} without classloading ({@code COMPAT-08},
+     * {@code COMPAT-09}, {@code COMPAT-10}).
+     *
+     * <p>Results are content-addressed in a bounded in-memory cache keyed by the archive's SHA-256
+     * digest so preflight, JSON/Markdown serialization, and intake share a single ZIP scan per
+     * unchanged archive while invalidating reliably on same-timestamp overwrites. Unreadable or
+     * corrupt archives fail closed ({@code S-004}) without polluting the cache.</p>
+     */
+    public static CompatStaticAnalysisReport classifyArchive(final Path archivePath) {
+        Objects.requireNonNull(archivePath, "archivePath");
+        final String sha256;
+        try {
+            sha256 = computeSha256Hex(archivePath);
+        } catch (final IOException | RuntimeException ex) {
+            LOGGER.warn("Failed computing SHA-256 for plugin archive {} (failing closed per S-004)", archivePath, ex);
+            return CompatStaticAnalyzer.analyzeJar(archivePath);
+        }
+        final CompatStaticAnalysisReport cached = REPORT_CACHE_BY_SHA256.get(sha256);
+        if (cached != null) {
+            return cached;
+        }
+        final CompatStaticAnalysisReport computed = CompatStaticAnalyzer.analyzeJar(archivePath);
+        if (!computed.corruptArchive()) {
+            if (REPORT_CACHE_BY_SHA256.size() >= MAX_REPORT_CACHE_ENTRIES) {
+                REPORT_CACHE_BY_SHA256.clear();
+            }
+            REPORT_CACHE_BY_SHA256.put(sha256, computed);
+        }
+        return computed;
+    }
+
+    private static String computeSha256Hex(final Path archivePath) throws IOException {
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (final NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
+        try (InputStream in = Files.newInputStream(archivePath)) {
+            final byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                digest.update(buf, 0, n);
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /**
+     * Maps a 5-tier {@link CompatTier} onto the existing backward-compatible {@link ArchiveVerdict}
+     * ({@code goldleaf-ADR-044} §10.3).
+     */
+    public static ArchiveVerdict toArchiveVerdict(final CompatTier tier) {
+        return switch (tier) {
+            case NATIVE_FOLIA, COMPAT_AUTO_BRIDGED -> ArchiveVerdict.SAFE;
+            case COMPAT_INTAKE_REWRITTEN, COMPAT_ESCALATED_WARN -> ArchiveVerdict.WARN;
+            case COMPAT_REJECTED_UNSAFE -> ArchiveVerdict.HAZARD;
+        };
+    }
+
+    private static void appendCompatDeviationFindings(
+        final Path archivePath,
+        final CompatStaticAnalysisReport compatReport,
+        final List<PreflightFinding> findings
+    ) {
+        final Set<String> seen = new LinkedHashSet<>();
+        boolean hasCritical = false;
+        boolean hasWarnOrHigher = false;
+        for (final CompatDiagnostic diag : compatReport.diagnostics()) {
+            final String key = diag.code() + "|" + diag.className() + "#" + diag.memberName();
+            if (!seen.add(key)) {
+                continue;
+            }
+            final FindingSeverity severity = switch (diag.severity()) {
+                case "CRITICAL" -> FindingSeverity.CRITICAL;
+                case "WARNING" -> FindingSeverity.WARNING;
+                default -> FindingSeverity.INFO;
+            };
+            if (severity == FindingSeverity.CRITICAL) {
+                hasCritical = true;
+                hasWarnOrHigher = true;
+            } else if (severity == FindingSeverity.WARNING) {
+                hasWarnOrHigher = true;
+            }
+            findings.add(new PreflightFinding(archivePath, diag.code(), severity, diag.message()));
+        }
+        final CompatTier tier = compatReport.compatTier();
+        if (tier == CompatTier.COMPAT_REJECTED_UNSAFE && !hasCritical) {
+            findings.add(new PreflightFinding(
+                archivePath,
+                "COMPAT_REJECTED_UNSAFE",
+                FindingSeverity.CRITICAL,
+                "Archive classified COMPAT_REJECTED_UNSAFE (rejected fail-closed per COMPAT-08)"
+            ));
+        } else if ((tier == CompatTier.COMPAT_INTAKE_REWRITTEN || tier == CompatTier.COMPAT_ESCALATED_WARN)
+            && !hasWarnOrHigher
+            && findings.stream().noneMatch(f -> f.severity() != FindingSeverity.INFO)) {
+            findings.add(new PreflightFinding(
+                archivePath,
+                tier.name(),
+                FindingSeverity.WARNING,
+                "Archive classified " + tier.name() + " by GoldLeaf compatibility analyzer"
+            ));
+        }
     }
 
     private static void appendBytecodeApiFindings(

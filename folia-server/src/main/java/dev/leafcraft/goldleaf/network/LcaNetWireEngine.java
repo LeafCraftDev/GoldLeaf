@@ -1,11 +1,11 @@
 package dev.leafcraft.goldleaf.network;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
-import dev.leafcraft.goldleaf.storage.GoldLeafModeABlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafDirectBlockSectionBacking;
 import dev.leafcraft.goldleaf.storage.LcaChunkResidencyCache;
 import dev.leafcraft.goldleaf.storage.LcaDirectSectionSerializer;
 import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import io.github.dailystruggle.anvil.stream.LcaOrderlessDictWireTable;
@@ -778,22 +778,22 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
                 continue;
             }
             final PalettedContainer<BlockState> states = sec.getStates();
-            // Fast path 1: already-compressed Mode A cold backing -> direct byte copy + sparse dirty overlay
+            // Fast path 1: already-compressed `.lca` cold backing -> direct byte copy + sparse dirty overlay
             // (zero voxel decompression, zero Hilbert/Delta-Roaring re-encode).
             final var coldBacking = states.paper$getColdBacking();
-            if (coldBacking instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeapBacking) {
-                final byte[] modeAWire = offHeapBacking.toWireSectionFrameBytes();
-                if (modeAWire.length > 0 && modeAWire.length <= 0x7FFF) {
+            if (coldBacking instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeapBacking) {
+                final byte[] lcaWire = offHeapBacking.toWireSectionFrameBytes();
+                if (lcaWire.length > 0 && lcaWire.length <= 0x7FFF) {
                     final int[] dirtyOverlay = offHeapBacking.exportDirtyOverlayEntries();
-                    slices.add(LcaRemoteStreamCodec.SectionWireSlice.nonUniform(i, modeAWire, dirtyOverlay));
+                    slices.add(LcaRemoteStreamCodec.SectionWireSlice.nonUniform(i, lcaWire, dirtyOverlay));
                     continue;
                 }
             }
-            if (coldBacking instanceof GoldLeafModeABlockSectionBacking modeABacking) {
-                final byte[] modeAWire = modeABacking.baseSection().toWireSectionFrameBytes();
-                if (modeAWire.length > 0 && modeAWire.length <= 0x7FFF) {
-                    final int[] dirtyOverlay = modeABacking.exportDirtyOverlayEntries();
-                    slices.add(LcaRemoteStreamCodec.SectionWireSlice.nonUniform(i, modeAWire, dirtyOverlay));
+            if (coldBacking instanceof GoldLeafDirectBlockSectionBacking lcaBacking) {
+                final byte[] lcaWire = lcaBacking.baseSection().toWireSectionFrameBytes();
+                if (lcaWire.length > 0 && lcaWire.length <= 0x7FFF) {
+                    final int[] dirtyOverlay = lcaBacking.exportDirtyOverlayEntries();
+                    slices.add(LcaRemoteStreamCodec.SectionWireSlice.nonUniform(i, lcaWire, dirtyOverlay));
                     continue;
                 }
             }
@@ -839,7 +839,7 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
                     paletteIds[p] = stId;
                 }
                 if (palOk) {
-                    final byte[] flatWire = LcaModeABlockSection.encodeFlatBitpackFromSimpleBitStorage(
+                    final byte[] flatWire = LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage(
                         paletteIds,
                         storageBits,
                         simpleStorage.getRaw()

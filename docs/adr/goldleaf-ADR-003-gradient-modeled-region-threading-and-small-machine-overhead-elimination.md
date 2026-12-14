@@ -64,6 +64,8 @@ When `threaded-regions.threads <= 0` (auto mode), replace the `tickThreads <= 4 
 
 Explicit operator overrides (`threaded-regions.threads > 0`) continue to take precedence unchanged.
 
+- **Container / Affinity Core Clamping (`HardwareEnvelope#resolveEffectiveCores`):** On cgroup- or `taskset`-constrained hosts where `OSNuma#getTotalCores()` reports the physical host core count above `Runtime#availableProcessors()`, `HardwareEnvelope#detect()` clamps effective logical cores via `HardwareEnvelope#resolveEffectiveCores(int, int)` (`min(numaCores, availableProcessors)` when both are positive, falling back to `>= 1`) so containerized servers never oversubscribe Folia tick threads.
+
 ### 2. Lazy Region State Allocation & Bounded Shell Reuse (`TickRegions` / `RegionizedWorldData`)
 
 To eliminate the `2.1×–2.4×` GC pause amplification under legitimate `0 ↔ 1` region churn without perturbing vanilla simulation semantics or `ThreadedRegionizer` invariants:
@@ -88,6 +90,24 @@ Folia already provides `TickRegionScheduler#setThreads(int)` and parks idle `Tic
   2. Lazy `RegionizedWorldData` subsystem initialization and bounded per-`ServerLevel` shell pooling (`TickRegions#onRegionCreate` / `onRegionDestroy` / `onRegionInactive`), verified against `scripts/bench_paper_vs_folia.py --suite thrash`.
   - Both patches live cleanly in standard Folia packages with zero GoldLeaf branding or external engine dependencies.
 - **Layer 2 (GoldLeaf):** Optional `goldleaf.yml` auto-profile and region-pool telemetry; zero modifications to `ThreadedRegionizer` merge/split constants or `TickRegionScheduler` single-region arbitration.
+
+## Invariants & Prohibitions
+
+- **GOAL-GL-003-1 (Cgroup/Affinity-Safe Workstation Scaling Curve):** `HardwareEnvelope#resolveEffectiveCores(int, int)` clamps `OSNuma` physical host cores to `Runtime#availableProcessors()` when both are positive, and `TickThreadAutoTuner` preserves the `1-3 -> 1`, `4-5 -> 2`, `6-8 -> 3/4` workstation curve while always honoring explicit `threaded-regions.threads > 0` overrides.
+- **GOAL-GL-003-2 (Bounded Ephemeral Region Shell Reuse):** `RegionShellPool` reuses `RegionizedWorldData` shells across `0 <-> 1` region churn with full `reset(...)` teardown (`S-002`).
+
+```adr-contract
+contract_version: 1
+scope:
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/config/**"
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/threading/**"
+require:
+  - symbol: "HardwareEnvelope#resolveEffectiveCores(int, int) -> int"
+  - symbol: "HardwareEnvelope#detect() -> HardwareEnvelope"
+  - test_binding:
+      goal: "GOAL-GL-003-1"
+      tests: ["HardwareEnvelopeTest", "TickThreadAutoTunerTest", "RegionShellPoolTest"]
+```
 
 ## Alternatives Considered
 

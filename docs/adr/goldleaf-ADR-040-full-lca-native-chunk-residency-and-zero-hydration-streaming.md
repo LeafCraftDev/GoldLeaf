@@ -28,7 +28,7 @@ Under GoldLeaf's **effortful, test-backed Hybrid Engine Fork** charter (`goldlea
 - **Zero eager section/container/nibble allocation:** `.lca`-loaded (`LcaDirectSectionSerializer#activateDirectOffHeapChunk`) and GPU-generated (`CompactVanillaSurfaceWritebackApplier`) chunks leave `ChunkAccess#sections[i]`, `blockNibbles`, and `skyNibbles` unmaterialized (`null`) until explicitly demanded. `LcaNativeChunkDescriptor` holds compact section arrays (`directBackings`, `uniformStates`, `nonEmpty`/`fluid`/`ticking`/`specialColliding` bitmasks, counts, `sectionEpochs`, lazy `ShortList[]` only where `tickingCount > 0`), compact biomes (single `Holder<Biome>` ref for uniform sections; `64 B` palette-indexed array + palette for mixed sections), and a single contiguous off-heap `NativeOffHeapAllocator.NativeBlock` (`GlobalSession`) for raw `2 KiB` Starlight light sections (`byte[lightSectionCount]` state/uniform codes, deterministically freed on chunk unload via `SectionLifecycleSpi#onChunkUnloaded(...)` or upon Starlight materialization, with `Cleaner` backstop per `S-002`).
 - **Zero-materialization hot paths & HotSpot C2 `<= 35 B` inline gate:** Route `LevelChunk#getBlockStateFinal`, `LevelChunk#getFluidState`, `ChunkAccess#getNoiseBiome` / `setNoiseBiome` / `getHighestFilledSectionIndex`, `CollisionUtil#getCollisionsForBlocksOrWorldBorder`, `ServerLevel#optimiseRandomTick` (iterating only set bits of `tickingSectionBitmask`), `StarLightInterface#getSkyLightValue` / `getBlockLightValue`, `ClientboundLevelChunkPacketData`, `DeferredChunkSectionCodec`, and `LcaDirectSectionSerializer` directly through `paper$sparseDescriptor`. Keep `LevelChunk#getBlockStateFinal`, `LevelChunkSection#getBlockState`, and `PalettedContainer#get(int)` strictly `<= 35` bytecode bytes (enforced mechanically via JDK 25 `java.lang.classfile.ClassFile`).
 - **Lazy NMS/Bukkit/Starlight materialization:** `ChunkAccess#getSection(int)` materializes only the requested `LevelChunkSection` bound to `paper$directBacking` / `paper$uniformState` (`states == null` until `section.getStates()` is invoked); `ChunkAccess#getSections()` materializes any remaining `null` slots; `ChunkAccess#starlight$getBlockNibbles()` / `starlight$getSkyNibbles()` lazily materialize `SWMRNibbleArray[26]` and release the consumed off-heap light slice cleanly.
-- **Strict off-heap `BLOCK_MODE_FLAT_BITPACK` active residency (`storage.lca-active-mode-a-strict: true` default):** Add C11 `gl_lca_pack_ordinals_flat_bitpack` (with Java fallback) and `GoldLeafOffHeapModeABlockSectionBacking#encodeFlatBitPackToActiveSlab(...)` into `GoldLeafActivePinnedArena.ActiveSlab`. Fix `compactDirtyOffThread()` to emit off-heap `ActiveSlab` slices instead of on-heap `byte[]`. When strict mode is active, crossing hot-read or active-dirty thresholds enqueues non-blocking off-tick `ActiveSlab` `FLAT_BITPACK` compaction via `SectionLifecycleSpi#enqueueActiveOffHeapRepack(...)`, publishing swaps via `VarHandle` release/acquire under `sectionEpoch` fencing (updating both `paper$sparseDescriptor` and any lazily materialized `LevelChunkSection`/`PalettedContainer`, and releasing aborted leases cleanly per `S-002`).
+- **Strict off-heap `BLOCK_MODE_FLAT_BITPACK` active residency (`storage.lca-active-strict: true` default; renamed from `lca-active-mode-a-strict` under `goldleaf-ADR-045`):** Add C11 `gl_lca_pack_ordinals_flat_bitpack` (with Java fallback) and `GoldLeafOffHeapBlockSectionBacking#encodeFlatBitPackToActiveSlab(...)` into `GoldLeafActivePinnedArena.ActiveSlab`. Fix `compactDirtyOffThread()` to emit off-heap `ActiveSlab` slices instead of on-heap `byte[]`. When strict mode is active, crossing hot-read or active-dirty thresholds enqueues non-blocking off-tick `ActiveSlab` `FLAT_BITPACK` compaction via `SectionLifecycleSpi#enqueueActiveOffHeapRepack(...)`, publishing swaps via `VarHandle` release/acquire under `sectionEpoch` fencing (updating both `paper$sparseDescriptor` and any lazily materialized `LevelChunkSection`/`PalettedContainer`, and releasing aborted leases cleanly per `S-002`).
 
 ### Pillar 2 — Zero-Hydration Outer Visual-Horizon `.lca` -> Wire Streamer (Default-On / Opt-Out)
 - **Non-blocking presence bitsets (`:anvil-api`, `S-005`):** Add `LcaRegionFileStorage.PresenceState` (`PRESENT`, `ABSENT`, `UNKNOWN_COLD_REGION`) and lock-free `ConcurrentHashMap<Long, long[]>` (`16 longs = 1,024 bits` per `32×32` region) queried via `tryCheckPresenceNonBlocking(int chunkX, int chunkZ)` with zero tick-thread disk I/O, updated on archive open, chunk write/delete, and region close.
@@ -36,7 +36,7 @@ Under GoldLeaf's **effortful, test-backed Hybrid Engine Fork** charter (`goldlea
 - **`RegionizedPlayerChunkLoader` integration:** Add `CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING = 7` (mapped to `MAX_TICKET_LEVEL + 1`, zero `PLAYER_TICKET`, zero `NewChunkHolder`, zero `LevelChunk`, zero `ThreadedRegionizer`). Automatically bypasses direct streaming whenever `chunkPacketBlockController != NO_OPERATION_INSTANCE` or any `PlayerChunkLoadEvent` listener is registered, preserves `ABSENT` fresh-worldgen outer load halos, deduplicates `preservedClientChunks` across silent Folia/Quicksilver halo transfers, emits section-epoch-aligned recall digests, and wakes stationary viewers in O(1) (`GhostViewRingTracker#hasAnyInvalidated()`) to recall mutated outer chunks live (`S-004`, `S-005`).
 
 ### Pillar 3 — Direct Live Slab Reads for C11 Native Compute
-- **RAII-pinned live slab descriptors (`DSN-2`, `S-002`):** Lazily allocate a `256`-byte off-heap `paletteFlagLut` (`NativeBlock`) and synchronized off-heap `DirtyOverlay` mirror (`uint32_t[]`: `pos12 | (flags4 << 12) | 0x10000u`) on `GoldLeafOffHeapModeABlockSectionBacking`, freed deterministically on lease release / `Cleaner`. Expose `tryPinForNativeRead(...)` reusing `tryPinForGatherWrite()` / `releaseGatherWritePin()` (`ActiveSlab#tryPinForIo()` / `releaseIoPin()` under `gatherPinEvacLock`).
+- **RAII-pinned live slab descriptors (`DSN-2`, `S-002`):** Lazily allocate a `256`-byte off-heap `paletteFlagLut` (`NativeBlock`) and unified 8-byte `OffHeapDirtyOverlay` (`goldleaf-ADR-045`) on `GoldLeafOffHeapBlockSectionBacking`, freed deterministically via `QsbrReclaimer` / lease release / `Cleaner`. Expose `tryPinForNativeRead(...)` reusing `tryPinForGatherWrite()` / `releaseGatherWritePin()` (`ActiveSlab#tryPinForIo()` / `releaseIoPin()` under `gatherPinEvacLock`).
 - **C11 `GlLiveSectionDesc` ABI (`goldleaf_native.h`, `goldleaf_native_core.c`):** Extend `GlVoxelGridView` with optional `const GlLiveSectionDesc* live_descs` (`GL_TILE_MODE_EMPTY`, `GL_TILE_MODE_NIBBLE_2KIB`, `GL_TILE_MODE_LIVE_FLAT_BITPACK`, `GL_TILE_MODE_UNIFORM`, `GL_TILE_MODE_LIVE_DELTA_ROARING`) and inline `gl_sample_voxel_flags(...)` used by both `gl_voxel_astar_walk` and fused `K5` (`gl_entity_slab_eval_k1k2k3_range`).
 - **Zero-materialization `SectionVoxelTileArena`:** Inspect `ChunkAccess#paper$getDirectBacking(sectionIdx)` and `paper$getUniformState(sectionIdx)` directly (zero `LevelChunkSection` materialization and zero duplicate `2 KiB` shadow tiles for live `FLAT_BITPACK` and uniform sections), unconditionally releasing all acquired `ActiveSlab` pins in `finally`.
 
@@ -46,7 +46,7 @@ Under GoldLeaf's **effortful, test-backed Hybrid Engine Fork** charter (`goldlea
 
 | Key (`config/goldleaf.yml`) | Type | Default | Valid Range |
 |---|---|---:|---|
-| `storage.lca-active-mode-a-strict` | `boolean` | `true` | `true` / `false` |
+| `storage.lca-active-strict` | `boolean` | `true` | `true` / `false` |
 | `storage.direct-lca-visual-streaming` | `boolean` | `true` | `true` / `false` |
 | `storage.direct-lca-stream-workers` | `int` | `2` | `[1, 16]` |
 | `storage.direct-lca-stream-max-inflight-per-player` | `int` | `32` | `[2, 64]` |
@@ -62,3 +62,28 @@ Under GoldLeaf's **effortful, test-backed Hybrid Engine Fork** charter (`goldlea
 - **Layer 1 Boundary (`ADR-001`, `GL-PATCH-001`):** Zero `dev.leafcraft.goldleaf.*` imports inside Layer 1 Minecraft/Moonrise/Paper patches; all bridges pass exclusively through `ca.spottedleaf.moonrise.spi.*` / `io.papermc.paper.*`.
 - **Anti-Regression — No Full 4,096-Voxel Decode on Hot Reads (Amendment 2026-12-10, `goldleaf-ADR-030`, `anvil-api-ADR-007`):** Active `.lca` Mode A `DELTA_ROARING` sections shall **not** expand read-triggered full-section `promoteToOffHeapFlatBitPack` (`materializeRuntimeVoxels` 4,096-voxel decode + repack) across hydrated simulation sections to hide read latency. Full-section decode shifts CPU/memory pressure into repack workers and slab churn; read latency shall instead be addressed structurally at the container/word index layer (accumulated counts for selective caching, binary-search / packed word lookup, zero per-byte FFM session overhead, and native C11 `DELTA_ROARING` sampling).
 - **Fresh Outer-Ring Parity & Default Tuning (Amendment 2026-12-11):** Raised `storage.direct-lca-stream-max-inflight-per-player` from `16 -> 32` (covering a full `vd=16` `33`-chunk leading edge in one tick) and paired `direct-lca-visual-streaming: true` with `storage.ghost-view-ring-enabled: true` (`max-evictions-per-tick: 32`) plus untouched fresh outer-ring post-send eviction into off-tick zero-copy `.lca` unload (`goldleaf-ADR-038`). Verified live on 4-bot `48 b/s` `vd=16` `sim=10` ZGC flight (`409.0–416.6 ch/s` cold reload, `16.00/16` lookahead, `0` heap staging copies, `-31.8%` to `-32.2%` live heap vs. Stock Folia, `0` errors) and `vd=16` Paperclip soak + `SIGKILL` recovery + `--verify` (`3,385/3,385` chunks, `0` corrupt, `78.02%` disk savings).
+
+## Invariants & Prohibitions
+
+- **GOAL-GL-040-1 (Zero-Hydration Visual Streaming & Sparse `.lca` Residency):** `LcaNativeChunkDescriptor` (`SparseLcaChunkDescriptorSpi`) and `DirectLcaVisualStreamer` (`DirectVisualStreamSpi`) remain default-on (`storage.lca-active-strict = true`, `storage.direct-lca-visual-streaming = true`) with zero Layer 2 imports inside `ca.spottedleaf.moonrise.spi`.
+- **PROHIBIT-GL-040-1 (No Layer 2 Leak Into Moonrise SPIs):** `ca.spottedleaf.moonrise.spi` interfaces shall never import `dev.leafcraft.goldleaf.*` (`GL-PATCH-001`). [forbid-pattern: import dev.leafcraft.goldleaf in GoldLeaf/folia-server/src/main/java/ca/spottedleaf/moonrise/spi/**]
+
+```adr-contract
+contract_version: 1
+scope:
+  - "GoldLeaf/folia-server/src/main/java/ca/spottedleaf/moonrise/spi/**"
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/**"
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/**"
+require:
+  - symbol: "LcaNativeChunkDescriptor"
+  - symbol: "DirectLcaVisualStreamer"
+  - symbol: "SparseLcaChunkDescriptorSpi#sectionCount() -> int"
+  - symbol: "DirectVisualStreamSpi#isEnabled() -> boolean"
+  - test_binding:
+      goal: "GOAL-GL-040-1"
+      tests: ["SparseLcaNativeChunkTest", "DirectLcaVisualStreamerTest"]
+forbid:
+  - import:
+      from: "GoldLeaf/folia-server/src/main/java/ca/spottedleaf/moonrise/spi/**"
+      to: ["dev.leafcraft.goldleaf.*"]
+```

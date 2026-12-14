@@ -145,5 +145,55 @@ public final class RegionChunkPacerTest {
         disabled.onTickEnd(200L * MS, 1_000L * MS);
         assertEquals(1.0D, disabled.aimdScale(), 1e-9D);
         assertFalse(disabled.isPacingActive());
+        assertEquals(1.0D, disabled.regionGenMsptScale(), 1e-9D);
+        assertFalse(disabled.isGenMsptGatingActive());
+    }
+
+    @Test
+    void perRegionGenMsptGatingIsolatesHotRegionAndHardPausesWithoutOneChunkLeak() {
+        // Pure scale curve checks: healthy/non-finite -> 1.0, [30, 42) -> smooth ramp, >= 42 -> 0.0
+        assertEquals(1.0D, RegionChunkPacer.computeRegionGenMsptScale(Double.NaN), 1e-9D);
+        assertEquals(1.0D, RegionChunkPacer.computeRegionGenMsptScale(-5.0D), 1e-9D);
+        assertEquals(1.0D, RegionChunkPacer.computeRegionGenMsptScale(29.9D), 1e-9D);
+        assertEquals(0.5D, RegionChunkPacer.computeRegionGenMsptScale(36.0D), 1e-9D);
+        assertEquals(RegionChunkPacer.MIN_GEN_MSPT_SOFT_SCALE, RegionChunkPacer.computeRegionGenMsptScale(41.99D), 1e-9D);
+        assertEquals(0.0D, RegionChunkPacer.computeRegionGenMsptScale(42.0D), 1e-9D);
+        assertEquals(0.0D, RegionChunkPacer.computeRegionGenMsptScale(55.0D), 1e-9D);
+
+        // Budget calculation: healthy preserves minPerPlayer=1; soft drops floor to 0; >= 42 returns (0, 0)
+        final RegionChunkPacer.RegionGenBudget healthyBudget = RegionChunkPacer.computeRegionGenBudget(100L, 4, 1.0D, 18.0D);
+        assertEquals(100, healthyBudget.totalBudget());
+        assertEquals(1, healthyBudget.minPerPlayer());
+
+        final RegionChunkPacer.RegionGenBudget softBudget = RegionChunkPacer.computeRegionGenBudget(100L, 4, 0.8D, 36.0D);
+        assertEquals(40, softBudget.totalBudget());
+        assertEquals(0, softBudget.minPerPlayer());
+
+        final RegionChunkPacer.RegionGenBudget hardBudget = RegionChunkPacer.computeRegionGenBudget(100L, 4, 0.5D, 42.5D);
+        assertEquals(0, hardBudget.totalBudget());
+        assertEquals(0, hardBudget.minPerPlayer());
+
+        // Strict per-region isolation: hot settlement region does not affect independent wilderness region
+        final RegionChunkPacer hotSettlement = new RegionChunkPacer(RegionChunkPacer.Config.defaults());
+        final RegionChunkPacer wilderness = new RegionChunkPacer(RegionChunkPacer.Config.defaults());
+        long now = 5_000L * MS;
+        for (int i = 0; i < 10; i++) {
+            now += 50L * MS;
+            hotSettlement.onTickEnd(45L * MS, now);
+            wilderness.onTickEnd(12L * MS, now);
+        }
+        assertTrue(hotSettlement.isGenMsptGatingActive());
+        assertEquals(0.0D, hotSettlement.regionGenMsptScale(), 1e-9D);
+        assertFalse(wilderness.isGenMsptGatingActive(), "Wilderness region must remain unthrottled by hot settlement");
+        assertEquals(1.0D, wilderness.regionGenMsptScale(), 1e-9D);
+
+        // Split inherits hot EWMA MSPT; conservative merge keeps the hotter region's EWMA
+        final RegionChunkPacer splitChild = hotSettlement.copyForSplit();
+        assertTrue(splitChild.isGenMsptGatingActive());
+        assertEquals(0.0D, splitChild.regionGenMsptScale(), 1e-9D);
+
+        wilderness.mergeConservativeFrom(splitChild);
+        assertTrue(wilderness.isGenMsptGatingActive());
+        assertEquals(0.0D, wilderness.regionGenMsptScale(), 1e-9D);
     }
 }

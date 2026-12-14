@@ -145,7 +145,6 @@ GL_WG_EXPORT int32_t goldleaf_worldgen_set_isa_override(int32_t isa) {
     return GL_WG_ERR_INVALID_ARG;
 }
 #else
-#include <pthread.h>
 #include <stdatomic.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -158,7 +157,27 @@ GL_WG_EXPORT int32_t goldleaf_worldgen_set_isa_override(int32_t isa) {
 #endif
 #endif
 
-static pthread_once_t g_wg_isa_once = PTHREAD_ONCE_INIT;
+static inline void gl_wg_call_once(_Atomic int32_t* state, void (*fn)(void)) {
+    if (atomic_load_explicit(state, memory_order_acquire) == 2) {
+        return;
+    }
+    int32_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        fn();
+        atomic_store_explicit(state, 2, memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(state, memory_order_acquire) != 2) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+}
+
+static _Atomic int32_t g_wg_isa_once = 0;
 static _Atomic int32_t g_wg_detected_isa = GL_WG_ISA_SCALAR;
 static _Atomic int32_t g_wg_override_isa = GL_WG_ISA_AUTO;
 
@@ -205,7 +224,7 @@ static void detect_wg_isa_once(void) {
 }
 
 static inline int32_t resolve_wg_isa(void) {
-    pthread_once(&g_wg_isa_once, detect_wg_isa_once);
+    gl_wg_call_once(&g_wg_isa_once, detect_wg_isa_once);
     const int32_t ov = atomic_load_explicit(&g_wg_override_isa, memory_order_acquire);
     const int32_t det = atomic_load_explicit(&g_wg_detected_isa, memory_order_acquire);
     if (ov == GL_WG_ISA_SCALAR) {
@@ -228,7 +247,7 @@ static inline int32_t resolve_wg_isa(void) {
 }
 
 GL_WG_EXPORT int32_t goldleaf_worldgen_set_isa_override(int32_t isa) {
-    pthread_once(&g_wg_isa_once, detect_wg_isa_once);
+    gl_wg_call_once(&g_wg_isa_once, detect_wg_isa_once);
     const int32_t det = atomic_load_explicit(&g_wg_detected_isa, memory_order_acquire);
     if (isa == GL_WG_ISA_AUTO || isa == GL_WG_ISA_SCALAR) {
         atomic_store_explicit(&g_wg_override_isa, isa, memory_order_release);
@@ -614,14 +633,17 @@ GL_WG_EXPORT uint64_t gl_wg_vanilla_structural_hash(
         if (stage_id == GL_WG_STAGE_BIOME) return GL_VANILLA_HASH_OW_BIOME;
         if (stage_id == GL_WG_STAGE_TERRAIN) return GL_VANILLA_HASH_OW_TERRAIN;
         if (stage_id == GL_WG_STAGE_SURFACE) return GL_VANILLA_HASH_OW_SURFACE;
+        if (stage_id == GL_WG_STAGE_AQUIFER) return GL_VANILLA_HASH_OW_AQUIFER;
     } else if (dimension_id == GL_WG_DIM_NETHER) {
         if (stage_id == GL_WG_STAGE_BIOME) return GL_VANILLA_HASH_NE_BIOME;
         if (stage_id == GL_WG_STAGE_TERRAIN) return GL_VANILLA_HASH_NE_TERRAIN;
         if (stage_id == GL_WG_STAGE_SURFACE) return GL_VANILLA_HASH_NE_SURFACE;
+        if (stage_id == GL_WG_STAGE_AQUIFER) return GL_VANILLA_HASH_NE_AQUIFER;
     } else if (dimension_id == GL_WG_DIM_END) {
         if (stage_id == GL_WG_STAGE_BIOME) return GL_VANILLA_HASH_EN_BIOME;
         if (stage_id == GL_WG_STAGE_TERRAIN) return GL_VANILLA_HASH_EN_TERRAIN;
         if (stage_id == GL_WG_STAGE_SURFACE) return GL_VANILLA_HASH_EN_SURFACE;
+        if (stage_id == GL_WG_STAGE_AQUIFER) return GL_VANILLA_HASH_EN_AQUIFER;
     }
     return 0ULL;
 }
@@ -852,9 +874,9 @@ static inline void ensure_mth_sin_table(void) {
     InitOnceExecuteOnce(&g_mth_sin_once, init_mth_sin_win, NULL, NULL);
 }
 #else
-static pthread_once_t g_mth_sin_once = PTHREAD_ONCE_INIT;
+static _Atomic int32_t g_mth_sin_once = 0;
 static inline void ensure_mth_sin_table(void) {
-    pthread_once(&g_mth_sin_once, init_mth_sin_table);
+    gl_wg_call_once(&g_mth_sin_once, init_mth_sin_table);
 }
 #endif
 
@@ -1433,6 +1455,60 @@ GL_WG_EXPORT int32_t gl_wg_vanilla_apply_surface_chunk(
     }
     if (dimension_id == GL_WG_DIM_END) {
         return gl_v_en_apply_surface_chunk_scalar(out_voxels, out_meta, out_chunk_flag, origin_bx, origin_by, origin_bz, chunk_biomes, prelim_corners4, section_count, min_block_y, biome_zoom_seed, out_heightmaps, gl_perlin_padj_all, gl_perlin_origins, gl_clay_bands, gl_rng_seeds, generate_flat_bedrock);
+    }
+    return GL_WG_ERR_INVALID_ARG;
+}
+
+GL_WG_EXPORT int32_t gl_wg_vanilla_apply_aquifer_chunk(
+    int32_t dimension_id,
+    uint8_t* GL_WG_RESTRICT out_voxels,
+    int32_t origin_bx,
+    int32_t origin_by,
+    int32_t origin_bz,
+    int32_t section_count,
+    int32_t sea_level,
+    int32_t deep_fluid_y,
+    int32_t default_fluid_is_air,
+    uint64_t aq_seed_lo,
+    uint64_t aq_seed_hi,
+    uint32_t* GL_WG_RESTRICT out_fluid_events,
+    int32_t max_fluid_events,
+    int32_t* GL_WG_RESTRICT out_fluid_event_count,
+    const int32_t* GL_WG_RESTRICT gl_perlin_padj_all,
+    const double* GL_WG_RESTRICT gl_perlin_origins
+) {
+    if (out_voxels == NULL || out_fluid_event_count == NULL || gl_perlin_padj_all == NULL || gl_perlin_origins == NULL) {
+        return GL_WG_ERR_NULL;
+    }
+    if (max_fluid_events < 0 || (max_fluid_events > 0 && out_fluid_events == NULL)) {
+        return GL_WG_ERR_INVALID_ARG;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    {
+        const int32_t isa = resolve_wg_isa();
+        if (isa >= GL_WG_ISA_AVX512) {
+            if (dimension_id == GL_WG_DIM_OVERWORLD) {
+                return gl_v_ow_apply_aquifer_chunk_avx512(out_voxels, origin_bx, origin_by, origin_bz, section_count, sea_level, deep_fluid_y, default_fluid_is_air, aq_seed_lo, aq_seed_hi, out_fluid_events, max_fluid_events, out_fluid_event_count, gl_perlin_padj_all, gl_perlin_origins);
+            }
+            return GL_WG_ERR_INVALID_ARG;
+        }
+        if (isa >= GL_WG_ISA_AVX2) {
+            if (dimension_id == GL_WG_DIM_OVERWORLD) {
+                return gl_v_ow_apply_aquifer_chunk_avx2(out_voxels, origin_bx, origin_by, origin_bz, section_count, sea_level, deep_fluid_y, default_fluid_is_air, aq_seed_lo, aq_seed_hi, out_fluid_events, max_fluid_events, out_fluid_event_count, gl_perlin_padj_all, gl_perlin_origins);
+            }
+            return GL_WG_ERR_INVALID_ARG;
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (resolve_wg_isa() >= GL_WG_ISA_NEON) {
+        if (dimension_id == GL_WG_DIM_OVERWORLD) {
+            return gl_v_ow_apply_aquifer_chunk_neon(out_voxels, origin_bx, origin_by, origin_bz, section_count, sea_level, deep_fluid_y, default_fluid_is_air, aq_seed_lo, aq_seed_hi, out_fluid_events, max_fluid_events, out_fluid_event_count, gl_perlin_padj_all, gl_perlin_origins);
+        }
+        return GL_WG_ERR_INVALID_ARG;
+    }
+#endif
+    if (dimension_id == GL_WG_DIM_OVERWORLD) {
+        return gl_v_ow_apply_aquifer_chunk_scalar(out_voxels, origin_bx, origin_by, origin_bz, section_count, sea_level, deep_fluid_y, default_fluid_is_air, aq_seed_lo, aq_seed_hi, out_fluid_events, max_fluid_events, out_fluid_event_count, gl_perlin_padj_all, gl_perlin_origins);
     }
     return GL_WG_ERR_INVALID_ARG;
 }

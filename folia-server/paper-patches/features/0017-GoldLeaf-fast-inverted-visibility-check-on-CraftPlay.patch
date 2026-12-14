@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:10:00 -0600
+Subject: [PATCH] GoldLeaf: fast inverted visibility check on CraftPlayer
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -2221,6 +2221,16 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+         return this.equals(entity) || entity.isVisibleByDefault() ^ this.invertedVisibilityEntities.containsKey(entity.getUniqueId()); // SPIGOT-7312: Can always see self
+     }
+ 
++    // GoldLeaf start - non-allocating vanish visibility helpers for ChunkMap tracker fast path
++    public boolean goldleaf$hasInvertedVisibility() {
++        return !this.invertedVisibilityEntities.isEmpty();
++    }
++
++    public boolean goldleaf$canSeeByUuid(final UUID entityUuid, final boolean visibleByDefault) {
++        return visibleByDefault ^ this.invertedVisibilityEntities.containsKey(entityUuid);
++    }
++    // GoldLeaf end - non-allocating vanish visibility helpers for ChunkMap tracker fast path
++
+     public boolean canSeePlayer(UUID uuid) {
+         org.bukkit.entity.Entity entity = this.getServer().getPlayer(uuid);
+ 

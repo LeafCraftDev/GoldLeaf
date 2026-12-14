@@ -4,7 +4,7 @@ import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena;
-import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import io.papermc.paper.spi.ParallelMobEngineSpi;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import java.util.List;
@@ -227,12 +227,12 @@ class ParallelMobEngineParityTest {
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
             1024 * 1024, 16L * 1024L * 1024L, 2, 16L * 1024L * 1024L
         );
-        final GoldLeafOffHeapModeABlockSectionBacking.OffHeapCompactionResult res =
-            GoldLeafOffHeapModeABlockSectionBacking.encodeFlatBitPackToActiveSlab(
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult res =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
                 voxels, arena, Block::stateById, Block::getId, "test-world"
             );
         assertNotNull(res);
-        final GoldLeafOffHeapModeABlockSectionBacking backing = res.compactedBacking();
+        final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
         assertNotNull(backing);
         // Apply a dirty water override at (14, 1, 2) on the live off-heap slab
         backing.set(14, 1, 2, Blocks.WATER.defaultBlockState());
@@ -305,7 +305,7 @@ class ParallelMobEngineParityTest {
         final List<Mob> batch = List.of(cowWalk, cowCross, stairMob, hazardMob, waterMob, unmappedMob);
 
         // Warm backing's lazy off-heap paletteFlagLut (256 B) + dirtyMirror (192 B) before sampling coordinator delta
-        assertTrue(backing.tryPinForNativeRead(new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView()));
+        assertTrue(backing.tryPinForNativeRead(new GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView()));
         backing.releaseGatherWritePin();
         assertEquals(0, backing.gatherWritePinCount());
 
@@ -483,8 +483,8 @@ class ParallelMobEngineParityTest {
                 java.lang.foreign.ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(java.nio.ByteOrder.LITTLE_ENDIAN);
 
             for (final int[] pattern : new int[][]{mixedFloor, singleOctant, verticalCols}) {
-                final io.github.dailystruggle.anvil.LcaModeABlockSection encoded =
-                    io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(pattern);
+                final io.github.dailystruggle.anvil.LcaBlockSection encoded =
+                    io.github.dailystruggle.anvil.LcaBlockSection.encodeFromRuntimeVoxels(pattern);
                 assertNotNull(encoded);
                 assertEquals(0, encoded.flatBits(),
                     "Test pattern should encode as DELTA_ROARING* (not FLAT_BITPACK)");
@@ -499,16 +499,16 @@ class ParallelMobEngineParityTest {
                 }
                 final int off = slab.commitBytes(Math.max(1, payLen));
                 slab.buffer().put(off, wireFrame, payOff, payLen);
-                final GoldLeafOffHeapModeABlockSectionBacking backing =
-                    GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                final GoldLeafOffHeapBlockSectionBacking backing =
+                    GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                         slab, slab.buffer(), off, payLen,
                         encoded.curveId(), encoded.blockMode(), encoded.octreeMask64(),
                         palStates, palIds, "minecraft:overworld"
                     );
                 assertNotNull(backing);
                 try {
-                    final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view =
-                        new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView();
+                    final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView view =
+                        new GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView();
                     assertTrue(backing.tryPinForNativeRead(view), "DELTA_ROARING must pin directly for native read");
                     try {
                         assertEquals(SectionVoxelTileArena.TILE_MODE_LIVE_DELTA_ROARING, view.tileMode);
@@ -547,8 +547,8 @@ class ParallelMobEngineParityTest {
             }
 
             // Verify UNIFORM flag collapse on all-solid multi-block DELTA_ROARING section -> reverts on dirty AIR edit
-            final io.github.dailystruggle.anvil.LcaModeABlockSection encSolid =
-                io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(allSolid);
+            final io.github.dailystruggle.anvil.LcaBlockSection encSolid =
+                io.github.dailystruggle.anvil.LcaBlockSection.encodeFromRuntimeVoxels(allSolid);
             assertNotNull(encSolid);
             final int sPayLen = encSolid.payloadByteLength();
             final byte[] sWire = encSolid.toWireSectionFrameBytes();
@@ -559,16 +559,16 @@ class ParallelMobEngineParityTest {
             for (int i = 0; i < sPalIds.length; i++) {
                 sPalStates[i] = Block.stateById(sPalIds[i]);
             }
-            final GoldLeafOffHeapModeABlockSectionBacking solidBacking =
-                GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+            final GoldLeafOffHeapBlockSectionBacking solidBacking =
+                GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                     slab, slab.buffer(), sOff, sPayLen,
                     encSolid.curveId(), encSolid.blockMode(), encSolid.octreeMask64(),
                     sPalStates, sPalIds, "minecraft:overworld"
                 );
             assertNotNull(solidBacking);
             try {
-                final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view =
-                    new GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView();
+                final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView view =
+                    new GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView();
                 assertTrue(solidBacking.tryPinForNativeRead(view));
                 try {
                     assertEquals(SectionVoxelTileArena.TILE_MODE_UNIFORM, view.tileMode,
@@ -612,8 +612,8 @@ class ParallelMobEngineParityTest {
                     cleanFloor[(z << 4) | x] = stoneId;
                 }
             }
-            final io.github.dailystruggle.anvil.LcaModeABlockSection floorEnc =
-                io.github.dailystruggle.anvil.LcaModeABlockSection.encodeFromRuntimeVoxels(cleanFloor);
+            final io.github.dailystruggle.anvil.LcaBlockSection floorEnc =
+                io.github.dailystruggle.anvil.LcaBlockSection.encodeFromRuntimeVoxels(cleanFloor);
             assertNotNull(floorEnc);
             final int fPayLen = floorEnc.payloadByteLength();
             final byte[] fWire = floorEnc.toWireSectionFrameBytes();
@@ -624,8 +624,8 @@ class ParallelMobEngineParityTest {
             for (int i = 0; i < fPalIds.length; i++) {
                 fPalStates[i] = Block.stateById(fPalIds[i]);
             }
-            final GoldLeafOffHeapModeABlockSectionBacking floorBacking =
-                GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+            final GoldLeafOffHeapBlockSectionBacking floorBacking =
+                GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                     slab, slab.buffer(), fOff, fPayLen,
                     floorEnc.curveId(), floorEnc.blockMode(), floorEnc.octreeMask64(),
                     fPalStates, fPalIds, "minecraft:overworld"
@@ -675,7 +675,7 @@ class ParallelMobEngineParityTest {
         final java.lang.foreign.MemorySegment seg,
         final java.lang.foreign.ValueLayout.OfLong longLe,
         final java.lang.foreign.ValueLayout.OfShort shortLe,
-        final GoldLeafOffHeapModeABlockSectionBacking.NativeLiveFlatView view
+        final GoldLeafOffHeapBlockSectionBacking.NativeLiveFlatView view
     ) {
         seg.set(longLe, 0L, view.payloadAddr);
         seg.set(longLe, 8L, view.paletteFlagsAddr);

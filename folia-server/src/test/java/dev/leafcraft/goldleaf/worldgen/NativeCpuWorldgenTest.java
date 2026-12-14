@@ -131,8 +131,8 @@ public final class NativeCpuWorldgenTest {
                 assertEquals(scalarRes.nonAirCount(), autoRes.nonAirCount());
                 assertArrayEquals(javaRes.ordinals(), scalarRes.ordinals());
                 assertArrayEquals(scalarRes.ordinals(), autoRes.ordinals());
-                assertArrayEquals(javaRes.packedModeABytes(), scalarRes.packedModeABytes());
-                assertArrayEquals(scalarRes.packedModeABytes(), autoRes.packedModeABytes());
+                assertArrayEquals(javaRes.packedLcaBytes(), scalarRes.packedLcaBytes());
+                assertArrayEquals(scalarRes.packedLcaBytes(), autoRes.packedLcaBytes());
             }
 
             // Kill-switch verification
@@ -723,6 +723,17 @@ public final class NativeCpuWorldgenTest {
                     "Overworld terrain structural hash must match precompiled bundle"
                 );
 
+                // 3b. Aquifer structural hash
+                final var aqProg = GpuCarverAquiferCompiler.compileForCpu(
+                    owSettings, rs, cEmitter, EmitOptions.gpuFp64(), "gl_cpu_aq_minecraft_overworld", dynCfg
+                );
+                assertTrue(aqProg != null && aqProg.seedTables() != null);
+                assertEquals(
+                    NativeCpuWorldgenBridge.vanillaStructuralHash(NativeCpuWorldgenBridge.DIM_OVERWORLD, NativeCpuWorldgenBridge.STAGE_AQUIFER),
+                    NativeCpuWorldgenBridge.structuralHash64(aqProg.c11Source()),
+                    "Overworld aquifer structural hash must match precompiled bundle"
+                );
+
                 // 3. Surface structural hash
                 final var surfProg = GpuVanillaSurfaceCompiler.compileForCpu(
                     owSettings, rs, wgCtx, false, owBiomes.possibleBiomes(),
@@ -761,15 +772,42 @@ public final class NativeCpuWorldgenTest {
 
                     NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_SCALAR);
                     assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
-                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 24, 63, -54, 0, tOutScalar, tPadj, tOrig
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 24, 63, -54,
+                        CpuSimdCBackendEmitter.TERRAIN_U8_FLAG_USE_AQUIFER, tOutScalar, tPadj, tOrig
                     ));
                     NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
                     assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
-                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 24, 63, -54, 0, tOutAuto, tPadj, tOrig
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, 160, -64, -128, 24, 63, -54,
+                        CpuSimdCBackendEmitter.TERRAIN_U8_FLAG_USE_AQUIFER, tOutAuto, tPadj, tOrig
+                    ));
+                    final MemorySegment aqPadj = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, aqProg.seedTables().perlinPAdj());
+                    final MemorySegment aqOrig = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, aqProg.seedTables().perlinOrigins());
+                    final MemorySegment evScalar = arena.allocate(GpuCarverAquiferCompiler.MAX_CARVER_EVENTS * 4L);
+                    final MemorySegment evAuto = arena.allocate(GpuCarverAquiferCompiler.MAX_CARVER_EVENTS * 4L);
+                    final MemorySegment cntScalar = arena.allocate(4L);
+                    final MemorySegment cntAuto = arena.allocate(4L);
+
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_SCALAR);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaApplyAquiferChunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, tOutScalar, 160, -64, -128, 24, 63, -54, 0,
+                        aqProg.aqSeedLo(), aqProg.aqSeedHi(), evScalar, GpuCarverAquiferCompiler.MAX_CARVER_EVENTS, cntScalar, aqPadj, aqOrig
+                    ));
+                    NativeCpuWorldgenBridge.setIsaOverride(NativeCpuWorldgenBridge.ISA_AUTO);
+                    assertTrue(NativeCpuWorldgenBridge.invokeVanillaApplyAquiferChunk(
+                        NativeCpuWorldgenBridge.DIM_OVERWORLD, tOutAuto, 160, -64, -128, 24, 63, -54, 0,
+                        aqProg.aqSeedLo(), aqProg.aqSeedHi(), evAuto, GpuCarverAquiferCompiler.MAX_CARVER_EVENTS, cntAuto, aqPadj, aqOrig
                     ));
                     final byte[] ts = tOutScalar.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
                     final byte[] ta = tOutAuto.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
-                    assertArrayEquals(ts, ta, "Scalar vs AVX2 Overworld terrain u8 must be bit-exact");
+                    assertArrayEquals(ts, ta, "Scalar vs AVX2 Overworld terrain+aquifer u8 must be bit-exact");
+                    assertEquals(
+                        cntScalar.get(java.lang.foreign.ValueLayout.JAVA_INT, 0L),
+                        cntAuto.get(java.lang.foreign.ValueLayout.JAVA_INT, 0L),
+                        "Scalar vs AVX2 Overworld aquifer fluid event count must match"
+                    );
+                    for (final byte b : ts) {
+                        assertTrue((b & 0xFF) < 128, "Aquifer pass must resolve every quantized density sentinel");
+                    }
                     terrainBySeed[si] = ts;
 
                     // 4. Surface scalar vs AVX2 parity on the generated terrain buffer
@@ -1079,6 +1117,158 @@ public final class NativeCpuWorldgenTest {
             final byte[] simdArr = voxSimd.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
             assertArrayEquals(scalarArr, simdArr, "Scalar vs SIMD Beardifier terrain must be bit-exact");
             assertFalse(java.util.Arrays.equals(baseArr, scalarArr), "Beardifier items must alter terrain voxels");
+        }
+    }
+
+    @Test
+    @DisplayName("Precompiled Vanilla Overworld C11 terrain+aquifer matches Mojang Java NoiseBasedAquifer >= 99.95% across chunks")
+    void precompiledVanillaOverworldAquiferMatchesMojangJava() {
+        assertTrue(NativeCpuWorldgenBridge.isAvailable(), "Bundled libgoldleaf_worldgen_vanilla.so must load");
+        final var registries = org.bukkit.support.RegistryHelper.registryAccess();
+        final var noiseGetter = registries.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE);
+        final var settingsLookup = registries.lookupOrThrow(net.minecraft.core.registries.Registries.NOISE_SETTINGS);
+        final var owSettings = settingsLookup.getOrThrow(net.minecraft.world.level.levelgen.NoiseGeneratorSettings.OVERWORLD).value();
+        final long worldSeed = 42424242L;
+        final var rs = net.minecraft.world.level.levelgen.RandomState.create(noiseGetter, worldSeed, owSettings);
+        final var compileCtx = rs.paper$compileContext();
+        final var optCfg = new io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass.OptimizationConfig(false, true, true, false, true);
+        final var cEmitter = new CpuSimdCBackendEmitter();
+        final var dynCfg = new CpuSimdCBackendEmitter.DynamicSeedConfig(true, "gl_v_ow_");
+
+        final var terrainLowered = DensityFunctionIrLowerer.lowerSplitForSectionFill(
+            owSettings.noiseRouter().finalDensity(), compileCtx, "gl_cpu_terrain_minecraft_overworld", false, true
+        );
+        assertTrue(terrainLowered.isSupported());
+        final var terrainSeeds = DensityFunctionIrLowerer.SeedTables.extract(terrainLowered.module());
+        final var aqProg = GpuCarverAquiferCompiler.compileForCpu(
+            owSettings, rs, cEmitter, EmitOptions.gpuFp64(), "gl_cpu_aq_minecraft_overworld", dynCfg
+        );
+        assertTrue(aqProg != null && aqProg.seedTables() != null);
+
+        final net.minecraft.world.level.levelgen.Aquifer.FluidStatus lavaStatus =
+            new net.minecraft.world.level.levelgen.Aquifer.FluidStatus(-54, net.minecraft.world.level.block.Blocks.LAVA.defaultBlockState());
+        final net.minecraft.world.level.levelgen.Aquifer.FluidStatus seaStatus =
+            new net.minecraft.world.level.levelgen.Aquifer.FluidStatus(owSettings.seaLevel(), owSettings.defaultFluid());
+        final net.minecraft.world.level.levelgen.Aquifer.FluidPicker fluidPicker =
+            (x, y, z) -> y < Math.min(-54, owSettings.seaLevel()) ? lavaStatus : seaStatus;
+
+        final int[][] chunks = { {0, 0}, {5, -3}, {-8, 12}, {17, 9} };
+        long totalVoxels = 0L;
+        long mismatches = 0L;
+        long undergroundCaveAir = 0L;
+        long undergroundWater = 0L;
+        long undergroundLava = 0L;
+
+        try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+            final MemorySegment tPadj = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, terrainSeeds.perlinPAdj());
+            final MemorySegment tOrig = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, terrainSeeds.perlinOrigins());
+            final MemorySegment aqPadj = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_INT, aqProg.seedTables().perlinPAdj());
+            final MemorySegment aqOrig = arena.allocateFrom(java.lang.foreign.ValueLayout.JAVA_DOUBLE, aqProg.seedTables().perlinOrigins());
+            final MemorySegment vox = arena.allocate(24L * 4096L);
+            final MemorySegment events = arena.allocate(GpuCarverAquiferCompiler.MAX_CARVER_EVENTS * 4L);
+            final MemorySegment evCnt = arena.allocate(4L);
+
+            for (final int[] cc : chunks) {
+                final int minX = cc[0] << 4;
+                final int minZ = cc[1] << 4;
+                final int minY = -64;
+                assertTrue(NativeCpuWorldgenBridge.invokeVanillaTerrainU8Chunk(
+                    NativeCpuWorldgenBridge.DIM_OVERWORLD, minX, minY, minZ, 24, owSettings.seaLevel(), Math.min(-54, owSettings.seaLevel()),
+                    CpuSimdCBackendEmitter.TERRAIN_U8_FLAG_USE_AQUIFER, vox, tPadj, tOrig
+                ));
+                assertTrue(NativeCpuWorldgenBridge.invokeVanillaApplyAquiferChunk(
+                    NativeCpuWorldgenBridge.DIM_OVERWORLD, vox, minX, minY, minZ, 24, owSettings.seaLevel(), Math.min(-54, owSettings.seaLevel()), 0,
+                    aqProg.aqSeedLo(), aqProg.aqSeedHi(), events, GpuCarverAquiferCompiler.MAX_CARVER_EVENTS, evCnt, aqPadj, aqOrig
+                ));
+                final byte[] nativeVoxels = vox.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+
+                final var volume = new net.minecraft.world.level.levelgen.densityfunction.DensityVolume(16, 384, 16, minX, minY, minZ);
+                try (var nc = new net.minecraft.world.level.levelgen.NoiseChunk(
+                    rs, net.minecraft.world.level.levelgen.Beardifier.EMPTY, owSettings, fluidPicker,
+                    net.minecraft.world.level.levelgen.blending.Blender.empty(), volume
+                )) {
+                    final var finalDensity = nc.cachingSamplers().get(owSettings.noiseRouter().finalDensity());
+                    final var aquifer = nc.aquifer();
+                    try (var densityBuf = finalDensity.sampleVolume(volume)) {
+                        for (int lz = 0; lz < 16; lz++) {
+                            final int bx = minX;
+                            final int bz = minZ + lz;
+                            for (int lx = 0; lx < 16; lx++) {
+                                for (int ry = 383; ry >= 0; ry--) {
+                                    final int by = minY + ry;
+                                    final float d = densityBuf.get(volume.indexUnchecked(lx, ry, lz));
+                                    final var javaState = aquifer.computeSubstance(bx + lx, by, bz, d);
+                                    final int expectedCode;
+                                    if (javaState == null || javaState.equals(owSettings.defaultBlock())) {
+                                        expectedCode = 1;
+                                    } else if (javaState.isAir()) {
+                                        expectedCode = 0;
+                                    } else if (javaState.equals(owSettings.defaultFluid())) {
+                                        expectedCode = 2;
+                                    } else if (javaState.is(net.minecraft.world.level.block.Blocks.LAVA)) {
+                                        expectedCode = 3;
+                                    } else {
+                                        expectedCode = 1;
+                                    }
+                                    final int idx = ((ry >> 4) << 12) | ((ry & 15) << 8) | (lz << 4) | lx;
+                                    final int actualCode = nativeVoxels[idx] & 0xFF;
+                                    totalVoxels++;
+                                    if (actualCode != expectedCode) {
+                                        mismatches++;
+                                    }
+                                    if (by < 40 && by > -54) {
+                                        if (actualCode == 0) undergroundCaveAir++;
+                                        else if (actualCode == 2) undergroundWater++;
+                                        else if (actualCode == 3) undergroundLava++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        final double matchPct = 100.0 * (1.0 - (double) mismatches / (double) totalVoxels);
+        assertTrue(undergroundCaveAir > 500, "Native CPU C11 aquifers must preserve underground cave air (got " + undergroundCaveAir + ")");
+        assertTrue(matchPct >= 99.95,
+            "Native CPU C11 Overworld terrain+aquifer parity vs Mojang Java must be >= 99.95% (got "
+                + String.format(java.util.Locale.ROOT, "%.4f%%", matchPct) + ", mismatches=" + mismatches + "/" + totalVoxels
+                + ", caveAir=" + undergroundCaveAir + ", water=" + undergroundWater + ", lava=" + undergroundLava + ")");
+    }
+
+    @Test
+    @DisplayName("Worldgen prebuilt UnsatisfiedLinkError retries bundled C11 source compile without -lpthread")
+    void worldgenPrebuiltUnsatisfiedLinkErrorRetriesBundledSourceCompile(@TempDir final Path tempDir) throws Throwable {
+        final String osName = System.getProperty("os.name", "");
+        final String osArch = System.getProperty("os.arch", "");
+        if (dev.leafcraft.goldleaf.nativeaccel.NativeLibraryFallbackCompiler.resolveHostCompiler(osName) == null) {
+            return;
+        }
+        final java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        try (var arena = java.lang.foreign.Arena.ofConfined()) {
+            final var loaded = dev.leafcraft.goldleaf.nativeaccel.NativeLibraryFallbackCompiler.loadWithSourceFallback(
+                "goldleaf_worldgen_vanilla",
+                NativeCpuWorldgenBridge.class,
+                osName,
+                osArch,
+                tempDir,
+                path -> {
+                    if (attempts.getAndIncrement() == 0) {
+                        throw new UnsatisfiedLinkError("simulated GLIBC_2.38 not found for " + path);
+                    }
+                    return java.lang.foreign.SymbolLookup.libraryLookup(path, arena);
+                }
+            );
+            assertTrue(loaded != null && loaded.compiledFromSource(), "Worldgen fallback must compile bundled C11 sources after UnsatisfiedLinkError");
+            assertEquals(2, attempts.get());
+            final var abiFn = java.lang.foreign.Linker.nativeLinker().downcallHandle(
+                loaded.handle().findOrThrow("goldleaf_worldgen_abi_version"),
+                java.lang.foreign.FunctionDescriptor.of(java.lang.foreign.ValueLayout.JAVA_INT)
+            );
+            assertEquals(NativeCpuWorldgenBridge.EXPECTED_ABI_VERSION, (int) abiFn.invokeExact());
+            assertTrue(loaded.handle().find("gl_wg_vanilla_apply_aquifer_chunk").isPresent(),
+                "Source-compiled worldgen library must export gl_wg_vanilla_apply_aquifer_chunk");
         }
     }
 

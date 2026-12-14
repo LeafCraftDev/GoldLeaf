@@ -54,10 +54,27 @@ public final class RegionShellPool {
     }
 
     public static boolean release(final @Nullable RegionizedWorldData shell) {
-        if (shell == null || shell.world == null) {
+        if (shell == null) {
+            return false;
+        }
+        if (shell.world == null) {
+            shell.destroyForRetirement();
             return false;
         }
         return forWorld(shell.world).releaseShell(shell);
+    }
+
+    public static void clearWorld(final @Nullable ServerLevel world) {
+        if (world == null) {
+            return;
+        }
+        final RegionShellPool pool;
+        synchronized (POOLS) {
+            pool = POOLS.remove(world);
+        }
+        if (pool != null) {
+            pool.clear();
+        }
     }
 
     public RegionizedWorldData acquireShell(
@@ -76,21 +93,32 @@ public final class RegionShellPool {
     }
 
     public boolean releaseShell(final @Nullable RegionizedWorldData shell) {
-        if (shell == null || this.maxSize == 0) {
+        if (shell == null) {
+            return false;
+        }
+        if (this.maxSize == 0) {
+            shell.destroyForRetirement();
             return false;
         }
         if (!shell.canPool()) {
             this.rejectedNonEmpty.incrementAndGet();
+            shell.destroyForRetirement();
             return false;
         }
         if (this.currentSize.incrementAndGet() > this.maxSize) {
             this.currentSize.decrementAndGet();
+            shell.destroyForRetirement();
             return false;
         }
         try {
             shell.resetForPool();
         } catch (final Throwable t) {
             this.currentSize.decrementAndGet();
+            try {
+                shell.destroyForRetirement();
+            } catch (final Throwable destroyErr) {
+                t.addSuppressed(destroyErr);
+            }
             throw t;
         }
         this.pool.offerFirst(shell);
@@ -118,8 +146,10 @@ public final class RegionShellPool {
     }
 
     public void clear() {
-        while (this.pool.pollFirst() != null) {
+        RegionizedWorldData pooled;
+        while ((pooled = this.pool.pollFirst()) != null) {
             this.currentSize.decrementAndGet();
+            pooled.destroyForRetirement();
         }
     }
 

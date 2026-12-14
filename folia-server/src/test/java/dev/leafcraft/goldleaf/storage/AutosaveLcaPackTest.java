@@ -2,9 +2,9 @@ package dev.leafcraft.goldleaf.storage;
 
 import dev.leafcraft.goldleaf.compute.GoldLeafComputeServiceImpl;
 import dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter;
-import dev.leafcraft.goldleaf.compute.LcaModeAPackKernel;
+import dev.leafcraft.goldleaf.compute.LcaSectionPackKernel;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.papermc.paper.compute.ComputeService;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -29,12 +29,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Gate 1 tests for {@link LcaModeAPackKernel} and {@link AutosaveLcaModeAPackCoordinator}
+ * Gate 1 tests for {@link LcaSectionPackKernel} and {@link AutosaveLcaPackCoordinator}
  * ({@code goldleaf-ADR-027} §3.1, §5): voxel-exact Mode A parity, {@code .lca} wire round-trip,
  * {@code P2_STEADY_STATE_IO_NET} preemption, 64-section micro-batching, single-lease accounting,
  * and circuit-breaker fail-open ({@code S-002}, {@code S-004}, {@code S-005}).
  */
-class AutosaveLcaModeAPackTest {
+class AutosaveLcaPackTest {
 
     private static GoldLeafWorkloadArbiter.ArbiterPolicy policy(
         final boolean enabled,
@@ -75,12 +75,12 @@ class AutosaveLcaModeAPackTest {
         );
     }
 
-    private static List<LcaModeAPackKernel.SectionInput> buildDiverseSections(final int count, final long seed) {
+    private static List<LcaSectionPackKernel.SectionInput> buildDiverseSections(final int count, final long seed) {
         final Random rng = new Random(seed);
-        final List<LcaModeAPackKernel.SectionInput> sections = new ArrayList<>(count);
+        final List<LcaSectionPackKernel.SectionInput> sections = new ArrayList<>(count);
         for (int s = 0; s < count; s++) {
             final int kind = s % 6;
-            final byte[] ords = new byte[LcaModeAPackKernel.SECTION_VOXELS];
+            final byte[] ords = new byte[LcaSectionPackKernel.SECTION_VOXELS];
             final int palLen;
             switch (kind) {
                 case 0 -> {
@@ -110,7 +110,7 @@ class AutosaveLcaModeAPackTest {
                 case 3 -> {
                     // Busy 16-state survival base / redstone farm section
                     palLen = 16;
-                    for (int i = 0; i < LcaModeAPackKernel.SECTION_VOXELS; i++) {
+                    for (int i = 0; i < LcaSectionPackKernel.SECTION_VOXELS; i++) {
                         final int r = rng.nextInt(100);
                         ords[i] = r < 72 ? 0 : (byte) (1 + rng.nextInt(15));
                     }
@@ -118,7 +118,7 @@ class AutosaveLcaModeAPackTest {
                 case 4 -> {
                     // High-entropy random 16-state section (tests overflow -> CPU flat fallback)
                     palLen = 16;
-                    for (int i = 0; i < LcaModeAPackKernel.SECTION_VOXELS; i++) {
+                    for (int i = 0; i < LcaSectionPackKernel.SECTION_VOXELS; i++) {
                         ords[i] = (byte) rng.nextInt(16);
                     }
                 }
@@ -132,33 +132,33 @@ class AutosaveLcaModeAPackTest {
             for (int k = 0; k < palLen; k++) {
                 runtimeIds[k] = 100 + s * 32 + k;
             }
-            sections.add(new LcaModeAPackKernel.SectionInput(ords, runtimeIds));
+            sections.add(new LcaSectionPackKernel.SectionInput(ords, runtimeIds));
         }
         return sections;
     }
 
-    private static int[] expectedRuntimeVoxels(final LcaModeAPackKernel.SectionInput input) {
-        final int[] out = new int[LcaModeAPackKernel.SECTION_VOXELS];
+    private static int[] expectedRuntimeVoxels(final LcaSectionPackKernel.SectionInput input) {
+        final int[] out = new int[LcaSectionPackKernel.SECTION_VOXELS];
         final byte[] ords = input.localOrdinals4096();
         final int[] pal = input.paletteRuntimeIds();
-        for (int i = 0; i < LcaModeAPackKernel.SECTION_VOXELS; i++) {
+        for (int i = 0; i < LcaSectionPackKernel.SECTION_VOXELS; i++) {
             out[i] = pal[Byte.toUnsignedInt(ords[i])];
         }
         return out;
     }
 
-    private static int[] decodeResultVoxels(final LcaModeAPackKernel.DecodedSection decoded) {
-        final int[] out = new int[LcaModeAPackKernel.SECTION_VOXELS];
-        if (decoded.outMode() == LcaModeAPackKernel.OUT_MODE_UNIFORM) {
+    private static int[] decodeResultVoxels(final LcaSectionPackKernel.DecodedSection decoded) {
+        final int[] out = new int[LcaSectionPackKernel.SECTION_VOXELS];
+        if (decoded.outMode() == LcaSectionPackKernel.OUT_MODE_UNIFORM) {
             Arrays.fill(out, decoded.uniformStateId());
             return out;
         }
-        final LcaModeABlockSection sec = decoded.modeASection();
-        assertNotNull(sec, "Non-uniform decoded section must carry a validated LcaModeABlockSection");
-        final int[] ords = new int[LcaModeAPackKernel.SECTION_VOXELS];
+        final LcaBlockSection sec = decoded.lcaSection();
+        assertNotNull(sec, "Non-uniform decoded section must carry a validated LcaBlockSection");
+        final int[] ords = new int[LcaSectionPackKernel.SECTION_VOXELS];
         sec.materializeOrdinals(ords);
         final int[] pal = sec.paletteRuntimeIds();
-        for (int i = 0; i < LcaModeAPackKernel.SECTION_VOXELS; i++) {
+        for (int i = 0; i < LcaSectionPackKernel.SECTION_VOXELS; i++) {
             out[i] = pal[ords[i]];
         }
         // Also verify wire serialization succeeds with valid length
@@ -168,19 +168,19 @@ class AutosaveLcaModeAPackTest {
     }
 
     @Test
-    void testGpuAndCpuPackProduceVoxelExactModeARoundTrip(@TempDir final Path cacheDir) {
-        final List<LcaModeAPackKernel.SectionInput> inputs = buildDiverseSections(20, 0xA05A_2026L);
+    void testGpuAndCpuPackProduceVoxelExactLcaRoundTrip(@TempDir final Path cacheDir) {
+        final List<LcaSectionPackKernel.SectionInput> inputs = buildDiverseSections(20, 0xA05A_2026L);
         final GoldLeafWorkloadArbiter arbiter = new GoldLeafWorkloadArbiter(policy(true, true, 16, 250L));
         final long t0 = TimeUnit.SECONDS.toNanos(100L);
 
         // 1. CPU-forced path
         try (GoldLeafComputeServiceImpl cpuService = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir, true, arbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir, true, arbiter
         );
              ComputeService.ComputeKernelHandle cpuHandle = cpuService.openBuiltInKernel(
-                 "test:autosave_cpu", LcaModeAPackKernel.KERNEL_ID
+                 "test:autosave_cpu", LcaSectionPackKernel.KERNEL_ID
              )) {
-            final AutosaveLcaModeAPackCoordinator.BatchResult cpuRes = AutosaveLcaModeAPackCoordinator.packBatch(
+            final AutosaveLcaPackCoordinator.BatchResult cpuRes = AutosaveLcaPackCoordinator.packBatch(
                 inputs, arbiter, cpuService, cpuHandle, t0
             );
             assertEquals(inputs.size(), cpuRes.sections().size());
@@ -198,18 +198,18 @@ class AutosaveLcaModeAPackTest {
 
         // 2. Live OpenCL GPU path (when GPU is available on host)
         try (GoldLeafComputeServiceImpl gpuService = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir, false, arbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir, false, arbiter
         );
              ComputeService.ComputeKernelHandle gpuHandle = gpuService.openBuiltInKernel(
-                 "test:autosave_gpu", LcaModeAPackKernel.KERNEL_ID
+                 "test:autosave_gpu", LcaSectionPackKernel.KERNEL_ID
              )) {
-            final AutosaveLcaModeAPackCoordinator.BatchResult gpuRes = AutosaveLcaModeAPackCoordinator.packBatch(
+            final AutosaveLcaPackCoordinator.BatchResult gpuRes = AutosaveLcaPackCoordinator.packBatch(
                 inputs, arbiter, gpuService, gpuHandle, t0
             );
             assertEquals(inputs.size(), gpuRes.sections().size());
             assertEquals(1, gpuRes.microBatchDispatches());
             if (gpuService.isGpuAvailable()) {
-                assertTrue(gpuHandle.isGpuCompiled(), "LcaModeAPackKernel must compile cleanly on OpenCL 1.2 GPU");
+                assertTrue(gpuHandle.isGpuCompiled(), "LcaSectionPackKernel must compile cleanly on OpenCL 1.2 GPU");
                 assertTrue(gpuRes.usedGpu(), "Expected OpenCL GPU execution for >= 16 sections");
                 assertTrue(gpuRes.gpuPackedCount() >= 14, "Expected majority of sections packed on GPU, got " + gpuRes.gpuPackedCount());
             }
@@ -232,32 +232,32 @@ class AutosaveLcaModeAPackTest {
         final long t0 = TimeUnit.SECONDS.toNanos(50L);
 
         try (GoldLeafComputeServiceImpl service = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir, true, arbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir, true, arbiter
         );
              ComputeService.ComputeKernelHandle handle = service.openBuiltInKernel(
-                 "test:autosave_arbiter", LcaModeAPackKernel.KERNEL_ID
+                 "test:autosave_arbiter", LcaSectionPackKernel.KERNEL_ID
              )) {
             // Sub-threshold batch (< 16) spills without dispatching
-            final List<LcaModeAPackKernel.SectionInput> small = buildDiverseSections(8, 1L);
-            final AutosaveLcaModeAPackCoordinator.BatchResult smallRes =
-                AutosaveLcaModeAPackCoordinator.packBatch(small, arbiter, service, handle, t0);
+            final List<LcaSectionPackKernel.SectionInput> small = buildDiverseSections(8, 1L);
+            final AutosaveLcaPackCoordinator.BatchResult smallRes =
+                AutosaveLcaPackCoordinator.packBatch(small, arbiter, service, handle, t0);
             assertEquals(GoldLeafWorkloadArbiter.SpillReason.BELOW_BATCH_THRESHOLD, smallRes.lastSpillReason());
             assertEquals(0, smallRes.microBatchDispatches());
             assertEquals(8, smallRes.sections().size());
 
             // Active P1 worldgen preempts P2
-            final List<LcaModeAPackKernel.SectionInput> wave16 = buildDiverseSections(16, 2L);
+            final List<LcaSectionPackKernel.SectionInput> wave16 = buildDiverseSections(16, 2L);
             final GoldLeafWorkloadArbiter.Lease wgLease = arbiter.enterWorldgenWave(16L * 1024L * 1024L, t0);
-            final AutosaveLcaModeAPackCoordinator.BatchResult wgSpill =
-                AutosaveLcaModeAPackCoordinator.packBatch(wave16, arbiter, service, handle, t0);
+            final AutosaveLcaPackCoordinator.BatchResult wgSpill =
+                AutosaveLcaPackCoordinator.packBatch(wave16, arbiter, service, handle, t0);
             assertEquals(GoldLeafWorkloadArbiter.SpillReason.WORLDGEN_ACTIVE_PREEMPTED, wgSpill.lastSpillReason());
             assertEquals(0, wgSpill.microBatchDispatches());
             wgLease.close();
 
             // Still within 250ms quiet window -> preempted
             final long tWithinQuiet = t0 + TimeUnit.MILLISECONDS.toNanos(100L);
-            final AutosaveLcaModeAPackCoordinator.BatchResult quietSpill =
-                AutosaveLcaModeAPackCoordinator.packBatch(wave16, arbiter, service, handle, tWithinQuiet);
+            final AutosaveLcaPackCoordinator.BatchResult quietSpill =
+                AutosaveLcaPackCoordinator.packBatch(wave16, arbiter, service, handle, tWithinQuiet);
             assertEquals(GoldLeafWorkloadArbiter.SpillReason.WORLDGEN_ACTIVE_PREEMPTED, quietSpill.lastSpillReason());
             assertEquals(0, quietSpill.microBatchDispatches());
 
@@ -273,17 +273,17 @@ class AutosaveLcaModeAPackTest {
             );
             assertTrue(p0.admittedGpu());
             try (GoldLeafWorkloadArbiter.Lease ignored = p0.lease()) {
-                final AutosaveLcaModeAPackCoordinator.BatchResult p0Spill =
-                    AutosaveLcaModeAPackCoordinator.packBatch(wave16, arbiter, service, handle, tAfterQuiet);
+                final AutosaveLcaPackCoordinator.BatchResult p0Spill =
+                    AutosaveLcaPackCoordinator.packBatch(wave16, arbiter, service, handle, tAfterQuiet);
                 assertEquals(GoldLeafWorkloadArbiter.SpillReason.P0_BURST_PREEMPTED, p0Spill.lastSpillReason());
                 assertEquals(0, p0Spill.microBatchDispatches());
             }
 
             // Large 80-section batch slices into 2 micro-batches (64 + 16) with exactly 2 P2 admissions
             final long admittedBefore = arbiter.snapshot().p2Admitted();
-            final List<LcaModeAPackKernel.SectionInput> large80 = buildDiverseSections(80, 3L);
-            final AutosaveLcaModeAPackCoordinator.BatchResult largeRes =
-                AutosaveLcaModeAPackCoordinator.packBatch(large80, arbiter, service, handle, tAfterQuiet);
+            final List<LcaSectionPackKernel.SectionInput> large80 = buildDiverseSections(80, 3L);
+            final AutosaveLcaPackCoordinator.BatchResult largeRes =
+                AutosaveLcaPackCoordinator.packBatch(large80, arbiter, service, handle, tAfterQuiet);
             assertEquals(80, largeRes.sections().size());
             assertEquals(2, largeRes.microBatchDispatches());
             assertEquals(GoldLeafWorkloadArbiter.SpillReason.NONE, largeRes.lastSpillReason());
@@ -297,20 +297,20 @@ class AutosaveLcaModeAPackTest {
     void testCircuitBreakerOpenFailsOpenToCpu(@TempDir final Path cacheDir) {
         final GoldLeafWorkloadArbiter arbiter = new GoldLeafWorkloadArbiter(policy(true, true, 16, 250L));
         final long t0 = TimeUnit.SECONDS.toNanos(10L);
-        final List<LcaModeAPackKernel.SectionInput> inputs = buildDiverseSections(16, 99L);
+        final List<LcaSectionPackKernel.SectionInput> inputs = buildDiverseSections(16, 99L);
 
         try (GoldLeafComputeServiceImpl service = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir, true, arbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir, true, arbiter
         );
              ComputeService.ComputeKernelHandle handle = service.openBuiltInKernel(
-                 "test:autosave_cb", LcaModeAPackKernel.KERNEL_ID
+                 "test:autosave_cb", LcaSectionPackKernel.KERNEL_ID
              )) {
             // Trip the compute circuit breaker OPEN
             for (int i = 0; i < 8; i++) {
                 service.gpuCircuitBreaker().recordFailure(-5, "simulated-fault", null);
             }
-            final AutosaveLcaModeAPackCoordinator.BatchResult res =
-                AutosaveLcaModeAPackCoordinator.packBatch(inputs, arbiter, service, handle, t0);
+            final AutosaveLcaPackCoordinator.BatchResult res =
+                AutosaveLcaPackCoordinator.packBatch(inputs, arbiter, service, handle, t0);
             assertEquals(GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN, res.lastSpillReason());
             assertEquals(0, res.microBatchDispatches());
             assertEquals(16, res.cpuFallbackCount());
@@ -322,26 +322,26 @@ class AutosaveLcaModeAPackTest {
 
     @Test
     void testTrySnapshotFromRuntimeVoxelsBounds() {
-        final int[] uniform = new int[LcaModeAPackKernel.SECTION_VOXELS];
+        final int[] uniform = new int[LcaSectionPackKernel.SECTION_VOXELS];
         Arrays.fill(uniform, 7);
-        assertNull(AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(uniform));
+        assertNull(AutosaveLcaPackCoordinator.trySnapshotFromRuntimeVoxels(uniform));
 
-        final int[] sixteen = new int[LcaModeAPackKernel.SECTION_VOXELS];
+        final int[] sixteen = new int[LcaSectionPackKernel.SECTION_VOXELS];
         for (int i = 0; i < sixteen.length; i++) {
             sixteen[i] = 500 + (i & 15);
         }
-        final LcaModeAPackKernel.SectionInput snap = AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(sixteen);
+        final LcaSectionPackKernel.SectionInput snap = AutosaveLcaPackCoordinator.trySnapshotFromRuntimeVoxels(sixteen);
         assertNotNull(snap);
         assertEquals(16, snap.paletteRuntimeIds().length);
         assertArrayEquals(sixteen, expectedRuntimeVoxels(snap));
 
         final int[] seventeen = Arrays.copyOf(sixteen, sixteen.length);
         seventeen[4095] = 9999;
-        assertNull(AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(seventeen));
+        assertNull(AutosaveLcaPackCoordinator.trySnapshotFromRuntimeVoxels(seventeen));
     }
 
     @Test
-    void testDirtyModeAAndOffHeapSnapshotRepackParity(@TempDir final Path cacheDir) {
+    void testDirtyLcaAndOffHeapSnapshotRepackParity(@TempDir final Path cacheDir) {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
 
@@ -357,14 +357,14 @@ class AutosaveLcaModeAPackTest {
         final int planksId = Block.getId(oakPlanks);
         final int cobbleId = Block.getId(cobble);
 
-        final int[] baseVoxels = new int[LcaModeAPackKernel.SECTION_VOXELS];
+        final int[] baseVoxels = new int[LcaSectionPackKernel.SECTION_VOXELS];
         for (int y = 0; y < 16; y++) {
             final int fill = y < 6 ? stoneId : y < 10 ? dirtId : airId;
             Arrays.fill(baseVoxels, y << 8, (y + 1) << 8, fill);
         }
 
-        // 1. Heap GoldLeafModeABlockSectionBacking dirty snapshot -> repack parity
-        final GoldLeafModeABlockSectionBacking modeA = GoldLeafModeABlockSectionBacking.fromRuntimeVoxels(
+        // 1. Heap GoldLeafDirectBlockSectionBacking dirty snapshot -> repack parity
+        final GoldLeafDirectBlockSectionBacking modeA = GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(
             baseVoxels, "minecraft:overworld", Block::stateById, Block::getId
         );
         assertNotNull(modeA);
@@ -381,37 +381,37 @@ class AutosaveLcaModeAPackTest {
         assertNotNull(merged);
         assertArrayEquals(expected, merged, "Dirty Mode A merged snapshot must match edits");
 
-        final LcaModeAPackKernel.SectionInput singleInput =
-            AutosaveLcaModeAPackCoordinator.trySnapshotFromRuntimeVoxels(merged);
+        final LcaSectionPackKernel.SectionInput singleInput =
+            AutosaveLcaPackCoordinator.trySnapshotFromRuntimeVoxels(merged);
         assertNotNull(singleInput);
 
         // 2. Pack a 16-section batch (simulating cross-chunk background compaction) and reconstruct Mode A backing
-        final List<LcaModeAPackKernel.SectionInput> batch = new ArrayList<>(16);
+        final List<LcaSectionPackKernel.SectionInput> batch = new ArrayList<>(16);
         for (int s = 0; s < 16; s++) {
             batch.add(singleInput);
         }
         final GoldLeafWorkloadArbiter arbiter = new GoldLeafWorkloadArbiter(policy(true, true, 16, 250L));
-        final long microBefore = AutosaveLcaModeAPackCoordinator.totalMicroBatches();
+        final long microBefore = AutosaveLcaPackCoordinator.totalMicroBatches();
         try (GoldLeafComputeServiceImpl service = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir, false, arbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir, false, arbiter
         );
              ComputeService.ComputeKernelHandle handle = service.openBuiltInKernel(
-                 "test:bg_compaction_pack", LcaModeAPackKernel.KERNEL_ID
+                 "test:bg_compaction_pack", LcaSectionPackKernel.KERNEL_ID
              )) {
-            final AutosaveLcaModeAPackCoordinator.BatchResult result = AutosaveLcaModeAPackCoordinator.packBatch(
+            final AutosaveLcaPackCoordinator.BatchResult result = AutosaveLcaPackCoordinator.packBatch(
                 batch, arbiter, service, handle, TimeUnit.SECONDS.toNanos(10L)
             );
             assertEquals(16, result.sections().size());
             assertEquals(1, result.microBatchDispatches());
-            assertTrue(AutosaveLcaModeAPackCoordinator.totalMicroBatches() > microBefore);
+            assertTrue(AutosaveLcaPackCoordinator.totalMicroBatches() > microBefore);
 
-            final LcaModeABlockSection packed = result.sections().get(0).modeASection();
+            final LcaBlockSection packed = result.sections().get(0).lcaSection();
             assertNotNull(packed);
-            final GoldLeafModeABlockSectionBacking reconstructed = GoldLeafModeABlockSectionBacking.fromExtracted(
+            final GoldLeafDirectBlockSectionBacking reconstructed = GoldLeafDirectBlockSectionBacking.fromExtracted(
                 packed, "minecraft:overworld", Block::stateById, Block::getId
             );
             assertNotNull(reconstructed);
-            for (int i = 0; i < LcaModeAPackKernel.SECTION_VOXELS; i++) {
+            for (int i = 0; i < LcaSectionPackKernel.SECTION_VOXELS; i++) {
                 assertEquals(expected[i], Block.getId(reconstructed.getByIndex(i)), "Voxel mismatch at " + i);
             }
         }
@@ -437,10 +437,10 @@ class AutosaveLcaModeAPackTest {
 
         // CPU-only host (forceCpuFallback = true): must short-circuit false even when config is enabled
         try (GoldLeafComputeServiceImpl cpuOnly = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir.resolve("cpu"), true, enabledArbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir.resolve("cpu"), true, enabledArbiter
         )) {
-            assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, cpuOnly));
-            assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, null));
+            assertFalse(AutosaveLcaPackCoordinator.isGpuPackingActive(enabledArbiter, cpuOnly));
+            assertFalse(AutosaveLcaPackCoordinator.isGpuPackingActive(enabledArbiter, null));
         }
 
         // Disabled compute service: must short-circuit false
@@ -450,17 +450,17 @@ class AutosaveLcaModeAPackTest {
         try (GoldLeafComputeServiceImpl disabledCompute = new GoldLeafComputeServiceImpl(
             () -> computeDisabled, cacheDir.resolve("disabled"), false, enabledArbiter
         )) {
-            assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, disabledCompute));
+            assertFalse(AutosaveLcaPackCoordinator.isGpuPackingActive(enabledArbiter, disabledCompute));
         }
 
         // GPU-capable host: active iff arbiter + autosave flag + compute + already-initialized GPU are all enabled
         try (GoldLeafComputeServiceImpl gpuService = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir.resolve("gpu"), false, enabledArbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir.resolve("gpu"), false, enabledArbiter
         )) {
             final boolean wasInitialized = dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.isInitializedAndAvailable();
             assertEquals(
                 gpuService.isGpuInitializedAndAvailable(),
-                AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, gpuService),
+                AutosaveLcaPackCoordinator.isGpuPackingActive(enabledArbiter, gpuService),
                 "isGpuPackingActive must consult non-initializing isGpuInitializedAndAvailable()"
             );
             if (!wasInitialized) {
@@ -487,18 +487,18 @@ class AutosaveLcaModeAPackTest {
             assertEquals(availableAfterInit, gpuService.isGpuInitializedAndAvailable());
             assertEquals(
                 availableAfterInit,
-                AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, gpuService)
+                AutosaveLcaPackCoordinator.isGpuPackingActive(enabledArbiter, gpuService)
             );
-            assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(disabledFlagArbiter, gpuService));
-            assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(disabledArbiter, gpuService));
+            assertFalse(AutosaveLcaPackCoordinator.isGpuPackingActive(disabledFlagArbiter, gpuService));
+            assertFalse(AutosaveLcaPackCoordinator.isGpuPackingActive(disabledArbiter, gpuService));
         }
 
         // forceCpuFallback=true must report false for both isGpuAvailable() and isGpuInitializedAndAvailable()
         try (GoldLeafComputeServiceImpl cpuOnly = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir.resolve("cpuonly"), true, enabledArbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir.resolve("cpuonly"), true, enabledArbiter
         )) {
             assertFalse(cpuOnly.isGpuInitializedAndAvailable());
-            assertFalse(AutosaveLcaModeAPackCoordinator.isGpuPackingActive(enabledArbiter, cpuOnly));
+            assertFalse(AutosaveLcaPackCoordinator.isGpuPackingActive(enabledArbiter, cpuOnly));
         }
     }
 
@@ -513,13 +513,13 @@ class AutosaveLcaModeAPackTest {
         final BlockState oak = Blocks.OAK_PLANKS.defaultBlockState();
         final int[] palIds = new int[] {Block.getId(air), Block.getId(stone), Block.getId(dirt), Block.getId(oak)};
 
-        final byte[] ords = new byte[LcaModeAPackKernel.SECTION_VOXELS];
+        final byte[] ords = new byte[LcaSectionPackKernel.SECTION_VOXELS];
         for (int y = 0; y < 16; y++) {
             final byte o = (byte) (y < 6 ? 1 : y < 9 ? 2 : y == 10 ? 3 : 0);
             Arrays.fill(ords, y << 8, (y + 1) << 8, o);
         }
-        final LcaModeAPackKernel.SectionInput sectionInput = new LcaModeAPackKernel.SectionInput(ords, palIds);
-        final List<LcaModeAPackKernel.SectionInput> batch = new ArrayList<>(16);
+        final LcaSectionPackKernel.SectionInput sectionInput = new LcaSectionPackKernel.SectionInput(ords, palIds);
+        final List<LcaSectionPackKernel.SectionInput> batch = new ArrayList<>(16);
         for (int i = 0; i < 16; i++) {
             batch.add(sectionInput);
         }
@@ -528,13 +528,13 @@ class AutosaveLcaModeAPackTest {
         final GoldLeafWorkloadArbiter arbiter = new GoldLeafWorkloadArbiter(policy(true, true, 16, 250L));
 
         try (GoldLeafComputeServiceImpl service = new GoldLeafComputeServiceImpl(
-            AutosaveLcaModeAPackTest::computePolicy, cacheDir, false, arbiter
+            AutosaveLcaPackTest::computePolicy, cacheDir, false, arbiter
         );
              ComputeService.ComputeKernelHandle handle = service.openBuiltInKernel(
-                 "test:direct_slab_pack", LcaModeAPackKernel.KERNEL_ID
+                 "test:direct_slab_pack", LcaSectionPackKernel.KERNEL_ID
              )) {
-            final AutosaveLcaModeAPackCoordinator.SlabBatchResult res =
-                AutosaveLcaModeAPackCoordinator.packBatchToSlab(
+            final AutosaveLcaPackCoordinator.SlabBatchResult res =
+                AutosaveLcaPackCoordinator.packBatchToSlab(
                     batch,
                     SectionPackSink.ATTACH_RAM_AND_FLUSH_DISK,
                     arbiter,
@@ -555,14 +555,14 @@ class AutosaveLcaModeAPackTest {
             assertFalse(slab.isFreed());
             assertEquals(0L, arena.totalSlabsRecycled());
 
-            // Activate off-heap RAM backings from slab slices, verify 4,096-voxel parity, emit DirectModeASectionRef,
+            // Activate off-heap RAM backings from slab slices, verify 4,096-voxel parity, emit DirectSectionRef,
             // then release attach pins, RAM leases, and gather-write pins (simulating stale-epoch abort + disk flush).
-            for (final AutosaveLcaModeAPackCoordinator.SlabSliceHandle slice : res.slices()) {
-                assertNotNull(slice.toDirectModeASectionRef(), "DirectModeASectionRef must be non-null");
-                final GoldLeafOffHeapModeABlockSectionBacking offHeap = slice.tryActivateOffHeap("minecraft:overworld");
+            for (final AutosaveLcaPackCoordinator.SlabSliceHandle slice : res.slices()) {
+                assertNotNull(slice.toDirectSectionRef(), "DirectSectionRef must be non-null");
+                final GoldLeafOffHeapBlockSectionBacking offHeap = slice.tryActivateOffHeap("minecraft:overworld");
                 assertNotNull(offHeap);
                 slice.releaseAttachPin();
-                for (int v = 0; v < LcaModeAPackKernel.SECTION_VOXELS; v++) {
+                for (int v = 0; v < LcaSectionPackKernel.SECTION_VOXELS; v++) {
                     assertEquals(palIds[Byte.toUnsignedInt(ords[v])], Block.getId(offHeap.getByIndex(v)), "Voxel mismatch at " + v);
                 }
                 // Release RAM lease (e.g. stale-epoch abort or chunk unload)
@@ -578,23 +578,23 @@ class AutosaveLcaModeAPackTest {
         }
 
         // Cross-chunk disk-save coalescing round-trip & pin cleanup
-        final var fut1 = AutosaveLcaModeAPackCoordinator.submitCoalescedDiskSave(
+        final var fut1 = AutosaveLcaPackCoordinator.submitCoalescedDiskSave(
             List.of(sectionInput, sectionInput), SectionPackSink.FLUSH_DISK
         );
-        final var fut2 = AutosaveLcaModeAPackCoordinator.submitCoalescedDiskSave(
+        final var fut2 = AutosaveLcaPackCoordinator.submitCoalescedDiskSave(
             List.of(sectionInput), SectionPackSink.FLUSH_DISK
         );
-        AutosaveLcaModeAPackCoordinator.flushCoalescedDiskSaves();
-        final List<AutosaveLcaModeAPackCoordinator.SlabSliceHandle> out1 = fut1.join();
-        final List<AutosaveLcaModeAPackCoordinator.SlabSliceHandle> out2 = fut2.join();
+        AutosaveLcaPackCoordinator.flushCoalescedDiskSaves();
+        final List<AutosaveLcaPackCoordinator.SlabSliceHandle> out1 = fut1.join();
+        final List<AutosaveLcaPackCoordinator.SlabSliceHandle> out2 = fut2.join();
         assertEquals(2, out1.size());
         assertEquals(1, out2.size());
         for (final var h : out1) {
-            assertNotNull(h.toDirectModeASectionRef());
+            assertNotNull(h.toDirectSectionRef());
             h.releaseAllPins();
         }
         for (final var h : out2) {
-            assertNotNull(h.toDirectModeASectionRef());
+            assertNotNull(h.toDirectSectionRef());
             h.releaseAllPins();
         }
     }

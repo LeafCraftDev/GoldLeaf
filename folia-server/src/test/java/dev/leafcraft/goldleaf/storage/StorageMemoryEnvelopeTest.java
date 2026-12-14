@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
@@ -33,20 +33,20 @@ final class StorageMemoryEnvelopeTest {
 
     @Test
     void readCacheIsEliminatedAcrossAllHeapEnvelopesAndOverrides() {
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 512L * MIB));
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 1L * GIB));
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 4L * GIB));
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 8L * GIB));
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(0, 8L * GIB));
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(100, 8L * GIB));
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveReadCacheSlotsForConfig(4, 512L * MIB));
-        assertEquals(0L, GoldLeafOffHeapModeABlockSectionBacking.threadReadCachePromoteCountForTest());
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 512L * MIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 1L * GIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 4L * GIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveReadCacheSlotsForConfig(-1, 8L * GIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveReadCacheSlotsForConfig(0, 8L * GIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveReadCacheSlotsForConfig(100, 8L * GIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveReadCacheSlotsForConfig(4, 512L * MIB));
+        assertEquals(0L, GoldLeafOffHeapBlockSectionBacking.threadReadCachePromoteCountForTest());
 
         // Read-triggered HOT_MUTABLE promotion stays disabled below 1 GiB max heap
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 512L * MIB));
-        assertEquals(0, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(0, 4L * GIB));
-        assertEquals(2048, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 1L * GIB));
-        assertEquals(2048, GoldLeafOffHeapModeABlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 4L * GIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 512L * MIB));
+        assertEquals(0, GoldLeafOffHeapBlockSectionBacking.resolveHotPromoteReadThresholdForConfig(0, 4L * GIB));
+        assertEquals(2048, GoldLeafOffHeapBlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 1L * GIB));
+        assertEquals(2048, GoldLeafOffHeapBlockSectionBacking.resolveHotPromoteReadThresholdForConfig(2048, 4L * GIB));
     }
 
     @Test
@@ -59,7 +59,7 @@ final class StorageMemoryEnvelopeTest {
         assertEquals(4, GoldLeafActivePinnedArena.resolveDefaultMaxPooledSlabsForHeap(4L * GIB));
         assertEquals(256L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 4L * GIB));
 
-        assertEquals(16 * 1024 * 1024, GoldLeafActivePinnedArena.resolveDefaultSlabBytesForHeap(8L * GIB));
+        assertEquals(8 * 1024 * 1024, GoldLeafActivePinnedArena.resolveDefaultSlabBytesForHeap(8L * GIB));
         assertEquals(8, GoldLeafActivePinnedArena.resolveDefaultMaxPooledSlabsForHeap(8L * GIB));
         assertEquals(512L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 8L * GIB));
 
@@ -135,7 +135,7 @@ final class StorageMemoryEnvelopeTest {
         for (int i = 0; i < 4096; i++) {
             voxels[i] = (i % 7 == 0) ? stoneId : airId;
         }
-        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         final int payLen = encoded.payloadByteLength();
         final byte[] wireFrame = encoded.toWireSectionFrameBytes();
@@ -149,9 +149,9 @@ final class StorageMemoryEnvelopeTest {
         final GoldLeafActivePinnedArena.ActiveSlab sparseSlab = arena.checkoutWriterSlab(-1, payLen);
         final int off = sparseSlab.commitBytes(payLen);
         sparseSlab.buffer().put(off, wireFrame, payOff, payLen);
-        final GoldLeafOffHeapModeABlockSectionBacking backing =
-            (encoded.blockMode() & 3) == GoldLeafOffHeapModeABlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
-                ? GoldLeafOffHeapModeABlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking backing =
+            (encoded.blockMode() & 3) == GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                ? GoldLeafOffHeapBlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
                     sparseSlab,
                     sparseSlab.buffer(),
                     off,
@@ -161,7 +161,7 @@ final class StorageMemoryEnvelopeTest {
                     palIds,
                     "minecraft:overworld"
                 )
-                : GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                : GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                     sparseSlab,
                     sparseSlab.buffer(),
                     off,
@@ -269,7 +269,7 @@ final class StorageMemoryEnvelopeTest {
         for (int i = 0; i < 4096; i++) {
             voxels[i] = (i % 64 == 0) ? stoneId : airId;
         }
-        final LcaModeABlockSection encoded = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
         assertNotNull(encoded);
         final int payLen = encoded.payloadByteLength();
         final byte[] wireFrame = encoded.toWireSectionFrameBytes();
@@ -291,9 +291,9 @@ final class StorageMemoryEnvelopeTest {
         final int off = slab.commitBytes(payLen);
         slab.buffer().put(off, wireFrame, payOff, payLen);
 
-        final GoldLeafOffHeapModeABlockSectionBacking backing =
-            (encoded.blockMode() & 3) == GoldLeafOffHeapModeABlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
-                ? GoldLeafOffHeapModeABlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking backing =
+            (encoded.blockMode() & 3) == GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+                ? GoldLeafOffHeapBlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
                     slab,
                     slab.buffer(),
                     off,
@@ -303,7 +303,7 @@ final class StorageMemoryEnvelopeTest {
                     palIds,
                     "minecraft:overworld"
                 )
-                : GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+                : GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                     slab,
                     slab.buffer(),
                     off,
@@ -340,7 +340,7 @@ final class StorageMemoryEnvelopeTest {
             backing.shouldCompactActiveDirtyOverlay(),
             "Write-triggered off-heap dirty compaction must remain active on outer-ring sections"
         );
-        if (ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.strictActiveModeAEnabled()) {
+        if (ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.strictActiveLcaEnabled()) {
             assertFalse(
                 backing.shouldPromoteToHotMutable(),
                 "Strict Mode A must never bail out to Java-heap SimpleBitStorage"
@@ -355,7 +355,7 @@ final class StorageMemoryEnvelopeTest {
         // 3. Clearing outerRingReadOnly (on promotion to BLOCK_TICKING) restores hot-read promotion
         backing.setOuterRingReadOnly(false);
         assertFalse(backing.isOuterRingReadOnly());
-        if ((encoded.blockMode() & 3) != GoldLeafOffHeapModeABlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
+        if ((encoded.blockMode() & 3) != GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_FLAT_BITPACK
             && Runtime.getRuntime().maxMemory() >= GIB) {
             for (int i = 0; i < 2_500; i++) {
                 backing.queryVoxelOrdinal(0);
@@ -364,7 +364,7 @@ final class StorageMemoryEnvelopeTest {
                 backing.shouldPromoteToOffHeapFlatBitPack(),
                 "Clearing outerRingReadOnly must restore off-heap FLAT_BITPACK promotion for Delta-Roaring sections"
             );
-            if (ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.strictActiveModeAEnabled()) {
+            if (ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.strictActiveLcaEnabled()) {
                 assertFalse(backing.shouldPromoteOnHotRead());
             } else {
                 assertTrue(

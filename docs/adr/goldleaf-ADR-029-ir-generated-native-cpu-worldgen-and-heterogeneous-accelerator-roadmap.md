@@ -26,7 +26,8 @@ Because `DensityFunctionIrLowerer` and `:bytecode-api`'s `ConceptOptimizerPass` 
    - **Primary emitter (v1):** Emit portable C11 + explicit SIMD vector wrappers/intrinsics (`__restrict__` pointers, explicit lane-width unrolling, zero virtual dispatch, zero bounds-check traps) compiled with the existing `gcc`/`clang` toolchain already used by `folia-server/build.gradle.kts`—introducing zero additional build-time compiler dependencies.
    - **Benchmark-gated secondary emitter (ISPC):** Because `gcc`/`clang` `#pragma omp simd` auto-vectorization frequently bails out on indirect LUT gathers and divergent per-lane control flow in `NoiseRouter` cubic splines, aquifers, and cave carvers, **Intel ISPC** is designated as an optional secondary SPMD target admitted only if differential benchmarks prove a material stage speedup over the primary C11/SIMD emitter.
    - Preserve the exact `INT64_Q32_FP32` coordinate/arithmetic invariant (`goldleaf-ADR-017`, `<= 0.05%` density-boundary tolerance vs. `double`) so Tier 1 CPU-native and Tier 2 GPU produce indistinguishable terrain parity.
-   - Share the identical flat off-heap Mode A `.lca` output contract (`STAGE_PACK_SECTIONS_U8` emitting `CURVE_H3` / `CURVE_YZX` `BLOCK_MODE_DELTA_ROARING` directly into caller-owned off-heap buffers wrapped via `LcaModeABlockSection.fromPreEncodedDeltaRoaring(...)`), eliminating Java heap intermediate arrays across Stages 1–8.
+   - Share the identical flat off-heap `.lca` output contract (`STAGE_PACK_SECTIONS_U8` emitting `CURVE_H3` / `CURVE_YZX` `BLOCK_MODE_DELTA_ROARING` directly into caller-owned off-heap buffers), eliminating Java heap intermediate arrays across Stages 1–8.
+   - **Native C11/SIMD Terrain Aquifer Lowering (`GL_WG_STAGE_AQUIFER`, Amendment 2026-12-13):** `GpuCarverAquiferCompiler#compileForCpu` lowers Mojang's live `Aquifer.Config` (`barrierNoise`, `fluidLevelFloodednessNoise`, `fluidLevelSpreadNoise`, `lavaNoise`, `exclusion`, `surfaceLevel`) into portable C11 (`gl_cpu_apply_terrain_aquifer_chunk`, precompiled for Vanilla Overworld in `folia-server/native/vanilla/gl_vanilla_overworld_aquifer.c` and invoked via `NativeCpuWorldgenBridge#invokeVanillaApplyAquiferChunk` / `GL_WG_STAGE_AQUIFER = 3`), resolving quantized negative-density voxels (`128..255`) in-place before surface rules and recording fluid post-processing coordinates into a bounded caller buffer (failing closed to Java CPU when aquifers or RNG cannot be lowered, `S-004`).
 2. **Zero-Toolchain Precompiled Vanilla Bundles + Hardened Opt-In Datapack AOT:**
    - **Vanilla worlds (zero runtime compiler required):** GoldLeaf's Gradle release build **shall** pre-compile and bundle Vanilla Overworld, Nether, and End CPU SIMD worldgen libraries (`META-INF/native/<os>-<arch>/libgoldleaf_worldgen_vanilla.{so,dll,dylib}`) with portable runtime CPUID/HWCAP ISA dispatch (`scalar`, `avx2`, `avx512`, `neon`, `sve`; never `-march=native`, and pinned conservative glibc baseline per `goldleaf-ADR-028`). Operators gain peak native speed from **tick 1** with zero C2 warmup/deopt spikes and zero host C compiler dependency.
    - **Custom datapacks (`Terralith`, `Tectonic`, `Incendium`, `Nullscape`):** Reuse `OpenClKernelCache`'s single-flight atomic disk-cache architecture keyed by `(os, arch, isaTier, compilerId, routerIrSha256)` under a dedicated opt-in flag (`worldgen.native-cpu-aot-compile`, default `false`). Compilation **shall** execute exclusively on the bounded background compiler executor (`goldleaf-ir-opencl-compiler`, never on tick threads, `S-005`) inside an isolated OS subprocess with explicit CPU/memory/timeout bounds (`rlimits`), failing soft cleanly with a single `WARNING` to Tier 0 Java `DensityVectorKernels` if no compiler is installed or compilation fails (`S-004`). Runtime datapack AOT **shall** additionally enforce three security and lifecycle guardrails:
@@ -76,6 +77,34 @@ No IR-generated CPU worldgen backend or new hardware accelerator path shall be e
 2. **Sanitizer & Compiler-Sandbox Gate:** Bundled Vanilla native CPU worldgen TUs **shall** pass `-fsanitize=address,undefined -Wall -Wextra -Werror` in CI. Opt-in datapack AOT compilation **shall** pass timeout, memory-cap, missing-compiler, and corrupt-cache fault-injection tests confirming clean `WARNING` logging and Tier 0 Java fallback (`S-004`).
 3. **Zero Safepoint-Stall & Off-Heap Leak Gate:** Concurrent worldgen + Folia tick stress tests **shall** verify zero GC Time-To-Safepoint regression (confirming non-critical `_thread_in_native` FFM invocation) and zero leaked `MemorySegment` / `Arena` slabs across chunk cancellations and shutdown (`S-002`).
 4. **`Gate 10` Differential Benchmarks (CPU-Only & GPU Hosts):** Same-machine, same-seed runs of `scripts/bench_goldleaf_chunky_10k.py`, `scripts/bench_goldleaf_empty_to_full.py`, and Folia tick MSPT telemetry **shall** report steady `cps`, sparse exploration latency (`p50`/`p95`/`p99`), tick MSPT (`p50`/`p95`/`p99`/`max`), and Young-Gen allocation rate (`MB/s`) before promoting defaults.
+
+## Invariants & Prohibitions
+
+- **GOAL-GL-029-1 (Precompiled Vanilla C11/SIMD Worldgen & Native Aquifer Stage):** Vanilla Overworld/Nether/End terrain, biome, surface, and Overworld aquifer (`GL_WG_STAGE_AQUIFER`, `gl_vanilla_overworld_aquifer.c`, `GpuCarverAquiferCompiler#compileForCpu`, `NativeCpuWorldgenBridge#invokeVanillaApplyAquiferChunk`) run over non-critical FFM off-heap slabs with zero TTSP stall and fail-closed Java CPU fallback (`S-002`, `S-004`, `S-005`).
+- **GOAL-GL-029-2 (Hardened Opt-In Datapack AOT & Zero Reflection):** `worldgen.native-cpu-aot-compile` defaults `false` with IR-only emission, owner-only cache perms, and zero reflection in `dev.leafcraft.goldleaf.worldgen`.
+- **PROHIBIT-GL-029-1 (No Private Reflection in Worldgen AST Lowering):** `dev.leafcraft.goldleaf.worldgen` shall never use `getDeclaredField` or `setAccessible` reflection. [forbid-symbol: getDeclaredField in GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/**] [forbid-symbol: setAccessible in GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/**]
+
+```adr-contract
+contract_version: 1
+scope:
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/**"
+  - "GoldLeaf/folia-server/native/**"
+require:
+  - symbol: "GpuCarverAquiferCompiler#compileForCpu"
+  - symbol: "NativeCpuWorldgenBridge#invokeVanillaApplyAquiferChunk"
+  - symbol: "GoldLeaf/folia-server/native/goldleaf_worldgen_vanilla.h#GL_WG_STAGE_AQUIFER"
+  - symbol: "GoldLeaf/folia-server/native/vanilla/gl_vanilla_overworld_aquifer.c#gl_v_ow_apply_aquifer_chunk"
+  - test_binding:
+      goal: "GOAL-GL-029-1"
+      tests: ["NativeCpuWorldgenTest", "DatapackWorldgenParityTest"]
+forbid:
+  - call:
+      in: "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/**"
+      target: "*#getDeclaredField"
+  - call:
+      in: "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/**"
+      target: "*#setAccessible"
+```
 
 ## Alternatives Considered
 

@@ -247,8 +247,11 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         return new WaveResult(handled, 0L, 0L, 0L);
     }
 
-    private boolean isEligibleForVulkanSectionFill(final TerrainTask task) {
+    static boolean isEligibleForVulkanSectionFill(final TerrainTask task) {
         if (!task.blender().isEmpty()) {
+            return false;
+        }
+        if (task.settings().aquifers().isPresent()) {
             return false;
         }
         if (task.beardifier() != null && task.beardifier() != Beardifier.EMPTY) {
@@ -302,6 +305,10 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         }
 
         final TerrainTask first = batch.get(0);
+        if (first.settings().aquifers().isPresent()) {
+            this.cpuFallbackChunks.add(n);
+            return results;
+        }
         final ParityMode mode = parityMode();
         final CompletableFuture<@Nullable CompiledVulkanKernel> kernelFuture =
             getOrScheduleRouterKernelFuture(first, mode);
@@ -565,6 +572,19 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         return this.originsStagingBuffer;
     }
 
+    static String routerKernelCacheKey(
+        final String dimId,
+        final long seed,
+        final NoiseGeneratorSettings settings,
+        final ParityMode mode,
+        final boolean macroNoise
+    ) {
+        return dimId + ":" + seed
+            + ":" + System.identityHashCode(settings)
+            + ":" + settings.hashCode()
+            + ":" + mode.name() + ":vk_u2:" + (macroNoise ? "m13" : "full");
+    }
+
     private CompletableFuture<@Nullable CompiledVulkanKernel> getOrScheduleRouterKernelFuture(
         final TerrainTask sampleTask,
         final ParityMode mode
@@ -573,8 +593,13 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         final String dimId = sampleTask.level().dimension().identifier().toString();
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         final boolean macroNoise = cfg != null && cfg.worldgen != null && cfg.worldgen.macroNoiseOctaves;
-        final String routerKey = dimId + ":" + sampleTask.level().getSeed()
-            + ":" + System.identityHashCode(router) + ":" + mode.name() + ":vk_u2:" + (macroNoise ? "m13" : "full");
+        final String routerKey = routerKernelCacheKey(
+            dimId,
+            sampleTask.level().getSeed(),
+            sampleTask.settings(),
+            mode,
+            macroNoise
+        );
         return this.routerKernels.computeIfAbsent(
             routerKey,
             ignored -> CompletableFuture.supplyAsync(() -> {

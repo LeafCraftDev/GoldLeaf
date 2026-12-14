@@ -27,8 +27,8 @@ import org.slf4j.LoggerFactory;
  * {@code >= 10,000} pair threshold, {@code P0} burst preemption, deterministic off-heap buffer
  * release ({@code S-002}), and fail-open CPU fallback ({@code S-004}).</p>
  *
- * @governedBy goldleaf-ADR-027, goldleaf-ADR-009
- * @trace F-001, S-001, S-002, S-004, S-005
+ * @governedBy goldleaf-ADR-027, goldleaf-ADR-009, goldleaf-ADR-049
+ * @trace F-001, S-001, S-002, S-004, S-005, TICKLESS-06
  */
 @NullMarked
 public final class GpuTrackerBroadPhaseCoordinator {
@@ -56,6 +56,7 @@ public final class GpuTrackerBroadPhaseCoordinator {
         new AtomicReference<>();
     private static final AtomicLong TOTAL_GPU_PAIRS = new AtomicLong();
     private static final AtomicLong TOTAL_CPU_FALLBACK_PAIRS = new AtomicLong();
+    private static final AtomicLong TOTAL_RING_WAVE_LEASES = new AtomicLong();
 
     public record VisibilityOutcome(
         int[] visibilityWords,
@@ -232,60 +233,78 @@ public final class GpuTrackerBroadPhaseCoordinator {
         }
 
         try (GoldLeafWorkloadArbiter.Lease ignoredLease = admission.lease()) {
-            final NativeOffHeapAllocator.NativeBlock inBlock = DIRECT_BUF_POOL.acquire(inputBytes);
-            final NativeOffHeapAllocator.NativeBlock outBlock;
+            final NativeComputeRing.AsyncWaveLease waveLease;
             try {
-                outBlock = DIRECT_BUF_POOL.acquire(outputBytes);
-            } catch (final Throwable allocErr) {
-                DIRECT_BUF_POOL.release(inBlock);
-                throw allocErr;
-            }
-            try {
-                final ByteBuffer inBuf = inBlock.asByteBufferSlice(inputBytes).order(ByteOrder.LITTLE_ENDIAN);
-                final ByteBuffer outBuf = outBlock.asByteBufferSlice(outputBytes).order(ByteOrder.LITTLE_ENDIAN);
-                inBuf.clear();
-                inBuf.asFloatBuffer().put(entityXyzw, 0, entityCount * 4).put(playerXyzw, 0, playerCount * 4);
-                inBuf.position(inputBytes);
-                inBuf.flip();
-
-                final int[] params = new int[] { entityCount, playerCount, wordsPerEntity };
-                final ComputeService.ComputeKernelHandle handle = getOrOpenHandle(computeService);
-                final ComputeService.DispatchRequest req = new ComputeService.DispatchRequest(
-                    inBuf, inputBytes, outBuf, outputBytes, params, totalWords, 0, true
-                );
-                final ComputeService.DispatchResult res = computeService.dispatchPreAdmittedSync(handle, req);
-                final int[] words = new int[totalWords];
-                outBuf.duplicate().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(words);
-                final boolean executedOnGpu = res.backend() == ComputeService.ExecutionBackend.OPENCL_GPU;
-                if (executedOnGpu) {
-                    TOTAL_GPU_PAIRS.addAndGet(totalPairs);
-                    if (circuitBreaker != null) {
-                        circuitBreaker.recordSuccess();
-                    }
-                    return new VisibilityOutcome(words, wordsPerEntity, true, GoldLeafWorkloadArbiter.SpillReason.NONE);
-                }
-                TOTAL_CPU_FALLBACK_PAIRS.addAndGet(totalPairs);
-                return new VisibilityOutcome(words, wordsPerEntity, false, GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN);
-            } catch (final Throwable gpuErr) {
+                waveLease = NativeComputeRing.forCurrentThread().pinAsyncWave();
+            } catch (final IllegalStateException ringErr) {
                 LOGGER.warn(
-                    "[GoldLeaf-GpuTracker S-004] OpenCL tracker broad-phase failed for {}x{} pairs; falling back to CPU",
+                    "[GoldLeaf-GpuTracker S-004] NativeComputeRing unavailable for {}x{} pairs; falling back to CPU",
                     entityCount,
                     playerCount,
-                    gpuErr
+                    ringErr
                 );
-                if (circuitBreaker != null) {
-                    circuitBreaker.recordFailure(
-                        gpuErr.getMessage() != null ? gpuErr.getMessage() : "gpu_tracker_err",
-                        gpuErr
-                    );
-                }
                 return executeCpuFallback(
                     entityXyzw, entityCount, playerXyzw, playerCount, wordsPerEntity,
-                    GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN
+                    GoldLeafWorkloadArbiter.SpillReason.ARBITER_DISABLED
                 );
-            } finally {
-                DIRECT_BUF_POOL.release(outBlock);
-                DIRECT_BUF_POOL.release(inBlock);
+            }
+            TOTAL_RING_WAVE_LEASES.incrementAndGet();
+            try (NativeComputeRing.AsyncWaveLease ignoredWave = waveLease) {
+                final NativeOffHeapAllocator.NativeBlock inBlock = DIRECT_BUF_POOL.acquire(inputBytes);
+                final NativeOffHeapAllocator.NativeBlock outBlock;
+                try {
+                    outBlock = DIRECT_BUF_POOL.acquire(outputBytes);
+                } catch (final Throwable allocErr) {
+                    DIRECT_BUF_POOL.release(inBlock);
+                    throw allocErr;
+                }
+                try {
+                    final ByteBuffer inBuf = inBlock.asByteBufferSlice(inputBytes).order(ByteOrder.LITTLE_ENDIAN);
+                    final ByteBuffer outBuf = outBlock.asByteBufferSlice(outputBytes).order(ByteOrder.LITTLE_ENDIAN);
+                    inBuf.clear();
+                    inBuf.asFloatBuffer().put(entityXyzw, 0, entityCount * 4).put(playerXyzw, 0, playerCount * 4);
+                    inBuf.position(inputBytes);
+                    inBuf.flip();
+
+                    final int[] params = new int[] { entityCount, playerCount, wordsPerEntity };
+                    final ComputeService.ComputeKernelHandle handle = getOrOpenHandle(computeService);
+                    final ComputeService.DispatchRequest req = new ComputeService.DispatchRequest(
+                        inBuf, inputBytes, outBuf, outputBytes, params, totalWords, 0, true
+                    );
+                    final ComputeService.DispatchResult res = computeService.dispatchPreAdmittedSync(handle, req);
+                    final int[] words = new int[totalWords];
+                    outBuf.duplicate().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(words);
+                    final boolean executedOnGpu = res.backend() == ComputeService.ExecutionBackend.OPENCL_GPU;
+                    if (executedOnGpu) {
+                        TOTAL_GPU_PAIRS.addAndGet(totalPairs);
+                        if (circuitBreaker != null) {
+                            circuitBreaker.recordSuccess();
+                        }
+                        return new VisibilityOutcome(words, wordsPerEntity, true, GoldLeafWorkloadArbiter.SpillReason.NONE);
+                    }
+                    TOTAL_CPU_FALLBACK_PAIRS.addAndGet(totalPairs);
+                    return new VisibilityOutcome(words, wordsPerEntity, false, GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN);
+                } catch (final Throwable gpuErr) {
+                    LOGGER.warn(
+                        "[GoldLeaf-GpuTracker S-004] OpenCL tracker broad-phase failed for {}x{} pairs; falling back to CPU",
+                        entityCount,
+                        playerCount,
+                        gpuErr
+                    );
+                    if (circuitBreaker != null) {
+                        circuitBreaker.recordFailure(
+                            gpuErr.getMessage() != null ? gpuErr.getMessage() : "gpu_tracker_err",
+                            gpuErr
+                        );
+                    }
+                    return executeCpuFallback(
+                        entityXyzw, entityCount, playerXyzw, playerCount, wordsPerEntity,
+                        GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN
+                    );
+                } finally {
+                    DIRECT_BUF_POOL.release(outBlock);
+                    DIRECT_BUF_POOL.release(inBlock);
+                }
             }
         }
     }
@@ -453,5 +472,9 @@ public final class GpuTrackerBroadPhaseCoordinator {
 
     public static long totalCpuFallbackPairs() {
         return TOTAL_CPU_FALLBACK_PAIRS.get();
+    }
+
+    public static long totalRingWaveLeases() {
+        return TOTAL_RING_WAVE_LEASES.get();
     }
 }

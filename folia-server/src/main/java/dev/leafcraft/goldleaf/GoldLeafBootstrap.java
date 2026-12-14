@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf;
 
+import dev.leafcraft.goldleaf.compat.CompatBootstrapRegistrar;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.diagnostics.DiagnosticsBootstrapRegistrar;
 import dev.leafcraft.goldleaf.network.NetworkBootstrapRegistrar;
@@ -52,6 +53,7 @@ public final class GoldLeafBootstrap {
         TelemetryAndServicesBootstrapRegistrar.register(config);
         StorageBootstrapRegistrar.rewireTieredReadRouter(config);
         ShardingBootstrapRegistrar.register(config);
+        CompatBootstrapRegistrar.register();
         registered = true;
     }
 
@@ -97,5 +99,8 @@ public final class GoldLeafBootstrap {
         dev.leafcraft.goldleaf.compute.ParallelMobEngineCoordinator.global().shutdown();
         dev.leafcraft.goldleaf.compute.ParallelBrainSensorCoordinator.global().shutdown();
         dev.leafcraft.goldleaf.compute.ParallelPathfindingCoordinator.global().shutdown();
+        dev.leafcraft.goldleaf.compute.NativeComputeRing.shutdownAll();
+        dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer.drainAllOnShutdown();
+        dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
     }
 }

@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.security;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.scheduler.RegionChunkPacer;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -157,6 +158,23 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
     }
 
     @Override
+    public PacingDecision evaluate(
+        final UUID playerId,
+        final int pendingGlobalGenQueue,
+        final long baseMaxGenerations,
+        final int baseSendDistance,
+        final long nowNanos
+    ) {
+        return evaluate(playerId, pendingGlobalGenQueue, baseMaxGenerations, baseSendDistance, 0.0D, nowNanos);
+    }
+
+    /**
+     * Evaluates effective generation-rate and send-distance pacing for {@code playerId},
+     * composing global tenured-heap and generation-queue/debt fairness guards with the caller's
+     * strictly region-local EWMA MSPT ({@code goldleaf-ADR-012}, {@code goldleaf-ADR-033}).
+     * Because region MSPT is passed per-call rather than stored as a global peak, an overloaded
+     * region never stalls explorers in independent healthy regions ({@code F-001}).
+     */
     // Sonar java:S3065 false positive: Math.min(heapMaxGens, queuePacedMaxGens) compares two independent bounds.
     @SuppressWarnings("java:S3065")
     public PacingDecision evaluate(
@@ -164,6 +182,7 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
         final int pendingGlobalGenQueue,
         final long baseMaxGenerations,
         final int baseSendDistance,
+        final double regionEwmaMsptMs,
         final long nowNanos
     ) {
         Objects.requireNonNull(playerId, "playerId");
@@ -188,6 +207,21 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
                 ? 0L
                 : Math.max(1L, Math.round(baseMaxGenerations * remainingFraction));
             heapPaced = true;
+        }
+
+        // Strictly per-region EWMA MSPT gate (zero cross-region global peak): scales down fresh
+        // chunk generation inside an overloaded region [30, 42) ms and pauses at >= 42 ms while
+        // keeping disk loads and independent healthy regions unthrottled (goldleaf-ADR-012, ADR-033).
+        final double msptScale = RegionChunkPacer.computeRegionGenMsptScale(regionEwmaMsptMs);
+        if (msptScale <= 0.0D) {
+            return new PacingDecision(0L, baseSendDistance, true);
+        }
+        if (msptScale < 1.0D && baseMaxGenerations > 0L) {
+            final long msptMaxGens = Math.max(1L, Math.round(baseMaxGenerations * msptScale));
+            if (msptMaxGens < heapMaxGens) {
+                heapMaxGens = msptMaxGens;
+                heapPaced = true;
+            }
         }
 
         if (pendingGlobalGenQueue < cfg.chunkGenSaturationWatermark) {

@@ -29,6 +29,9 @@ public final class GhostViewRingTracker {
     public static final int DEFAULT_EVICT_MARGIN_BEYOND_SIM = 2;
     public static final int DEFAULT_RECALL_HYSTERESIS = 1;
     public static final int DEFAULT_MAX_EVICTIONS_PER_TICK = 32;
+    public static final int MAX_PRESSURE_EVICTIONS_PER_TICK = 256;
+    public static final double HIGH_PRESSURE_HEAP_RATIO = 0.80D;
+    public static final double CRITICAL_PRESSURE_HEAP_RATIO = 0.88D;
     public static final double DEFAULT_TRIGGER_HEAP_RATIO = 0.60D;
 
     /** Forward cone cosine threshold ({@code cos(60 deg) = 0.5}) for fast-movement early recall. */
@@ -279,6 +282,21 @@ public final class GhostViewRingTracker {
     }
 
     /**
+     * Resolves the effective per-tick eviction cap, scaling upward under high tenured heap
+     * pressure so {@code O(1)} outer-ring ticket release outpaces background chunk generation
+     * even if G1GC pauses briefly lower tick rate ({@code goldleaf-ADR-038}, {@code S-002}).
+     */
+    public static int effectiveMaxEvictionsPerTick(final Config cfg, final double heapUsedRatio) {
+        final int base = cfg.maxEvictionsPerTick();
+        if (!Double.isFinite(heapUsedRatio) || heapUsedRatio < HIGH_PRESSURE_HEAP_RATIO) {
+            return base;
+        }
+        final int mult = heapUsedRatio >= CRITICAL_PRESSURE_HEAP_RATIO ? 8 : 4;
+        final long scaled = (long) base * mult;
+        return (int) Math.min(Math.max(base, MAX_PRESSURE_EVICTIONS_PER_TICK), scaled);
+    }
+
+    /**
      * Evaluates whether a sent outer-ring chunk at signed offset {@code (dx, dz)} from the player
      * may safely release its {@code PLAYER_TICKET} and transition to ghost state, allowing freshly
      * generated untouched outer-ring chunks to flush once off-tick via zero-copy {@code .lca}
@@ -302,7 +320,8 @@ public final class GhostViewRingTracker {
         if (hasNonPlayerTickets) {
             return false;
         }
-        if (evictionsThisTick < 0 || evictionsThisTick >= cfg.maxEvictionsPerTick()) {
+        final int effectiveMax = effectiveMaxEvictionsPerTick(cfg, heapUsedRatio);
+        if (evictionsThisTick < 0 || evictionsThisTick >= effectiveMax) {
             return false;
         }
         final long safeSim = Math.max(0, effectiveSimDistance);

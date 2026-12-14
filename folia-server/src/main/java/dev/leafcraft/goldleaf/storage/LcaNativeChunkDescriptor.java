@@ -40,7 +40,7 @@ import org.jspecify.annotations.Nullable;
  * Layer 2 compact chunk-level sparse residency descriptor implementing
  * {@link SparseLcaChunkDescriptorSpi} ({@code goldleaf-ADR-040}).
  *
- * <p>Stores per-section off-heap Mode A backings, uniform block states, bitmasks, block/fluid/ticking
+ * <p>Stores per-section off-heap `.lca` backings, uniform block states, bitmasks, block/fluid/ticking
  * counts, lazy {@link ShortList} ticking lists, compact biomes (single {@link Holder} ref for
  * uniform sections; {@code 64 B} palette-index array + local palette for mixed sections), and a
  * single contiguous off-heap {@link NativeOffHeapAllocator.NativeBlock} holding all raw
@@ -1425,32 +1425,37 @@ public final class LcaNativeChunkDescriptor implements SparseLcaChunkDescriptorS
             int[] blockOffsets = null;
             int[] skyOffsets = null;
             NativeOffHeapAllocator.NativeBlock lightBlock = null;
-            if (this.compactLightEnabled && this.rawLightLayerCount > 0) {
+            boolean effectiveCompactLight = this.compactLightEnabled;
+            if (effectiveCompactLight && this.rawLightLayerCount > 0) {
                 final long totalBytes = (long) this.rawLightLayerCount * SWMRNibbleArray.ARRAY_SIZE;
-                lightBlock = NativeOffHeapAllocator.allocateZeroed(totalBytes, 64L, false);
-                final MemorySegment seg = lightBlock.segment();
-                int cursor = 0;
-                if (this.rawBlockLightSlices != null) {
-                    blockOffsets = new int[this.lightSectionCount];
-                    Arrays.fill(blockOffsets, -1);
-                    for (int i = 0; i < this.lightSectionCount; i++) {
-                        final byte[] slice = this.rawBlockLightSlices[i];
-                        if (slice != null) {
-                            MemorySegment.copy(slice, 0, seg, ValueLayout.JAVA_BYTE, cursor, SWMRNibbleArray.ARRAY_SIZE);
-                            blockOffsets[i] = cursor;
-                            cursor += SWMRNibbleArray.ARRAY_SIZE;
+                lightBlock = NativeOffHeapAllocator.tryAllocateZeroed(totalBytes, 64L, false);
+                if (lightBlock == null) {
+                    effectiveCompactLight = false;
+                } else {
+                    final MemorySegment seg = lightBlock.segment();
+                    int cursor = 0;
+                    if (this.rawBlockLightSlices != null) {
+                        blockOffsets = new int[this.lightSectionCount];
+                        Arrays.fill(blockOffsets, -1);
+                        for (int i = 0; i < this.lightSectionCount; i++) {
+                            final byte[] slice = this.rawBlockLightSlices[i];
+                            if (slice != null) {
+                                MemorySegment.copy(slice, 0, seg, ValueLayout.JAVA_BYTE, cursor, SWMRNibbleArray.ARRAY_SIZE);
+                                blockOffsets[i] = cursor;
+                                cursor += SWMRNibbleArray.ARRAY_SIZE;
+                            }
                         }
                     }
-                }
-                if (this.rawSkyLightSlices != null) {
-                    skyOffsets = new int[this.lightSectionCount];
-                    Arrays.fill(skyOffsets, -1);
-                    for (int i = 0; i < this.lightSectionCount; i++) {
-                        final byte[] slice = this.rawSkyLightSlices[i];
-                        if (slice != null) {
-                            MemorySegment.copy(slice, 0, seg, ValueLayout.JAVA_BYTE, cursor, SWMRNibbleArray.ARRAY_SIZE);
-                            skyOffsets[i] = cursor;
-                            cursor += SWMRNibbleArray.ARRAY_SIZE;
+                    if (this.rawSkyLightSlices != null) {
+                        skyOffsets = new int[this.lightSectionCount];
+                        Arrays.fill(skyOffsets, -1);
+                        for (int i = 0; i < this.lightSectionCount; i++) {
+                            final byte[] slice = this.rawSkyLightSlices[i];
+                            if (slice != null) {
+                                MemorySegment.copy(slice, 0, seg, ValueLayout.JAVA_BYTE, cursor, SWMRNibbleArray.ARRAY_SIZE);
+                                skyOffsets[i] = cursor;
+                                cursor += SWMRNibbleArray.ARRAY_SIZE;
+                            }
                         }
                     }
                 }
@@ -1471,13 +1476,13 @@ public final class LcaNativeChunkDescriptor implements SparseLcaChunkDescriptorS
                 this.mixedBiomePalettes,
                 this.mixedBiomeIndices64,
                 this.lightSectionCount,
-                this.blockLightCodes,
-                this.skyLightCodes,
+                effectiveCompactLight ? this.blockLightCodes : null,
+                effectiveCompactLight ? this.skyLightCodes : null,
                 blockOffsets,
                 skyOffsets,
                 lightBlock,
-                this.compactLightEnabled,
-                this.compactLightEnabled
+                effectiveCompactLight,
+                effectiveCompactLight
             );
         }
     }

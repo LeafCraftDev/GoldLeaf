@@ -47,28 +47,60 @@ public final class CompactVanillaSurfaceWritebackBuffer {
     private boolean vramLightValid;
 
     public CompactVanillaSurfaceWritebackBuffer(final int initialSections) {
+        this(initialSections, true);
+    }
+
+    private CompactVanillaSurfaceWritebackBuffer(final int initialSections, final boolean allocateVoxelsDirect) {
         if (initialSections <= 0) {
             throw new IllegalArgumentException("initialSections must be > 0, got " + initialSections);
         }
-        allocate(initialSections, Math.max(1, (initialSections + 23) / 24));
+        allocate(initialSections, Math.max(1, (initialSections + 23) / 24), allocateVoxelsDirect);
+    }
+
+    /**
+     * Creates a compact-stream writeback buffer without allocating the unused raw-voxel direct
+     * buffer ({@code 4 KiB/section}), avoiding dead multi-MiB DirectByteBuffer retention on GPU
+     * waves writing directly into {@code GoldLeafActivePinnedArena.ActiveSlab} ({@code S-002}).
+     */
+    public static CompactVanillaSurfaceWritebackBuffer createCompactStreamBuffer(final int initialSections) {
+        return new CompactVanillaSurfaceWritebackBuffer(initialSections, false);
     }
 
     public void ensureCapacity(final int batchCount, final int sectionCount) {
         final int required = Math.multiplyExact(batchCount, sectionCount);
-        if (required > this.capacitySections || batchCount > this.capacityChunks) {
-            allocate(Math.max(required, this.capacitySections), Math.max(batchCount, this.capacityChunks));
+        if (required > this.capacitySections || batchCount > this.capacityChunks || this.voxelsDirectBuf == null) {
+            allocate(Math.max(required, this.capacitySections), Math.max(batchCount, this.capacityChunks), true);
         }
     }
 
-    private void allocate(final int sections, final int chunks) {
-        if (sections > this.capacitySections || this.voxelsDirectBuf == null) {
-            this.voxelsDirectBuf = ByteBuffer.allocateDirect(Math.multiplyExact(sections, VOXEL_BYTES_PER_SECTION))
-                .order(ByteOrder.LITTLE_ENDIAN);
+    /**
+     * Ensures metadata, stream-index, and heightmap buffers fit {@code batchCount * sectionCount}
+     * without allocating {@code voxelsDirectBuf} for compact-stream {@code ActiveSlab} waves.
+     */
+    public void ensureCompactCapacity(final int batchCount, final int sectionCount) {
+        final int required = Math.multiplyExact(batchCount, sectionCount);
+        if (required > this.capacitySections || batchCount > this.capacityChunks) {
+            allocate(Math.max(required, this.capacitySections), Math.max(batchCount, this.capacityChunks), false);
+        }
+    }
+
+    private void allocate(final int sections, final int chunks, final boolean allocateVoxelsDirect) {
+        if (sections > this.capacitySections || this.metaDirectBuf == null) {
             this.metaDirectBuf = ByteBuffer.allocateDirect(Math.multiplyExact(sections, META_BYTES_PER_SECTION))
                 .order(ByteOrder.LITTLE_ENDIAN);
             this.streamIndexDirectBuf = ByteBuffer.allocateDirect(Math.multiplyExact(sections, STREAM_INDEX_BYTES_PER_SECTION))
                 .order(ByteOrder.LITTLE_ENDIAN);
             this.capacitySections = sections;
+            if (this.voxelsDirectBuf != null && this.voxelsDirectBuf.capacity() < Math.multiplyExact(sections, VOXEL_BYTES_PER_SECTION)) {
+                this.voxelsDirectBuf = null;
+            }
+        }
+        if (allocateVoxelsDirect) {
+            final int reqVoxelBytes = Math.multiplyExact(this.capacitySections, VOXEL_BYTES_PER_SECTION);
+            if (this.voxelsDirectBuf == null || this.voxelsDirectBuf.capacity() < reqVoxelBytes) {
+                this.voxelsDirectBuf = ByteBuffer.allocateDirect(reqVoxelBytes)
+                    .order(ByteOrder.LITTLE_ENDIAN);
+            }
         }
         if (chunks > this.capacityChunks || this.heightmapsDirectBuf == null) {
             this.heightmapsDirectBuf = ByteBuffer.allocateDirect(Math.multiplyExact(chunks, HEIGHTMAP_BYTES_PER_CHUNK))
@@ -82,6 +114,11 @@ public final class CompactVanillaSurfaceWritebackBuffer {
     }
 
     public ByteBuffer voxelsDirectBuffer() {
+        final int reqVoxelBytes = Math.multiplyExact(this.capacitySections, VOXEL_BYTES_PER_SECTION);
+        if (this.voxelsDirectBuf == null || this.voxelsDirectBuf.capacity() < reqVoxelBytes) {
+            this.voxelsDirectBuf = ByteBuffer.allocateDirect(reqVoxelBytes)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        }
         return this.voxelsDirectBuf;
     }
 

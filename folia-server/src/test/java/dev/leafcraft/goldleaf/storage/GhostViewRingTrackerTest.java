@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import ca.spottedleaf.moonrise.spi.OffHeapMemoryPressureSpi;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -127,10 +128,28 @@ public final class GhostViewRingTrackerTest {
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.15D, true, true, true, 0));
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.15D, false, true, true, 32));
 
-        // Per-tick budget exhausted or negative fails closed
-        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 32));
-        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 33));
+        // Per-tick budget exhausted or negative fails closed (normal heap ratio < 0.80 uses base cap 32)
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.70D, false, false, 32));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.70D, false, false, 33));
         assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, -1));
+
+        // High/critical heap pressure scales effective per-tick cap (4x at >= 0.80, 8x capped at 256 at >= 0.88)
+        assertEquals(32, GhostViewRingTracker.effectiveMaxEvictionsPerTick(enabledDefaults(), 0.79D));
+        assertEquals(128, GhostViewRingTracker.effectiveMaxEvictionsPerTick(enabledDefaults(), 0.80D));
+        assertEquals(256, GhostViewRingTracker.effectiveMaxEvictionsPerTick(enabledDefaults(), 0.88D));
+        assertTrue(tracker.shouldEvictToGhost(10, 0, 6, 0.82D, false, false, 127));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.82D, false, false, 128));
+        assertTrue(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 255));
+        assertFalse(tracker.shouldEvictToGhost(10, 0, 6, 0.90D, false, false, 256));
+
+        // GoldLeafSectionLifecycleManager GPU batch direct-slab gate respects off-heap budget (S-002)
+        final dev.leafcraft.goldleaf.config.GoldLeafConfig glCfg = dev.leafcraft.goldleaf.config.GoldLeafConfig.defaults();
+        glCfg.compute.arbiter.autosaveLcaPackDirectSlab = true;
+        assertTrue(GoldLeafSectionLifecycleManager.shouldUseDirectSlabForGpuBatch(glCfg, false));
+        assertFalse(GoldLeafSectionLifecycleManager.shouldUseDirectSlabForGpuBatch(glCfg, true));
+        glCfg.compute.arbiter.autosaveLcaPackDirectSlab = false;
+        assertFalse(GoldLeafSectionLifecycleManager.shouldUseDirectSlabForGpuBatch(glCfg, false));
+        assertEquals(256, GoldLeafSectionLifecycleManager.MAX_PENDING_GPU_BATCH);
     }
 
     @Test
@@ -392,5 +411,34 @@ public final class GhostViewRingTrackerTest {
 
         assertEquals(0, registry.trackedChunkCount(), "All chunk buckets must be reclaimed after viewer cleanup");
         assertEquals(0, registry.trackedViewerCount(), "All viewer buckets must be reclaimed after viewer cleanup");
+    }
+
+    @Test
+    void unifiedOffHeapPressureSpiTriggersGhostEvictionAndScalesBurstCapWhenHeapIsLow() {
+        OffHeapMemoryPressureSpi.resetDefault();
+        assertEquals(0.0D, OffHeapMemoryPressureSpi.globalOccupancyRatio(), 1e-9D);
+        try {
+            OffHeapMemoryPressureSpi.registerOccupancySupplier(() -> 0.90D);
+            final double tenuredHeapRatio = 0.35D;
+            final double unifiedPressure = Math.max(tenuredHeapRatio, OffHeapMemoryPressureSpi.globalOccupancyRatio());
+            assertEquals(0.90D, unifiedPressure, 1e-9D);
+
+            final GhostViewRingTracker tracker = new GhostViewRingTracker(enabledDefaults());
+            // Low tenured heap alone (0.35) does NOT trigger eviction, while unified off-heap pressure (0.90) does
+            assertFalse(tracker.shouldEvictToGhost(10, 0, 6, tenuredHeapRatio, false, false, 0));
+            assertTrue(tracker.shouldEvictToGhost(10, 0, 6, unifiedPressure, false, false, 0));
+            assertEquals(256, GhostViewRingTracker.effectiveMaxEvictionsPerTick(enabledDefaults(), unifiedPressure));
+            assertTrue(tracker.shouldEvictToGhost(10, 0, 6, unifiedPressure, false, false, 200));
+
+            // Non-finite or throwing supplier fails closed to 0.0D (S-004, S-006)
+            OffHeapMemoryPressureSpi.registerOccupancySupplier(() -> Double.NaN);
+            assertEquals(0.0D, OffHeapMemoryPressureSpi.globalOccupancyRatio(), 1e-9D);
+            OffHeapMemoryPressureSpi.registerOccupancySupplier(() -> {
+                throw new IllegalStateException("boom");
+            });
+            assertEquals(0.0D, OffHeapMemoryPressureSpi.globalOccupancyRatio(), 1e-9D);
+        } finally {
+            OffHeapMemoryPressureSpi.resetDefault();
+        }
     }
 }

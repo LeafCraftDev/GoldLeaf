@@ -1,8 +1,10 @@
 package dev.leafcraft.goldleaf.compute;
 
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.papermc.paper.compute.ComputeService;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.List;
@@ -12,14 +14,14 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Built-in audited steady-state LCA Mode A Delta-Roaring section packing kernel
- * ({@code goldleaf:lca_mode_a_pack_sections}, {@code goldleaf-ADR-027} §3.1).
+ * Built-in audited steady-state `.lca` Delta-Roaring section packing kernel
+ * ({@code goldleaf:lca_pack_sections}, {@code goldleaf-ADR-027} §3.1).
  *
  * <p>Reuses the zero-FP64 OpenCL 1.2 256-thread-per-section {@code CURVE_H3}/{@code CURVE_YZX}
  * selection and Delta-Roaring container encoder from {@code pack_sections_u8} across arbitrary
  * dirty autosave sections with {@code 2..16} local palette states. Each section occupies a
  * fixed {@code 4,096}-byte input slot (local palette ordinals {@code 0..15} in YZX order) and a
- * fixed {@code 4,096}-byte output slot ({@value #HEADER_BYTES}-byte header + validated Mode A
+ * fixed {@code 4,096}-byte output slot ({@value #HEADER_BYTES}-byte header + validated `.lca`
  * Delta-Roaring payload). Uniform sections emit {@link #OUT_MODE_UNIFORM}; sections where
  * flat bitpacking is smaller or the device lacks 256-thread workgroups emit
  * {@link #OUT_MODE_FALLBACK} for transparent CPU fallback ({@code S-004}).</p>
@@ -28,11 +30,11 @@ import org.jspecify.annotations.Nullable;
  * @trace S-002, S-004, S-005
  */
 @NullMarked
-public final class LcaModeAPackKernel {
+public final class LcaSectionPackKernel {
 
-    public static final String KERNEL_ID = "goldleaf:lca_mode_a_pack_sections";
-    public static final String KERNEL_NAME = "lca_mode_a_pack_sections";
-    public static final int SECTION_VOXELS = LcaModeABlockSection.SECTION_VOXELS;
+    public static final String KERNEL_ID = "goldleaf:lca_pack_sections";
+    public static final String KERNEL_NAME = "lca_pack_sections";
+    public static final int SECTION_VOXELS = LcaBlockSection.SECTION_VOXELS;
     public static final int BLOCK_MODE_DELTA_ROARING = 1;
     public static final int BLOCK_MODE_DELTA_ROARING_FULL_MASK = 3;
     public static final int WORKGROUP_SIZE = 256;
@@ -58,11 +60,46 @@ public final class LcaModeAPackKernel {
     );
 
     /**
+     * Zero-{@code byte[4096]} off-heap ordinal stream source (e.g., pinned {@code ActiveSlab}
+     * slice + frozen 8-byte {@code OffHeapDirtyOverlay} under {@code QsbrReclaimer}) that writes
+     * 4,096 YZX local palette ordinals ({@code 0..15}) straight into {@link #DIRECT_BUF_POOL}
+     * ({@code goldleaf-ADR-045} ZCR-07, {@code S-002}).
+     */
+    public interface OffHeapOrdinalSource extends AutoCloseable {
+        /**
+         * Streams 4,096 local palette ordinals directly into {@code dst} starting at
+         * {@code dstByteOffset} without allocating a heap {@code byte[4096]}.
+         */
+        void writeOrdinals4096To(MemorySegment dst, long dstByteOffset);
+
+        /**
+         * Streams 4,096 runtime block-state IDs directly into {@code dstRuntimeVoxels4096} for CPU
+         * fallback without allocating a heap {@code byte[4096]}.
+         */
+        void writeRuntimeVoxels4096To(int[] dstRuntimeVoxels4096, int[] paletteRuntimeIds);
+
+        /**
+         * Idempotently releases any pinned off-heap slab or QSBR epoch leases ({@code S-002}).
+         */
+        @Override
+        void close();
+    }
+
+    /**
      * Immutable per-section input snapshot: 4,096 local palette ordinals ({@code 0..15}) and their
      * corresponding runtime block state IDs ({@code paletteRuntimeIds.length in [2, 16]}).
+     *
+     * <p>Supports legacy heap {@code byte[4096]}, zero-{@code byte[4096]} hot 4-bit {@code long[256]},
+     * and zero-{@code byte[4096]} pinned off-heap {@link OffHeapOrdinalSource} inputs
+     * ({@code goldleaf-ADR-045} ZCR-07, {@code S-002}).</p>
      */
-    public record SectionInput(byte[] localOrdinals4096, int[] paletteRuntimeIds) {
-        public SectionInput {
+    public static final class SectionInput implements AutoCloseable {
+        private final byte @Nullable [] localOrdinals4096;
+        private final long @Nullable [] packed4BitLongs256;
+        private final @Nullable OffHeapOrdinalSource offHeapSource;
+        private final int[] paletteRuntimeIds;
+
+        public SectionInput(final byte[] localOrdinals4096, final int[] paletteRuntimeIds) {
             Objects.requireNonNull(localOrdinals4096, "localOrdinals4096");
             Objects.requireNonNull(paletteRuntimeIds, "paletteRuntimeIds");
             if (localOrdinals4096.length != SECTION_VOXELS) {
@@ -75,24 +112,183 @@ public final class LcaModeAPackKernel {
                     "paletteRuntimeIds.length must be in [2, 16], got " + paletteRuntimeIds.length
                 );
             }
+            this.localOrdinals4096 = localOrdinals4096;
+            this.packed4BitLongs256 = null;
+            this.offHeapSource = null;
+            this.paletteRuntimeIds = paletteRuntimeIds;
+        }
+
+        private SectionInput(
+            final long @Nullable [] packed4BitLongs256,
+            final @Nullable OffHeapOrdinalSource offHeapSource,
+            final int[] paletteRuntimeIds
+        ) {
+            Objects.requireNonNull(paletteRuntimeIds, "paletteRuntimeIds");
+            if (paletteRuntimeIds.length < 2 || paletteRuntimeIds.length > MAX_PALETTE_SIZE) {
+                throw new IllegalArgumentException(
+                    "paletteRuntimeIds.length must be in [2, 16], got " + paletteRuntimeIds.length
+                );
+            }
+            if (packed4BitLongs256 != null && packed4BitLongs256.length != 256) {
+                throw new IllegalArgumentException(
+                    "packed4BitLongs256.length (" + packed4BitLongs256.length + ") != 256"
+                );
+            }
+            this.localOrdinals4096 = null;
+            this.packed4BitLongs256 = packed4BitLongs256;
+            this.offHeapSource = offHeapSource;
+            this.paletteRuntimeIds = paletteRuntimeIds;
+        }
+
+        public static SectionInput fromOffHeapSource(
+            final OffHeapOrdinalSource offHeapSource,
+            final int[] paletteRuntimeIds
+        ) {
+            Objects.requireNonNull(offHeapSource, "offHeapSource");
+            return new SectionInput(null, offHeapSource, paletteRuntimeIds);
+        }
+
+        public static SectionInput fromPacked4BitLongs(
+            final long[] packed4BitLongs256,
+            final int[] paletteRuntimeIds
+        ) {
+            Objects.requireNonNull(packed4BitLongs256, "packed4BitLongs256");
+            return new SectionInput(packed4BitLongs256, null, paletteRuntimeIds);
+        }
+
+        public boolean isOffHeapBacked() {
+            return this.offHeapSource != null;
+        }
+
+        public boolean hasHeapOrdinalArray() {
+            return this.localOrdinals4096 != null;
+        }
+
+        public byte[] localOrdinals4096() {
+            if (this.localOrdinals4096 != null) {
+                return this.localOrdinals4096;
+            }
+            final byte[] copy = new byte[SECTION_VOXELS];
+            writeToDirectSlot(MemorySegment.ofArray(copy), 0L);
+            return copy;
+        }
+
+        public int[] paletteRuntimeIds() {
+            return this.paletteRuntimeIds;
+        }
+
+        /**
+         * Streams 4,096 YZX local ordinals ({@code 0..15}) directly into {@code dst} at
+         * {@code dstByteOffset} with zero intermediate {@code byte[4096]} allocation.
+         */
+        public void writeToDirectSlot(final MemorySegment dst, final long dstByteOffset) {
+            if (this.offHeapSource != null) {
+                this.offHeapSource.writeOrdinals4096To(dst, dstByteOffset);
+                return;
+            }
+            if (this.packed4BitLongs256 != null) {
+                for (int w = 0; w < 256; w++) {
+                    long word = this.packed4BitLongs256[w];
+                    final long base = dstByteOffset + ((long) w << 4);
+                    for (int k = 0; k < 16; k++) {
+                        dst.set(ValueLayout.JAVA_BYTE, base + k, (byte) (word & 0x0FL));
+                        word >>>= 4;
+                    }
+                }
+                return;
+            }
+            MemorySegment.copy(
+                this.localOrdinals4096,
+                0,
+                dst,
+                ValueLayout.JAVA_BYTE,
+                dstByteOffset,
+                SECTION_VOXELS
+            );
+        }
+
+        /**
+         * Streams 4,096 runtime block-state IDs directly into {@code dstRuntimeVoxels4096} for CPU
+         * fallback with zero intermediate {@code byte[4096]} allocation.
+         */
+        public void writeRuntimeVoxels4096To(final int[] dstRuntimeVoxels4096) {
+            if (this.offHeapSource != null) {
+                this.offHeapSource.writeRuntimeVoxels4096To(dstRuntimeVoxels4096, this.paletteRuntimeIds);
+                return;
+            }
+            final int[] pal = this.paletteRuntimeIds;
+            final int palLen = pal.length;
+            if (this.packed4BitLongs256 != null) {
+                for (int w = 0; w < 256; w++) {
+                    long word = this.packed4BitLongs256[w];
+                    final int base = w << 4;
+                    for (int k = 0; k < 16; k++) {
+                        final int o = (int) (word & 0x0FL);
+                        dstRuntimeVoxels4096[base + k] = pal[o < palLen ? o : 0];
+                        word >>>= 4;
+                    }
+                }
+                return;
+            }
+            final byte[] ords = this.localOrdinals4096;
+            for (int i = 0; i < SECTION_VOXELS; i++) {
+                final int o = Byte.toUnsignedInt(ords[i]);
+                dstRuntimeVoxels4096[i] = pal[o < palLen ? o : 0];
+            }
+        }
+
+        /**
+         * Idempotently releases any off-heap slab or QSBR leases held by this input ({@code S-002}).
+         * No-op for heap-backed inputs.
+         */
+        public void releaseOffHeap() {
+            if (this.offHeapSource != null) {
+                this.offHeapSource.close();
+            }
         }
 
         @Override
-        public boolean equals(final Object obj) {
-            return this == obj || (obj instanceof SectionInput other
-                && java.util.Arrays.equals(this.localOrdinals4096, other.localOrdinals4096)
-                && java.util.Arrays.equals(this.paletteRuntimeIds, other.paletteRuntimeIds));
+        public void close() {
+            this.releaseOffHeap();
+        }
+
+        @Override
+        public boolean equals(final @Nullable Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof SectionInput other)) {
+                return false;
+            }
+            if (!java.util.Arrays.equals(this.paletteRuntimeIds, other.paletteRuntimeIds)) {
+                return false;
+            }
+            if (this.localOrdinals4096 != null && other.localOrdinals4096 != null) {
+                return java.util.Arrays.equals(this.localOrdinals4096, other.localOrdinals4096);
+            }
+            if (this.packed4BitLongs256 != null && other.packed4BitLongs256 != null) {
+                return java.util.Arrays.equals(this.packed4BitLongs256, other.packed4BitLongs256);
+            }
+            if (this.offHeapSource != null && this.offHeapSource == other.offHeapSource) {
+                return true;
+            }
+            return java.util.Arrays.equals(this.localOrdinals4096(), other.localOrdinals4096());
         }
 
         @Override
         public int hashCode() {
-            return 31 * java.util.Arrays.hashCode(this.localOrdinals4096)
+            if (this.localOrdinals4096 != null) {
+                return 31 * java.util.Arrays.hashCode(this.localOrdinals4096)
+                    + java.util.Arrays.hashCode(this.paletteRuntimeIds);
+            }
+            return 31 * java.util.Arrays.hashCode(this.localOrdinals4096())
                 + java.util.Arrays.hashCode(this.paletteRuntimeIds);
         }
 
         @Override
         public String toString() {
-            return "SectionInput[localOrdinals4096=" + java.util.Arrays.toString(this.localOrdinals4096)
+            return "SectionInput[offHeap=" + (this.offHeapSource != null)
+                + ", packed4Bit=" + (this.packed4BitLongs256 != null)
                 + ", paletteRuntimeIds=" + java.util.Arrays.toString(this.paletteRuntimeIds) + "]";
         }
     }
@@ -101,12 +297,12 @@ public final class LcaModeAPackKernel {
      * Decoded per-section result from GPU or CPU packing.
      *
      * @param outMode         {@link #OUT_MODE_DELTA_ROARING}, {@link #OUT_MODE_UNIFORM}, or {@link #OUT_MODE_FALLBACK}
-     * @param modeASection    validated {@link LcaModeABlockSection} when {@code outMode == OUT_MODE_DELTA_ROARING}
+     * @param lcaSection    validated {@link LcaBlockSection} when {@code outMode == OUT_MODE_DELTA_ROARING}
      * @param uniformStateId  runtime block state ID when {@code outMode == OUT_MODE_UNIFORM}, else {@code -1}
      */
     public record DecodedSection(
         int outMode,
-        @Nullable LcaModeABlockSection modeASection,
+        @Nullable LcaBlockSection lcaSection,
         int uniformStateId
     ) {
     }
@@ -294,7 +490,7 @@ public final class LcaModeAPackKernel {
     }
 
     /**
-     * Zero-FP64 OpenCL 1.2 section packing kernel matching {@link LcaModeABlockSection} Mode A
+     * Zero-FP64 OpenCL 1.2 section packing kernel matching {@link LcaBlockSection} Mode A
      * Delta-Roaring layout and {@code GpuVanillaSurfaceCompiler#pack_sections_u8}.
      */
     public static final String OPENCL_SOURCE = """
@@ -325,7 +521,7 @@ public final class LcaModeAPackKernel {
             return pos;
         }
 
-        __kernel void lca_mode_a_pack_sections(
+        __kernel void lca_pack_sections(
             __global const uchar* restrict in_buf,
             __global uchar* restrict state_buf,
             __global uchar* restrict out_buf,
@@ -917,7 +1113,7 @@ public final class LcaModeAPackKernel {
         }
         """;
 
-    private LcaModeAPackKernel() {
+    private LcaSectionPackKernel() {
     }
 
     public static ComputeService.KernelDescriptor builtInDescriptor(final String ownerId) {
@@ -931,7 +1127,7 @@ public final class LcaModeAPackKernel {
             DEFAULT_MAX_OUTPUT_BYTES,
             0,
             DEFAULT_MAX_GLOBAL_WORK_ITEMS,
-            LcaModeAPackKernel::executeCpu
+            LcaSectionPackKernel::executeCpu
         );
     }
 
@@ -996,12 +1192,13 @@ public final class LcaModeAPackKernel {
             throw t;
         }
         try {
-            final ByteBuffer inBuf = inBlock.asByteBufferSlice(bytes);
+            final MemorySegment inSeg = inBlock.segment();
             for (int s = 0; s < count; s++) {
                 final SectionInput sec = Objects.requireNonNull(sections.get(s), "section[" + s + "]");
-                inBuf.put(sec.localOrdinals4096(), 0, SECTION_VOXELS);
+                sec.writeToDirectSlot(inSeg, (long) s * SECTION_VOXELS);
             }
-            inBuf.flip();
+            final ByteBuffer inBuf = inBlock.asByteBufferSlice(bytes);
+            inBuf.position(0).limit(bytes);
             final ByteBuffer outBuf = outBlock.asByteBufferSlice(bytes);
             final PackedBatch batch = new PackedBatch(
                 count,
@@ -1037,11 +1234,12 @@ public final class LcaModeAPackKernel {
         }
         final int bytes = Math.multiplyExact(count, SECTION_VOXELS);
         final ByteBuffer inBuf = ByteBuffer.allocateDirect(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        final MemorySegment inSeg = MemorySegment.ofBuffer(inBuf);
         for (int s = 0; s < count; s++) {
             final SectionInput sec = Objects.requireNonNull(sections.get(s), "section[" + s + "]");
-            inBuf.put(sec.localOrdinals4096(), 0, SECTION_VOXELS);
+            sec.writeToDirectSlot(inSeg, (long) s * SECTION_VOXELS);
         }
-        inBuf.flip();
+        inBuf.position(0).limit(bytes);
         final ByteBuffer outBuf = ByteBuffer.allocateDirect(bytes).order(ByteOrder.LITTLE_ENDIAN);
         return new PackedBatch(
             count,
@@ -1056,7 +1254,7 @@ public final class LcaModeAPackKernel {
 
     /**
      * Decodes and mechanically validates section {@code sectionIndex} from the kernel output
-     * buffer using {@link LcaModeABlockSection#fromPreEncodedDeltaRoaring}.
+     * buffer using {@link LcaBlockSection#fromPreEncodedDeltaRoaring}.
      */
     public static DecodedSection decodeSection(
         final ByteBuffer outputBuffer,
@@ -1096,7 +1294,7 @@ public final class LcaModeAPackKernel {
         }
         final byte[] payload = new byte[drLen];
         le.get(base + HEADER_BYTES, payload, 0, drLen);
-        final LcaModeABlockSection validated = LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+        final LcaBlockSection validated = LcaBlockSection.fromPreEncodedDeltaRoaring(
             payload,
             0,
             drLen,
@@ -1114,8 +1312,8 @@ public final class LcaModeAPackKernel {
     /**
      * Mandatory CPU fallback matching the {@link #OPENCL_SOURCE} output slot layout.
      *
-     * <p>Encodes each section via {@link LcaModeABlockSection#encodeFromRuntimeVoxels(int[])} so
-     * callers receive validated Mode A Delta-Roaring bytes or {@link #OUT_MODE_FALLBACK} for
+     * <p>Encodes each section via {@link LcaBlockSection#encodeFromRuntimeVoxels(int[])} so
+     * callers receive validated `.lca` Delta-Roaring bytes or {@link #OUT_MODE_FALLBACK} for
      * flat-preferred sections identically to the GPU path.</p>
      */
     public static void executeCpu(
@@ -1156,7 +1354,7 @@ public final class LcaModeAPackKernel {
                 outLe.put(base + 16, (byte) first);
                 continue;
             }
-            final LcaModeABlockSection sec = LcaModeABlockSection.encodeFromRuntimeVoxels(voxels);
+            final LcaBlockSection sec = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
             if (sec == null
                 || (sec.blockMode() != BLOCK_MODE_DELTA_ROARING
                     && sec.blockMode() != BLOCK_MODE_DELTA_ROARING_FULL_MASK)

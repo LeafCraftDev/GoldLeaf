@@ -1,7 +1,8 @@
 package dev.leafcraft.goldleaf.worldgen;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
-import dev.leafcraft.goldleaf.storage.GoldLeafFlatBlockSectionBacking;
+import dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -286,18 +287,25 @@ public final class CompactSectionWritebackApplier {
             final List<BlockState> sectionPalette = (sectionCodeMask & (1 << CompactSectionWritebackBuffer.CODE_DEEP_FLUID)) == 0
                 ? uniquePaletteNoDeep
                 : uniquePalette;
-            final boolean installed;
+            boolean installed = false;
             if (useDirectFlatColdBacking && sectionPalette.size() >= 2 && sectionWords != null) {
                 final BlockState[] flatPalette = sectionPalette.toArray(BlockState[]::new);
-                final GoldLeafFlatBlockSectionBacking flatBacking =
-                    GoldLeafFlatBlockSectionBacking.fromPacked2BitWords(sectionWords, flatPalette, null);
-                installed = section.paper$installBulkColdBacking(
-                    flatBacking,
-                    flatPalette,
-                    (short) nonEmptyCount,
-                    (short) fluidCount,
-                    (short) tickingFluidCount
-                );
+                final GoldLeafOffHeapBlockSectionBacking offHeapBacking =
+                    GoldLeafOffHeapBlockSectionBacking.fromPacked2BitWordsToActiveSlab(
+                        sectionWords,
+                        flatPalette,
+                        null,
+                        GoldLeafActivePinnedArena.global()
+                    );
+                if (offHeapBacking != null) {
+                    installed = section.paper$installBulkColdBacking(
+                        offHeapBacking,
+                        flatPalette,
+                        (short) nonEmptyCount,
+                        (short) fluidCount,
+                        (short) tickingFluidCount
+                    );
+                }
             } else {
                 installed = sectionPalette.size() >= 2
                     && raw4BitLongs != null

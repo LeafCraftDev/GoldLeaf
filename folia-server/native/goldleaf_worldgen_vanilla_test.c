@@ -176,6 +176,38 @@ int main(void) {
         goldleaf_worldgen_set_isa_override(GL_WG_ISA_SCALAR);
         assert(gl_wg_vanilla_terrain_u8_chunk(dim, 16, min_y, -32, sections, sea, deep_y, 0, vox_sc, padj, origins) == GL_WG_OK);
 
+        if (dim == GL_WG_DIM_OVERWORLD) {
+            assert(gl_wg_vanilla_structural_hash(GL_WG_DIM_OVERWORLD, GL_WG_STAGE_AQUIFER) != 0ULL);
+            assert(gl_wg_vanilla_structural_hash(GL_WG_DIM_NETHER, GL_WG_STAGE_AQUIFER) == 0ULL);
+            assert(gl_wg_vanilla_structural_hash(GL_WG_DIM_END, GL_WG_STAGE_AQUIFER) == 0ULL);
+            uint32_t ev_sc[2048];
+            uint32_t ev_vi[2048];
+            int32_t cnt_sc = -1, cnt_vi = -1;
+            assert(gl_wg_vanilla_apply_aquifer_chunk(GL_WG_DIM_NETHER, vox_sc, 16, min_y, -32, sections, sea, deep_y, 0, 1ULL, 2ULL, ev_sc, 2048, &cnt_sc, padj, origins) == GL_WG_ERR_INVALID_ARG);
+            assert(gl_wg_vanilla_apply_aquifer_chunk(GL_WG_DIM_OVERWORLD, NULL, 16, min_y, -32, sections, sea, deep_y, 0, 1ULL, 2ULL, ev_sc, 2048, &cnt_sc, padj, origins) == GL_WG_ERR_NULL);
+
+            goldleaf_worldgen_set_isa_override(GL_WG_ISA_SCALAR);
+            assert(gl_wg_vanilla_terrain_u8_chunk(dim, 16, min_y, -32, sections, sea, deep_y, 2, vox_sc, padj, origins) == GL_WG_OK);
+            assert(gl_wg_vanilla_apply_aquifer_chunk(dim, vox_sc, 16, min_y, -32, sections, sea, deep_y, 0, 0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, ev_sc, 2048, &cnt_sc, padj, origins) == GL_WG_OK);
+            assert(cnt_sc >= 0 && cnt_sc <= 2048);
+            for (size_t vi = 0; vi < (size_t)sections * 4096u; ++vi) {
+                assert(vox_sc[vi] < 128u);
+            }
+            for (int32_t s_idx = 0; s_idx < n_simd_isas; ++s_idx) {
+                assert(goldleaf_worldgen_set_isa_override(simd_isas[s_idx]) == simd_isas[s_idx]);
+                assert(gl_wg_vanilla_terrain_u8_chunk(dim, 16, min_y, -32, sections, sea, deep_y, 2, vox_vi, padj, origins) == GL_WG_OK);
+                assert(gl_wg_vanilla_apply_aquifer_chunk(dim, vox_vi, 16, min_y, -32, sections, sea, deep_y, 0, 0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL, ev_vi, 2048, &cnt_vi, padj, origins) == GL_WG_OK);
+                assert(cnt_sc == cnt_vi);
+                assert(memcmp(vox_sc, vox_vi, (size_t)sections * 4096u) == 0);
+                if (cnt_sc > 0) {
+                    assert(memcmp(ev_sc, ev_vi, (size_t)cnt_sc * sizeof(uint32_t)) == 0);
+                }
+            }
+            digest = fnv64_bytes(digest, vox_sc, (size_t)sections * 4096u);
+            goldleaf_worldgen_set_isa_override(GL_WG_ISA_SCALAR);
+            assert(gl_wg_vanilla_terrain_u8_chunk(dim, 16, min_y, -32, sections, sea, deep_y, 0, vox_sc, padj, origins) == GL_WG_OK);
+        }
+
         uint8_t flag_sc = 0u, flag_vi = 0u;
         goldleaf_worldgen_set_isa_override(GL_WG_ISA_SCALAR);
         assert(gl_wg_vanilla_apply_surface_chunk(

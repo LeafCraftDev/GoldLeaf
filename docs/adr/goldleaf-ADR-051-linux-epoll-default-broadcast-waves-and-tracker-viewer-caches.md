@@ -1,0 +1,137 @@
+# goldleaf-ADR-051 — Linux `epoll` Default Transport, Tuned Opt-In `io_uring`, Tick-Coalesced Broadcast Waves, and Per-Chunk Tracker Viewer Caches
+
+**Status:** Accepted (Implemented)
+**Date:** 2026-12-13
+**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`), `goldleaf-ADR-001`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-019`, `goldleaf-ADR-021`, `goldleaf-ADR-025`, `goldleaf-ADR-039`, `ADR-115`, `S-001..S-005`, `F-001..F-003`.
+
+---
+
+## Context
+
+Crowded-hub and high-population survival profiling (`SCORECARD.md` Metrics 1–3: `256+` players, `2,400+` tracked entities, dense hubs and border crossings) revealed four coupled CPU, syscall, and allocation bottlenecks in `goldleaf-ADR-009`'s entity-tracker and Netty broadcast path that were optimized incrementally across patches `0051`, `0052`, `0053`, `0055`, and `paper-patches/0017`:
+
+1. **Linux `io_uring` Transport Default vs. Tuned Opt-In (`0051`):**
+   - Stock Paper/Folia `26.3` selected Netty `io_uring` by default whenever `IoUring.isAvailable()`, using Netty's small default submission/completion rings that suffer completion-queue overflow and higher CPU variance on older Linux kernels or bursty Minecraft packet fan-out.
+   - Switching Linux hosts to **Netty `epoll` by default** while providing an explicit opt-in **`-DPaper.enableIoUring=true`** path configured with `DEFAULT_IO_URING_RING_SIZE = 2048` and `DEFAULT_IO_URING_CQ_SIZE = 32768` (plus clean fallback to `ringSize`-only on kernels without `IORING_SETUP_CQSIZE`) eliminates surprise kernel/CQ regressions while preserving high-throughput `io_uring` tuning for verified Linux kernels.
+2. **Per-Packet Cross-Thread Netty Wakeups & Shared Broadcast Serialization (`0051`, `0052`, `EventLoopBroadcastWave`, `SharedBroadcastPacketEncoder`):**
+   - Even with `SharedBroadcastPacketEncoder` (`goldleaf-ADR-009`), dispatching individual entity-movement/metadata packets to each `EventLoop` per entity incurred `O(entities * eventLoops)` cross-thread task submissions and `writeAndFlush` syscalls every tick, while the initial threshold (`entity-tracker-shared-broadcast-threshold = 8`) missed medium crowds (`4..7` viewers).
+   - Framing eligible entity packets once per tick into a reusable read-only slab and coalescing per-EventLoop delivery inside `PaperNetworkSpi#beginTrackerTickBroadcastBatch()` / `endTrackerTickBroadcastBatch()` via immutable `EventLoopBroadcastWave` tasks (with group-exclude bulk `ByteBuf#writeBytes` runs and per-viewer unshared `refCnt == 1` buffers for in-place `CipherEncoder` safety) collapses tick-to-Netty wakeups to `O(eventLoops)` per tick.
+3. **Redundant Per-Entity `isChunkTracked`, `isTickThreadFor`, and `CraftPlayer#canSee` Checks (`0052`, `0053`, `paper-patches/0017`, `TrackerChunkViewerCache`):**
+   - In `ChunkMap.TrackedEntity#moonrise$tick`, every entity in a chunk re-ran `ChunkMap#isChunkTracked` (`LongOpenHashSet#contains`), `TickThread#isTickThreadFor`, `getSendViewDistance`, and `CraftPlayer#canSee` (which unconditionally allocated/probed `invertedVisibilityEntities`) for every nearby viewer.
+   - Caching tick-scoped flat viewer snapshots per chunk in Layer 1 `TrackerChunkViewerCache` (owned by `RegionizedWorldData`, cleared in `finally`, reset in `resetForPool()`), storing an epoch-invalidated `isChunkTracked` bitset on `NearbyPlayers.TrackedChunk` (`0053`, invalidated on every `sentChunks` add/remove), and adding non-allocating `CraftPlayer#goldleaf$hasInvertedVisibility()` / `goldleaf$canSeeByUuid(UUID, boolean)` (`paper-patches/0017`) eliminates redundant per-entity viewer lookups with 100% vanilla visibility parity.
+4. **Repeated `seenBy` Crowd Traversal & Unchanged-Crowd Broadcast Cache (`0055`):**
+   - Entities sharing an unchanged verified chunk crowd still rebuilt viewer lists and re-checked crowd membership on every broadcast. Extending `ChunkMap.VersionedSeenBySet` with `goldleaf$broadcastCache`, `goldleaf$markVerifiedChunk(...)`, `goldleaf$clearVerifiedChunk()`, and `goldleaf$getVerifiedChunkIfCurrent()` (invalidated atomically on every `add`, `remove`, `clear`, `removeIf`, and `Iterator#remove`) lets `SharedBroadcastPacketEncoder` emit group-exclude wave runs in `O(1)` when the crowd has not changed.
+
+---
+
+## Decision
+
+GoldLeaf standardizes its Linux network transport selection, tick-coalesced entity broadcast wave engine, and per-chunk tracker visibility caches as a coupled Layer 1 + Layer 2 architecture (superseding `goldleaf-ADR-009` §2.2's `io_uring`-first transport preference and lowering the default shared broadcast threshold from `8` to `2`):
+
+1. **Linux `epoll` Default & Tuned Opt-In `io_uring` (`0051`):**
+   - `EventLoopGroupHolder#remote` **shall** select `EPOLL` by default on Linux when native transport is allowed, selecting `IO_URING` only when `-DPaper.enableIoUring=true` and `-DPaper.disableIoUring` is not set (`isIoUringOptedIn()`).
+   - `EventLoopGroupHolder#createIoUringIoHandlerFactory()` **shall** configure `DEFAULT_IO_URING_RING_SIZE = 2048` (`io.netty.iouring.ringSize`) and `DEFAULT_IO_URING_CQ_SIZE = 32768` (`io.netty.iouring.cqSize`), falling back cleanly to `ringSize`-only when `IoUringIoHandlerConfig#setCqSize` throws `UnsupportedOperationException` on older kernels (`S-004`).
+2. **Tick-Coalesced Entity Broadcast Waves (`0051`, `0052`, `PaperNetworkSpi`, `SharedBroadcastPacketEncoder`, `EventLoopBroadcastWave`):**
+   - `PaperNetworkSpi` exposes Layer 1 `beginTrackerTickBroadcastBatch()` and `endTrackerTickBroadcastBatch()` bracketed around `ChunkMap#newTrackerTick()` in `try/finally` (`S-002`, `S-004`).
+   - `GoldLeafConfig.Network#entityTrackerSharedBroadcastThreshold` defaults to **`2`** (`0` disables, else `>= 2`; validated fail-closed).
+   - `SharedBroadcastPacketEncoder` pre-frames eligible entity packets once into a per-tick read-only slab and submits immutable `EventLoopBroadcastWave` tasks (supporting both group-exclude bulk runs and individual viewer delivery lists in strict ascending FIFO order) to each touched Netty `EventLoop`. Each viewer receives an unshared direct `ByteBuf` (`refCnt == 1`) so downstream in-place `CipherEncoder` AES-CFB8 encryption never aliases shared memory (`S-001`), and all buffers are released in `finally` on inactive channels or exceptions (`S-002`). Connections with per-player packet interceptors always bypass shared framing (`S-004`).
+3. **Layer 1 `TrackerChunkViewerCache`, Cached `TrackedChunk` Bitset & Fast `CraftPlayer` Visibility (`0052`, `0053`, `paper-patches/0017`):**
+   - `TrackerChunkViewerCache` (Layer 1 `io.papermc.paper.spi`, zero `dev.leafcraft.goldleaf.*` imports) builds tick-scoped flat `ChunkViewerSnapshot`s per chunk, computes viewer AABBs and `minViewDistBlocks` for `O(1)` unchanged-crowd skips, clears all `ServerPlayer` / `ServerPlayerConnection` references in `clear()` inside `newTrackerTick()`'s `finally` block, and resets cleanly in `resetForPool()` (`S-002`, `F-001`).
+   - `NearbyPlayers.TrackedChunk` (`0053`) caches per-chunk `isChunkTracked` bitsets keyed by `(updateCount, goldleaf$sentChunksEpoch, playerCount)`, invalidated on every `RegionizedPlayerChunkLoader` `sentChunks` add/remove (`goldleaf$markSentChunksChanged`) and cleared when `VIEW_DISTANCE` empties (`goldleaf$invalidateTrackedCache`, `S-002`).
+   - `CraftPlayer` (`paper-patches/0017`) exposes `goldleaf$hasInvertedVisibility()` and `goldleaf$canSeeByUuid(UUID, boolean)` for zero-allocation vanish checks while preserving `SPIGOT-7312` self-visibility and exact `canSee(Entity)` parity.
+4. **Mutation-Versioned `VersionedSeenBySet` Broadcast Cache (`0055`):**
+   - `ChunkMap.VersionedSeenBySet` clears `goldleaf$broadcastCache` and `goldleaf$verifiedChunk` on every mutating operation (`add`, `remove`, `clear`, `removeIf`, `Iterator#remove`) via `goldleaf$onMutated()`, ensuring zero stale crowd broadcasts and zero retained chunk references after teardown (`S-001`, `S-002`).
+
+---
+
+## Invariants & Requirements
+
+| Req ID | Invariant (`shall` / `shall not`) | Locked Default / Bound | Verification Test(s) |
+|---|---|---|---|
+| `REQ-GL-NET-009` | Linux native transport defaults to `epoll` with opt-in tuned `io_uring` (`ringSize = 2048`, `cqSize = 32768`, old-kernel fallback); tracker ticks bracket `PaperNetworkSpi#beginTrackerTickBroadcastBatch` / `endTrackerTickBroadcastBatch` in `finally`; `EventLoopBroadcastWave` emits unshared `refCnt == 1` per-viewer buffers in strict FIFO with `S-002` cleanup; `TrackerChunkViewerCache`, `TrackedChunk` bitset, `VersionedSeenBySet` verified chunk cache, and `CraftPlayer` inverted-visibility fast paths preserve exact vanilla visibility and clear all player/chunk references at tick end and pool reset. | `entityTrackerSharedBroadcastThreshold = 2`; `DEFAULT_IO_URING_RING_SIZE = 2048`; `DEFAULT_IO_URING_CQ_SIZE = 32768`; `Paper.enableIoUring` opt-in | `BroadcastPacketEncoderTest`, `TrackerChunkViewerCacheTest`, `ConnectionIoUringDisconnectTest` |
+
+## Invariants & Prohibitions
+
+- **GOAL-GL-051-1 (Linux `epoll` Default & Tuned Opt-In `io_uring`):** `EventLoopGroupHolder` selects `epoll` by default on Linux and restricts `io_uring` to explicit `-DPaper.enableIoUring=true` with `ringSize = 2048` / `cqSize = 32768` and `UnsupportedOperationException` fallback on kernels without `IORING_SETUP_CQSIZE`.
+- **GOAL-GL-051-2 (Tick-Coalesced Per-EventLoop Broadcast Waves):** `PaperNetworkSpi#beginTrackerTickBroadcastBatch()` and `PaperNetworkSpi#endTrackerTickBroadcastBatch()` bracket tracker ticks so `SharedBroadcastPacketEncoder` coalesces pre-framed packets into immutable `EventLoopBroadcastWave` runs with unshared per-viewer buffers (`S-001`, `S-002`).
+- **GOAL-GL-051-3 (Zero-Leak Per-Chunk Viewer & Verified-Crowd Caches):** `TrackerChunkViewerCache#clear()` and `TrackerChunkViewerCache#resetForPool()` clear all `ServerPlayer`/`ServerPlayerConnection` references; `TrackedChunk` invalidates its cached `isChunkTracked` bitset on every `sentChunks` mutation and chunk empty; `VersionedSeenBySet` invalidates `goldleaf$broadcastCache` and `goldleaf$verifiedChunk` on every set mutation.
+- **PROHIBIT-GL-051-1 (Strict Layer 1 SPI Isolation):** `TrackerChunkViewerCache` and `PaperNetworkSpi` in `io.papermc.paper.spi` shall never import `dev.leafcraft.goldleaf.*` internals (`GL-PATCH-001`). [forbid-pattern: import dev.leafcraft.goldleaf in GoldLeaf/folia-server/src/main/java/io/papermc/paper/spi/**]
+- **PROHIBIT-GL-051-2 (No Defensive `seenBy` `ArrayList` Churn on Broadcast Paths):** `dev.leafcraft.goldleaf.network` broadcast encoders shall not reintroduce `new ArrayList<>(seenBy)` defensive copies on per-tick entity broadcast paths. [forbid-pattern: new ArrayList<>(seenBy) in GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/**]
+
+```adr-contract
+contract_version: 1
+scope:
+  - "GoldLeaf/folia-server/src/main/java/io/papermc/paper/spi/**"
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/**"
+  - "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/config/**"
+  - "GoldLeaf/folia-server/minecraft-patches/features/**"
+  - "GoldLeaf/folia-server/paper-patches/features/**"
+require:
+  - symbol: "PaperNetworkSpi#beginTrackerTickBroadcastBatch() -> void"
+  - symbol: "PaperNetworkSpi#endTrackerTickBroadcastBatch() -> void"
+  - symbol: "EventLoopBroadcastWave#run() -> void"
+  - symbol: "TrackerChunkViewerCache#clear() -> void"
+  - symbol: "TrackerChunkViewerCache#resetForPool() -> void"
+  - symbol: "SharedBroadcastPacketEncoder#createDefault() -> SharedBroadcastPacketEncoder"
+  - symbol: "GoldLeaf/folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch#DEFAULT_IO_URING_RING_SIZE"
+  - symbol: "GoldLeaf/folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch#DEFAULT_IO_URING_CQ_SIZE"
+  - symbol: "GoldLeaf/folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch#goldleaf$isTrackedCacheValid"
+  - symbol: "GoldLeaf/folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch#goldleaf$markVerifiedChunk"
+  - symbol: "GoldLeaf/folia-server/paper-patches/features/0017-GoldLeaf-fast-inverted-visibility-check-on-CraftPlay.patch#goldleaf$hasInvertedVisibility"
+  - test_binding:
+      goal: "GOAL-GL-051-2"
+      tests: ["BroadcastPacketEncoderTest", "TrackerChunkViewerCacheTest", "ConnectionIoUringDisconnectTest"]
+forbid:
+  - import:
+      from: "GoldLeaf/folia-server/src/main/java/io/papermc/paper/spi/**"
+      to: ["dev.leafcraft.goldleaf.*"]
+  - pattern:
+      in: "GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/**"
+      pattern: "new ArrayList<>(seenBy)"
+```
+
+---
+
+## Alternatives Considered
+
+| Alternative | Why Rejected |
+|---|---|
+| **Keep Netty `io_uring` as Linux default without opt-in** | Default Netty ring/CQ sizes and older Linux kernel behavior caused higher tail latency and CQ pressure than `epoll`; making `epoll` default while shipping tuned opt-in `io_uring` (`2048`/`32768`) gives safe defaults and an explicit high-end path. |
+| **Share a single retained `ByteBuf` slice across encrypted viewers** | Netty's in-place `CipherEncoder` AES-CFB8 mutates buffer contents during write; aliasing a shared buffer across multiple encrypted connections corrupts cipherstreams (`S-001`). Giving each viewer an unshared `refCnt == 1` buffer inside `EventLoopBroadcastWave` eliminates aliasing while keeping single-pass packet serialization. |
+| **Cache `ServerPlayer` references across ticks inside `TrackedChunk`** | Risks memory retention across disconnects and region splits (`S-002`, `F-001`). Storing only primitive epoch/bitset state in `TrackedChunk` and clearing `TrackerChunkViewerCache` in `newTrackerTick()`'s `finally` block guarantees zero cross-tick player retention. |
+
+---
+
+## Consequences
+
+- **Positive:**
+  - Eliminates `O(entities * eventLoops)` Netty wakeups and redundant per-entity `isChunkTracked`/`canSee` checks on crowded hubs and high-population SMPs (`SCORECARD.md` Metrics 1–3).
+  - Stabilizes Linux default networking on `epoll` while keeping a tuned, kernel-fallback-safe `io_uring` opt-in.
+  - Keeps Layer 1 tracker viewer caching (`TrackerChunkViewerCache`, `0052`, `0053`, `0055`, `paper-patches/0017`) cleanly structured for upstream Paper/Moonrise extraction (`UPSTREAM_CANDIDATES.md` `P-04`, `P-10`, `P-12`).
+- **Negative / Trade-offs:**
+  - Requires strict `finally` bracketing of `beginTrackerTickBroadcastBatch`/`endTrackerTickBroadcastBatch` and `TrackerChunkViewerCache#clear()`, plus exact `sentChunks` invalidation hooks on every `RegionizedPlayerChunkLoader` add/remove path.
+
+---
+
+## References
+
+- `GoldLeaf/folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch`
+- `GoldLeaf/folia-server/minecraft-patches/features/0052-GoldLeaf-hotspot-access-pattern-optimizations-O-1-or.patch`
+- `GoldLeaf/folia-server/paper-patches/features/0017-GoldLeaf-fast-inverted-visibility-check-on-CraftPlay.patch`
+- `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/EventLoopBroadcastWave.java`
+- `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/SharedBroadcastPacketEncoder.java`
+- `GoldLeaf/folia-server/src/main/java/io/papermc/paper/spi/TrackerChunkViewerCache.java`
+- `GoldLeaf/folia-server/src/main/java/io/papermc/paper/spi/PaperNetworkSpi.java`
+- `GoldLeaf/docs/UPSTREAM_CANDIDATES.md` (`P-04`, `P-10`, `P-12`)
+- Related ADRs: `goldleaf-ADR-001`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-021`, `goldleaf-ADR-039`
+
+---
+
+## Amendment — `BroadcastLodController` Tier-A `O(1)` Ring-1 Fast-Pass & Threshold Alignment (2026-12-13)
+
+- **Empirical Trigger (`bamboo` `v7` `400p` JFR + Suite 2/3 A/B):** With `broadcast-lod-enabled = true` and `broadcast-lod-enter-viewers = 128`, `SharedBroadcastPacketEncoder#tryBroadcastFastPath` routed all cosmetic movement/rotation/motion packets into `O(N²)` `tryBroadcastWithLod` ahead of Tier A `O(1)` `tryBroadcastVerifiedGroup`, consuming `32.0%` (`313/979` samples) of the region tick and `2.8×` more Netty IO (`574` vs `204` samples) even when MSPT was `8 ms` (`1,200p` 8-region) or all viewers lay inside Ring 1 (`<= 24b`, zero drops). Disabling LOD on the exact same `b_s2_4c8t_goldleaf` world restored `400p` from `25.18–29.60 ms` to `17.53 ms` (`0.81c`) and `600p` from `50.81 ms` to `35.00 ms` (`1.72c`).
+- **Architectural Refinement (`BroadcastLodController`, `SharedBroadcastPacketEncoder`, `GoldLeafConfig`, `S-001`, `S-002`):**
+  1. Expose `BroadcastLodController#ring1RadiusSq()` and `ring2RadiusSq()` and compute each verified chunk crowd's horizontal viewer AABB (`minViewerX..maxViewerZ`) once per tick inside `WaveViewerGroup` (reset in `clearRefs()`, zero retained player refs, `S-002`).
+  2. In `SharedBroadcastPacketEncoder#tryBroadcastFastPath`, when `lodActive` and a verified full-chunk crowd guarantees zero decimated viewers and zero Ring-2 position-sync splits (either `group.isWithinHorizontalRadiusSq(ex, ez, combatPinned ? ring2RadiusSq : ring1RadiusSq)` or a stateless packet on a `ring2Due && ring3Due` tick), bypass `tryBroadcastWithLod` and dispatch via `O(1)` Tier A `tryBroadcastResolvedGroup` (`S-001`).
+  3. Raise default `network.broadcast-lod-enter-viewers` from `128` to `512` and `network.broadcast-lod-exit-viewers` from `96` to `384` (keeping `broadcast-lod-enabled = true` and `broadcast-lod-enter-mspt = 30.0`), keeping unpressured `150p–400p` crowds at lossless `20 Hz` on Tier A while engaging `CROWD_LOD` under genuine MSPT pressure or `512+` spread crowds.
+  4. Verified by `BroadcastLodControllerTest`, `BroadcastPacketEncoderTest`, and live `bamboo` Suite 2/3 benchmarks.

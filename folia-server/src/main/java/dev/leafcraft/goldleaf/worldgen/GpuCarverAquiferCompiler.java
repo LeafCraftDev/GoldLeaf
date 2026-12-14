@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.worldgen;
 import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr;
 import io.github.dailystruggle.bytecode.transpile.ConceptBackendEmitter;
 import io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass;
+import io.github.dailystruggle.bytecode.transpile.CpuSimdCBackendEmitter;
 import io.github.dailystruggle.bytecode.transpile.OpenClBackendEmitter;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -44,6 +45,7 @@ public final class GpuCarverAquiferCompiler {
 
     public static final String KERNEL_NAME = "apply_carver_aquifer_u8";
     public static final String TERRAIN_AQUIFER_KERNEL_NAME = "apply_terrain_aquifer_u8";
+    public static final String CPU_TERRAIN_AQUIFER_KERNEL_NAME = "gl_cpu_apply_terrain_aquifer_chunk";
     public static final int MAX_AQUIFER_CELLS = 512;
     public static final int MAX_AQUIFER_YBANDS = 64;
     public static final int AQ_CELL_CACHE_INTS_PER_CHUNK = 4 + MAX_AQUIFER_CELLS * 2;
@@ -51,7 +53,625 @@ public final class GpuCarverAquiferCompiler {
     public static final byte FLAG_CARVER_EVENT_OVERFLOW = 0x04;
     public static final int EVENT_TYPE_FLUID_POST_PROCESS = 0;
 
+    /**
+     * Compiled portable C11/SIMD terrain aquifer program for {@link NativeCpuTerrainAccelerator}
+     * ({@code goldleaf-ADR-029}, {@code goldleaf-ADR-024}).
+     */
+    public record CompiledCpuAquiferProgram(
+        String c11Source,
+        String entrySymbol,
+        long aqSeedLo,
+        long aqSeedHi,
+        DensityFunctionIrLowerer.@Nullable SeedTables seedTables
+    ) {
+    }
+
     private GpuCarverAquiferCompiler() {
+    }
+
+    public static @Nullable CompiledCpuAquiferProgram compileForCpu(
+        final NoiseGeneratorSettings settings,
+        final RandomState randomState,
+        final CpuSimdCBackendEmitter cEmitter,
+        final ConceptBackendEmitter.EmitOptions emitOptions,
+        final String moduleBaseName
+    ) {
+        return compileForCpu(
+            settings,
+            randomState,
+            cEmitter,
+            emitOptions,
+            moduleBaseName,
+            CpuSimdCBackendEmitter.DynamicSeedConfig.NONE
+        );
+    }
+
+    /**
+     * Compiles Mojang's live {@link Aquifer.Config} into a portable host C11 terrain aquifer pass
+     * ({@value #CPU_TERRAIN_AQUIFER_KERNEL_NAME}) that resolves quantized negative-density voxels
+     * ({@code 128..255}) in-place on {@code out_voxels} before surface rules run and records fluid
+     * post-processing coordinates into a bounded caller buffer ({@code S-004}).
+     *
+     * <p>Returns {@code null} when aquifers are disabled or when the dimension's aquifer RNG or
+     * density functions cannot be lowered (callers with {@code settings.aquifers().isPresent()}
+     * must fail closed to Java CPU).</p>
+     */
+    public static @Nullable CompiledCpuAquiferProgram compileForCpu(
+        final NoiseGeneratorSettings settings,
+        final RandomState randomState,
+        final CpuSimdCBackendEmitter cEmitter,
+        final ConceptBackendEmitter.EmitOptions emitOptions,
+        final String moduleBaseName,
+        final CpuSimdCBackendEmitter.DynamicSeedConfig dynamicSeed
+    ) {
+        Objects.requireNonNull(settings, "settings");
+        Objects.requireNonNull(randomState, "randomState");
+        Objects.requireNonNull(cEmitter, "cEmitter");
+        Objects.requireNonNull(emitOptions, "emitOptions");
+        Objects.requireNonNull(moduleBaseName, "moduleBaseName");
+        Objects.requireNonNull(dynamicSeed, "dynamicSeed");
+
+        if (settings.aquifers().isEmpty()) {
+            return null;
+        }
+        final PositionalRandomFactory aquiferRandom = randomState.getOrCreateRandomFactory(
+            Identifier.withDefaultNamespace("aquifer")
+        );
+        if (!(aquiferRandom instanceof XoroshiroRandomSource.XoroshiroPositionalRandomFactory xorAquifer)) {
+            return null;
+        }
+
+        final boolean dyn = dynamicSeed.enabled();
+        final String kernelName = dynamicSeed.symbolPrefix() + CPU_TERRAIN_AQUIFER_KERNEL_NAME;
+        final Aquifer.Config aqCfg = settings.aquifers().get();
+        final DensityFunction.CompileContext compileCtx = randomState.paper$compileContext();
+        final List<DensityFunction> rawFns = List.of(
+            aqCfg.barrierNoise(),                // 0
+            aqCfg.fluidLevelFloodednessNoise(),  // 1
+            aqCfg.fluidLevelSpreadNoise(),       // 2
+            aqCfg.lavaNoise(),                   // 3
+            aqCfg.exclusion(),                   // 4
+            aqCfg.surfaceLevel()                 // 5
+        );
+
+        final DensityFunctionIrLowerer.MultiLoweringResult lowered = DensityFunctionIrLowerer.lowerMulti(
+            rawFns,
+            compileCtx,
+            moduleBaseName + "_cpu_aq",
+            true,
+            dyn
+        );
+        if (!lowered.isSupported() || lowered.module() == null) {
+            org.slf4j.LoggerFactory.getLogger(GpuCarverAquiferCompiler.class).info(
+                "[GoldLeaf-NativeCPU] Aquifer C11 compiler skipped '{}': shared aquifer unsupported ({})",
+                moduleBaseName, lowered.unsupportedReason()
+            );
+            return null;
+        }
+
+        final BytecodeConceptIr.ConceptModule forOpt = dyn
+            ? DensityFunctionIrLowerer.withoutDynamicSeedLuts(lowered.module())
+            : lowered.module();
+        final ConceptOptimizerPass.OptimizationConfig nonInlineOpt =
+            new ConceptOptimizerPass.OptimizationConfig(false, true, true, false, true);
+        final BytecodeConceptIr.ConceptModule optimized = ConceptOptimizerPass.optimize(forOpt, nonInlineOpt);
+        final CpuSimdCBackendEmitter.MultiEntryHelpersC multi = cEmitter.emitMultiEntryHelpers(
+            optimized,
+            lowered.entryFunctionNames(),
+            emitOptions,
+            false,
+            dynamicSeed
+        );
+        final List<String> allCalls = multi.entryCallExprs();
+
+        final StringBuilder sb = new StringBuilder(multi.helpersSource().length() + 16384);
+        sb.append(multi.helpersSource());
+        sb.append("\n/* === Native CPU C11 Terrain Aquifer Pass (vanilla-exact NoiseBasedAquifer) === */\n");
+        emitCpuTerrainAquiferKernel(sb, allCalls, kernelName, dyn);
+
+        return new CompiledCpuAquiferProgram(
+            sb.toString(),
+            kernelName,
+            xorAquifer.goldleaf$seedLo(),
+            xorAquifer.goldleaf$seedHi(),
+            dyn ? DensityFunctionIrLowerer.SeedTables.extract(lowered.module()) : null
+        );
+    }
+
+    private static void emitCpuTerrainAquiferKernel(
+        final StringBuilder sb,
+        final List<String> allCalls,
+        final String kernelName,
+        final boolean dyn
+    ) {
+        final String dynParams = dyn
+            ? ", const int32_t* GL_RESTRICT gl_perlin_padj_all, const double* GL_RESTRICT gl_perlin_origins"
+            : "";
+        final String dynArgs = dyn ? ", gl_perlin_padj_all, gl_perlin_origins" : "";
+
+        sb.append("#define GL_AQ_WAY_BELOW_MIN_Y ").append(DimensionType.WAY_BELOW_MIN_Y).append('\n');
+        sb.append("#define GL_AQ_MAX_CELLS ").append(MAX_AQUIFER_CELLS).append('\n');
+        sb.append("#define GL_AQ_FLOWING_SIM (-0.76f)\n\n");
+
+        sb.append("static const int32_t GL_AQ_SURF_OFF_X[13] = {0, -2, -1, 0, 1, -3, -2, -1, 1, -2, -1, 0, 1};\n");
+        sb.append("static const int32_t GL_AQ_SURF_OFF_Z[13] = {0, -1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1};\n\n");
+
+        sb.append("static inline uint64_t gl_aq_rotl64(const uint64_t x, const int k) {\n");
+        sb.append("    return (x << k) | (x >> (64 - k));\n");
+        sb.append("}\n");
+        sb.append("static inline uint64_t gl_aq_xoro_next_long(uint64_t* s0, uint64_t* s1) {\n");
+        sb.append("    const uint64_t lo = *s0;\n");
+        sb.append("    uint64_t hi = *s1;\n");
+        sb.append("    const uint64_t res = gl_aq_rotl64(lo + hi, 17) + lo;\n");
+        sb.append("    hi ^= lo;\n");
+        sb.append("    *s0 = gl_aq_rotl64(lo, 49) ^ hi ^ (hi << 21);\n");
+        sb.append("    *s1 = gl_aq_rotl64(hi, 28);\n");
+        sb.append("    return res;\n");
+        sb.append("}\n");
+        sb.append("static inline int32_t gl_aq_xoro_next_int(uint64_t* s0, uint64_t* s1, const uint32_t bound) {\n");
+        sb.append("    uint64_t rb = (uint64_t)((uint32_t)gl_aq_xoro_next_long(s0, s1));\n");
+        sb.append("    uint64_t mult = rb * (uint64_t)bound;\n");
+        sb.append("    uint64_t frac = mult & 0xFFFFFFFFULL;\n");
+        sb.append("    if (frac < (uint64_t)bound) {\n");
+        sb.append("        const uint32_t thresh = (uint32_t)((~bound + 1u) % bound);\n");
+        sb.append("        while (frac < (uint64_t)thresh) {\n");
+        sb.append("            rb = (uint64_t)((uint32_t)gl_aq_xoro_next_long(s0, s1));\n");
+        sb.append("            mult = rb * (uint64_t)bound;\n");
+        sb.append("            frac = mult & 0xFFFFFFFFULL;\n");
+        sb.append("        }\n");
+        sb.append("    }\n");
+        sb.append("    return (int32_t)(mult >> 32);\n");
+        sb.append("}\n");
+        sb.append("static inline int64_t gl_aq_mth_get_seed(const int32_t x, const int32_t y, const int32_t z) {\n");
+        sb.append("    const int32_t x32 = (int32_t)((uint32_t)x * 3129871u);\n");
+        sb.append("    uint64_t i = (uint64_t)(int64_t)x32 ^ ((uint64_t)(int64_t)z * 116129781ULL) ^ (uint64_t)(int64_t)y;\n");
+        sb.append("    i = i * i * 42317861ULL + i * 11ULL;\n");
+        sb.append("    return gl_i64_shr((int64_t)i, 16);\n");
+        sb.append("}\n");
+        sb.append("static inline int32_t gl_aq_floor_div(const int32_t a, const int32_t b) {\n");
+        sb.append("    const int32_t q = a / b;\n");
+        sb.append("    const int32_t r = a % b;\n");
+        sb.append("    return (r != 0 && a < 0) ? (q - 1) : q;\n");
+        sb.append("}\n");
+        sb.append("static inline float gl_aq_clamp_f(const float x, const float lo, const float hi) {\n");
+        sb.append("    return x < lo ? lo : (x > hi ? hi : x);\n");
+        sb.append("}\n");
+        sb.append("static inline float gl_aq_clamped_map(const float val, const float fromMin, const float fromMax, const float toMin, const float toMax) {\n");
+        sb.append("    const float t = gl_aq_clamp_f((val - fromMin) / (fromMax - fromMin), 0.0f, 1.0f);\n");
+        sb.append("    return toMin + t * (toMax - toMin);\n");
+        sb.append("}\n");
+        sb.append("static inline float gl_aq_map(const float val, const float fromMin, const float fromMax, const float toMin, const float toMax) {\n");
+        sb.append("    const float t = (val - fromMin) / (fromMax - fromMin);\n");
+        sb.append("    return toMin + t * (toMax - toMin);\n");
+        sb.append("}\n");
+        sb.append("static inline uint8_t gl_aq_fluid_at(const int32_t lvl, const uint8_t ftype, const int32_t by) {\n");
+        sb.append("    return (by < lvl) ? ftype : (uint8_t)0u;\n");
+        sb.append("}\n");
+        sb.append("static inline void gl_aq_global_fluid(const int32_t by, const int32_t sea_level, const int32_t deep_fluid_y, const int32_t default_fluid_is_air, int32_t* out_lvl, uint8_t* out_type) {\n");
+        sb.append("    const int32_t lava_lim = (deep_fluid_y < sea_level) ? deep_fluid_y : sea_level;\n");
+        sb.append("    if (by < lava_lim) {\n");
+        sb.append("        *out_lvl = deep_fluid_y;\n");
+        sb.append("        *out_type = (uint8_t)3u;\n");
+        sb.append("    } else {\n");
+        sb.append("        *out_lvl = sea_level;\n");
+        sb.append("        *out_type = (default_fluid_is_air != 0) ? (uint8_t)0u : (uint8_t)2u;\n");
+        sb.append("    }\n");
+        sb.append("}\n\n");
+
+        sb.append("static float gl_aq_eval_barrier(const int32_t bx, const int32_t by, const int32_t bz").append(dynParams).append(") {\n");
+        if (dyn) sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+        sb.append("    return ").append(allCalls.get(0)).append(";\n}\n");
+        sb.append("static float gl_aq_eval_floodedness(const int32_t bx, const int32_t by, const int32_t bz").append(dynParams).append(") {\n");
+        if (dyn) sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+        sb.append("    return ").append(allCalls.get(1)).append(";\n}\n");
+        sb.append("static float gl_aq_eval_spread(const int32_t bx, const int32_t by, const int32_t bz").append(dynParams).append(") {\n");
+        if (dyn) sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+        sb.append("    return ").append(allCalls.get(2)).append(";\n}\n");
+        sb.append("static float gl_aq_eval_lava(const int32_t bx, const int32_t by, const int32_t bz").append(dynParams).append(") {\n");
+        if (dyn) sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+        sb.append("    return ").append(allCalls.get(3)).append(";\n}\n");
+        sb.append("static float gl_aq_eval_exclusion(const int32_t bx, const int32_t by, const int32_t bz").append(dynParams).append(") {\n");
+        if (dyn) sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+        sb.append("    return ").append(allCalls.get(4)).append(";\n}\n");
+        sb.append("static int32_t gl_aq_eval_surface_level(const int32_t bx, const int32_t bz").append(dynParams).append(") {\n");
+        sb.append("    const int32_t by = 0;\n");
+        sb.append("    (void)by;\n");
+        if (dyn) sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+        sb.append("    return (int32_t)floorf(").append(allCalls.get(5)).append(");\n}\n\n");
+
+        sb.append("static float gl_aq_calc_pressure(\n");
+        sb.append("    const int32_t bx, const int32_t by, const int32_t bz,\n");
+        sb.append("    const int32_t lvl1, const uint8_t typ1, const int32_t lvl2, const uint8_t typ2,\n");
+        sb.append("    int32_t* has_barrier, float* barrier_cache").append(dynParams).append(")\n");
+        sb.append("{\n");
+        sb.append("    const uint8_t t1 = gl_aq_fluid_at(lvl1, typ1, by);\n");
+        sb.append("    const uint8_t t2 = gl_aq_fluid_at(lvl2, typ2, by);\n");
+        sb.append("    if ((t1 == 3u && t2 == 2u) || (t1 == 2u && t2 == 3u)) {\n");
+        sb.append("        return 2.0f;\n");
+        sb.append("    }\n");
+        sb.append("    const int32_t raw_diff = lvl1 - lvl2;\n");
+        sb.append("    const int32_t diff = raw_diff < 0 ? -raw_diff : raw_diff;\n");
+        sb.append("    if (diff == 0) return 0.0f;\n");
+        sb.append("    const float avg_y = 0.5f * (float)(lvl1 + lvl2);\n");
+        sb.append("    const float above = (float)by + 0.5f - avg_y;\n");
+        sb.append("    const float base = (float)diff * 0.5f;\n");
+        sb.append("    const float dist = base - fabsf(above);\n");
+        sb.append("    float grad;\n");
+        sb.append("    if (above > 0.0f) {\n");
+        sb.append("        grad = (dist > 0.0f) ? (dist / 1.5f) : (dist / 2.5f);\n");
+        sb.append("    } else {\n");
+        sb.append("        const float cp = 3.0f + dist;\n");
+        sb.append("        grad = (cp > 0.0f) ? (cp / 3.0f) : (cp / 10.0f);\n");
+        sb.append("    }\n");
+        sb.append("    float nv = 0.0f;\n");
+        sb.append("    if (grad >= -2.0f && grad <= 2.0f) {\n");
+        sb.append("        if (*has_barrier == 0) {\n");
+        sb.append("            *barrier_cache = gl_aq_eval_barrier(bx, by, bz").append(dynArgs).append(");\n");
+        sb.append("            *has_barrier = 1;\n");
+        sb.append("        }\n");
+        sb.append("        nv = *barrier_cache;\n");
+        sb.append("    }\n");
+        sb.append("    return 2.0f * (nv + grad);\n");
+        sb.append("}\n\n");
+
+        sb.append("static inline int32_t gl_aq_get_surf(\n");
+        sb.append("    const int32_t sqx, const int32_t sqz,\n");
+        sb.append("    const int32_t surf_min_qx, const int32_t surf_min_qz,\n");
+        sb.append("    int16_t* GL_RESTRICT l_surf, uint8_t* GL_RESTRICT l_surf_valid").append(dynParams).append(")\n");
+        sb.append("{\n");
+        sb.append("    const int32_t idx = sqz * 27 + sqx;\n");
+        sb.append("    if (l_surf_valid[idx] == 0u) {\n");
+        sb.append("        l_surf[idx] = (int16_t)gl_aq_eval_surface_level((surf_min_qx + sqx) * 4, (surf_min_qz + sqz) * 4").append(dynArgs).append(");\n");
+        sb.append("        l_surf_valid[idx] = 1u;\n");
+        sb.append("    }\n");
+        sb.append("    return (int32_t)l_surf[idx];\n");
+        sb.append("}\n\n");
+
+        sb.append("static inline void gl_aq_ensure_cell_fluid(\n");
+        sb.append("    const int32_t ci,\n");
+        sb.append("    const int32_t origin_bx, const int32_t origin_bz,\n");
+        sb.append("    const int32_t sea_level, const int32_t deep_fluid_y, const int32_t default_fluid_is_air,\n");
+        sb.append("    const int32_t skip_above_y, const int32_t surf_min_qx, const int32_t surf_min_qz,\n");
+        sb.append("    const int16_t* GL_RESTRICT l_aq_x, const int16_t* GL_RESTRICT l_aq_y, const int16_t* GL_RESTRICT l_aq_z,\n");
+        sb.append("    int32_t* GL_RESTRICT l_aq_lvl, uint8_t* GL_RESTRICT l_aq_type, uint8_t* GL_RESTRICT l_aq_done,\n");
+        sb.append("    int16_t* GL_RESTRICT l_surf, uint8_t* GL_RESTRICT l_surf_valid").append(dynParams).append(")\n");
+        sb.append("{\n");
+        sb.append("    if (l_aq_done[ci] != 0u) return;\n");
+        sb.append("    l_aq_done[ci] = 1u;\n");
+        sb.append("    const int32_t loc_x = origin_bx + (int32_t)l_aq_x[ci];\n");
+        sb.append("    const int32_t loc_y = (int32_t)l_aq_y[ci];\n");
+        sb.append("    const int32_t loc_z = origin_bz + (int32_t)l_aq_z[ci];\n");
+        sb.append("    int32_t g_lvl; uint8_t g_type;\n");
+        sb.append("    gl_aq_global_fluid(loc_y, sea_level, deep_fluid_y, default_fluid_is_air, &g_lvl, &g_type);\n");
+        sb.append("    int32_t res_lvl = g_lvl;\n");
+        sb.append("    uint8_t res_type = g_type;\n");
+        sb.append("    if (loc_y <= skip_above_y + 24) {\n");
+        sb.append("        int32_t lowest_surf = 2147483647;\n");
+        sb.append("        const int32_t top_cell = loc_y + 12;\n");
+        sb.append("        const int32_t bot_cell = loc_y - 12;\n");
+        sb.append("        int32_t center_under_global = 0;\n");
+        sb.append("        int32_t early_ret = 0;\n");
+        sb.append("        for (int32_t oi = 0; oi < 13; ++oi) {\n");
+        sb.append("            const int32_t samp_x = loc_x + GL_AQ_SURF_OFF_X[oi] * 16;\n");
+        sb.append("            const int32_t samp_z = loc_z + GL_AQ_SURF_OFF_Z[oi] * 16;\n");
+        sb.append("            const int32_t sqx = gl_i32_shr(samp_x, 2) - surf_min_qx;\n");
+        sb.append("            const int32_t sqz = gl_i32_shr(samp_z, 2) - surf_min_qz;\n");
+        sb.append("            const int32_t s_lvl = gl_aq_get_surf(sqx, sqz, surf_min_qx, surf_min_qz, l_surf, l_surf_valid").append(dynArgs).append(");\n");
+        sb.append("            const int32_t adj_s = s_lvl + 8;\n");
+        sb.append("            if (oi == 0 && bot_cell > adj_s) {\n");
+        sb.append("                early_ret = 1;\n");
+        sb.append("                break;\n");
+        sb.append("            }\n");
+        sb.append("            const int32_t pokes = (top_cell > adj_s) ? 1 : 0;\n");
+        sb.append("            if (pokes != 0 || oi == 0) {\n");
+        sb.append("                int32_t gs_lvl; uint8_t gs_type;\n");
+        sb.append("                gl_aq_global_fluid(adj_s, sea_level, deep_fluid_y, default_fluid_is_air, &gs_lvl, &gs_type);\n");
+        sb.append("                if (gl_aq_fluid_at(gs_lvl, gs_type, adj_s) != 0u) {\n");
+        sb.append("                    if (oi == 0) center_under_global = 1;\n");
+        sb.append("                    if (pokes != 0) {\n");
+        sb.append("                        res_lvl = gs_lvl;\n");
+        sb.append("                        res_type = gs_type;\n");
+        sb.append("                        early_ret = 1;\n");
+        sb.append("                        break;\n");
+        sb.append("                    }\n");
+        sb.append("                }\n");
+        sb.append("            }\n");
+        sb.append("            if (s_lvl < lowest_surf) lowest_surf = s_lvl;\n");
+        sb.append("        }\n");
+        sb.append("        if (early_ret == 0) {\n");
+        sb.append("            float part_f, full_f;\n");
+        sb.append("            if (gl_aq_eval_exclusion(loc_x, loc_y, loc_z").append(dynArgs).append(") > 0.0f) {\n");
+        sb.append("                part_f = -1.0f;\n");
+        sb.append("                full_f = -1.0f;\n");
+        sb.append("            } else {\n");
+        sb.append("                const int32_t dist_below = (lowest_surf + 8) - loc_y;\n");
+        sb.append("                const float factor = (center_under_global != 0) ? gl_aq_clamped_map((float)dist_below, 0.0f, 64.0f, 1.0f, 0.0f) : 0.0f;\n");
+        sb.append("                const float fnv = gl_aq_clamp_f(gl_aq_eval_floodedness(loc_x, loc_y, loc_z").append(dynArgs).append("), -1.0f, 1.0f);\n");
+        sb.append("                const float full_th = gl_aq_map(factor, 1.0f, 0.0f, -0.3f, 0.8f);\n");
+        sb.append("                const float part_th = gl_aq_map(factor, 1.0f, 0.0f, -0.8f, 0.4f);\n");
+        sb.append("                part_f = fnv - part_th;\n");
+        sb.append("                full_f = fnv - full_th;\n");
+        sb.append("            }\n");
+        sb.append("            int32_t f_lvl;\n");
+        sb.append("            if (full_f > 0.0f) {\n");
+        sb.append("                f_lvl = g_lvl;\n");
+        sb.append("            } else if (part_f > 0.0f) {\n");
+        sb.append("                const int32_t fcx = gl_i32_shr(loc_x, 4);\n");
+        sb.append("                const int32_t fcy = gl_aq_floor_div(loc_y, 40);\n");
+        sb.append("                const int32_t fcz = gl_i32_shr(loc_z, 4);\n");
+        sb.append("                const int32_t mid_y = fcy * 40 + 20;\n");
+        sb.append("                const float sp = gl_aq_eval_spread(fcx, fcy, fcz").append(dynArgs).append(") * 10.0f;\n");
+        sb.append("                const int32_t sp_q = (int32_t)floorf(sp / 3.0f) * 3;\n");
+        sb.append("                const int32_t cand = mid_y + sp_q;\n");
+        sb.append("                f_lvl = (lowest_surf < cand) ? lowest_surf : cand;\n");
+        sb.append("            } else {\n");
+        sb.append("                f_lvl = GL_AQ_WAY_BELOW_MIN_Y;\n");
+        sb.append("            }\n");
+        sb.append("            uint8_t f_type = g_type;\n");
+        sb.append("            if (f_lvl <= -10 && f_lvl != GL_AQ_WAY_BELOW_MIN_Y && g_type != 3u) {\n");
+        sb.append("                const int32_t lcx = gl_i32_shr(loc_x, 6);\n");
+        sb.append("                const int32_t lcy = gl_aq_floor_div(loc_y, 40);\n");
+        sb.append("                const int32_t lcz = gl_i32_shr(loc_z, 6);\n");
+        sb.append("                if (fabsf(gl_aq_eval_lava(lcx, lcy, lcz").append(dynArgs).append(")) > 0.3f) {\n");
+        sb.append("                    f_type = (uint8_t)3u;\n");
+        sb.append("                }\n");
+        sb.append("            }\n");
+        sb.append("            res_lvl = f_lvl;\n");
+        sb.append("            res_type = f_type;\n");
+        sb.append("        }\n");
+        sb.append("    }\n");
+        sb.append("    l_aq_lvl[ci] = res_lvl;\n");
+        sb.append("    l_aq_type[ci] = res_type;\n");
+        sb.append("}\n\n");
+
+        sb.append("GL_EXPORT int32_t ").append(kernelName).append("(\n");
+        sb.append("    uint8_t* GL_RESTRICT out_voxels,\n");
+        sb.append("    int32_t origin_bx,\n");
+        sb.append("    int32_t origin_by,\n");
+        sb.append("    int32_t origin_bz,\n");
+        sb.append("    int32_t section_count,\n");
+        sb.append("    int32_t sea_level,\n");
+        sb.append("    int32_t deep_fluid_y,\n");
+        sb.append("    int32_t default_fluid_is_air,\n");
+        sb.append("    uint64_t aq_seed_lo,\n");
+        sb.append("    uint64_t aq_seed_hi,\n");
+        sb.append("    uint32_t* GL_RESTRICT out_fluid_events,\n");
+        sb.append("    int32_t max_fluid_events,\n");
+        sb.append("    int32_t* GL_RESTRICT out_fluid_event_count");
+        if (dyn) {
+            sb.append(",\n    const int32_t* GL_RESTRICT gl_perlin_padj_all,\n    const double* GL_RESTRICT gl_perlin_origins");
+        }
+        sb.append("\n) {\n");
+        if (dyn) {
+            sb.append("    (void)gl_perlin_padj_all; (void)gl_perlin_origins;\n");
+        }
+        sb.append("    if (out_voxels == NULL || out_fluid_event_count == NULL || section_count <= 0 || section_count > 64 || max_fluid_events < 0 || (max_fluid_events > 0 && out_fluid_events == NULL)) {\n");
+        sb.append("        return -1;\n");
+        sb.append("    }\n");
+        sb.append("    *out_fluid_event_count = 0;\n");
+        sb.append("    const int32_t min_block_y = origin_by;\n");
+        sb.append("    const int32_t total_height = section_count * 16;\n");
+        sb.append("    const int32_t max_block_y = min_block_y + total_height - 1;\n");
+        sb.append("    const int32_t min_gx = gl_i32_shr(origin_bx - 5, 4);\n");
+        sb.append("    const int32_t max_gx = gl_i32_shr(origin_bx + 10, 4) + 1;\n");
+        sb.append("    const int32_t gs_x = max_gx - min_gx + 1;\n");
+        sb.append("    const int32_t min_gz = gl_i32_shr(origin_bz - 5, 4);\n");
+        sb.append("    const int32_t max_gz = gl_i32_shr(origin_bz + 10, 4) + 1;\n");
+        sb.append("    const int32_t gs_z = max_gz - min_gz + 1;\n");
+        sb.append("    const int32_t min_gy = gl_aq_floor_div(min_block_y + 1, 12) - 1;\n");
+        sb.append("    const int32_t max_gy = gl_aq_floor_div(max_block_y + 1, 12) + 1;\n");
+        sb.append("    const int32_t gs_y = max_gy - min_gy + 1;\n");
+        sb.append("    const int32_t total_cells = gs_x * gs_y * gs_z;\n");
+        sb.append("    if (total_cells <= 0 || total_cells > GL_AQ_MAX_CELLS) {\n");
+        sb.append("        return -2;\n");
+        sb.append("    }\n\n");
+
+        sb.append("    const uint64_t* GL_RESTRICT scan64 = (const uint64_t*)out_voxels;\n");
+        sb.append("    const size_t n_words = (size_t)section_count * 512u;\n");
+        sb.append("    uint64_t hi_bits = 0ULL;\n");
+        sb.append("    for (size_t wi = 0; wi < n_words; ++wi) {\n");
+        sb.append("        hi_bits |= scan64[wi] & 0x8080808080808080ULL;\n");
+        sb.append("    }\n");
+        sb.append("    if (hi_bits == 0ULL) {\n");
+        sb.append("        return 0;\n");
+        sb.append("    }\n\n");
+
+        sb.append("    int16_t l_surf[513];\n");
+        sb.append("    uint8_t l_surf_valid[513];\n");
+        sb.append("    for (int32_t i = 0; i < 513; ++i) { l_surf_valid[i] = 0u; }\n");
+        sb.append("    const int32_t surf_min_qx = min_gx * 4 - 12;\n");
+        sb.append("    const int32_t surf_min_qz = min_gz * 4 - 4;\n");
+        sb.append("    int32_t max_surf = -2147483647;\n");
+        sb.append("    for (int32_t iz = 4; iz < 15; ++iz) {\n");
+        sb.append("        for (int32_t ix = 12; ix < 23; ++ix) {\n");
+        sb.append("            const int32_t sv = gl_aq_get_surf(ix, iz, surf_min_qx, surf_min_qz, l_surf, l_surf_valid").append(dynArgs).append(");\n");
+        sb.append("            if (sv > max_surf) max_surf = sv;\n");
+        sb.append("        }\n");
+        sb.append("    }\n");
+        sb.append("    const int32_t max_adj_surf = max_surf + 8;\n");
+        sb.append("    const int32_t skip_gy = gl_aq_floor_div(max_adj_surf + 12, 12) + 1;\n");
+        sb.append("    const int32_t skip_above_y = skip_gy * 12 + 10;\n\n");
+
+        sb.append("    int32_t has_active_below_skip = 0;\n");
+        sb.append("    for (int32_t s = 0; s < section_count; ++s) {\n");
+        sb.append("        const int32_t sec_min_y = min_block_y + (s << 4);\n");
+        sb.append("        uint8_t* GL_RESTRICT sec_vox = out_voxels + ((size_t)s << 12);\n");
+        sb.append("        if (sec_min_y > skip_above_y) {\n");
+        sb.append("            for (int32_t ly = 0; ly < 16; ++ly) {\n");
+        sb.append("                const int32_t by = sec_min_y + ly;\n");
+        sb.append("                const uint8_t fb = (by < sea_level && default_fluid_is_air == 0) ? (uint8_t)2u : (uint8_t)0u;\n");
+        sb.append("                uint8_t* GL_RESTRICT row = sec_vox + ((size_t)ly << 8);\n");
+        sb.append("                for (int32_t i = 0; i < 256; ++i) {\n");
+        sb.append("                    if (row[i] >= 128u) row[i] = fb;\n");
+        sb.append("                }\n");
+        sb.append("            }\n");
+        sb.append("        } else if (has_active_below_skip == 0) {\n");
+        sb.append("            const uint64_t* GL_RESTRICT sw = (const uint64_t*)sec_vox;\n");
+        sb.append("            for (int32_t wi = 0; wi < 512; ++wi) {\n");
+        sb.append("                if ((sw[wi] & 0x8080808080808080ULL) != 0ULL) {\n");
+        sb.append("                    has_active_below_skip = 1;\n");
+        sb.append("                    break;\n");
+        sb.append("                }\n");
+        sb.append("            }\n");
+        sb.append("        }\n");
+        sb.append("    }\n");
+        sb.append("    if (has_active_below_skip == 0) {\n");
+        sb.append("        return 0;\n");
+        sb.append("    }\n\n");
+
+        sb.append("    int16_t l_aq_x[GL_AQ_MAX_CELLS];\n");
+        sb.append("    int16_t l_aq_y[GL_AQ_MAX_CELLS];\n");
+        sb.append("    int16_t l_aq_z[GL_AQ_MAX_CELLS];\n");
+        sb.append("    int32_t l_aq_lvl[GL_AQ_MAX_CELLS];\n");
+        sb.append("    uint8_t l_aq_type[GL_AQ_MAX_CELLS];\n");
+        sb.append("    uint8_t l_aq_done[GL_AQ_MAX_CELLS];\n");
+        sb.append("    for (int32_t i = 0; i < total_cells; ++i) { l_aq_done[i] = 0u; }\n");
+        sb.append("    for (int32_t cy = 0; cy < gs_y; ++cy) {\n");
+        sb.append("        const int32_t gy = min_gy + cy;\n");
+        sb.append("        for (int32_t cz = 0; cz < gs_z; ++cz) {\n");
+        sb.append("            const int32_t gz = min_gz + cz;\n");
+        sb.append("            for (int32_t cx = 0; cx < gs_x; ++cx) {\n");
+        sb.append("                const int32_t gx = min_gx + cx;\n");
+        sb.append("                const int32_t cidx = (cy * gs_z + cz) * gs_x + cx;\n");
+        sb.append("                uint64_t s0 = (uint64_t)(gl_aq_mth_get_seed(gx, gy, gz) ^ (int64_t)aq_seed_lo);\n");
+        sb.append("                uint64_t s1 = aq_seed_hi;\n");
+        sb.append("                const int32_t loc_x = gx * 16 + gl_aq_xoro_next_int(&s0, &s1, 10u);\n");
+        sb.append("                const int32_t loc_y = gy * 12 + gl_aq_xoro_next_int(&s0, &s1, 9u);\n");
+        sb.append("                const int32_t loc_z = gz * 16 + gl_aq_xoro_next_int(&s0, &s1, 10u);\n");
+        sb.append("                l_aq_x[cidx] = (int16_t)(loc_x - origin_bx);\n");
+        sb.append("                l_aq_y[cidx] = (int16_t)loc_y;\n");
+        sb.append("                l_aq_z[cidx] = (int16_t)(loc_z - origin_bz);\n");
+        sb.append("            }\n");
+        sb.append("        }\n");
+        sb.append("    }\n\n");
+
+        sb.append("    int32_t ev_count = 0;\n");
+        sb.append("    for (int32_t lz = 0; lz < 16; ++lz) {\n");
+        sb.append("        const int32_t bz = origin_bz + lz;\n");
+        sb.append("        const int32_t za = gl_i32_shr(bz - 5, 4);\n");
+        sb.append("        for (int32_t lx = 0; lx < 16; ++lx) {\n");
+        sb.append("            const int32_t bx = origin_bx + lx;\n");
+        sb.append("            const int32_t xa = gl_i32_shr(bx - 5, 4);\n");
+        sb.append("            const int32_t col_idx = (lz << 4) | lx;\n");
+        sb.append("            int32_t max_rel_y = skip_above_y - min_block_y;\n");
+        sb.append("            if (max_rel_y >= total_height) max_rel_y = total_height - 1;\n");
+        sb.append("            if (max_rel_y < -1) max_rel_y = -1;\n");
+        sb.append("            for (int32_t rel_y = total_height - 1; rel_y > max_rel_y; --rel_y) {\n");
+        sb.append("                const size_t v_off = ((size_t)(rel_y >> 4) << 12) + (((size_t)(rel_y & 15) << 8) | (size_t)col_idx);\n");
+        sb.append("                if (out_voxels[v_off] >= 128u) {\n");
+        sb.append("                    const int32_t by = min_block_y + rel_y;\n");
+        sb.append("                    out_voxels[v_off] = (by < sea_level && default_fluid_is_air == 0) ? (uint8_t)2u : (uint8_t)0u;\n");
+        sb.append("                }\n");
+        sb.append("            }\n");
+        sb.append("            for (int32_t rel_y = max_rel_y; rel_y >= 0; --rel_y) {\n");
+        sb.append("                const size_t v_off = ((size_t)(rel_y >> 4) << 12) + (((size_t)(rel_y & 15) << 8) | (size_t)col_idx);\n");
+        sb.append("                const uint8_t raw = out_voxels[v_off];\n");
+        sb.append("                if (raw < 128u) continue;\n");
+        sb.append("                const int32_t by = min_block_y + rel_y;\n");
+        sb.append("                const int32_t qd = (int32_t)raw - 128;\n");
+        sb.append("                const float density = (qd < 64) ? -((float)qd * 0.015625f) : -(1.0f + (float)(qd - 64) * 0.125f);\n");
+        sb.append("                const int32_t ya = gl_aq_floor_div(by + 1, 12);\n");
+        sb.append("                int32_t d1 = 2147483647, d2 = 2147483647, d3 = 2147483647, d4 = 2147483647;\n");
+        sb.append("                int32_t i1 = 0, i2 = 0, i3 = 0, i4 = 0;\n");
+        sb.append("                for (int32_t x1 = 0; x1 <= 1; ++x1) {\n");
+        sb.append("                    const int32_t cx = (xa + x1) - min_gx;\n");
+        sb.append("                    for (int32_t y1 = -1; y1 <= 1; ++y1) {\n");
+        sb.append("                        const int32_t cy = (ya + y1) - min_gy;\n");
+        sb.append("                        for (int32_t z1 = 0; z1 <= 1; ++z1) {\n");
+        sb.append("                            const int32_t cz = (za + z1) - min_gz;\n");
+        sb.append("                            const int32_t ci = (cy * gs_z + cz) * gs_x + cx;\n");
+        sb.append("                            const int32_t dx = (int32_t)l_aq_x[ci] - lx;\n");
+        sb.append("                            const int32_t dy = (int32_t)l_aq_y[ci] - by;\n");
+        sb.append("                            const int32_t dz = (int32_t)l_aq_z[ci] - lz;\n");
+        sb.append("                            const int32_t dist = dx * dx + dy * dy + dz * dz;\n");
+        sb.append("                            if (d1 >= dist) {\n");
+        sb.append("                                i4 = i3; i3 = i2; i2 = i1; i1 = ci;\n");
+        sb.append("                                d4 = d3; d3 = d2; d2 = d1; d1 = dist;\n");
+        sb.append("                            } else if (d2 >= dist) {\n");
+        sb.append("                                i4 = i3; i3 = i2; i2 = ci;\n");
+        sb.append("                                d4 = d3; d3 = d2; d2 = dist;\n");
+        sb.append("                            } else if (d3 >= dist) {\n");
+        sb.append("                                i4 = i3; i3 = ci;\n");
+        sb.append("                                d4 = d3; d3 = dist;\n");
+        sb.append("                            } else if (d4 >= dist) {\n");
+        sb.append("                                i4 = ci; d4 = dist;\n");
+        sb.append("                            }\n");
+        sb.append("                        }\n");
+        sb.append("                    }\n");
+        sb.append("                }\n");
+        sb.append("                gl_aq_ensure_cell_fluid(i1, origin_bx, origin_bz, sea_level, deep_fluid_y, default_fluid_is_air, skip_above_y, surf_min_qx, surf_min_qz, l_aq_x, l_aq_y, l_aq_z, l_aq_lvl, l_aq_type, l_aq_done, l_surf, l_surf_valid").append(dynArgs).append(");\n");
+        sb.append("                const int32_t lvl1 = l_aq_lvl[i1];\n");
+        sb.append("                const uint8_t typ1 = l_aq_type[i1];\n");
+        sb.append("                const float sim12 = 1.0f - (float)(d2 - d1) * 0.04f;\n");
+        sb.append("                const uint8_t f_state = gl_aq_fluid_at(lvl1, typ1, by);\n");
+        sb.append("                uint8_t out_code = f_state;\n");
+        sb.append("                int32_t sched_fluid = 0;\n");
+        sb.append("                if (sim12 <= 0.0f) {\n");
+        sb.append("                    if (sim12 >= GL_AQ_FLOWING_SIM) {\n");
+        sb.append("                        gl_aq_ensure_cell_fluid(i2, origin_bx, origin_bz, sea_level, deep_fluid_y, default_fluid_is_air, skip_above_y, surf_min_qx, surf_min_qz, l_aq_x, l_aq_y, l_aq_z, l_aq_lvl, l_aq_type, l_aq_done, l_surf, l_surf_valid").append(dynArgs).append(");\n");
+        sb.append("                        sched_fluid = (lvl1 != l_aq_lvl[i2] || typ1 != l_aq_type[i2]) ? 1 : 0;\n");
+        sb.append("                    }\n");
+        sb.append("                } else {\n");
+        sb.append("                    int32_t gf_bl; uint8_t gf_bt;\n");
+        sb.append("                    gl_aq_global_fluid(by - 1, sea_level, deep_fluid_y, default_fluid_is_air, &gf_bl, &gf_bt);\n");
+        sb.append("                    if (f_state == 2u && gl_aq_fluid_at(gf_bl, gf_bt, by - 1) == 3u) {\n");
+        sb.append("                        sched_fluid = 1;\n");
+        sb.append("                    } else {\n");
+        sb.append("                        int32_t has_bar = 0;\n");
+        sb.append("                        float bar_cache = 0.0f;\n");
+        sb.append("                        gl_aq_ensure_cell_fluid(i2, origin_bx, origin_bz, sea_level, deep_fluid_y, default_fluid_is_air, skip_above_y, surf_min_qx, surf_min_qz, l_aq_x, l_aq_y, l_aq_z, l_aq_lvl, l_aq_type, l_aq_done, l_surf, l_surf_valid").append(dynArgs).append(");\n");
+        sb.append("                        const int32_t lvl2 = l_aq_lvl[i2]; const uint8_t typ2 = l_aq_type[i2];\n");
+        sb.append("                        const float b12 = sim12 * gl_aq_calc_pressure(bx, by, bz, lvl1, typ1, lvl2, typ2, &has_bar, &bar_cache").append(dynArgs).append(");\n");
+        sb.append("                        if (density + b12 > 0.0f) {\n");
+        sb.append("                            out_code = (uint8_t)1u;\n");
+        sb.append("                        } else {\n");
+        sb.append("                            gl_aq_ensure_cell_fluid(i3, origin_bx, origin_bz, sea_level, deep_fluid_y, default_fluid_is_air, skip_above_y, surf_min_qx, surf_min_qz, l_aq_x, l_aq_y, l_aq_z, l_aq_lvl, l_aq_type, l_aq_done, l_surf, l_surf_valid").append(dynArgs).append(");\n");
+        sb.append("                            const int32_t lvl3 = l_aq_lvl[i3]; const uint8_t typ3 = l_aq_type[i3];\n");
+        sb.append("                            const float sim13 = 1.0f - (float)(d3 - d1) * 0.04f;\n");
+        sb.append("                            int32_t blocked = 0;\n");
+        sb.append("                            if (sim13 > 0.0f) {\n");
+        sb.append("                                const float b13 = sim12 * sim13 * gl_aq_calc_pressure(bx, by, bz, lvl1, typ1, lvl3, typ3, &has_bar, &bar_cache").append(dynArgs).append(");\n");
+        sb.append("                                if (density + b13 > 0.0f) blocked = 1;\n");
+        sb.append("                            }\n");
+        sb.append("                            const float sim23 = 1.0f - (float)(d3 - d2) * 0.04f;\n");
+        sb.append("                            if (blocked == 0 && sim23 > 0.0f) {\n");
+        sb.append("                                const float b23 = sim12 * sim23 * gl_aq_calc_pressure(bx, by, bz, lvl2, typ2, lvl3, typ3, &has_bar, &bar_cache").append(dynArgs).append(");\n");
+        sb.append("                                if (density + b23 > 0.0f) blocked = 1;\n");
+        sb.append("                            }\n");
+        sb.append("                            if (blocked != 0) {\n");
+        sb.append("                                out_code = (uint8_t)1u;\n");
+        sb.append("                            } else {\n");
+        sb.append("                                const int32_t mf12 = (lvl1 != lvl2 || typ1 != typ2) ? 1 : 0;\n");
+        sb.append("                                const int32_t mf23 = (sim23 >= GL_AQ_FLOWING_SIM && (lvl2 != lvl3 || typ2 != typ3)) ? 1 : 0;\n");
+        sb.append("                                const int32_t mf13 = (sim13 >= GL_AQ_FLOWING_SIM && (lvl1 != lvl3 || typ1 != typ3)) ? 1 : 0;\n");
+        sb.append("                                if (mf12 != 0 || mf23 != 0 || mf13 != 0) {\n");
+        sb.append("                                    sched_fluid = 1;\n");
+        sb.append("                                } else {\n");
+        sb.append("                                    const float sim14 = 1.0f - (float)(d4 - d1) * 0.04f;\n");
+        sb.append("                                    if (sim13 >= GL_AQ_FLOWING_SIM && sim14 >= GL_AQ_FLOWING_SIM) {\n");
+        sb.append("                                        gl_aq_ensure_cell_fluid(i4, origin_bx, origin_bz, sea_level, deep_fluid_y, default_fluid_is_air, skip_above_y, surf_min_qx, surf_min_qz, l_aq_x, l_aq_y, l_aq_z, l_aq_lvl, l_aq_type, l_aq_done, l_surf, l_surf_valid").append(dynArgs).append(");\n");
+        sb.append("                                        if (lvl1 != l_aq_lvl[i4] || typ1 != l_aq_type[i4]) {\n");
+        sb.append("                                            sched_fluid = 1;\n");
+        sb.append("                                        }\n");
+        sb.append("                                    }\n");
+        sb.append("                                }\n");
+        sb.append("                            }\n");
+        sb.append("                        }\n");
+        sb.append("                    }\n");
+        sb.append("                }\n");
+        sb.append("                out_voxels[v_off] = out_code;\n");
+        sb.append("                if (sched_fluid != 0 && (out_code == 2u || out_code == 3u)) {\n");
+        sb.append("                    if (ev_count < max_fluid_events) {\n");
+        sb.append("                        out_fluid_events[ev_count] = (uint32_t)(lx | (lz << 4) | (rel_y << 8));\n");
+        sb.append("                    }\n");
+        sb.append("                    ev_count++;\n");
+        sb.append("                }\n");
+        sb.append("            }\n");
+        sb.append("        }\n");
+        sb.append("    }\n");
+        sb.append("    *out_fluid_event_count = ev_count;\n");
+        sb.append("    return (ev_count > max_fluid_events) ? -3 : 0;\n");
+        sb.append("}\n");
     }
 
     public static OpenClBackendEmitter.@Nullable DensityVolumeProgram compile(

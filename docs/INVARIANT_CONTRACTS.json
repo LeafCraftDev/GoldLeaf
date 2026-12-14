@@ -1,0 +1,686 @@
+{
+  "schema_version": 1,
+  "description": "Mechanical invariant predicates for GoldLeaf. Mutating any locked default, ABI constant, prohibition, or protected contract surface requires updating both the predicate (where applicable) and its governing goldleaf-ADR-NNN in the same diff, plus fresh passing test results for affected ACTIVE requirements.",
+  "config_defaults": [
+    {
+      "id": "CFG-STOR-FORMAT",
+      "req_id": "REQ-GL-STOR-002",
+      "adr_id": "goldleaf-ADR-014",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "format",
+      "expected": "\"lca\""
+    },
+    {
+      "id": "CFG-STOR-AUTO-MIGRATE",
+      "req_id": "REQ-GL-STOR-002",
+      "adr_id": "goldleaf-ADR-014",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "autoMigrateMca",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-STOR-BACKUP-MCA",
+      "req_id": "REQ-GL-STOR-002",
+      "adr_id": "goldleaf-ADR-014",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "backupMigratedMca",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-STOR-IDLE-TIMEOUT",
+      "req_id": "REQ-GL-STOR-007",
+      "adr_id": "goldleaf-ADR-023",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "regionFileIdleTimeoutSeconds",
+      "expected": "0"
+    },
+    {
+      "id": "CFG-MEM-GHOST-RING",
+      "req_id": "REQ-GL-MEM-004",
+      "adr_id": "goldleaf-ADR-038",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "ghostViewRingEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-MEM-DIRECT-STREAM",
+      "req_id": "REQ-GL-MEM-003",
+      "adr_id": "goldleaf-ADR-040",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "directLcaVisualStreaming",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-MEM-PAGE-CACHE-ADVISOR",
+      "req_id": "REQ-GL-MEM-004",
+      "adr_id": "goldleaf-ADR-038",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "NativeAccel",
+      "field": "pageCacheAdvisorEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-SCHED-WORKSTATION",
+      "req_id": "REQ-GL-SCHED-003",
+      "adr_id": "goldleaf-ADR-003",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Threading",
+      "field": "autoTuneWorkstation",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-SCHED-REGION-PACER",
+      "req_id": "REQ-GL-SCHED-005",
+      "adr_id": "goldleaf-ADR-033",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Threading",
+      "field": "regionChunkPacerEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-MEM-DYNAMIC-SIM-OFF",
+      "req_id": "REQ-GL-MEM-005",
+      "adr_id": "goldleaf-ADR-038",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Threading",
+      "field": "dynamicSimulationDistanceEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-SCHED-STUB-DEFER",
+      "req_id": "REQ-GL-SCHED-006",
+      "adr_id": "goldleaf-ADR-039",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Threading",
+      "field": "deferUnloadedRegionizerStubs",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-SCHED-READ-FANOUT",
+      "req_id": "REQ-GL-SCHED-006",
+      "adr_id": "goldleaf-ADR-039",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Threading",
+      "field": "intraRegionReadFanoutEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-SCHED-CONTEXTUAL-SPLIT",
+      "req_id": "REQ-GL-SCHED-006",
+      "adr_id": "goldleaf-ADR-041",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Threading",
+      "field": "contextualRegionSplittingEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-WG-OPENCL-OPT-IN",
+      "req_id": "REQ-GL-WG-002",
+      "adr_id": "goldleaf-ADR-017",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Worldgen",
+      "field": "openclGpuEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-WG-NATIVE-CPU-ON",
+      "req_id": "REQ-GL-WG-005",
+      "adr_id": "goldleaf-ADR-029",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Worldgen",
+      "field": "nativeCpuEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-WG-AOT-OPT-IN",
+      "req_id": "REQ-GL-WG-005",
+      "adr_id": "goldleaf-ADR-029",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Worldgen",
+      "field": "nativeCpuAotCompile",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-WG-SECURE-SEED-OFF",
+      "req_id": "REQ-GL-WG-007",
+      "adr_id": "goldleaf-ADR-018",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "SecureSeed",
+      "field": "enabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-WG-SECURE-SEED-MIGRATE-OFF",
+      "req_id": "REQ-GL-WG-007",
+      "adr_id": "goldleaf-ADR-018",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "SecureSeed",
+      "field": "allowUnsafeMigration",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-COMP-AUTOSAVE-PACK",
+      "req_id": "REQ-GL-COMP-002",
+      "adr_id": "goldleaf-ADR-027",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Arbiter",
+      "field": "autosaveLcaPackEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-COMP-TRACKER-BROADPHASE",
+      "req_id": "REQ-GL-COMP-002",
+      "adr_id": "goldleaf-ADR-027",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Arbiter",
+      "field": "trackerBroadphaseEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-COMP-MASS-EXPLOSION-OFF",
+      "req_id": "REQ-GL-COMP-002",
+      "adr_id": "goldleaf-ADR-027",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Arbiter",
+      "field": "massExplosionEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-ENT-PROTECT-FARMS",
+      "req_id": "REQ-GL-PARITY-004",
+      "adr_id": "goldleaf-ADR-008",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Entities",
+      "field": "protectMobFarms",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-ENT-GPU-ACCEL-OFF",
+      "req_id": "REQ-GL-ENT-002",
+      "adr_id": "goldleaf-ADR-035",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Entities",
+      "field": "gpuAcceleration",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-ENT-FAST-PATH-OFF",
+      "req_id": "REQ-GL-ENT-003",
+      "adr_id": "goldleaf-ADR-035",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Entities",
+      "field": "fastPathfinding",
+      "expected": "\"off\""
+    },
+    {
+      "id": "CFG-ENT-THROTTLE-OFF",
+      "req_id": "REQ-GL-ENT-004",
+      "adr_id": "goldleaf-ADR-035",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Entities",
+      "field": "throttleDistantAiUnderLoad",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-ENT-VOXEL-ARENA-OFF",
+      "req_id": "REQ-GL-ENT-005",
+      "adr_id": "goldleaf-ADR-039",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Entities",
+      "field": "voxelArenaEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-ENT-CONFINED-FOLD-ON",
+      "req_id": "REQ-GL-ENT-001",
+      "adr_id": "goldleaf-ADR-038",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Entities",
+      "field": "confinedMobEpochFolding",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-ENT-PARALLEL-MOB-OFF",
+      "req_id": "REQ-GL-ENT-006",
+      "adr_id": "goldleaf-ADR-041",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Entities",
+      "field": "parallelMobEngineEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-NET-OFFTICK-ON",
+      "req_id": "REQ-GL-NET-002",
+      "adr_id": "goldleaf-ADR-031",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Network",
+      "field": "offTickChunkPacketEncoding",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-NET-REQUIRE-LCA-OFF",
+      "req_id": "REQ-GL-NET-003",
+      "adr_id": "goldleaf-ADR-005",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Network",
+      "field": "requireLcaClient",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-NET-GPU-WIRE-OFF",
+      "req_id": "REQ-GL-COMP-002",
+      "adr_id": "goldleaf-ADR-027",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Network",
+      "field": "gpuChunkWirePipelineEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-NET-DIR-PRIORITY-ON",
+      "req_id": "REQ-GL-NET-004",
+      "adr_id": "goldleaf-ADR-020",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "DirectionalChunkPriority",
+      "field": "enabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-NET-BROADCAST-THRESHOLD-2",
+      "req_id": "REQ-GL-NET-009",
+      "adr_id": "goldleaf-ADR-051",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Network",
+      "field": "entityTrackerSharedBroadcastThreshold",
+      "expected": "2"
+    },
+    {
+      "id": "CFG-NET-DIRECT-WIRE-ON",
+      "req_id": "REQ-GL-NET-007",
+      "adr_id": "goldleaf-ADR-045",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Network",
+      "field": "directChunkWireBuffers",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-NET-PACKET-RING-SIZE",
+      "req_id": "REQ-GL-NET-008",
+      "adr_id": "goldleaf-ADR-050",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Network",
+      "field": "connectionPacketRingSize",
+      "expected": "256"
+    },
+    {
+      "id": "CFG-SHARD-OFF",
+      "req_id": "REQ-GL-SHARD-001",
+      "adr_id": "goldleaf-ADR-034",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Sharding",
+      "field": "enabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-SHARD-CROWD-OFF",
+      "req_id": "REQ-GL-SHARD-005",
+      "adr_id": "goldleaf-ADR-036",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "CrowdOffload",
+      "field": "enabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-HAZARD-OFF",
+      "req_id": "REQ-GL-OPS-002",
+      "adr_id": "goldleaf-ADR-007",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Diagnostics",
+      "field": "runtimeHazardHooks",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-PREFLIGHT-WARN-ONLY",
+      "req_id": "REQ-GL-COMPAT-008",
+      "adr_id": "goldleaf-ADR-007",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Diagnostics",
+      "field": "pluginSafetyPreflightFailClosed",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-BACKPRESSURE-ON",
+      "req_id": "REQ-GL-OPS-004",
+      "adr_id": "goldleaf-ADR-012",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "AntiExploit",
+      "field": "chunkGenBackpressureEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-OPS-WATERMARK-256",
+      "req_id": "REQ-GL-OPS-004",
+      "adr_id": "goldleaf-ADR-012",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "AntiExploit",
+      "field": "chunkGenSaturationWatermark",
+      "expected": "256"
+    },
+    {
+      "id": "CFG-OPS-PACKET-HARDENING-ON",
+      "req_id": "REQ-GL-OPS-004",
+      "adr_id": "goldleaf-ADR-012",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "AntiExploit",
+      "field": "packetHardeningEnabled",
+      "expected": "true"
+    },
+    {
+      "id": "CFG-OPS-PROTO-SERVUX-OFF",
+      "req_id": "REQ-GL-OPS-005",
+      "adr_id": "goldleaf-ADR-010",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Protocols",
+      "field": "servuxEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-PROTO-SYNCMATICA-OFF",
+      "req_id": "REQ-GL-OPS-005",
+      "adr_id": "goldleaf-ADR-010",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Protocols",
+      "field": "syncmaticaEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-PROTO-JADE-OFF",
+      "req_id": "REQ-GL-OPS-005",
+      "adr_id": "goldleaf-ADR-010",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Protocols",
+      "field": "jadeEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-PROTO-APPLESKIN-OFF",
+      "req_id": "REQ-GL-OPS-005",
+      "adr_id": "goldleaf-ADR-010",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Protocols",
+      "field": "appleskinEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-PROTO-MAPID-OFF",
+      "req_id": "REQ-GL-OPS-005",
+      "adr_id": "goldleaf-ADR-010",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Protocols",
+      "field": "mapWorldIdEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-BOTS-OFF",
+      "req_id": "REQ-GL-OPS-006",
+      "adr_id": "goldleaf-ADR-015",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Bots",
+      "field": "enabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-OPS-CHAT-SIGNING-OFF",
+      "req_id": "REQ-GL-OPS-007",
+      "adr_id": "goldleaf-ADR-018",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Security",
+      "field": "disableChatSigning",
+      "expected": "false"
+    }
+  ],
+  "source_assertions": [
+    {
+      "id": "ABI-NATIVE-V3",
+      "req_id": "REQ-GL-COMP-004",
+      "adr_id": "goldleaf-ADR-049",
+      "file": "folia-server/native/goldleaf_native.h",
+      "regex": "#define\\s+GOLDLEAF_NATIVE_ABI_VERSION\\s+3u\\b",
+      "description": "Native FFM ABI version bumped 2u -> 3u for NativeComputeRing per goldleaf-ADR-049 (TICKLESS-07)"
+    },
+    {
+      "id": "ABI-NATIVE-ERR-CODES",
+      "req_id": "REQ-GL-COMP-004",
+      "adr_id": "goldleaf-ADR-028",
+      "file": "folia-server/native/goldleaf_native.h",
+      "regex": "#define\\s+GL_ERR_CORRUPT\\s+\\(-6\\)",
+      "description": "Structured negative C11 error codes must remain defined"
+    },
+    {
+      "id": "WG-BIOME-PRIME-CAP",
+      "req_id": "REQ-GL-WG-004",
+      "adr_id": "goldleaf-ADR-026",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/IrOpenClTerrainAccelerator.java",
+      "regex": "MAX_PRIMED_BIOME_ENTRIES\\s*=\\s*8192\\b",
+      "description": "PrimedBiomeCache hard cap must remain 8192 entries"
+    },
+    {
+      "id": "COMPAT-CAUSAL-HOLDBACK",
+      "req_id": "REQ-GL-COMPAT-005",
+      "adr_id": "goldleaf-ADR-044",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/compat/CausalTicketOrderingQueue.java",
+      "regex": "CAUSAL_REORDER_MAX_MS\\s*=\\s*250L\\b",
+      "description": "CausalTicketOrderingQueue holdback bound must remain 250 ms"
+    },
+    {
+      "id": "COMPAT-WFG-CAPS",
+      "req_id": "REQ-GL-COMPAT-006",
+      "adr_id": "goldleaf-ADR-044",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/compat/CompatWaitForGraph.java",
+      "regex": "MAX_WFG_NODES\\s*=\\s*64\\b",
+      "description": "CompatWaitForGraph hard node cap must remain 64"
+    },
+    {
+      "id": "COMPAT-WFG-RETRIES",
+      "req_id": "REQ-GL-COMPAT-006",
+      "adr_id": "goldleaf-ADR-044",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/compat/CompatWaitForGraph.java",
+      "regex": "MAX_WOUND_RETRIES\\s*=\\s*2\\b",
+      "description": "CompatWaitForGraph max wound retries must remain 2"
+    },
+    {
+      "id": "OPS-BACKPRESSURE-DEBT",
+      "req_id": "REQ-GL-OPS-004",
+      "adr_id": "goldleaf-ADR-012",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/security/AdaptiveChunkGenBackpressure.java",
+      "regex": "DEBT_THRESHOLD_FOR_PACING\\s*=\\s*64\\.0\\b",
+      "description": "AdaptiveChunkGenBackpressure calibrated debt threshold must remain 64.0"
+    },
+    {
+      "id": "MEM-PINNED-ARENA-CAP",
+      "req_id": "REQ-GL-MEM-006",
+      "adr_id": "goldleaf-ADR-045",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/storage/GoldLeafActivePinnedArena.java",
+      "regex": "512L\\s*\\*\\s*1024L\\s*\\*\\s*1024L",
+      "description": "GoldLeafActivePinnedArena default pinned cap must remain 512 MiB"
+    },
+    {
+      "id": "MEM-QSBR-HOOK-PATCH",
+      "req_id": "REQ-GL-MEM-006",
+      "adr_id": "goldleaf-ADR-045",
+      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "regex": "\\bTickThreadQuiescentSpi\\b",
+      "description": "Layer 1 QSBR TickThread quiescent hook patch must remain bound to TickThreadQuiescentSpi"
+    },
+    {
+      "id": "NET-IO-URING-RING-SIZE",
+      "req_id": "REQ-GL-NET-009",
+      "adr_id": "goldleaf-ADR-051",
+      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "regex": "DEFAULT_IO_URING_RING_SIZE\\s*=\\s*2048\\b",
+      "description": "Opt-in io_uring default submission ring size must remain 2048"
+    },
+    {
+      "id": "NET-IO-URING-CQ-SIZE",
+      "req_id": "REQ-GL-NET-009",
+      "adr_id": "goldleaf-ADR-051",
+      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "regex": "DEFAULT_IO_URING_CQ_SIZE\\s*=\\s*32768\\b",
+      "description": "Opt-in io_uring default completion queue size must remain 32768"
+    },
+    {
+      "id": "NET-TRACKED-CHUNK-CACHE",
+      "req_id": "REQ-GL-NET-009",
+      "adr_id": "goldleaf-ADR-051",
+      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "regex": "goldleaf\\$isTrackedCacheValid\\b",
+      "description": "TrackedChunk cached isChunkTracked bitset epoch guard must remain intact"
+    },
+    {
+      "id": "NET-VERSIONED-SEEN-BY-CACHE",
+      "req_id": "REQ-GL-NET-009",
+      "adr_id": "goldleaf-ADR-051",
+      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "regex": "goldleaf\\$markVerifiedChunk\\b",
+      "description": "VersionedSeenBySet verified chunk broadcast cache must remain intact"
+    },
+    {
+      "id": "NET-CRAFTPLAYER-INVERTED-VIS",
+      "req_id": "REQ-GL-NET-009",
+      "adr_id": "goldleaf-ADR-051",
+      "file": "folia-server/paper-patches/features/0017-GoldLeaf-fast-inverted-visibility-check-on-CraftPlay.patch",
+      "regex": "goldleaf\\$hasInvertedVisibility\\b",
+      "description": "CraftPlayer zero-allocation inverted visibility fast path must remain intact"
+    },
+    {
+      "id": "WG-NATIVE-AQUIFER-STAGE",
+      "req_id": "REQ-GL-WG-005",
+      "adr_id": "goldleaf-ADR-029",
+      "file": "folia-server/native/goldleaf_worldgen_vanilla.h",
+      "regex": "#define\\s+GL_WG_STAGE_AQUIFER\\s+3\\b",
+      "description": "Native C11 Vanilla worldgen aquifer stage constant must remain 3"
+    },
+    {
+      "id": "OPS-BLAME-QUEUE-CAP",
+      "req_id": "REQ-GL-OPS-002",
+      "adr_id": "goldleaf-ADR-007",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/diagnostics/TickHazardMonitor.java",
+      "regex": "BLAME_QUEUE_CAPACITY\\s*=\\s*64\\b",
+      "description": "TickHazardMonitor async wrong-region blame queue cap must remain 64"
+    },
+    {
+      "id": "OPS-BLAME-STACK-CAP",
+      "req_id": "REQ-GL-OPS-002",
+      "adr_id": "goldleaf-ADR-007",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/diagnostics/TickHazardMonitor.java",
+      "regex": "MAX_BLAME_STACK_FRAMES\\s*=\\s*16\\b",
+      "description": "TickHazardMonitor wrong-region stack capture bound must remain 16 frames"
+    }
+  ],
+  "forbid_patterns": [
+    {
+      "id": "PROHIBIT-LAYER1-GOLDLEAF-IMPORT",
+      "req_id": "REQ-GL-ARCH-002",
+      "adr_id": "goldleaf-ADR-001",
+      "globs": [
+        "folia-api/src/main/java/**/*.java",
+        "folia-server/src/main/java/ca/spottedleaf/**/*.java",
+        "folia-server/src/main/java/io/papermc/**/*.java"
+      ],
+      "regex": "\\bimport\\s+(?:static\\s+)?dev\\.leafcraft\\.goldleaf\\b",
+      "strip_comments": true,
+      "description": "Layer 1 SPI packages must not import Layer 2 dev.leafcraft.goldleaf internals"
+    },
+    {
+      "id": "PROHIBIT-WORLDGEN-REFLECTION",
+      "req_id": "REQ-GL-WG-001",
+      "adr_id": "goldleaf-ADR-024",
+      "globs": [
+        "folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/**/*.java"
+      ],
+      "regex": "\\b(?:getDeclaredField|setAccessible)\\s*\\(",
+      "strip_comments": true,
+      "description": "Worldgen AST lowering must not use private reflection"
+    },
+    {
+      "id": "PROHIBIT-MARCH-NATIVE",
+      "req_id": "REQ-GL-COMP-004",
+      "adr_id": "goldleaf-ADR-028",
+      "globs": [
+        "build.gradle.kts",
+        "folia-server/build.gradle.kts.patch"
+      ],
+      "regex": "\"-march=native\"",
+      "strip_comments": true,
+      "description": "Portable native builds must never pass -march=native compiler flag"
+    },
+    {
+      "id": "PROHIBIT-RETIRED-MODE-A-BACKINGS",
+      "req_id": "REQ-GL-MEM-006",
+      "adr_id": "goldleaf-ADR-045",
+      "globs": [
+        "folia-server/src/main/java/**/*.java"
+      ],
+      "regex": "\\b(?:GoldLeafOffHeapModeABlockSectionBacking|GoldLeafModeABlockSectionBacking|LcaModeAPackKernel|AutosaveLcaModeAPackCoordinator)\\b",
+      "strip_comments": true,
+      "description": "Retired duplicate Mode A backings and packers must not be reintroduced"
+    },
+    {
+      "id": "PROHIBIT-SEENBY-ARRAYLIST-CHURN",
+      "req_id": "REQ-GL-NET-009",
+      "adr_id": "goldleaf-ADR-051",
+      "globs": [
+        "folia-server/src/main/java/dev/leafcraft/goldleaf/network/**/*.java"
+      ],
+      "regex": "\\bnew\\s+ArrayList\\s*<[^>]*>\\s*\\(\\s*seenBy\\s*\\)",
+      "strip_comments": true,
+      "description": "Broadcast encoders must not allocate defensive ArrayList copies of seenBy"
+    }
+  ],
+  "immutable_files": [
+    {
+      "id": "IMMUTABLE-FOLIA-BASE-0002",
+      "req_id": "REQ-GL-ARCH-001",
+      "adr_id": "goldleaf-ADR-001",
+      "path": "folia-server/minecraft-patches/features/0002-Region-Threading-Base.patch",
+      "description": "Upstream Folia 0002-Region-Threading-Base.patch shall not be modified without updating goldleaf-ADR-001"
+    },
+    {
+      "id": "IMMUTABLE-FOLIA-BASE-0004",
+      "req_id": "REQ-GL-ARCH-001",
+      "adr_id": "goldleaf-ADR-001",
+      "path": "folia-server/minecraft-patches/features/0004-Region-Threading-Base.patch",
+      "description": "Upstream Folia 0004-Region-Threading-Base.patch shall not be modified without updating goldleaf-ADR-001"
+    }
+  ],
+  "contract_surfaces": [
+    {
+      "id": "SURFACE-NATIVE-ABI-H",
+      "req_id": "REQ-GL-COMP-004",
+      "adr_id": "goldleaf-ADR-028",
+      "secondary_adrs": ["goldleaf-ADR-045", "goldleaf-ADR-049"],
+      "globs": ["folia-server/native/goldleaf_native.h"],
+      "require_adr_on_signature_change": true,
+      "signature_regex": "^[+-](?![+-]{2})\\s*(?:#define\\s+GOLDLEAF_NATIVE_ABI_VERSION|typedef\\s+struct|struct\\s+Gl|GL_API\\b|int32_t\\s+gl_|uint32_t\\s+goldleaf_)"
+    },
+    {
+      "id": "SURFACE-LAYER1-SPI",
+      "req_id": "REQ-GL-ARCH-002",
+      "adr_id": "goldleaf-ADR-001",
+      "secondary_adrs": ["goldleaf-ADR-044", "goldleaf-ADR-046", "goldleaf-ADR-047", "goldleaf-ADR-048", "goldleaf-ADR-049"],
+      "globs": [
+        "folia-api/src/main/java/io/papermc/paper/**/*.java",
+        "folia-server/src/main/java/ca/spottedleaf/moonrise/spi/**/*.java",
+        "folia-server/src/main/java/io/papermc/paper/spi/**/*.java",
+        "folia-server/src/main/java/io/papermc/paper/threadedregions/spi/**/*.java"
+      ],
+      "require_adr_on_signature_change": true,
+      "signature_regex": "^-(?!--)\\s*(?:public\\s+|default\\s+)?(?:interface|record|enum|class|[A-Za-z0-9_<>, ?\\[\\]]+\\s+[a-zA-Z0-9_]+\\s*\\()"
+    }
+  ]
+}

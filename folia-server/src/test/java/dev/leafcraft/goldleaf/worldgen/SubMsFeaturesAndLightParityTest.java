@@ -4,8 +4,8 @@ import ca.spottedleaf.moonrise.patches.starlight.blockstate.StarlightAbstractBlo
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure;
 import dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena;
-import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -50,11 +50,11 @@ class SubMsFeaturesAndLightParityTest {
         Bootstrap.bootStrap();
     }
 
-    private static GoldLeafOffHeapModeABlockSectionBacking encodeDeltaRoaringBacking(
+    private static GoldLeafOffHeapBlockSectionBacking encodeDeltaRoaringBacking(
         final int[] runtimeVoxels4096
     ) {
-        final LcaModeABlockSection section = LcaModeABlockSection.encodeFromRuntimeVoxels(runtimeVoxels4096);
-        assertNotNull(section, "Expected LcaModeABlockSection encode to succeed");
+        final LcaBlockSection section = LcaBlockSection.encodeFromRuntimeVoxels(runtimeVoxels4096);
+        assertNotNull(section, "Expected LcaBlockSection encode to succeed");
         final int payLen = section.payloadByteLength();
         final byte[] wireFrame = section.toWireSectionFrameBytes();
         final int payOff = wireFrame.length - payLen;
@@ -65,8 +65,8 @@ class SubMsFeaturesAndLightParityTest {
         }
         final ByteBuffer direct = ByteBuffer.allocateDirect(Math.max(1, payLen) + 16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         direct.put(0, wireFrame, payOff, payLen);
-        final GoldLeafOffHeapModeABlockSectionBacking backing =
-            GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
+        final GoldLeafOffHeapBlockSectionBacking backing =
+            GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
                 null,
                 direct,
                 0,
@@ -104,7 +104,7 @@ class SubMsFeaturesAndLightParityTest {
             }
         }
 
-        final GoldLeafOffHeapModeABlockSectionBacking backing = encodeDeltaRoaringBacking(voxels);
+        final GoldLeafOffHeapBlockSectionBacking backing = encodeDeltaRoaringBacking(voxels);
         try {
             // Apply dirty overrides (opaque, transparent, emitting) so both clean + DirtyOverlay paths execute.
             backing.setByIndex(0, Blocks.AIR.defaultBlockState());
@@ -152,8 +152,8 @@ class SubMsFeaturesAndLightParityTest {
         for (int i = 0; i < 64; i++) {
             sparseVoxels[i] = (i % 3 == 0) ? airId : ((i & 1) == 0 ? dirtId : stoneId);
         }
-        final GoldLeafOffHeapModeABlockSectionBacking batchSparse = encodeDeltaRoaringBacking(sparseVoxels);
-        final GoldLeafOffHeapModeABlockSectionBacking scalarSparse = encodeDeltaRoaringBacking(sparseVoxels);
+        final GoldLeafOffHeapBlockSectionBacking batchSparse = encodeDeltaRoaringBacking(sparseVoxels);
+        final GoldLeafOffHeapBlockSectionBacking scalarSparse = encodeDeltaRoaringBacking(sparseVoxels);
         try {
             final BlockState[] pal = batchSparse.paletteRef();
             final int[] palRepl = new int[pal.length];
@@ -182,8 +182,8 @@ class SubMsFeaturesAndLightParityTest {
             final int y = (i >>> 8) & 15;
             mixedVoxels[i] = (y < 10) ? stoneId : ((y == 10 && (i & 3) == 0) ? dirtId : airId);
         }
-        final GoldLeafOffHeapModeABlockSectionBacking batchMixed = encodeDeltaRoaringBacking(mixedVoxels);
-        final GoldLeafOffHeapModeABlockSectionBacking scalarMixed = encodeDeltaRoaringBacking(mixedVoxels);
+        final GoldLeafOffHeapBlockSectionBacking batchMixed = encodeDeltaRoaringBacking(mixedVoxels);
+        final GoldLeafOffHeapBlockSectionBacking scalarMixed = encodeDeltaRoaringBacking(mixedVoxels);
         try {
             batchMixed.setByIndex(0, Blocks.STONE.defaultBlockState());
             scalarMixed.setByIndex(0, Blocks.STONE.defaultBlockState());
@@ -414,8 +414,8 @@ class SubMsFeaturesAndLightParityTest {
             voxA[i] = (i % 7 == 0) ? airId : ((i % 13 == 0) ? dirtId : stoneId);
             voxB[i] = (i % 5 == 0) ? gravelId : ((i % 11 == 0) ? airId : stoneId);
         }
-        final GoldLeafOffHeapModeABlockSectionBacking backA = encodeDeltaRoaringBacking(voxA);
-        final GoldLeafOffHeapModeABlockSectionBacking backB = encodeDeltaRoaringBacking(voxB);
+        final GoldLeafOffHeapBlockSectionBacking backA = encodeDeltaRoaringBacking(voxA);
+        final GoldLeafOffHeapBlockSectionBacking backB = encodeDeltaRoaringBacking(voxB);
         try {
             // Mutate one voxel in backA after priming the word cache to verify DirtyOverlay still wins.
             assertEquals(Block.stateById(voxA[17]), backA.getByIndex(17));

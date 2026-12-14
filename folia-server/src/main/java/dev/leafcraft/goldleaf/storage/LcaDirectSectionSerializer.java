@@ -7,10 +7,10 @@ import ca.spottedleaf.moonrise.patches.starlight.storage.StarlightSectionData;
 import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import com.mojang.serialization.Codec;
 import dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter;
-import dev.leafcraft.goldleaf.compute.LcaModeAPackKernel;
+import dev.leafcraft.goldleaf.compute.LcaSectionPackKernel;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaDecodedChunkMeta;
-import io.github.dailystruggle.anvil.LcaModeABlockSection;
 import io.github.dailystruggle.anvil.LcaRegionFileStorage;
 import io.github.dailystruggle.anvil.LcaRegionReader;
 import io.github.dailystruggle.anvil.LcaRegionWriter;
@@ -24,6 +24,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -299,11 +300,11 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                         worldId = flat.worldId();
                         break;
                     }
-                    if (cold instanceof GoldLeafModeABlockSectionBacking modeA && modeA.worldId() != null) {
-                        worldId = modeA.worldId();
+                    if (cold instanceof GoldLeafDirectBlockSectionBacking directSec && directSec.worldId() != null) {
+                        worldId = directSec.worldId();
                         break;
                     }
-                    if (cold instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap && offHeap.worldId() != null) {
+                    if (cold instanceof GoldLeafOffHeapBlockSectionBacking offHeap && offHeap.worldId() != null) {
                         worldId = offHeap.worldId();
                         break;
                     }
@@ -573,8 +574,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         long inhabitedTime,
         String statusName,
         String[][] blockPalettes,
-        LcaModeABlockSection.DirectModeASectionRef[] offHeapModeA,
-        LcaModeABlockSection[] preEncodedModeA,
+        LcaBlockSection.DirectSectionRef[] offHeapLca,
+        LcaBlockSection[] preEncodedLca,
         byte[][] preEncodedFlatBytes,
         int[] preEncodedFlatBits,
         int[][] preResolvedDictIds,
@@ -614,8 +615,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 && Objects.equals(this.sourceData, other.sourceData)
                 && Objects.equals(this.statusName, other.statusName)
                 && java.util.Arrays.deepEquals(this.blockPalettes, other.blockPalettes)
-                && java.util.Arrays.equals(this.offHeapModeA, other.offHeapModeA)
-                && java.util.Arrays.equals(this.preEncodedModeA, other.preEncodedModeA)
+                && java.util.Arrays.equals(this.offHeapLca, other.offHeapLca)
+                && java.util.Arrays.equals(this.preEncodedLca, other.preEncodedLca)
                 && java.util.Arrays.deepEquals(this.preEncodedFlatBytes, other.preEncodedFlatBytes)
                 && java.util.Arrays.equals(this.preEncodedFlatBits, other.preEncodedFlatBits)
                 && java.util.Arrays.deepEquals(this.preResolvedDictIds, other.preResolvedDictIds)
@@ -641,8 +642,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 this.waveSlotId
             );
             result = 31 * result + java.util.Arrays.deepHashCode(this.blockPalettes);
-            result = 31 * result + java.util.Arrays.hashCode(this.offHeapModeA);
-            result = 31 * result + java.util.Arrays.hashCode(this.preEncodedModeA);
+            result = 31 * result + java.util.Arrays.hashCode(this.offHeapLca);
+            result = 31 * result + java.util.Arrays.hashCode(this.preEncodedLca);
             result = 31 * result + java.util.Arrays.deepHashCode(this.preEncodedFlatBytes);
             result = 31 * result + java.util.Arrays.hashCode(this.preEncodedFlatBits);
             result = 31 * result + java.util.Arrays.deepHashCode(this.preResolvedDictIds);
@@ -665,8 +666,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 + ", inhabitedTime=" + this.inhabitedTime
                 + ", statusName=" + this.statusName
                 + ", blockPalettes=" + java.util.Arrays.deepToString(this.blockPalettes)
-                + ", offHeapModeA=" + java.util.Arrays.toString(this.offHeapModeA)
-                + ", preEncodedModeA=" + java.util.Arrays.toString(this.preEncodedModeA)
+                + ", offHeapLca=" + java.util.Arrays.toString(this.offHeapLca)
+                + ", preEncodedLca=" + java.util.Arrays.toString(this.preEncodedLca)
                 + ", preEncodedFlatBytes=" + java.util.Arrays.deepToString(this.preEncodedFlatBytes)
                 + ", preEncodedFlatBits=" + java.util.Arrays.toString(this.preEncodedFlatBits)
                 + ", preResolvedDictIds=" + java.util.Arrays.deepToString(this.preResolvedDictIds)
@@ -696,9 +697,9 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         final int archiveMinSectionY = -4;
         final int archiveSectionCount = 24;
         final String[][] blockPalettes = new String[archiveSectionCount][];
-        final LcaModeABlockSection.DirectModeASectionRef[] offHeapModeA =
-            new LcaModeABlockSection.DirectModeASectionRef[archiveSectionCount];
-        final LcaModeABlockSection[] preEncodedModeA = new LcaModeABlockSection[archiveSectionCount];
+        final LcaBlockSection.DirectSectionRef[] offHeapLca =
+            new LcaBlockSection.DirectSectionRef[archiveSectionCount];
+        final LcaBlockSection[] preEncodedLca = new LcaBlockSection[archiveSectionCount];
         final byte[][] preEncodedFlatBytes = new byte[archiveSectionCount][];
         final int[] preEncodedFlatBits = new int[archiveSectionCount];
         final int[][] preResolvedDictIds = new int[archiveSectionCount][];
@@ -712,13 +713,13 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         final byte[][] blockLights = new byte[archiveSectionCount][];
         final GoldLeafPrioritizedLcaDictionary prioDict = GoldLeafPrioritizedLcaDictionary.get();
         final GoldLeafWorkloadArbiter.ArbiterPolicy arbiterPolicy = GoldLeafWorkloadArbiter.global().currentPolicy();
-        final boolean autosaveGpuPackEnabled = AutosaveLcaModeAPackCoordinator.isGpuPackingActive();
+        final boolean autosaveGpuPackEnabled = AutosaveLcaPackCoordinator.isGpuPackingActive();
         final int autosaveGpuPackMinSections = arbiterPolicy.autosaveLcaPackMinSections();
         int[] gpuPackSlotIndices = null;
-        List<LcaModeAPackKernel.SectionInput> gpuPackInputs = null;
+        List<LcaSectionPackKernel.SectionInput> gpuPackInputs = null;
         int gpuPackCount = 0;
-        List<GoldLeafOffHeapModeABlockSectionBacking> pinnedOffHeapSlabs = null;
-        List<AutosaveLcaModeAPackCoordinator.SlabSliceHandle> pinnedDirectSlabHandles = null;
+        List<GoldLeafOffHeapBlockSectionBacking> pinnedOffHeapSlabs = null;
+        List<AutosaveLcaPackCoordinator.SlabSliceHandle> pinnedDirectSlabHandles = null;
         boolean handoffComplete = false;
         int waveSlotId = -1;
         ListTag lowBoundary = null;
@@ -747,7 +748,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 } else {
                     final PalettedContainer<BlockState> states = chunkSection.getStates();
                     final var coldBacking = states.paper$getColdBacking();
-                    if (coldBacking instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap) {
+                    if (coldBacking instanceof GoldLeafOffHeapBlockSectionBacking offHeap) {
                         if (offHeap.dirtyCount() == 0) {
                             if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
                                 if (!offHeap.isDiskReadBacked()) {
@@ -756,7 +757,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                     }
                                     pinnedOffHeapSlabs.add(offHeap);
                                 }
-                                offHeapModeA[idx] = offHeap.toDirectModeASectionRef();
+                                offHeapLca[idx] = offHeap.toDirectSectionRef();
                                 final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(offHeap.paletteRuntimeIds());
                                 if (fastDictIds != null) {
                                     preResolvedDictIds[idx] = fastDictIds;
@@ -764,7 +765,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                     blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
                                 }
                             } else {
-                                final LcaModeABlockSection mat = offHeap.toMaterializedModeASection();
+                                final LcaBlockSection mat = offHeap.toMaterializedLcaSection();
                                 if (mat == null) {
                                     return null;
                                 }
@@ -779,27 +780,37 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                     }
                                     blockPalettes[idx] = palStrings;
                                 }
-                                preEncodedModeA[idx] = mat;
+                                preEncodedLca[idx] = mat;
                             }
                         } else {
-                            final GoldLeafModeABlockSectionBacking.CompactionResult compacted = offHeap.compactDirtyOffThread();
-                            if (compacted == null) {
-                                if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
-                                    if (!offHeap.isDiskReadBacked()) {
+                            final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult compacted =
+                                offHeap.compactDirtyToOffHeapSlabOffThread(GoldLeafActivePinnedArena.global());
+                            if (compacted != null) {
+                                final GoldLeafOffHeapBlockSectionBacking compactedOffHeap = compacted.compactedBacking();
+                                if (compactedOffHeap == null) {
+                                    final BlockState uniformState = compacted.uniformFallback();
+                                    final int did = prioDict.getOrRegisterBlockDictId(Block.getId(uniformState), uniformState);
+                                    if (did >= 0) {
+                                        preResolvedDictIds[idx] = new int[] {did};
+                                    } else {
+                                        blockPalettes[idx] = new String[] {canonicalBlockStateString(uniformState)};
+                                    }
+                                } else if (compactedOffHeap.isDirectGatherWriteCompatible() && compactedOffHeap.tryPinForGatherWrite()) {
+                                    if (!compactedOffHeap.isDiskReadBacked()) {
                                         if (pinnedOffHeapSlabs == null) {
                                             pinnedOffHeapSlabs = new ArrayList<>(8);
                                         }
-                                        pinnedOffHeapSlabs.add(offHeap);
+                                        pinnedOffHeapSlabs.add(compactedOffHeap);
                                     }
-                                    offHeapModeA[idx] = offHeap.toDirectModeASectionRef();
-                                    final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(offHeap.paletteRuntimeIds());
+                                    offHeapLca[idx] = compactedOffHeap.toDirectSectionRef();
+                                    final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(compactedOffHeap.paletteRuntimeIds());
                                     if (fastDictIds != null) {
                                         preResolvedDictIds[idx] = fastDictIds;
                                     } else {
-                                        blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
+                                        blockPalettes[idx] = canonicalPaletteStrings(compactedOffHeap.palette());
                                     }
                                 } else {
-                                    final LcaModeABlockSection mat = offHeap.toMaterializedModeASection();
+                                    final LcaBlockSection mat = compactedOffHeap.toMaterializedLcaSection();
                                     if (mat == null) {
                                         return null;
                                     }
@@ -814,42 +825,97 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                         }
                                         blockPalettes[idx] = palStrings;
                                     }
-                                    preEncodedModeA[idx] = mat;
-                                }
-                            } else if (compacted.compactedBacking() == null) {
-                                final BlockState uniformState = compacted.uniformFallback();
-                                final int did = prioDict.getOrRegisterBlockDictId(Block.getId(uniformState), uniformState);
-                                if (did >= 0) {
-                                    preResolvedDictIds[idx] = new int[] {did};
-                                } else {
-                                    blockPalettes[idx] = new String[] {canonicalBlockStateString(uniformState)};
+                                    preEncodedLca[idx] = mat;
                                 }
                             } else {
-                                final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(
-                                    compacted.compactedBacking().palette()
-                                );
-                                if (fastDictIds != null) {
-                                    preResolvedDictIds[idx] = fastDictIds;
+                                // Off-heap arena over budget or overlay cleared concurrently: never drop dirty edits (S-004).
+                                final int[] mergedVoxels = offHeap.snapshotDirtyMergedVoxels();
+                                if (mergedVoxels == null) {
+                                    if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
+                                        if (!offHeap.isDiskReadBacked()) {
+                                            if (pinnedOffHeapSlabs == null) {
+                                                pinnedOffHeapSlabs = new ArrayList<>(8);
+                                            }
+                                            pinnedOffHeapSlabs.add(offHeap);
+                                        }
+                                        offHeapLca[idx] = offHeap.toDirectSectionRef();
+                                        final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(offHeap.paletteRuntimeIds());
+                                        if (fastDictIds != null) {
+                                            preResolvedDictIds[idx] = fastDictIds;
+                                        } else {
+                                            blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
+                                        }
+                                    } else {
+                                        final LcaBlockSection mat = offHeap.toMaterializedLcaSection();
+                                        if (mat == null) {
+                                            return null;
+                                        }
+                                        final int[] matPalIds = mat.paletteRuntimeIds();
+                                        final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(matPalIds);
+                                        if (fastDictIds != null) {
+                                            preResolvedDictIds[idx] = fastDictIds;
+                                        } else {
+                                            final String[] palStrings = canonicalPaletteStringsFromRuntimeIds(matPalIds);
+                                            if (palStrings == null) {
+                                                return null;
+                                            }
+                                            blockPalettes[idx] = palStrings;
+                                        }
+                                        preEncodedLca[idx] = mat;
+                                    }
                                 } else {
-                                    blockPalettes[idx] = canonicalPaletteStrings(compacted.compactedBacking().palette());
+                                    final int firstId = mergedVoxels[0];
+                                    boolean allUniform = true;
+                                    for (int v = 1; v < mergedVoxels.length; v++) {
+                                        if (mergedVoxels[v] != firstId) {
+                                            allUniform = false;
+                                            break;
+                                        }
+                                    }
+                                    if (allUniform) {
+                                        final BlockState uniformState = Block.stateById(firstId);
+                                        final BlockState resolved = uniformState != null ? uniformState : offHeap.palette()[0];
+                                        final int did = prioDict.getOrRegisterBlockDictId(Block.getId(resolved), resolved);
+                                        if (did >= 0) {
+                                            preResolvedDictIds[idx] = new int[] {did};
+                                        } else {
+                                            blockPalettes[idx] = new String[] {canonicalBlockStateString(resolved)};
+                                        }
+                                    } else {
+                                        final LcaBlockSection mat = LcaBlockSection.encodeFromRuntimeVoxels(mergedVoxels);
+                                        if (mat == null) {
+                                            return null;
+                                        }
+                                        final int[] matPalIds = mat.paletteRuntimeIds();
+                                        final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(matPalIds);
+                                        if (fastDictIds != null) {
+                                            preResolvedDictIds[idx] = fastDictIds;
+                                        } else {
+                                            final String[] palStrings = canonicalPaletteStringsFromRuntimeIds(matPalIds);
+                                            if (palStrings == null) {
+                                                return null;
+                                            }
+                                            blockPalettes[idx] = palStrings;
+                                        }
+                                        preEncodedLca[idx] = mat;
+                                    }
                                 }
-                                preEncodedModeA[idx] = compacted.compactedBacking().baseSection();
                             }
                         }
-                    } else if (coldBacking instanceof GoldLeafModeABlockSectionBacking modeA) {
-                        if (modeA.dirtyCount() == 0) {
-                            blockPalettes[idx] = canonicalPaletteStrings(modeA.palette());
-                            preEncodedModeA[idx] = modeA.baseSection();
+                    } else if (coldBacking instanceof GoldLeafDirectBlockSectionBacking directSec) {
+                        if (directSec.dirtyCount() == 0) {
+                            blockPalettes[idx] = canonicalPaletteStrings(directSec.palette());
+                            preEncodedLca[idx] = directSec.baseSection();
                         } else {
-                            final GoldLeafModeABlockSectionBacking.CompactionResult compacted = modeA.compactDirtyOffThread();
+                            final GoldLeafDirectBlockSectionBacking.CompactionResult compacted = directSec.compactDirtyOffThread();
                             if (compacted == null) {
-                                blockPalettes[idx] = canonicalPaletteStrings(modeA.palette());
-                                preEncodedModeA[idx] = modeA.baseSection();
+                                blockPalettes[idx] = canonicalPaletteStrings(directSec.palette());
+                                preEncodedLca[idx] = directSec.baseSection();
                             } else if (compacted.compactedBacking() == null) {
                                 blockPalettes[idx] = new String[] {canonicalBlockStateString(compacted.uniformFallback())};
                             } else {
                                 blockPalettes[idx] = canonicalPaletteStrings(compacted.compactedBacking().palette());
-                                preEncodedModeA[idx] = compacted.compactedBacking().baseSection();
+                                preEncodedLca[idx] = compacted.compactedBacking().baseSection();
                             }
                         }
                     } else if (coldBacking instanceof GoldLeafFlatBlockSectionBacking flat) {
@@ -905,7 +971,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                 return null;
                             }
                             final String[] pal = new String[palSize];
-                            final int[] runtimePalIds = autosaveGpuPackEnabled && bits == 4 && palSize >= 2 && palSize <= LcaModeAPackKernel.MAX_PALETTE_SIZE
+                            final int[] runtimePalIds = autosaveGpuPackEnabled && bits == 4 && palSize >= 2 && palSize <= LcaSectionPackKernel.MAX_PALETTE_SIZE
                                 ? new int[palSize]
                                 : null;
                             for (int p = 0; p < palSize; p++) {
@@ -919,13 +985,16 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             blockPalettes[idx] = pal;
                             blockData[idx] = rawWords;
                             if (runtimePalIds != null && rawWords.length == 256) {
-                                final byte[] localOrds = unpack4BitSimpleStorage(rawWords);
-                                if (gpuPackInputs == null) {
-                                    gpuPackSlotIndices = new int[archiveSectionCount];
-                                    gpuPackInputs = new ArrayList<>(archiveSectionCount);
+                                final LcaSectionPackKernel.SectionInput hotInput =
+                                    AutosaveLcaPackCoordinator.fromHot4BitLongs(rawWords, runtimePalIds);
+                                if (hotInput != null) {
+                                    if (gpuPackInputs == null) {
+                                        gpuPackSlotIndices = new int[archiveSectionCount];
+                                        gpuPackInputs = new ArrayList<>(archiveSectionCount);
+                                    }
+                                    gpuPackSlotIndices[gpuPackCount++] = idx;
+                                    gpuPackInputs.add(hotInput);
                                 }
-                                gpuPackSlotIndices[gpuPackCount++] = idx;
-                                gpuPackInputs.add(new LcaModeAPackKernel.SectionInput(localOrds, runtimePalIds));
                             }
                         }
                     }
@@ -1037,12 +1106,12 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             final GoldLeafConfig.Compute.Arbiter arbCfg = GoldLeafConfig.get().compute.arbiter;
             if (arbCfg.autosaveLcaPackDirectSlab
                 && (arbCfg.autosaveLcaPackCoalesceDiskSaves || gpuPackCount >= autosaveGpuPackMinSections)) {
-                final List<AutosaveLcaModeAPackCoordinator.SlabSliceHandle> slabSlices = arbCfg.autosaveLcaPackCoalesceDiskSaves
-                    ? AutosaveLcaModeAPackCoordinator.submitCoalescedDiskSave(gpuPackInputs, SectionPackSink.FLUSH_DISK).join()
-                    : AutosaveLcaModeAPackCoordinator.packBatchToSlab(gpuPackInputs, SectionPackSink.FLUSH_DISK).slices();
+                final List<AutosaveLcaPackCoordinator.SlabSliceHandle> slabSlices = arbCfg.autosaveLcaPackCoalesceDiskSaves
+                    ? AutosaveLcaPackCoordinator.submitCoalescedDiskSave(gpuPackInputs, SectionPackSink.FLUSH_DISK).join()
+                    : AutosaveLcaPackCoordinator.packBatchToSlab(gpuPackInputs, SectionPackSink.FLUSH_DISK).slices();
                 for (int i = 0; i < gpuPackCount && i < slabSlices.size(); i++) {
                     final int secIdx = gpuPackSlotIndices[i];
-                    final AutosaveLcaModeAPackCoordinator.SlabSliceHandle slice = slabSlices.get(i);
+                    final AutosaveLcaPackCoordinator.SlabSliceHandle slice = slabSlices.get(i);
                     if (slice.isUniform() && slice.uniformStateId() >= 0) {
                         slice.releaseAllPins();
                         final BlockState uniformState = Block.stateById(slice.uniformStateId());
@@ -1055,8 +1124,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                 blockPalettes[secIdx] = new String[] { canonicalBlockStateString(uniformState) };
                                 preResolvedDictIds[secIdx] = null;
                             }
-                            offHeapModeA[secIdx] = null;
-                            preEncodedModeA[secIdx] = null;
+                            offHeapLca[secIdx] = null;
+                            preEncodedLca[secIdx] = null;
                             blockData[secIdx] = null;
                         }
                     } else if (slice.hasOffHeapSlice()) {
@@ -1087,21 +1156,21 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             pinnedDirectSlabHandles = new ArrayList<>(gpuPackCount);
                         }
                         pinnedDirectSlabHandles.add(slice);
-                        offHeapModeA[secIdx] = slice.toDirectModeASectionRef();
-                        preEncodedModeA[secIdx] = null;
+                        offHeapLca[secIdx] = slice.toDirectSectionRef();
+                        preEncodedLca[secIdx] = null;
                         blockData[secIdx] = null;
                     } else {
                         slice.releaseAllPins();
                     }
                 }
             } else if (gpuPackCount >= autosaveGpuPackMinSections) {
-                final AutosaveLcaModeAPackCoordinator.BatchResult packedBatch =
-                    AutosaveLcaModeAPackCoordinator.packBatch(gpuPackInputs);
-                final List<LcaModeAPackKernel.DecodedSection> decodedSections = packedBatch.sections();
+                final AutosaveLcaPackCoordinator.BatchResult packedBatch =
+                    AutosaveLcaPackCoordinator.packBatch(gpuPackInputs);
+                final List<LcaSectionPackKernel.DecodedSection> decodedSections = packedBatch.sections();
                 for (int i = 0; i < gpuPackCount && i < decodedSections.size(); i++) {
                     final int secIdx = gpuPackSlotIndices[i];
-                    final LcaModeAPackKernel.DecodedSection decoded = decodedSections.get(i);
-                    if (decoded.outMode() == LcaModeAPackKernel.OUT_MODE_UNIFORM && decoded.uniformStateId() >= 0) {
+                    final LcaSectionPackKernel.DecodedSection decoded = decodedSections.get(i);
+                    if (decoded.outMode() == LcaSectionPackKernel.OUT_MODE_UNIFORM && decoded.uniformStateId() >= 0) {
                         final BlockState uniformState = Block.stateById(decoded.uniformStateId());
                         if (uniformState != null) {
                             final int did = prioDict.getOrRegisterBlockDictId(decoded.uniformStateId(), uniformState);
@@ -1112,12 +1181,12 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                 blockPalettes[secIdx] = new String[] { canonicalBlockStateString(uniformState) };
                                 preResolvedDictIds[secIdx] = null;
                             }
-                            preEncodedModeA[secIdx] = null;
+                            preEncodedLca[secIdx] = null;
                             blockData[secIdx] = null;
                         }
-                    } else if (decoded.modeASection() != null) {
-                        final LcaModeABlockSection modeASec = decoded.modeASection();
-                        final int[] sortedIds = modeASec.paletteRuntimeIds();
+                    } else if (decoded.lcaSection() != null) {
+                        final LcaBlockSection lcaSec = decoded.lcaSection();
+                        final int[] sortedIds = lcaSec.paletteRuntimeIds();
                         final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(sortedIds);
                         if (fastDictIds != null) {
                             preResolvedDictIds[secIdx] = fastDictIds;
@@ -1139,7 +1208,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             blockPalettes[secIdx] = sortedPal;
                             preResolvedDictIds[secIdx] = null;
                         }
-                        preEncodedModeA[secIdx] = modeASec;
+                        preEncodedLca[secIdx] = lcaSec;
                         blockData[secIdx] = null;
                     }
                 }
@@ -1157,8 +1226,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 pinnedWaveSave = WaveChunkArena.global().tryBeginSave(waveSlotId);
             }
             final int finalWaveSlotId = pinnedWaveSave ? waveSlotId : -1;
-            final List<GoldLeafOffHeapModeABlockSectionBacking> finalPinnedSlabs = pinnedOffHeapSlabs;
-            final List<AutosaveLcaModeAPackCoordinator.SlabSliceHandle> finalPinnedDirectSlabs = pinnedDirectSlabHandles;
+            final List<GoldLeafOffHeapBlockSectionBacking> finalPinnedSlabs = pinnedOffHeapSlabs;
+            final List<AutosaveLcaPackCoordinator.SlabSliceHandle> finalPinnedDirectSlabs = pinnedDirectSlabHandles;
             final Runnable onFlushComplete;
             if (finalWaveSlotId >= 0
                 || (finalPinnedSlabs != null && !finalPinnedSlabs.isEmpty())
@@ -1193,8 +1262,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 data.inhabitedTime(),
                 statusName,
                 blockPalettes,
-                offHeapModeA,
-                preEncodedModeA,
+                offHeapLca,
+                preEncodedLca,
                 preEncodedFlatBytes,
                 preEncodedFlatBits,
                 preResolvedDictIds,
@@ -1230,6 +1299,11 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             return null;
         }
         } finally {
+            if (gpuPackInputs != null) {
+                for (int i = 0; i < gpuPackInputs.size(); i++) {
+                    gpuPackInputs.get(i).releaseOffHeap();
+                }
+            }
             if (!handoffComplete) {
                 if (pinnedOffHeapSlabs != null) {
                     for (int i = 0; i < pinnedOffHeapSlabs.size(); i++) {
@@ -1246,7 +1320,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
     }
 
     private static byte[] unpack4BitSimpleStorage(final long[] rawWords256) {
-        final byte[] out = new byte[LcaModeAPackKernel.SECTION_VOXELS];
+        final byte[] out = new byte[LcaSectionPackKernel.SECTION_VOXELS];
         for (int w = 0; w < 256; w++) {
             long word = rawWords256[w];
             final int base = w << 4;
@@ -1351,13 +1425,13 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 continue;
             }
             final var existingCold = sd.chunkSection().getStates().paper$getColdBacking();
-            if (existingCold instanceof GoldLeafModeABlockSectionBacking
-                || existingCold instanceof GoldLeafOffHeapModeABlockSectionBacking
+            if (existingCold instanceof GoldLeafDirectBlockSectionBacking
+                || existingCold instanceof GoldLeafOffHeapBlockSectionBacking
                 || existingCold instanceof GoldLeafFlatBlockSectionBacking) {
                 final String existingWorldId;
-                if (existingCold instanceof GoldLeafModeABlockSectionBacking m) {
+                if (existingCold instanceof GoldLeafDirectBlockSectionBacking m) {
                     existingWorldId = m.worldId();
-                } else if (existingCold instanceof GoldLeafOffHeapModeABlockSectionBacking oh) {
+                } else if (existingCold instanceof GoldLeafOffHeapBlockSectionBacking oh) {
                     existingWorldId = oh.worldId();
                 } else {
                     existingWorldId = ((GoldLeafFlatBlockSectionBacking) existingCold).worldId();
@@ -1371,11 +1445,11 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     }
                     continue;
                 }
-                final LcaModeABlockSection modeASec = refreshed.tryExtractModeABlockSection(idx, runtimeLookup);
-                final GoldLeafModeABlockSectionBacking cleanModeA =
-                    modeASec != null ? GoldLeafModeABlockSectionBacking.fromExtracted(modeASec, existingWorldId) : null;
-                if (cleanModeA != null) {
-                    sd.chunkSection().getStates().paper$attachColdBacking(cleanModeA, cleanModeA.uniformFallback());
+                final LcaBlockSection lcaSec = refreshed.tryExtractBlockSection(idx, runtimeLookup);
+                final GoldLeafDirectBlockSectionBacking cleanLca =
+                    lcaSec != null ? GoldLeafDirectBlockSectionBacking.fromExtracted(lcaSec, existingWorldId) : null;
+                if (cleanLca != null) {
+                    sd.chunkSection().getStates().paper$attachColdBacking(cleanLca, cleanLca.uniformFallback());
                 }
                 continue;
             }
@@ -1708,7 +1782,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         }
         final PalettedContainer<BlockState> states = section.getStates();
         final var cold = states.paper$getColdBacking();
-        if (cold instanceof GoldLeafOffHeapModeABlockSectionBacking offHeap && offHeap.dirtyCount() == 0) {
+        if (cold instanceof GoldLeafOffHeapBlockSectionBacking offHeap && offHeap.dirtyCount() == 0) {
             final BlockState[] pal = offHeap.palette();
             final int[] palDictIds = new int[pal.length];
             for (int p = 0; p < pal.length; p++) {
@@ -1721,15 +1795,15 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 return fast;
             }
         }
-        if (cold instanceof GoldLeafModeABlockSectionBacking modeA && modeA.dirtyCount() == 0) {
-            final BlockState[] pal = modeA.palette();
+        if (cold instanceof GoldLeafDirectBlockSectionBacking directSec && directSec.dirtyCount() == 0) {
+            final BlockState[] pal = directSec.palette();
             final int[] palDictIds = new int[pal.length];
             for (int p = 0; p < pal.length; p++) {
                 palDictIds[p] = provider.delegate().registerBlockStateInRegion(
                     regionX, regionZ, canonicalBlockStateString(pal[p])
                 );
             }
-            final int[] fast = modeA.extractCleanDictVoxels(palDictIds);
+            final int[] fast = directSec.extractCleanDictVoxels(palDictIds);
             if (fast != null) {
                 return fast;
             }
@@ -1808,6 +1882,16 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         return prop.getName((T) value);
     }
 
+    private interface DirectSectionSource {
+        int minSectionY();
+
+        int sectionCount();
+
+        int resolveUniformRuntimeStateId(int frameSectionIdx);
+
+        @Nullable GoldLeafOffHeapBlockSectionBacking activateNonUniformSection(int frameSectionIdx, String worldId);
+    }
+
     @Override
     public @Nullable ProtoChunk tryActivateDirectProtoChunk(
         final ServerLevel level,
@@ -1819,23 +1903,34 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             return null;
         }
         final Object directAttachment = chunkData.paper$getDirectLoadAttachment();
-        if (!(directAttachment instanceof LcaRegionStorageProvider.DirectOffHeapLcaLoadPayload offHeapPayload)) {
+        final ProtoChunk activated;
+        if (directAttachment instanceof LcaRegionStorageProvider.DirectOffHeapLcaLoadPayload offHeapPayload) {
+            final LcaRegionReader.DirectOffHeapChunkView view = offHeapPayload.view();
+            final LcaDecodedChunkMeta meta = offHeapPayload.directMeta();
+            if (view == null || meta == null || !this.supportsDataVersion(meta.dataVersion())) {
+                return null;
+            }
+            if (offHeapPayload.chunkX() != chunkPos.x() || offHeapPayload.chunkZ() != chunkPos.z()) {
+                return null;
+            }
+            activated = activateDirectOffHeapChunk(
+                level, containerFactory, chunkPos, chunkData, offHeapPayload
+            );
+        } else if (directAttachment instanceof LcaRegionStorageProvider.DirectLcaLoadPayload framePayload) {
+            final RawChunkFrameSnapshot frame = framePayload.frame();
+            final LcaDecodedChunkMeta meta = framePayload.directMeta();
+            if (frame == null || meta == null || !this.supportsDataVersion(meta.dataVersion())) {
+                return null;
+            }
+            if (framePayload.chunkX() != chunkPos.x() || framePayload.chunkZ() != chunkPos.z()) {
+                return null;
+            }
+            activated = activateDirectFrameSnapshotChunk(
+                level, containerFactory, chunkPos, chunkData, framePayload
+            );
+        } else {
             return null;
         }
-        final LcaRegionReader.DirectOffHeapChunkView view = offHeapPayload.view();
-        final LcaDecodedChunkMeta meta = offHeapPayload.directMeta();
-        if (view == null || meta == null) {
-            return null;
-        }
-        if (!this.supportsDataVersion(meta.dataVersion())) {
-            return null;
-        }
-        if (offHeapPayload.chunkX() != chunkPos.x() || offHeapPayload.chunkZ() != chunkPos.z()) {
-            return null;
-        }
-        final ProtoChunk activated = activateDirectOffHeapChunk(
-            level, containerFactory, chunkPos, chunkData, offHeapPayload
-        );
         if (activated != null) {
             chunkData.paper$setDirectLoadAttachment(null);
             DIRECT_PROTO_CHUNKS_ACTIVATED.incrementAndGet();
@@ -1859,10 +1954,162 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         final LcaRegionStorageProvider.DirectOffHeapLcaLoadPayload payload
     ) {
         final LcaRegionReader.DirectOffHeapChunkView view = payload.view();
-        final LcaDecodedChunkMeta meta = payload.directMeta();
-        final int chunkX = payload.chunkX();
-        final int chunkZ = payload.chunkZ();
+        final DirectSectionSource source = new DirectSectionSource() {
+            @Override
+            public int minSectionY() {
+                return view.minSectionY();
+            }
+
+            @Override
+            public int sectionCount() {
+                return view.sectionCount();
+            }
+
+            @Override
+            public int resolveUniformRuntimeStateId(final int frameSectionIdx) {
+                return view.resolveUniformRuntimeStateId(frameSectionIdx);
+            }
+
+            @Override
+            public @Nullable GoldLeafOffHeapBlockSectionBacking activateNonUniformSection(
+                final int frameSectionIdx,
+                final String worldId
+            ) {
+                final LcaBlockSection.OffHeapSectionSlice slice = view.trySliceOffHeapSection(frameSectionIdx);
+                return slice != null
+                    ? GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(slice, worldId)
+                    : null;
+            }
+        };
+        return activateDirectChunkFromSource(
+            level, containerFactory, chunkPos, residualTag, payload.directMeta(),
+            payload.chunkX(), payload.chunkZ(), source
+        );
+    }
+
+    /**
+     * Straight-to-memory {@code .lca} chunk activation for {@link VramChunkTierCache} clean-frame
+     * hits ({@code DirectLcaLoadPayload}): slices each non-uniform section directly from the clean
+     * frame into an unpinned {@link GoldLeafActivePinnedArena.ActiveSlab} so VRAM recalls share the
+     * exact same off-heap {@link GoldLeafOffHeapBlockSectionBacking} / {@link LcaNativeChunkDescriptor}
+     * memory model as SSD reads with zero {@code heapStagingCopies} and zero {@code recalcBlockCounts()}
+     * ({@code goldleaf-ADR-038}, {@code goldleaf-ADR-045}, {@code S-002}, {@code S-004}).
+     */
+    private @Nullable ProtoChunk activateDirectFrameSnapshotChunk(
+        final ServerLevel level,
+        final PalettedContainerFactory containerFactory,
+        final ChunkPos chunkPos,
+        final CompoundTag residualTag,
+        final LcaRegionStorageProvider.DirectLcaLoadPayload payload
+    ) {
+        final RawChunkFrameSnapshot frame = payload.frame();
+        final byte[] frameBytes = frame.chunkFrame();
+        if (frameBytes == null || frameBytes.length == 0) {
+            return null;
+        }
+        final Function<String, Integer> runtimeLookup = canonicalToRuntimeStateLookup();
+        final int[] palMap = frame.resolveEffectivePaletteToRuntimeIdMap(runtimeLookup);
+        if (palMap == null || palMap.length == 0) {
+            return null;
+        }
+        for (final int runtimeId : palMap) {
+            if (runtimeId < 0) {
+                return null;
+            }
+        }
+        final int[] relStarts;
+        try {
+            relStarts = frame.computeSectionRelStarts();
+        } catch (final RuntimeException ex) {
+            return null;
+        }
+        final ByteBuffer frameBuf = ByteBuffer.wrap(frameBytes);
+        final int residualRelStart = frame.residualRelStart();
+        final int frameSectionCount = frame.sectionCount();
+        final GoldLeafActivePinnedArena arena = GoldLeafActivePinnedArena.global();
+        final DirectSectionSource source = new DirectSectionSource() {
+            @Override
+            public int minSectionY() {
+                return frame.minSectionY();
+            }
+
+            @Override
+            public int sectionCount() {
+                return frameSectionCount;
+            }
+
+            @Override
+            public int resolveUniformRuntimeStateId(final int frameSectionIdx) {
+                final int entry16 = frame.sectionDirectoryEntry16(frameSectionIdx);
+                if (entry16 == 0 || (entry16 & 0x8000) != 0) {
+                    return frame.resolveInlineUniformRuntimeStateId(frameSectionIdx, runtimeLookup);
+                }
+                return -1;
+            }
+
+            @Override
+            public @Nullable GoldLeafOffHeapBlockSectionBacking activateNonUniformSection(
+                final int frameSectionIdx,
+                final String worldId
+            ) {
+                final int relStart = relStarts[frameSectionIdx];
+                if (relStart < 0 || relStart >= frameBytes.length) {
+                    return null;
+                }
+                final int relEnd = findSectionRelEnd(
+                    relStarts, frameSectionIdx, frameSectionCount, residualRelStart, frameBytes.length
+                );
+                if (relEnd <= relStart || relEnd > frameBytes.length) {
+                    return null;
+                }
+                final LcaBlockSection.OffHeapSectionSlice slice =
+                    LcaBlockSection.trySliceOffHeapFromBuffer(frameBuf, relStart, relEnd, palMap);
+                if (slice == null) {
+                    return null;
+                }
+                final GoldLeafOffHeapBlockSectionBacking offHeap =
+                    GoldLeafOffHeapBlockSectionBacking.fromOffHeapSectionSliceToActiveSlab(slice, worldId, arena);
+                return offHeap != null
+                    ? offHeap
+                    : GoldLeafOffHeapBlockSectionBacking.fromCompactHeapSectionSlice(slice, worldId);
+            }
+        };
+        return activateDirectChunkFromSource(
+            level, containerFactory, chunkPos, residualTag, payload.directMeta(),
+            payload.chunkX(), payload.chunkZ(), source
+        );
+    }
+
+    private static int findSectionRelEnd(
+        final int[] relStarts,
+        final int sectionIndex,
+        final int sectionCount,
+        final int residualRelStart,
+        final int chunkLength
+    ) {
+        final int limit = Math.min(residualRelStart, chunkLength);
+        for (int j = sectionIndex + 1; j < sectionCount; j++) {
+            final int next = relStarts[j];
+            if (next >= 0) {
+                return Math.min(next, limit);
+            }
+        }
+        return limit;
+    }
+
+    private @Nullable ProtoChunk activateDirectChunkFromSource(
+        final ServerLevel level,
+        final PalettedContainerFactory containerFactory,
+        final ChunkPos chunkPos,
+        final CompoundTag residualTag,
+        final LcaDecodedChunkMeta meta,
+        final int chunkX,
+        final int chunkZ,
+        final DirectSectionSource source
+    ) {
         final String worldId = level.dimension().identifier().toString();
+        final List<GoldLeafOffHeapBlockSectionBacking> acquiredBackings = new ArrayList<>();
+        boolean committed = false;
         try {
             final long inhabitedTime = meta.inhabitedTimeTicks();
             final String statusName = meta.statusName();
@@ -1900,7 +2147,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             final boolean useSparseNativeChunk = chunkType == ChunkType.LEVELCHUNK
                 && cfg != null
                 && cfg.storage != null
-                && cfg.storage.lcaActiveModeAStrict
+                && cfg.storage.lcaActiveStrict
                 && !(level.chunkPacketBlockController instanceof io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray);
 
             final LevelChunkSection[] sections = useSparseNativeChunk ? null : new LevelChunkSection[sectionCount];
@@ -1921,8 +2168,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             for (final LcaDecodedChunkMeta.DecodedSectionMeta dsec : decodedSections) {
                 final int y = dsec.sectionY();
                 if (y >= minSecY && y <= maxSecY) {
-                    final int frameSectionIdx = y - view.minSectionY();
-                    if (frameSectionIdx < 0 || frameSectionIdx >= view.sectionCount()) {
+                    final int frameSectionIdx = y - source.minSectionY();
+                    if (frameSectionIdx < 0 || frameSectionIdx >= source.sectionCount()) {
                         return null;
                     }
                     final int secIdx = y - minSecY;
@@ -1931,7 +2178,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             sparseBuilder, secIdx, biomeRegistry, biomeKeys,
                             dsec.biomeGlobalDictIds(), dsec.biomePackedLongs(), defaultBiome
                         );
-                        final int uniformId = view.resolveUniformRuntimeStateId(frameSectionIdx);
+                        final int uniformId = source.resolveUniformRuntimeStateId(frameSectionIdx);
                         if (uniformId >= 0) {
                             final BlockState uniformState = Block.stateById(uniformId);
                             if (uniformState == null) {
@@ -1939,15 +2186,14 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             }
                             sparseBuilder.setUniformSection(secIdx, uniformState);
                         } else {
-                            final LcaModeABlockSection.OffHeapModeASlice slice =
-                                view.trySliceOffHeapModeASection(frameSectionIdx);
-                            final GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
-                                slice != null ? GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice, worldId) : null;
+                            final GoldLeafOffHeapBlockSectionBacking offHeapBacking =
+                                source.activateNonUniformSection(frameSectionIdx, worldId);
                             if (offHeapBacking == null) {
                                 return null;
                             }
+                            acquiredBackings.add(offHeapBacking);
                             attachedInChunk++;
-                            final GoldLeafOffHeapModeABlockSectionBacking.SectionBlockCounts preCounts =
+                            final GoldLeafOffHeapBlockSectionBacking.SectionBlockCounts preCounts =
                                 offHeapBacking.computePrecomputedSectionBlockCounts();
                             if (preCounts != null) {
                                 sparseBuilder.setColdSection(
@@ -1991,7 +2237,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                         );
                         final PalettedContainer<BlockState> blocks = containerFactory.createForBlockStates(level, chunkPos, y);
                         final LevelChunkSection section;
-                        final int uniformId = view.resolveUniformRuntimeStateId(frameSectionIdx);
+                        final int uniformId = source.resolveUniformRuntimeStateId(frameSectionIdx);
                         if (uniformId >= 0) {
                             final BlockState uniformState = Block.stateById(uniformId);
                             if (uniformState == null) {
@@ -2000,16 +2246,15 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             blocks.paper$installUniform(uniformState);
                             section = LevelChunkSection.paper$createUniform(blocks, biomes, uniformState);
                         } else {
-                            final LcaModeABlockSection.OffHeapModeASlice slice =
-                                view.trySliceOffHeapModeASection(frameSectionIdx);
-                            final GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
-                                slice != null ? GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice, worldId) : null;
+                            final GoldLeafOffHeapBlockSectionBacking offHeapBacking =
+                                source.activateNonUniformSection(frameSectionIdx, worldId);
                             if (offHeapBacking == null) {
                                 return null;
                             }
+                            acquiredBackings.add(offHeapBacking);
                             blocks.paper$attachColdBacking(offHeapBacking, airFallback);
                             attachedInChunk++;
-                            final GoldLeafOffHeapModeABlockSectionBacking.SectionBlockCounts preCounts =
+                            final GoldLeafOffHeapBlockSectionBacking.SectionBlockCounts preCounts =
                                 offHeapBacking.computePrecomputedSectionBlockCounts();
                             if (preCounts != null) {
                                 section = LevelChunkSection.paper$createColdBacked(
@@ -2264,6 +2509,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
 
             this.directChunksDeserialized.incrementAndGet();
             this.coldSectionsAttached.addAndGet(attachedInChunk);
+            committed = true;
             return ret;
         } catch (final RuntimeException ex) {
             LOGGER.warn(
@@ -2271,6 +2517,19 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 worldId, chunkX, chunkZ, ex
             );
             return null;
+        } finally {
+            if (!committed) {
+                for (final GoldLeafOffHeapBlockSectionBacking backing : acquiredBackings) {
+                    try {
+                        backing.releaseSnapshotLease();
+                    } catch (final RuntimeException cleanupEx) {
+                        LOGGER.warn(
+                            "Failed releasing partial direct .lca section lease for {} ({}, {})",
+                            worldId, chunkX, chunkZ, cleanupEx
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2470,12 +2729,12 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             frameRelStarts = frame.computeSectionRelStarts();
                             framePalMap = frame.resolveEffectivePaletteToRuntimeIdMap(runtimeLookup);
                         }
-                        final LcaModeABlockSection modeASec =
-                            frame.tryExtractModeABlockSection(frameSectionIdx, frameRelStarts, framePalMap);
-                        final GoldLeafModeABlockSectionBacking modeABacking =
-                            modeASec != null ? GoldLeafModeABlockSectionBacking.fromExtracted(modeASec, worldId) : null;
-                        if (modeABacking != null) {
-                            blocks.paper$attachColdBacking(modeABacking, airFallback);
+                        final LcaBlockSection lcaSec =
+                            frame.tryExtractBlockSection(frameSectionIdx, frameRelStarts, framePalMap);
+                        final GoldLeafDirectBlockSectionBacking directLcaBacking =
+                            lcaSec != null ? GoldLeafDirectBlockSectionBacking.fromExtracted(lcaSec, worldId) : null;
+                        if (directLcaBacking != null) {
+                            blocks.paper$attachColdBacking(directLcaBacking, airFallback);
                             attachedInChunk++;
                             section = new LevelChunkSection(blocks, biomes);
                         } else {
@@ -2807,14 +3066,14 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             frameRelStarts = frame.computeSectionRelStarts();
                             framePalMap = frame.resolveEffectivePaletteToRuntimeIdMap(runtimeLookup);
                         }
-                        final LcaModeABlockSection modeASec =
-                            frame.tryExtractModeABlockSection(frameSectionIdx, frameRelStarts, framePalMap);
-                        final GoldLeafModeABlockSectionBacking modeABacking =
-                            modeASec != null ? GoldLeafModeABlockSectionBacking.fromExtracted(modeASec, worldId) : null;
-                        if (modeABacking != null) {
-                            // Unified Disk = Memory standard LCA Mode A zero-unpack path:
+                        final LcaBlockSection lcaSec =
+                            frame.tryExtractBlockSection(frameSectionIdx, frameRelStarts, framePalMap);
+                        final GoldLeafDirectBlockSectionBacking directLcaBacking =
+                            lcaSec != null ? GoldLeafDirectBlockSectionBacking.fromExtracted(lcaSec, worldId) : null;
+                        if (directLcaBacking != null) {
+                            // Unified Disk = Memory standard .lca zero-unpack path:
                             // zero VarInt palette rewrite, zero int[4096] unpack, zero CompactBaseIndex.
-                            blocks.paper$attachColdBacking(modeABacking, airFallback);
+                            blocks.paper$attachColdBacking(directLcaBacking, airFallback);
                             attachedInChunk++;
                             section = new LevelChunkSection(blocks, biomes);
                         } else {
@@ -2894,8 +3153,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
     /**
      * Straight-to-memory {@code .lca} deserialization over a zero-copy
      * {@link LcaRegionReader.DirectOffHeapChunkView} ({@code goldleaf-ADR-030},
-     * {@code anvil-api-ADR-007}): activates non-uniform Mode A (Delta-Roaring and FlatBitPack)
-     * sections directly into {@link GoldLeafOffHeapModeABlockSectionBacking} over the off-heap
+     * {@code anvil-api-ADR-007}): activates non-uniform `.lca` (Delta-Roaring and FlatBitPack)
+     * sections directly into {@link GoldLeafOffHeapBlockSectionBacking} over the off-heap
      * region buffer with zero chunk copy, zero section copy, and zero duplicate directory scan.
      */
     private @Nullable SerializableChunkData deserializeFromDirectOffHeapPayload(
@@ -3047,14 +3306,14 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                         blocks.paper$installUniform(uniformState);
                         section = LevelChunkSection.paper$createUniform(blocks, biomes, uniformState);
                     } else {
-                        final LcaModeABlockSection.OffHeapModeASlice slice =
-                            view.trySliceOffHeapModeASection(frameSectionIdx);
-                        final GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
-                            slice != null ? GoldLeafOffHeapModeABlockSectionBacking.fromDiskOffHeapSlice(slice, worldId) : null;
+                        final LcaBlockSection.OffHeapSectionSlice slice =
+                            view.trySliceOffHeapSection(frameSectionIdx);
+                        final GoldLeafOffHeapBlockSectionBacking offHeapBacking =
+                            slice != null ? GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(slice, worldId) : null;
                         if (offHeapBacking != null) {
                             blocks.paper$attachColdBacking(offHeapBacking, airFallback);
                             attachedInChunk++;
-                            final GoldLeafOffHeapModeABlockSectionBacking.SectionBlockCounts preCounts =
+                            final GoldLeafOffHeapBlockSectionBacking.SectionBlockCounts preCounts =
                                 offHeapBacking.computePrecomputedSectionBlockCounts();
                             if (preCounts != null) {
                                 section = LevelChunkSection.paper$createColdBacked(

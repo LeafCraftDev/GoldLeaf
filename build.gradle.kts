@@ -119,6 +119,9 @@ subprojects {
 val goldLeafPatchAuditDir = layout.buildDirectory.dir("reports/goldleaf-patch-audit")
 val goldLeafPatchAuditSarif = goldLeafPatchAuditDir.map { it.file("patch-audit.sarif") }
 val goldLeafPatchAuditSonar = goldLeafPatchAuditDir.map { it.file("sonar-external-issues.json") }
+val goldLeafInvariantsDir = layout.buildDirectory.dir("reports/goldleaf-invariants")
+val goldLeafInvariantReceipt = goldLeafInvariantsDir.map { it.file("test-freshness-receipt.json") }
+val goldLeafInvariantReport = goldLeafInvariantsDir.map { it.file("invariant-report.json") }
 val goldLeafNativeCompileCommands = layout.projectDirectory.file("folia-server/build/native/compile_commands.json")
 
 val goldLeafJava25Launcher = javaToolchains.launcherFor {
@@ -240,6 +243,49 @@ val patchStaticAudit = tasks.register<Exec>("patchStaticAudit") {
     commandLine(cmd)
 }
 
+val writeInvariantTestReceipt = tasks.register<Exec>("writeInvariantTestReceipt") {
+    group = "verification"
+    description = "Emits content-hashed test-freshness receipt from :folia-server JUnit XML results."
+    workingDir = layout.projectDirectory.asFile
+    val junitDir = project(":folia-server").layout.buildDirectory.dir("test-results/test").get().asFile.absolutePath
+    val receiptOut = goldLeafInvariantReceipt.get().asFile.absolutePath
+    commandLine(
+        "python3", "scripts/check_goldleaf_invariants.py",
+        "--write-receipt",
+        "--junit-dir", junitDir,
+        "--receipt", receiptOut
+    )
+}
+
+val verifyInvariantGate = tasks.register<Exec>("verifyInvariantGate") {
+    group = "verification"
+    description = "Runs the GoldLeaf ADR-to-Requirement Invariant & Regression-Lock Gate."
+    workingDir = layout.projectDirectory.asFile
+    val junitDir = project(":folia-server").layout.buildDirectory.dir("test-results/test").get().asFile.absolutePath
+    val receiptFile = goldLeafInvariantReceipt.get().asFile.absolutePath
+    val reportOut = goldLeafInvariantReport.get().asFile.absolutePath
+    val cmd = mutableListOf(
+        "python3", "scripts/check_goldleaf_invariants.py",
+        "--junit-dir", junitDir,
+        "--receipt", receiptFile,
+        "--json-out", reportOut,
+        "--verbose"
+    )
+    if (providers.gradleProperty("diffBase").isPresent) {
+        cmd += listOf("--diff-base", providers.gradleProperty("diffBase").get())
+    }
+    if (providers.gradleProperty("verifyTestResults").map { it.equals("true", ignoreCase = true) }.getOrElse(false)) {
+        cmd += "--verify-test-results"
+    }
+    if (providers.gradleProperty("verifyAllTests").map { it.equals("true", ignoreCase = true) }.getOrElse(false)) {
+        cmd += "--verify-all-tests"
+    }
+    if (providers.gradleProperty("requireReceipt").map { it.equals("true", ignoreCase = true) }.getOrElse(false)) {
+        cmd += "--require-receipt"
+    }
+    commandLine(cmd)
+}
+
 sonar {
     properties {
         property("sonar.projectKey", System.getenv("SONAR_PROJECT_KEY") ?: "LeafCraftDev_GoldLeaf")
@@ -286,13 +332,13 @@ sonar {
                 "**/LcaDirectSectionSerializer.java",
                 "**/LcaNativeChunkDescriptor.java",
                 "**/GoldLeafSectionLifecycleManager.java",
-                "**/GoldLeafOffHeapModeABlockSectionBacking.java",
-                "**/GoldLeafModeABlockSectionBacking.java",
-                "**/GoldLeafFlatBlockSectionBacking.java",
+                "**/GoldLeafOffHeapBlockSectionBacking.java",
                 "**/GoldLeafBlockSectionBacking.java",
+                "**/GoldLeafFlatBlockSectionBacking.java",
+                "**/GoldLeafDirectBlockSectionBacking.java",
                 "**/LcaRegionStorageProvider.java",
                 "**/DirectLcaVisualStreamer.java",
-                "**/AutosaveLcaModeAPackCoordinator.java",
+                "**/AutosaveLcaPackCoordinator.java",
                 "**/EntitySlabTickCoordinator.java",
                 "**/RegionEntitySlabState.java",
                 "**/RegionEntityTrackerSlab.java",
@@ -391,6 +437,9 @@ project(":folia-api") {
 }
 
 project(":folia-server") {
+    tasks.withType<Test>().configureEach {
+        finalizedBy(writeInvariantTestReceipt)
+    }
     sonar {
         properties {
             property("sonar.sources", "src/main/java,native")

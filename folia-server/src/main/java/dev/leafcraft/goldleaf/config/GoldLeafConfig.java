@@ -517,7 +517,7 @@ public final class GoldLeafConfig {
         public int offheapSlabMaxMb = 64;
 
         @Setting("lca-codec")
-        @Comment("Enables native flat-bitpack and Mode A codec acceleration in anvil-api via LcaNativeCodecSpi.")
+        @Comment("Enables native flat-bitpack and Delta-Roaring codec acceleration in anvil-api via LcaNativeCodecSpi.")
         public boolean lcaCodec = true;
 
         @Setting("anti-xray")
@@ -646,6 +646,10 @@ public final class GoldLeafConfig {
         @Setting("defer-unloaded-regionizer-stubs")
         @Comment("Defers empty INACCESSIBLE level 34..44 NewChunkHolder stubs from ThreadedRegionizer until ticketLevel <= 33 or chunk/entity/POI data attaches, with Global Region stub drain (default true; goldleaf-ADR-039).")
         public boolean deferUnloadedRegionizerStubs = true;
+
+        @Setting("simulation-only-regionizer-admission")
+        @Comment("Admits only simulation chunks (ticketLevel <= 32), their 1-chunk collision/fluid neighbor halo, and chunks holding non-visual tickets into ThreadedRegionizer, cleanly demoting pure player visual-ring Level 33 chunks once clean and read-only (default true; goldleaf-ADR-046, REGION-04, REGION-05).")
+        public boolean simulationOnlyRegionizerAdmission = true;
 
         @Setting("intra-region-read-fanout-enabled")
         @Comment("Phase-Split Read-Only dynamic intra-region parallelism borrowing idle tick threads for zero-event NaturalSpawner pre-filtering and parallel off-heap EntityComputeSlab slices (default true; goldleaf-ADR-039, goldleaf-ADR-041).")
@@ -876,16 +880,8 @@ public final class GoldLeafConfig {
     public static final class Storage {
 
         @Setting("format")
-        @Comment("Region disk format: 'lca' (native LCA-ICD-3.0 default with non-destructive .mca auto-detect) or 'mca' (vanilla Anvil).")
+        @Comment("Region disk format: 'lca' (native LCA-ICD-3.0 unified disk=memory columnar format with cached region dictionaries and non-destructive .mca auto-detect) or 'mca' (vanilla Anvil).")
         public String format = "lca";
-
-        @Setting("lca-mode")
-        @Comment("LCA-ICD-3.0 storage profile: 'mode-a' (default unified disk=memory columnar format with cached region dictionaries and zero outer decompression), 'mode-b' (opt-in LCD2 compression), or 'archival' (max compression).")
-        public String lcaMode = "mode-a";
-
-        @Setting("lca-mode-b-lcd2")
-        @Comment("Opt-in legacy Mode B LCD2 compression for .lca regions (false by default; unified Mode A is the default).")
-        public boolean lcaModeBLcd2 = false;
 
         @Setting("auto-migrate-mca")
         @Comment("When format is 'lca', transparently reads and migrates legacy .mca region files on demand.")
@@ -956,12 +952,20 @@ public final class GoldLeafConfig {
         public boolean coldChunkIgnoreNaturalTicks = false;
 
         @Setting("offheap-read-cache-slots")
-        @Comment("Per-thread off-heap Mode A ReadCache slot cap (4 KiB/slot; -1 auto-scales to JVM max heap [256/512/1024], 0 disables, or >= 4).")
+        @Comment("Per-thread off-heap `.lca` ReadCache slot cap (4 KiB/slot; -1 auto-scales to JVM max heap [256/512/1024], 0 disables, or >= 4).")
         public int offheapReadCacheSlots = -1;
 
         @Setting("max-offheap-slab-mb")
-        @Comment("Unified byte cap in MiB across both OpenCL-pinned and unpinned DirectByteBuffer ActiveSlabs (-1 auto-scales to JVM max heap [64/256/512 MiB], 0 disables cap, or >= 16).")
+        @Comment("Unified byte cap in MiB across all live NativeOffHeapAllocator blocks and OpenCL-pinned ActiveSlabs (-1 auto-scales to JVM max heap [64/256/512 MiB], 0 disables cap, or >= 16).")
         public int maxOffheapSlabMb = -1;
+
+        @Setting("vram-chunk-tier-enabled")
+        @Comment("Enables the off-tick clean-.lca discrete-GPU VRAM L2 chunk cache between RAM and SSD (default true; automatically disabled on CPU-only hosts and unified-memory GPUs/APUs; SSD remains 100% authoritative for crash durability; goldleaf-ADR-038, goldleaf-ADR-045).")
+        public boolean vramChunkTierEnabled = true;
+
+        @Setting("vram-chunk-tier-max-mb")
+        @Comment("VRAM budget in MiB for the discrete-GPU clean-.lca L2 chunk cache (-1 auto-scales to min(2048 MiB, 25% device global VRAM), 0 disables, or >= 64; goldleaf-ADR-038, goldleaf-ADR-045).")
+        public int vramChunkTierMaxMb = -1;
 
         @Setting("slab-pool-idle-ttl-seconds")
         @Comment("Idle TTL in seconds before unused pooled ActiveSlabs are released back to the OS (0 disables idle eviction, default 30).")
@@ -976,7 +980,7 @@ public final class GoldLeafConfig {
         public int residencyCacheMaxMb = -1;
 
         @Setting("lca-compact-generated-outer-ring-mode")
-        @Comment("Controls immediate off-tick Mode A compaction of freshly generated outer-ring (> simulation-distance) chunks at ChunkFullTask handoff: 'auto' (active on <= 1 GiB heaps or when live heap >= lca-compact-heap-pressure-ratio), 'always', or 'off'.")
+        @Comment("Controls immediate off-tick `.lca` compaction of freshly generated outer-ring (> simulation-distance) chunks at ChunkFullTask handoff: 'auto' (active on <= 1 GiB heaps or when live heap >= lca-compact-heap-pressure-ratio), 'always', or 'off'.")
         public String lcaCompactGeneratedOuterRingMode = "auto";
 
         @Setting("ghost-view-ring-enabled")
@@ -1015,9 +1019,9 @@ public final class GoldLeafConfig {
         @Comment("Maximum concurrent region read bursts dispatched simultaneously for CHUNK_DATA (>= 1, default 2; goldleaf-ADR-038).")
         public int ioReadElevatorMaxConcurrentRegions = 2;
 
-        @Setting("lca-active-mode-a-strict")
+        @Setting("lca-active-strict")
         @Comment("Keeps active .lca-loaded and GPU-generated chunks as Sparse LcaNativeChunk descriptors and promotes hot-read/active-dirty sections off-heap to ActiveSlab FLAT_BITPACK instead of unpacking to Java-heap SimpleBitStorage (default true; goldleaf-ADR-040).")
-        public boolean lcaActiveModeAStrict = true;
+        public boolean lcaActiveStrict = true;
 
         @Setting("direct-lca-visual-streaming")
         @Comment("Zero-hydration outer visual-horizon streamer serving clean persisted chunks (> simulation-distance) straight from .lca storage to Netty without hydrating NewChunkHolder/LevelChunk/ThreadedRegionizer entries (default true, opt-out; automatically bypasses Anti-Xray/custom ChunkPacketBlockController/PlayerChunkLoadEvent listeners and recalls immediately on chunk mutation; goldleaf-ADR-040).")
@@ -1076,12 +1080,16 @@ public final class GoldLeafConfig {
         public boolean entityTrackerAllocationFreePurge = true;
 
         @Setting("entity-tracker-shared-broadcast-threshold")
-        @Comment("Minimum seenBy viewer count before BroadcastPacketEncoder pre-encodes eligible entity packets once (0 disables, else >= 2; ADR-009).")
-        public int entityTrackerSharedBroadcastThreshold = 8;
+        @Comment("Minimum seenBy viewer count before BroadcastPacketEncoder pre-encodes eligible entity packets once (0 disables, else >= 2, default 2; ADR-009).")
+        public int entityTrackerSharedBroadcastThreshold = 2;
 
         @Setting("off-tick-chunk-packet-encoding")
         @Comment("Enables deferred off-tick ClientboundLevelChunkPacketData encoding (ready=false -> true) on GoldLeaf-ChunkEncode-* workers for clean chunk sends (goldleaf-ADR-031).")
         public boolean offTickChunkPacketEncoding = true;
+
+        @Setting("direct-chunk-wire-buffers")
+        @Comment("Pooled direct Netty ByteBuf section payloads in ClientboundLevelChunkPacketData eliminating intermediate heap byte[] copies (default true; set false if plugins reflect on private byte[] buffer; goldleaf-ADR-045 ZCR-06).")
+        public boolean directChunkWireBuffers = true;
 
         @Setting("anti-xray-off-tick-encoding")
         @Comment("Opt-in off-tick chunk packet assembly and Anti-Xray obfuscation over immutable sectionEpoch snapshots (ADR-009).")
@@ -1122,6 +1130,58 @@ public final class GoldLeafConfig {
         @Setting("gpu-chunk-wire-min-sections")
         @Comment("Minimum coalesced sections before firing an immediate GPU chunk wire wave ([1, 256], default 16).")
         public int gpuChunkWireMinSections = 16;
+
+        @Setting("connection-packet-ring-size")
+        @Comment("Pre-allocated power-of-two per-connection MPSC packet ring slots ([16, 4096], default 256; goldleaf-ADR-050 NETVFS-01).")
+        public int connectionPacketRingSize = 256;
+
+        @Setting("tracker-entity-storm-threshold")
+        @Comment("Per-chunk non-player tracked entity count above which TrackerEntityStormGovernor auto-engages spawn pacing and cosmetic range clamping (0 disables, >= 0, default 256).")
+        public int trackerEntityStormThreshold = 256;
+
+        @Setting("tracker-entity-storm-spawn-budget-per-viewer")
+        @Comment("Maximum Tier-3 cosmetic entity addPairing spawns per viewer per tick during an active chunk entity storm (>= 1, default 64).")
+        public int trackerEntityStormSpawnBudgetPerViewer = 64;
+
+        @Setting("tracker-entity-storm-min-item-range")
+        @Comment("Floor tracking range in blocks for Tier-3 cosmetic entities under extreme chunk entity storms ([4, 64], default 16).")
+        public int trackerEntityStormMinItemRange = 16;
+
+        @Setting("broadcast-lod-enabled")
+        @Comment("Enables automatic pressure-gated 3-ring cosmetic broadcast LOD in SharedBroadcastPacketEncoder (Ring 1 0-24b + combat at 20 Hz, Ring 2 24-64b at 5-10 Hz, Ring 3 >64b at 2 Hz; default true; goldleaf-ADR-036, ADR-051).")
+        public boolean broadcastLodEnabled = true;
+
+        @Setting("broadcast-lod-enter-viewers")
+        @Comment("Viewer count threshold that engages CROWD_LOD mode (>= 16, default 512; goldleaf-ADR-051).")
+        public int broadcastLodEnterViewers = 512;
+
+        @Setting("broadcast-lod-exit-viewers")
+        @Comment("Viewer count hysteresis exit threshold to return to NORMAL 20 Hz mode (>= 8, <= enter, default 384; goldleaf-ADR-051).")
+        public int broadcastLodExitViewers = 384;
+
+        @Setting("broadcast-lod-enter-mspt")
+        @Comment("Region EWMA MSPT threshold that engages CROWD_LOD mode (>= 5.0, default 30.0).")
+        public double broadcastLodEnterMspt = 30.0D;
+
+        @Setting("broadcast-lod-exit-mspt")
+        @Comment("Region EWMA MSPT hysteresis exit threshold to return to NORMAL mode (>= 1.0, <= enter, default 22.0).")
+        public double broadcastLodExitMspt = 22.0D;
+
+        @Setting("broadcast-lod-ring1-radius")
+        @Comment("Ring 1 lossless 20 Hz radius in blocks ([8, 128], default 24).")
+        public int broadcastLodRing1Radius = 24;
+
+        @Setting("broadcast-lod-ring2-radius")
+        @Comment("Ring 2 outer radius in blocks ([16, 256], > ring1, default 64).")
+        public int broadcastLodRing2Radius = 64;
+
+        @Setting("quicksilver-entity-fanout-enabled")
+        @Comment("Enables capability-negotiated quicksilver:entity_fanout shard-to-proxy O(N) entity broadcast waves for Quicksilver proxies (default true; transparent per-viewer fallback on non-Quicksilver connections).")
+        public boolean quicksilverEntityFanoutEnabled = true;
+
+        @Setting("quicksilver-entity-fanout-min-viewers")
+        @Comment("Minimum capable non-intercepted viewers required to emit a single O(N) OP_FANOUT_WAVE instead of per-viewer delivery (>= 2, default 4).")
+        public int quicksilverEntityFanoutMinViewers = 4;
     }
 
     @ConfigSerializable
@@ -1343,7 +1403,7 @@ public final class GoldLeafConfig {
             public int pacerMaxLendPct = 50;
 
             @Setting("autosave-lca-pack-enabled")
-            @Comment("Enables batched GPU .lca Mode A autosave & background compaction packing on GPU-capable hosts (default true; zero-overhead no-op on CPU-only hosts).")
+            @Comment("Enables batched GPU .lca `.lca` autosave & background compaction packing on GPU-capable hosts (default true; zero-overhead no-op on CPU-only hosts).")
             public boolean autosaveLcaPackEnabled = true;
 
             @Setting("autosave-lca-pack-min-sections")
@@ -1351,15 +1411,15 @@ public final class GoldLeafConfig {
             public int autosaveLcaPackMinSections = 16;
 
             @Setting("autosave-lca-pack-direct-slab")
-            @Comment("Routes both GPU and CPU Mode A packers directly into GoldLeafActivePinnedArena.ActiveSlab with zero heap LcaModeABlockSection copy (goldleaf-ADR-031).")
+            @Comment("Routes both GPU and CPU `.lca` packers directly into GoldLeafActivePinnedArena.ActiveSlab with zero heap LcaBlockSection copy (goldleaf-ADR-031).")
             public boolean autosaveLcaPackDirectSlab = true;
 
             @Setting("autosave-lca-pack-coalesce-disk-saves")
-            @Comment("Enables cross-chunk disk-save coalescing (<= 64 sections / <= 2 ms deadline) in AutosaveLcaModeAPackCoordinator; auto-bypassed on CPU-only hosts (goldleaf-ADR-031).")
+            @Comment("Enables cross-chunk disk-save coalescing (<= 64 sections / <= 2 ms deadline) in AutosaveLcaPackCoordinator; auto-bypassed on CPU-only hosts (goldleaf-ADR-031).")
             public boolean autosaveLcaPackCoalesceDiskSaves = true;
 
             @Setting("wire-unpack-gpu-enabled")
-            @Comment("Opt-in GPU batch wire unpack kernel (goldleaf:lca_mode_a_unpack_wire_batch) under P2_STEADY_STATE_IO_NET (default false until Gate 10 passes; goldleaf-ADR-031).")
+            @Comment("Opt-in GPU batch wire unpack kernel (goldleaf:lca_unpack_wire_batch) under P2_STEADY_STATE_IO_NET (default false until Gate 10 passes; goldleaf-ADR-031).")
             public boolean wireUnpackGpuEnabled = false;
 
             @Setting("wire-unpack-min-sections")
@@ -1462,6 +1522,30 @@ public final class GoldLeafConfig {
         @Setting("confined-mob-max-folded-ticks")
         @Comment("Maximum ticks a folded confined mob may remain folded before a mandatory full audit tick (>= 1, default 200; goldleaf-ADR-038).")
         public int confinedMobMaxFoldedTicks = 200;
+
+        @Setting("tickless-entity-scheduling")
+        @Comment("Enables per-region NO_HZ tickless entity scheduling (Hashed Hierarchical Timer Wheel + Section-Epoch Waitqueue with 0-tick same-tick wakeups and lossless catch-up; default true; goldleaf-ADR-049).")
+        public boolean ticklessEntityScheduling = true;
+
+        @Setting("tickless-quiet-window-ticks")
+        @Comment("Consecutive quiet ticks required before an eligible confined vanilla mob leaves entityTickList (>= 1, default 40; goldleaf-ADR-049).")
+        public int ticklessQuietWindowTicks = 40;
+
+        @Setting("tickless-max-sleep-ticks")
+        @Comment("Maximum ticks a dormant entity may sleep before a mandatory audit wakeup ([1, 16383], default 200; goldleaf-ADR-049).")
+        public int ticklessMaxSleepTicks = 200;
+
+        @Setting("tickless-villager-sleep-enabled")
+        @Comment("Allows eligible confined vanilla Villagers with no hostile threat or decaying side-effect Brain memories to enter tickless sleep capped at dayTime schedule boundaries (default true; goldleaf-ADR-049, goldleaf-ADR-008).")
+        public boolean ticklessVillagerSleepEnabled = true;
+
+        @Setting("tickless-non-mob-sleep-enabled")
+        @Comment("Allows quiescent resting ItemEntity, ExperienceOrb, and stationary unmounted Boat/Minecart entities on verified solid floors to sleep on TicklessEntityScheduler with lossless wake and catch-up (default true; goldleaf-ADR-049).")
+        public boolean ticklessNonMobSleepEnabled = true;
+
+        @Setting("tickless-non-mob-quiet-window-ticks")
+        @Comment("Consecutive stationary grounded ticks before a resting non-Mob entity enters tickless dormancy (>= 1, default 20; goldleaf-ADR-049).")
+        public int ticklessNonMobQuietWindowTicks = 20;
 
         @Setting("parallel-mob-engine-enabled")
         @Comment("Opt-in Hybrid C11 Slab Parallel Mob Engine for bulk !isFarmExempt ground mobs reading RAII-pinned live .lca FLAT_BITPACK slabs (default false; goldleaf-ADR-041).")
@@ -2132,16 +2216,6 @@ public final class GoldLeafConfig {
             );
         }
         this.storage.format = normalizedFormat;
-        if (this.storage.lcaMode == null) {
-            throw new ConfigurateException("goldleaf.yml storage.lca-mode must not be null (expected 'mode-a', 'mode-b', or 'archival')");
-        }
-        final String normalizedLcaMode = this.storage.lcaMode.trim().toLowerCase(java.util.Locale.ROOT);
-        if (!"mode-a".equals(normalizedLcaMode) && !"mode-b".equals(normalizedLcaMode) && !"archival".equals(normalizedLcaMode)) {
-            throw new ConfigurateException(
-                "goldleaf.yml storage.lca-mode must be 'mode-a', 'mode-b', or 'archival', got '" + this.storage.lcaMode + "'"
-            );
-        }
-        this.storage.lcaMode = normalizedLcaMode;
         if (this.storage.maxOpenRegions < 1) {
             throw new ConfigurateException(
                 "goldleaf.yml storage.max-open-regions must be >= 1, got " + this.storage.maxOpenRegions
@@ -2179,6 +2253,14 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml storage.max-offheap-slab-mb must be -1 (auto), 0 (unbounded), or >= 16, got "
                     + this.storage.maxOffheapSlabMb
+            );
+        }
+        if (this.storage.vramChunkTierMaxMb != -1
+            && this.storage.vramChunkTierMaxMb != 0
+            && this.storage.vramChunkTierMaxMb < 64) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.vram-chunk-tier-max-mb must be -1 (auto), 0 (disabled), or >= 64, got "
+                    + this.storage.vramChunkTierMaxMb
             );
         }
         if (this.storage.slabPoolIdleTtlSeconds < 0) {
@@ -2480,6 +2562,12 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml network.wire-slice-deflate-level must be in [1, 12], got "
                     + this.network.wireSliceDeflateLevel
+            );
+        }
+        if (!io.papermc.paper.network.ConnectionPacketRing.isValidCapacity(this.network.connectionPacketRingSize)) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.connection-packet-ring-size must be a power of two in [16, 4096], got "
+                    + this.network.connectionPacketRingSize
             );
         }
         if (this.diagnostics.watchdogMaxPlayers < 1) {
@@ -3433,6 +3521,87 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml entities.confined-mob-max-folded-ticks must be >= 1, got "
                     + this.entities.confinedMobMaxFoldedTicks
+            );
+        }
+        if (this.entities.ticklessQuietWindowTicks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.tickless-quiet-window-ticks must be >= 1, got "
+                    + this.entities.ticklessQuietWindowTicks
+            );
+        }
+        if (this.entities.ticklessMaxSleepTicks < 1 || this.entities.ticklessMaxSleepTicks > 16383) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.tickless-max-sleep-ticks must be in [1, 16383], got "
+                    + this.entities.ticklessMaxSleepTicks
+            );
+        }
+        if (this.entities.ticklessNonMobQuietWindowTicks < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.tickless-non-mob-quiet-window-ticks must be >= 1, got "
+                    + this.entities.ticklessNonMobQuietWindowTicks
+            );
+        }
+        if (this.network.trackerEntityStormThreshold < 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.tracker-entity-storm-threshold must be >= 0, got "
+                    + this.network.trackerEntityStormThreshold
+            );
+        }
+        if (this.network.trackerEntityStormSpawnBudgetPerViewer < 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.tracker-entity-storm-spawn-budget-per-viewer must be >= 1, got "
+                    + this.network.trackerEntityStormSpawnBudgetPerViewer
+            );
+        }
+        if (this.network.trackerEntityStormMinItemRange < 4 || this.network.trackerEntityStormMinItemRange > 64) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.tracker-entity-storm-min-item-range must be in [4, 64], got "
+                    + this.network.trackerEntityStormMinItemRange
+            );
+        }
+        if (this.network.broadcastLodEnterViewers < 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.broadcast-lod-enter-viewers must be >= 16, got "
+                    + this.network.broadcastLodEnterViewers
+            );
+        }
+        if (this.network.broadcastLodExitViewers < 8 || this.network.broadcastLodExitViewers > this.network.broadcastLodEnterViewers) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.broadcast-lod-exit-viewers must be in [8, broadcast-lod-enter-viewers], got "
+                    + this.network.broadcastLodExitViewers
+            );
+        }
+        if (!Double.isFinite(this.network.broadcastLodEnterMspt) || this.network.broadcastLodEnterMspt < 5.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.broadcast-lod-enter-mspt must be >= 5.0, got "
+                    + this.network.broadcastLodEnterMspt
+            );
+        }
+        if (!Double.isFinite(this.network.broadcastLodExitMspt)
+            || this.network.broadcastLodExitMspt < 1.0D
+            || this.network.broadcastLodExitMspt > this.network.broadcastLodEnterMspt) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.broadcast-lod-exit-mspt must be in [1.0, broadcast-lod-enter-mspt], got "
+                    + this.network.broadcastLodExitMspt
+            );
+        }
+        if (this.network.broadcastLodRing1Radius < 8 || this.network.broadcastLodRing1Radius > 128) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.broadcast-lod-ring1-radius must be in [8, 128], got "
+                    + this.network.broadcastLodRing1Radius
+            );
+        }
+        if (this.network.broadcastLodRing2Radius <= this.network.broadcastLodRing1Radius
+            || this.network.broadcastLodRing2Radius > 256) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.broadcast-lod-ring2-radius must be in (ring1, 256], got "
+                    + this.network.broadcastLodRing2Radius
+            );
+        }
+        if (this.network.quicksilverEntityFanoutMinViewers < 2) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.quicksilver-entity-fanout-min-viewers must be >= 2, got "
+                    + this.network.quicksilverEntityFanoutMinViewers
             );
         }
     }

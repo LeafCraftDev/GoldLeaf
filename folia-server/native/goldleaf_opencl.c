@@ -24,6 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 typedef int32_t cl_int;
 typedef uint32_t cl_uint;
@@ -70,6 +73,9 @@ typedef void* cl_event;
 #define CL_PROFILING_COMMAND_END 0x1283
 #define CL_EVENT_COMMAND_EXECUTION_STATUS 0x11D3
 #define CL_COMPLETE 0x0
+#ifndef CL_DEVICE_GLOBAL_MEM_SIZE
+#define CL_DEVICE_GLOBAL_MEM_SIZE 0x101F
+#endif
 
 #define MAX_OPENCL_PLATFORMS 8
 #define MAX_OPENCL_DEVICES 8
@@ -242,6 +248,7 @@ typedef struct {
     int runtime_unified_override;
     int compute_buffers_unified;
     uint64_t zero_copy_dispatches;
+    uint64_t global_mem_bytes;
     size_t max_work_group_size;
     size_t preferred_local_size;
     uint32_t next_slot;
@@ -261,7 +268,16 @@ typedef struct {
     cl_mem compute_params_buf;
     size_t compute_params_cap_bytes;
     cl_mem compute_dummy_rw_buf;
+    cl_command_queue vram_io_queue;
+    pthread_mutex_t vram_io_mutex;
+    int vram_io_mutex_initialized;
 } GoldLeafDeviceState;
+
+typedef struct {
+    int device_index;
+    cl_mem buf;
+    size_t size_bytes;
+} GoldLeafVramSlabHandle;
 
 typedef struct {
     int device_index;
@@ -998,6 +1014,13 @@ static void capture_build_log_locked(cl_program prog, cl_device_id dev) {
     free(buf);
 }
 
+/* Reclaim dead libnvidia-nvvm / OpenCL compiler glibc arena RSS after infrequent program compiles (goldleaf-ADR-017, ADR-037, S-002). */
+static void goldleaf_trim_native_heap(void) {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
 JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeInit(
     JNIEnv* env,
     jclass cls
@@ -1123,6 +1146,12 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
             st.runtime_unified_override = -1;
             st.compute_buffers_unified = 0;
             st.zero_copy_dispatches = 0;
+            uint64_t global_mem = 0;
+            if (fn_clGetDeviceInfo(devs[d], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(uint64_t), &global_mem, NULL) == CL_SUCCESS) {
+                st.global_mem_bytes = global_mem;
+            } else {
+                st.global_mem_bytes = 0;
+            }
             size_t max_wg = 128;
             if (fn_clGetDeviceInfo(devs[d], CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(size_t), &max_wg, NULL) != CL_SUCCESS || max_wg == 0) {
                 max_wg = 128;
@@ -1291,10 +1320,16 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
                 fn_clReleaseContext(st.context);
                 continue;
             }
+            st.vram_io_queue = fn_clCreateCommandQueue(st.context, devs[d], 0, &err);
+            if (!st.vram_io_queue || err != CL_SUCCESS) {
+                st.vram_io_queue = NULL;
+            }
             int idx = g_device_count++;
             g_devices[idx] = st;
             pthread_mutex_init(&g_devices[idx].compute_mutex, NULL);
             g_devices[idx].compute_mutex_initialized = 1;
+            pthread_mutex_init(&g_devices[idx].vram_io_mutex, NULL);
+            g_devices[idx].vram_io_mutex_initialized = 1;
             for (int os = 0; os < GOLDLEAF_ORE_SLOTS; os++) {
                 pthread_mutex_init(&g_devices[idx].ore_slots[os].slot_mutex, NULL);
                 g_devices[idx].ore_slots[os].mutex_initialized = 1;
@@ -1374,6 +1409,19 @@ JNIEXPORT jboolean JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBr
         return JNI_FALSE;
     }
     return device_uses_unified_zero_copy(&g_devices[deviceIndex]) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeDeviceGlobalMemBytes(
+    JNIEnv* env,
+    jclass cls,
+    jint deviceIndex
+) {
+    (void)env;
+    (void)cls;
+    if (deviceIndex < 0 || deviceIndex >= g_device_count) {
+        return 0;
+    }
+    return (jlong)g_devices[deviceIndex].global_mem_bytes;
 }
 
 JNIEXPORT void JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeSetUnifiedMemoryOverrideForTest(
@@ -1482,6 +1530,7 @@ JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridg
         }
     }
     pthread_mutex_unlock(&g_compile_mutex);
+    goldleaf_trim_native_heap();
 
     if (jBuildOpts && opts) (*env)->ReleaseStringUTFChars(env, jBuildOpts, opts);
     (*env)->ReleaseStringUTFChars(env, jKernelName, kname);
@@ -1517,6 +1566,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenCl
         }
     }
     pthread_mutex_unlock(&g_compile_mutex);
+    goldleaf_trim_native_heap();
     return result;
 }
 
@@ -1596,6 +1646,7 @@ JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridg
             "clCreateProgramWithBinary rejected cached binary (err=%d, bin_status=%d)", (int)err, (int)bin_status);
     }
     pthread_mutex_unlock(&g_compile_mutex);
+    goldleaf_trim_native_heap();
 
     if (jBuildOpts && opts) (*env)->ReleaseStringUTFChars(env, jBuildOpts, opts);
     (*env)->ReleaseStringUTFChars(env, jKernelName, kname);
@@ -5495,4 +5546,158 @@ JNIEXPORT jobject JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBri
         return NULL;
     }
     return (*env)->NewDirectByteBuffer(env, (void*)(uintptr_t)addr, (jlong)sizeBytes);
+}
+
+JNIEXPORT jlong JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeAllocVramSlab(
+    JNIEnv* env,
+    jclass cls,
+    jint deviceIndex,
+    jint jSizeBytes
+) {
+    (void)env;
+    (void)cls;
+    if (deviceIndex < 0 || deviceIndex >= g_device_count || jSizeBytes <= 0) {
+        return 0;
+    }
+    GoldLeafDeviceState* dev = &g_devices[deviceIndex];
+    if (!dev->vram_io_queue || !dev->vram_io_mutex_initialized || device_uses_unified_zero_copy(dev)) {
+        return 0;
+    }
+    size_t size_bytes = (size_t)jSizeBytes;
+    cl_int err = CL_SUCCESS;
+    cl_mem buf = fn_clCreateBuffer(dev->context, CL_MEM_READ_WRITE, size_bytes, NULL, &err);
+    if (!buf || err != CL_SUCCESS) {
+        return 0;
+    }
+    GoldLeafVramSlabHandle* handle = (GoldLeafVramSlabHandle*)calloc(1, sizeof(GoldLeafVramSlabHandle));
+    if (!handle) {
+        fn_clReleaseMemObject(buf);
+        return 0;
+    }
+    handle->device_index = (int)deviceIndex;
+    handle->buf = buf;
+    handle->size_bytes = size_bytes;
+    return (jlong)(uintptr_t)handle;
+}
+
+JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeWriteVramSlab(
+    JNIEnv* env,
+    jclass cls,
+    jlong jSlabHandle,
+    jint vramOffset,
+    jobject srcDirectBuf,
+    jint srcOffset,
+    jint length
+) {
+    (void)cls;
+    GoldLeafVramSlabHandle* handle = (GoldLeafVramSlabHandle*)(uintptr_t)jSlabHandle;
+    if (!handle || !handle->buf || !srcDirectBuf || vramOffset < 0 || srcOffset < 0 || length <= 0) {
+        return CL_INVALID_VALUE;
+    }
+    if ((size_t)vramOffset > handle->size_bytes || (size_t)length > handle->size_bytes - (size_t)vramOffset) {
+        return CL_INVALID_VALUE;
+    }
+    jlong bufCap = (*env)->GetDirectBufferCapacity(env, srcDirectBuf);
+    uint8_t* hostPtr = (uint8_t*)(*env)->GetDirectBufferAddress(env, srcDirectBuf);
+    if (!hostPtr || bufCap < 0 || (jlong)srcOffset > bufCap || (jlong)length > bufCap - (jlong)srcOffset) {
+        return CL_INVALID_VALUE;
+    }
+    if (handle->device_index < 0 || handle->device_index >= g_device_count) {
+        return CL_INVALID_DEVICE;
+    }
+    GoldLeafDeviceState* dev = &g_devices[handle->device_index];
+    if (!dev->vram_io_queue || !dev->vram_io_mutex_initialized) {
+        return CL_INVALID_COMMAND_QUEUE;
+    }
+    pthread_mutex_lock(&dev->vram_io_mutex);
+    cl_int err = fn_clEnqueueWriteBuffer(
+        dev->vram_io_queue,
+        handle->buf,
+        1,
+        (size_t)vramOffset,
+        (size_t)length,
+        hostPtr + (size_t)srcOffset,
+        0,
+        NULL,
+        NULL
+    );
+    pthread_mutex_unlock(&dev->vram_io_mutex);
+    return (jint)err;
+}
+
+JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeReadVramSlab(
+    JNIEnv* env,
+    jclass cls,
+    jlong jSlabHandle,
+    jint vramOffset,
+    jobject dstDirectBuf,
+    jint dstOffset,
+    jint length
+) {
+    (void)cls;
+    GoldLeafVramSlabHandle* handle = (GoldLeafVramSlabHandle*)(uintptr_t)jSlabHandle;
+    if (!handle || !handle->buf || !dstDirectBuf || vramOffset < 0 || dstOffset < 0 || length <= 0) {
+        return CL_INVALID_VALUE;
+    }
+    if ((size_t)vramOffset > handle->size_bytes || (size_t)length > handle->size_bytes - (size_t)vramOffset) {
+        return CL_INVALID_VALUE;
+    }
+    jlong bufCap = (*env)->GetDirectBufferCapacity(env, dstDirectBuf);
+    uint8_t* hostPtr = (uint8_t*)(*env)->GetDirectBufferAddress(env, dstDirectBuf);
+    if (!hostPtr || bufCap < 0 || (jlong)dstOffset > bufCap || (jlong)length > bufCap - (jlong)dstOffset) {
+        return CL_INVALID_VALUE;
+    }
+    if (handle->device_index < 0 || handle->device_index >= g_device_count) {
+        return CL_INVALID_DEVICE;
+    }
+    GoldLeafDeviceState* dev = &g_devices[handle->device_index];
+    if (!dev->vram_io_queue || !dev->vram_io_mutex_initialized) {
+        return CL_INVALID_COMMAND_QUEUE;
+    }
+    pthread_mutex_lock(&dev->vram_io_mutex);
+    cl_int err = fn_clEnqueueReadBuffer(
+        dev->vram_io_queue,
+        handle->buf,
+        1,
+        (size_t)vramOffset,
+        (size_t)length,
+        hostPtr + (size_t)dstOffset,
+        0,
+        NULL,
+        NULL
+    );
+    pthread_mutex_unlock(&dev->vram_io_mutex);
+    return (jint)err;
+}
+
+JNIEXPORT void JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge_nativeReleaseVramSlab(
+    JNIEnv* env,
+    jclass cls,
+    jlong jSlabHandle
+) {
+    (void)env;
+    (void)cls;
+    GoldLeafVramSlabHandle* handle = (GoldLeafVramSlabHandle*)(uintptr_t)jSlabHandle;
+    if (!handle) {
+        return;
+    }
+    if (handle->device_index >= 0 && handle->device_index < g_device_count) {
+        GoldLeafDeviceState* dev = &g_devices[handle->device_index];
+        if (dev->vram_io_mutex_initialized) {
+            pthread_mutex_lock(&dev->vram_io_mutex);
+            if (dev->vram_io_queue) {
+                fn_clFinish(dev->vram_io_queue);
+            }
+            if (handle->buf) {
+                fn_clReleaseMemObject(handle->buf);
+                handle->buf = NULL;
+            }
+            pthread_mutex_unlock(&dev->vram_io_mutex);
+        }
+    }
+    if (handle->buf) {
+        fn_clReleaseMemObject(handle->buf);
+        handle->buf = NULL;
+    }
+    free(handle);
 }

@@ -4,9 +4,11 @@ import ca.spottedleaf.moonrise.spi.ChunkResidencySpi;
 import ca.spottedleaf.moonrise.spi.DirectSectionSerializationSpi;
 import ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi;
 import ca.spottedleaf.moonrise.spi.LazyEntityHydrationSpi;
+import ca.spottedleaf.moonrise.spi.OffHeapMemoryPressureSpi;
 import ca.spottedleaf.moonrise.spi.RegionStorageSpi;
 import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.network.DirectLcaVisualStreamer;
 import dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient;
 import dev.leafcraft.goldleaf.scheduler.RemoteShardChunkRpcClient;
@@ -61,6 +63,7 @@ public final class StorageBootstrapRegistrar {
             final GoldLeafConfig cfg = GoldLeafConfig.get();
             return cfg != null && cfg.storage != null && cfg.storage.lazyEntityHydration;
         });
+        OffHeapMemoryPressureSpi.registerOccupancySupplier(NativeOffHeapAllocator::globalBudgetOccupancyRatio);
     }
 
     /**

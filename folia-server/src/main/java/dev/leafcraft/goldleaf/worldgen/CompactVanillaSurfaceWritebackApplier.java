@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.worldgen;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -26,8 +27,17 @@ public final class CompactVanillaSurfaceWritebackApplier {
         final java.util.ArrayList<BlockState> localPalette = new java.util.ArrayList<>(16);
         final boolean[] localSurfOpaque = new boolean[16];
         final boolean[] localOceanOpaque = new boolean[16];
+        final long[] packed4Bit = new long[256];
         byte[] sectionVoxels;
         int[] globalToLocal;
+        ByteBuffer flatScratchBuf;
+
+        ByteBuffer ensureFlatScratchBuf() {
+            if (this.flatScratchBuf == null) {
+                this.flatScratchBuf = ByteBuffer.allocateDirect(2048).order(ByteOrder.LITTLE_ENDIAN);
+            }
+            return this.flatScratchBuf;
+        }
     }
 
     private static final ThreadLocal<ApplyScratch> APPLY_SCRATCH = ThreadLocal.withInitial(ApplyScratch::new);
@@ -161,13 +171,6 @@ public final class CompactVanillaSurfaceWritebackApplier {
         final boolean[] localSurfOpaque = scratch.localSurfOpaque;
         final boolean[] localOceanOpaque = scratch.localOceanOpaque;
         final boolean useDirectFlatColdBacking = isDirectFlatColdBackingEnabled();
-        final dev.leafcraft.goldleaf.storage.WaveChunkArena waveArena = dev.leafcraft.goldleaf.storage.WaveChunkArena.global();
-        final int waveSlotId = (useDirectFlatColdBacking && !waveArena.shouldDetachLongLived())
-            ? waveArena.acquireForGpuGen(
-                ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunk.getPos().x(), chunk.getPos().z())
-            )
-            : -1;
-        boolean waveSlotUsed = false;
 
         for (int s = sectionCount - 1; s >= 0; s--) {
             final int globalSection = baseSection + s;
@@ -241,7 +244,7 @@ public final class CompactVanillaSurfaceWritebackApplier {
             final int fluidCount = buffer.readFluidCount(globalSection);
 
             if (sectionMode == CompactVanillaSurfaceWritebackBuffer.MODE_DELTA_ROARING) {
-                // Zero-copy activation of GPU VRAM Stage 8 Unified LCA Mode A (BLOCK_MODE_DELTA_ROARING)
+                // Zero-copy activation of GPU VRAM Stage 8 unified `.lca` (BLOCK_MODE_DELTA_ROARING)
                 final int drPayloadLen = Short.toUnsignedInt(voxelsBuf.getShort(byteOffset));
                 final int localPalSize = Byte.toUnsignedInt(voxelsBuf.get(byteOffset + 2));
                 final int lcaBlockMode = Byte.toUnsignedInt(voxelsBuf.get(byteOffset + 3));
@@ -264,29 +267,45 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             chunkHasMotionDiff = true;
                         }
                     }
-                    // True zero-copy direct activation over OpenCL-pinned active slab memory (0 byte[] copy)
-                    final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking offHeapBacking =
-                        compactStream
-                            ? dev.leafcraft.goldleaf.storage.GoldLeafOffHeapModeABlockSectionBacking.tryActivateFromOffHeap(
-                                useDirectFlatColdBacking ? activeSlab : null,
-                                voxelsBuf,
-                                drPayloadOff,
-                                drPayloadLen,
-                                lcaCurveId,
-                                lcaBlockMode,
-                                octreeMask64,
-                                drPalette,
-                                drRuntimeIds,
-                                null
-                            )
-                            : null;
-                    final io.github.dailystruggle.anvil.LcaModeABlockSection modeASec;
+                    // True zero-copy direct activation over OpenCL-pinned active slab memory (0 byte[] copy);
+                    // non-compactStream fallback copies directly into GoldLeafActivePinnedArena (goldleaf-ADR-045 ZCR-01).
+                    final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeapBacking;
+                    if (compactStream) {
+                        offHeapBacking = dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.tryActivateFromOffHeap(
+                            useDirectFlatColdBacking ? activeSlab : null,
+                            voxelsBuf,
+                            drPayloadOff,
+                            drPayloadLen,
+                            lcaCurveId,
+                            lcaBlockMode,
+                            octreeMask64,
+                            drPalette,
+                            drRuntimeIds,
+                            null
+                        );
+                    } else if (useDirectFlatColdBacking) {
+                        offHeapBacking = dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.fromOffHeapDeltaRoaringToActiveSlab(
+                            voxelsBuf,
+                            drPayloadOff,
+                            drPayloadLen,
+                            lcaCurveId,
+                            lcaBlockMode,
+                            octreeMask64,
+                            drPalette,
+                            drRuntimeIds,
+                            null,
+                            dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global()
+                        );
+                    } else {
+                        offHeapBacking = null;
+                    }
+                    final io.github.dailystruggle.anvil.LcaBlockSection lcaSec;
                     if (offHeapBacking != null) {
-                        modeASec = null;
+                        lcaSec = null;
                     } else {
                         final byte[] drPayload = new byte[drPayloadLen];
                         voxelsBuf.get(drPayloadOff, drPayload, 0, drPayloadLen);
-                        modeASec = io.github.dailystruggle.anvil.LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+                        lcaSec = io.github.dailystruggle.anvil.LcaBlockSection.fromPreEncodedDeltaRoaring(
                             drPayload,
                             0,
                             drPayloadLen,
@@ -296,14 +315,14 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             drRuntimeIds
                         );
                     }
-                    if (offHeapBacking != null || modeASec != null) {
+                    if (offHeapBacking != null || lcaSec != null) {
                         int[] matOrd = null;
                         if (surfRemaining > 0 || oceanRemaining > 0) {
                             matOrd = new int[4096];
                             if (offHeapBacking != null) {
                                 offHeapBacking.materializeOrdinals(matOrd);
                             } else {
-                                modeASec.materializeOrdinals(matOrd);
+                                lcaSec.materializeOrdinals(matOrd);
                             }
                             for (int ly = 15; ly >= 0 && (surfRemaining > 0 || oceanRemaining > 0); ly--) {
                                 final int worldY = sectionMinY + ly + 1;
@@ -336,23 +355,15 @@ public final class CompactVanillaSurfaceWritebackApplier {
                                 }
                             }
                         }
-                        if (useDirectFlatColdBacking) {
-                            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> coldToInstall =
-                                offHeapBacking != null
-                                    ? offHeapBacking
-                                    : new dev.leafcraft.goldleaf.storage.GoldLeafModeABlockSectionBacking(
-                                        modeASec,
-                                        drPalette,
-                                        null
-                                    );
+                        if (useDirectFlatColdBacking && offHeapBacking != null) {
                             if (section.paper$installBulkColdBacking(
-                                coldToInstall,
+                                offHeapBacking,
                                 drPalette,
                                 (short) nonEmpty,
                                 (short) fluidCount,
                                 (short) tickingFluidCnt
                             )) {
-                                if (offHeapBacking != null) {
+                                if (compactStream) {
                                     dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global().recordZeroCopySectionActivated();
                                 }
                                 continue;
@@ -364,7 +375,7 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             if (offHeapBacking != null) {
                                 offHeapBacking.materializeOrdinals(matOrd);
                             } else {
-                                modeASec.materializeOrdinals(matOrd);
+                                lcaSec.materializeOrdinals(matOrd);
                             }
                         }
                         final long[] packed4Bit = new long[256];
@@ -410,7 +421,7 @@ public final class CompactVanillaSurfaceWritebackApplier {
             }
 
             if (sectionMode == CompactVanillaSurfaceWritebackBuffer.MODE_PACKED_4BIT) {
-                // Zero-voxel-loop GPU-compacted 1/2/3/4-bit Mode A section install
+                // Zero-voxel-loop GPU-compacted 1/2/3/4-bit `.lca` section install
                 final int metaOff = compactStream ? (byteOffset + streamLen - 88) : (byteOffset + 2048);
                 final long usedMask = voxelsBuf.getLong(metaOff);
                 final int tickingFluidCnt = Short.toUnsignedInt(voxelsBuf.getShort(metaOff + 8));
@@ -431,50 +442,112 @@ public final class CompactVanillaSurfaceWritebackApplier {
                     }
                 }
                 final int localPalSize = localPalette.size();
-                if (useDirectFlatColdBacking && localPalSize >= 2 && localPalSize <= 16 && surfRemaining == 0 && oceanRemaining == 0) {
+                if (useDirectFlatColdBacking && localPalSize >= 2 && localPalSize <= 16) {
                     final BlockState[] flatPalette = localPalette.toArray(BlockState[]::new);
                     final int flatByteLen = (4096 * flatBits) >>> 3;
-                    final byte[] flatBytes = (waveSlotId >= 0 && s < waveArena.sectionsPerSlot())
-                        ? waveArena.sectionFlatBuffer(waveSlotId, s)
-                        : new byte[flatByteLen];
-                    voxelsBuf.get(byteOffset, flatBytes, 0, flatByteLen);
-                    int[] preResolvedDictIds = null;
-                    final int firstDictId = voxelsBuf.getInt(metaOff + 24);
-                    if (firstDictId >= 0) {
-                        preResolvedDictIds = new int[localPalSize];
-                        preResolvedDictIds[0] = firstDictId;
-                        boolean allValid = true;
-                        for (int k = 1; k < localPalSize; k++) {
-                            final int did = voxelsBuf.getInt(metaOff + 24 + (k << 2));
-                            if (did < 0) {
-                                allValid = false;
-                                break;
-                            }
-                            preResolvedDictIds[k] = did;
+                    dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeapFlat = null;
+                    boolean activatedDirectZeroCopy = false;
+                    if (compactStream && activeSlab != null) {
+                        final int[] flatRuntimeIds = new int[localPalSize];
+                        for (int k = 0; k < localPalSize; k++) {
+                            flatRuntimeIds[k] = net.minecraft.world.level.block.Block.getId(flatPalette[k]);
                         }
-                        if (!allValid) {
-                            preResolvedDictIds = null;
-                        }
+                        offHeapFlat = dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.tryActivateFlatBitpackFromOffHeap(
+                            activeSlab,
+                            voxelsBuf,
+                            byteOffset,
+                            flatByteLen,
+                            flatBits,
+                            octreeMask64,
+                            flatPalette,
+                            flatRuntimeIds,
+                            null
+                        );
+                        activatedDirectZeroCopy = offHeapFlat != null;
                     }
-                    final dev.leafcraft.goldleaf.storage.GoldLeafFlatBlockSectionBacking flatBacking =
-                        dev.leafcraft.goldleaf.storage.GoldLeafFlatBlockSectionBacking.fromGpuPackedFlatBytes(
-                            flatBytes,
+                    if (offHeapFlat == null) {
+                        offHeapFlat = dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.fromOffHeapFlatBufferToActiveSlab(
+                            voxelsBuf,
+                            byteOffset,
                             flatBits,
                             flatPalette,
+                            true,
                             octreeMask64,
-                            preResolvedDictIds,
                             null,
-                            (waveSlotId >= 0 && s < waveArena.sectionsPerSlot()) ? waveSlotId : -1
+                            dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global()
                         );
-                    if (section.paper$installBulkColdBacking(
-                        flatBacking,
+                    }
+                    if (offHeapFlat != null && section.paper$installBulkColdBacking(
+                        offHeapFlat,
                         flatPalette,
                         (short) nonEmpty,
                         (short) fluidCount,
                         (short) tickingFluidCnt
                     )) {
-                        if (waveSlotId >= 0 && s < waveArena.sectionsPerSlot()) {
-                            waveSlotUsed = true;
+                        if (activatedDirectZeroCopy) {
+                            dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global().recordZeroCopySectionActivated();
+                        }
+                        if (surfRemaining > 0 || oceanRemaining > 0) {
+                            final int bitMask = (1 << flatBits) - 1;
+                            for (int ly = 15; ly >= 0 && (surfRemaining > 0 || oceanRemaining > 0); ly--) {
+                                final int yPlusOne = sectionMinY + ly + 1;
+                                final int yRowBase = ly << 4;
+                                for (int lz = 0; lz < 16; lz++) {
+                                    int sPending = surfPendingRow[lz];
+                                    int oPending = oceanPendingRow[lz];
+                                    int active = sPending | oPending;
+                                    if (active == 0) {
+                                        continue;
+                                    }
+                                    final int row = yRowBase | lz;
+                                    if (flatBits == 4) {
+                                        final long word = voxelsBuf.getLong(byteOffset + (row << 3));
+                                        while (active != 0) {
+                                            final int lx = Integer.numberOfTrailingZeros(active);
+                                            final int bit = 1 << lx;
+                                            active ^= bit;
+                                            final int lid = (int) ((word >>> (lx << 2)) & 0xFL);
+                                            if ((sPending & bit) != 0 && localSurfOpaque[lid]) {
+                                                worldSurface.paper$setHeightBulk(lx, lz, yPlusOne);
+                                                sPending ^= bit;
+                                                surfRemaining--;
+                                            }
+                                            if ((oPending & bit) != 0 && localOceanOpaque[lid]) {
+                                                oceanFloor.paper$setHeightBulk(lx, lz, yPlusOne);
+                                                oPending ^= bit;
+                                                oceanRemaining--;
+                                            }
+                                        }
+                                    } else {
+                                        final int rowBitBase = (row << 4) * flatBits;
+                                        while (active != 0) {
+                                            final int lx = Integer.numberOfTrailingZeros(active);
+                                            final int bit = 1 << lx;
+                                            active ^= bit;
+                                            final int bitPos = rowBitBase + lx * flatBits;
+                                            final int bIdx = bitPos >>> 3;
+                                            final int shift = bitPos & 7;
+                                            int raw = Byte.toUnsignedInt(voxelsBuf.get(byteOffset + bIdx)) >>> shift;
+                                            if (shift + flatBits > 8 && bIdx + 1 < flatByteLen) {
+                                                raw |= Byte.toUnsignedInt(voxelsBuf.get(byteOffset + bIdx + 1)) << (8 - shift);
+                                            }
+                                            final int lid = raw & bitMask;
+                                            if ((sPending & bit) != 0 && localSurfOpaque[lid]) {
+                                                worldSurface.paper$setHeightBulk(lx, lz, yPlusOne);
+                                                sPending ^= bit;
+                                                surfRemaining--;
+                                            }
+                                            if ((oPending & bit) != 0 && localOceanOpaque[lid]) {
+                                                oceanFloor.paper$setHeightBulk(lx, lz, yPlusOne);
+                                                oPending ^= bit;
+                                                oceanRemaining--;
+                                            }
+                                        }
+                                    }
+                                    surfPendingRow[lz] = sPending;
+                                    oceanPendingRow[lz] = oPending;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -569,17 +642,19 @@ public final class CompactVanillaSurfaceWritebackApplier {
             voxelsBuf.get(byteOffset, sectionVoxels);
             final boolean hasFluids = fluidCount > 0;
 
-            // Single-pass fused localPalette + 4-bit packing + tickingFluid count
+            // Single-pass fused localPalette + 4-bit packing + octree mask + tickingFluid count
             java.util.Arrays.fill(globalToLocal, -1);
             localPalette.clear();
             boolean fits4Bit = true;
             int tickingFluidCnt = 0;
-            final long[] packed4Bit = new long[256];
+            final long[] packed4Bit = scratch.packed4Bit;
+            long octreeMask64 = 0L;
             for (int yz = 0; yz < 256; yz++) {
                 final int base = yz << 4;
                 long word = 0L;
                 for (int lx = 0; lx < 16; lx++) {
-                    final int code = sectionVoxels[base | lx] & 0xFF;
+                    final int pos12 = base | lx;
+                    final int code = sectionVoxels[pos12] & 0xFF;
                     int localId = globalToLocal[code];
                     if (localId < 0) {
                         localId = localPalette.size();
@@ -594,6 +669,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
                         }
                     }
                     word |= ((long) localId) << (lx << 2);
+                    if (localId != 0) {
+                        octreeMask64 |= 1L << dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.octant6ForYzx(pos12);
+                    }
                     if (hasFluids && code < palLen && isTickingFluidArr[code]) {
                         tickingFluidCnt++;
                     }
@@ -605,10 +683,40 @@ public final class CompactVanillaSurfaceWritebackApplier {
             }
 
             boolean bulkInstalled = false;
-            if (fits4Bit && !localPalette.isEmpty()) {
+            final int localPalSize = localPalette.size();
+            // Unified CPU/GPU off-heap ActiveSlab residency (goldleaf-ADR-045 GOAL-GL-045-1):
+            // pack tightest 1/2/3/4-bit flat payload into an unpinned ActiveSlab (512..2048 B)
+            // with fail-closed fallback to heap PalettedContainer when disabled or over budget (S-004).
+            if (useDirectFlatColdBacking && fits4Bit && localPalSize >= 2 && localPalSize <= 16) {
+                final int flatBits = minimalFlatBits(localPalSize);
+                final ByteBuffer flatBuf = scratch.ensureFlatScratchBuf();
+                pack4BitRowsToTightFlatBuffer(packed4Bit, flatBits, flatBuf);
+                final BlockState[] flatPalette = localPalette.toArray(BlockState[]::new);
+                final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeapFlat =
+                    dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.fromOffHeapFlatBufferToActiveSlab(
+                        flatBuf,
+                        0,
+                        flatBits,
+                        flatPalette,
+                        true,
+                        octreeMask64,
+                        null,
+                        dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global()
+                    );
+                if (offHeapFlat != null) {
+                    bulkInstalled = section.paper$installBulkColdBacking(
+                        offHeapFlat,
+                        flatPalette,
+                        (short) nonEmpty,
+                        (short) fluidCount,
+                        (short) tickingFluidCnt
+                    );
+                }
+            }
+            if (!bulkInstalled && fits4Bit && localPalSize > 0) {
                 bulkInstalled = section.paper$installBulk4BitSection(
                     localPalette,
-                    packed4Bit,
+                    packed4Bit.clone(),
                     (short) nonEmpty,
                     (short) fluidCount,
                     (short) tickingFluidCnt
@@ -673,19 +781,6 @@ public final class CompactVanillaSurfaceWritebackApplier {
             }
         }
 
-        if (waveSlotId >= 0) {
-            if (waveSlotUsed) {
-                waveArena.markLive(waveSlotId);
-                final int prevSlot = chunk.goldleaf$takeWaveSlotId();
-                if (prevSlot >= 0 && prevSlot != waveSlotId) {
-                    waveArena.markUnloaded(prevSlot);
-                }
-                chunk.goldleaf$setWaveSlotId(waveSlotId);
-            } else {
-                waveArena.markUnloaded(waveSlotId);
-            }
-        }
-
         if (primePostTerrainHeightmaps) {
             chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE).goldleaf$copyFrom(worldSurface);
             chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR).goldleaf$copyFrom(oceanFloor);
@@ -697,14 +792,68 @@ public final class CompactVanillaSurfaceWritebackApplier {
         return chunkHasMotionDiff;
     }
 
+    static int minimalFlatBits(final int paletteSize) {
+        if (paletteSize <= 2) {
+            return 1;
+        }
+        if (paletteSize <= 4) {
+            return 2;
+        }
+        if (paletteSize <= 8) {
+            return 3;
+        }
+        return 4;
+    }
+
+    static void pack4BitRowsToTightFlatBuffer(
+        final long[] packed4Bit,
+        final int flatBits,
+        final ByteBuffer outBuf
+    ) {
+        if (flatBits == 4) {
+            for (int yz = 0; yz < 256; yz++) {
+                outBuf.putLong(yz << 3, packed4Bit[yz]);
+            }
+            return;
+        }
+        if (flatBits == 2) {
+            for (int yz = 0; yz < 256; yz++) {
+                long w = packed4Bit[yz];
+                int out = 0;
+                for (int lx = 0; lx < 16; lx++, w >>>= 4) {
+                    out |= ((int) (w & 3L)) << (lx << 1);
+                }
+                outBuf.putInt(yz << 2, out);
+            }
+            return;
+        }
+        if (flatBits == 1) {
+            for (int yz = 0; yz < 256; yz++) {
+                long w = packed4Bit[yz];
+                int out = 0;
+                for (int lx = 0; lx < 16; lx++, w >>>= 4) {
+                    out |= ((int) (w & 1L)) << lx;
+                }
+                outBuf.putShort(yz << 1, (short) out);
+            }
+            return;
+        }
+        // flatBits == 3: 16 voxels * 3 bits = 48 bits = 6 little-endian bytes per Y-Z row (1536 B total)
+        for (int yz = 0; yz < 256; yz++) {
+            long w = packed4Bit[yz];
+            long out = 0L;
+            for (int lx = 0; lx < 16; lx++, w >>>= 4) {
+                out |= (w & 7L) << (lx * 3);
+            }
+            final int off = yz * 6;
+            outBuf.putInt(off, (int) out);
+            outBuf.putShort(off + 4, (short) (out >>> 32));
+        }
+    }
+
     private static boolean isDirectFlatColdBackingEnabled() {
         final dev.leafcraft.goldleaf.config.GoldLeafConfig cfg = dev.leafcraft.goldleaf.config.GoldLeafConfig.get();
-        if (cfg == null || cfg.storage == null || !cfg.storage.lcaNativeSectionBacking) {
-            return false;
-        }
-        return !("mode-b".equalsIgnoreCase(cfg.storage.lcaMode)
-            || "archival".equalsIgnoreCase(cfg.storage.lcaMode)
-            || cfg.storage.lcaModeBLcd2);
+        return cfg != null && cfg.storage != null && cfg.storage.lcaNativeSectionBacking;
     }
 
     public static void clearThreadLocalScratch() {

@@ -43,6 +43,7 @@ public final class GoldLeafWorkloadArbiter {
         P0_BURST_PREEMPTED,
         P2_QUEUE_SATURATED,
         VRAM_BUDGET_EXCEEDED,
+        OFFHEAP_BUDGET_EXHAUSTED,
         CIRCUIT_BREAKER_OPEN
     }
 

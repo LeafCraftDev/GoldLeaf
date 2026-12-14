@@ -1,7 +1,13 @@
 package dev.leafcraft.goldleaf.compute;
 
+import dev.leafcraft.goldleaf.worldgen.CompactSectionWritebackApplier;
 import dev.leafcraft.goldleaf.worldgen.OpenClFailureCircuitBreaker;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.util.ReferenceCountUtil;
 import io.papermc.paper.compute.ComputeService;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.LongBuffer;
@@ -71,6 +77,10 @@ public final class GpuChunkWirePipeline {
     public static final byte FLAG_HIDDEN_ORE = 0x02;
 
     private static final Logger LOGGER = LoggerFactory.getLogger(GpuChunkWirePipeline.class);
+    private static final long[] EMPTY_LONGS = new long[0];
+    private static final ValueLayout.OfShort SHORT_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfInt INT_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+    private static final ValueLayout.OfLong LONG_LE = ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private static final PinnedComputeBufferPool DMA_POOL = new PinnedComputeBufferPool(
         DEFAULT_MAX_INPUT_BYTES,
@@ -86,22 +96,70 @@ public final class GpuChunkWirePipeline {
 
     /**
      * Immutable compact paletted section snapshot ready for fused GPU obfuscation + MC 26.3 wire
-     * packet packing.
+     * packet packing. Supports either legacy heap {@code long[]} inputs or pinned off-heap
+     * {@code ActiveSlab} {@link MemorySegment} inputs ({@code goldleaf-ADR-045} ZCR-07, zero
+     * {@code new long[256]} copy).
      */
-    public record PalettedWireSectionInput(
-        int inputBitsPerEntry,
-        int outputBitsPerEntry,
-        long[] packedInputLongs,
-        byte[] paletteFlags,
-        byte[] replacementOrdinals,
-        byte @Nullable [] borderHaloBits192,
-        byte[] wireHeaderBytes,
-        byte[] biomeTrailerBytes,
-        int engineMode,
-        boolean assumeBoundaryOpaque,
-        boolean emitPathType
-    ) {
-        public PalettedWireSectionInput {
+    public static final class PalettedWireSectionInput {
+        private final int inputBitsPerEntry;
+        private final int outputBitsPerEntry;
+        private final long[] packedInputLongs;
+        private final @Nullable MemorySegment offHeapFlatSegment;
+        private final int offHeapFlatBits;
+        private final byte[] paletteFlags;
+        private final byte[] replacementOrdinals;
+        private final byte @Nullable [] borderHaloBits192;
+        private final byte[] wireHeaderBytes;
+        private final byte[] biomeTrailerBytes;
+        private final int engineMode;
+        private final boolean assumeBoundaryOpaque;
+        private final boolean emitPathType;
+
+        public PalettedWireSectionInput(
+            final int inputBitsPerEntry,
+            final int outputBitsPerEntry,
+            final long[] packedInputLongs,
+            final byte[] paletteFlags,
+            final byte[] replacementOrdinals,
+            final byte @Nullable [] borderHaloBits192,
+            final byte[] wireHeaderBytes,
+            final byte[] biomeTrailerBytes,
+            final int engineMode,
+            final boolean assumeBoundaryOpaque,
+            final boolean emitPathType
+        ) {
+            this(
+                inputBitsPerEntry,
+                outputBitsPerEntry,
+                packedInputLongs,
+                null,
+                0,
+                paletteFlags,
+                replacementOrdinals,
+                borderHaloBits192,
+                wireHeaderBytes,
+                biomeTrailerBytes,
+                engineMode,
+                assumeBoundaryOpaque,
+                emitPathType
+            );
+        }
+
+        private PalettedWireSectionInput(
+            final int inputBitsPerEntry,
+            final int outputBitsPerEntry,
+            final long[] packedInputLongs,
+            final @Nullable MemorySegment offHeapFlatSegment,
+            final int offHeapFlatBits,
+            final byte[] paletteFlags,
+            final byte[] replacementOrdinals,
+            final byte @Nullable [] borderHaloBits192,
+            final byte[] wireHeaderBytes,
+            final byte[] biomeTrailerBytes,
+            final int engineMode,
+            final boolean assumeBoundaryOpaque,
+            final boolean emitPathType
+        ) {
             Objects.requireNonNull(packedInputLongs, "packedInputLongs");
             Objects.requireNonNull(paletteFlags, "paletteFlags");
             Objects.requireNonNull(replacementOrdinals, "replacementOrdinals");
@@ -116,7 +174,24 @@ public final class GpuChunkWirePipeline {
             if ((inputBitsPerEntry == 0) != (outputBitsPerEntry == 0)) {
                 throw new IllegalArgumentException("Uniform sections must have inputBitsPerEntry == outputBitsPerEntry == 0");
             }
-            if (inputBitsPerEntry > 0) {
+            if (offHeapFlatSegment != null) {
+                final int expectedBytes = expectedOffHeapFlatBytes(offHeapFlatBits);
+                if (expectedBytes <= 0) {
+                    throw new IllegalArgumentException("Unsupported offHeapFlatBits: " + offHeapFlatBits);
+                }
+                final int expectedInBits = offHeapFlatBits == 8 ? 8 : 4;
+                if (inputBitsPerEntry != expectedInBits) {
+                    throw new IllegalArgumentException(
+                        "Off-heap flatBits=" + offHeapFlatBits + " requires inputBitsPerEntry=" + expectedInBits
+                            + ", got " + inputBitsPerEntry
+                    );
+                }
+                if (offHeapFlatSegment.byteSize() < expectedBytes) {
+                    throw new IllegalArgumentException(
+                        "offHeapFlatSegment size " + offHeapFlatSegment.byteSize() + " < expected " + expectedBytes
+                    );
+                }
+            } else if (inputBitsPerEntry > 0) {
                 final int expectedInLongs = longCountForBits(inputBitsPerEntry);
                 if (packedInputLongs.length != expectedInLongs) {
                     throw new IllegalArgumentException(
@@ -136,6 +211,79 @@ public final class GpuChunkWirePipeline {
             if (engineMode < MODE_CLEAN_WIRE || engineMode > MODE_ANTIXRAY_2) {
                 throw new IllegalArgumentException("Unsupported engineMode: " + engineMode);
             }
+            this.inputBitsPerEntry = inputBitsPerEntry;
+            this.outputBitsPerEntry = outputBitsPerEntry;
+            this.packedInputLongs = packedInputLongs;
+            this.offHeapFlatSegment = offHeapFlatSegment;
+            this.offHeapFlatBits = offHeapFlatBits;
+            this.paletteFlags = paletteFlags;
+            this.replacementOrdinals = replacementOrdinals;
+            this.borderHaloBits192 = borderHaloBits192;
+            this.wireHeaderBytes = wireHeaderBytes;
+            this.biomeTrailerBytes = biomeTrailerBytes;
+            this.engineMode = engineMode;
+            this.assumeBoundaryOpaque = assumeBoundaryOpaque;
+            this.emitPathType = emitPathType;
+        }
+
+        public int inputBitsPerEntry() {
+            return this.inputBitsPerEntry;
+        }
+
+        public int outputBitsPerEntry() {
+            return this.outputBitsPerEntry;
+        }
+
+        public long[] packedInputLongs() {
+            return this.packedInputLongs;
+        }
+
+        public @Nullable MemorySegment offHeapFlatSegment() {
+            return this.offHeapFlatSegment;
+        }
+
+        public int offHeapFlatBits() {
+            return this.offHeapFlatBits;
+        }
+
+        public boolean isOffHeapFlatInput() {
+            return this.offHeapFlatSegment != null;
+        }
+
+        public int inputLongCount() {
+            return this.inputBitsPerEntry == 0 ? 0 : longCountForBits(this.inputBitsPerEntry);
+        }
+
+        public byte[] paletteFlags() {
+            return this.paletteFlags;
+        }
+
+        public byte[] replacementOrdinals() {
+            return this.replacementOrdinals;
+        }
+
+        public byte @Nullable [] borderHaloBits192() {
+            return this.borderHaloBits192;
+        }
+
+        public byte[] wireHeaderBytes() {
+            return this.wireHeaderBytes;
+        }
+
+        public byte[] biomeTrailerBytes() {
+            return this.biomeTrailerBytes;
+        }
+
+        public int engineMode() {
+            return this.engineMode;
+        }
+
+        public boolean assumeBoundaryOpaque() {
+            return this.assumeBoundaryOpaque;
+        }
+
+        public boolean emitPathType() {
+            return this.emitPathType;
         }
 
         public int outputLongCount() {
@@ -151,6 +299,8 @@ public final class GpuChunkWirePipeline {
             return this == o || (o instanceof PalettedWireSectionInput other
                 && this.inputBitsPerEntry == other.inputBitsPerEntry
                 && this.outputBitsPerEntry == other.outputBitsPerEntry
+                && this.offHeapFlatBits == other.offHeapFlatBits
+                && Objects.equals(this.offHeapFlatSegment, other.offHeapFlatSegment)
                 && this.engineMode == other.engineMode
                 && this.assumeBoundaryOpaque == other.assumeBoundaryOpaque
                 && this.emitPathType == other.emitPathType
@@ -167,6 +317,8 @@ public final class GpuChunkWirePipeline {
             int result = Integer.hashCode(this.inputBitsPerEntry);
             result = 31 * result + Integer.hashCode(this.outputBitsPerEntry);
             result = 31 * result + java.util.Arrays.hashCode(this.packedInputLongs);
+            result = 31 * result + Objects.hashCode(this.offHeapFlatSegment);
+            result = 31 * result + Integer.hashCode(this.offHeapFlatBits);
             result = 31 * result + java.util.Arrays.hashCode(this.paletteFlags);
             result = 31 * result + java.util.Arrays.hashCode(this.replacementOrdinals);
             result = 31 * result + java.util.Arrays.hashCode(this.borderHaloBits192);
@@ -182,9 +334,21 @@ public final class GpuChunkWirePipeline {
         public String toString() {
             return "PalettedWireSectionInput[inBits=" + this.inputBitsPerEntry
                 + ", outBits=" + this.outputBitsPerEntry
+                + ", offHeapFlatBits=" + this.offHeapFlatBits
                 + ", engineMode=" + this.engineMode
                 + ", wireBytes=" + this.wireByteLength() + "]";
         }
+    }
+
+    private static int expectedOffHeapFlatBytes(final int flatBits) {
+        return switch (flatBits) {
+            case 1 -> 512;
+            case 2 -> 1024;
+            case 3 -> 1536;
+            case 4 -> 2048;
+            case 8 -> 4096;
+            default -> -1;
+        };
     }
 
     /**
@@ -232,20 +396,90 @@ public final class GpuChunkWirePipeline {
 
     /**
      * Completed per-chunk wire payload from {@link AsyncBatcher} or {@link #executeChunksBatch}.
+     * When {@link ChunkWireJob#preferDirectWireBuffer()} is requested, {@link #claimDirectWireBuffer()}
+     * performs strictly linear, single-owner handoff of the pooled direct Netty {@link ByteBuf}
+     * ({@code goldleaf-ADR-045} ZCR-06/ZCR-07, {@code S-002}).
      */
-    public record ChunkWireResult(
-        byte[] chunkWireBytes,
-        byte @Nullable [][] sectionPathTypeNibbles,
-        boolean executedOnGpu,
-        GoldLeafWorkloadArbiter.SpillReason spillReason,
-        long queueToReadyNanos
-    ) {
+    public static final class ChunkWireResult {
+        private final byte @Nullable [] chunkWireBytes;
+        private final AtomicReference<@Nullable ByteBuf> directWireBufferRef;
+        private final byte @Nullable [][] sectionPathTypeNibbles;
+        private final boolean executedOnGpu;
+        private final GoldLeafWorkloadArbiter.SpillReason spillReason;
+        private final long queueToReadyNanos;
+
+        public ChunkWireResult(
+            final byte @Nullable [] chunkWireBytes,
+            final @Nullable ByteBuf directWireBuffer,
+            final byte @Nullable [][] sectionPathTypeNibbles,
+            final boolean executedOnGpu,
+            final GoldLeafWorkloadArbiter.SpillReason spillReason,
+            final long queueToReadyNanos
+        ) {
+            this.chunkWireBytes = chunkWireBytes;
+            this.directWireBufferRef = new AtomicReference<>(directWireBuffer);
+            this.sectionPathTypeNibbles = sectionPathTypeNibbles;
+            this.executedOnGpu = executedOnGpu;
+            this.spillReason = spillReason;
+            this.queueToReadyNanos = queueToReadyNanos;
+        }
+
+        public ChunkWireResult(
+            final byte[] chunkWireBytes,
+            final byte @Nullable [][] sectionPathTypeNibbles,
+            final boolean executedOnGpu,
+            final GoldLeafWorkloadArbiter.SpillReason spillReason,
+            final long queueToReadyNanos
+        ) {
+            this(chunkWireBytes, null, sectionPathTypeNibbles, executedOnGpu, spillReason, queueToReadyNanos);
+        }
+
+        public byte @Nullable [] chunkWireBytes() {
+            return this.chunkWireBytes;
+        }
+
+        public @Nullable ByteBuf directWireBuffer() {
+            return this.directWireBufferRef.get();
+        }
+
+        /**
+         * Claims exclusive ownership of the pooled direct Netty {@link ByteBuf} at most once
+         * ({@code S-002}). Subsequent calls and {@link #releaseDirectWireBuffer()} become no-ops.
+         */
+        public @Nullable ByteBuf claimDirectWireBuffer() {
+            return this.directWireBufferRef.getAndSet(null);
+        }
+
+        public byte @Nullable [][] sectionPathTypeNibbles() {
+            return this.sectionPathTypeNibbles;
+        }
+
+        public boolean executedOnGpu() {
+            return this.executedOnGpu;
+        }
+
+        public GoldLeafWorkloadArbiter.SpillReason spillReason() {
+            return this.spillReason;
+        }
+
+        public long queueToReadyNanos() {
+            return this.queueToReadyNanos;
+        }
+
+        public void releaseDirectWireBuffer() {
+            final ByteBuf buf = this.directWireBufferRef.getAndSet(null);
+            if (buf != null) {
+                ReferenceCountUtil.safeRelease(buf);
+            }
+        }
+
         @Override
         public boolean equals(final @Nullable Object o) {
             return this == o || (o instanceof ChunkWireResult other
                 && this.executedOnGpu == other.executedOnGpu
                 && this.spillReason == other.spillReason
                 && this.queueToReadyNanos == other.queueToReadyNanos
+                && Objects.equals(this.directWireBufferRef.get(), other.directWireBufferRef.get())
                 && java.util.Arrays.equals(this.chunkWireBytes, other.chunkWireBytes)
                 && java.util.Arrays.deepEquals(this.sectionPathTypeNibbles, other.sectionPathTypeNibbles));
         }
@@ -253,6 +487,7 @@ public final class GpuChunkWirePipeline {
         @Override
         public int hashCode() {
             int result = java.util.Arrays.hashCode(this.chunkWireBytes);
+            result = 31 * result + Objects.hashCode(this.directWireBufferRef.get());
             result = 31 * result + java.util.Arrays.deepHashCode(this.sectionPathTypeNibbles);
             result = 31 * result + Boolean.hashCode(this.executedOnGpu);
             result = 31 * result + Objects.hashCode(this.spillReason);
@@ -262,7 +497,9 @@ public final class GpuChunkWirePipeline {
 
         @Override
         public String toString() {
+            final ByteBuf buf = this.directWireBufferRef.get();
             return "ChunkWireResult[chunkWireBytesLen=" + (this.chunkWireBytes != null ? this.chunkWireBytes.length : -1)
+                + ", directWireLen=" + (buf != null ? buf.readableBytes() : -1)
                 + ", executedOnGpu=" + this.executedOnGpu
                 + ", spillReason=" + this.spillReason + "]";
         }
@@ -275,8 +512,18 @@ public final class GpuChunkWirePipeline {
         List<PalettedWireSectionInput> sections,
         Consumer<ChunkWireResult> onComplete,
         Consumer<Throwable> onError,
-        long submittedNanos
+        long submittedNanos,
+        boolean preferDirectWireBuffer
     ) {
+        public ChunkWireJob(
+            final List<PalettedWireSectionInput> sections,
+            final Consumer<ChunkWireResult> onComplete,
+            final Consumer<Throwable> onError,
+            final long submittedNanos
+        ) {
+            this(sections, onComplete, onError, submittedNanos, false);
+        }
+
         public ChunkWireJob {
             Objects.requireNonNull(sections, "sections");
             Objects.requireNonNull(onComplete, "onComplete");
@@ -707,6 +954,123 @@ public final class GpuChunkWirePipeline {
     }
 
     /**
+     * Zero-copy off-heap factory for clean {@code BLOCK_MODE_FLAT_BITPACK} {@code ActiveSlab}
+     * sections ({@code flatBits} in {@code {1, 2, 3, 4, 8}}, {@code 2..256} palette entries),
+     * avoiding intermediate Java heap {@code long[256]} extraction ({@code goldleaf-ADR-045}
+     * ZCR-07, {@code S-001}, {@code S-002}, {@code S-004}).
+     *
+     * <p>The caller MUST keep the backing {@code ActiveSlab} pinned (e.g., via
+     * {@code ChunkWireLease}) until the batch execution or {@link AsyncBatcher} job finishes.</p>
+     */
+    public static @Nullable PalettedWireSectionInput fromOffHeapFlatSection(
+        final short nonEmptyBlockCount,
+        final short fluidCount,
+        final int[] paletteGlobalIds,
+        final int flatBits,
+        final MemorySegment offHeapFlatSegment,
+        final byte[] biomeTrailerBytes,
+        final int engineMode,
+        final boolean @Nullable [] hiddenOreMask,
+        final boolean @Nullable [] opaqueMask,
+        final byte @Nullable [] staticPathTypeLut,
+        final int @Nullable [] replacementGlobalIds,
+        final byte @Nullable [] borderHaloBits192,
+        final boolean assumeBoundaryOpaque,
+        final boolean emitPathType
+    ) {
+        Objects.requireNonNull(paletteGlobalIds, "paletteGlobalIds");
+        Objects.requireNonNull(offHeapFlatSegment, "offHeapFlatSegment");
+        Objects.requireNonNull(biomeTrailerBytes, "biomeTrailerBytes");
+        if (paletteGlobalIds.length == 0 || paletteGlobalIds.length > MAX_LOCAL_PALETTE) {
+            return null;
+        }
+        if (paletteGlobalIds.length == 1) {
+            final int onlyId = paletteGlobalIds[0];
+            final byte[] wireHeader = encodeUniformWireHeader(nonEmptyBlockCount, fluidCount, onlyId);
+            final byte[] flags = new byte[] { encodePaletteFlag(onlyId, opaqueMask, hiddenOreMask, staticPathTypeLut) };
+            return new PalettedWireSectionInput(
+                0,
+                0,
+                EMPTY_LONGS,
+                null,
+                0,
+                flags,
+                new byte[0],
+                null,
+                wireHeader,
+                biomeTrailerBytes,
+                MODE_CLEAN_WIRE,
+                assumeBoundaryOpaque,
+                emitPathType
+            );
+        }
+        final int expectedBytes = expectedOffHeapFlatBytes(flatBits);
+        if (expectedBytes <= 0 || offHeapFlatSegment.byteSize() < expectedBytes) {
+            return null;
+        }
+        final int inputBitsPerEntry = flatBits == 8 ? 8 : 4;
+        final int[] wirePalette = new int[MAX_LOCAL_PALETTE];
+        int wirePaletteLen = paletteGlobalIds.length;
+        System.arraycopy(paletteGlobalIds, 0, wirePalette, 0, wirePaletteLen);
+
+        final byte[] replOrdinals;
+        if (engineMode != MODE_CLEAN_WIRE && replacementGlobalIds != null && replacementGlobalIds.length > 0) {
+            if (replacementGlobalIds.length > MAX_REPLACEMENTS) {
+                return null;
+            }
+            replOrdinals = new byte[replacementGlobalIds.length];
+            for (int r = 0; r < replacementGlobalIds.length; r++) {
+                final int replId = replacementGlobalIds[r];
+                int found = -1;
+                for (int p = 0; p < wirePaletteLen; p++) {
+                    if (wirePalette[p] == replId) {
+                        found = p;
+                        break;
+                    }
+                }
+                if (found < 0) {
+                    if (wirePaletteLen >= MAX_LOCAL_PALETTE) {
+                        return null;
+                    }
+                    found = wirePaletteLen++;
+                    wirePalette[found] = replId;
+                }
+                replOrdinals[r] = (byte) found;
+            }
+        } else {
+            replOrdinals = new byte[0];
+        }
+
+        final int outBits = Math.max(inputBitsPerEntry, bitsPerEntryForPaletteSize(wirePaletteLen));
+        final byte[] flags = new byte[wirePaletteLen];
+        for (int p = 0; p < wirePaletteLen; p++) {
+            flags[p] = encodePaletteFlag(wirePalette[p], opaqueMask, hiddenOreMask, staticPathTypeLut);
+        }
+        final byte[] wireHeader = encodeIndirectWireHeader(
+            nonEmptyBlockCount,
+            fluidCount,
+            outBits,
+            wirePalette,
+            wirePaletteLen
+        );
+        return new PalettedWireSectionInput(
+            inputBitsPerEntry,
+            outBits,
+            EMPTY_LONGS,
+            offHeapFlatSegment,
+            flatBits,
+            flags,
+            replOrdinals,
+            borderHaloBits192,
+            wireHeader,
+            biomeTrailerBytes,
+            engineMode,
+            assumeBoundaryOpaque,
+            emitPathType
+        );
+    }
+
+    /**
      * Encodes the exact MC 26.3 indirect-palette section header bytes:
      * {@code short nonEmptyBlockCount | short fluidCount | byte bitsPerEntry | VarInt paletteLen | VarInt[] palette}.
      */
@@ -920,6 +1284,31 @@ public final class GpuChunkWirePipeline {
         final int minBatchSections,
         final long nowNanos
     ) {
+        return executeChunksBatch(
+            chunkSectionsList,
+            null,
+            computeService,
+            arbiter,
+            circuitBreaker,
+            minBatchSections,
+            nowNanos
+        );
+    }
+
+    /**
+     * Multi-chunk wave execution with optional per-chunk pooled direct Netty {@link ByteBuf}
+     * readback directly from {@link #DMA_POOL} ({@code goldleaf-ADR-045} ZCR-06/ZCR-07,
+     * {@code S-002}).
+     */
+    public static List<ChunkWireResult> executeChunksBatch(
+        final List<List<PalettedWireSectionInput>> chunkSectionsList,
+        final boolean @Nullable [] preferDirectPerChunk,
+        final @Nullable GoldLeafComputeServiceImpl computeService,
+        final GoldLeafWorkloadArbiter arbiter,
+        final @Nullable OpenClFailureCircuitBreaker circuitBreaker,
+        final int minBatchSections,
+        final long nowNanos
+    ) {
         Objects.requireNonNull(chunkSectionsList, "chunkSectionsList");
         Objects.requireNonNull(arbiter, "arbiter");
         if (chunkSectionsList.isEmpty()) {
@@ -967,6 +1356,8 @@ public final class GpuChunkWirePipeline {
             );
             spillReason = admission.spillReason();
             if (admission.admittedGpu() && admission.lease() != null) {
+                final List<ChunkWireResult> results = new ArrayList<>(chunkSectionsList.size());
+                boolean resultsHandedOff = false;
                 try (GoldLeafWorkloadArbiter.Lease ignoredLease = admission.lease();
                      PinnedComputeBufferPool.Lease inLease = DMA_POOL.acquire(layout.inputBytes);
                      PinnedComputeBufferPool.Lease outLease = DMA_POOL.acquire(layout.outputBytes)) {
@@ -994,10 +1385,11 @@ public final class GpuChunkWirePipeline {
                     } else {
                         TOTAL_CPU_FALLBACK_SECTIONS.addAndGet(totalSections);
                     }
-                    final List<ChunkWireResult> results = new ArrayList<>(chunkSectionsList.size());
                     final ByteBuffer dup = outBuf.duplicate();
+                    final MemorySegment outSeg = MemorySegment.ofBuffer(outBuf);
                     int cursor = 0;
-                    for (final List<PalettedWireSectionInput> ch : chunkSectionsList) {
+                    for (int cIdx = 0; cIdx < chunkSectionsList.size(); cIdx++) {
+                        final List<PalettedWireSectionInput> ch = chunkSectionsList.get(cIdx);
                         final int chSecCount = ch.size();
                         if (chSecCount == 0) {
                             results.add(new ChunkWireResult(
@@ -1012,7 +1404,7 @@ public final class GpuChunkWirePipeline {
                             continue;
                         }
                         // Because computeLayout places sections contiguously in wire order, one single
-                        // bulk DMA buffer get() extracts the entire ready-to-send chunk wire packet!
+                        // bulk DMA read extracts the entire ready-to-send chunk wire packet.
                         final int chunkWireStart = layout.outWireOff[cursor];
                         int chunkWireLen = 0;
                         final byte[][] ptNibbles = new byte[chSecCount][];
@@ -1026,22 +1418,62 @@ public final class GpuChunkWirePipeline {
                                 ptNibbles[i] = pt;
                             }
                         }
-                        final byte[] chunkWire = new byte[chunkWireLen];
-                        dup.position(chunkWireStart);
-                        dup.get(chunkWire, 0, chunkWireLen);
-                        results.add(new ChunkWireResult(
-                            chunkWire,
-                            ptNibbles,
-                            executedOnGpu,
-                            executedOnGpu
-                                ? GoldLeafWorkloadArbiter.SpillReason.NONE
-                                : GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN,
-                            0L
-                        ));
+                        final boolean wantDirect = preferDirectPerChunk != null
+                            && cIdx < preferDirectPerChunk.length
+                            && preferDirectPerChunk[cIdx];
+                        if (wantDirect) {
+                            final ByteBuf directOut = PooledByteBufAllocator.DEFAULT.directBuffer(chunkWireLen, chunkWireLen);
+                            try {
+                                if (chunkWireLen > 0) {
+                                    if (directOut.hasMemoryAddress()) {
+                                        final MemorySegment dstSeg = MemorySegment.ofAddress(directOut.memoryAddress())
+                                            .reinterpret(chunkWireLen);
+                                        MemorySegment.copy(outSeg, chunkWireStart, dstSeg, 0L, chunkWireLen);
+                                        directOut.writerIndex(chunkWireLen);
+                                    } else {
+                                        final ByteBuffer slice = outBuf.duplicate();
+                                        slice.position(chunkWireStart).limit(chunkWireStart + chunkWireLen);
+                                        directOut.writeBytes(slice);
+                                    }
+                                }
+                            } catch (final Throwable copyErr) {
+                                ReferenceCountUtil.safeRelease(directOut);
+                                throw copyErr;
+                            }
+                            results.add(new ChunkWireResult(
+                                null,
+                                directOut,
+                                ptNibbles,
+                                executedOnGpu,
+                                executedOnGpu
+                                    ? GoldLeafWorkloadArbiter.SpillReason.NONE
+                                    : GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN,
+                                0L
+                            ));
+                        } else {
+                            final byte[] chunkWire = new byte[chunkWireLen];
+                            dup.position(chunkWireStart);
+                            dup.get(chunkWire, 0, chunkWireLen);
+                            results.add(new ChunkWireResult(
+                                chunkWire,
+                                ptNibbles,
+                                executedOnGpu,
+                                executedOnGpu
+                                    ? GoldLeafWorkloadArbiter.SpillReason.NONE
+                                    : GoldLeafWorkloadArbiter.SpillReason.CIRCUIT_BREAKER_OPEN,
+                                0L
+                            ));
+                        }
                         cursor += chSecCount;
                     }
+                    resultsHandedOff = true;
                     return results;
                 } catch (final Throwable gpuErr) {
+                    if (!resultsHandedOff) {
+                        for (final ChunkWireResult partial : results) {
+                            partial.releaseDirectWireBuffer();
+                        }
+                    }
                     LOGGER.warn(
                         "[GoldLeaf-GpuWirePipe S-004] OpenCL multi-chunk wire batch failed for {} sections; falling back to CPU",
                         totalSections,
@@ -1060,25 +1492,50 @@ public final class GpuChunkWirePipeline {
 
         // Bit-exact CPU fallback per chunk.
         final List<ChunkWireResult> fallbackResults = new ArrayList<>(chunkSectionsList.size());
-        for (final List<PalettedWireSectionInput> ch : chunkSectionsList) {
-            int totalWire = 0;
-            for (final PalettedWireSectionInput sec : ch) {
-                totalWire += sec.wireByteLength();
+        boolean fallbackHandedOff = false;
+        try {
+            for (int cIdx = 0; cIdx < chunkSectionsList.size(); cIdx++) {
+                final List<PalettedWireSectionInput> ch = chunkSectionsList.get(cIdx);
+                int totalWire = 0;
+                for (final PalettedWireSectionInput sec : ch) {
+                    totalWire += sec.wireByteLength();
+                }
+                final byte[] chunkWire = new byte[totalWire];
+                final byte[][] ptNibbles = new byte[ch.size()][];
+                int off = 0;
+                for (int i = 0; i < ch.size(); i++) {
+                    final PalettedWireSectionInput sec = ch.get(i);
+                    final byte[] pt = sec.emitPathType() ? new byte[PATHTYPE_NIBBLE_BYTES] : null;
+                    encodeSingleSectionCpu(sec, chunkWire, off, pt);
+                    off += sec.wireByteLength();
+                    ptNibbles[i] = pt;
+                }
+                final boolean wantDirect = preferDirectPerChunk != null
+                    && cIdx < preferDirectPerChunk.length
+                    && preferDirectPerChunk[cIdx];
+                if (wantDirect) {
+                    final ByteBuf directOut = PooledByteBufAllocator.DEFAULT.directBuffer(totalWire, totalWire);
+                    try {
+                        directOut.writeBytes(chunkWire);
+                    } catch (final Throwable copyErr) {
+                        ReferenceCountUtil.safeRelease(directOut);
+                        throw copyErr;
+                    }
+                    fallbackResults.add(new ChunkWireResult(null, directOut, ptNibbles, false, spillReason, 0L));
+                } else {
+                    fallbackResults.add(new ChunkWireResult(chunkWire, ptNibbles, false, spillReason, 0L));
+                }
             }
-            final byte[] chunkWire = new byte[totalWire];
-            final byte[][] ptNibbles = new byte[ch.size()][];
-            int off = 0;
-            for (int i = 0; i < ch.size(); i++) {
-                final PalettedWireSectionInput sec = ch.get(i);
-                final byte[] pt = sec.emitPathType() ? new byte[PATHTYPE_NIBBLE_BYTES] : null;
-                encodeSingleSectionCpu(sec, chunkWire, off, pt);
-                off += sec.wireByteLength();
-                ptNibbles[i] = pt;
+            TOTAL_CPU_FALLBACK_SECTIONS.addAndGet(totalSections);
+            fallbackHandedOff = true;
+            return fallbackResults;
+        } finally {
+            if (!fallbackHandedOff) {
+                for (final ChunkWireResult partial : fallbackResults) {
+                    partial.releaseDirectWireBuffer();
+                }
             }
-            fallbackResults.add(new ChunkWireResult(chunkWire, ptNibbles, false, spillReason, 0L));
         }
-        TOTAL_CPU_FALLBACK_SECTIONS.addAndGet(totalSections);
-        return fallbackResults;
     }
 
     /**
@@ -1112,17 +1569,36 @@ public final class GpuChunkWirePipeline {
         final short[] opaqueRows = new short[256];
         final byte[] flags = sec.paletteFlags();
         final long[] inLongs = sec.packedInputLongs();
+        final MemorySegment offHeapSeg = sec.offHeapFlatSegment();
+        final int offHeapBits = sec.offHeapFlatBits();
         final int inBits = sec.inputBitsPerEntry();
 
         if (inBits == 4) {
             for (int row = 0; row < 256; row++) {
-                long w = inLongs[row];
+                long w = offHeapSeg != null
+                    ? readOffHeapFlatAs4BitWord(offHeapSeg, offHeapBits, row)
+                    : inLongs[row];
                 final int rowBase = row << 4;
                 int rowMask = 0;
                 for (int x = 0; x < 16; x++) {
                     final int ord = (int) (w & 0x0FL);
                     w >>>= 4;
                     ords[rowBase + x] = (byte) ord;
+                    final byte fl = ord < flags.length ? flags[ord] : (byte) 0xF0;
+                    if ((fl & FLAG_OPAQUE) != 0) {
+                        rowMask |= (1 << x);
+                    }
+                }
+                opaqueRows[row] = (short) rowMask;
+            }
+        } else if (offHeapSeg != null && offHeapBits == 8) {
+            for (int row = 0; row < 256; row++) {
+                final int rowBase = row << 4;
+                int rowMask = 0;
+                for (int x = 0; x < 16; x++) {
+                    final int idx = rowBase + x;
+                    final int ord = Byte.toUnsignedInt(offHeapSeg.get(ValueLayout.JAVA_BYTE, idx));
+                    ords[idx] = (byte) ord;
                     final byte fl = ord < flags.length ? flags[ord] : (byte) 0xF0;
                     if ((fl & FLAG_OPAQUE) != 0) {
                         rowMask |= (1 << x);
@@ -1381,13 +1857,14 @@ public final class GpuChunkWirePipeline {
         final int[] outPtOff = new int[n];
 
         int inCursor = n * DESC_BYTES;
-        // Pack 8-byte aligned packed long arrays first for bulk LongBuffer copy & aligned GPU loads.
+        // Pack 8-byte aligned packed long arrays first for bulk DMA copy & aligned GPU loads.
         for (int s = 0; s < n; s++) {
             final PalettedWireSectionInput sec = sections.get(s);
-            if (sec.packedInputLongs().length > 0) {
+            final int inLongCount = sec.inputLongCount();
+            if (inLongCount > 0) {
                 inCursor = (inCursor + 7) & ~7;
                 inLongsOff[s] = inCursor;
-                inCursor += sec.packedInputLongs().length * Long.BYTES;
+                inCursor += inLongCount * Long.BYTES;
             } else {
                 inLongsOff[s] = 0;
             }
@@ -1465,12 +1942,19 @@ public final class GpuChunkWirePipeline {
             dup.putInt(sec.engineMode());
             dup.putInt(sec.assumeBoundaryOpaque() ? 1 : 0);
         }
+        final MemorySegment dstSeg = MemorySegment.ofBuffer(inBuf);
         for (int s = 0; s < n; s++) {
-            final long[] longs = sections.get(s).packedInputLongs();
-            if (longs.length > 0) {
-                dup.position(layout.inLongsOff[s]);
-                final LongBuffer lb = dup.asLongBuffer();
-                lb.put(longs);
+            final PalettedWireSectionInput sec = sections.get(s);
+            final MemorySegment offHeapSeg = sec.offHeapFlatSegment();
+            if (offHeapSeg != null) {
+                copyOffHeapFlatToDma(offHeapSeg, sec.offHeapFlatBits(), dstSeg, layout.inLongsOff[s]);
+            } else {
+                final long[] longs = sec.packedInputLongs();
+                if (longs.length > 0) {
+                    dup.position(layout.inLongsOff[s]);
+                    final LongBuffer lb = dup.asLongBuffer();
+                    lb.put(longs);
+                }
             }
         }
         for (int s = 0; s < n; s++) {
@@ -1491,6 +1975,79 @@ public final class GpuChunkWirePipeline {
             dup.put(sec.biomeTrailerBytes());
         }
         inBuf.position(0).limit(layout.inputBytes);
+    }
+
+    private static void copyOffHeapFlatToDma(
+        final MemorySegment srcSeg,
+        final int flatBits,
+        final MemorySegment dstSeg,
+        final long dstByteOff
+    ) {
+        if (flatBits == 4) {
+            MemorySegment.copy(srcSeg, 0L, dstSeg, dstByteOff, 2048L);
+            return;
+        }
+        if (flatBits == 8) {
+            MemorySegment.copy(srcSeg, 0L, dstSeg, dstByteOff, 4096L);
+            return;
+        }
+        if (flatBits == 2) {
+            for (int w = 0; w < 256; w++) {
+                final long spread = CompactSectionWritebackApplier.spread2To4(srcSeg.get(INT_LE, (long) w << 2));
+                dstSeg.set(LONG_LE, dstByteOff + ((long) w << 3), spread);
+            }
+            return;
+        }
+        if (flatBits == 1) {
+            for (int w = 0; w < 256; w++) {
+                final int bits16 = Short.toUnsignedInt(srcSeg.get(SHORT_LE, (long) w << 1));
+                dstSeg.set(LONG_LE, dstByteOff + ((long) w << 3), spread1To4(bits16));
+            }
+            return;
+        }
+        if (flatBits == 3) {
+            for (int w = 0; w < 256; w++) {
+                dstSeg.set(LONG_LE, dstByteOff + ((long) w << 3), readOffHeapFlat3BitRowAs4BitWord(srcSeg, w));
+            }
+            return;
+        }
+        throw new IllegalArgumentException("Unsupported off-heap flatBits: " + flatBits);
+    }
+
+    private static long readOffHeapFlatAs4BitWord(final MemorySegment srcSeg, final int flatBits, final int row) {
+        return switch (flatBits) {
+            case 4 -> srcSeg.get(LONG_LE, (long) row << 3);
+            case 2 -> CompactSectionWritebackApplier.spread2To4(srcSeg.get(INT_LE, (long) row << 2));
+            case 1 -> spread1To4(Short.toUnsignedInt(srcSeg.get(SHORT_LE, (long) row << 1)));
+            case 3 -> readOffHeapFlat3BitRowAs4BitWord(srcSeg, row);
+            default -> throw new IllegalArgumentException("Unsupported off-heap 4-bit source flatBits: " + flatBits);
+        };
+    }
+
+    private static long spread1To4(final int bits16) {
+        long acc = 0L;
+        for (int i = 0; i < 16; i++) {
+            if (((bits16 >>> i) & 1) != 0) {
+                acc |= (1L << (i << 2));
+            }
+        }
+        return acc;
+    }
+
+    private static long readOffHeapFlat3BitRowAs4BitWord(final MemorySegment srcSeg, final int row) {
+        final int rowBitBase = row * 48;
+        long acc = 0L;
+        for (int px = 0; px < 16; px++) {
+            final int bitPos = rowBitBase + px * 3;
+            final int byteIdx = bitPos >>> 3;
+            final int shift = bitPos & 7;
+            int raw = Byte.toUnsignedInt(srcSeg.get(ValueLayout.JAVA_BYTE, byteIdx)) >>> shift;
+            if (shift + 3 > 8 && byteIdx + 1 < 1536) {
+                raw |= Byte.toUnsignedInt(srcSeg.get(ValueLayout.JAVA_BYTE, byteIdx + 1)) << (8 - shift);
+            }
+            acc |= ((long) (raw & 7)) << (px << 2);
+        }
+        return acc;
     }
 
     private static int readHaloBit(final byte[] halo, final int face, final int bitIdx) {
@@ -1666,9 +2223,14 @@ public final class GpuChunkWirePipeline {
                 return;
             }
             this.wavesDispatched.incrementAndGet();
+            final boolean[] preferDirect = new boolean[waveJobs.size()];
+            for (int i = 0; i < waveJobs.size(); i++) {
+                preferDirect[i] = waveJobs.get(i).preferDirectWireBuffer();
+            }
             try {
                 final List<ChunkWireResult> rawResults = executeChunksBatch(
                     waveSections,
+                    preferDirect,
                     this.computeService,
                     this.arbiter,
                     this.circuitBreaker,
@@ -1685,6 +2247,7 @@ public final class GpuChunkWirePipeline {
                     }
                     final ChunkWireResult timed = new ChunkWireResult(
                         raw.chunkWireBytes(),
+                        raw.claimDirectWireBuffer(),
                         raw.sectionPathTypeNibbles(),
                         raw.executedOnGpu(),
                         raw.spillReason(),
@@ -1694,6 +2257,7 @@ public final class GpuChunkWirePipeline {
                     try {
                         job.onComplete().accept(timed);
                     } catch (final Throwable cbErr) {
+                        timed.releaseDirectWireBuffer();
                         LOGGER.warn("[GoldLeaf-GpuWirePipe S-004] Chunk completion callback threw", cbErr);
                         try {
                             job.onError().accept(cbErr);

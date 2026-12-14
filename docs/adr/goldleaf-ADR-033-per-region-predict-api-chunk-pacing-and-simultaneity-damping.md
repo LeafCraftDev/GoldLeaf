@@ -110,6 +110,12 @@ graph LR
   - Under extreme sustained `8`-bot `VD=16` fresh generation with `simulation-distance` matching `view-distance`, steady-state ticking of already-active chunks still establishes a vanilla simulation floor; pacing eliminates arrival spikes and bounds admission bursts, while operator `simulation-distance` tuning controls the steady-state active-chunk floor.
   - Adds `5` fail-closed configuration keys under `threading` in `GoldLeafConfig.Threading`.
 
+## Amendment (2026-12-14) — RegionChunkPacer Ownership of Per-Region Fresh-Gen MSPT Gating (`Patch 0053`)
+
+1. **Single Authoritative Per-Region MSPT Gate (`RegionChunkPacer` + `RegionizedPlayerChunkLoader`):** Moved fresh chunk-generation MSPT gating (`30.0 ms` soft ramp down to `0.02`, `42.0 ms` hard pause `0`, disk loads and visual `sendQueue` unthrottled) strictly onto the region-owned `RegionChunkPacer` (`#computeRegionGenMsptScale`, `#regionGenMsptScale`, `#isGenMsptGatingActive`, `#computeRegionGenBudget`), eliminating duplicate clamping and cross-region global-peak leakage from `AdaptiveChunkGenBackpressure` (`goldleaf-ADR-012` 2026-12-14 Amendment, `F-001`).
+2. **Exact Zero-Leak Hard Pause & Tick-Path Separation:** `RegionizedPlayerChunkLoader#tick()` engages the `genQueue` water-filling path whenever `pacer.isPacingActive() || pacer.isGenMsptGatingActive()`, keeps `tickingQueue` pacing strictly behind `pacer.isPacingActive()` (so `tickingQueue` stays untouched until AIMD breaches `targetMsptMs`), and passes `genBudget.minPerPlayer()` (`0` during `[30, 42)` and `>= 42 ms` pauses) as the fallback in `genAllocations.getOrDefault(loader.idBoxed, genFallbackCap)` so overloaded regions pause cleanly at `0` fresh generations/tick rather than leaking `1`/tick.
+3. **Split/Merge & Verification:** `RegionChunkPacer#copyForSplit()` and `#mergeConservativeFrom()` preserve `regionEwmaMsptMs` across region splits and merges. Verified by `RegionChunkPacerTest#perRegionGenMsptGatingIsolatesHotRegionAndHardPausesWithoutOneChunkLeak` and live `bamboo` `8 GiB` mixed-activity survival benchmarks.
+
 ## References
 
 - `api/predict-api/src/main/java/net/leaf/predict/AimdLimiter.java`

@@ -46,7 +46,10 @@ import net.minecraft.world.level.biome.MobSpawnSettings;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Aquifer;
+import net.minecraft.world.level.levelgen.Beardifier;
 import net.minecraft.world.level.levelgen.FlatLevelSource;
+import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.NoiseSettings;
@@ -55,6 +58,7 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.VerticalAnchor;
 import net.minecraft.world.level.levelgen.WorldGenerationContext;
 import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
+import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.carver.CaveWorldCarver;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
@@ -278,14 +282,14 @@ class DatapackWorldgenParityTest {
             }
             final byte[] drPayload = new byte[drPayloadLen];
             voxels.get(byteOffset + 128, drPayload, 0, drPayloadLen);
-            final io.github.dailystruggle.anvil.LcaModeABlockSection modeASec =
-                io.github.dailystruggle.anvil.LcaModeABlockSection.fromPreEncodedDeltaRoaring(
+            final io.github.dailystruggle.anvil.LcaBlockSection lcaSec =
+                io.github.dailystruggle.anvil.LcaBlockSection.fromPreEncodedDeltaRoaring(
                     drPayload, 0, drPayloadLen, lcaCurveId, lcaBlockMode, octreeMask64, drRuntimeIds
                 );
-            if (modeASec == null) {
+            if (lcaSec == null) {
                 throw new IllegalStateException("Malformed MODE_DELTA_ROARING GPU section payload (section=" + globalSection + ")");
             }
-            final int ord = modeASec.queryVoxelOrdinal(voxelIdx);
+            final int ord = lcaSec.queryVoxelOrdinal(voxelIdx);
             return (ord >= 0 && ord < drPalette.length) ? drPalette[ord] : palette[0];
         }
         if (mode == CompactVanillaSurfaceWritebackBuffer.MODE_PACKED_4BIT) {
@@ -3193,5 +3197,221 @@ class DatapackWorldgenParityTest {
             customSettings, rs, makeWgContext(0, 128, nether.seaLevel()), false, false, false, null, emitter, exactMode, "fail_closed_malformed"
         );
         assertNull(compiledMalformed, "S-004: Malformed LegacyPositionalRandomFactory parityConfigString must fail closed (return null)");
+    }
+
+    @Test
+    void nativeCpuAotDatapackAquiferMatchesVanillaJavaAndFailsClosed(@org.junit.jupiter.api.io.TempDir final java.nio.file.Path tempDir) throws Exception {
+        final var noiseGetter = registries.lookupOrThrow(Registries.NOISE);
+        final var noiseSettingsLookup = registries.lookupOrThrow(Registries.NOISE_SETTINGS);
+        final NoiseGeneratorSettings overworld = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+
+        // Custom datapack settings: Overworld aquifers + custom sea level (56) + DEEPSLATE default block
+        @SuppressWarnings("deprecation") // MC 26.3 NoiseGeneratorSettings record component has no alternate constructor.
+        final boolean owDisableMobGen = overworld.disableMobGeneration();
+        final NoiseGeneratorSettings datapackAquiferSettings = new NoiseGeneratorSettings(
+            overworld.noiseSettings(),
+            Blocks.DEEPSLATE.defaultBlockState(),
+            Blocks.WATER.defaultBlockState(),
+            overworld.noiseRouter(),
+            overworld.materialRule(),
+            overworld.spawnTarget(),
+            56,
+            owDisableMobGen,
+            overworld.aquifers(),
+            false,
+            overworld.debugFunctions()
+        );
+        final long worldSeed = 77777777L;
+        final RandomState rs = RandomState.create(noiseGetter, worldSeed, datapackAquiferSettings);
+        final var cEmitter = new io.github.dailystruggle.bytecode.transpile.CpuSimdCBackendEmitter();
+        final var emitOpts = ConceptBackendEmitter.EmitOptions.gpuFp64();
+        final var optCfg = new io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass.OptimizationConfig(false, true, true, false, true);
+
+        final var terrainLowered = DensityFunctionIrLowerer.lowerSplitForSectionFill(
+            datapackAquiferSettings.noiseRouter().finalDensity(), rs.paper$compileContext(), "gl_cpu_dp_aq_terrain"
+        );
+        assertTrue(terrainLowered.isSupported() && terrainLowered.module() != null);
+        final var terrainArt = cEmitter.emitTerrainU8Module(
+            io.github.dailystruggle.bytecode.transpile.ConceptOptimizerPass.optimize(terrainLowered.module(), optCfg),
+            terrainLowered.coarseSpec(),
+            emitOpts
+        );
+        final var aqProg = GpuCarverAquiferCompiler.compileForCpu(
+            datapackAquiferSettings, rs, cEmitter, emitOpts, "gl_cpu_dp_aq"
+        );
+        assertNotNull(aqProg, "Datapack aquifer settings must compile to portable C11");
+
+        try (NativeCpuAotCompiler aot = new NativeCpuAotCompiler(
+            tempDir.resolve("dp_aq_aot"),
+            new NativeCpuAotCompiler.AotConfig(true, 60, 1024, 4, null)
+        )) {
+            final var terrainLib = aot.compileArtifactAsync(terrainArt).get(60, java.util.concurrent.TimeUnit.SECONDS).orElseThrow();
+            final var aquiferLib = aot.compileSourceAsync(aqProg.c11Source(), aqProg.entrySymbol()).get(60, java.util.concurrent.TimeUnit.SECONDS).orElseThrow();
+
+            final Aquifer.FluidStatus lavaStatus = new Aquifer.FluidStatus(-54, Blocks.LAVA.defaultBlockState());
+            final Aquifer.FluidStatus seaStatus = new Aquifer.FluidStatus(datapackAquiferSettings.seaLevel(), datapackAquiferSettings.defaultFluid());
+            final Aquifer.FluidPicker fluidPicker = (x, y, z) -> y < Math.min(-54, datapackAquiferSettings.seaLevel()) ? lavaStatus : seaStatus;
+
+            long totalVoxels = 0L;
+            long mismatches = 0L;
+            long undergroundCaveAir = 0L;
+            final int[][] chunks = { {0, 0}, {2, -4}, {-6, 7}, {12, -9} };
+
+            try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+                final var vox = arena.allocate(24L * 4096L);
+                final var events = arena.allocate(GpuCarverAquiferCompiler.MAX_CARVER_EVENTS * 4L);
+                final var evCnt = arena.allocate(4L);
+                for (final int[] cc : chunks) {
+                    final int minX = cc[0] << 4;
+                    final int minZ = cc[1] << 4;
+                    final int minY = -64;
+                    assertTrue(terrainLib.tryInvokeTerrainU8Chunk(
+                        minX, minY, minZ, 24, datapackAquiferSettings.seaLevel(), Math.min(-54, datapackAquiferSettings.seaLevel()),
+                        io.github.dailystruggle.bytecode.transpile.CpuSimdCBackendEmitter.TERRAIN_U8_FLAG_USE_AQUIFER, vox
+                    ));
+                    assertTrue(aquiferLib.tryInvokeApplyTerrainAquiferChunk(
+                        vox, minX, minY, minZ, 24, datapackAquiferSettings.seaLevel(), Math.min(-54, datapackAquiferSettings.seaLevel()), 0,
+                        aqProg.aqSeedLo(), aqProg.aqSeedHi(), events, GpuCarverAquiferCompiler.MAX_CARVER_EVENTS, evCnt
+                    ));
+                    final byte[] nativeVoxels = vox.toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+
+                    final var volume = new DensityVolume(16, 384, 16, minX, minY, minZ);
+                    try (var nc = new NoiseChunk(rs, Beardifier.EMPTY, datapackAquiferSettings, fluidPicker, Blender.empty(), volume)) {
+                        final var finalDensity = nc.cachingSamplers().get(datapackAquiferSettings.noiseRouter().finalDensity());
+                        final var aquifer = nc.aquifer();
+                        try (var densityBuf = finalDensity.sampleVolume(volume)) {
+                            for (int lz = 0; lz < 16; lz++) {
+                                final int bz = minZ + lz;
+                                for (int lx = 0; lx < 16; lx++) {
+                                    for (int ry = 383; ry >= 0; ry--) {
+                                        final int by = minY + ry;
+                                        final float d = densityBuf.get(volume.indexUnchecked(lx, ry, lz));
+                                        final BlockState javaState = aquifer.computeSubstance(minX + lx, by, bz, d);
+                                        final int expectedCode;
+                                        if (javaState == null || javaState.equals(datapackAquiferSettings.defaultBlock())) {
+                                            expectedCode = 1;
+                                        } else if (javaState.isAir()) {
+                                            expectedCode = 0;
+                                        } else if (javaState.equals(datapackAquiferSettings.defaultFluid())) {
+                                            expectedCode = 2;
+                                        } else if (javaState.is(Blocks.LAVA)) {
+                                            expectedCode = 3;
+                                        } else {
+                                            expectedCode = 1;
+                                        }
+                                        final int idx = ((ry >> 4) << 12) | ((ry & 15) << 8) | (lz << 4) | lx;
+                                        final int actualCode = nativeVoxels[idx] & 0xFF;
+                                        assertTrue(actualCode < 128, "AOT aquifer pass must resolve all quantized density sentinels");
+                                        totalVoxels++;
+                                        if (actualCode != expectedCode) {
+                                            mismatches++;
+                                        }
+                                        if (by < 40 && by > -54 && actualCode == 0) {
+                                            undergroundCaveAir++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            final double matchPct = 100.0 * (1.0 - (double) mismatches / (double) totalVoxels);
+            assertTrue(undergroundCaveAir > 200, "AOT C11 aquifers must preserve cave air pockets (got " + undergroundCaveAir + ")");
+            assertTrue(matchPct >= 99.95,
+                "Native CPU AOT datapack aquifer parity vs Mojang Java must be >= 99.95% (got "
+                    + String.format(Locale.ROOT, "%.4f%%", matchPct) + ", mismatches=" + mismatches + "/" + totalVoxels + ")");
+        }
+
+        // Fail-closed check: Legacy RNG aquifer positional factory must return null (S-004)
+        final NoiseGeneratorSettings legacyAqSettings = new NoiseGeneratorSettings(
+            overworld.noiseSettings(),
+            overworld.defaultBlock(),
+            overworld.defaultFluid(),
+            overworld.noiseRouter(),
+            overworld.materialRule(),
+            overworld.spawnTarget(),
+            overworld.seaLevel(),
+            owDisableMobGen,
+            overworld.aquifers(),
+            true,
+            overworld.debugFunctions()
+        );
+        final RandomState legacyRs = RandomState.create(noiseGetter, worldSeed, legacyAqSettings);
+        assertNull(
+            GpuCarverAquiferCompiler.compileForCpu(legacyAqSettings, legacyRs, cEmitter, emitOpts, "gl_cpu_dp_aq_legacy"),
+            "S-004: Legacy RNG aquifer factory must fail closed to Java CPU"
+        );
+    }
+
+    @Test
+    void vulkanAndOpenCl2BitFailClosedOnAquifersAndIsolateCacheKeys() {
+        final var noiseSettingsLookup = registries.lookupOrThrow(Registries.NOISE_SETTINGS);
+        final NoiseGeneratorSettings overworld = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.OVERWORLD).value();
+        final NoiseGeneratorSettings nether = noiseSettingsLookup.getOrThrow(NoiseGeneratorSettings.NETHER).value();
+        assertTrue(overworld.aquifers().isPresent());
+        assertTrue(nether.aquifers().isEmpty());
+
+        final DensityVolume owVol = new DensityVolume(16, 384, 16, 0, -64, 0);
+        final DensityVolume neVol = new DensityVolume(16, 128, 16, 0, 0, 0);
+        final net.minecraft.server.level.ServerLevel mockLevel = org.mockito.Mockito.mock(net.minecraft.server.level.ServerLevel.class);
+        final net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator mockGen =
+            org.mockito.Mockito.mock(net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator.class);
+        final RandomState mockRs = org.mockito.Mockito.mock(RandomState.class);
+        final net.minecraft.world.level.chunk.ChunkAccess mockChunk = org.mockito.Mockito.mock(net.minecraft.world.level.chunk.ChunkAccess.class);
+        final TerrainGenerationAccelerator.TerrainTask owTask = new TerrainGenerationAccelerator.TerrainTask(
+            mockLevel, mockGen, owVol, overworld.noiseRouter(), overworld, mockRs, Beardifier.EMPTY, Blender.empty(), mockChunk
+        );
+        final TerrainGenerationAccelerator.TerrainTask neTask = new TerrainGenerationAccelerator.TerrainTask(
+            mockLevel, mockGen, neVol, nether.noiseRouter(), nether, mockRs, Beardifier.EMPTY, Blender.empty(), mockChunk
+        );
+
+        // Non-aquifer 2-bit / 4-bit GPU paths must fail closed when aquifers are enabled (S-004)
+        assertFalse(IrVulkanTerrainAccelerator.isEligibleForVulkanSectionFill(owTask),
+            "Vulkan 2-bit section fill must fail closed when aquifers are present");
+        assertTrue(IrVulkanTerrainAccelerator.isEligibleForVulkanSectionFill(neTask),
+            "Vulkan 2-bit section fill remains eligible when aquifers are absent");
+        assertFalse(IrOpenClTerrainAccelerator.isEligibleForGpuSectionFill(owTask),
+            "OpenCL 2-bit/4-bit fallback must fail closed when aquifers are present");
+        assertTrue(IrOpenClTerrainAccelerator.isEligibleForGpuSectionFill(neTask),
+            "OpenCL 2-bit/4-bit fallback remains eligible when aquifers are absent");
+
+        // Cache keys must isolate distinct NoiseGeneratorSettings instances and flatBedrock configs (goldleaf-ADR-024)
+        @SuppressWarnings("deprecation")
+        final NoiseGeneratorSettings overworldCopy = new NoiseGeneratorSettings(
+            overworld.noiseSettings(),
+            overworld.defaultBlock(),
+            overworld.defaultFluid(),
+            overworld.noiseRouter(),
+            overworld.materialRule(),
+            overworld.spawnTarget(),
+            overworld.seaLevel(),
+            overworld.disableMobGeneration(),
+            overworld.aquifers(),
+            overworld.useLegacyRandomSource(),
+            overworld.debugFunctions()
+        );
+        final var mode = TerrainGenerationAccelerator.ParityMode.VANILLA_EXACT;
+        assertFalse(
+            NativeCpuTerrainAccelerator.terrainSurfaceCacheKey("minecraft:overworld", 42L, overworld, false, mode)
+                .equals(NativeCpuTerrainAccelerator.terrainSurfaceCacheKey("minecraft:overworld", 42L, overworld, true, mode)),
+            "NativeCpuTerrainAccelerator cache key must distinguish flatBedrock"
+        );
+        assertFalse(
+            NativeCpuTerrainAccelerator.terrainSurfaceCacheKey("minecraft:overworld", 42L, overworld, false, mode)
+                .equals(NativeCpuTerrainAccelerator.terrainSurfaceCacheKey("minecraft:overworld", 42L, overworldCopy, false, mode)),
+            "NativeCpuTerrainAccelerator cache key must distinguish distinct NoiseGeneratorSettings instances"
+        );
+        assertFalse(
+            IrVulkanTerrainAccelerator.routerKernelCacheKey("minecraft:the_nether", 42L, nether, mode, false)
+                .equals(IrVulkanTerrainAccelerator.routerKernelCacheKey("minecraft:the_nether", 42L, overworldCopy, mode, false)),
+            "IrVulkanTerrainAccelerator cache key must distinguish NoiseGeneratorSettings"
+        );
+        assertFalse(
+            IrOpenClTerrainAccelerator.vanillaSurfaceCacheKey("minecraft:overworld", 42L, overworld, false, mode)
+                .equals(IrOpenClTerrainAccelerator.vanillaSurfaceCacheKey("minecraft:overworld", 42L, overworld, true, mode)),
+            "IrOpenClTerrainAccelerator cache key must distinguish flatBedrock"
+        );
     }
 }

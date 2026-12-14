@@ -120,6 +120,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
         private volatile MethodHandle terrainU8Handle;
         private volatile MethodHandle terrainU8BeardHandle;
         private volatile MethodHandle applyVanillaSurfaceHandle;
+        private volatile MethodHandle applyTerrainAquiferHandle;
 
         private LoadedAotLibrary(
             final String cacheKey,
@@ -492,6 +493,63 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
                 return rc == 0;
             } catch (final Throwable t) {
                 LOGGER.warn("[GoldLeaf-AOT S-004] Vanilla surface C11 downcall failed: {}", t.getMessage());
+                return false;
+            } finally {
+                this.lifecycleLock.readLock().unlock();
+            }
+        }
+
+        /**
+         * Invokes {@code gl_cpu_apply_terrain_aquifer_chunk(...)} via cached non-critical FFM.
+         */
+        public boolean tryInvokeApplyTerrainAquiferChunk(
+            final MemorySegment outVoxels,
+            final int originBx,
+            final int originBy,
+            final int originBz,
+            final int sectionCount,
+            final int seaLevel,
+            final int deepFluidY,
+            final int defaultFluidIsAir,
+            final long aqSeedLo,
+            final long aqSeedHi,
+            final MemorySegment outFluidEvents,
+            final int maxFluidEvents,
+            final MemorySegment outFluidEventCount
+        ) {
+            if (outVoxels == null || outFluidEvents == null || outFluidEventCount == null || sectionCount <= 0 || maxFluidEvents < 0) {
+                return false;
+            }
+            this.lifecycleLock.readLock().lock();
+            try {
+                if (this.retired || this.arenaClosed) {
+                    return false;
+                }
+                MethodHandle mh = this.applyTerrainAquiferHandle;
+                if (mh == null) {
+                    mh = this.linker.downcallHandle(
+                        this.lookup.findOrThrow(GpuCarverAquiferCompiler.CPU_TERRAIN_AQUIFER_KERNEL_NAME),
+                        FunctionDescriptor.of(
+                            ValueLayout.JAVA_INT,
+                            ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS
+                        )
+                    );
+                    this.applyTerrainAquiferHandle = mh;
+                }
+                final int rc = (int) mh.invokeExact(
+                    outVoxels,
+                    originBx, originBy, originBz,
+                    sectionCount, seaLevel, deepFluidY, defaultFluidIsAir,
+                    aqSeedLo, aqSeedHi,
+                    outFluidEvents, maxFluidEvents, outFluidEventCount
+                );
+                return rc == 0;
+            } catch (final Throwable t) {
+                LOGGER.warn("[GoldLeaf-AOT S-004] Terrain aquifer C11 downcall failed: {}", t.getMessage());
                 return false;
             } finally {
                 this.lifecycleLock.readLock().unlock();

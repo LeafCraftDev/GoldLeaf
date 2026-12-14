@@ -13,7 +13,10 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.epoll.Epoll;
+import io.netty.channel.epoll.EpollSocketChannel;
 import io.netty.channel.local.LocalAddress;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
@@ -29,6 +32,7 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.server.network.EventLoopGroupHolder;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
@@ -222,6 +226,52 @@ class ConnectionIoUringDisconnectTest {
                 serverChannel.close().awaitUninterruptibly(2, TimeUnit.SECONDS);
             }
             group.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void eventLoopGroupHolderDefaultsToEpollOnLinuxAndHonorsOptInIoUringFlag() {
+        Assumptions.assumeTrue(Epoll.isAvailable(), "Native Netty epoll transport not available");
+        final String prevEnable = System.getProperty("Paper.enableIoUring");
+        final String prevDisable = System.getProperty("Paper.disableIoUring");
+        try {
+            System.clearProperty("Paper.enableIoUring");
+            System.clearProperty("Paper.disableIoUring");
+            assertEquals(
+                EpollSocketChannel.class,
+                EventLoopGroupHolder.remote(null, true).channelCls(),
+                "Linux default transport must be epoll"
+            );
+
+            if (IoUring.isAvailable()) {
+                System.setProperty("Paper.enableIoUring", "true");
+                assertEquals(
+                    IoUringSocketChannel.class,
+                    EventLoopGroupHolder.remote(null, true).channelCls(),
+                    "Paper.enableIoUring=true must opt into io_uring when available"
+                );
+
+                System.setProperty("Paper.disableIoUring", "true");
+                assertEquals(
+                    EpollSocketChannel.class,
+                    EventLoopGroupHolder.remote(null, true).channelCls(),
+                    "Paper.disableIoUring=true must override Paper.enableIoUring=true"
+                );
+
+                final IoHandlerFactory factory = EventLoopGroupHolder.createIoUringIoHandlerFactory();
+                assertNotNull(factory, "Tuned io_uring factory must be created cleanly");
+            }
+        } finally {
+            if (prevEnable == null) {
+                System.clearProperty("Paper.enableIoUring");
+            } else {
+                System.setProperty("Paper.enableIoUring", prevEnable);
+            }
+            if (prevDisable == null) {
+                System.clearProperty("Paper.disableIoUring");
+            } else {
+                System.setProperty("Paper.disableIoUring", prevDisable);
+            }
         }
     }
 }

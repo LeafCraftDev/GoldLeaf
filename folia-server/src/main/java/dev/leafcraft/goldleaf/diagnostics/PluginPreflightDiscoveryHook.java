@@ -269,6 +269,10 @@ public final class PluginPreflightDiscoveryHook {
     }
 
     public static String toJson(final PreflightReport report) {
+        return toJson(report, false);
+    }
+
+    public static String toJson(final PreflightReport report, final boolean includeClusterCompatibility) {
         Objects.requireNonNull(report, "report");
         final StringBuilder sb = new StringBuilder();
         sb.append("{\n");
@@ -284,9 +288,30 @@ public final class PluginPreflightDiscoveryHook {
             if (archiveIdx++ > 0) {
                 sb.append(",\n");
             }
-            final Path fileName = entry.getKey().getFileName();
-            sb.append("    {\"archive\": \"").append(jsonEscape(fileName != null ? fileName.toString() : entry.getKey().toString()))
-                .append("\", \"verdict\": \"").append(entry.getValue().name()).append("\"}");
+            final Path archivePath = entry.getKey();
+            final Path fileName = archivePath.getFileName();
+            final io.github.dailystruggle.bytecode.CompatStaticAnalysisReport compat =
+                Files.isRegularFile(archivePath) ? BytecodeFoliaPreflightProvider.classifyArchive(archivePath) : null;
+            sb.append("    {\"archive\": \"").append(jsonEscape(fileName != null ? fileName.toString() : archivePath.toString()))
+                .append("\", \"verdict\": \"").append(entry.getValue().name()).append("\"");
+            if (compat != null) {
+                sb.append(", \"compatTier\": \"").append(compat.compatTier().name()).append("\"");
+                sb.append(", \"deviationCodes\": [");
+                int dIdx = 0;
+                for (final io.github.dailystruggle.bytecode.CompatStaticAnalysisReport.DeviationCode code
+                    : compat.deviationCodes()) {
+                    if (dIdx++ > 0) {
+                        sb.append(", ");
+                    }
+                    sb.append("\"").append(code.name()).append("\"");
+                }
+                sb.append("]");
+                if (includeClusterCompatibility) {
+                    sb.append(", \"clusterCompatibility\": \"")
+                        .append(compat.clusterCompatibility().name()).append("\"");
+                }
+            }
+            sb.append("}");
         }
         sb.append("\n  ],\n");
         sb.append("  \"findings\": [\n");
@@ -306,6 +331,10 @@ public final class PluginPreflightDiscoveryHook {
     }
 
     public static String toMarkdown(final PreflightReport report) {
+        return toMarkdown(report, false);
+    }
+
+    public static String toMarkdown(final PreflightReport report, final boolean includeClusterCompatibility) {
         Objects.requireNonNull(report, "report");
         final StringBuilder sb = new StringBuilder();
         sb.append("# GoldLeaf Plugin Safety Preflight Report\n\n");
@@ -313,11 +342,24 @@ public final class PluginPreflightDiscoveryHook {
         sb.append("- SAFE: ").append(report.safeCount())
             .append(" | WARN: ").append(report.warnCount())
             .append(" | HAZARD: ").append(report.hazardCount()).append("\n\n");
-        sb.append("| Archive | Verdict |\n|---|---|\n");
+        if (includeClusterCompatibility) {
+            sb.append("| Archive | Verdict | Compat Tier | Cluster Compatibility |\n|---|---|---|---|\n");
+        } else {
+            sb.append("| Archive | Verdict | Compat Tier |\n|---|---|---|\n");
+        }
         for (final Map.Entry<Path, ArchiveVerdict> entry : report.verdictsByArchive().entrySet()) {
-            final Path fileName = entry.getKey().getFileName();
-            sb.append("| `").append(fileName != null ? fileName : entry.getKey())
-                .append("` | **").append(entry.getValue().name()).append("** |\n");
+            final Path archivePath = entry.getKey();
+            final Path fileName = archivePath.getFileName();
+            final io.github.dailystruggle.bytecode.CompatStaticAnalysisReport compat =
+                Files.isRegularFile(archivePath) ? BytecodeFoliaPreflightProvider.classifyArchive(archivePath) : null;
+            final String tierStr = compat != null ? compat.compatTier().name() : "UNKNOWN";
+            sb.append("| `").append(fileName != null ? fileName : archivePath)
+                .append("` | **").append(entry.getValue().name()).append("** | `").append(tierStr).append('`');
+            if (includeClusterCompatibility) {
+                final String clusterStr = compat != null ? compat.clusterCompatibility().name() : "UNKNOWN";
+                sb.append(" | `").append(clusterStr).append('`');
+            }
+            sb.append(" |\n");
         }
         if (!report.findings().isEmpty()) {
             sb.append("\n## Findings\n\n");
