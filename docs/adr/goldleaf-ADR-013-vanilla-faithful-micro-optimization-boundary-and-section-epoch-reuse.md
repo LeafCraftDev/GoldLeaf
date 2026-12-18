@@ -34,7 +34,7 @@ Every micro-optimization patch accepted into `folia-server` shall satisfy **all 
 
 ### 2. Targeted High-Value Micro-Optimizations in Scope
 
-1. **Unified `LevelChunkSection#sectionEpoch` Primitives:**
+1. **Unified `LevelChunkSection#paper$sectionEpoch` Primitives:**
    - Maintain a single monotonic `int sectionEpoch` incremented on `LevelChunkSection#setBlockState` (shared by `goldleaf-ADR-005` `.lca` persistence, `goldleaf-ADR-008` pathfinding caches, and `goldleaf-ADR-009` off-tick chunk/Anti-Xray snapshot validation).
 2. **Exact-Order Hopper & Container Notification Caching (`HopperBlockEntity`):**
    - Extend Paper's existing `getFullState` check (`HopperBlockEntity.java:155-208`) with an exact-invalidation container mutation epoch (`containerChangeCount`) and cached neighbor `BlockState` / `Container` lookup invalidated immediately on `setChanged()`, block updates, or neighbor chunk unload—eliminating redundant slot scans on idle storage arrays without ever altering vanilla transfer order, comparator updates, or `hopperTransfer` timing.

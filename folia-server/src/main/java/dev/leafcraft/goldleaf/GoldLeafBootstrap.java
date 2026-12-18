@@ -95,11 +95,13 @@ public final class GoldLeafBootstrap {
      * Deterministically shuts down bounded Layer 2 worker pools during server teardown ({@code S-002}).
      */
     public static void shutdown() {
+        dev.leafcraft.goldleaf.lod.GoldLeafLodService.global().shutdown();
         dev.leafcraft.goldleaf.network.DirectLcaVisualStreamer.global().shutdown();
         dev.leafcraft.goldleaf.compute.ParallelMobEngineCoordinator.global().shutdown();
         dev.leafcraft.goldleaf.compute.ParallelBrainSensorCoordinator.global().shutdown();
         dev.leafcraft.goldleaf.compute.ParallelPathfindingCoordinator.global().shutdown();
         dev.leafcraft.goldleaf.compute.NativeComputeRing.shutdownAll();
+        dev.leafcraft.goldleaf.compute.K4PathTraceRecorder.shutdown();
         dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer.drainAllOnShutdown();
         dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
     }

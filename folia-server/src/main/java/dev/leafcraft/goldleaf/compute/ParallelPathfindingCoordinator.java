@@ -340,116 +340,124 @@ public final class ParallelPathfindingCoordinator {
         final int maxSecY = level.getMaxSectionY();
         final int maxNodeBudget = this.maxNodes;
 
-        // Serial TickThread snapshot (F-001): collect delayed recomputations & active target pursuits
-        worldData.forEachTickingEntity(entity -> {
-            if (!(entity instanceof Mob mob)
-                || !mob.isAlive()
-                || mob.isRemoved()
-                || mob.isNoAi()
-                || !mob.onGround()
-                || mob.isInLiquid()
-                || mob.isPassenger()
-                || mob.paper$isParallelC11Ticked()) {
-                return;
-            }
-            if (tickRateManager.isEntityFrozen(mob)) {
-                return;
-            }
-            if (mob.getBbWidth() > 0.99F || mob.getBbHeight() > 2.0F) {
-                return;
-            }
-            if (!(mob.getNavigation() instanceof GroundPathNavigation nav)) {
-                return;
-            }
-            if (nav.goldleaf$avoidsSun() || nav.goldleaf$hasSpecialWalkFlags()) {
-                return;
-            }
-
-            final BlockPos resolvedTarget;
-            final int reach;
-            if (nav.goldleaf$hasDelayedRecomputation() && nav.goldleaf$getTargetPos() != null) {
-                final BlockPos delayed = nav.goldleaf$getTargetPos();
-                reach = nav.goldleaf$getReachRange();
-                resolvedTarget = nav.goldleaf$resolveSurfaceTargetPos(delayed, reach);
-            } else {
-                final LivingEntity combatTarget = mob.getTarget();
-                if (combatTarget == null || !combatTarget.isAlive() || combatTarget.isRemoved()) {
-                    return;
+        // Serial TickThread snapshot (F-001): scan loaded LivingEntities directly so dupe piles
+        // of items/orbs/vehicles are skipped without iterating every ticking entity.
+        final int loadedLivingCount = worldData.goldleaf$getLoadedLivingEntityCount();
+        final LivingEntity[] loadedLivingRaw =
+            loadedLivingCount > 0 ? worldData.goldleaf$getLoadedLivingEntitiesRaw() : null;
+        if (loadedLivingRaw != null) {
+            for (int li = 0; li < loadedLivingCount; li++) {
+                final LivingEntity entity = loadedLivingRaw[li];
+                if (!(entity instanceof Mob mob)
+                    || mob.goldleaf$dormant
+                    || !mob.isAlive()
+                    || mob.isRemoved()
+                    || mob.isNoAi()
+                    || !mob.onGround()
+                    || mob.isInLiquid()
+                    || mob.isPassenger()
+                    || mob.paper$isParallelC11Ticked()) {
+                    continue;
                 }
-                final BlockPos rawGoal = combatTarget.blockPosition();
-                final BlockPos curTarget = nav.goldleaf$getTargetPos();
-                if (!nav.isDone() && curTarget != null && curTarget.equals(rawGoal)) {
-                    return;
+                if (tickRateManager.isEntityFrozen(mob)) {
+                    continue;
                 }
-                final double followRange = Math.min(48.0D, mob.getAttributeValue(Attributes.FOLLOW_RANGE));
-                final double dx = combatTarget.getX() - mob.getX();
-                final double dz = combatTarget.getZ() - mob.getZ();
-                if (dx * dx + dz * dz > followRange * followRange) {
-                    return;
+                if (mob.getBbWidth() > 0.99F || mob.getBbHeight() > 2.0F) {
+                    continue;
                 }
-                reach = 1;
-                resolvedTarget = nav.goldleaf$resolveSurfaceTargetPos(rawGoal, reach);
-            }
-            if (resolvedTarget == null) {
-                return;
-            }
-            final BlockPos fromPos = mob.blockPosition();
-            if (fromPos.equals(resolvedTarget)) {
-                return;
-            }
+                if (!(mob.getNavigation() instanceof GroundPathNavigation nav)) {
+                    continue;
+                }
+                if (nav.goldleaf$avoidsSun() || nav.goldleaf$hasSpecialWalkFlags()) {
+                    continue;
+                }
 
-            final int sSecX = SectionPos.blockToSectionCoord(fromPos.getX());
-            final int sSecY = SectionPos.blockToSectionCoord(fromPos.getY());
-            final int sSecZ = SectionPos.blockToSectionCoord(fromPos.getZ());
-            final int gSecX = SectionPos.blockToSectionCoord(resolvedTarget.getX());
-            final int gSecY = SectionPos.blockToSectionCoord(resolvedTarget.getY());
-            final int gSecZ = SectionPos.blockToSectionCoord(resolvedTarget.getZ());
-            if (Math.abs(gSecX - sSecX) > MAX_SECTION_SPAN
-                || Math.abs(gSecZ - sSecZ) > MAX_SECTION_SPAN
-                || Math.abs(gSecY - sSecY) > 2) {
-                return;
-            }
+                final BlockPos resolvedTarget;
+                final int reach;
+                if (nav.goldleaf$hasDelayedRecomputation() && nav.goldleaf$getTargetPos() != null) {
+                    final BlockPos delayed = nav.goldleaf$getTargetPos();
+                    reach = nav.goldleaf$getReachRange();
+                    resolvedTarget = nav.goldleaf$resolveSurfaceTargetPos(delayed, reach);
+                } else {
+                    final LivingEntity combatTarget = mob.getTarget();
+                    if (combatTarget == null || !combatTarget.isAlive() || combatTarget.isRemoved()) {
+                        continue;
+                    }
+                    final BlockPos rawGoal = combatTarget.blockPosition();
+                    final BlockPos curTarget = nav.goldleaf$getTargetPos();
+                    if (!nav.isDone() && curTarget != null && curTarget.equals(rawGoal)) {
+                        continue;
+                    }
+                    final double followRange = Math.min(48.0D, mob.getAttributeValue(Attributes.FOLLOW_RANGE));
+                    final double dx = combatTarget.getX() - mob.getX();
+                    final double dz = combatTarget.getZ() - mob.getZ();
+                    if (dx * dx + dz * dz > followRange * followRange) {
+                        continue;
+                    }
+                    reach = 1;
+                    resolvedTarget = nav.goldleaf$resolveSurfaceTargetPos(rawGoal, reach);
+                }
+                if (resolvedTarget == null) {
+                    continue;
+                }
+                final BlockPos fromPos = mob.blockPosition();
+                if (fromPos.equals(resolvedTarget)) {
+                    continue;
+                }
 
-            final int reqIdx = ts.reqNavs.size();
-            ts.ensureReqCapacity(reqIdx + 1);
-            ts.reqNavs.add(nav);
-            ts.reqFromLongs.add(fromPos.asLong());
-            ts.reqTargetLongs.add(resolvedTarget.asLong());
-            ts.reqGoalPositions.add(resolvedTarget);
-            ts.reqReaches[reqIdx] = reach;
+                final int sSecX = SectionPos.blockToSectionCoord(fromPos.getX());
+                final int sSecY = SectionPos.blockToSectionCoord(fromPos.getY());
+                final int sSecZ = SectionPos.blockToSectionCoord(fromPos.getZ());
+                final int gSecX = SectionPos.blockToSectionCoord(resolvedTarget.getX());
+                final int gSecY = SectionPos.blockToSectionCoord(resolvedTarget.getY());
+                final int gSecZ = SectionPos.blockToSectionCoord(resolvedTarget.getZ());
+                if (Math.abs(gSecX - sSecX) > MAX_SECTION_SPAN
+                    || Math.abs(gSecZ - sSecZ) > MAX_SECTION_SPAN
+                    || Math.abs(gSecY - sSecY) > 2) {
+                    continue;
+                }
 
-            final MemorySegment reqSeg = ts.reqsBlock.segment();
-            final long base = (long) reqIdx * GoldLeafNativeBridge.GL_SPARSE_PATH_REQ_BYTES;
-            reqSeg.set(INT_LE, base, fromPos.getX());
-            reqSeg.set(INT_LE, base + 4L, fromPos.getY());
-            reqSeg.set(INT_LE, base + 8L, fromPos.getZ());
-            reqSeg.set(INT_LE, base + 12L, resolvedTarget.getX());
-            reqSeg.set(INT_LE, base + 16L, resolvedTarget.getY());
-            reqSeg.set(INT_LE, base + 20L, resolvedTarget.getZ());
-            reqSeg.set(FLOAT_LE, base + 24L, mob.getBbWidth());
-            reqSeg.set(FLOAT_LE, base + 28L, mob.getBbHeight());
-            reqSeg.set(INT_LE, base + 32L, mob.getMaxFallDistance());
-            reqSeg.set(INT_LE, base + 36L, maxNodeBudget);
-            reqSeg.set(INT_LE, base + 40L, reach);
-            reqSeg.set(INT_LE, base + 44L, STRIDE_NODES);
+                final int reqIdx = ts.reqNavs.size();
+                ts.ensureReqCapacity(reqIdx + 1);
+                ts.reqNavs.add(nav);
+                ts.reqFromLongs.add(fromPos.asLong());
+                ts.reqTargetLongs.add(resolvedTarget.asLong());
+                ts.reqGoalPositions.add(resolvedTarget);
+                ts.reqReaches[reqIdx] = reach;
 
-            final int x0 = Math.min(sSecX, gSecX) - 1;
-            final int x1 = Math.max(sSecX, gSecX) + 1;
-            final int y0 = Math.max(minSecY, Math.min(sSecY, gSecY) - 1);
-            final int y1 = Math.min(maxSecY, Math.max(sSecY, gSecY) + 1);
-            final int z0 = Math.min(sSecZ, gSecZ) - 1;
-            final int z1 = Math.max(sSecZ, gSecZ) + 1;
-            for (int sy = y0; sy <= y1; sy++) {
-                for (int sz = z0; sz <= z1; sz++) {
-                    for (int sx = x0; sx <= x1; sx++) {
-                        final long packed = GoldLeafNativeBridge.packSparseSectionKey(sx, sy, sz);
-                        if (ts.seenSectionKeys.add(packed)) {
-                            ts.sectionCoords.add(SectionPos.asLong(sx, sy, sz));
+                final MemorySegment reqSeg = ts.reqsBlock.segment();
+                final long base = (long) reqIdx * GoldLeafNativeBridge.GL_SPARSE_PATH_REQ_BYTES;
+                reqSeg.set(INT_LE, base, fromPos.getX());
+                reqSeg.set(INT_LE, base + 4L, fromPos.getY());
+                reqSeg.set(INT_LE, base + 8L, fromPos.getZ());
+                reqSeg.set(INT_LE, base + 12L, resolvedTarget.getX());
+                reqSeg.set(INT_LE, base + 16L, resolvedTarget.getY());
+                reqSeg.set(INT_LE, base + 20L, resolvedTarget.getZ());
+                reqSeg.set(FLOAT_LE, base + 24L, mob.getBbWidth());
+                reqSeg.set(FLOAT_LE, base + 28L, mob.getBbHeight());
+                reqSeg.set(INT_LE, base + 32L, mob.getMaxFallDistance());
+                reqSeg.set(INT_LE, base + 36L, maxNodeBudget);
+                reqSeg.set(INT_LE, base + 40L, reach);
+                reqSeg.set(INT_LE, base + 44L, STRIDE_NODES);
+
+                final int x0 = Math.min(sSecX, gSecX) - 1;
+                final int x1 = Math.max(sSecX, gSecX) + 1;
+                final int y0 = Math.max(minSecY, Math.min(sSecY, gSecY) - 1);
+                final int y1 = Math.min(maxSecY, Math.max(sSecY, gSecY) + 1);
+                final int z0 = Math.min(sSecZ, gSecZ) - 1;
+                final int z1 = Math.max(sSecZ, gSecZ) + 1;
+                for (int sy = y0; sy <= y1; sy++) {
+                    for (int sz = z0; sz <= z1; sz++) {
+                        for (int sx = x0; sx <= x1; sx++) {
+                            final long packed = GoldLeafNativeBridge.packSparseSectionKey(sx, sy, sz);
+                            if (ts.seenSectionKeys.add(packed)) {
+                                ts.sectionCoords.add(SectionPos.asLong(sx, sy, sz));
+                            }
                         }
                     }
                 }
             }
-        });
+        }
 
         final int nReqs = ts.reqNavs.size();
         if (nReqs < this.minMobs) {

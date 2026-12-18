@@ -167,14 +167,17 @@ public final class TechnicalProtocolRegistry {
             return DispatchStatus.REJECTED_OVERSIZED;
         }
 
+        final int effectiveRateCap = handler.maxPacketsPerSecond() > 0
+            ? handler.maxPacketsPerSecond()
+            : cfg.maxPacketsPerSecond;
         final TokenBucket bucket = this.rateLimiters.computeIfAbsent(playerId, ignored -> new TokenBucket());
-        if (!bucket.tryAcquire(currentSecond, cfg.maxPacketsPerSecond)) {
+        if (!bucket.tryAcquire(currentSecond, effectiveRateCap)) {
             this.rejectedCount.incrementAndGet();
             LOGGER.warn(
                 "Rate-limited protocol payload on channel '{}' from player {} (cap {}/s)",
                 channelId,
                 playerId,
-                cfg.maxPacketsPerSecond
+                effectiveRateCap
             );
             return DispatchStatus.REJECTED_RATE_LIMITED;
         }

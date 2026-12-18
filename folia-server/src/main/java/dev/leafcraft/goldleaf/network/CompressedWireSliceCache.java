@@ -8,12 +8,14 @@ import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.util.ReferenceCountUtil;
 import java.io.ByteArrayOutputStream;
 import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -60,6 +62,9 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         final @Nullable ByteBuf compressedZlib;
         final long accountedBytes;
         final AtomicBoolean released = new AtomicBoolean(false);
+        @Nullable CacheEntry fifoPrev;
+        @Nullable CacheEntry fifoNext;
+        boolean inFifo;
 
         CacheEntry(
             final SliceKey key,
@@ -129,7 +134,10 @@ public final class CompressedWireSliceCache implements AutoCloseable {
 
     private final ConcurrentHashMap<SliceKey, CacheEntry> entries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<CoordKey, SliceKey> latestByCoord = new ConcurrentHashMap<>();
-    private final ConcurrentLinkedDeque<SliceKey> evictionOrder = new ConcurrentLinkedDeque<>();
+    private final ReentrantLock evictionLock = new ReentrantLock();
+    private @Nullable CacheEntry fifoHead;
+    private @Nullable CacheEntry fifoTail;
+    private int fifoSize;
 
     private final AtomicLong liveBytes = new AtomicLong();
     private final AtomicLong hits = new AtomicLong();
@@ -286,27 +294,7 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         }
 
         final CacheEntry candidate = new CacheEntry(key, encodedSections, null, compressedBuf);
-        final CacheEntry existing = this.entries.putIfAbsent(key, candidate);
-        if (existing != null) {
-            this.releaseEntry(candidate, false);
-            return;
-        }
-
-        this.liveBytes.addAndGet(candidate.accountedBytes);
-        this.evictionOrder.addLast(key);
-
-        // Supersede any stale epoch entry for the same (worldId, chunkX, chunkZ) coordinate.
-        final CoordKey coord = key.coord();
-        final SliceKey prevKey = this.latestByCoord.put(coord, key);
-        if (prevKey != null && !prevKey.equals(key)) {
-            final CacheEntry stale = this.entries.remove(prevKey);
-            if (stale != null) {
-                this.releaseEntry(stale, true);
-                this.invalidations.incrementAndGet();
-            }
-        }
-
-        this.enforceBounds();
+        this.installCandidate(key, candidate);
     }
 
     /**
@@ -350,26 +338,7 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         }
 
         final CacheEntry candidate = new CacheEntry(key, null, ownedRaw, compressedBuf);
-        final CacheEntry existing = this.entries.putIfAbsent(key, candidate);
-        if (existing != null) {
-            this.releaseEntry(candidate, false);
-            return;
-        }
-
-        this.liveBytes.addAndGet(candidate.accountedBytes);
-        this.evictionOrder.addLast(key);
-
-        final CoordKey coord = key.coord();
-        final SliceKey prevKey = this.latestByCoord.put(coord, key);
-        if (prevKey != null && !prevKey.equals(key)) {
-            final CacheEntry stale = this.entries.remove(prevKey);
-            if (stale != null) {
-                this.releaseEntry(stale, true);
-                this.invalidations.incrementAndGet();
-            }
-        }
-
-        this.enforceBounds();
+        this.installCandidate(key, candidate);
     }
 
     /**
@@ -378,11 +347,21 @@ public final class CompressedWireSliceCache implements AutoCloseable {
      */
     public boolean invalidate(final SliceKey key) {
         Objects.requireNonNull(key, "key");
-        final CacheEntry removed = this.entries.remove(key);
-        this.latestByCoord.remove(key.coord(), key);
+        final CacheEntry removed;
+        this.evictionLock.lock();
+        try {
+            removed = this.entries.remove(key);
+            this.latestByCoord.remove(key.coord(), key);
+            if (removed != null) {
+                this.unlinkFifoLocked(removed);
+                this.liveBytes.addAndGet(-removed.accountedBytes);
+                this.invalidations.incrementAndGet();
+            }
+        } finally {
+            this.evictionLock.unlock();
+        }
         if (removed != null) {
-            this.releaseEntry(removed, true);
-            this.invalidations.incrementAndGet();
+            this.releaseEntry(removed, false);
             return true;
         }
         return false;
@@ -394,14 +373,24 @@ public final class CompressedWireSliceCache implements AutoCloseable {
     public boolean invalidateCoord(final String worldId, final int chunkX, final int chunkZ) {
         Objects.requireNonNull(worldId, "worldId");
         final CoordKey coord = new CoordKey(worldId, chunkX, chunkZ);
-        final SliceKey latest = this.latestByCoord.remove(coord);
-        if (latest == null) {
-            return false;
+        final CacheEntry removed;
+        this.evictionLock.lock();
+        try {
+            final SliceKey latest = this.latestByCoord.remove(coord);
+            if (latest == null) {
+                return false;
+            }
+            removed = this.entries.remove(latest);
+            if (removed != null) {
+                this.unlinkFifoLocked(removed);
+                this.liveBytes.addAndGet(-removed.accountedBytes);
+                this.invalidations.incrementAndGet();
+            }
+        } finally {
+            this.evictionLock.unlock();
         }
-        final CacheEntry removed = this.entries.remove(latest);
         if (removed != null) {
-            this.releaseEntry(removed, true);
-            this.invalidations.incrementAndGet();
+            this.releaseEntry(removed, false);
             return true;
         }
         return false;
@@ -623,21 +612,111 @@ public final class CompressedWireSliceCache implements AutoCloseable {
         }
     }
 
-    private void enforceBounds() {
-        final int entryLimit = this.maxEntries();
-        final long byteLimit = this.maxBytes();
-        while (this.entries.size() > entryLimit || this.liveBytes.get() > byteLimit) {
-            final SliceKey victimKey = this.evictionOrder.pollFirst();
-            if (victimKey == null) {
-                break;
+    private void installCandidate(final SliceKey key, final CacheEntry candidate) {
+        CacheEntry superseded = null;
+        List<CacheEntry> evicted = null;
+        boolean installed = false;
+        this.evictionLock.lock();
+        try {
+            final CacheEntry existing = this.entries.putIfAbsent(key, candidate);
+            if (existing == null) {
+                installed = true;
+                this.liveBytes.addAndGet(candidate.accountedBytes);
+                this.appendFifoLocked(candidate);
+
+                // Supersede any stale epoch entry for the same (worldId, chunkX, chunkZ) coordinate.
+                final CoordKey coord = key.coord();
+                final SliceKey prevKey = this.latestByCoord.put(coord, key);
+                if (prevKey != null && !prevKey.equals(key)) {
+                    final CacheEntry stale = this.entries.remove(prevKey);
+                    if (stale != null) {
+                        this.unlinkFifoLocked(stale);
+                        this.liveBytes.addAndGet(-stale.accountedBytes);
+                        this.invalidations.incrementAndGet();
+                        superseded = stale;
+                    }
+                }
+
+                evicted = this.collectEvictionsLocked();
             }
-            final CacheEntry victim = this.entries.remove(victimKey);
-            if (victim != null) {
-                this.latestByCoord.remove(victimKey.coord(), victimKey);
-                this.releaseEntry(victim, true);
-                this.evictions.incrementAndGet();
+        } finally {
+            this.evictionLock.unlock();
+        }
+
+        if (!installed) {
+            this.releaseEntry(candidate, false);
+            return;
+        }
+        if (superseded != null) {
+            this.releaseEntry(superseded, false);
+        }
+        if (evicted != null) {
+            for (int i = 0, n = evicted.size(); i < n; i++) {
+                this.releaseEntry(evicted.get(i), false);
             }
         }
+    }
+
+    private void appendFifoLocked(final CacheEntry entry) {
+        if (entry.inFifo) {
+            return;
+        }
+        entry.fifoPrev = this.fifoTail;
+        entry.fifoNext = null;
+        if (this.fifoTail != null) {
+            this.fifoTail.fifoNext = entry;
+        } else {
+            this.fifoHead = entry;
+        }
+        this.fifoTail = entry;
+        entry.inFifo = true;
+        this.fifoSize++;
+    }
+
+    private void unlinkFifoLocked(final CacheEntry entry) {
+        if (!entry.inFifo) {
+            return;
+        }
+        final CacheEntry prev = entry.fifoPrev;
+        final CacheEntry next = entry.fifoNext;
+        if (prev != null) {
+            prev.fifoNext = next;
+        } else {
+            this.fifoHead = next;
+        }
+        if (next != null) {
+            next.fifoPrev = prev;
+        } else {
+            this.fifoTail = prev;
+        }
+        entry.fifoPrev = null;
+        entry.fifoNext = null;
+        entry.inFifo = false;
+        this.fifoSize--;
+    }
+
+    private @Nullable List<CacheEntry> collectEvictionsLocked() {
+        final int entryLimit = this.maxEntries();
+        final long byteLimit = this.maxBytes();
+        List<CacheEntry> evicted = null;
+        while (this.entries.size() > entryLimit || this.liveBytes.get() > byteLimit) {
+            final CacheEntry victim = this.fifoHead;
+            if (victim == null) {
+                break;
+            }
+            this.unlinkFifoLocked(victim);
+            final CacheEntry removed = this.entries.remove(victim.key);
+            if (removed != null) {
+                this.latestByCoord.remove(victim.key.coord(), victim.key);
+                this.liveBytes.addAndGet(-removed.accountedBytes);
+                this.evictions.incrementAndGet();
+                if (evicted == null) {
+                    evicted = new ArrayList<>(4);
+                }
+                evicted.add(removed);
+            }
+        }
+        return evicted;
     }
 
     private void releaseEntry(final CacheEntry entry, final boolean decrementLiveBytes) {
@@ -656,15 +735,31 @@ public final class CompressedWireSliceCache implements AutoCloseable {
     }
 
     public void clear() {
-        for (final SliceKey key : this.entries.keySet()) {
-            final CacheEntry removed = this.entries.remove(key);
-            if (removed != null) {
-                this.releaseEntry(removed, true);
+        final List<CacheEntry> toRelease;
+        this.evictionLock.lock();
+        try {
+            toRelease = new ArrayList<>(this.entries.size());
+            CacheEntry cur = this.fifoHead;
+            while (cur != null) {
+                final CacheEntry next = cur.fifoNext;
+                cur.fifoPrev = null;
+                cur.fifoNext = null;
+                cur.inFifo = false;
+                toRelease.add(cur);
+                cur = next;
             }
+            this.fifoHead = null;
+            this.fifoTail = null;
+            this.fifoSize = 0;
+            this.entries.clear();
+            this.latestByCoord.clear();
+            this.liveBytes.set(0L);
+        } finally {
+            this.evictionLock.unlock();
         }
-        this.latestByCoord.clear();
-        this.evictionOrder.clear();
-        this.liveBytes.set(0L);
+        for (int i = 0, n = toRelease.size(); i < n; i++) {
+            this.releaseEntry(toRelease.get(i), false);
+        }
     }
 
     @Override
@@ -687,6 +782,15 @@ public final class CompressedWireSliceCache implements AutoCloseable {
 
     public int activeEntries() {
         return this.entries.size();
+    }
+
+    public int evictionQueueSize() {
+        this.evictionLock.lock();
+        try {
+            return this.fifoSize;
+        } finally {
+            this.evictionLock.unlock();
+        }
     }
 
     public long liveBytes() {

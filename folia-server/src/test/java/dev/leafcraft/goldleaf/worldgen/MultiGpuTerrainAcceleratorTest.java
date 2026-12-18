@@ -197,6 +197,98 @@ final class MultiGpuTerrainAcceleratorTest {
     }
 
     @Test
+    void routesDeclinedAndUnhealthyGpuTasksToTier1NativeCpuFallbackAndClosesOwnedOnce() {
+        final RecordingDelegate gpu0 = new RecordingDelegate(0);
+        final RecordingDelegate gpu1 = new RecordingDelegate(1);
+        final RecordingDelegate cpuFallback = new RecordingDelegate(99);
+        gpu0.declineAll.set(true);
+        gpu1.healthy.set(false);
+
+        final MultiGpuTerrainAccelerator multi = new MultiGpuTerrainAccelerator(
+            List.of(gpu0, gpu1),
+            d -> ((RecordingDelegate) d).healthy.get(),
+            cpuFallback,
+            true
+        );
+
+        final ServerLevel level = mock(ServerLevel.class);
+        final WorldGenContext ctx = mock(WorldGenContext.class);
+        final ChunkGenerator gen = mock(ChunkGenerator.class);
+        final NoiseBasedChunkGenerator noiseGen = mock(NoiseBasedChunkGenerator.class);
+        final DensityVolume volume = mock(DensityVolume.class);
+        final NoiseRouter router = mock(NoiseRouter.class);
+        final NoiseGeneratorSettings settings = mock(NoiseGeneratorSettings.class);
+        final RandomState randomState = mock(RandomState.class);
+        final Blender blender = mock(Blender.class);
+        final StructureManager structureManager = mock(StructureManager.class);
+
+        final ChunkAccess declinedChunk = mockChunk(0, 0);
+        final ChunkAccess batchChunk = mockChunk(1, 0);
+
+        final TerrainGenerationAccelerator.TerrainTask declinedTask = new TerrainGenerationAccelerator.TerrainTask(
+            level, noiseGen, volume, router, settings, randomState, null, blender, declinedChunk
+        );
+        final CompletableFuture<Boolean> asyncRes = multi.submitTerrainAsync(ctx, declinedTask);
+        assertNotNull(asyncRes);
+        assertTrue(asyncRes.join(), "GPU-declined async terrain task must route to Tier-1 CPU fallback");
+        assertTrue(cpuFallback.terrainChunks.contains(declinedChunk));
+        assertTrue(multi.isSurfaceAlreadyApplied(declinedChunk));
+
+        final TerrainGenerationAccelerator.BiomeTask biomeTask = new TerrainGenerationAccelerator.BiomeTask(
+            level, gen, randomState, blender, structureManager, declinedChunk
+        );
+        final CompletableFuture<Boolean> biomeRes = multi.submitBiomeAsync(ctx, biomeTask);
+        assertNotNull(biomeRes);
+        assertTrue(biomeRes.join(), "GPU-declined async biome task must route to Tier-1 CPU fallback");
+        assertTrue(cpuFallback.biomeChunks.contains(declinedChunk));
+
+        gpu0.healthy.set(false);
+        final TerrainGenerationAccelerator.TerrainTask allDownTask = new TerrainGenerationAccelerator.TerrainTask(
+            level, noiseGen, volume, router, settings, randomState, null, blender, batchChunk
+        );
+        final TerrainGenerationAccelerator.WaveResult wave = multi.accelerateTerrain(ctx, List.of(declinedTask, allDownTask));
+        assertEquals(2, wave.handledCount(), "All-GPU-unhealthy batch must fall back to Tier-1 CPU delegate");
+        assertTrue(cpuFallback.terrainChunks.contains(batchChunk));
+
+        multi.close();
+        multi.close();
+        assertEquals(1, gpu0.closeCount.get());
+        assertEquals(1, gpu1.closeCount.get());
+        assertEquals(1, cpuFallback.closeCount.get(), "Owned fallback CPU delegate must close exactly once (S-002)");
+    }
+
+    @Test
+    void closeDrainsSharedSpilloverExecutorAfterDelegatesAndBeforeFallbackCpuClose() {
+        final java.util.List<String> events = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        final java.util.concurrent.ExecutorService sharedSpillover =
+            IrOpenClTerrainAccelerator.createSharedTier1SpilloverExecutor("goldleaf-multi-test-spillover", 2);
+        final RecordingDelegate gpu0 = new RecordingDelegate(0, () -> {
+            assertFalse(sharedSpillover.isShutdown(), "Spillover executor must remain open while GPU delegate closes");
+            events.add("gpu0");
+        });
+        final RecordingDelegate cpuFallback = new RecordingDelegate(99, () -> {
+            assertTrue(sharedSpillover.isShutdown(), "Spillover executor must be shut down before NativeCpu FFM Arena closes (S-002)");
+            events.add("cpu");
+        });
+        final MultiGpuTerrainAccelerator multi = new MultiGpuTerrainAccelerator(
+            List.of(gpu0),
+            d -> true,
+            cpuFallback,
+            true,
+            sharedSpillover,
+            true,
+            2
+        );
+        assertEquals(2, multi.sharedSpilloverThreadCount());
+        assertTrue(multi.sharedSpilloverExecutor() == sharedSpillover);
+
+        multi.close();
+        multi.close();
+        assertTrue(sharedSpillover.isShutdown());
+        assertEquals(List.of("gpu0", "cpu"), events);
+    }
+
+    @Test
     void configValidatesOpenClMultiGpuAndDeviceIndex(@TempDir final Path tempDir) throws Exception {
         final GoldLeafConfig defaults = GoldLeafConfig.defaults();
         assertTrue(defaults.worldgen.openclMultiGpuEnabled);
@@ -234,7 +326,9 @@ final class MultiGpuTerrainAcceleratorTest {
 
     private static final class RecordingDelegate implements TerrainGenerationAccelerator, AutoCloseable {
         final int id;
+        final @Nullable Runnable onClose;
         final AtomicBoolean healthy = new AtomicBoolean(true);
+        final AtomicBoolean declineAll = new AtomicBoolean(false);
         final AtomicInteger closeCount = new AtomicInteger(0);
         final Set<ChunkAccess> primedChunks = Collections.synchronizedSet(new HashSet<>());
         final Set<ChunkAccess> biomeChunks = Collections.synchronizedSet(new HashSet<>());
@@ -243,11 +337,19 @@ final class MultiGpuTerrainAcceleratorTest {
         final Set<ChunkAccess> carverMarkers = Collections.synchronizedSet(new HashSet<>());
 
         RecordingDelegate(final int id) {
+            this(id, null);
+        }
+
+        RecordingDelegate(final int id, final @Nullable Runnable onClose) {
             this.id = id;
+            this.onClose = onClose;
         }
 
         @Override
         public WaveResult accelerateBiomes(final WorldGenContext context, final List<BiomeTask> tasks) {
+            if (this.declineAll.get()) {
+                return WaveResult.noneHandled(tasks.size());
+            }
             for (final BiomeTask t : tasks) {
                 this.biomeChunks.add(t.chunk());
             }
@@ -256,6 +358,9 @@ final class MultiGpuTerrainAcceleratorTest {
 
         @Override
         public WaveResult accelerateTerrain(final @Nullable WorldGenContext context, final List<TerrainTask> tasks) {
+            if (this.declineAll.get()) {
+                return WaveResult.noneHandled(tasks.size());
+            }
             for (final TerrainTask t : tasks) {
                 this.terrainChunks.add(t.chunk());
                 this.surfaceMarkers.add(t.chunk());
@@ -266,12 +371,18 @@ final class MultiGpuTerrainAcceleratorTest {
 
         @Override
         public CompletableFuture<Boolean> submitBiomeAsync(final WorldGenContext context, final BiomeTask task) {
+            if (this.declineAll.get()) {
+                return CompletableFuture.completedFuture(Boolean.FALSE);
+            }
             this.biomeChunks.add(task.chunk());
             return CompletableFuture.completedFuture(Boolean.TRUE);
         }
 
         @Override
         public CompletableFuture<Boolean> submitTerrainAsync(final @Nullable WorldGenContext context, final TerrainTask task) {
+            if (this.declineAll.get()) {
+                return CompletableFuture.completedFuture(Boolean.FALSE);
+            }
             this.terrainChunks.add(task.chunk());
             this.surfaceMarkers.add(task.chunk());
             this.carverMarkers.add(task.chunk());
@@ -296,6 +407,9 @@ final class MultiGpuTerrainAcceleratorTest {
         @Override
         public void close() {
             this.closeCount.incrementAndGet();
+            if (this.onClose != null) {
+                this.onClose.run();
+            }
         }
     }
 }

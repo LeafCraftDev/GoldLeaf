@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.worldgen;
 
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -8,6 +9,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
@@ -40,16 +43,42 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
 
     private final List<TerrainGenerationAccelerator> delegates;
     private final Predicate<TerrainGenerationAccelerator> healthCheck;
+    private final @Nullable TerrainGenerationAccelerator fallbackCpuDelegate;
+    private final boolean ownsFallbackCpuDelegate;
+    private final @Nullable ExecutorService sharedSpilloverExecutor;
+    private final boolean ownsSharedSpilloverExecutor;
+    private final int sharedSpilloverThreadCount;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicInteger continuationRr = new AtomicInteger(0);
 
     public MultiGpuTerrainAccelerator(final List<TerrainGenerationAccelerator> delegates) {
-        this(delegates, MultiGpuTerrainAccelerator::defaultHealthy);
+        this(delegates, MultiGpuTerrainAccelerator::defaultHealthy, null, false, null, false, 0);
     }
 
     MultiGpuTerrainAccelerator(
         final List<TerrainGenerationAccelerator> delegates,
         final Predicate<TerrainGenerationAccelerator> healthCheck
+    ) {
+        this(delegates, healthCheck, null, false, null, false, 0);
+    }
+
+    MultiGpuTerrainAccelerator(
+        final List<TerrainGenerationAccelerator> delegates,
+        final Predicate<TerrainGenerationAccelerator> healthCheck,
+        final @Nullable TerrainGenerationAccelerator fallbackCpuDelegate,
+        final boolean ownsFallbackCpuDelegate
+    ) {
+        this(delegates, healthCheck, fallbackCpuDelegate, ownsFallbackCpuDelegate, null, false, 0);
+    }
+
+    MultiGpuTerrainAccelerator(
+        final List<TerrainGenerationAccelerator> delegates,
+        final Predicate<TerrainGenerationAccelerator> healthCheck,
+        final @Nullable TerrainGenerationAccelerator fallbackCpuDelegate,
+        final boolean ownsFallbackCpuDelegate,
+        final @Nullable ExecutorService sharedSpilloverExecutor,
+        final boolean ownsSharedSpilloverExecutor,
+        final int sharedSpilloverThreadCount
     ) {
         Objects.requireNonNull(delegates, "delegates");
         if (delegates.isEmpty()) {
@@ -61,6 +90,11 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
         }
         this.delegates = List.copyOf(copy);
         this.healthCheck = Objects.requireNonNull(healthCheck, "healthCheck");
+        this.fallbackCpuDelegate = fallbackCpuDelegate;
+        this.ownsFallbackCpuDelegate = ownsFallbackCpuDelegate && fallbackCpuDelegate != null;
+        this.sharedSpilloverExecutor = sharedSpilloverExecutor;
+        this.ownsSharedSpilloverExecutor = ownsSharedSpilloverExecutor && sharedSpilloverExecutor != null;
+        this.sharedSpilloverThreadCount = sharedSpilloverExecutor != null ? Math.max(0, sharedSpilloverThreadCount) : 0;
     }
 
     public static MultiGpuTerrainAccelerator createForAllDevices(final Path cacheDir) {
@@ -69,14 +103,39 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
         if (deviceCount <= 0) {
             throw new IllegalStateException("No OpenCL GPU devices available for MultiGpuTerrainAccelerator");
         }
+        final NativeCpuTerrainAccelerator sharedCpu =
+            IrOpenClTerrainAccelerator.createSharedNativeCpuDelegate(cacheDir);
+        final int spilloverThreads = sharedCpu != null
+            ? IrOpenClTerrainAccelerator.resolveTier1SpilloverThreadCount(GoldLeafConfig.get())
+            : 0;
+        final ExecutorService sharedSpillover = sharedCpu != null
+            ? IrOpenClTerrainAccelerator.createSharedTier1SpilloverExecutor("goldleaf-tier1-spillover", spilloverThreads)
+            : null;
         final List<TerrainGenerationAccelerator> accelerators = new ArrayList<>(deviceCount);
         try {
             for (int devIdx = 0; devIdx < deviceCount; devIdx++) {
                 // Each device uses its own OpenClKernelCache instance (distinct live cl_kernel
-                // handles per OpenCL context) backed by the shared on-disk .clbin cacheDir.
-                accelerators.add(new IrOpenClTerrainAccelerator(new OpenClKernelCache(cacheDir), devIdx, deviceCount));
+                // handles per OpenCL context) backed by the shared on-disk .clbin cacheDir, while
+                // sharing a single Tier-1 NativeCpuTerrainAccelerator and shared spillover pool
+                // across all GPUs (goldleaf-ADR-029, goldleaf-ADR-053).
+                accelerators.add(new IrOpenClTerrainAccelerator(
+                    new OpenClKernelCache(cacheDir),
+                    devIdx,
+                    deviceCount,
+                    sharedCpu,
+                    sharedSpillover,
+                    spilloverThreads
+                ));
             }
-            return new MultiGpuTerrainAccelerator(accelerators);
+            return new MultiGpuTerrainAccelerator(
+                accelerators,
+                MultiGpuTerrainAccelerator::defaultHealthy,
+                sharedCpu,
+                sharedCpu != null,
+                sharedSpillover,
+                sharedSpillover != null,
+                spilloverThreads
+            );
         } catch (final RuntimeException ex) {
             for (final TerrainGenerationAccelerator accel : accelerators) {
                 if (accel instanceof AutoCloseable closeable) {
@@ -87,8 +146,24 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                     }
                 }
             }
+            shutdownAndAwaitExecutor(sharedSpillover);
+            if (sharedCpu != null) {
+                try {
+                    sharedCpu.close();
+                } catch (final Exception closeEx) {
+                    ex.addSuppressed(closeEx);
+                }
+            }
             throw ex;
         }
+    }
+
+    public int sharedSpilloverThreadCount() {
+        return this.sharedSpilloverThreadCount;
+    }
+
+    @Nullable ExecutorService sharedSpilloverExecutor() {
+        return this.sharedSpilloverExecutor;
     }
 
     private static boolean defaultHealthy(final TerrainGenerationAccelerator delegate) {
@@ -151,12 +226,32 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
             final BiomeTask task = tasks.get(0);
             final TerrainGenerationAccelerator delegate = selectDelegate(task.chunk());
             if (delegate == null) {
-                return WaveResult.noneHandled(1);
+                return fallbackBiomesToCpu(context, tasks, new boolean[1], 0L, 0L, 0L);
             }
-            return delegate.accelerateBiomes(context, tasks);
+            try {
+                final WaveResult res = delegate.accelerateBiomes(context, tasks);
+                if (res != null && res.isHandled(0)) {
+                    return res;
+                }
+                if (delegate instanceof IrOpenClTerrainAccelerator) {
+                    return res != null ? res : WaveResult.noneHandled(1);
+                }
+                return fallbackBiomesToCpu(
+                    context,
+                    tasks,
+                    new boolean[1],
+                    res != null ? res.gpuDispatchNanos() : 0L,
+                    res != null ? res.readbackNanos() : 0L,
+                    res != null ? res.hostCpuNanos() : 0L
+                );
+            } catch (final RuntimeException ex) {
+                LOGGER.warn("[GoldLeaf-MultiGPU S-004] Delegate BIOMES failed for chunk {}; routing to Tier-1 CPU fallback", task.chunk().getPos(), ex);
+                return fallbackBiomesToCpu(context, tasks, new boolean[1], 0L, 0L, 0L);
+            }
         }
         final Map<TerrainGenerationAccelerator, List<BiomeTask>> partitionedTasks = new IdentityHashMap<>(this.delegates.size());
         final Map<TerrainGenerationAccelerator, List<Integer>> partitionedIndices = new IdentityHashMap<>(this.delegates.size());
+        final boolean[] alreadyTriedNativeCpu = new boolean[tasks.size()];
         for (int i = 0; i < tasks.size(); i++) {
             final BiomeTask task = tasks.get(i);
             final TerrainGenerationAccelerator delegate = selectDelegate(task.chunk());
@@ -181,8 +276,11 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                     totalReadbackNanos += subResult.readbackNanos();
                     totalHostNanos += subResult.hostCpuNanos();
                     for (int j = 0; j < origIndices.size(); j++) {
+                        final int origIdx = origIndices.get(j);
                         if (subResult.isHandled(j)) {
-                            handled[origIndices.get(j)] = true;
+                            handled[origIdx] = true;
+                        } else if (delegate instanceof IrOpenClTerrainAccelerator) {
+                            alreadyTriedNativeCpu[origIdx] = true;
                         }
                     }
                 }
@@ -190,7 +288,7 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                 LOGGER.warn("[GoldLeaf-MultiGPU S-004] Delegate BIOMES batch failed for {} chunks; falling back to CPU", subTasks.size(), ex);
             }
         }
-        return new WaveResult(handled, totalGpuNanos, totalReadbackNanos, totalHostNanos);
+        return fallbackBiomesToCpu(context, tasks, handled, alreadyTriedNativeCpu, totalGpuNanos, totalReadbackNanos, totalHostNanos);
     }
 
     @Override
@@ -202,12 +300,32 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
             final TerrainTask task = tasks.get(0);
             final TerrainGenerationAccelerator delegate = selectDelegate(task.chunk());
             if (delegate == null) {
-                return WaveResult.noneHandled(1);
+                return fallbackTerrainToCpu(context, tasks, new boolean[1], 0L, 0L, 0L);
             }
-            return delegate.accelerateTerrain(context, tasks);
+            try {
+                final WaveResult res = delegate.accelerateTerrain(context, tasks);
+                if (res != null && res.isHandled(0)) {
+                    return res;
+                }
+                if (delegate instanceof IrOpenClTerrainAccelerator) {
+                    return res != null ? res : WaveResult.noneHandled(1);
+                }
+                return fallbackTerrainToCpu(
+                    context,
+                    tasks,
+                    new boolean[1],
+                    res != null ? res.gpuDispatchNanos() : 0L,
+                    res != null ? res.readbackNanos() : 0L,
+                    res != null ? res.hostCpuNanos() : 0L
+                );
+            } catch (final RuntimeException ex) {
+                LOGGER.warn("[GoldLeaf-MultiGPU S-004] Delegate TERRAIN failed for chunk {}; routing to Tier-1 CPU fallback", task.chunk().getPos(), ex);
+                return fallbackTerrainToCpu(context, tasks, new boolean[1], 0L, 0L, 0L);
+            }
         }
         final Map<TerrainGenerationAccelerator, List<TerrainTask>> partitionedTasks = new IdentityHashMap<>(this.delegates.size());
         final Map<TerrainGenerationAccelerator, List<Integer>> partitionedIndices = new IdentityHashMap<>(this.delegates.size());
+        final boolean[] alreadyTriedNativeCpu = new boolean[tasks.size()];
         for (int i = 0; i < tasks.size(); i++) {
             final TerrainTask task = tasks.get(i);
             final TerrainGenerationAccelerator delegate = selectDelegate(task.chunk());
@@ -232,8 +350,11 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                     totalReadbackNanos += subResult.readbackNanos();
                     totalHostNanos += subResult.hostCpuNanos();
                     for (int j = 0; j < origIndices.size(); j++) {
+                        final int origIdx = origIndices.get(j);
                         if (subResult.isHandled(j)) {
-                            handled[origIndices.get(j)] = true;
+                            handled[origIdx] = true;
+                        } else if (delegate instanceof IrOpenClTerrainAccelerator) {
+                            alreadyTriedNativeCpu[origIdx] = true;
                         }
                     }
                 }
@@ -241,7 +362,109 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                 LOGGER.warn("[GoldLeaf-MultiGPU S-004] Delegate TERRAIN batch failed for {} chunks; falling back to CPU", subTasks.size(), ex);
             }
         }
-        return new WaveResult(handled, totalGpuNanos, totalReadbackNanos, totalHostNanos);
+        return fallbackTerrainToCpu(context, tasks, handled, alreadyTriedNativeCpu, totalGpuNanos, totalReadbackNanos, totalHostNanos);
+    }
+
+    private WaveResult fallbackBiomesToCpu(
+        final WorldGenContext context,
+        final List<BiomeTask> tasks,
+        final boolean[] handled,
+        final long gpuNanos,
+        final long readbackNanos,
+        final long hostNanos
+    ) {
+        return fallbackBiomesToCpu(context, tasks, handled, new boolean[tasks.size()], gpuNanos, readbackNanos, hostNanos);
+    }
+
+    private WaveResult fallbackBiomesToCpu(
+        final WorldGenContext context,
+        final List<BiomeTask> tasks,
+        final boolean[] handled,
+        final boolean[] alreadyTriedNativeCpu,
+        final long gpuNanos,
+        final long readbackNanos,
+        final long hostNanos
+    ) {
+        final TerrainGenerationAccelerator cpu = this.fallbackCpuDelegate;
+        if (cpu == null || this.closed.get()) {
+            return new WaveResult(handled, gpuNanos, readbackNanos, hostNanos);
+        }
+        final List<BiomeTask> unhandled = new ArrayList<>();
+        final int[] origIdx = new int[tasks.size()];
+        int count = 0;
+        for (int i = 0; i < tasks.size(); i++) {
+            if (!handled[i] && !alreadyTriedNativeCpu[i]) {
+                unhandled.add(tasks.get(i));
+                origIdx[count++] = i;
+            }
+        }
+        if (count == 0) {
+            return new WaveResult(handled, gpuNanos, readbackNanos, hostNanos);
+        }
+        try {
+            final WaveResult cpuRes = cpu.accelerateBiomes(context, unhandled);
+            if (cpuRes != null) {
+                for (int j = 0; j < count; j++) {
+                    if (cpuRes.isHandled(j)) {
+                        handled[origIdx[j]] = true;
+                    }
+                }
+            }
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-MultiGPU S-004] Tier-1 CPU BIOMES fallback failed for {} chunks", count, ex);
+        }
+        return new WaveResult(handled, gpuNanos, readbackNanos, hostNanos);
+    }
+
+    private WaveResult fallbackTerrainToCpu(
+        final @Nullable WorldGenContext context,
+        final List<TerrainTask> tasks,
+        final boolean[] handled,
+        final long gpuNanos,
+        final long readbackNanos,
+        final long hostNanos
+    ) {
+        return fallbackTerrainToCpu(context, tasks, handled, new boolean[tasks.size()], gpuNanos, readbackNanos, hostNanos);
+    }
+
+    private WaveResult fallbackTerrainToCpu(
+        final @Nullable WorldGenContext context,
+        final List<TerrainTask> tasks,
+        final boolean[] handled,
+        final boolean[] alreadyTriedNativeCpu,
+        final long gpuNanos,
+        final long readbackNanos,
+        final long hostNanos
+    ) {
+        final TerrainGenerationAccelerator cpu = this.fallbackCpuDelegate;
+        if (cpu == null || this.closed.get()) {
+            return new WaveResult(handled, gpuNanos, readbackNanos, hostNanos);
+        }
+        final List<TerrainTask> unhandled = new ArrayList<>();
+        final int[] origIdx = new int[tasks.size()];
+        int count = 0;
+        for (int i = 0; i < tasks.size(); i++) {
+            if (!handled[i] && !alreadyTriedNativeCpu[i]) {
+                unhandled.add(tasks.get(i));
+                origIdx[count++] = i;
+            }
+        }
+        if (count == 0) {
+            return new WaveResult(handled, gpuNanos, readbackNanos, hostNanos);
+        }
+        try {
+            final WaveResult cpuRes = cpu.accelerateTerrain(context, unhandled);
+            if (cpuRes != null) {
+                for (int j = 0; j < count; j++) {
+                    if (cpuRes.isHandled(j)) {
+                        handled[origIdx[j]] = true;
+                    }
+                }
+            }
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-MultiGPU S-004] Tier-1 CPU TERRAIN fallback failed for {} chunks", count, ex);
+        }
+        return new WaveResult(handled, gpuNanos, readbackNanos, hostNanos);
     }
 
     @Override
@@ -250,7 +473,29 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
         final BiomeTask task
     ) {
         final TerrainGenerationAccelerator delegate = selectDelegate(task.chunk());
-        return delegate != null ? delegate.submitBiomeAsync(context, task) : null;
+        if (delegate == null) {
+            return submitBiomeFallbackAsync(context, task);
+        }
+        final CompletableFuture<Boolean> raw = delegate.submitBiomeAsync(context, task);
+        if (delegate instanceof IrOpenClTerrainAccelerator || this.fallbackCpuDelegate == null) {
+            return raw;
+        }
+        if (raw == null) {
+            return submitBiomeFallbackAsync(context, task);
+        }
+        if (raw.isDone() && !raw.isCompletedExceptionally() && Boolean.TRUE.equals(raw.getNow(null))) {
+            return raw;
+        }
+        return raw.handle((ok, err) -> {
+            if (err != null) {
+                if (err instanceof Error e) {
+                    throw e;
+                }
+                LOGGER.warn("[GoldLeaf-MultiGPU S-004] Async BIOMES delegate failed for chunk {}; routing to Tier-1 CPU fallback", task.chunk().getPos(), err);
+                return runSyncBiomeFallback(context, task);
+            }
+            return Boolean.TRUE.equals(ok) ? Boolean.TRUE : runSyncBiomeFallback(context, task);
+        });
     }
 
     @Override
@@ -259,7 +504,81 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
         final TerrainTask task
     ) {
         final TerrainGenerationAccelerator delegate = selectDelegate(task.chunk());
-        return delegate != null ? delegate.submitTerrainAsync(context, task) : null;
+        if (delegate == null) {
+            return submitTerrainFallbackAsync(context, task);
+        }
+        final CompletableFuture<Boolean> raw = delegate.submitTerrainAsync(context, task);
+        if (delegate instanceof IrOpenClTerrainAccelerator || this.fallbackCpuDelegate == null) {
+            return raw;
+        }
+        if (raw == null) {
+            return submitTerrainFallbackAsync(context, task);
+        }
+        if (raw.isDone() && !raw.isCompletedExceptionally() && Boolean.TRUE.equals(raw.getNow(null))) {
+            return raw;
+        }
+        return raw.handle((ok, err) -> {
+            if (err != null) {
+                if (err instanceof Error e) {
+                    throw e;
+                }
+                LOGGER.warn("[GoldLeaf-MultiGPU S-004] Async TERRAIN delegate failed for chunk {}; routing to Tier-1 CPU fallback", task.chunk().getPos(), err);
+                return runSyncTerrainFallback(context, task);
+            }
+            return Boolean.TRUE.equals(ok) ? Boolean.TRUE : runSyncTerrainFallback(context, task);
+        });
+    }
+
+    private @Nullable CompletableFuture<Boolean> submitBiomeFallbackAsync(
+        final WorldGenContext context,
+        final BiomeTask task
+    ) {
+        final TerrainGenerationAccelerator cpu = this.fallbackCpuDelegate;
+        if (cpu == null || this.closed.get()) {
+            return null;
+        }
+        final CompletableFuture<Boolean> async = cpu.submitBiomeAsync(context, task);
+        return async != null ? async : CompletableFuture.completedFuture(runSyncBiomeFallback(context, task));
+    }
+
+    private @Nullable CompletableFuture<Boolean> submitTerrainFallbackAsync(
+        final @Nullable WorldGenContext context,
+        final TerrainTask task
+    ) {
+        final TerrainGenerationAccelerator cpu = this.fallbackCpuDelegate;
+        if (cpu == null || this.closed.get()) {
+            return null;
+        }
+        final CompletableFuture<Boolean> async = cpu.submitTerrainAsync(context, task);
+        return async != null ? async : CompletableFuture.completedFuture(runSyncTerrainFallback(context, task));
+    }
+
+    private boolean runSyncBiomeFallback(final WorldGenContext context, final BiomeTask task) {
+        final TerrainGenerationAccelerator cpu = this.fallbackCpuDelegate;
+        if (cpu == null || this.closed.get()) {
+            return false;
+        }
+        try {
+            final WaveResult res = cpu.accelerateBiomes(context, List.of(task));
+            return res != null && res.isHandled(0);
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-MultiGPU S-004] Tier-1 CPU BIOMES fallback failed for chunk {}", task.chunk().getPos(), ex);
+            return false;
+        }
+    }
+
+    private boolean runSyncTerrainFallback(final @Nullable WorldGenContext context, final TerrainTask task) {
+        final TerrainGenerationAccelerator cpu = this.fallbackCpuDelegate;
+        if (cpu == null || this.closed.get()) {
+            return false;
+        }
+        try {
+            final WaveResult res = cpu.accelerateTerrain(context, List.of(task));
+            return res != null && res.isHandled(0);
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-MultiGPU S-004] Tier-1 CPU TERRAIN fallback failed for chunk {}", task.chunk().getPos(), ex);
+            return false;
+        }
     }
 
     @Override
@@ -295,7 +614,7 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                 return true;
             }
         }
-        return false;
+        return this.fallbackCpuDelegate != null && this.fallbackCpuDelegate.isSurfaceAlreadyApplied(chunk);
     }
 
     @Override
@@ -379,6 +698,28 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                     LOGGER.warn("[GoldLeaf-MultiGPU S-004] Failed closing GPU delegate {}", i, ex);
                 }
             }
+        }
+        if (this.ownsSharedSpilloverExecutor) {
+            shutdownAndAwaitExecutor(this.sharedSpilloverExecutor);
+        }
+        if (this.ownsFallbackCpuDelegate && this.fallbackCpuDelegate instanceof AutoCloseable closeable) {
+            try {
+                closeable.close();
+            } catch (final Exception ex) {
+                LOGGER.warn("[GoldLeaf-MultiGPU S-004] Failed closing shared Tier-1 Native CPU fallback delegate", ex);
+            }
+        }
+    }
+
+    private static void shutdownAndAwaitExecutor(final @Nullable ExecutorService executor) {
+        if (executor == null) {
+            return;
+        }
+        executor.shutdownNow();
+        try {
+            executor.awaitTermination(250L, TimeUnit.MILLISECONDS);
+        } catch (final InterruptedException ie) {
+            Thread.currentThread().interrupt();
         }
     }
 }

@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:57:04 -0600
+Subject: [PATCH] GoldLeaf: ADR-053 chunk off-heap lease groups, cold backing
+ release, and EnumMap heightmap copy
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 9daa2b91d84b332a80a5fc9750983697a3148993..97c52b9561591b92774d8097ae77303e5c1c70d6 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -2211,14 +2211,18 @@ public final class NewChunkHolder {
+         final int count = chunk.paper$getSectionCountRaw();
+         for (int i = 0; i < count; i++) {
+             final net.minecraft.world.level.chunk.LevelChunkSection section = chunk.paper$getSectionIfMaterialized(i);
+-            if (section != null && section.paper$hasMaterializedStates()) {
+-                section.getStates().paper$releaseColdBackingOnUnload();
++            if (section != null) {
++                section.paper$releaseUnloadedColdBackings();
+             }
+         }
+         final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = chunk.paper$getSparseDescriptor();
+         if (desc != null) {
+             desc.releaseOffHeapResources();
+         }
++        final ca.spottedleaf.moonrise.spi.ChunkOffHeapLeaseGroupSpi leaseGroup = chunk.goldleaf$takeOffHeapLeaseGroup();
++        if (leaseGroup != null) {
++            leaseGroup.releaseAllOnUnload();
++        }
+     }
+ 
+     private static void goldleaf$releaseSerializedSectionSnapshots(final SerializableChunkData chunkData) {
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index c9bdeda508f52f82c5054c9b2d41c45a2cf240cb..be4b5444bc3c782594e624b99860790624194d1c 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -197,12 +197,22 @@ public class ClientboundLevelChunkPacketData {
+         }
+     }
+ 
++    private static Map<Heightmap.Types, long[]> copyClientHeightmaps(final LevelChunk levelChunk) {
++        final java.util.EnumMap<Heightmap.Types, long[]> heightmapMap = new java.util.EnumMap<>(Heightmap.Types.class);
++        for (final Entry<Heightmap.Types, Heightmap> entry : levelChunk.getHeightmaps()) {
++            final Heightmap.Types type = entry.getKey();
++            if (type.sendToClient()) {
++                heightmapMap.put(type, entry.getValue().getRawData().clone());
++            }
++        }
++        return heightmapMap;
++    }
++
+     private ClientboundLevelChunkPacketData(final LevelChunk levelChunk, final boolean deferred) {
+         this.ready = !deferred;
+-        this.heightmaps = levelChunk.getHeightmaps()
+-            .stream()
+-            .filter(entryx -> ((Heightmap.Types)entryx.getKey()).sendToClient())
+-            .collect(Collectors.toMap(Entry::getKey, entryx -> (long[])((Heightmap)entryx.getValue()).getRawData().clone()));
++        // GoldLeaf start - goldleaf-ADR-053 direct EnumMap heightmap copy (zero Stream/Collectors.toMap churn)
++        this.heightmaps = copyClientHeightmaps(levelChunk);
++        // GoldLeaf end - goldleaf-ADR-053 direct EnumMap heightmap copy (zero Stream/Collectors.toMap churn)
+         this.buffer = deferred ? null : new byte[calculateChunkSize(levelChunk)];
+         if (!deferred) {
+             extractChunkData(new FriendlyByteBuf(this.getWriteBuffer()), levelChunk, null);
+@@ -404,10 +414,9 @@ public class ClientboundLevelChunkPacketData {
+     }
+     public ClientboundLevelChunkPacketData(final LevelChunk levelChunk, final io.papermc.paper.antixray.ChunkPacketInfo<net.minecraft.world.level.block.state.BlockState> chunkPacketInfo) {
+         // Paper end - Anti-Xray - Add chunk packet info
+-        this.heightmaps = levelChunk.getHeightmaps()
+-            .stream()
+-            .filter(entryx -> ((Heightmap.Types)entryx.getKey()).sendToClient())
+-            .collect(Collectors.toMap(Entry::getKey, entryx -> (long[])((Heightmap)entryx.getValue()).getRawData().clone()));
++        // GoldLeaf start - goldleaf-ADR-053 direct EnumMap heightmap copy (zero Stream/Collectors.toMap churn)
++        this.heightmaps = copyClientHeightmaps(levelChunk);
++        // GoldLeaf end - goldleaf-ADR-053 direct EnumMap heightmap copy (zero Stream/Collectors.toMap churn)
+         this.buffer = new byte[calculateChunkSize(levelChunk)];
+         // Paper start - Anti-Xray - Add chunk packet info
+         if (chunkPacketInfo != null) {
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 8d46f1b0507076abd8ffff67c427120dcb58600a..93a6cea4bcd90c9feff9b26a9b30aec7e79a9431 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -71,6 +71,34 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+         );
+     private volatile ca.spottedleaf.moonrise.spi.@Nullable ChunkSidecarTable goldleaf$sidecarTable;
+     // GoldLeaf end - goldleaf-ADR-048 FOLIO-03 lazy xarray-style sparse sidecar table
++    // GoldLeaf start - goldleaf-ADR-053 chunk-level off-heap section lease group (1 fallback Cleaner per chunk)
++    private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<ChunkAccess, ca.spottedleaf.moonrise.spi.ChunkOffHeapLeaseGroupSpi> GOLDLEAF_LEASE_GROUP_UPDATER =
++        java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(
++            ChunkAccess.class,
++            ca.spottedleaf.moonrise.spi.ChunkOffHeapLeaseGroupSpi.class,
++            "goldleaf$offHeapLeaseGroup"
++        );
++    private volatile ca.spottedleaf.moonrise.spi.@Nullable ChunkOffHeapLeaseGroupSpi goldleaf$offHeapLeaseGroup;
++
++    public ca.spottedleaf.moonrise.spi.@Nullable ChunkOffHeapLeaseGroupSpi goldleaf$getOffHeapLeaseGroup() {
++        return this.goldleaf$offHeapLeaseGroup;
++    }
++
++    public boolean goldleaf$casOffHeapLeaseGroup(
++        final ca.spottedleaf.moonrise.spi.@Nullable ChunkOffHeapLeaseGroupSpi expected,
++        final ca.spottedleaf.moonrise.spi.@Nullable ChunkOffHeapLeaseGroupSpi next
++    ) {
++        return GOLDLEAF_LEASE_GROUP_UPDATER.compareAndSet(this, expected, next);
++    }
++
++    public void goldleaf$setOffHeapLeaseGroup(final ca.spottedleaf.moonrise.spi.@Nullable ChunkOffHeapLeaseGroupSpi group) {
++        this.goldleaf$offHeapLeaseGroup = group;
++    }
++
++    public ca.spottedleaf.moonrise.spi.@Nullable ChunkOffHeapLeaseGroupSpi goldleaf$takeOffHeapLeaseGroup() {
++        return GOLDLEAF_LEASE_GROUP_UPDATER.getAndSet(this, null);
++    }
++    // GoldLeaf end - goldleaf-ADR-053 chunk-level off-heap section lease group
+     private volatile boolean isLightCorrect;
+     protected final ChunkPos chunkPos; public final long coordinateKey; public final int locX; public final int locZ; // Paper - cache coordinate key
+     private long inhabitedTime;
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 28d7d1e58f713195256f567ffa4eaef9d5641d47..7e9e5656fc06c5c089d396436d59b7790e9c24b1 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -356,12 +356,16 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         this.starlight$setSkyEmptinessMap(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getSkyEmptinessMap());
+         this.starlight$setBlockEmptinessMap(((ca.spottedleaf.moonrise.patches.starlight.chunk.StarlightChunk)protoChunk).starlight$getBlockEmptinessMap());
+         // Paper end - rewrite chunk system
+-        // GoldLeaf start - transfer direct WaveChunkArena slot ownership from ProtoChunk to LevelChunk
++        // GoldLeaf start - transfer direct WaveChunkArena slot & chunk-level off-heap lease group ownership from ProtoChunk to LevelChunk
+         final int goldleafWaveSlot = protoChunk.goldleaf$takeWaveSlotId();
+         if (goldleafWaveSlot >= 0) {
+             this.goldleaf$setWaveSlotId(goldleafWaveSlot);
+         }
+-        // GoldLeaf end - transfer direct WaveChunkArena slot ownership
++        final ca.spottedleaf.moonrise.spi.ChunkOffHeapLeaseGroupSpi leaseGroup = protoChunk.goldleaf$takeOffHeapLeaseGroup();
++        if (leaseGroup != null) {
++            this.goldleaf$setOffHeapLeaseGroup(leaseGroup);
++        }
++        // GoldLeaf end - transfer direct WaveChunkArena slot & chunk-level off-heap lease group ownership
+     }
+ 
+     public void setUnsavedListener(final LevelChunk.UnsavedListener unsavedListener) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index 9a58900d46328628939a5f079a9275f93d2b1d6f..94f10c32e2115ca81bcb44a974c1b6bb7fa46845 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -108,8 +108,12 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         if (!this.hasOnlyAir() || raw4BitLongs.length != 256 || uniquePalette.size() < 2 || uniquePalette.size() > 16) {
+             return false;
+         }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> prevDirect = this.paper$directBacking;
+         this.paper$directBacking = null;
+         this.paper$uniformState = null;
++        if (prevDirect != null && (this.states == null || this.states.paper$getColdBacking() != prevDirect)) {
++            prevDirect.onDetachedFromContainer();
++        }
+         final PalettedContainer<BlockState> targetStates = this.getStates();
+         int tickingMask = 0;
+         int specialMask = 0;
+@@ -242,6 +246,18 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.states == null && this.paper$directBacking == null ? this.paper$uniformState : null;
+     }
+ 
++    public void paper$releaseUnloadedColdBackings() {
++        final PalettedContainer<BlockState> s = this.states;
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> direct = this.paper$directBacking;
++        this.paper$directBacking = null;
++        if (s != null) {
++            s.paper$releaseColdBackingOnUnload();
++        }
++        if (direct != null) {
++            direct.releaseSnapshotLease();
++        }
++    }
++
+     public boolean paper$swapDirectBacking(
+         final int expectedEpoch,
+         final ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> next,
+@@ -250,6 +266,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         if (this.paper$sectionEpoch != expectedEpoch) {
+             return false;
+         }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> prevDirect = this.paper$directBacking;
+         this.paper$directBacking = next;
+         this.paper$uniformState = next == null ? uniformFallback : null;
+         final PalettedContainer<BlockState> s = this.states;
+@@ -259,6 +276,8 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             } else if (uniformFallback != null) {
+                 s.paper$installUniform(uniformFallback);
+             }
++        } else if (prevDirect != null && prevDirect != next) {
++            prevDirect.onDetachedFromContainer();
+         }
+         if (next != null) {
+             this.goldleaf$lightOpacityHint = next.lightOpacityHint();
+@@ -292,10 +311,13 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+                 hasSpecial = true;
+             }
+         }
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> prevDirect = this.paper$directBacking;
+         this.paper$directBacking = coldBacking;
+         this.paper$uniformState = null;
+         if (this.states != null) {
+             this.states.paper$attachColdBacking(coldBacking, palette[0]);
++        } else if (prevDirect != null && prevDirect != coldBacking) {
++            prevDirect.onDetachedFromContainer();
+         }
+         this.nonEmptyBlockCount = nonEmptyCount;
+         this.fluidCount = fluidCount;
+@@ -883,8 +905,12 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     public void read(final FriendlyByteBuf buffer) {
+         this.nonEmptyBlockCount = buffer.readShort();
+         this.fluidCount = buffer.readShort();
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> prevDirect = this.paper$directBacking;
+         this.paper$directBacking = null;
+         this.paper$uniformState = null;
++        if (prevDirect != null && (this.states == null || this.states.paper$getColdBacking() != prevDirect)) {
++            prevDirect.onDetachedFromContainer();
++        }
+         this.getStates().read(buffer);
+         PalettedContainer<Holder<Biome>> biomes = this.biomes.recreate();
+         biomes.read(buffer);
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index cf727954dde8d0f0041c8fecba40f1722f551294..b229c57771e45aaffd69989219a4ae95f5afa6ce 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -174,7 +174,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> backing,
+         final T uniformFallback
+     ) {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> prev = this.paper$coldBacking;
+         this.paper$coldBacking = backing;
++        if (prev != null && prev != backing) {
++            prev.onDetachedFromContainer();
++        }
+         final Configuration cfg = this.strategy.getConfigurationForBitCount(0);
+         final Palette<T> palette = cfg.createPalette(this.strategy, List.of(uniformFallback));
+         final BitStorage storage = new ZeroBitStorage(this.strategy.entryCount());
+@@ -182,7 +186,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public void paper$detachColdBacking() {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> prev = this.paper$coldBacking;
+         this.paper$coldBacking = null;
++        if (prev != null) {
++            prev.onDetachedFromContainer();
++        }
+     }
+ 
+     /**
+@@ -212,11 +220,16 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         backing.copyInto(materialized);
+         this.data = materialized.data;
+         this.paper$coldBacking = null;
++        backing.onDetachedFromContainer();
+         return true;
+     }
+ 
+     public void paper$installUniform(final T value) {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> prev = this.paper$coldBacking;
+         this.paper$coldBacking = null;
++        if (prev != null) {
++            prev.onDetachedFromContainer();
++        }
+         final Configuration cfg = this.strategy.getConfigurationForBitCount(0);
+         final Palette<T> palette = cfg.createPalette(this.strategy, List.of(value));
+         final BitStorage storage = new ZeroBitStorage(this.strategy.entryCount());
+@@ -225,7 +238,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public void paper$installLinear4Bit(final List<T> uniqueValues, final long[] raw4BitLongs) {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> prev = this.paper$coldBacking;
+         this.paper$coldBacking = null;
++        if (prev != null) {
++            prev.onDetachedFromContainer();
++        }
+         final Configuration cfg = this.strategy.getConfigurationForBitCount(4);
+         final Palette<T> palette = cfg.createPalette(this.strategy, uniqueValues);
+         final BitStorage storage = new SimpleBitStorage(4, this.strategy.entryCount(), raw4BitLongs);
+@@ -240,7 +257,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+      * {@code Configuration.Global} registry-ID repacking matches vanilla exactly.
+      */
+     public void paper$installPackedBiomes(final List<T> paletteValues, final long @Nullable [] packedLongs) {
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> prev = this.paper$coldBacking;
+         this.paper$coldBacking = null;
++        if (prev != null) {
++            prev.onDetachedFromContainer();
++        }
+         if (paletteValues == null || paletteValues.isEmpty()) {
+             return;
+         }
+@@ -413,7 +434,11 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     }
+ 
+     public synchronized void read(final FriendlyByteBuf buffer) { // Paper - synchronize
++        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<T> prev = this.paper$coldBacking;
+         this.paper$coldBacking = null;
++        if (prev != null) {
++            prev.onDetachedFromContainer();
++        }
+         this.acquire();
+ 
+         try {

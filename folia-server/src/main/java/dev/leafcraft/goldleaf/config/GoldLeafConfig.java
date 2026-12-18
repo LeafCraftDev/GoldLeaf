@@ -56,6 +56,7 @@ public final class GoldLeafConfig {
         java.util.List.of("protocols", "jade-enabled"),
         java.util.List.of("protocols", "appleskin-enabled"),
         java.util.List.of("protocols", "map-world-id-enabled"),
+        java.util.List.of("lod", "enabled"),
         java.util.List.of("bots", "enabled"),
         java.util.List.of("security", "disable-chat-signing"),
         java.util.List.of("sharding", "enabled")
@@ -94,6 +95,10 @@ public final class GoldLeafConfig {
     @Setting("protocols")
     @Comment("Opt-in region-safe technical client protocol SPI settings (all protocols default false; ADR-010).")
     public Protocols protocols = new Protocols();
+
+    @Setting("lod")
+    @Comment("Opt-in zero-copy .lca LOD supply pipeline (goldleaf:lod_v1) for Voxy and Distant Horizons companion clients (default false; goldleaf-ADR-052).")
+    public Lod lod = new Lod();
 
     @Setting("anti-exploit")
     @Comment("Adaptive per-player chunk-gen backpressure and decode-time packet/NBT hardening (ADR-012).")
@@ -805,6 +810,66 @@ public final class GoldLeafConfig {
     }
 
     @ConfigSerializable
+    public static final class Lod {
+
+        @Setting("enabled")
+        @Comment("Enables GoldLeaf's zero-copy .lca LOD supply channel (goldleaf:lod_v1) for Voxy and Distant Horizons companion clients (default false; goldleaf-ADR-052).")
+        public boolean enabled = false;
+
+        @Setting("max-radius-chunks")
+        @Comment("Maximum LOD streaming radius in chunks around each player ([16, 1024], default 256; goldleaf-ADR-052).")
+        public int maxRadiusChunks = 256;
+
+        @Setting("workers")
+        @Comment("Bounded daemon worker threads for off-tick .lca/VRAM LOD encoding ([1, 16], default 2; goldleaf-ADR-052, S-002).")
+        public int workers = 2;
+
+        @Setting("max-inflight-per-player")
+        @Comment("Maximum concurrent in-flight LOD chunk reads per player ([4, 1024], default 128; goldleaf-ADR-052).")
+        public int maxInflightPerPlayer = 128;
+
+        @Setting("max-inflight-global")
+        @Comment("Maximum concurrent in-flight LOD chunk reads across all players ([16, 8192], default 512; goldleaf-ADR-052).")
+        public int maxInflightGlobal = 512;
+
+        @Setting("max-batch-size")
+        @Comment("Maximum chunk coordinates accepted in a single CHUNK_REQUEST_BATCH frame ([1, 128], default 64; goldleaf-ADR-052).")
+        public int maxBatchSize = 64;
+
+        @Setting("max-requests-per-second-per-player")
+        @Comment("Maximum LOD chunk requests accepted per player per second ([8, 8192], default 512; goldleaf-ADR-052).")
+        public int maxRequestsPerSecondPerPlayer = 512;
+
+        @Setting("max-bytes-per-second-per-player")
+        @Comment("Maximum outbound LOD wire bytes per player per second ([65536, 134217728], default 4194304 = 4 MiB/s; goldleaf-ADR-052).")
+        public int maxBytesPerSecondPerPlayer = 4 * 1024 * 1024;
+
+        @Setting("realtime-updates-enabled")
+        @Comment("Pushes coalesced CHUNK_INVALIDATE notices when chunks inside a viewer's LOD radius mutate (default true; goldleaf-ADR-052).")
+        public boolean realtimeUpdatesEnabled = true;
+
+        @Setting("sync-on-load-enabled")
+        @Comment("Allows clients to send local chunk epoch receipts to skip unchanged LOD chunks on rejoin (default true; goldleaf-ADR-052).")
+        public boolean syncOnLoadEnabled = true;
+
+        @Setting("surface-only-when-antixray")
+        @Comment("When Paper Anti-Xray is active on a world, restricts LOD frames to exposed/surface sections so underground ores are never leaked (default true; goldleaf-ADR-052).")
+        public boolean surfaceOnlyWhenAntixray = true;
+
+        @Setting("distant-gen-enabled")
+        @Comment("Allows strictly rate-capped asynchronous generation of missing outer LOD chunks via GoldLeaf's chunk/GPU worldgen pipeline (default false; goldleaf-ADR-052).")
+        public boolean distantGenEnabled = false;
+
+        @Setting("distant-gen-max-per-second-per-player")
+        @Comment("Maximum missing LOD chunks queued for distant generation per player per second ([1, 1024], default 16; goldleaf-ADR-052).")
+        public int distantGenMaxPerSecondPerPlayer = 16;
+
+        @Setting("distant-gen-max-inflight-global")
+        @Comment("Global cap on concurrent distant-generation LOD chunk loads across all players ([1, 1024], default 64; goldleaf-ADR-052).")
+        public int distantGenMaxInflightGlobal = 64;
+    }
+
+    @ConfigSerializable
     public static final class AntiExploit {
 
         @Setting("chunk-gen-backpressure-enabled")
@@ -956,12 +1021,20 @@ public final class GoldLeafConfig {
         public int offheapReadCacheSlots = -1;
 
         @Setting("max-offheap-slab-mb")
-        @Comment("Unified byte cap in MiB across all live NativeOffHeapAllocator blocks and OpenCL-pinned ActiveSlabs (-1 auto-scales to JVM max heap [64/256/512 MiB], 0 disables cap, or >= 16).")
+        @Comment("Unified byte cap in MiB across all live NativeOffHeapAllocator blocks and OpenCL-pinned ActiveSlabs (-1 auto-scales to JVM max heap [64/384/768 MiB] or dynamic total-ram-limit-mb floor, 0 disables cap, or >= 16).")
         public int maxOffheapSlabMb = -1;
 
+        @Setting("total-ram-limit-mb")
+        @Comment("Optional shared total-process RAM limit in MiB (0 disables dynamic C budgeting and uses static max-offheap-slab-mb; >= 1024 dynamically scales C off-heap headroom against total - overhead - committed JVM heap; overrideable via -Dgoldleaf.ramLimitMb=<N>; goldleaf-ADR-053).")
+        public int totalRamLimitMb = 0;
+
+        @Setting("gpu-writer-slab-headroom-mb")
+        @Comment("Dedicated MiB band reserved inside max-offheap-slab-mb exclusively for GPU DMA writer slabs so CPU .lca residency cannot starve GPU terrain waves (-1 auto-scales on GPU hosts [0 on CPU-only], 0 disables, or >= 8 and <= max-offheap-slab-mb/2; goldleaf-ADR-053).")
+        public int gpuWriterSlabHeadroomMb = -1;
+
         @Setting("vram-chunk-tier-enabled")
-        @Comment("Enables the off-tick clean-.lca discrete-GPU VRAM L2 chunk cache between RAM and SSD (default true; automatically disabled on CPU-only hosts and unified-memory GPUs/APUs; SSD remains 100% authoritative for crash durability; goldleaf-ADR-038, goldleaf-ADR-045).")
-        public boolean vramChunkTierEnabled = true;
+        @Comment("Enables the off-tick clean-.lca discrete-GPU VRAM L2 chunk cache between RAM and SSD (default false per goldleaf-ADR-053 STATICMEM-03 containment until zero-copy VRAM ingest/activation lands; automatically disabled on CPU-only hosts and unified-memory GPUs/APUs; SSD remains 100% authoritative for crash durability; goldleaf-ADR-038, goldleaf-ADR-045, goldleaf-ADR-053).")
+        public boolean vramChunkTierEnabled = false;
 
         @Setting("vram-chunk-tier-max-mb")
         @Comment("VRAM budget in MiB for the discrete-GPU clean-.lca L2 chunk cache (-1 auto-scales to min(2048 MiB, 25% device global VRAM), 0 disables, or >= 64; goldleaf-ADR-038, goldleaf-ADR-045).")
@@ -1232,8 +1305,12 @@ public final class GoldLeafConfig {
         public boolean smtHeadroomPacing = false;
 
         @Setting("apply-pool-threads")
-        @Comment("Bounded CPU worker count for parallel GPU wave hostApply writeback (0 = auto max(2, cores/2), range 0..64).")
+        @Comment("Bounded CPU worker count for parallel GPU wave hostApply writeback (0 = auto max(2, min(8, cores/(4*gpus))), range 0..64).")
         public int applyPoolThreads = 0;
+
+        @Setting("native-cpu-spillover-threads")
+        @Comment("Dedicated shared Tier-1 Native CPU spillover thread pool size for GPU-declined and sparse hybrid waves (0 = auto hardware-envelope paced via WorldgenWorkerPacer, range 0..64; goldleaf-ADR-029, goldleaf-ADR-053).")
+        public int nativeCpuSpilloverThreads = 0;
 
         @Setting("gpu-surface-enabled")
         @Comment("Opt-in fused GPU 4-bit TERRAIN+SURFACE stratification (auto-active in parity-mode 'fast'; disabled by default in 'vanilla-exact' to preserve vanilla SurfaceRules).")
@@ -1588,8 +1665,16 @@ public final class GoldLeafConfig {
         public int parallelPathfindingMaxNodes = 256;
 
         @Setting("travel-spawn-damping-enabled")
-        @Comment("Suppresses transient natural mob spawns in chunks where every non-spectator player within 128 blocks is sustained fast-traveling (sprint-jump, boat, horse, elytra); any stationary/walking/AFK player preserves 100% vanilla spawning (default true; goldleaf-ADR-008).")
+        @Comment("Pressure-gated fast-travel spawn damping: when region 5s rolling MSPT >= enter-mspt OR region loaded entities >= enter-entities, suppresses transient natural mob spawns in chunks where every non-spectator player within 128 blocks is sustained fast-traveling; 0% effect on healthy 20 TPS regions and around any stationary/walking/AFK player (default true; goldleaf-ADR-008).")
         public boolean travelSpawnDampingEnabled = true;
+
+        @Setting("travel-spawn-damping-enter-mspt")
+        @Comment("Region rolling 5s MSPT threshold (ms) above which travel spawn damping engages ([0.0, 200.0], default 30.0; 0.0 = always active when enabled; goldleaf-ADR-008).")
+        public double travelSpawnDampingEnterMspt = 30.0D;
+
+        @Setting("travel-spawn-damping-enter-entities")
+        @Comment("Region loaded entity count threshold above which travel spawn damping engages ([0, 100000], default 400; 0 = disable entity-count trigger; goldleaf-ADR-008).")
+        public int travelSpawnDampingEnterEntities = 400;
 
         @Setting("travel-spawn-damping-speed-bps")
         @Comment("Horizontal speed EMA threshold (blocks/second) classifying a player as fast-traveling ([2.0, 100.0], default 7.0; walking is ~4.3, sprinting ~5.6, elytra 20-33).")
@@ -1699,6 +1784,7 @@ public final class GoldLeafConfig {
     private record ActiveOpenClKey(
         Path cacheDir,
         int applyPoolThreads,
+        int nativeCpuSpilloverThreads,
         int waveMaxSize,
         int waveFlushDeadlineMs,
         boolean openclMultiGpuEnabled,
@@ -1709,6 +1795,7 @@ public final class GoldLeafConfig {
     private record ActiveVulkanKey(
         Path cacheDir,
         int applyPoolThreads,
+        int nativeCpuSpilloverThreads,
         int waveMaxSize,
         int waveFlushDeadlineMs,
         int deviceIndex
@@ -1816,6 +1903,7 @@ public final class GoldLeafConfig {
         final ActiveOpenClKey desiredKey = new ActiveOpenClKey(
             cacheDir,
             loaded.worldgen.applyPoolThreads,
+            loaded.worldgen.nativeCpuSpilloverThreads,
             loaded.worldgen.waveMaxSize,
             loaded.worldgen.waveFlushDeadlineMs,
             useMultiGpu,
@@ -1849,12 +1937,13 @@ public final class GoldLeafConfig {
                 names.append('#').append(i).append('=').append(dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.deviceName(i));
             }
             LOGGER.info(
-                "[GoldLeaf-OpenCL] Registered MultiGpuTerrainAccelerator ({} GPUs: [{}], parityMode={}, waveMaxSize={}, waveFlushDeadlineMs={}ms, cacheDir={})",
+                "[GoldLeaf-OpenCL] Registered MultiGpuTerrainAccelerator ({} GPUs: [{}], parityMode={}, waveMaxSize={}, waveFlushDeadlineMs={}ms, spilloverThreads={}, cacheDir={})",
                 detectedDevices,
                 names,
                 loaded.worldgen.parityMode,
                 loaded.worldgen.waveMaxSize,
                 loaded.worldgen.waveFlushDeadlineMs,
+                multiAccel.sharedSpilloverThreadCount(),
                 cacheDir
             );
             return;
@@ -1867,12 +1956,13 @@ public final class GoldLeafConfig {
         dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.register(accel);
         activeOpenClKey = desiredKey;
         LOGGER.info(
-            "[GoldLeaf-OpenCL] Registered native IR-OpenCL TerrainGenerationAccelerator (deviceIndex={}, device='{}', parityMode={}, waveMaxSize={}, waveFlushDeadlineMs={}ms, cacheDir={})",
+            "[GoldLeaf-OpenCL] Registered native IR-OpenCL TerrainGenerationAccelerator (deviceIndex={}, device='{}', parityMode={}, waveMaxSize={}, waveFlushDeadlineMs={}ms, spilloverThreads={}, cacheDir={})",
             targetDeviceIndex,
             dev.leafcraft.goldleaf.worldgen.GoldLeafOpenClBridge.deviceName(targetDeviceIndex),
             loaded.worldgen.parityMode,
             loaded.worldgen.waveMaxSize,
             loaded.worldgen.waveFlushDeadlineMs,
+            accel.nativeCpuSpilloverThreadCount(),
             cacheDir
         );
     }
@@ -1917,6 +2007,7 @@ public final class GoldLeafConfig {
         final ActiveVulkanKey desiredKey = new ActiveVulkanKey(
             cacheDir,
             loaded.worldgen.applyPoolThreads,
+            loaded.worldgen.nativeCpuSpilloverThreads,
             loaded.worldgen.waveMaxSize,
             loaded.worldgen.waveFlushDeadlineMs,
             targetDeviceIndex
@@ -1942,12 +2033,13 @@ public final class GoldLeafConfig {
         dev.leafcraft.goldleaf.worldgen.TerrainGenerationAccelerator.register(vkAccel);
         activeVulkanKey = desiredKey;
         LOGGER.info(
-            "[GoldLeaf-Vulkan] Registered native IR-Vulkan SPIR-V TerrainGenerationAccelerator (deviceIndex={}, device='{}', unifiedMemory={}, parityMode={}, waveMaxSize={}, cacheDir={})",
+            "[GoldLeaf-Vulkan] Registered native IR-Vulkan SPIR-V TerrainGenerationAccelerator (deviceIndex={}, device='{}', unifiedMemory={}, parityMode={}, waveMaxSize={}, spilloverThreads={}, cacheDir={})",
             targetDeviceIndex,
             dev.leafcraft.goldleaf.worldgen.GoldLeafVulkanBridge.deviceName(targetDeviceIndex),
             dev.leafcraft.goldleaf.worldgen.GoldLeafVulkanBridge.deviceIsUnifiedMemory(targetDeviceIndex),
             loaded.worldgen.parityMode,
             loaded.worldgen.waveMaxSize,
+            vkAccel.nativeCpuSpilloverThreadCount(),
             cacheDir
         );
         return true;
@@ -2188,6 +2280,9 @@ public final class GoldLeafConfig {
         if (this.protocols == null) {
             this.protocols = new Protocols();
         }
+        if (this.lod == null) {
+            this.lod = new Lod();
+        }
         if (this.antiExploit == null) {
             this.antiExploit = new AntiExploit();
         }
@@ -2253,6 +2348,30 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml storage.max-offheap-slab-mb must be -1 (auto), 0 (unbounded), or >= 16, got "
                     + this.storage.maxOffheapSlabMb
+            );
+        }
+        if (this.storage.totalRamLimitMb != 0 && this.storage.totalRamLimitMb < 1024) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.total-ram-limit-mb must be 0 (disabled) or >= 1024, got "
+                    + this.storage.totalRamLimitMb
+            );
+        }
+        if (this.storage.gpuWriterSlabHeadroomMb != -1
+            && this.storage.gpuWriterSlabHeadroomMb != 0
+            && this.storage.gpuWriterSlabHeadroomMb < 8) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.gpu-writer-slab-headroom-mb must be -1 (auto), 0 (disabled), or >= 8, got "
+                    + this.storage.gpuWriterSlabHeadroomMb
+            );
+        }
+        if (this.storage.maxOffheapSlabMb >= 16
+            && this.storage.gpuWriterSlabHeadroomMb > this.storage.maxOffheapSlabMb / 2) {
+            throw new ConfigurateException(
+                "goldleaf.yml storage.gpu-writer-slab-headroom-mb ("
+                    + this.storage.gpuWriterSlabHeadroomMb
+                    + ") must be <= storage.max-offheap-slab-mb / 2 ("
+                    + (this.storage.maxOffheapSlabMb / 2)
+                    + ")"
             );
         }
         if (this.storage.vramChunkTierMaxMb != -1
@@ -2454,6 +2573,12 @@ public final class GoldLeafConfig {
                     + this.worldgen.applyPoolThreads
             );
         }
+        if (this.worldgen.nativeCpuSpilloverThreads < 0 || this.worldgen.nativeCpuSpilloverThreads > 64) {
+            throw new ConfigurateException(
+                "goldleaf.yml worldgen.native-cpu-spillover-threads must be in [0, 64], got "
+                    + this.worldgen.nativeCpuSpilloverThreads
+            );
+        }
         if (this.worldgen.gpuMinWaveSize < 1) {
             throw new ConfigurateException(
                 "goldleaf.yml worldgen.gpu-min-wave-size must be >= 1, got "
@@ -2636,6 +2761,60 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml protocols.max-packets-per-second must be >= 1, got "
                     + this.protocols.maxPacketsPerSecond
+            );
+        }
+        if (this.lod.maxRadiusChunks < 16 || this.lod.maxRadiusChunks > 1024) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.max-radius-chunks must be in [16, 1024], got "
+                    + this.lod.maxRadiusChunks
+            );
+        }
+        if (this.lod.workers < 1 || this.lod.workers > 16) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.workers must be in [1, 16], got "
+                    + this.lod.workers
+            );
+        }
+        if (this.lod.maxInflightPerPlayer < 4 || this.lod.maxInflightPerPlayer > 1024) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.max-inflight-per-player must be in [4, 1024], got "
+                    + this.lod.maxInflightPerPlayer
+            );
+        }
+        if (this.lod.maxInflightGlobal < 16 || this.lod.maxInflightGlobal > 8192) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.max-inflight-global must be in [16, 8192], got "
+                    + this.lod.maxInflightGlobal
+            );
+        }
+        if (this.lod.maxBatchSize < 1 || this.lod.maxBatchSize > 128) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.max-batch-size must be in [1, 128], got "
+                    + this.lod.maxBatchSize
+            );
+        }
+        if (this.lod.maxRequestsPerSecondPerPlayer < 8 || this.lod.maxRequestsPerSecondPerPlayer > 8192) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.max-requests-per-second-per-player must be in [8, 8192], got "
+                    + this.lod.maxRequestsPerSecondPerPlayer
+            );
+        }
+        if (this.lod.maxBytesPerSecondPerPlayer < 65_536 || this.lod.maxBytesPerSecondPerPlayer > 134_217_728) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.max-bytes-per-second-per-player must be in [65536, 134217728], got "
+                    + this.lod.maxBytesPerSecondPerPlayer
+            );
+        }
+        if (this.lod.distantGenMaxPerSecondPerPlayer < 1 || this.lod.distantGenMaxPerSecondPerPlayer > 1024) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.distant-gen-max-per-second-per-player must be in [1, 1024], got "
+                    + this.lod.distantGenMaxPerSecondPerPlayer
+            );
+        }
+        if (this.lod.distantGenMaxInflightGlobal < 1 || this.lod.distantGenMaxInflightGlobal > 1024) {
+            throw new ConfigurateException(
+                "goldleaf.yml lod.distant-gen-max-inflight-global must be in [1, 1024], got "
+                    + this.lod.distantGenMaxInflightGlobal
             );
         }
         if (this.antiExploit.chunkGenSaturationWatermark < 1) {
@@ -2989,6 +3168,20 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml entities.travel-spawn-damping-sustain-ticks must be in [1, 400], got "
                     + this.entities.travelSpawnDampingSustainTicks
+            );
+        }
+        if (!Double.isFinite(this.entities.travelSpawnDampingEnterMspt)
+            || this.entities.travelSpawnDampingEnterMspt < 0.0D
+            || this.entities.travelSpawnDampingEnterMspt > 200.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.travel-spawn-damping-enter-mspt must be in [0.0, 200.0], got "
+                    + this.entities.travelSpawnDampingEnterMspt
+            );
+        }
+        if (this.entities.travelSpawnDampingEnterEntities < 0 || this.entities.travelSpawnDampingEnterEntities > 100_000) {
+            throw new ConfigurateException(
+                "goldleaf.yml entities.travel-spawn-damping-enter-entities must be in [0, 100000], got "
+                    + this.entities.travelSpawnDampingEnterEntities
             );
         }
         if (!Double.isFinite(this.entities.regionSpawnRateLimitEnterMspt)

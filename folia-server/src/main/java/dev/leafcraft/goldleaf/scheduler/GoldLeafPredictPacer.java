@@ -108,6 +108,24 @@ public final class GoldLeafPredictPacer {
     }
 
     /**
+     * Resets all region-local AIMD limiters, token buckets, and chunk-gen lending state
+     * ({@code goldleaf-ADR-046} pool/split/merge hygiene).
+     */
+    public synchronized void reset() {
+        this.chunkGenLimiter.reset();
+        this.lcaIoLimiter.reset();
+        this.packetFlushLimiter.reset();
+        this.shardMigrationLimiter.reset();
+        this.chunkGenBucket.reset();
+        this.lcaIoBucket.reset();
+        this.packetFlushBucket.reset();
+        this.shardMigrationBucket.reset();
+        this.lastChunkGenActiveNanos = Long.MIN_VALUE;
+        this.lentToLcaIoNanos = 0L;
+        this.lentToPacketFlushNanos = 0L;
+    }
+
+    /**
      * Records active work on {@code lane} at {@code nowNanos}. Activity on
      * {@link WorkLane#CHUNK_GEN_DISPATCH} immediately reclaims all lent headroom with zero debt
      * carryover ({@code goldleaf-ADR-027} §2.1).
@@ -165,11 +183,14 @@ public final class GoldLeafPredictPacer {
         Objects.requireNonNull(lane, "lane");
         final AimdLimiter limiter = limiterFor(lane);
         final TickTokenBucket bucket = bucketFor(lane);
-        final boolean breached = msptMs > targetMsptMs;
+        final boolean breached = Double.isFinite(msptMs) && Double.isFinite(targetMsptMs) && msptMs > targetMsptMs;
+        final double breachSeverity = !breached
+            ? 0.0D
+            : Math.min(2.0D, (msptMs - targetMsptMs) / Math.max(1.0D, 50.0D - targetMsptMs));
         // AIMD breach feedback applies strictly to the evaluated lane (never penalizes CHUNK_GEN_DISPATCH for a borrower's breach).
-        final double publishedMs = limiter.evaluate(
+        final double publishedMs = limiter.evaluateGraded(
             limiter.ceiling(),
-            breached,
+            breachSeverity,
             Math.max(0L, signalLagNanos),
             stale,
             false,

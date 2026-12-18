@@ -40,7 +40,7 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
 - Gated behind `threading.contextual-region-splitting-enabled` (default `true`), `threading.contextual-region-split-enter-mspt` (default `35.0`), and `threading.contextual-region-split-cooldown-seconds` (default `20`).
 - Implemented via Layer 1 `io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi` and Layer 2 `dev.leafcraft.goldleaf.threading.GoldLeafContextualRegionSplitPolicy` registered in `ThreadingBootstrapRegistrar`.
 - **Folia Regionizer Halo Invariant Proof:**
-  - Every non-empty `ThreadedRegionSection` (`chunkCount > 0`) MUST retain its complete `emptySectionCreateRadius` halo inside its own region so `CollisionUtil#isTickThreadFor(..., 4)` and `nonEmptyNeighbourBits` remain exact.
+  - Every non-empty `ThreadedRegionSection` (`chunkCount > 0`) MUST retain its complete `emptySectionCreateRadius` halo inside its own region so `TickThread#isTickThreadFor(..., 4)` (called from `CollisionUtil`) and `nonEmptyNeighbourBits` remain exact.
   - In `ThreadedRegionizer#addChunk`: contextual fencing ONLY skips merges into an empty neighbor section (`neighbourSection.isEmpty()`) at `Math.max(Math.abs(dx), Math.abs(dz)) > this.emptySectionCreateRadius` when the neighbor region is overloaded (`>= enterMspt`) with `idleTickThreads > 0` and outside cooldown. All `<= emptySectionCreateRadius` and non-empty neighbors merge unconditionally.
   - In `ThreadedRegionizer#onRegionRelease`: when overloaded with idle threads and outside cooldown, `removeDeadSections` bypasses `maxDeadRegionPercent = 1/6`, and forced BFS runs for bounded region sizes (`sectionCount in [4, 1024]`, keeping lock-held work bounded under `regionLock`). Inside BFS, edges are skipped ONLY when **both** `curr.isEmpty()` and `candidate.isEmpty()`, inspecting `recalculateSections.get(neighbourKey)` before removing so `candidate` stays intact for its own non-empty cluster.
   - At `grid-exponent: 4`, two non-empty clusters separated by `2` empty sections (`32` chunks / `512` blocks, e.g. `x=0` and `x=3`) split cleanly into `{0, 1}` and `{2, 3}` while keeping every active section's `16`-chunk halo; clusters separated by `1` empty section (`x=0` and `x=2`, sharing `x=1`) never split; activating a chunk inside `x=1` or `x=2` merges the two regions automatically on `addChunk`.
@@ -72,3 +72,13 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
   - `./gradlew :folia-server:test` (`ParallelNaturalSpawnerProposalTest`, `ContextualRegionSplitTest`, `ParallelMobEngineParityTest`, `GoldLeafTestSuite`)
   - `./gradlew rebuildPatches` + `python3 GoldLeaf/scripts/patch_static_audit.py` (`0` errors, strict `GL-PATCH-001`)
   - Live `bamboo` benchmarks via `scripts/bench_goldleaf_suite.py` comparing Stock Folia `26.3` against Tracks 2, 1, 3 individually and stacked.
+
+
+---
+
+## References
+
+- Related ADRs: [`goldleaf-ADR-003`](goldleaf-ADR-003-gradient-modeled-region-threading-and-small-machine-overhead-elimination.md), [`goldleaf-ADR-008`](goldleaf-ADR-008-mob-ai-optimization-boundary-and-farm-parity-gate.md), [`goldleaf-ADR-028`](goldleaf-ADR-028-native-c11-simd-accelerator-boundary-via-jdk25-ffm.md), [`goldleaf-ADR-035`](goldleaf-ADR-035-write-through-dma-entity-compute-slab-and-heterogeneous-entity-offload.md), [`goldleaf-ADR-039`](goldleaf-ADR-039-networking-allocations-regionizer-fanout-and-c11-voxel-arena.md)
+- External Literature & Upstream Heritage:
+  - G. L. Steele Jr., D. Lea, & C. H. Flood, *"Fast Splittable Pseudorandom Number Generators,"* *ACM OOPSLA '14*, pp. 453–472, 2014, [DOI: 10.1145/2660193.2660195](https://doi.org/10.1145/2660193.2660195) (SplitMix64).
+  - [`PaperMC/Folia`](https://github.com/PaperMC/Folia) (`ThreadedRegionizer` & `NaturalSpawner`).

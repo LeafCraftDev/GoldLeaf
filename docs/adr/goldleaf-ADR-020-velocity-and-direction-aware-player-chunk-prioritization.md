@@ -28,7 +28,7 @@ Introduce a thin Layer 1 SPI (`ca.spottedleaf.moonrise.spi.PlayerChunkPrioritySp
      - Deterministic tie-breakers (`Integer.compare(distSq1, distSq2)`, then `Long.compare(c1, c2)`) guarantee a strict total order for `LongHeapPriorityQueue`.
 
 2. **EMA Position-Delta Velocity + Facing-Yaw Blending:**
-   - Server-side `ServerPlayer#getDeltaMovement()` is frequently zeroed during creative flight and client-driven movement. `PlayerChunkLoaderData` therefore tracks horizontal displacement `(player.getX() - prevPosX, player.getZ() - prevPosZ)` per tick with an exponential moving average (`EMA`), which accurately reflects walking, sprinting, elytra, boats, and high-speed creative flight (`/flyspeed`).
+   - Server-side `Entity#getDeltaMovement()` (on `ServerPlayer`) is frequently zeroed during creative flight and client-driven movement. `PlayerChunkLoaderData` therefore tracks horizontal displacement `(player.getX() - prevPosX, player.getZ() - prevPosZ)` per tick with an exponential moving average (`EMA`), which accurately reflects walking, sprinting, elytra, boats, and high-speed creative flight (`/flyspeed`).
    - Facing direction `(lookX, lookZ)` is derived from `player.getYRot()` (`-sin(yawRad), cos(yawRad)`).
    - At low speed (`speed <= 0.15` blocks/tick), the heading uses the facing vector with eccentricity `lookBias` (default `0.45`). As speed rises toward `1.0` blocks/tick (~`20` blocks/sec), the heading smoothly blends toward the normalized velocity vector and eccentricity scales linearly from `lookBias` to `velocityBias` (default `0.75`), ensuring sideways or backward flight still prioritizes the actual travel trajectory.
 

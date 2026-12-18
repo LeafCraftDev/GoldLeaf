@@ -54,6 +54,7 @@ public final class TrackerEntityStormGovernor {
     private int stormThreshold = 256;
     private int spawnBudgetPerViewer = 64;
     private int minCosmeticRange = 16;
+    private int exhaustedViewerCount;
     private @org.jspecify.annotations.Nullable DormantTrackerPark activePark;
 
     // Telemetry counters
@@ -125,11 +126,13 @@ public final class TrackerEntityStormGovernor {
         if (!this.viewerCosmeticSpawns.isEmpty()) {
             this.viewerCosmeticSpawns.clear();
         }
-        // Amortize O(E) per-chunk recount across 10 ticks while entity count is steady
+        this.exhaustedViewerCount = 0;
+        // Amortize O(E) per-chunk recount across 20 ticks while entity count drift is <= 3%
+        final int driftTolerance = Math.max(64, this.lastCountedTotal >> 5);
         if (this.lastCountTickId != Long.MIN_VALUE
-            && effectiveTotal == this.lastCountedTotal
+            && Math.abs(effectiveTotal - this.lastCountedTotal) <= driftTolerance
             && (tickId - this.lastCountTickId) >= 0L
-            && (tickId - this.lastCountTickId) < 10L) {
+            && (tickId - this.lastCountTickId) < 20L) {
             return;
         }
 
@@ -167,6 +170,11 @@ public final class TrackerEntityStormGovernor {
         return this.chunkNonPlayerCounts.get(chunkKey) + parked;
     }
 
+    /** Returns the configured chunk non-player storm threshold ({@code <= 0} when disabled). */
+    public int stormThreshold() {
+        return this.stormThreshold;
+    }
+
     /** Returns {@code true} if {@code nonPlayerEntitiesInChunk} exceeds the active storm threshold. */
     public boolean isStormActive(final int nonPlayerEntitiesInChunk) {
         return this.stormThreshold > 0 && nonPlayerEntitiesInChunk > this.stormThreshold;
@@ -192,9 +200,19 @@ public final class TrackerEntityStormGovernor {
         if (entity instanceof Mob) {
             return TIER_MOB;
         }
-        if (entity instanceof ItemEntity
-            || entity instanceof ExperienceOrb
-            || ((entity instanceof AbstractBoat || entity instanceof AbstractMinecart) && !entity.isVehicle())) {
+        if (entity instanceof ItemEntity || entity instanceof ExperienceOrb) {
+            return TIER_COSMETIC;
+        }
+        if (entity instanceof AbstractBoat || entity instanceof AbstractMinecart) {
+            if (!entity.isVehicle()) {
+                return TIER_COSMETIC;
+            }
+            final java.util.List<Entity> passengers = entity.getPassengers();
+            for (int i = 0, n = passengers.size(); i < n; i++) {
+                if (passengers.get(i) instanceof net.minecraft.world.entity.LivingEntity) {
+                    return TIER_MOB;
+                }
+            }
             return TIER_COSMETIC;
         }
         return TIER_MOB;
@@ -211,6 +229,7 @@ public final class TrackerEntityStormGovernor {
         }
         if (tickId != this.activeTickId) {
             this.viewerCosmeticSpawns.clear();
+            this.exhaustedViewerCount = 0;
             this.activeTickId = tickId;
         }
         final int used = this.viewerCosmeticSpawns.get(viewerEntityId);
@@ -218,8 +237,20 @@ public final class TrackerEntityStormGovernor {
             this.totalDeferredSpawns++;
             return false;
         }
-        this.viewerCosmeticSpawns.put(viewerEntityId, used + 1);
+        final int nextUsed = used + 1;
+        this.viewerCosmeticSpawns.put(viewerEntityId, nextUsed);
+        if (nextUsed >= this.spawnBudgetPerViewer) {
+            this.exhaustedViewerCount++;
+        }
         return true;
+    }
+
+    /**
+     * Returns {@code true} when every local player in the region has already exhausted their
+     * per-tick cosmetic spawn budget during an active storm ({@code O(1)} check).
+     */
+    public boolean areAllViewersBudgetExhausted(final int localPlayerCount) {
+        return this.anyStormChunkThisTick && localPlayerCount > 0 && this.exhaustedViewerCount >= localPlayerCount;
     }
 
     /** Convenience overload taking a {@link ServerPlayer} viewer. */
@@ -270,6 +301,7 @@ public final class TrackerEntityStormGovernor {
     public void reset() {
         this.chunkNonPlayerCounts.clear();
         this.viewerCosmeticSpawns.clear();
+        this.exhaustedViewerCount = 0;
         this.anyStormChunkThisTick = false;
         this.activeTickId = Long.MIN_VALUE;
         this.lastCountTickId = Long.MIN_VALUE;

@@ -353,6 +353,108 @@ class GoldLeafCrowdOffloadTest {
         assertEquals(37L, CrowdOffloadCoordinator.computeStaggerOffsetMs(3, 4));
     }
 
+    @Test
+    void idleSectionsRetainZeroHysteresisWindowsAndAbandonedPressureWindowsStayBounded() {
+        final CrowdOffloadCoordinator coordinator = new CrowdOffloadCoordinator();
+
+        // 20,000 idle sections (neither under pressure nor releasing) must retain zero map entries (S-002)
+        for (int i = 0; i < 20_000; i++) {
+            final var action = coordinator.evaluateSectionHysteresis(
+                new CrowdOffloadCoordinator.SectionCoordKey("minecraft:overworld", i, 0),
+                5, 10.0D, 0, 4, 80, 55, 35.0D, 5_000L, 10_000L, 1_000L + i
+            );
+            assertEquals(CrowdOffloadCoordinator.HysteresisAction.NONE, action);
+        }
+        assertEquals(0, coordinator.trackedHysteresisWindowCount(), "Idle sections must never allocate hysteresis windows");
+
+        // Returning from pressured -> neutral immediately removes the section's window
+        final var activeKey = new CrowdOffloadCoordinator.SectionCoordKey("minecraft:overworld", 99, 99);
+        coordinator.evaluateSectionHysteresis(activeKey, 90, 40.0D, 0, 4, 80, 55, 35.0D, 5_000L, 10_000L, 50_000L);
+        assertEquals(1, coordinator.trackedHysteresisWindowCount());
+        coordinator.evaluateSectionHysteresis(activeKey, 10, 12.0D, 0, 4, 80, 55, 35.0D, 5_000L, 10_000L, 51_000L);
+        assertEquals(0, coordinator.trackedHysteresisWindowCount(), "Return to neutral must immediately reclaim window");
+
+        // 10,000 abandoned pressured sections stay strictly bounded at MAX_HYSTERESIS_WINDOWS (4096)
+        for (int i = 0; i < 10_000; i++) {
+            coordinator.evaluateSectionHysteresis(
+                new CrowdOffloadCoordinator.SectionCoordKey("minecraft:overworld", i, 1),
+                95, 42.0D, 0, 4, 80, 55, 35.0D, 5_000L, 10_000L, 100_000L + i
+            );
+        }
+        assertTrue(
+            coordinator.trackedHysteresisWindowCount() <= CrowdOffloadCoordinator.MAX_HYSTERESIS_WINDOWS,
+            "Abandoned hysteresis windows must remain <= " + CrowdOffloadCoordinator.MAX_HYSTERESIS_WINDOWS
+        );
+
+        // Idle TTL pruning reclaims stale abandoned windows cleanly
+        final int pruned = coordinator.pruneExpiredHysteresisWindows(200_000L, 30_000L);
+        assertTrue(pruned > 0);
+        assertEquals(0, coordinator.trackedHysteresisWindowCount());
+    }
+
+    @Test
+    void leakyHysteresisScalesUpUnder989PercentJitteryOverloadAndReclaimsWindowAfterDecay() {
+        final CrowdOffloadCoordinator coordinator = new CrowdOffloadCoordinator();
+        final var key = new CrowdOffloadCoordinator.SectionCoordKey("minecraft:overworld", 7, -3);
+
+        // 98.9% overload: 89 samples at 45 ms (>= 40 ms), 1 sample at 39 ms (neutral) every 90 samples (100ms step, 5 min)
+        int scaleUps = 0;
+        long nowMs = 1_000_000L;
+        for (int step = 0; step < 3_000; step++) {
+            nowMs += 100L;
+            final double mspt = (step % 90 == 89) ? 39.0D : 45.0D;
+            final var action = coordinator.evaluateSectionHysteresis(
+                key, 60, mspt, 0, 4, 80, 55, 40.0D, 10_000L, 15_000L, nowMs
+            );
+            if (action == CrowdOffloadCoordinator.HysteresisAction.SCALE_UP) {
+                scaleUps++;
+            }
+        }
+        assertTrue(scaleUps >= 20, "98.9% jittery overload must trigger SCALE_UP cleanly, got " + scaleUps);
+
+        // Sustained neutral ticks decay remaining accumulator back to 0 and remove the window from the map
+        for (int step = 0; step < 200; step++) {
+            nowMs += 100L;
+            coordinator.evaluateSectionHysteresis(
+                key, 20, 15.0D, 0, 4, 80, 55, 40.0D, 10_000L, 15_000L, nowMs
+            );
+        }
+        assertEquals(0, coordinator.trackedHysteresisWindowCount(), "Decayed neutral section window must be removed");
+    }
+
+    @Test
+    void hysteresisReleaseScaleDownStaggerBoundariesAndClearCleanup() {
+        final CrowdOffloadCoordinator coordinator = new CrowdOffloadCoordinator();
+        assertEquals(0L, CrowdOffloadCoordinator.computeStaggerOffsetMs(0, 1));
+        assertEquals(0L, CrowdOffloadCoordinator.computeStaggerOffsetMs(0, 0));
+
+        final var key = new CrowdOffloadCoordinator.SectionCoordKey("minecraft:overworld", 3, 4);
+        // Active offload count = 1, below releaseThreshold (55) and below msptThreshold (35.0) -> accumulates release -> SCALE_DOWN
+        long nowMs = 10_000L;
+        CrowdOffloadCoordinator.HysteresisAction lastAction = CrowdOffloadCoordinator.HysteresisAction.NONE;
+        for (int step = 0; step < 12; step++) {
+            nowMs += 1_000L;
+            lastAction = coordinator.evaluateSectionHysteresis(
+                key, 20, 15.0D, 1, 4, 80, 55, 35.0D, 5_000L, 10_000L, nowMs
+            );
+            if (lastAction == CrowdOffloadCoordinator.HysteresisAction.SCALE_DOWN) {
+                break;
+            }
+        }
+        assertEquals(CrowdOffloadCoordinator.HysteresisAction.SCALE_DOWN, lastAction);
+
+        // pruneExpiredHysteresisWindows respects exact maxIdleMs boundary and clear() wipes state
+        coordinator.clear();
+        final var k2 = new CrowdOffloadCoordinator.SectionCoordKey("minecraft:overworld", 8, 9);
+        coordinator.evaluateSectionHysteresis(k2, 90, 42.0D, 0, 4, 80, 55, 35.0D, 5_000L, 10_000L, 100_000L);
+        assertEquals(0, coordinator.pruneExpiredHysteresisWindows(109_999L, 10_000L));
+        assertEquals(1, coordinator.trackedHysteresisWindowCount());
+        assertEquals(1, coordinator.pruneExpiredHysteresisWindows(110_000L, 10_000L));
+        coordinator.evaluateSectionHysteresis(k2, 90, 42.0D, 0, 4, 80, 55, 35.0D, 5_000L, 10_000L, 120_000L);
+        coordinator.clear();
+        assertEquals(0, coordinator.trackedHysteresisWindowCount());
+    }
+
     private static GoldLeafShardEngine createNode(
         final String nodeId,
         final String localeGroup,

@@ -469,10 +469,12 @@ forbid:
   - `GoldLeaf/folia-server/minecraft-patches/features/0042-Paper-Layer-1-zero-lambda-Connection-hot-loop-allocs.patch`
   - `GoldLeaf/folia-server/minecraft-patches/features/0044-GoldLeaf-Sparse-LcaNativeChunk-residency-direct-LCA-.patch`
   - `GoldLeaf/folia-server/minecraft-patches/features/0046-GoldLeaf-Milestones-3-6-worldgen-tight-heap-backpres.patch`
-  - `GoldLeaf/docs/SCORECARD.md` (Metric 4 — Resting `PSS` & Marginal `MiB / player`)
-- Foundational Systems Literature:
-  - T. E. Hart, P. E. McKenney, A. D. Brown, *"Performance of Memory Reclamation for Lockless Synchronization,"* *Journal of Parallel and Distributed Computing (JPDC)*, 67(12):1270–1285, 2007 (QSBR & EBR reclamation bounds).
-  - P. E. McKenney & J. D. Slingwine, *"Read-Copy Update: Using Execution History to Solve Concurrency Problems,"* *PDCS*, 1998.
+  - `GoldLeaf/docs/testing/SCORECARD.md` (Metric 4 — Resting `PSS` & Marginal `MiB / player`)
+- Foundational Systems Literature & External Libraries:
+  - T. E. Hart, P. E. McKenney, A. D. Brown, & J. Walpole, *"Performance of Memory Reclamation for Lockless Synchronization,"* *Journal of Parallel and Distributed Computing (JPDC)*, 67(12):1270–1285, 2007, [DOI: 10.1016/j.jpdc.2007.04.010](https://doi.org/10.1016/j.jpdc.2007.04.010) (QSBR & EBR reclamation bounds).
+  - P. E. McKenney & J. D. Slingwine, *"Read-Copy Update: Using Execution History to Solve Concurrency Problems,"* *Parallel and Distributed Computing and Systems (PDCS)*, pp. 509–518, Oct. 1998 ([Linux Kernel RCU Bibliography](https://www.kernel.org/doc/Documentation/RCU/RTFP.txt)).
+  - E. Biggers, [`ebiggers/libdeflate`](https://github.com/ebiggers/libdeflate) (MIT; runtime-loaded native whole-buffer DEFLATE/zlib compression).
+  - OpenJDK [JEP 454: Foreign Function & Memory API](https://openjdk.org/jeps/454).
 
 ---
 

@@ -2172,6 +2172,41 @@ static int test_wire_encode_direct_and_simd_parity(void) {
         free(out_hw); free(out_scalar); return 1;
     }
 
+    /* Hash-mode OffHeapDirtyOverlay grows to 8192 slots at >= 3,072 dirty voxels (75% load). */
+    uint64_t* dirty_hash_8192 = (uint64_t*)calloc(8192u, sizeof(uint64_t));
+    if (!dirty_hash_8192) {
+        free(out_hw); free(out_scalar); return 1;
+    }
+    for (uint32_t pos = 0u; pos < 3200u; pos++) {
+        uint32_t slot = ((pos * 0x9E3779B9u) >> 20u) & 8191u;
+        while ((dirty_hash_8192[slot] >> GL_DIRTY64_POS_SHIFT) != 0ULL) {
+            slot = (slot + 1u) & 8191u;
+        }
+        dirty_hash_8192[slot] = ((uint64_t)(pos + 1u) << GL_DIRTY64_POS_SHIFT) | 1ULL;
+    }
+    GlWireSectionDesc hash8192_sec;
+    memset(&hash8192_sec, 0, sizeof(hash8192_sec));
+    hash8192_sec.mode = GL_WIRE_SEC_UNIFORM;
+    hash8192_sec.uniform_state_id = 0;
+    hash8192_sec.dirty_entries = dirty_hash_8192;
+    hash8192_sec.dirty_slot_cap = 8192u;
+    hash8192_sec.dirty_is_linear = 0u;
+    hash8192_sec.global_bits = 15u;
+    hash8192_sec.non_empty_count = 3200u;
+    hash8192_sec.biome_bytes_ptr = biome_uniform;
+    hash8192_sec.biome_len = 2u;
+    uint32_t hash8192_len = 0u;
+    if (gl_lca_encode_chunk_sections_direct(&hash8192_sec, 1, out_hw, cap, &hash8192_len) != GL_OK || hash8192_len == 0u) {
+        fprintf(stderr, "FAIL: wire encoder rejected valid 8192-slot dirty hash overlay\n");
+        free(dirty_hash_8192); free(out_hw); free(out_scalar); return 1;
+    }
+    hash8192_sec.dirty_slot_cap = 16384u;
+    if (gl_lca_encode_chunk_sections_direct(&hash8192_sec, 1, out_hw, cap, &hash8192_len) != GL_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: wire encoder accepted out-of-bounds 16384-slot dirty hash overlay\n");
+        free(dirty_hash_8192); free(out_hw); free(out_scalar); return 1;
+    }
+    free(dirty_hash_8192);
+
     free(out_hw);
     free(out_scalar);
     return 0;

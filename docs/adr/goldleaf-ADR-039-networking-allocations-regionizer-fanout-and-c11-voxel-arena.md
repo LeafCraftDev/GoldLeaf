@@ -75,3 +75,14 @@ We adopt a four-pillar architecture preserving strict Layer 1 Thin-SPI separatio
 - **Parity (`ADR-008`, `ADR-013`, `ADR-014`):** Zero behavioral divergence in packet FIFO ordering, fluid impulses/camera immersion, block-step visitor sequences, mob spawn RNG/events, door/fence/hazard pathfinding, or `isTickThreadFor(..., 4)` collision guarantees.
 - **Safety (`F-001..F-003`, `S-002`, `S-004`, `S-005`):** Zero cross-thread JVM world/entity mutation by fan-out workers; zero leaked off-heap `NativeBlock`s, worker threads, or stub `NewChunkHolder`s; zero blocking I/O on tick/fan-out threads.
 - **Non-Goals:** Does not replace `SharedBroadcastPacketEncoder` (`ADR-009`), does not alter `paper-global.yml`'s default `grid-exponent: 4`, does not parallelize mutating `Entity#aiStep` / `GoalSelector` across threads, and does not mirror custom `VoxelShape` geometry into C11.
+
+
+---
+
+## References
+
+- Related ADRs: [`goldleaf-ADR-003`](goldleaf-ADR-003-gradient-modeled-region-threading-and-small-machine-overhead-elimination.md), [`goldleaf-ADR-009`](goldleaf-ADR-009-entity-tracker-scaling-off-tick-packet-encoding-and-lca-anti-xray-spi.md), [`goldleaf-ADR-028`](goldleaf-ADR-028-native-c11-simd-accelerator-boundary-via-jdk25-ffm.md), [`goldleaf-ADR-041`](goldleaf-ADR-041-contextual-parallelism-spawner-empty-halo-and-c11-mob-engine.md)
+- External Platform Specifications & Libraries:
+  - OpenJDK [JEP 454: Foreign Function & Memory API](https://openjdk.org/jeps/454).
+  - [`netty/netty`](https://github.com/netty/netty) (Apache-2.0; packet transport and event loops).
+  - [`PaperMC/Folia`](https://github.com/PaperMC/Folia) (`ThreadedRegionizer`).

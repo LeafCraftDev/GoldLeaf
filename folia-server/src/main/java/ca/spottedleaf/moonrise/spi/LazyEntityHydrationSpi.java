@@ -20,6 +20,17 @@ public interface LazyEntityHydrationSpi {
 
     boolean shouldDeferHydration(ServerLevel world, int chunkX, int chunkZ);
 
+    /**
+     * Returns the maximum entity tracking radius in chunks for {@code world} ({@code 0} when
+     * walk-in tracking-ring hydration is disabled).
+     *
+     * @param world target server level
+     * @return maximum entity tracking radius in chunks, or {@code 0} when disabled
+     */
+    default int trackingRangeChunks(final ServerLevel world) {
+        return 0;
+    }
+
     static boolean shouldDeferEntityHydration(
         final ServerLevel world,
         final int chunkX,
@@ -27,6 +38,11 @@ public interface LazyEntityHydrationSpi {
     ) {
         final LazyEntityHydrationSpi spi = Holder.current;
         return spi != null && spi.shouldDeferHydration(world, chunkX, chunkZ);
+    }
+
+    static int getTrackingRangeChunks(final ServerLevel world) {
+        final LazyEntityHydrationSpi spi = Holder.current;
+        return spi != null ? spi.trackingRangeChunks(world) : 0;
     }
 
     static @Nullable LazyEntityHydrationSpi get() {

@@ -20,6 +20,7 @@ import org.jspecify.annotations.Nullable;
 public final class GoldLeafContextualRegionSplitPolicy implements ContextualRegionSplitSpi.Provider {
 
     private static final int MAX_TRACKED_REGIONS = 4096;
+    private static final long ATTEMPT_BACKOFF_MAX_NANOS = TimeUnit.SECONDS.toNanos(2L);
 
     private volatile boolean enabled;
     private volatile double enterMspt;
@@ -27,6 +28,7 @@ public final class GoldLeafContextualRegionSplitPolicy implements ContextualRegi
 
     private final IntUnaryOperator idleTickThreadsSupplier;
     private final ConcurrentHashMap<Long, Long> regionCooldownUntilNanos = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Long> regionAttemptBackoffUntilNanos = new ConcurrentHashMap<>();
 
     private final AtomicLong emptyHaloMergesSkipped = new AtomicLong();
     private final AtomicLong contextualSplitAttempts = new AtomicLong();
@@ -56,6 +58,7 @@ public final class GoldLeafContextualRegionSplitPolicy implements ContextualRegi
         this.cooldownNanos = TimeUnit.SECONDS.toNanos(Math.max(1, cooldownSeconds));
         if (!enabled) {
             this.regionCooldownUntilNanos.clear();
+            this.regionAttemptBackoffUntilNanos.clear();
         }
     }
 
@@ -95,7 +98,7 @@ public final class GoldLeafContextualRegionSplitPolicy implements ContextualRegi
         if (this.idleTickThreadsSupplier.applyAsInt(1) <= 0) {
             return false;
         }
-        if (this.isInCooldown(neighbourRegionId, nowNanos)) {
+        if (this.isInCooldown(this.regionCooldownUntilNanos, neighbourRegionId, nowNanos)) {
             return false;
         }
         this.emptyHaloMergesSkipped.incrementAndGet();
@@ -118,9 +121,12 @@ public final class GoldLeafContextualRegionSplitPolicy implements ContextualRegi
         if (this.idleTickThreadsSupplier.applyAsInt(1) <= 0) {
             return false;
         }
-        if (this.isInCooldown(regionId, nowNanos)) {
+        if (this.isInCooldown(this.regionCooldownUntilNanos, regionId, nowNanos)
+            || this.isInCooldown(this.regionAttemptBackoffUntilNanos, regionId, nowNanos)) {
             return false;
         }
+        final long attemptBackoff = Math.min(this.cooldownNanos, ATTEMPT_BACKOFF_MAX_NANOS);
+        this.putBoundedDeadline(this.regionAttemptBackoffUntilNanos, regionId, nowNanos + attemptBackoff, nowNanos);
         this.contextualSplitAttempts.incrementAndGet();
         return true;
     }
@@ -130,7 +136,8 @@ public final class GoldLeafContextualRegionSplitPolicy implements ContextualRegi
         if (!this.enabled) {
             return;
         }
-        this.putCooldown(regionId, nowNanos + this.cooldownNanos);
+        this.regionAttemptBackoffUntilNanos.remove(regionId);
+        this.putBoundedDeadline(this.regionCooldownUntilNanos, regionId, nowNanos + this.cooldownNanos, nowNanos);
         this.regionsSplitRecorded.incrementAndGet();
     }
 
@@ -139,30 +146,51 @@ public final class GoldLeafContextualRegionSplitPolicy implements ContextualRegi
         if (!this.enabled) {
             return;
         }
-        this.putCooldown(regionId, nowNanos + this.cooldownNanos);
+        this.regionAttemptBackoffUntilNanos.remove(regionId);
+        this.putBoundedDeadline(this.regionCooldownUntilNanos, regionId, nowNanos + this.cooldownNanos, nowNanos);
     }
 
     @Override
     public void recordRegionRemoved(final long regionId) {
         this.regionCooldownUntilNanos.remove(regionId);
+        this.regionAttemptBackoffUntilNanos.remove(regionId);
     }
 
-    private boolean isInCooldown(final long regionId, final long nowNanos) {
-        final Long until = this.regionCooldownUntilNanos.get(regionId);
+    private boolean isInCooldown(final ConcurrentHashMap<Long, Long> map, final long regionId, final long nowNanos) {
+        final Long until = map.get(regionId);
         if (until == null) {
             return false;
         }
         if (nowNanos < until) {
             return true;
         }
-        this.regionCooldownUntilNanos.remove(regionId, until);
+        map.remove(regionId, until);
         return false;
     }
 
-    private void putCooldown(final long regionId, final long untilNanos) {
-        if (this.regionCooldownUntilNanos.size() >= MAX_TRACKED_REGIONS) {
-            this.regionCooldownUntilNanos.clear();
+    private void putBoundedDeadline(
+        final ConcurrentHashMap<Long, Long> map,
+        final long regionId,
+        final long untilNanos,
+        final long nowNanos
+    ) {
+        if (!map.containsKey(regionId) && map.size() >= MAX_TRACKED_REGIONS) {
+            map.entrySet().removeIf(entry -> entry.getValue() <= nowNanos);
+            if (map.size() >= MAX_TRACKED_REGIONS) {
+                Long oldestKey = null;
+                Long oldestDeadline = null;
+                for (final var entry : map.entrySet()) {
+                    final Long val = entry.getValue();
+                    if (oldestDeadline == null || val < oldestDeadline) {
+                        oldestDeadline = val;
+                        oldestKey = entry.getKey();
+                    }
+                }
+                if (oldestKey != null) {
+                    map.remove(oldestKey, oldestDeadline);
+                }
+            }
         }
-        this.regionCooldownUntilNanos.put(regionId, untilNanos);
+        map.put(regionId, untilNanos);
     }
 }

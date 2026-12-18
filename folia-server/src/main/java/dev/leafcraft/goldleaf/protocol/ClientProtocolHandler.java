@@ -42,6 +42,14 @@ public interface ClientProtocolHandler {
     }
 
     /**
+     * Optional per-handler packets-per-second ceiling. Returns {@code <= 0} to defer to
+     * {@code goldleaf.yml protocols.max-packets-per-second}.
+     */
+    default int maxPacketsPerSecond() {
+        return 0;
+    }
+
+    /**
      * Invoked when a player joins on their owning region thread.
      */
     default void onPlayerJoin(final UUID playerId) {

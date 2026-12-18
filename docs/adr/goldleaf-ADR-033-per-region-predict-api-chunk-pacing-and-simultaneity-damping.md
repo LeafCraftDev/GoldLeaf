@@ -27,8 +27,8 @@ GoldLeaf **shall** close the chunk-pacing control loop **per Folia region** by e
   - Output scale in `[minScale, 1.0]` (default `[0.15, 1.0]`), target MSPT `threading.region-pacer-target-mspt-ms` (default `38.0 ms`), multiplicative decrease factor `0.75`, cooldown `250 ms`, recovery wait `1,000 ms`, recovery window `2,000 ms`.
   - When region MSPT stays below `targetMsptMs`, `aimdScale()` **shall** remain `1.0` and `isPacingActive()` **shall** return `false`, ensuring **zero throttling and zero per-tick allocation overhead** on healthy regions.
 - **Region Split & Merge Semantics:**
-  - `TickRegionData#split` **shall** propagate the parent region's `RegionChunkPacer` state (`aimdScale` and chunk-task `EwmaEstimator` mean) to child regions via `copyForSplit()` so flying players crossing region boundaries do not lose active pacing state.
-  - `TickRegionData#mergeInto` **shall** merge state conservatively via `mergeConservativeFrom(other)`, retaining `Math.min(this.aimdScale, other.aimdScale)` and `Math.max(this.ewmaNanos, other.ewmaNanos)`.
+  - `TickRegions.TickRegionData#split` **shall** propagate the parent region's `RegionChunkPacer` state (`aimdScale` and chunk-task `EwmaEstimator` mean) to child regions via `copyForSplit()` so flying players crossing region boundaries do not lose active pacing state.
+  - `TickRegions.TickRegionData#mergeInto` **shall** merge state conservatively via `mergeConservativeFrom(other)`, retaining `Math.min(this.aimdScale, other.aimdScale)` and `Math.max(this.ewmaNanos, other.ewmaNanos)`.
 
 ### 2. First-Tick Simultaneity Damping (`tickingQueue`) & Visual Delivery Preservation
 

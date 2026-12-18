@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.LongAdder;
 public final class GhostChunkInvalidationRegistry {
 
     private static final GhostChunkInvalidationRegistry GLOBAL = new GhostChunkInvalidationRegistry();
+    private static final ConcurrentHashMap<String, GhostChunkInvalidationRegistry> BY_DIMENSION =
+        new ConcurrentHashMap<>();
 
     private final ConcurrentHashMap<Long, ChunkGhostState> trackedChunks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, ViewerGhostState> trackedViewers = new ConcurrentHashMap<>();
@@ -45,10 +47,42 @@ public final class GhostChunkInvalidationRegistry {
     }
 
     /**
-     * Returns the process-wide shared registry instance.
+     * Returns the process-wide shared registry instance (legacy fallback).
      */
     public static GhostChunkInvalidationRegistry global() {
         return GLOBAL;
+    }
+
+    /**
+     * Returns the strictly per-dimension registry for {@code dimensionKey}
+     * ({@code goldleaf-ADR-047} {@code PAGER-05}) so identical {@code (chunkX, chunkZ)} coordinates
+     * across Overworld, Nether, End, and custom dimensions never collide.
+     */
+    public static GhostChunkInvalidationRegistry forDimension(final String dimensionKey) {
+        if (dimensionKey == null || dimensionKey.isEmpty()) {
+            return GLOBAL;
+        }
+        return BY_DIMENSION.computeIfAbsent(dimensionKey, ignored -> new GhostChunkInvalidationRegistry());
+    }
+
+    /**
+     * Removes and clears the per-dimension registry when a dimension unloads ({@code S-002}).
+     */
+    public static void removeDimension(final String dimensionKey) {
+        if (dimensionKey == null || dimensionKey.isEmpty()) {
+            return;
+        }
+        final GhostChunkInvalidationRegistry removed = BY_DIMENSION.remove(dimensionKey);
+        if (removed != null) {
+            removed.clear();
+        }
+    }
+
+    /**
+     * Returns the number of currently registered per-dimension invalidation registries.
+     */
+    public static int trackedDimensionCount() {
+        return BY_DIMENSION.size();
     }
 
     /**

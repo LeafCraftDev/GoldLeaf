@@ -2105,7 +2105,7 @@ static inline int32_t gl_lookup_live_dirty_flags64(const GlLiveSectionDesc* d, c
         }
         return -1;
     }
-    if ((cap & (uint16_t)(cap - 1u)) != 0u || cap > 4096u) {
+    if ((cap & (uint16_t)(cap - 1u)) != 0u || cap > 8192u) {
         return -2;
     }
     const uint32_t mask = (uint32_t)cap - 1u;
@@ -5733,7 +5733,7 @@ static int32_t gl_wire_encode_one_section(
             if (d->dirty_is_linear != 0u) {
                 if (dcap > 8u) return GL_ERR_INVALID_ARG;
             } else {
-                if ((dcap & (dcap - 1u)) != 0u || dcap > 4096u) return GL_ERR_INVALID_ARG;
+                if ((dcap & (dcap - 1u)) != 0u || dcap > 8192u) return GL_ERR_INVALID_ARG;
             }
             for (uint32_t i = 0u; i < dcap; i++) {
                 const uint64_t entry = gl_load_u64_acquire(&d->dirty_entries[i]);

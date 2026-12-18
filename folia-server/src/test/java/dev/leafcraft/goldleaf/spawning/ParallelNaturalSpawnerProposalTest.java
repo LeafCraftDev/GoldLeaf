@@ -1,7 +1,9 @@
 package dev.leafcraft.goldleaf.spawning;
 
 import ca.spottedleaf.moonrise.common.list.ReferenceList;
+import dev.leafcraft.goldleaf.spawner.GoldLeafParallelSpawner;
 import dev.leafcraft.goldleaf.threading.RegionReadOnlyFanOut;
+import io.papermc.paper.spi.NaturalSpawnerSpi;
 import io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -50,6 +52,7 @@ import net.minecraft.world.level.material.Fluids;
 import org.bukkit.support.environment.VanillaFeature;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -76,9 +79,15 @@ class ParallelNaturalSpawnerProposalTest {
         Bootstrap.bootStrap();
     }
 
+    @BeforeEach
+    void registerSpawnerSpi() {
+        NaturalSpawnerSpi.register(GoldLeafParallelSpawner.global());
+    }
+
     @AfterEach
     void tearDownSpi() {
         RegionReadFanOutSpi.resetDefault();
+        NaturalSpawnerSpi.resetDefault();
     }
 
     private static Biome makeZombieBiome() {

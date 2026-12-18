@@ -35,6 +35,7 @@ public final class CrowdOffloadCoordinator {
 
     public static final int HITBOX_RING_CAPACITY = 16;
     public static final int MAX_TRACKED_HITBOX_PLAYERS = 4_096;
+    public static final int MAX_HYSTERESIS_WINDOWS = 4_096;
     public static final int MAX_COALESCING_REGIONS = 2_048;
     public static final long HURT_TIME_INVULNERABILITY_MS = 500L;
     public static final double DEFAULT_PLAYER_HITBOX_RADIUS = 0.65D;
@@ -108,8 +109,10 @@ public final class CrowdOffloadCoordinator {
     }
 
     private static final class HysteresisWindow {
-        long pressureSinceMs = -1L;
-        long lowLoadSinceMs = -1L;
+        long pressureAccumMs = 0L;
+        long releaseAccumMs = 0L;
+        long lastSampleMs = Long.MIN_VALUE;
+        volatile long lastEvaluatedMs = 0L;
     }
 
     private static final class HitboxRingBuffer {
@@ -304,40 +307,81 @@ public final class CrowdOffloadCoordinator {
         final long cooldownMs,
         final long nowMs
     ) {
-        final HysteresisWindow window = this.hysteresisWindows.computeIfAbsent(key, ignored -> new HysteresisWindow());
         final boolean underPressure = combinedPlayers >= playerThreshold || primaryMspt >= msptThreshold;
         final boolean underRelease = currentOffloadCount > 0
             && combinedPlayers < releaseThreshold
             && primaryMspt < msptThreshold;
+        final boolean trackPressure = underPressure && currentOffloadCount < maxOffloads;
+        if (!trackPressure && !underRelease) {
+            final HysteresisWindow existing = this.hysteresisWindows.get(key);
+            if (existing == null) {
+                return HysteresisAction.NONE;
+            }
+            synchronized (existing) {
+                final long dt = existing.lastSampleMs == Long.MIN_VALUE ? 0L : Math.max(0L, nowMs - existing.lastSampleMs);
+                existing.lastSampleMs = nowMs;
+                existing.lastEvaluatedMs = nowMs;
+                existing.pressureAccumMs = Math.max(0L, existing.pressureAccumMs - dt);
+                existing.releaseAccumMs = Math.max(0L, existing.releaseAccumMs - dt);
+                if (existing.pressureAccumMs == 0L && existing.releaseAccumMs == 0L) {
+                    this.hysteresisWindows.remove(key, existing);
+                }
+            }
+            return HysteresisAction.NONE;
+        }
+
+        HysteresisWindow window = this.hysteresisWindows.get(key);
+        if (window == null) {
+            while (this.hysteresisWindows.size() >= MAX_HYSTERESIS_WINDOWS) {
+                if (!this.evictOldestHysteresisWindow()) {
+                    break;
+                }
+            }
+            window = this.hysteresisWindows.computeIfAbsent(key, ignored -> {
+                final HysteresisWindow created = new HysteresisWindow();
+                created.lastEvaluatedMs = nowMs;
+                return created;
+            });
+        }
 
         synchronized (window) {
-            if (underPressure && currentOffloadCount < maxOffloads) {
-                window.lowLoadSinceMs = -1L;
-                if (window.pressureSinceMs < 0L) {
-                    window.pressureSinceMs = nowMs;
-                    return HysteresisAction.NONE;
-                }
-                if (nowMs - window.pressureSinceMs >= holdMs) {
-                    window.pressureSinceMs = nowMs;
+            final long dt = window.lastSampleMs == Long.MIN_VALUE ? 0L : Math.max(0L, nowMs - window.lastSampleMs);
+            window.lastSampleMs = nowMs;
+            window.lastEvaluatedMs = nowMs;
+            if (trackPressure) {
+                window.releaseAccumMs = Math.max(0L, window.releaseAccumMs - (dt * 2L));
+                window.pressureAccumMs += dt;
+                if (window.pressureAccumMs >= holdMs) {
+                    window.pressureAccumMs = 0L;
                     return HysteresisAction.SCALE_UP;
                 }
                 return HysteresisAction.NONE;
             }
-            window.pressureSinceMs = -1L;
-            if (underRelease) {
-                if (window.lowLoadSinceMs < 0L) {
-                    window.lowLoadSinceMs = nowMs;
-                    return HysteresisAction.NONE;
-                }
-                if (nowMs - window.lowLoadSinceMs >= cooldownMs) {
-                    window.lowLoadSinceMs = nowMs;
-                    return HysteresisAction.SCALE_DOWN;
-                }
-                return HysteresisAction.NONE;
+            window.pressureAccumMs = Math.max(0L, window.pressureAccumMs - (dt * 2L));
+            window.releaseAccumMs += dt;
+            if (window.releaseAccumMs >= cooldownMs) {
+                window.releaseAccumMs = 0L;
+                return HysteresisAction.SCALE_DOWN;
             }
-            window.lowLoadSinceMs = -1L;
             return HysteresisAction.NONE;
         }
+    }
+
+    public int trackedHysteresisWindowCount() {
+        return this.hysteresisWindows.size();
+    }
+
+    public int pruneExpiredHysteresisWindows(final long nowMs, final long maxIdleMs) {
+        final long safeMaxIdle = Math.max(0L, maxIdleMs);
+        int removed = 0;
+        for (final var entry : this.hysteresisWindows.entrySet()) {
+            final HysteresisWindow window = entry.getValue();
+            if (nowMs - window.lastEvaluatedMs >= safeMaxIdle
+                && this.hysteresisWindows.remove(entry.getKey(), window)) {
+                removed++;
+            }
+        }
+        return removed;
     }
 
     /**
@@ -761,5 +805,21 @@ public final class CrowdOffloadCoordinator {
         if (oldestId != null) {
             this.hitboxHistory.remove(oldestId);
         }
+    }
+
+    private boolean evictOldestHysteresisWindow() {
+        SectionCoordKey oldestKey = null;
+        HysteresisWindow oldestWindow = null;
+        long oldestTs = Long.MAX_VALUE;
+        for (final var entry : this.hysteresisWindows.entrySet()) {
+            final HysteresisWindow w = entry.getValue();
+            final long ts = w.lastEvaluatedMs;
+            if (ts < oldestTs) {
+                oldestTs = ts;
+                oldestKey = entry.getKey();
+                oldestWindow = w;
+            }
+        }
+        return oldestKey != null && this.hysteresisWindows.remove(oldestKey, oldestWindow);
     }
 }

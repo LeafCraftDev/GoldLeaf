@@ -72,4 +72,37 @@ class WorldgenWorkerPacerTest {
         // Explicit override still wins
         assertEquals(12, WorldgenWorkerPacer.resolveWorkerThreads(12, config, host24));
     }
+
+    @Test
+    void resolveTier1SpilloverThreadsTracksHardwareEnvelopeAndOverrides() {
+        final GoldLeafConfig config = GoldLeafConfig.defaults();
+        assertEquals(1, WorldgenWorkerPacer.resolveTier1SpilloverThreads(0, config, HardwareEnvelope.of(4, 4L << 30)));
+        assertEquals(3, WorldgenWorkerPacer.resolveTier1SpilloverThreads(0, config, HardwareEnvelope.of(8, 8L << 30)));
+        assertEquals(8, WorldgenWorkerPacer.resolveTier1SpilloverThreads(0, config, HardwareEnvelope.of(16, 16L << 30)));
+        assertEquals(16, WorldgenWorkerPacer.resolveTier1SpilloverThreads(0, config, HardwareEnvelope.of(32, 32L << 30)));
+        assertEquals(32, WorldgenWorkerPacer.resolveTier1SpilloverThreads(0, config, HardwareEnvelope.of(64, 64L << 30)));
+
+        // Explicit overrides win and clamp at 64
+        assertEquals(12, WorldgenWorkerPacer.resolveTier1SpilloverThreads(12, config, HardwareEnvelope.of(64, 64L << 30)));
+        assertEquals(64, WorldgenWorkerPacer.resolveTier1SpilloverThreads(128, config, HardwareEnvelope.of(64, 64L << 30)));
+
+        // SMT headroom pacing applies consistently to auto spillover sizing
+        config.worldgen.smtHeadroomPacing = true;
+        assertEquals(8, WorldgenWorkerPacer.resolveTier1SpilloverThreads(0, config, HardwareEnvelope.of(32, 32L << 30)));
+    }
+
+    @Test
+    void resolveHostApplyThreadsScalesCleanlyForWritebackOnlyPools() {
+        // Auto writeback pool stays bounded [2, 8] per GPU so it does not compete with Tier-1 spillover
+        assertEquals(2, WorldgenWorkerPacer.resolveHostApplyThreads(0, 4, 1));
+        assertEquals(2, WorldgenWorkerPacer.resolveHostApplyThreads(0, 8, 1));
+        assertEquals(4, WorldgenWorkerPacer.resolveHostApplyThreads(0, 16, 1));
+        assertEquals(8, WorldgenWorkerPacer.resolveHostApplyThreads(0, 64, 2));
+        assertEquals(8, WorldgenWorkerPacer.resolveHostApplyThreads(0, 64, 1));
+
+        // Explicit apply-pool-threads divides across devices with floor 2 and cap 64
+        assertEquals(12, WorldgenWorkerPacer.resolveHostApplyThreads(24, 64, 2));
+        assertEquals(32, WorldgenWorkerPacer.resolveHostApplyThreads(96, 64, 2));
+        assertEquals(2, WorldgenWorkerPacer.resolveHostApplyThreads(1, 64, 2));
+    }
 }

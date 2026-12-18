@@ -625,12 +625,15 @@ public final class GoldLeafWorkloadArbiter {
         CACHED_GLOBAL_POLICY.set(null);
     }
 
+    private static final int P2_ANTI_STARVATION_SPILL_THRESHOLD = 8;
+
     private final Supplier<ArbiterPolicy> policySupplier;
 
     private final AtomicInteger activeP0 = new AtomicInteger(0);
     private final AtomicInteger activeP1 = new AtomicInteger(0);
     private final AtomicInteger activeP2 = new AtomicInteger(0);
     private final AtomicInteger activeP3 = new AtomicInteger(0);
+    private final AtomicInteger consecutiveP2WorldgenSpills = new AtomicInteger(0);
 
     private final AtomicLong lastWorldgenActiveNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicLong activeWorldgenVramBytes = new AtomicLong(0L);
@@ -749,7 +752,13 @@ public final class GoldLeafWorkloadArbiter {
         }
 
         if (lane == PriorityLane.P1_WORLDGEN) {
-            return DispatchAdmission.admitted(enterWorldgenWave(vram, nowNanos));
+            if (!tryReserveWorldgenVram(vram, policy.maxTotalVramBytes())) {
+                return DispatchAdmission.spill(SpillReason.VRAM_BUDGET_EXCEEDED);
+            }
+            this.activeP1.incrementAndGet();
+            recordMonotonicTimestamp(this.lastWorldgenActiveNanos, nowNanos);
+            this.p1Admitted.incrementAndGet();
+            return DispatchAdmission.admitted(new ActiveLease(PriorityLane.P1_WORLDGEN, vram, true, false));
         }
 
         if (!policy.enabled()) {
@@ -777,8 +786,13 @@ public final class GoldLeafWorkloadArbiter {
                 return DispatchAdmission.spill(SpillReason.P0_BURST_PREEMPTED);
             }
             if (!isWorldgenQuiescent(nowNanos)) {
-                this.p2SpilledCpu.incrementAndGet();
-                return DispatchAdmission.spill(SpillReason.WORLDGEN_ACTIVE_PREEMPTED);
+                if (this.activeP1.get() > 0 || !tryClaimP2AntiStarvationSlot()) {
+                    this.consecutiveP2WorldgenSpills.incrementAndGet();
+                    this.p2SpilledCpu.incrementAndGet();
+                    return DispatchAdmission.spill(SpillReason.WORLDGEN_ACTIVE_PREEMPTED);
+                }
+            } else {
+                this.consecutiveP2WorldgenSpills.set(0);
             }
             if (!tryIncrementCapped(this.activeP2, policy.maxConcurrentP2Dispatches())) {
                 this.p2SpilledCpu.incrementAndGet();
@@ -844,6 +858,34 @@ public final class GoldLeafWorkloadArbiter {
             this.p2SpilledCpu.incrementAndGet();
         } else if (lane == PriorityLane.P3_PACED_ECOSYSTEM) {
             this.p3SpilledCpu.incrementAndGet();
+        }
+    }
+
+    private boolean tryReserveWorldgenVram(final long requested, final long totalCap) {
+        if (requested <= 0L) {
+            return true;
+        }
+        while (true) {
+            final long currentWorldgen = this.activeWorldgenVramBytes.get();
+            final long currentSteady = this.activeSteadyStateVramBytes.get();
+            if (currentWorldgen + currentSteady > totalCap - requested) {
+                return false;
+            }
+            if (this.activeWorldgenVramBytes.compareAndSet(currentWorldgen, currentWorldgen + requested)) {
+                return true;
+            }
+        }
+    }
+
+    private boolean tryClaimP2AntiStarvationSlot() {
+        while (true) {
+            final int spills = this.consecutiveP2WorldgenSpills.get();
+            if (spills < P2_ANTI_STARVATION_SPILL_THRESHOLD) {
+                return false;
+            }
+            if (this.consecutiveP2WorldgenSpills.compareAndSet(spills, 0)) {
+                return true;
+            }
         }
     }
 

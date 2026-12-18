@@ -178,6 +178,7 @@ All modifications remain strictly inside `:GoldLeaf:folia-server`:
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/scheduler/RegionChunkPacer.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/security/AdaptiveChunkGenBackpressure.java`
 - Foundational OS & Systems Literature:
-  - J. Weiner, Linux Kernel Page-Cache Workingset / Shadow Entries (`mm/workingset.c`, Linux `3.15+`).
-  - N. Megiddo & D. S. Modha, *"ARC: A Self-Tuning, Low Overhead Replacement Cache,"* *USENIX FAST '03*, and S. Bansal & D. S. Modha, *"CAR: Clock with Adaptive Replacement,"* *USENIX FAST '04*.
-  - M. Young et al., *"The Duality of Memory and Communication in the Implementation of a Multiprocessor Operating System,"* *SOSP '87* (Mach External Pager interface).
+  - J. Weiner, Linux Kernel Page-Cache Workingset / Shadow Entries (`mm/workingset.c`, Linux `3.15+`; refault counters documented in [Linux `cgroup-v2`](https://docs.kernel.org/admin-guide/cgroup-v2.html)).
+  - N. Megiddo & D. S. Modha, *"ARC: A Self-Tuning, Low Overhead Replacement Cache,"* *2nd USENIX FAST ('03)*, pp. 115–130, 2003 ([USENIX](https://www.usenix.org/conference/fast-03/arc-self-tuning-low-overhead-replacement-cache)), and S. Bansal & D. S. Modha, *"CAR: Clock with Adaptive Replacement,"* *3rd USENIX FAST ('04)*, 2004 ([USENIX](https://www.usenix.org/conference/fast-04/car-clock-adaptive-replacement)).
+  - M. Young, A. Tevanian, R. Rashid, D. Golub, J. Eppinger, J. Chew, W. Bolosky, D. Black, & R. Baron, *"The Duality of Memory and Communication in the Implementation of a Multiprocessor Operating System,"* *11th ACM SOSP ('87)*, pp. 63–76, 1987, [DOI: 10.1145/41457.37507](https://doi.org/10.1145/41457.37507) (Mach External Pager interface).
+  - G. L. Steele Jr., D. Lea, & C. H. Flood, *"Fast Splittable Pseudorandom Number Generators,"* *ACM OOPSLA '14*, pp. 453–472, 2014, [DOI: 10.1145/2660193.2660195](https://doi.org/10.1145/2660193.2660195) (SplitMix64 mixing).

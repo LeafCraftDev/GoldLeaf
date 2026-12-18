@@ -17,6 +17,7 @@ import dev.leafcraft.goldleaf.network.BroadcastPacketEncoder;
 import dev.leafcraft.goldleaf.network.LcaAntiXrayFastPath;
 import dev.leafcraft.goldleaf.network.OffTickChunkPacketController;
 import dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure;
+import dev.leafcraft.goldleaf.security.ChunkLoadBackpressurePolicy;
 import dev.leafcraft.goldleaf.security.DecodeTimePacketGuard;
 import io.papermc.paper.spi.PaperNetworkSpi;
 import java.io.IOException;
@@ -72,30 +73,37 @@ final class Wave2AdrCompletionTest {
     @Test
     void backpressurePacesGenerationRateWithoutShrinkingSendDistance() {
         GoldLeafBootstrap.registerAllLayer2Providers(GoldLeafConfig.get());
-        final UUID playerId = UUID.randomUUID();
-        final long now = 10_000_000_000L;
-        AdaptiveChunkGenBackpressure.DEFAULT.recordNewChunkGenerations(playerId, 200, now);
+        final AdaptiveChunkGenBackpressure deterministic =
+            AdaptiveChunkGenBackpressure.withHeapOccupancySupplier(() -> 0.50D);
+        ChunkLoadBackpressurePolicy.register(deterministic);
+        try {
+            final UUID playerId = UUID.randomUUID();
+            final long now = 10_000_000_000L;
+            deterministic.recordNewChunkGenerations(playerId, 200, now);
 
-        final long pacedMaxGens = ChunkLoadBackpressureSpi.evaluateOrDefault(
-            playerId,
-            512,
-            16L,
-            12,
-            now
-        );
-        final int pacedSendDistance = ChunkLoadBackpressureSpi.evaluateSendDistanceOrDefault(
-            playerId,
-            512,
-            16L,
-            12,
-            now
-        );
-        assertTrue(pacedMaxGens >= 1L && pacedMaxGens < 16L, "Saturated high-debt player should have generation rate paced down");
-        assertEquals(
-            12,
-            pacedSendDistance,
-            "Backpressure must preserve client send/view distance without sending radius updates"
-        );
+            final long pacedMaxGens = ChunkLoadBackpressureSpi.evaluateOrDefault(
+                playerId,
+                512,
+                16L,
+                12,
+                now
+            );
+            final int pacedSendDistance = ChunkLoadBackpressureSpi.evaluateSendDistanceOrDefault(
+                playerId,
+                512,
+                16L,
+                12,
+                now
+            );
+            assertTrue(pacedMaxGens >= 1L && pacedMaxGens < 16L, "Saturated high-debt player should have generation rate paced down");
+            assertEquals(
+                12,
+                pacedSendDistance,
+                "Backpressure must preserve client send/view distance without sending radius updates"
+            );
+        } finally {
+            ChunkLoadBackpressurePolicy.resetDefault();
+        }
     }
 
     @Test

@@ -763,91 +763,102 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final BlockPos.MutableBlockPos orePos = s.orePos;
         final int minSectionY = minBuildY >> 4;
         final int sectionCount = regionChunks[4].getSections().length;
-
-        for (int v = 0; v < veinCount; v++) {
-            final int sv = veinBaseOffset + v;
-            final int base = slices[sv * 2];
-            final int count = slices[sv * 2 + 1];
-            if (count == 0) {
-                continue;
-            }
-            if (count < 0 || base < 0 || base + count > totalVoxels) {
-                this.cpuOverflowFallbackVeins.increment();
-                runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
-                continue;
-            }
-
-            final CompiledOreTargets targets = s.veinTargets[v];
-            final boolean requireBuried = s.veinRequireBuried[v];
-            int cachedChunkIdx = -1;
-            int cachedSecIdx = -1;
-            LevelChunkSection cachedSection = null;
-
-            final int end = base + count;
-            for (int i = base; i < end; ) {
-                final int packed = voxels[i];
-                final int rx = packed & 63;
-                final int rz = (packed >>> 6) & 63;
-                final int ry = (packed >>> 12) & 511;
-                final int wy = minBuildY + ry;
-                final int chunkIdx = (rz >> 4) * 3 + (rx >> 4);
-                final int secIdx = (wy >> 4) - minSectionY;
-                if (secIdx < 0 || secIdx >= sectionCount) {
-                    i++;
+        final int totalSecSlots = 9 * sectionCount;
+        s.beginCoalesce(totalSecSlots);
+        try {
+            for (int v = 0; v < veinCount; v++) {
+                final int sv = veinBaseOffset + v;
+                final int base = slices[sv * 2];
+                final int count = slices[sv * 2 + 1];
+                if (count == 0) {
                     continue;
                 }
-                if (chunkIdx != cachedChunkIdx || secIdx != cachedSecIdx) {
-                    cachedChunkIdx = chunkIdx;
-                    cachedSecIdx = secIdx;
-                    cachedSection = regionChunks[chunkIdx].getSection(secIdx);
-                }
-                if (cachedSection == null || cachedSection.hasOnlyAir()) {
-                    i++;
+                if (count < 0 || base < 0 || base + count > totalVoxels) {
+                    flushAllCoalescedSections(regionChunks, minSectionY, sectionCount, s);
+                    this.cpuOverflowFallbackVeins.increment();
+                    runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
                     continue;
                 }
-                if (targets.allTargetsSolidNonTicking) {
-                    final int secBaseY = (minSectionY + secIdx) << 4;
-                    if (secBaseY + 15 < 0 || secBaseY > 8) {
-                        final BlockState uniformState = cachedSection.paper$getUniformStateFast();
-                        if (uniformState != null && targets.resolveStateId(uniformState, secBaseY) < 0) {
-                            i = skipSectionRunFromArray(voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx);
-                            continue;
-                        }
-                        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
-                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
-                            && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
-                            i = applyOffHeapSectionRunFromArray(
-                                voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secBaseY,
-                                requireBuried, regionChunks, sectionCount, cachedSection, offHeap, targets, s
-                            );
-                            continue;
+
+                final CompiledOreTargets targets = s.veinTargets[v];
+                final boolean requireBuried = s.veinRequireBuried[v];
+                int cachedChunkIdx = -1;
+                int cachedSecIdx = -1;
+                LevelChunkSection cachedSection = null;
+
+                final int end = base + count;
+                for (int i = base; i < end; ) {
+                    final int packed = voxels[i];
+                    final int rx = packed & 63;
+                    final int rz = (packed >>> 6) & 63;
+                    final int ry = (packed >>> 12) & 511;
+                    final int wy = minBuildY + ry;
+                    final int chunkIdx = (rz >> 4) * 3 + (rx >> 4);
+                    final int secIdx = (wy >> 4) - minSectionY;
+                    if (secIdx < 0 || secIdx >= sectionCount) {
+                        i++;
+                        continue;
+                    }
+                    if (chunkIdx != cachedChunkIdx || secIdx != cachedSecIdx) {
+                        cachedChunkIdx = chunkIdx;
+                        cachedSecIdx = secIdx;
+                        cachedSection = regionChunks[chunkIdx].getSection(secIdx);
+                    }
+                    if (cachedSection == null || cachedSection.hasOnlyAir()) {
+                        i++;
+                        continue;
+                    }
+                    final int secKey = chunkIdx * sectionCount + secIdx;
+                    if (targets.allTargetsSolidNonTicking) {
+                        final int secBaseY = (minSectionY + secIdx) << 4;
+                        if (secBaseY + 15 < 0 || secBaseY > 8) {
+                            final BlockState uniformState = cachedSection.paper$getUniformStateFast();
+                            if (uniformState != null && targets.resolveStateId(uniformState, secBaseY) < 0) {
+                                i = skipSectionRunFromArray(voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx);
+                                continue;
+                            }
+                            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
+                            if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
+                                && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
+                                i = queueOffHeapSectionRunFromArray(
+                                    voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secKey, v,
+                                    requireBuried, regionChunks, sectionCount, cachedSection, s
+                                );
+                                continue;
+                            }
                         }
                     }
-                }
-                final int lx = rx & 15;
-                final int ly = wy & 15;
-                final int lz = rz & 15;
-                final BlockState current = cachedSection.getBlockState(lx, ly, lz);
-                if (current.isAir()) {
+                    if (s.coalSecHead[secKey] != -1) {
+                        flushCoalescedSection(secKey, regionChunks, minSectionY, sectionCount, s);
+                    }
+                    final int lx = rx & 15;
+                    final int ly = wy & 15;
+                    final int lz = rz & 15;
+                    final BlockState current = cachedSection.getBlockState(lx, ly, lz);
+                    if (current.isAir()) {
+                        i++;
+                        continue;
+                    }
+                    final BlockState replacement = targets.resolve(current, wy, regionMinX + rx, regionMinZ + rz, orePos);
+                    if (replacement == null) {
+                        i++;
+                        continue;
+                    }
+                    if (requireBuried && isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                        i++;
+                        continue;
+                    }
+                    if (targets.allTargetsSolidNonTicking && (current == targets.stoneState || current == targets.deepslateState || isSolidNonTicking(current))) {
+                        cachedSection.paper$setSolidNonTickingBlockState(lx, ly, lz, replacement);
+                    } else {
+                        cachedSection.setBlockState(lx, ly, lz, replacement, false);
+                    }
                     i++;
-                    continue;
                 }
-                final BlockState replacement = targets.resolve(current, wy, regionMinX + rx, regionMinZ + rz, orePos);
-                if (replacement == null) {
-                    i++;
-                    continue;
-                }
-                if (requireBuried && isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
-                    i++;
-                    continue;
-                }
-                if (targets.allTargetsSolidNonTicking && (current == targets.stoneState || current == targets.deepslateState || isSolidNonTicking(current))) {
-                    cachedSection.paper$setSolidNonTickingBlockState(lx, ly, lz, replacement);
-                } else {
-                    cachedSection.setBlockState(lx, ly, lz, replacement, false);
-                }
-                i++;
             }
+            flushAllCoalescedSections(regionChunks, minSectionY, sectionCount, s);
+        } finally {
+            s.endCoalesce();
         }
         this.profGpuApplyNanos.add(System.nanoTime() - tApply0);
     }
@@ -1022,87 +1033,98 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         final BlockPos.MutableBlockPos orePos = s.orePos;
         final int minSectionY = minBuildY >> 4;
         final int sectionCount = regionChunks[4].getSections().length;
-
-        for (int v = 0; v < veinCount; v++) {
-            final int base = slicesBuf.get(v * 2);
-            final int count = slicesBuf.get(v * 2 + 1);
-            if (count == 0) {
-                continue;
-            }
-            if (count < 0 || base < 0 || base + count > totalVoxels) {
-                runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
-                continue;
-            }
-            final CompiledOreTargets targets = s.veinTargets[v];
-            final boolean requireBuried = s.veinRequireBuried[v];
-            int cachedChunkIdx = -1;
-            int cachedSecIdx = -1;
-            LevelChunkSection cachedSection = null;
-            final int end = base + count;
-            for (int i = base; i < end; ) {
-                final int packed = voxelsBuf.get(i);
-                final int rx = packed & 63;
-                final int rz = (packed >>> 6) & 63;
-                final int ry = (packed >>> 12) & 511;
-                final int wy = minBuildY + ry;
-                final int chunkIdx = (rz >> 4) * 3 + (rx >> 4);
-                final int secIdx = (wy >> 4) - minSectionY;
-                if (secIdx < 0 || secIdx >= sectionCount) {
-                    i++;
+        final int totalSecSlots = 9 * sectionCount;
+        s.beginCoalesce(totalSecSlots);
+        try {
+            for (int v = 0; v < veinCount; v++) {
+                final int base = slicesBuf.get(v * 2);
+                final int count = slicesBuf.get(v * 2 + 1);
+                if (count == 0) {
                     continue;
                 }
-                if (chunkIdx != cachedChunkIdx || secIdx != cachedSecIdx) {
-                    cachedChunkIdx = chunkIdx;
-                    cachedSecIdx = secIdx;
-                    cachedSection = regionChunks[chunkIdx].getSection(secIdx);
-                }
-                if (cachedSection == null || cachedSection.hasOnlyAir()) {
-                    i++;
+                if (count < 0 || base < 0 || base + count > totalVoxels) {
+                    flushAllCoalescedSections(regionChunks, minSectionY, sectionCount, s);
+                    runSingleVeinCpuFallback(level, regionChunks, regionMinX, regionMinZ, minBuildY, maxBuildY, s, v);
                     continue;
                 }
-                if (targets.allTargetsSolidNonTicking) {
-                    final int secBaseY = (minSectionY + secIdx) << 4;
-                    if (secBaseY + 15 < 0 || secBaseY > 8) {
-                        final BlockState uniformState = cachedSection.paper$getUniformStateFast();
-                        if (uniformState != null && targets.resolveStateId(uniformState, secBaseY) < 0) {
-                            i = skipSectionRunFromBuffer(voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx);
-                            continue;
-                        }
-                        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
-                        if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
-                            && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
-                            i = applyOffHeapSectionRunFromBuffer(
-                                voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secBaseY,
-                                requireBuried, regionChunks, sectionCount, cachedSection, offHeap, targets, s
-                            );
-                            continue;
+                final CompiledOreTargets targets = s.veinTargets[v];
+                final boolean requireBuried = s.veinRequireBuried[v];
+                int cachedChunkIdx = -1;
+                int cachedSecIdx = -1;
+                LevelChunkSection cachedSection = null;
+                final int end = base + count;
+                for (int i = base; i < end; ) {
+                    final int packed = voxelsBuf.get(i);
+                    final int rx = packed & 63;
+                    final int rz = (packed >>> 6) & 63;
+                    final int ry = (packed >>> 12) & 511;
+                    final int wy = minBuildY + ry;
+                    final int chunkIdx = (rz >> 4) * 3 + (rx >> 4);
+                    final int secIdx = (wy >> 4) - minSectionY;
+                    if (secIdx < 0 || secIdx >= sectionCount) {
+                        i++;
+                        continue;
+                    }
+                    if (chunkIdx != cachedChunkIdx || secIdx != cachedSecIdx) {
+                        cachedChunkIdx = chunkIdx;
+                        cachedSecIdx = secIdx;
+                        cachedSection = regionChunks[chunkIdx].getSection(secIdx);
+                    }
+                    if (cachedSection == null || cachedSection.hasOnlyAir()) {
+                        i++;
+                        continue;
+                    }
+                    final int secKey = chunkIdx * sectionCount + secIdx;
+                    if (targets.allTargetsSolidNonTicking) {
+                        final int secBaseY = (minSectionY + secIdx) << 4;
+                        if (secBaseY + 15 < 0 || secBaseY > 8) {
+                            final BlockState uniformState = cachedSection.paper$getUniformStateFast();
+                            if (uniformState != null && targets.resolveStateId(uniformState, secBaseY) < 0) {
+                                i = skipSectionRunFromBuffer(voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx);
+                                continue;
+                            }
+                            final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
+                            if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
+                                && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
+                                i = queueOffHeapSectionRunFromBuffer(
+                                    voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secKey, v,
+                                    requireBuried, regionChunks, sectionCount, cachedSection, s
+                                );
+                                continue;
+                            }
                         }
                     }
-                }
-                final int lx = rx & 15;
-                final int ly = wy & 15;
-                final int lz = rz & 15;
-                final BlockState current = cachedSection.getBlockState(lx, ly, lz);
-                if (current.isAir()) {
+                    if (s.coalSecHead[secKey] != -1) {
+                        flushCoalescedSection(secKey, regionChunks, minSectionY, sectionCount, s);
+                    }
+                    final int lx = rx & 15;
+                    final int ly = wy & 15;
+                    final int lz = rz & 15;
+                    final BlockState current = cachedSection.getBlockState(lx, ly, lz);
+                    if (current.isAir()) {
+                        i++;
+                        continue;
+                    }
+                    final BlockState replacement = targets.resolve(current, wy, regionMinX + rx, regionMinZ + rz, orePos);
+                    if (replacement == null) {
+                        i++;
+                        continue;
+                    }
+                    if (requireBuried && isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                        i++;
+                        continue;
+                    }
+                    if (targets.allTargetsSolidNonTicking && (current == targets.stoneState || current == targets.deepslateState || isSolidNonTicking(current))) {
+                        cachedSection.paper$setSolidNonTickingBlockState(lx, ly, lz, replacement);
+                    } else {
+                        cachedSection.setBlockState(lx, ly, lz, replacement, false);
+                    }
                     i++;
-                    continue;
                 }
-                final BlockState replacement = targets.resolve(current, wy, regionMinX + rx, regionMinZ + rz, orePos);
-                if (replacement == null) {
-                    i++;
-                    continue;
-                }
-                if (requireBuried && isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
-                    i++;
-                    continue;
-                }
-                if (targets.allTargetsSolidNonTicking && (current == targets.stoneState || current == targets.deepslateState || isSolidNonTicking(current))) {
-                    cachedSection.paper$setSolidNonTickingBlockState(lx, ly, lz, replacement);
-                } else {
-                    cachedSection.setBlockState(lx, ly, lz, replacement, false);
-                }
-                i++;
             }
+            flushAllCoalescedSections(regionChunks, minSectionY, sectionCount, s);
+        } finally {
+            s.endCoalesce();
         }
     }
 
@@ -1150,6 +1172,225 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             i++;
         }
         return i;
+    }
+
+    private static int queueOffHeapSectionRunFromBuffer(
+        final IntBuffer voxelsBuf,
+        final int start,
+        final int end,
+        final int minBuildY,
+        final int minSectionY,
+        final int targetChunkIdx,
+        final int targetSecIdx,
+        final int secKey,
+        final int veinIdx,
+        final boolean requireBuried,
+        final ChunkAccess[] regionChunks,
+        final int sectionCount,
+        final LevelChunkSection section,
+        final Scratch s
+    ) {
+        final int posStart = s.coalPosCount;
+        int n = 0;
+        int i = start;
+        while (i < end) {
+            final int packed = voxelsBuf.get(i);
+            final int rx = packed & 63;
+            final int rz = (packed >>> 6) & 63;
+            final int wy = minBuildY + ((packed >>> 12) & 511);
+            if (((rz >> 4) * 3 + (rx >> 4)) != targetChunkIdx || ((wy >> 4) - minSectionY) != targetSecIdx) {
+                break;
+            }
+            final int lx = rx & 15;
+            final int ly = wy & 15;
+            final int lz = rz & 15;
+            if (requireBuried
+                && (lx == 0 || lx == 15 || ly == 0 || ly == 15 || lz == 0 || lz == 15)
+                && isAdjacentToAirFast(regionChunks, section, targetChunkIdx, targetSecIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                i++;
+                continue;
+            }
+            s.appendCoalescedPos((ly << 8) | (lz << 4) | lx);
+            n++;
+            i++;
+        }
+        if (n > 0) {
+            s.appendCoalescedRun(secKey, posStart, n, veinIdx);
+        }
+        return i;
+    }
+
+    private static int queueOffHeapSectionRunFromArray(
+        final int[] voxels,
+        final int start,
+        final int end,
+        final int minBuildY,
+        final int minSectionY,
+        final int targetChunkIdx,
+        final int targetSecIdx,
+        final int secKey,
+        final int veinIdx,
+        final boolean requireBuried,
+        final ChunkAccess[] regionChunks,
+        final int sectionCount,
+        final LevelChunkSection section,
+        final Scratch s
+    ) {
+        final int posStart = s.coalPosCount;
+        int n = 0;
+        int i = start;
+        while (i < end) {
+            final int packed = voxels[i];
+            final int rx = packed & 63;
+            final int rz = (packed >>> 6) & 63;
+            final int wy = minBuildY + ((packed >>> 12) & 511);
+            if (((rz >> 4) * 3 + (rx >> 4)) != targetChunkIdx || ((wy >> 4) - minSectionY) != targetSecIdx) {
+                break;
+            }
+            final int lx = rx & 15;
+            final int ly = wy & 15;
+            final int lz = rz & 15;
+            if (requireBuried
+                && (lx == 0 || lx == 15 || ly == 0 || ly == 15 || lz == 0 || lz == 15)
+                && isAdjacentToAirFast(regionChunks, section, targetChunkIdx, targetSecIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                i++;
+                continue;
+            }
+            s.appendCoalescedPos((ly << 8) | (lz << 4) | lx);
+            n++;
+            i++;
+        }
+        if (n > 0) {
+            s.appendCoalescedRun(secKey, posStart, n, veinIdx);
+        }
+        return i;
+    }
+
+    private static void flushAllCoalescedSections(
+        final ChunkAccess[] regionChunks,
+        final int minSectionY,
+        final int sectionCount,
+        final Scratch s
+    ) {
+        final int touched = s.coalTouchedCount;
+        for (int t = 0; t < touched; t++) {
+            final int secKey = s.coalTouchedKeys[t];
+            if (s.coalSecHead[secKey] != -1) {
+                flushCoalescedSection(secKey, regionChunks, minSectionY, sectionCount, s);
+            }
+        }
+    }
+
+    private static void flushCoalescedSection(
+        final int secKey,
+        final ChunkAccess[] regionChunks,
+        final int minSectionY,
+        final int sectionCount,
+        final Scratch s
+    ) {
+        final int head = s.coalSecHead[secKey];
+        if (head == -1) {
+            return;
+        }
+        final int totalCandidates = s.coalSecTotal[secKey];
+        s.coalSecHead[secKey] = -1;
+        s.coalSecTail[secKey] = -1;
+        s.coalSecTotal[secKey] = 0;
+
+        final int chunkIdx = secKey / sectionCount;
+        final int secIdx = secKey - chunkIdx * sectionCount;
+        final LevelChunkSection section = regionChunks[chunkIdx].getSection(secIdx);
+        if (section == null || section.hasOnlyAir()) {
+            return;
+        }
+        final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = section.paper$getColdBackingDirect();
+        if (!(backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap)) {
+            return;
+        }
+        final int secBaseY = (minSectionY + secIdx) << 4;
+        final BlockState[] pal = offHeap.paletteRef();
+        final int palLen = pal.length;
+        final int stamp = s.nextFlushStamp();
+        boolean anyMatch = false;
+        boolean allSolidTargets = true;
+        int runCount = 0;
+        for (int node = head; node != -1; node = s.coalRunNext[node]) {
+            s.ensureFlushRunCapacity(runCount + 1);
+            final int veinIdx = s.coalRunVein[node];
+            s.flushRunOff[runCount] = s.coalRunPosOff[node];
+            s.flushRunLen[runCount] = s.coalRunPosLen[node];
+            s.flushRunVein[runCount] = veinIdx;
+            runCount++;
+
+            if (s.flushVeinPalStamp[veinIdx] != stamp) {
+                s.flushVeinPalStamp[veinIdx] = stamp;
+                final CompiledOreTargets targets = s.veinTargets[veinIdx];
+                int[] palRepl = s.flushVeinPalRepl[veinIdx];
+                if (palRepl == null || palRepl.length < palLen) {
+                    palRepl = new int[Math.max(palLen, 16)];
+                    s.flushVeinPalRepl[veinIdx] = palRepl;
+                }
+                for (int p = 0; p < palLen; p++) {
+                    final BlockState st = pal[p];
+                    if (st.isAir()) {
+                        palRepl[p] = -1;
+                        continue;
+                    }
+                    final int replId = targets.resolveStateId(st, secBaseY);
+                    palRepl[p] = replId;
+                    if (replId >= 0) {
+                        anyMatch = true;
+                        if (st != targets.stoneState && st != targets.deepslateState && !isSolidNonTicking(st)) {
+                            allSolidTargets = false;
+                        }
+                    }
+                }
+            }
+        }
+        if (!anyMatch && offHeap.dirtyCount() == 0) {
+            return;
+        }
+        if (!allSolidTargets) {
+            for (int r = 0; r < runCount; r++) {
+                final CompiledOreTargets targets = s.veinTargets[s.flushRunVein[r]];
+                final int off = s.flushRunOff[r];
+                final int end = off + s.flushRunLen[r];
+                for (int k = off; k < end; k++) {
+                    final int pos12 = s.coalPosFlat[k];
+                    final int lx = pos12 & 15;
+                    final int lz = (pos12 >>> 4) & 15;
+                    final int ly = (pos12 >>> 8) & 15;
+                    final BlockState cur = section.getBlockState(lx, ly, lz);
+                    if (cur.isAir()) {
+                        continue;
+                    }
+                    final BlockState repl = targets.resolve(cur, secBaseY + ly, 0, 0, s.orePos);
+                    if (repl != null) {
+                        section.setBlockState(lx, ly, lz, repl, false);
+                    }
+                }
+            }
+            return;
+        }
+        s.coalescedDirtyMapper.bind(s.veinTargets, secBaseY);
+        final int mutated;
+        try {
+            mutated = offHeap.applyCoalescedOreRuns(
+                s.coalPosFlat,
+                s.flushRunOff,
+                s.flushRunLen,
+                s.flushRunVein,
+                runCount,
+                totalCandidates,
+                s.flushVeinPalRepl,
+                s.coalescedDirtyMapper
+            );
+        } finally {
+            s.coalescedDirtyMapper.clear();
+        }
+        if (mutated > 0) {
+            section.paper$markSolidNonTickingBatchModified();
+        }
     }
 
     private static int applyOffHeapSectionRunFromBuffer(
@@ -1304,12 +1545,18 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             }
             return;
         }
-        final int mutated = offHeap.applyMappedOreBatch(
-            pos12Buf,
-            count,
-            palReplIds,
-            dirtyId -> targets.resolveSolidStateIdById(dirtyId, secBaseY)
-        );
+        s.dirtyStateMapper.bind(targets, secBaseY);
+        final int mutated;
+        try {
+            mutated = offHeap.applyMappedOreBatch(
+                pos12Buf,
+                count,
+                palReplIds,
+                s.dirtyStateMapper
+            );
+        } finally {
+            s.dirtyStateMapper.clear();
+        }
         if (mutated > 0) {
             section.paper$markSolidNonTickingBatchModified();
         }
@@ -2479,6 +2726,157 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
     }
 
     private static final class Scratch {
+        static final class DirtyStateMapper implements java.util.function.IntUnaryOperator {
+            @Nullable CompiledOreTargets targets;
+            int secBaseY;
+
+            void bind(final CompiledOreTargets targets, final int secBaseY) {
+                this.targets = targets;
+                this.secBaseY = secBaseY;
+            }
+
+            void clear() {
+                this.targets = null;
+                this.secBaseY = 0;
+            }
+
+            @Override
+            public int applyAsInt(final int dirtyId) {
+                final CompiledOreTargets t = this.targets;
+                return t != null ? t.resolveSolidStateIdById(dirtyId, this.secBaseY) : -1;
+            }
+        }
+
+        static final class CoalescedDirtyMapper implements java.util.function.IntBinaryOperator {
+            CompiledOreTargets @Nullable [] veinTargets;
+            int secBaseY;
+
+            void bind(final CompiledOreTargets[] veinTargets, final int secBaseY) {
+                this.veinTargets = veinTargets;
+                this.secBaseY = secBaseY;
+            }
+
+            void clear() {
+                this.veinTargets = null;
+                this.secBaseY = 0;
+            }
+
+            @Override
+            public int applyAsInt(final int veinIdx, final int dirtyId) {
+                final CompiledOreTargets[] arr = this.veinTargets;
+                if (arr == null || veinIdx < 0 || veinIdx >= arr.length) {
+                    return -1;
+                }
+                final CompiledOreTargets t = arr[veinIdx];
+                return t != null ? t.resolveSolidStateIdById(dirtyId, this.secBaseY) : -1;
+            }
+        }
+
+        final DirtyStateMapper dirtyStateMapper = new DirtyStateMapper();
+        final CoalescedDirtyMapper coalescedDirtyMapper = new CoalescedDirtyMapper();
+        int[] coalSecHead = initNegOne(288);
+        int[] coalSecTail = new int[288];
+        int[] coalSecTotal = new int[288];
+        int[] coalTouchedKeys = new int[288];
+        int coalTouchedCount = 0;
+        int coalRunCount = 0;
+        int[] coalRunPosOff = new int[512];
+        int[] coalRunPosLen = new int[512];
+        int[] coalRunVein = new int[512];
+        int[] coalRunNext = new int[512];
+        int coalPosCount = 0;
+        int[] coalPosFlat = new int[4096];
+        int[] flushRunOff = new int[64];
+        int[] flushRunLen = new int[64];
+        int[] flushRunVein = new int[64];
+        int[][] flushVeinPalRepl = new int[MAX_VEINS_PER_BATCH][];
+        int[] flushVeinPalStamp = new int[MAX_VEINS_PER_BATCH];
+        int flushStampGen = 0;
+
+        private static int[] initNegOne(final int len) {
+            final int[] arr = new int[len];
+            java.util.Arrays.fill(arr, -1);
+            return arr;
+        }
+
+        void beginCoalesce(final int totalSecSlots) {
+            if (totalSecSlots > this.coalSecHead.length) {
+                final int oldLen = this.coalSecHead.length;
+                final int nextLen = Math.max(totalSecSlots, oldLen << 1);
+                this.coalSecHead = java.util.Arrays.copyOf(this.coalSecHead, nextLen);
+                java.util.Arrays.fill(this.coalSecHead, oldLen, nextLen, -1);
+                this.coalSecTail = new int[nextLen];
+                this.coalSecTotal = new int[nextLen];
+                this.coalTouchedKeys = new int[nextLen];
+            }
+            this.coalTouchedCount = 0;
+            this.coalRunCount = 0;
+            this.coalPosCount = 0;
+        }
+
+        void endCoalesce() {
+            final int touched = this.coalTouchedCount;
+            for (int i = 0; i < touched; i++) {
+                final int key = this.coalTouchedKeys[i];
+                this.coalSecHead[key] = -1;
+                this.coalSecTail[key] = 0;
+                this.coalSecTotal[key] = 0;
+            }
+            this.coalTouchedCount = 0;
+            this.coalRunCount = 0;
+            this.coalPosCount = 0;
+        }
+
+        void appendCoalescedPos(final int pos12) {
+            if (this.coalPosCount == this.coalPosFlat.length) {
+                this.coalPosFlat = java.util.Arrays.copyOf(this.coalPosFlat, this.coalPosFlat.length << 1);
+            }
+            this.coalPosFlat[this.coalPosCount++] = pos12;
+        }
+
+        void appendCoalescedRun(final int secKey, final int posOff, final int posLen, final int veinIdx) {
+            final int idx = this.coalRunCount++;
+            if (idx == this.coalRunPosOff.length) {
+                final int nextLen = this.coalRunPosOff.length << 1;
+                this.coalRunPosOff = java.util.Arrays.copyOf(this.coalRunPosOff, nextLen);
+                this.coalRunPosLen = java.util.Arrays.copyOf(this.coalRunPosLen, nextLen);
+                this.coalRunVein = java.util.Arrays.copyOf(this.coalRunVein, nextLen);
+                this.coalRunNext = java.util.Arrays.copyOf(this.coalRunNext, nextLen);
+            }
+            this.coalRunPosOff[idx] = posOff;
+            this.coalRunPosLen[idx] = posLen;
+            this.coalRunVein[idx] = veinIdx;
+            this.coalRunNext[idx] = -1;
+            final int tail = this.coalSecTail[secKey];
+            if (this.coalSecHead[secKey] == -1) {
+                this.coalSecHead[secKey] = idx;
+                this.coalSecTail[secKey] = idx;
+                this.coalTouchedKeys[this.coalTouchedCount++] = secKey;
+            } else {
+                this.coalRunNext[tail] = idx;
+                this.coalSecTail[secKey] = idx;
+            }
+            this.coalSecTotal[secKey] += posLen;
+        }
+
+        void ensureFlushRunCapacity(final int needed) {
+            if (needed <= this.flushRunOff.length) {
+                return;
+            }
+            final int nextLen = Math.max(needed, this.flushRunOff.length << 1);
+            this.flushRunOff = java.util.Arrays.copyOf(this.flushRunOff, nextLen);
+            this.flushRunLen = java.util.Arrays.copyOf(this.flushRunLen, nextLen);
+            this.flushRunVein = java.util.Arrays.copyOf(this.flushRunVein, nextLen);
+        }
+
+        int nextFlushStamp() {
+            int next = ++this.flushStampGen;
+            if (next == 0) {
+                java.util.Arrays.fill(this.flushVeinPalStamp, 0);
+                next = ++this.flushStampGen;
+            }
+            return next;
+        }
         final ChunkAccess[] regionChunks = new ChunkAccess[9];
         final Heightmap @Nullable [] oceanFloorMaps = new Heightmap[9];
         final int[] maxOceanFloorWg = new int[9];
@@ -2564,6 +2962,8 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             this.veinTargets = java.util.Arrays.copyOf(this.veinTargets, newCap);
             this.veinFeatures = java.util.Arrays.copyOf(this.veinFeatures, newCap);
             this.veinRequireBuried = java.util.Arrays.copyOf(this.veinRequireBuried, newCap);
+            this.flushVeinPalRepl = java.util.Arrays.copyOf(this.flushVeinPalRepl, newCap);
+            this.flushVeinPalStamp = java.util.Arrays.copyOf(this.flushVeinPalStamp, newCap);
         }
     }
 }

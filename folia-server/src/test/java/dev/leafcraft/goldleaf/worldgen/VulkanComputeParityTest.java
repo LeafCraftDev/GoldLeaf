@@ -506,4 +506,94 @@ public final class VulkanComputeParityTest {
             }
         }
     }
+
+    @Test
+    void dispatchHybridCpuTerrainWaveAsyncReturnsImmediatelyAndIsolatesPartialFailures() throws Exception {
+        final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.LongAdder counter = new java.util.concurrent.atomic.LongAdder();
+        try {
+            final java.util.concurrent.CountDownLatch bothEntered = new java.util.concurrent.CountDownLatch(2);
+            final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+            final var tasks = List.of(
+                new net.minecraft.world.level.ChunkPos(10, 20),
+                new net.minecraft.world.level.ChunkPos(11, 20)
+            );
+            final var futures = IrVulkanTerrainAccelerator.dispatchHybridCpuTerrainWaveAsync(
+                tasks,
+                pos -> {
+                    bothEntered.countDown();
+                    try {
+                        assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                    } catch (final InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                    return pos.x() == 10;
+                },
+                pos -> pos,
+                pool,
+                closed,
+                counter
+            );
+            assertEquals(2, futures.size());
+            org.junit.jupiter.api.Assertions.assertFalse(futures.get(0).isDone());
+            org.junit.jupiter.api.Assertions.assertFalse(futures.get(1).isDone());
+            assertTrue(bothEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            release.countDown();
+            assertTrue(futures.get(0).get(5, java.util.concurrent.TimeUnit.SECONDS));
+            org.junit.jupiter.api.Assertions.assertFalse(futures.get(1).get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(1L, counter.sum());
+
+            // Closed state fails closed immediately without hanging ([DSN-1], S-002).
+            closed.set(true);
+            final var closedFutures = IrVulkanTerrainAccelerator.dispatchHybridCpuTerrainWaveAsync(
+                tasks,
+                pos -> true,
+                pos -> pos,
+                pool,
+                closed,
+                counter
+            );
+            org.junit.jupiter.api.Assertions.assertFalse(closedFutures.get(0).get(5, java.util.concurrent.TimeUnit.SECONDS));
+            org.junit.jupiter.api.Assertions.assertFalse(closedFutures.get(1).get(5, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void vulkanAcceleratorIsolatesNativeCpuSpilloverFromHostApply() throws Exception {
+        final java.nio.file.Path cacheDir = java.nio.file.Files.createTempDirectory("goldleaf-vk-spillover-");
+        try (VulkanSpirvKernelCache cache = new VulkanSpirvKernelCache(cacheDir)) {
+            final IrVulkanTerrainAccelerator accel = new IrVulkanTerrainAccelerator(cache, 0);
+            final java.util.concurrent.ExecutorService spillover = accel.nativeCpuSpilloverExecutor();
+            try {
+                if (spillover != null) {
+                    assertTrue(
+                        spillover != accel.hostApplyExecutor(),
+                        "Vulkan nativeCpuSpilloverExecutor must be isolated from hostApplyExecutor"
+                    );
+                    assertTrue(accel.nativeCpuSpilloverThreadCount() >= 1);
+                } else {
+                    assertEquals(0, accel.nativeCpuSpilloverThreadCount());
+                }
+            } finally {
+                accel.close();
+            }
+            if (spillover != null) {
+                assertTrue(spillover.isShutdown(), "Vulkan close() must shut down dedicated spillover executor (S-002)");
+            }
+        } finally {
+            try (var stream = java.nio.file.Files.walk(cacheDir)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (final IOException ignored) {
+                    }
+                });
+            }
+        }
+    }
 }

@@ -436,4 +436,278 @@ class OffHeapDirtyOverlayQsbrTest {
         org.mockito.Mockito.when(fortressChunk.getReferencesForStructure(mockFortress)).thenReturn(refSet);
         assertTrue(net.minecraft.world.level.NaturalSpawner.goldleaf$chunkMayHaveFortress(fortressChunk, mockFortress));
     }
+
+    @Test
+    void testMaterializeDirtyMergedVoxelsIntoConcurrentConsistencyAndZeroSlabLeak() throws Exception {
+        QsbrReclaimer.drainQuiescentForTests();
+        GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 2 * 1024 * 1024, 4, 16 * 1024 * 1024);
+        final int[] baseVoxels = new int[4096];
+        final BlockState[] palette6 = { stone, air, water, glowstone, glass, obsidian };
+        for (int i = 0; i < 4096; i++) {
+            baseVoxels[i] = Block.getId(palette6[i % palette6.length]);
+        }
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult res =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                baseVoxels, arena, Block::stateById, Block::getId, "test_world"
+            );
+        assertNotNull(res);
+        final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
+        assertNotNull(backing);
+        // Palette size 6 -> flatBits=4 != ceilLog2(6)=3 -> previously leaked a throwaway slab on autosave
+        assertFalse(backing.isDirectGatherWriteCompatible());
+
+        final AtomicBoolean running = new AtomicBoolean(true);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final ExecutorService exec = Executors.newFixedThreadPool(3);
+        try {
+            final int[] cleanDst = new int[4096];
+            assertFalse(backing.materializeDirtyMergedVoxelsInto(cleanDst), "Clean backing must return false");
+
+            final long slabsBefore = arena.totalSlabsAllocated();
+            backing.setByIndex(0, glowstone);
+            final int[] dirtyDst = new int[4096];
+            assertTrue(backing.materializeDirtyMergedVoxelsInto(dirtyDst));
+            assertEquals(Block.getId(glowstone), dirtyDst[0]);
+            final io.github.dailystruggle.anvil.LcaBlockSection encoded =
+                io.github.dailystruggle.anvil.LcaBlockSection.encodeFromRuntimeVoxels(dirtyDst);
+            assertNotNull(encoded);
+            assertEquals(Block.getId(glowstone), encoded.queryVoxelRuntimeId(0));
+            assertEquals(slabsBefore, arena.totalSlabsAllocated(), "Direct Delta-Roaring encode must allocate 0 slabs");
+
+            // Concurrent readers calling materializeDirtyMergedVoxelsInto while single writer mutates across growths & CoW
+            final List<Future<?>> futures = new ArrayList<>();
+            for (int r = 0; r < 3; r++) {
+                futures.add(exec.submit(() -> {
+                    final int[] dst = new int[4096];
+                    try {
+                        while (running.get() && failure.get() == null) {
+                            if (backing.materializeDirtyMergedVoxelsInto(dst)) {
+                                for (int idx = 0; idx < 4096; idx += 31) {
+                                    assertNotNull(Block.stateById(dst[idx]), "Invalid state ID at " + idx);
+                                }
+                            }
+                        }
+                    } catch (final Throwable t) {
+                        failure.compareAndSet(null, t);
+                    }
+                }));
+            }
+
+            for (int step = 0; step < 250 && failure.get() == null; step++) {
+                QsbrReclaimer.enterOnline();
+                try {
+                    backing.setByIndex((step * 23) & 0xFFF, palette6[(step + 2) % palette6.length]);
+                } finally {
+                    QsbrReclaimer.exitToQuiescent();
+                    QsbrReclaimer.tryAdvanceAndDrain(QsbrReclaimer.DEFAULT_DRAIN_BUDGET);
+                }
+            }
+            running.set(false);
+            for (final Future<?> f : futures) {
+                f.get(15L, TimeUnit.SECONDS);
+            }
+            if (failure.get() != null) {
+                throw new AssertionError("Concurrent materializeDirtyMergedVoxelsInto failed", failure.get());
+            }
+
+            // Quiescent snapshot must match backing.getByIndex bit-for-bit across all 4,096 voxels
+            assertTrue(backing.materializeDirtyMergedVoxelsInto(dirtyDst));
+            for (int idx = 0; idx < 4096; idx++) {
+                assertEquals(Block.getId(backing.getByIndex(idx)), dirtyDst[idx], "Mismatch at pos12=" + idx);
+            }
+        } finally {
+            running.set(false);
+            exec.shutdownNow();
+            exec.awaitTermination(5L, TimeUnit.SECONDS);
+            backing.releaseSnapshotLease();
+            arena.trimPooledSlabs(0);
+        }
+    }
+
+    @Test
+    void testMultiPaletteApplyMappedOreBatchPreSizesHashWithoutRehashCascade() {
+        QsbrReclaimer.drainQuiescentForTests();
+        GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 2 * 1024 * 1024, 4, 16 * 1024 * 1024);
+        final int stoneId = Block.getId(stone);
+        final int airId = Block.getId(air);
+        final int glowId = Block.getId(glowstone);
+        final int obsId = Block.getId(obsidian);
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i % 5 == 0) ? airId : stoneId;
+        }
+        voxels[1] = Block.getId(water);
+        voxels[2] = Block.getId(glass);
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult res =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                voxels, arena, Block::stateById, Block::getId, "test_world"
+            );
+        assertNotNull(res);
+        final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
+        assertNotNull(backing);
+        final long liveBefore = NativeOffHeapAllocator.liveAllocatedBytes();
+
+        try {
+            final BlockState[] pal = backing.paletteRef();
+            assertTrue(pal.length > 1, "Expected multi-palette backing");
+            final int[] noMatchRepl = new int[pal.length];
+            java.util.Arrays.fill(noMatchRepl, -1);
+
+            // 1. Non-matching multi-palette ore batch must allocate zero overlay
+            final int[] airPositions = new int[20];
+            for (int i = 0; i < airPositions.length; i++) {
+                airPositions[i] = i * 5;
+            }
+            assertEquals(0, backing.applyMappedOreBatch(airPositions, airPositions.length, noMatchRepl, id -> -1));
+            assertEquals(0, backing.dirtyCount());
+            assertEquals(0, backing.dirtyOverlayCapacity());
+
+            // 2. Matching multi-palette batch (> LINEAR_CAP) pre-sizes hash table once without linear->hash cascade
+            final int[] stoneRepl = new int[pal.length];
+            for (int p = 0; p < pal.length; p++) {
+                stoneRepl[p] = pal[p] == stone ? glowId : -1;
+            }
+            final int[] pos12Buf = new int[40];
+            int pIdx = 0;
+            // Include leading non-matching positions (air at 0, 5, 10)
+            pos12Buf[pIdx++] = 0;
+            pos12Buf[pIdx++] = 5;
+            pos12Buf[pIdx++] = 10;
+            // 35 distinct stone positions
+            int candidate = 16;
+            int firstStonePos = -1;
+            while (pIdx < 38) {
+                if (candidate % 5 != 0) {
+                    if (firstStonePos < 0) {
+                        firstStonePos = candidate;
+                    }
+                    pos12Buf[pIdx++] = candidate;
+                }
+                candidate++;
+            }
+            // 2 duplicate positions hitting dirtyStateIdMapper (glowstone -> obsidian)
+            pos12Buf[pIdx++] = firstStonePos;
+            pos12Buf[pIdx++] = firstStonePos;
+
+            final java.util.concurrent.atomic.AtomicInteger mapperCalls = new java.util.concurrent.atomic.AtomicInteger();
+            final int mutated = backing.applyMappedOreBatch(pos12Buf, pos12Buf.length, stoneRepl, dirtyId -> {
+                mapperCalls.incrementAndGet();
+                return dirtyId == glowId ? obsId : -1;
+            });
+            // 35 stone -> glowstone + 1 first duplicate (glowstone -> obsidian); 2nd duplicate sees obsidian -> -1
+            assertEquals(36, mutated);
+            assertEquals(2, mapperCalls.get());
+            assertEquals(35, backing.dirtyCount(), "Exact distinct dirty count expected");
+            assertTrue(backing.dirtyOverlayCapacity() >= 64, "Hash overlay must be pre-sized >= 64");
+            assertEquals(obsidian, backing.getByIndex(firstStonePos), "Duplicate position must apply dirtyStateIdMapper");
+            assertEquals(air, backing.getByIndex(0), "Non-matching air position must remain untouched");
+        } finally {
+            backing.releaseSnapshotLease();
+            arena.trimPooledSlabs(0);
+        }
+        QsbrReclaimer.drainQuiescentForTests();
+        GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        assertEquals(liveBefore, NativeOffHeapAllocator.liveAllocatedBytes(), "zero off-heap bytes leaked");
+    }
+
+    @Test
+    void testApplyCoalescedOreRunsMatchesSequentialMultiVeinParityAndZeroLeak() {
+        QsbrReclaimer.drainQuiescentForTests();
+        GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 2 * 1024 * 1024, 4, 16 * 1024 * 1024);
+        final int stoneId = Block.getId(stone);
+        final int airId = Block.getId(air);
+        final int waterId = Block.getId(water);
+        final int glassId = Block.getId(glass);
+        final int glowId = Block.getId(glowstone);
+        final int obsId = Block.getId(obsidian);
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i % 7 == 0) ? airId : stoneId;
+        }
+        voxels[1] = waterId;
+        voxels[2] = glassId;
+
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult resRef =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                voxels, arena, Block::stateById, Block::getId, "test_world"
+            );
+        final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult resCoal =
+            GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                voxels, arena, Block::stateById, Block::getId, "test_world"
+            );
+        assertNotNull(resRef);
+        assertNotNull(resCoal);
+        final GoldLeafOffHeapBlockSectionBacking ref = resRef.compactedBacking();
+        final GoldLeafOffHeapBlockSectionBacking coal = resCoal.compactedBacking();
+        assertNotNull(ref);
+        assertNotNull(coal);
+        final long liveBefore = NativeOffHeapAllocator.liveAllocatedBytes();
+
+        try {
+            // 3 veins in vanilla order:
+            // Vein 0 replaces stone -> glass
+            // Vein 1 replaces stone -> glowstone AND replaces glass -> obsidian (overlapping Vein 0!)
+            // Vein 2 replaces glowstone -> water (overlapping Vein 1!)
+            final BlockState[] pal = ref.paletteRef();
+            final int[][] veinPalRepl = new int[3][pal.length];
+            for (int p = 0; p < pal.length; p++) {
+                veinPalRepl[0][p] = pal[p] == stone ? glassId : -1;
+                veinPalRepl[1][p] = pal[p] == stone ? glowId : (pal[p] == glass ? obsId : -1);
+                veinPalRepl[2][p] = pal[p] == glowstone ? waterId : -1;
+            }
+            final java.util.function.IntBinaryOperator dirtyMapper = (veinIdx, dirtyId) -> switch (veinIdx) {
+                case 0 -> dirtyId == stoneId ? glassId : -1;
+                case 1 -> dirtyId == stoneId ? glowId : (dirtyId == glassId ? obsId : -1);
+                case 2 -> dirtyId == glowId ? waterId : -1;
+                default -> -1;
+            };
+
+            final int[] run0 = new int[30];
+            final int[] run1 = new int[30];
+            final int[] run2 = new int[20];
+            for (int i = 0; i < 30; i++) {
+                run0[i] = 10 + i * 3; // overlaps air and stone
+                run1[i] = 25 + i * 3; // overlaps tail of run0!
+            }
+            for (int i = 0; i < 20; i++) {
+                run2[i] = 40 + i * 3; // overlaps run1!
+            }
+
+            // Reference: sequential applyMappedOreBatch in vein order
+            final int refMut = ref.applyMappedOreBatch(run0, run0.length, veinPalRepl[0], id -> dirtyMapper.applyAsInt(0, id))
+                + ref.applyMappedOreBatch(run1, run1.length, veinPalRepl[1], id -> dirtyMapper.applyAsInt(1, id))
+                + ref.applyMappedOreBatch(run2, run2.length, veinPalRepl[2], id -> dirtyMapper.applyAsInt(2, id));
+
+            // Coalesced: single call with all 3 runs
+            final int[] flat = new int[run0.length + run1.length + run2.length];
+            System.arraycopy(run0, 0, flat, 0, run0.length);
+            System.arraycopy(run1, 0, flat, run0.length, run1.length);
+            System.arraycopy(run2, 0, flat, run0.length + run1.length, run2.length);
+            final int[] offs = { 0, run0.length, run0.length + run1.length };
+            final int[] lens = { run0.length, run1.length, run2.length };
+            final int[] veins = { 0, 1, 2 };
+
+            final int coalMut = coal.applyCoalescedOreRuns(
+                flat, offs, lens, veins, 3, flat.length, veinPalRepl, dirtyMapper
+            );
+            assertEquals(refMut, coalMut, "Coalesced mutation count must match sequential exactly");
+            assertEquals(ref.dirtyCount(), coal.dirtyCount(), "Dirty counts must match exactly");
+            for (int pos = 0; pos < 4096; pos++) {
+                assertEquals(ref.getByIndex(pos), coal.getByIndex(pos), "Bit-exact voxel mismatch at pos12=" + pos);
+            }
+        } finally {
+            ref.releaseSnapshotLease();
+            coal.releaseSnapshotLease();
+            arena.trimPooledSlabs(0);
+        }
+        QsbrReclaimer.drainQuiescentForTests();
+        GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        assertEquals(liveBefore, NativeOffHeapAllocator.liveAllocatedBytes(), "zero off-heap bytes leaked");
+    }
 }

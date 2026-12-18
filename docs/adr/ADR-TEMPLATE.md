@@ -5,7 +5,7 @@
 
 ## Context
 
-What is the problem or constraint that forced this decision? Include relevant background, prior art, and verified source findings.
+What is the problem or constraint that forced this decision? Include concrete **evidence of relevancy** (reproducing failing tests per TDD, profiler/benchmark data, or verified source/spec defects), relevant background, and prior art—not buzzwords or ungrounded claims.
 
 ## Decision
 
@@ -33,4 +33,4 @@ Record every regression axis introduced or modified by this ADR, cast into `REQ-
 
 ## References
 
-- Links to relevant source files, upstream patches, benchmarks, or related ADRs.
+- Primary external citations (research papers, industry white papers, vendor guides, specs/RFCs, upstream OSS with author/org, year, and DOI/arXiv/URL/commit) plus internal source files, reproducing tests, benchmarks, and related ADRs.

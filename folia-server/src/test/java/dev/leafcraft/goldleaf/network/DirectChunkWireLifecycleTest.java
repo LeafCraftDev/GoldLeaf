@@ -786,4 +786,85 @@ class DirectChunkWireLifecycleTest {
         forceGcAndAssertZeroLeaks();
         assertAllocatorReturnedToBaseline(alloc, "DirectLcaVisualStreamer direct ByteBuf");
     }
+
+    @Test
+    void directBackingWriteCleanWirePooledScratchMatchesPalettedContainerBitForBit() {
+        final int airId = net.minecraft.world.level.block.Block.getId(net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
+        final int stoneId = net.minecraft.world.level.block.Block.getId(net.minecraft.world.level.block.Blocks.STONE.defaultBlockState());
+        final int dirtId = net.minecraft.world.level.block.Block.getId(net.minecraft.world.level.block.Blocks.DIRT.defaultBlockState());
+        final int oakId = net.minecraft.world.level.block.Block.getId(net.minecraft.world.level.block.Blocks.OAK_PLANKS.defaultBlockState());
+
+        final int[] voxA = new int[4096];
+        final int[] voxB = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxA[i] = (i % 7 == 0) ? stoneId : ((i % 11 == 0) ? dirtId : airId);
+            voxB[i] = (i % 5 == 0) ? oakId : stoneId;
+        }
+        final var backA = dev.leafcraft.goldleaf.storage.GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(
+            voxA, "minecraft:overworld", net.minecraft.world.level.block.Block::stateById, net.minecraft.world.level.block.Block::getId
+        );
+        final var backB = dev.leafcraft.goldleaf.storage.GoldLeafDirectBlockSectionBacking.fromRuntimeVoxels(
+            voxB, "minecraft:overworld", net.minecraft.world.level.block.Block::stateById, net.minecraft.world.level.block.Block::getId
+        );
+        assertNotNull(backA);
+        assertNotNull(backB);
+
+        final var strategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+        for (int iter = 0; iter < 4; iter++) {
+            final var backing = (iter & 1) == 0 ? backA : backB;
+            final int[] expected = (iter & 1) == 0 ? voxA : voxB;
+            final FriendlyByteBuf wire = new FriendlyByteBuf(Unpooled.buffer(4096));
+            try {
+                backing.writeVanilla(wire, net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+                assertEquals(backing.getSerializedSize(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY), wire.readableBytes());
+                final var decoded = new net.minecraft.world.level.chunk.PalettedContainer<>(
+                    net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), strategy, null
+                );
+                decoded.read(wire);
+                for (int i = 0; i < 4096; i++) {
+                    assertEquals(
+                        net.minecraft.world.level.block.Block.stateById(expected[i]),
+                        decoded.get(i),
+                        "Wire mismatch iter=" + iter + " i=" + i
+                    );
+                }
+            } finally {
+                wire.release();
+            }
+        }
+    }
+
+    @Test
+    void clientboundLevelChunkPacketDataHeightmapEnumMapFiltersSendToClientAndClonesArrays() {
+        final net.minecraft.world.level.chunk.LevelChunk mockChunk =
+            org.mockito.Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
+        final Heightmap worldSurface = org.mockito.Mockito.mock(Heightmap.class);
+        final Heightmap motionBlocking = org.mockito.Mockito.mock(Heightmap.class);
+        final Heightmap worldSurfaceWg = org.mockito.Mockito.mock(Heightmap.class);
+        final long[] wsRaw = new long[] {1L, 2L, 3L};
+        final long[] mbRaw = new long[] {4L, 5L, 6L};
+        final long[] wgRaw = new long[] {7L, 8L, 9L};
+        org.mockito.Mockito.when(worldSurface.getRawData()).thenReturn(wsRaw);
+        org.mockito.Mockito.when(motionBlocking.getRawData()).thenReturn(mbRaw);
+        org.mockito.Mockito.when(worldSurfaceWg.getRawData()).thenReturn(wgRaw);
+
+        final Map<Heightmap.Types, Heightmap> hms = new EnumMap<>(Heightmap.Types.class);
+        hms.put(Heightmap.Types.WORLD_SURFACE, worldSurface);
+        hms.put(Heightmap.Types.MOTION_BLOCKING, motionBlocking);
+        hms.put(Heightmap.Types.WORLD_SURFACE_WG, worldSurfaceWg);
+        org.mockito.Mockito.when(mockChunk.getHeightmaps()).thenReturn(hms.entrySet());
+        org.mockito.Mockito.when(mockChunk.getBlockEntities()).thenReturn(java.util.Collections.emptyMap());
+
+        final ClientboundLevelChunkPacketData packetData = ClientboundLevelChunkPacketData.createDeferred(mockChunk);
+        final Map<Heightmap.Types, long[]> copied = packetData.getHeightmaps();
+        assertTrue(copied.containsKey(Heightmap.Types.WORLD_SURFACE));
+        assertTrue(copied.containsKey(Heightmap.Types.MOTION_BLOCKING));
+        assertFalse(copied.containsKey(Heightmap.Types.WORLD_SURFACE_WG), "Non-client heightmaps must be filtered out");
+        assertArrayEquals(new long[] {1L, 2L, 3L}, copied.get(Heightmap.Types.WORLD_SURFACE));
+        assertArrayEquals(new long[] {4L, 5L, 6L}, copied.get(Heightmap.Types.MOTION_BLOCKING));
+
+        // Mutating source raw data after packet construction must not mutate cloned packet heightmaps
+        wsRaw[0] = 999L;
+        assertEquals(1L, copied.get(Heightmap.Types.WORLD_SURFACE)[0]);
+    }
 }

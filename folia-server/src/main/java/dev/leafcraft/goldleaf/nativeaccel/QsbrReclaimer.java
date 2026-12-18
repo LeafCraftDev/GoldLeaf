@@ -75,6 +75,8 @@ public final class QsbrReclaimer {
     public static final class EpochPinCounter {
         private final long epoch;
         private final long createdNanos;
+        private volatile long firstPinNanos;
+        private volatile long sealedNanos;
         final AtomicInteger activePins = new AtomicInteger(1);
 
         EpochPinCounter(final long epoch, final long createdNanos) {
@@ -93,6 +95,9 @@ public final class QsbrReclaimer {
                     return false;
                 }
                 if (this.activePins.compareAndSet(cur, cur + 1)) {
+                    if (cur == 1) {
+                        this.firstPinNanos = System.nanoTime();
+                    }
                     return true;
                 }
             }
@@ -100,8 +105,9 @@ public final class QsbrReclaimer {
     }
 
     private record RetiredBlock(
-        NativeOffHeapAllocator.NativeBlock block,
+        NativeOffHeapAllocator.@Nullable NativeBlock block,
         NativeOffHeapAllocator.@Nullable SegmentPool pool,
+        @Nullable Runnable action,
         long retireEpoch
     ) {
     }
@@ -313,7 +319,24 @@ public final class QsbrReclaimer {
         }
         VarHandle.fullFence();
         final long retireEpoch = (long) GLOBAL_EPOCH_VH.getVolatile();
-        final RetiredBlock entry = new RetiredBlock(block, pool, retireEpoch);
+        enqueueRetired(new RetiredBlock(block, pool, null, retireEpoch));
+    }
+
+    /**
+     * Retires a non-block off-heap reclamation callback (such as an {@code ActiveSlab} slice
+     * refcount decrement) to execute deterministically once all online {@code TickThread}s and
+     * active async leases advance past the retirement epoch ({@code goldleaf-ADR-053}, {@code S-002}).
+     */
+    public static void retireAction(final @Nullable Runnable action) {
+        if (action == null) {
+            return;
+        }
+        VarHandle.fullFence();
+        final long retireEpoch = (long) GLOBAL_EPOCH_VH.getVolatile();
+        enqueueRetired(new RetiredBlock(null, null, action, retireEpoch));
+    }
+
+    private static void enqueueRetired(final RetiredBlock entry) {
         final ReaderSlot slot = THREAD_SLOT.get();
         final ConcurrentLinkedQueue<RetiredBlock> targetQueue = slot != null
             ? slot.retireQueue
@@ -385,6 +408,7 @@ public final class QsbrReclaimer {
             ACTIVE_BUCKETS.offer(nextBucket);
             GLOBAL_EPOCH_VH.setVolatile(nextEpoch);
             CURRENT_BUCKET_VH.setVolatile(nextBucket);
+            oldBucket.sealedNanos = nowNanos;
             oldBucket.activePins.decrementAndGet();
 
             // 5. Pop drained head buckets (never popping nextBucket, keeping safeEpoch <= nextEpoch)
@@ -568,6 +592,17 @@ public final class QsbrReclaimer {
     }
 
     private static void reclaimBlock(final RetiredBlock entry, final boolean forceFree) {
+        if (entry.action != null) {
+            try {
+                entry.action.run();
+            } catch (final Throwable t) {
+                LOGGER.warn("QSBR retired action failed", t);
+            }
+            return;
+        }
+        if (entry.block == null) {
+            return;
+        }
         if (forceFree || entry.pool == null) {
             entry.block.freeNow();
         } else {
@@ -668,7 +703,12 @@ public final class QsbrReclaimer {
     }
 
     private static void checkStalledLeaseWatchdog(final EpochPinCounter head, final long nowNanos) {
-        final long ageNanos = nowNanos - head.createdNanos;
+        final long pinStartNanos = head.firstPinNanos;
+        final long refNanos = pinStartNanos != 0L ? pinStartNanos : head.sealedNanos;
+        if (refNanos == 0L) {
+            return;
+        }
+        final long ageNanos = nowNanos - refNanos;
         if (ageNanos < STALLED_LEASE_WARN_NANOS) {
             return;
         }

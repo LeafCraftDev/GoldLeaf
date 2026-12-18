@@ -324,3 +324,8 @@ Implementation of `goldleaf-ADR-043` shall satisfy all four verification gates (
   - `api/anvil-api/src/main/java/io/github/dailystruggle/anvil/LcaRegionFileStorage.java`
   - `api/anvil-api/src/main/java/io/github/dailystruggle/anvil/LcaRegionWriter.java`
   - `GoldLeaf/scripts/goldleaf-wake.py`
+
+- **External Literature & Specifications:**
+  - B. H. Bloom, *"Space/Time Trade-offs in Hash Coding with Allowable Errors,"* *Communications of the ACM*, 13(7):422–426, 1970, [DOI: 10.1145/362686.362692](https://doi.org/10.1145/362686.362692).
+  - M. Holland & G. A. Gibson, *"Parity Declustering for Continuous Operation in Redundant Disk Arrays,"* *ASPLOS V*, pp. 23–35, 1992 ([CMU PDL PDF](https://www.pdl.cmu.edu/PDL-FTP/Declustering/ASPLOS.pdf)).
+  - G. Castagnoli, S. Bräuer, & M. Herrmann, *"Optimization of Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits,"* *IEEE Trans. Communications*, 41(6):883–892, 1993, [DOI: 10.1109/26.231911](https://doi.org/10.1109/26.231911) (CRC-32C framing, [RFC 3385](https://www.rfc-editor.org/info/rfc3385) / [RFC 3720](https://www.rfc-editor.org/info/rfc3720)).

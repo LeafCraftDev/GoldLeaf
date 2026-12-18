@@ -82,6 +82,7 @@ typedef void* cl_event;
 #define GOLDLEAF_DMA_SLOTS 4
 #define GOLDLEAF_ORE_SLOTS 4
 #define GOLDLEAF_LIGHT_SLOTS 4
+#define GOLDLEAF_ERR_COMPACT_STREAM_TOO_SMALL (-1001)
 
 typedef cl_int (*pfn_clGetPlatformIDs)(cl_uint, cl_platform_id*, cl_uint*);
 typedef cl_int (*pfn_clGetDeviceIDs)(cl_platform_id, cl_bitfield, cl_uint, cl_device_id*, cl_uint*);
@@ -4491,7 +4492,7 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         return -3;
     }
     if (use_compact_stream) {
-        if (outVoxelsByteOffset < 0 || outVoxelsMaxBytes < (jint)voxels_bytes
+        if (outVoxelsByteOffset < 0 || outVoxelsMaxBytes <= 0
             || (size_t)outVoxelsByteOffset + (size_t)outVoxelsMaxBytes > (size_t)out_voxels_cap) {
             return -3;
         }
@@ -4949,13 +4950,20 @@ JNIEXPORT jint JNICALL Java_dev_leafcraft_goldleaf_worldgen_GoldLeafOpenClBridge
         if (err == CL_SUCCESS) {
             actual_stream_bytes = *cursor_dst;
             if (actual_stream_bytes > (uint32_t)outVoxelsMaxBytes) {
-                fprintf(
-                    stderr,
-                    "[GoldLeaf-OpenCL S-004] Compact stream overflow: actual=%u > max=%d\n",
-                    (unsigned)actual_stream_bytes,
-                    (int)outVoxelsMaxBytes
-                );
-                err = -11;
+                if ((size_t)outVoxelsMaxBytes >= voxels_bytes || (size_t)actual_stream_bytes > voxels_bytes) {
+                    fprintf(
+                        stderr,
+                        "[GoldLeaf-OpenCL S-004] Compact stream overflow: actual=%u > max=%d (voxels=%zu)\n",
+                        (unsigned)actual_stream_bytes,
+                        (int)outVoxelsMaxBytes,
+                        voxels_bytes
+                    );
+                    err = -11;
+                } else {
+                    jint needed_bytes = (jint)actual_stream_bytes;
+                    (*env)->SetIntArrayRegion(env, jOutStreamBytes1, 0, 1, &needed_bytes);
+                    err = GOLDLEAF_ERR_COMPACT_STREAM_TOO_SMALL;
+                }
             } else if (actual_stream_bytes > 0U) {
                 uint8_t* active_slab_dst = (uint8_t*)out_voxels_ptr + (size_t)outVoxelsByteOffset;
                 err = fn_clEnqueueReadBuffer(

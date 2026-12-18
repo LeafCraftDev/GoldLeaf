@@ -479,4 +479,104 @@ class SubMsFeaturesAndLightParityTest {
         assertEquals(false, latch.deferOrRunIfReleased(lateCount::incrementAndGet));
         assertEquals(1, lateCount.get());
     }
+
+    @Test
+    void nativeCpuLightScopedMatchesComputeChunkLightAndAvoidsStaleScratchAcrossChunks() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+            dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.isAvailable(),
+            "Native CPU light bridge required"
+        );
+        final net.minecraft.world.level.chunk.LevelChunkSection[] secsA =
+            new net.minecraft.world.level.chunk.LevelChunkSection[4];
+        final net.minecraft.world.level.chunk.LevelChunkSection[] secsB =
+            new net.minecraft.world.level.chunk.LevelChunkSection[4];
+        final net.minecraft.world.level.chunk.LevelChunkSection[] secsConditional =
+            new net.minecraft.world.level.chunk.LevelChunkSection[4];
+        final var blockStrategy = net.minecraft.world.level.chunk.Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY);
+        @SuppressWarnings("unchecked")
+        final net.minecraft.world.level.chunk.PalettedContainer<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> dummyBiomes =
+            org.mockito.Mockito.mock(net.minecraft.world.level.chunk.PalettedContainer.class);
+        for (int s = 0; s < 4; s++) {
+            final var cA = new net.minecraft.world.level.chunk.PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy, null);
+            final var cB = new net.minecraft.world.level.chunk.PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy, null);
+            final var cC = new net.minecraft.world.level.chunk.PalettedContainer<>(Blocks.AIR.defaultBlockState(), blockStrategy, null);
+            if (s == 0) {
+                // Solid stone floor so sky light never leaks out the bottom
+                for (int i = 0; i < 4096; i++) {
+                    cA.set(i, Blocks.STONE.defaultBlockState());
+                    cB.set(i, Blocks.STONE.defaultBlockState());
+                    cC.set(i, Blocks.STONE.defaultBlockState());
+                }
+            } else if (s == 1) {
+                // Chunk A: stone ceiling + glowstone block emitter; Chunk B: open air (zeroes stale bytes!)
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        cA.set(x, 8, z, Blocks.STONE.defaultBlockState());
+                    }
+                }
+                cA.set(7, 4, 7, Blocks.GLOWSTONE.defaultBlockState());
+                cC.set(3, 3, 3, Blocks.OAK_STAIRS.defaultBlockState());
+            } else if (s == 2) {
+                cB.set(4, 2, 4, Blocks.GLASS.defaultBlockState());
+            }
+            secsA[s] = new net.minecraft.world.level.chunk.LevelChunkSection(cA, dummyBiomes);
+            secsA[s].recalcBlockCounts();
+            secsB[s] = new net.minecraft.world.level.chunk.LevelChunkSection(cB, dummyBiomes);
+            secsB[s].recalcBlockCounts();
+            secsConditional[s] = new net.minecraft.world.level.chunk.LevelChunkSection(cC, dummyBiomes);
+            secsConditional[s].recalcBlockCounts();
+        }
+        final net.minecraft.world.level.chunk.ChunkAccess chunkA = org.mockito.Mockito.mock(net.minecraft.world.level.chunk.ChunkAccess.class);
+        final net.minecraft.world.level.chunk.ChunkAccess chunkB = org.mockito.Mockito.mock(net.minecraft.world.level.chunk.ChunkAccess.class);
+        final net.minecraft.world.level.chunk.ChunkAccess chunkCond = org.mockito.Mockito.mock(net.minecraft.world.level.chunk.ChunkAccess.class);
+        org.mockito.Mockito.when(chunkA.getSections()).thenReturn(secsA);
+        org.mockito.Mockito.when(chunkB.getSections()).thenReturn(secsB);
+        org.mockito.Mockito.when(chunkCond.getSections()).thenReturn(secsConditional);
+        final Boolean[] empty = new Boolean[] {Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Boolean.TRUE};
+
+        final var refA = NativeCpuLightEngine.computeChunkLight(chunkA, empty, true);
+        final var refB = NativeCpuLightEngine.computeChunkLight(chunkB, empty, true);
+        assertNotNull(refA);
+        assertNotNull(refB);
+        assertTrue(refA.hasBlockEmission());
+        assertEquals(false, refB.hasBlockEmission());
+
+        // Alternate A -> B -> A using scoped pooled scratch and verify bit-exact parity on every slice
+        for (int iter = 0; iter < 4; iter++) {
+            final var chunk = (iter & 1) == 0 ? chunkA : chunkB;
+            final var expected = (iter & 1) == 0 ? refA : refB;
+            final boolean[] invoked = {false};
+            final boolean ok = NativeCpuLightEngine.computeChunkLightScoped(chunk, empty, true, actual -> {
+                invoked[0] = true;
+                assertEquals(expected.activeSections(), actual.activeSections());
+                assertEquals(expected.hasBlockEmission(), actual.hasBlockEmission());
+                final int secs = expected.activeSections();
+                assertArrayEquals(
+                    Arrays.copyOfRange(expected.secFlags(), 0, secs),
+                    Arrays.copyOfRange(actual.secFlags(), 0, secs)
+                );
+                assertArrayEquals(
+                    Arrays.copyOfRange(expected.skyNibbles(), 0, secs * 2048),
+                    Arrays.copyOfRange(actual.skyNibbles(), 0, secs * 2048)
+                );
+                if (expected.hasBlockEmission()) {
+                    assertNotNull(actual.blkNibbles());
+                    assertArrayEquals(
+                        Arrays.copyOfRange(expected.blkNibbles(), 0, secs * 2048),
+                        Arrays.copyOfRange(actual.blkNibbles(), 0, secs * 2048)
+                    );
+                } else {
+                    assertEquals(null, actual.blkNibbles());
+                }
+            });
+            assertTrue(ok, "Scoped light computation must succeed");
+            assertTrue(invoked[0], "Scoped consumer must be invoked synchronously");
+        }
+
+        // Conditionally opaque block (stairs) must return false without invoking consumer
+        final boolean[] condInvoked = {false};
+        assertEquals(false, NativeCpuLightEngine.computeChunkLightScoped(chunkCond, empty, true, l -> condInvoked[0] = true));
+        assertEquals(false, condInvoked[0]);
+        NativeCpuLightEngine.clearThreadLocalScratch();
+    }
 }

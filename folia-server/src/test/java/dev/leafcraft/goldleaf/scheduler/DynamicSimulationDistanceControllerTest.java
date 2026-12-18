@@ -405,4 +405,22 @@ public final class DynamicSimulationDistanceControllerTest {
         assertEquals(0, parent.pressureStreak());
         assertEquals(0, parent.calmStreak());
     }
+
+    @Test
+    void leakyIntegratorStepsDownToFloorUnder97PercentJitteryOverload() {
+        final DynamicSimulationDistanceController controller =
+            new DynamicSimulationDistanceController(enabledDefaults());
+
+        // 97.2% overload: 35 ticks at 46 ms (>= 40 ms pressure) + 1 tick at 39 ms (neutral) for 2,000 ticks
+        for (int tick = 0; tick < 2_000; tick++) {
+            final double mspt = (tick % 36 == 35) ? 39.0D : 46.0D;
+            controller.tickRegionSample(10, mspt, 0.40D, 0.30D);
+        }
+        assertEquals(
+            DynamicSimulationDistanceController.DEFAULT_MIN_SIM_DISTANCE,
+            controller.effectiveSimDistance(),
+            "97.2% jittery overload must step simulation distance down to floor instead of zero-resetting streak"
+        );
+        assertEquals(6L, controller.stepDownCount());
+    }
 }

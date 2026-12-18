@@ -8,10 +8,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.mojang.authlib.GameProfile;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.DefaultEventLoop;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.papermc.paper.configuration.GlobalConfigTestingBase;
@@ -28,6 +31,7 @@ import java.util.BitSet;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,6 +53,9 @@ import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.GamePacketTypes;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.levelgen.Heightmap;
 import org.junit.jupiter.api.BeforeAll;
@@ -56,6 +63,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 import org.spongepowered.configurate.ConfigurateException;
 
 /**
@@ -90,7 +98,7 @@ class ConnectionPacketRingTest {
         }
     }
 
-    private static final class SyntheticPacket implements Packet<ClientGamePacketListener> {
+    private static class SyntheticPacket implements Packet<ClientGamePacketListener> {
         final int producerId;
         final int sequence;
         final int batchId;
@@ -824,6 +832,147 @@ class ConnectionPacketRingTest {
             assertEquals(512, customRing.capacity());
         } finally {
             PaperNetworkSpi.register(previous);
+        }
+    }
+
+    @Test
+    @DisplayName("Connection#send(deferProcessing=true) batches packets in FIFO order (including overflow) without flushing until flushChannel(), and releases ByteBufs on disconnect (S-002)")
+    void deferredConnectionSendBatchesFifoAndCleansUpOnDisconnect() throws Exception {
+        final AtomicInteger channelFlushCount = new AtomicInteger();
+        final EmbeddedChannel channel = new EmbeddedChannel(new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void flush(final ChannelHandlerContext ctx) throws Exception {
+                channelFlushCount.incrementAndGet();
+                super.flush(ctx);
+            }
+        });
+        final Connection connection = new Connection(PacketFlow.SERVERBOUND);
+        final Field channelField = Connection.class.getDeclaredField("channel");
+        channelField.setAccessible(true);
+        channelField.set(connection, channel);
+
+        try {
+            // Enqueue 300 packets (> 256 ring capacity -> spans ring + overflow) with deferProcessing=true
+            final int total = 300;
+            for (int i = 0; i < total; i++) {
+                connection.send(new SyntheticPacket(0, i, 0, 0, 1, true, null), null, false, true);
+            }
+            assertNull(channel.readOutbound(), "deferProcessing=true must not drain packets before flushChannel()");
+            assertEquals(0, channelFlushCount.get(), "deferProcessing=true must not flush Netty channel");
+
+            // Single flushChannel() drains all 300 packets in strict FIFO order with a single flush barrier
+            connection.flushChannel();
+            channel.runPendingTasks();
+            assertEquals(1, channelFlushCount.get(), "resume flushChannel() should issue exactly one channel.flush()");
+            for (int i = 0; i < total; i++) {
+                final Object outbound = channel.readOutbound();
+                assertNotNull(outbound, "Missing deferred packet #" + i);
+                assertEquals(i, ((SyntheticPacket) outbound).sequence, "Deferred FIFO order violated at #" + i);
+            }
+            assertNull(channel.readOutbound());
+
+            // S-002: disconnect while deferred direct chunk packets sit in the ring releases all ByteBufs
+            final ByteBuf[] holder = new ByteBuf[1];
+            final ClientboundLevelChunkWithLightPacket chunkPkt = createDirectChunkPacket(7, 8, 128, holder);
+            assertEquals(1, holder[0].refCnt());
+            connection.send(chunkPkt, null, false, true);
+            assertEquals(1, holder[0].refCnt(), "Deferred packet still queued before disconnect");
+            channel.close().syncUninterruptibly();
+            connection.handleDisconnection();
+            assertEquals(0, holder[0].refCnt(), "Deferred direct chunk ByteBuf must be released on disconnect (S-002)");
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    @DisplayName("ServerCommonPacketListenerImpl region-thread flush suspension defers non-terminal sends, skips 0-packet resume flushes, and immediately flushes terminal/off-thread packets")
+    void regionThreadFlushSuspensionSemantics() throws Exception {
+        final AtomicInteger channelFlushCount = new AtomicInteger();
+        final EmbeddedChannel channel = new EmbeddedChannel(new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void flush(final ChannelHandlerContext ctx) throws Exception {
+                channelFlushCount.incrementAndGet();
+                super.flush(ctx);
+            }
+        });
+        final Connection connection = new Connection(PacketFlow.SERVERBOUND);
+        final Field channelField = Connection.class.getDeclaredField("channel");
+        channelField.setAccessible(true);
+        channelField.set(connection, channel);
+
+        // Simulate a Folia region tick thread where MinecraftServer#isSameThread() is ALWAYS false
+        final MinecraftServer mockServer = Mockito.mock(MinecraftServer.class);
+        Mockito.when(mockServer.isSameThread()).thenReturn(false);
+        final CommonListenerCookie cookie = CommonListenerCookie.createInitial(new GameProfile(UUID.randomUUID(), "region_tester"), false);
+        final ServerCommonPacketListenerImpl listener = Mockito.mock(
+            ServerCommonPacketListenerImpl.class,
+            Mockito.withSettings().useConstructor(mockServer, connection, cookie).defaultAnswer(Mockito.CALLS_REAL_METHODS)
+        );
+
+        try {
+            // 1. Quiet tick (0 packets sent): resumeFlushing() must NOT flush the channel
+            listener.suspendFlushing();
+            listener.resumeFlushing();
+            channel.runPendingTasks();
+            assertEquals(0, channelFlushCount.get(), "0-packet suspend/resume cycle must not enqueue flush barrier");
+
+            // 2. Active region tick: non-terminal packets defer on suspending thread despite isSameThread()==false
+            listener.suspendFlushing();
+            for (int i = 0; i < 12; i++) {
+                listener.send(new SyntheticPacket(1, i, 0, 0, 1, true, null));
+            }
+            assertNull(channel.readOutbound(), "Packets sent on suspending region thread must be deferred");
+            assertEquals(0, channelFlushCount.get(), "No channel.flush() should occur while suspended");
+
+            // 3. Off-thread send bypasses deferral and flushes immediately (ordering preserved)
+            final CountDownLatch offThreadDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> offThreadError = new AtomicReference<>();
+            final Thread otherThread = new Thread(() -> {
+                try {
+                    listener.send(new SyntheticPacket(2, 999, 0, 0, 1, true, null));
+                } catch (final Throwable t) {
+                    offThreadError.set(t);
+                } finally {
+                    offThreadDone.countDown();
+                }
+            }, "off-region-sender");
+            otherThread.start();
+            assertTrue(offThreadDone.await(5, TimeUnit.SECONDS));
+            assertNull(offThreadError.get());
+            channel.runPendingTasks();
+            // All 12 deferred + 1 off-thread packet drained in strict FIFO order
+            for (int i = 0; i < 12; i++) {
+                assertEquals(i, ((SyntheticPacket) channel.readOutbound()).sequence);
+            }
+            assertEquals(999, ((SyntheticPacket) channel.readOutbound()).sequence);
+            assertNull(channel.readOutbound());
+
+            // 4. Resume flushes once for deferred batch
+            final int flushesBeforeResume = channelFlushCount.get();
+            listener.resumeFlushing();
+            channel.runPendingTasks();
+            assertEquals(flushesBeforeResume + 1, channelFlushCount.get(), "resumeFlushing() flushes pending deferred batch");
+
+            // 5. Terminal packet (isTerminal() == true) bypasses deferral even while suspended
+            final int flushesBeforeDisconnect = channelFlushCount.get();
+            listener.suspendFlushing();
+            final Packet<ClientGamePacketListener> terminalPacket = new SyntheticPacket(3, 1000, 0, 0, 1, true, null) {
+                @Override
+                public boolean isTerminal() {
+                    return true;
+                }
+            };
+            assertTrue(terminalPacket.isTerminal());
+            listener.send(terminalPacket);
+            channel.runPendingTasks();
+            assertSame(terminalPacket, channel.readOutbound(), "Terminal packet must flush immediately while suspended");
+            assertTrue(channelFlushCount.get() > flushesBeforeDisconnect, "Terminal packet must trigger channel.flush()");
+            listener.resumeFlushing();
+            channel.runPendingTasks();
+            assertEquals(flushesBeforeDisconnect + 1, channelFlushCount.get(), "No extra flush needed after terminal-only tick");
+        } finally {
+            channel.finishAndReleaseAll();
         }
     }
 }

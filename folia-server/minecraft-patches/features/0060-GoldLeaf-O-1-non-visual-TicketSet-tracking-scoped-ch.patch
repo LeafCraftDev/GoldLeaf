@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:57:05 -0600
+Subject: [PATCH] GoldLeaf: O(1) non-visual TicketSet tracking, scoped chunk
+ light, and worldgen stage checks
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 16aec1ff8172565309164ac19a6be3966209b533..3498cbf578716d0fdb4e24276db158906d7c59ac 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -1297,15 +1297,7 @@ public final class ChunkHolderManager {
+ 
+     public boolean hasNonVisualTickets(final int chunkX, final int chunkZ) {
+         final TicketSet set = this.tickets.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+-        if (set == null || set.isEmpty()) {
+-            return false;
+-        }
+-        for (final Ticket ticket : set) {
+-            if (!isPureVisualTicketType(ticket.getType())) {
+-                return true;
+-            }
+-        }
+-        return false;
++        return set != null && set.goldleaf$hasNonVisualTickets();
+     }
+ 
+     public boolean hasSimulationNeighbour(final int chunkX, final int chunkZ) {
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+index fb85237395ed0c9da342d86ca38a4b9ea576a321..b9c6519b969af70396b8292350a26daadedfea52 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/util/stream/TicketSet.java
+@@ -15,9 +15,18 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+     private Ticket[] tickets;
+     private int size;
+-    // GoldLeaf start - O(1) non-expiring TicketSet skip with exact deferred removeDelay catch-up
++    // GoldLeaf start - O(1) non-expiring TicketSet skip with exact deferred removeDelay catch-up & lock-free non-visual count
+     private long goldleaf$minRemoveDelay = Long.MAX_VALUE;
+     private long goldleaf$deferredTicks = 0L;
++    private volatile int goldleaf$nonVisualCount = 0;
++
++    private static boolean goldleaf$isNonVisual(final Ticket ticket) {
++        return ticket != null && !ChunkHolderManager.isPureVisualTicketType(ticket.getType());
++    }
++
++    public boolean goldleaf$hasNonVisualTickets() {
++        return this.goldleaf$nonVisualCount > 0;
++    }
+ 
+     public TicketSet(final int initialCapacity) {
+         this.tickets = new Ticket[initialCapacity];
+@@ -31,14 +40,20 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+     private void goldleaf$recomputeMinDelay() {
+         long min = Long.MAX_VALUE;
++        int nonVisual = 0;
+         final Ticket[] arr = this.tickets;
+         for (int i = 0, len = this.size; i < len; ++i) {
+-            final long d = ((ChunkSystemTicket<?>)(Object)arr[i]).moonrise$getRemoveDelay();
++            final Ticket t = arr[i];
++            if (goldleaf$isNonVisual(t)) {
++                ++nonVisual;
++            }
++            final long d = ((ChunkSystemTicket<?>)(Object)t).moonrise$getRemoveDelay();
+             if (d != ChunkHolderManager.NO_TIMEOUT_MARKER && d < min) {
+                 min = d;
+             }
+         }
+         this.goldleaf$minRemoveDelay = min;
++        this.goldleaf$nonVisualCount = nonVisual;
+     }
+ 
+     public void goldleaf$flushDeferredTicks() {
+@@ -136,6 +151,9 @@ public final class TicketSet extends AbstractSet<Ticket> {
+ 
+         ++this.size;
+         this.tickets[index] = ticket;
++        if (goldleaf$isNonVisual(ticket)) {
++            this.goldleaf$nonVisualCount = this.goldleaf$nonVisualCount + 1;
++        }
+         final long d = ((ChunkSystemTicket<?>)(Object)ticket).moonrise$getRemoveDelay();
+         if (d != ChunkHolderManager.NO_TIMEOUT_MARKER && d < this.goldleaf$minRemoveDelay) {
+             this.goldleaf$minRemoveDelay = d;
+@@ -152,7 +170,11 @@ public final class TicketSet extends AbstractSet<Ticket> {
+         this.tickets[this.size] = null;
+         if (this.size == 0) {
+             this.goldleaf$minRemoveDelay = Long.MAX_VALUE;
++            this.goldleaf$nonVisualCount = 0;
+         } else {
++            if (goldleaf$isNonVisual(removed)) {
++                this.goldleaf$nonVisualCount = Math.max(0, this.goldleaf$nonVisualCount - 1);
++            }
+             final long d = ((ChunkSystemTicket<?>)(Object)removed).moonrise$getRemoveDelay();
+             if (d != ChunkHolderManager.NO_TIMEOUT_MARKER && d <= this.goldleaf$minRemoveDelay) {
+                 this.goldleaf$recomputeMinDelay();
+diff --git a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+index c357199a2e0a5a4b732edff6bd61284249fda102..88e9f6e343211bd1dee86bdab9593b9fb75adc9b 100644
+--- a/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
++++ b/ca/spottedleaf/moonrise/patches/starlight/light/StarLightInterface.java
+@@ -744,9 +744,15 @@ public final class StarLightInterface {
+     }
+ 
+     public void lightChunk(final ChunkAccess chunk, final Boolean[] emptySections) {
+-        final io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight precomputed =
+-            this.hasSkyLight ? io.papermc.paper.spi.PaperWorldgenSpi.tryComputeChunkLight(chunk, emptySections, true) : null;
+-        this.lightChunk(chunk, emptySections, precomputed);
++        if (this.hasSkyLight && io.papermc.paper.spi.PaperWorldgenSpi.tryComputeChunkLightScoped(
++            chunk,
++            emptySections,
++            true,
++            precomputed -> this.lightChunk(chunk, emptySections, precomputed)
++        )) {
++            return;
++        }
++        this.lightChunk(chunk, emptySections, null);
+     }
+ 
+     public void lightChunk(
+diff --git a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+index 530827028dcb5a5da7d2800a85e097ea54bf35d7..3ed8479379ebde1d8e34122026645e12a8e49683 100644
+--- a/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
++++ b/net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.java
+@@ -563,13 +563,16 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                         );
+                         return CompletableFuture.failedFuture(error);
+                     }
++                    final boolean surfaceAlreadyApplied;
++                    final boolean carverAlreadyApplied;
+                     if (acceleratedChunk != null) {
+                         asyncSections.forEach(LevelChunkSection::release);
+                         io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
+                             io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_DO_FILL, System.nanoTime() - doFillStart
+                         );
+-                        if (io.papermc.paper.spi.PaperWorldgenSpi.isSurfaceAlreadyApplied(chunk)
+-                            && io.papermc.paper.spi.PaperWorldgenSpi.isCarverAlreadyApplied(chunk)) {
++                        surfaceAlreadyApplied = io.papermc.paper.spi.PaperWorldgenSpi.isSurfaceAlreadyApplied(chunk);
++                        carverAlreadyApplied = io.papermc.paper.spi.PaperWorldgenSpi.isCarverAlreadyApplied(chunk);
++                        if (surfaceAlreadyApplied && carverAlreadyApplied) {
+                             io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
+                                 io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_BUILD_SURFACE, 0L
+                             );
+@@ -578,6 +581,9 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                             );
+                             return CompletableFuture.completedFuture(chunk);
+                         }
++                    } else {
++                        surfaceAlreadyApplied = false;
++                        carverAlreadyApplied = false;
+                     }
+                     final boolean needsCpuFill = acceleratedChunk == null;
+                     final java.util.function.Supplier<ChunkAccess> cpuPost = () -> {
+@@ -607,14 +613,14 @@ public final class NoiseBasedChunkGenerator extends ChunkGenerator {
+                             }
+                             MaterialRule materialRule = this.settings.value().materialRule().value();
+                             final long surfStart = System.nanoTime();
+-                            if (!io.papermc.paper.spi.PaperWorldgenSpi.isSurfaceAlreadyApplied(chunk)) {
++                            if (!surfaceAlreadyApplied) {
+                                 this.buildSurface(chunk, noiseSupplier.get(), randomState, biomeManager, possibleBiomes, materialRule, structureManager.level.getMinecraftWorld());
+                             }
+                             io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(
+                                 io.papermc.paper.spi.PaperWorldgenSpi.STAGE_TERRAIN_BUILD_SURFACE, System.nanoTime() - surfStart
+                             );
+                             final long carvStart = System.nanoTime();
+-                            if (!io.papermc.paper.spi.PaperWorldgenSpi.isCarverAlreadyApplied(chunk)) {
++                            if (!carverAlreadyApplied) {
+                                 this.generateCarversLazy(chunk, blender, carverNoiseSupplier, randomState, biomeManager, carverBiomeRegion, materialRule);
+                             }
+                             io.papermc.paper.spi.PaperWorldgenSpi.recordStageTiming(

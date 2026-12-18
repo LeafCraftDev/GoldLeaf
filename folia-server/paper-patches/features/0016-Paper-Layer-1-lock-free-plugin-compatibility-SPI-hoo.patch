@@ -103,15 +103,15 @@ index d97f63347cda6ad398709dd584c9b623b01f1284..5b6e643efbe1d2923803d4531fda8418
          int dot = name.lastIndexOf('.');
          if (dot != -1) {
 diff --git a/src/main/java/io/papermc/paper/plugin/provider/type/paper/PaperPluginProviderFactory.java b/src/main/java/io/papermc/paper/plugin/provider/type/paper/PaperPluginProviderFactory.java
-index 6369b13e1fcdbdb25dd9d6e4d3bffdedbee4f739..7c1e872556fadaade5218251dbe0ae86d02ed1c6 100644
+index 6369b13e1fcdbdb25dd9d6e4d3bffdedbee4f739..037a4881c7e862ab145cc9f797d8ec9122bea95d 100644
 --- a/src/main/java/io/papermc/paper/plugin/provider/type/paper/PaperPluginProviderFactory.java
 +++ b/src/main/java/io/papermc/paper/plugin/provider/type/paper/PaperPluginProviderFactory.java
-@@ -26,7 +26,12 @@ class PaperPluginProviderFactory implements PluginTypeFactory<PaperPluginParent,
+@@ -25,8 +25,13 @@ class PaperPluginProviderFactory implements PluginTypeFactory<PaperPluginParent,
+     @Override
      public PaperPluginParent build(JarFile file, PaperPluginMeta configuration, Path source) {
          // Folia start - block plugins not marked as supported
 -        if (!configuration.isFoliaSupported()) {
 -            throw new RuntimeException("Could not load plugin '" + configuration.getDisplayName() + "' as it is not marked as supporting Folia!");
--        }
 +        final io.papermc.paper.spi.PaperCompatIntakeSpi.IntakeDecision decision =
 +            io.papermc.paper.spi.PaperCompatIntakeSpi.evaluateArchive(source, configuration.isFoliaSupported());
 +        if (!decision.allowed()) {
@@ -119,19 +119,19 @@ index 6369b13e1fcdbdb25dd9d6e4d3bffdedbee4f739..7c1e872556fadaade5218251dbe0ae86
 +                "Could not load plugin '" + configuration.getDisplayName() + "' (" + decision.compatTier() + "): "
 +                    + (decision.rejectionReason() != null ? decision.rejectionReason() : "not marked as supporting Folia")
 +            );
-+        }
+         }
          // Folia end - block plugins not marked as supported
          Logger jul = PaperPluginLogger.getLogger(configuration);
 diff --git a/src/main/java/io/papermc/paper/plugin/provider/type/spigot/SpigotPluginProviderFactory.java b/src/main/java/io/papermc/paper/plugin/provider/type/spigot/SpigotPluginProviderFactory.java
-index 6ef0042a355c65262bdb89dcf151bd644653216d..525d007049029680d8c60328fcda2f819079167c 100644
+index 6ef0042a355c65262bdb89dcf151bd644653216d..47d5c625dd90c0d72dc81c3776ec89797f41e3fd 100644
 --- a/src/main/java/io/papermc/paper/plugin/provider/type/spigot/SpigotPluginProviderFactory.java
 +++ b/src/main/java/io/papermc/paper/plugin/provider/type/spigot/SpigotPluginProviderFactory.java
-@@ -28,7 +28,12 @@ class SpigotPluginProviderFactory implements PluginTypeFactory<SpigotPluginProvi
+@@ -27,8 +27,13 @@ class SpigotPluginProviderFactory implements PluginTypeFactory<SpigotPluginProvi
+     @Override
      public SpigotPluginProvider build(JarFile file, PluginDescriptionFile configuration, Path source) throws InvalidDescriptionException {
          // Folia start - block plugins not marked as supported
 -        if (!configuration.isFoliaSupported()) {
 -            throw new RuntimeException("Could not load plugin '" + configuration.getDisplayName() + "' as it is not marked as supporting Folia!");
--        }
 +        final io.papermc.paper.spi.PaperCompatIntakeSpi.IntakeDecision decision =
 +            io.papermc.paper.spi.PaperCompatIntakeSpi.evaluateArchive(source, configuration.isFoliaSupported());
 +        if (!decision.allowed()) {
@@ -139,7 +139,7 @@ index 6ef0042a355c65262bdb89dcf151bd644653216d..525d007049029680d8c60328fcda2f81
 +                "Could not load plugin '" + configuration.getDisplayName() + "' (" + decision.compatTier() + "): "
 +                    + (decision.rejectionReason() != null ? decision.rejectionReason() : "not marked as supporting Folia")
 +            );
-+        }
+         }
          // Folia end - block plugins not marked as supported
          // Copied from SimplePluginManager#loadPlugins
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java b/src/main/java/org/bukkit/craftbukkit/CraftRegionAccessor.java

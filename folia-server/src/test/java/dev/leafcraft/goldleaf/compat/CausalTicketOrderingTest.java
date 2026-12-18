@@ -1,6 +1,8 @@
 package dev.leafcraft.goldleaf.compat;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.leafcraft.goldleaf.compat.CausalTicketOrderingQueue.FailReason;
@@ -97,5 +99,75 @@ final class CausalTicketOrderingTest {
         queue.enqueue(c2, "C2", cFailures::add);
         assertEquals(1, queue.failChain(c1.chainId(), FailReason.PREDECESSOR_RETIRED));
         assertEquals(List.of(FailReason.PREDECESSOR_RETIRED), cFailures);
+    }
+
+    @Test
+    void holdbackTimeout260msPreservesFutureEnqueuesAndExercisesPromotionExceptionAndIdleCleanup() {
+        assertThrows(IllegalArgumentException.class, () -> new CausalTicketOrderingQueue<String>(System::currentTimeMillis, 0L));
+        assertThrows(IllegalArgumentException.class, () -> new CausalTicketOrderingQueue<String>(System::currentTimeMillis, -10L));
+
+        final AtomicLong fakeNow = new AtomicLong(10_000L);
+        final CausalTicketOrderingQueue<String> queue =
+            new CausalTicketOrderingQueue<>(fakeNow::get, CausalTicketOrderingQueue.CAUSAL_REORDER_MAX_MS);
+        final CausalTicket.Clock clock = new CausalTicket.Clock(3);
+
+        assertTrue(queue.pollReady(0).isEmpty());
+
+        // Bucket 3 invariant: 260ms holdback timeout fails only timed-out pending item while chain accepts future enqueues
+        final CausalTicket t1 = clock.newRoot("entity:holdback");
+        final CausalTicket t2 = clock.nextInChain(t1, "entity:holdback");
+        final List<FailReason> t2Fail = new ArrayList<>();
+        assertTrue(queue.enqueue(t2, "T2", t2Fail::add));
+        assertEquals(0, queue.readySize());
+        assertEquals(1, queue.activeChainCount());
+
+        // At 249ms (< 250ms), item is NOT yet timed out
+        fakeNow.addAndGet(249L);
+        assertEquals(0, queue.sweepHoldbackTimeouts());
+        assertTrue(t2Fail.isEmpty());
+
+        // At 260ms (>= 250ms), only T2 times out; subsequent root/ready enqueue on same chain still succeeds!
+        fakeNow.addAndGet(11L);
+        assertEquals(1, queue.sweepHoldbackTimeouts());
+        assertEquals(List.of(FailReason.HOLDBACK_TIMEOUT), t2Fail);
+        assertEquals(1L, queue.failedClosedCount());
+
+        assertTrue(queue.enqueue(t1, "T1", null), "Holdback timeout must NOT permanently kill future enqueues on chain");
+        assertEquals(1, queue.readySize());
+        final List<String> ran = new ArrayList<>();
+        assertEquals(1, queue.drainAndExecute(8, item -> ran.add(item.payload())));
+        assertEquals(List.of("T1"), ran);
+        assertEquals(1L, queue.executedCount());
+        assertEquals(2L, queue.enqueuedCount());
+
+        // Out-of-order successor followed by explicit markCompleted promotes strictly via promoteReadyForChain
+        final CausalTicket t3 = clock.nextInChain(t2, "entity:holdback");
+        assertTrue(queue.enqueue(t3, "T3", null));
+        assertEquals(0, queue.readySize());
+        queue.markCompleted(t2);
+        assertEquals(1, queue.readySize());
+        assertEquals(1, queue.drainAndExecute(8, item -> ran.add(item.payload())));
+        assertEquals(List.of("T1", "T3"), ran);
+
+        // Uncaught exception in drainAndExecute fails chain closed (PREDECESSOR_FAILED) and rejects subsequent enqueues
+        final CausalTicket e1 = clock.newRoot("entity:err");
+        final CausalTicket e2 = clock.nextInChain(e1, "entity:err");
+        final List<FailReason> e2Fail = new ArrayList<>();
+        assertTrue(queue.enqueue(e2, "E2", e2Fail::add));
+        assertTrue(queue.enqueue(e1, "E1", null));
+        assertThrows(IllegalStateException.class, () -> queue.drainAndExecute(8, item -> {
+            throw new IllegalStateException("boom");
+        }));
+        assertEquals(List.of(FailReason.PREDECESSOR_FAILED), e2Fail);
+
+        final List<FailReason> e3Fail = new ArrayList<>();
+        final CausalTicket e3 = clock.nextInChain(e2, "entity:err");
+        assertFalse(queue.enqueue(e3, "E3", e3Fail::add));
+        assertEquals(List.of(FailReason.PREDECESSOR_FAILED), e3Fail);
+
+        // Idle chain eviction removes empty chains past holdbackTimeoutMs * 8L
+        fakeNow.addAndGet(CausalTicketOrderingQueue.CAUSAL_REORDER_MAX_MS * 8L + 1L);
+        assertEquals(0, queue.sweepHoldbackTimeouts());
+        assertEquals(0, queue.activeChainCount());
     }
 }

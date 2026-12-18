@@ -171,6 +171,8 @@ public final class CompactVanillaSurfaceWritebackApplier {
         final boolean[] localSurfOpaque = scratch.localSurfOpaque;
         final boolean[] localOceanOpaque = scratch.localOceanOpaque;
         final boolean useDirectFlatColdBacking = isDirectFlatColdBackingEnabled();
+        final dev.leafcraft.goldleaf.storage.GoldLeafChunkOffHeapLeaseGroup chunkLeaseGroup =
+            useDirectFlatColdBacking ? dev.leafcraft.goldleaf.storage.GoldLeafChunkOffHeapLeaseGroup.getOrCreateForChunk(chunk) : null;
 
         for (int s = sectionCount - 1; s >= 0; s--) {
             final int globalSection = baseSection + s;
@@ -178,8 +180,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
             if (nonEmpty == 0) {
                 continue;
             }
-            final LevelChunkSection section = chunk.getSection(bottomSectionIndex + s);
-            final int sectionMinY = chunk.getSectionYFromSectionIndex(bottomSectionIndex + s) << 4;
+            final int chunkSecIdx = bottomSectionIndex + s;
+            final LevelChunkSection section = chunk.getSection(chunkSecIdx);
+            final int sectionMinY = chunk.getSectionYFromSectionIndex(chunkSecIdx) << 4;
             final int sectionMode = buffer.readSectionMode(globalSection);
 
             if (sectionMode == CompactVanillaSurfaceWritebackBuffer.MODE_UNIFORM) {
@@ -281,7 +284,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             octreeMask64,
                             drPalette,
                             drRuntimeIds,
-                            null
+                            null,
+                            chunkLeaseGroup,
+                            chunkSecIdx
                         );
                     } else if (useDirectFlatColdBacking) {
                         offHeapBacking = dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.fromOffHeapDeltaRoaringToActiveSlab(
@@ -296,6 +301,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             null,
                             dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global()
                         );
+                        if (offHeapBacking != null) {
+                            offHeapBacking.adoptIntoChunkLeaseGroup(chunkLeaseGroup, chunkSecIdx);
+                        }
                     } else {
                         offHeapBacking = null;
                     }
@@ -461,7 +469,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             octreeMask64,
                             flatPalette,
                             flatRuntimeIds,
-                            null
+                            null,
+                            chunkLeaseGroup,
+                            chunkSecIdx
                         );
                         activatedDirectZeroCopy = offHeapFlat != null;
                     }
@@ -476,6 +486,9 @@ public final class CompactVanillaSurfaceWritebackApplier {
                             null,
                             dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global()
                         );
+                        if (offHeapFlat != null) {
+                            offHeapFlat.adoptIntoChunkLeaseGroup(chunkLeaseGroup, chunkSecIdx);
+                        }
                     }
                     if (offHeapFlat != null && section.paper$installBulkColdBacking(
                         offHeapFlat,

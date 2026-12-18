@@ -13,6 +13,7 @@ import dev.leafcraft.goldleaf.compute.TicklessEntityScheduler;
 import dev.leafcraft.goldleaf.network.BroadcastLodController;
 import dev.leafcraft.goldleaf.network.DormantTrackerPark;
 import dev.leafcraft.goldleaf.network.TrackerEntityStormGovernor;
+import dev.leafcraft.goldleaf.scheduler.GoldLeafPredictPacer;
 import io.papermc.paper.threadedregions.spi.RegionLocal;
 import io.papermc.paper.threadedregions.spi.RegionLocalRegistrar;
 import io.papermc.paper.threadedregions.spi.RegionLocalRegistry;
@@ -247,6 +248,18 @@ public final class GoldLeafRegionLocals {
             RegionLocal.SplitHandler.resetTargets(EntityCollisionGrid::clear),
             EntityCollisionGrid::clear,
             EntityCollisionGrid::clear
+        );
+
+    public static final RegionLocal<GoldLeafPredictPacer> PREDICT_PACER =
+        RegionLocalRegistry.register(
+            "goldleaf:predict_pacer",
+            ignored -> new GoldLeafPredictPacer(),
+            RegionLocal.MergePolicy.DISCARD_FROM,
+            RegionLocal.MergeHandler.discardSource(GoldLeafPredictPacer::reset),
+            RegionLocal.SplitPolicy.RESET_TARGET,
+            RegionLocal.SplitHandler.resetTargets(GoldLeafPredictPacer::reset),
+            GoldLeafPredictPacer::reset,
+            GoldLeafPredictPacer::reset
         );
 
     private GoldLeafRegionLocals() {

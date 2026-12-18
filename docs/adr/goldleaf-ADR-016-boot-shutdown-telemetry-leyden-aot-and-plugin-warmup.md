@@ -93,3 +93,8 @@ Consolidate GoldLeaf's boot, shutdown, and reconnect-storm strategy into four st
 - `GoldLeaf/folia-server/src/minecraft/java/net/minecraft/server/Main.java`
 - `GoldLeaf/folia-server/src/minecraft/java/net/minecraft/server/dedicated/DedicatedServer.java`
 - `GoldLeaf/folia-server/src/minecraft/java/net/minecraft/server/MinecraftServer.java`
+
+- External Platform Specifications (OpenJDK Project Leyden):
+  - [JEP 483: Ahead-of-Time Class Loading & Linking](https://openjdk.org/jeps/483)
+  - [JEP 514: Ahead-of-Time Command-Line Ergonomics](https://openjdk.org/jeps/514)
+  - [JEP 515: Ahead-of-Time Method Profiling](https://openjdk.org/jeps/515)

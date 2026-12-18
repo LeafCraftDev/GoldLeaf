@@ -36,7 +36,7 @@ GoldLeaf adopts a **two-part latency architecture**—opt-in sub-tick interrupt 
    - Existing `run(...)` / `runDelayed(...)` methods shall retain strict next-tick semantics so plugins relying on tick-boundary deferral remain 100% compatible.
    - On `EntityScheduler`, the inter-tick runner shall re-verify entity ownership and non-retirement on the owning region thread before invocation (re-routing or running the retired callback if the entity transferred regions or logged out while queued).
 2. **Wakeup coalescing and short-slice scheduling priority:**
-   - Coalesce `TickRegionScheduler#notifyTasks(...)` wakeups on `0 -> 1` queue transitions (or a bounded micro-batch window, e.g., `~50–100 µs` under burst load) to avoid `LockSupport.unpark` / futex thrashing during concurrent bursts.
+   - Coalesce `TickRegionScheduler#setHasTasks(...)` (`scheduler.notifyTasks`) wakeups on `0 -> 1` queue transitions (or a bounded micro-batch window, e.g., `~50–100 µs` under burst load) to avoid `LockSupport.unpark` / futex thrashing during concurrent bursts.
    - Under `EDF` and `WORK_STEALING`, allow bounded short-slice `runTasks()` drains (e.g., `<= 500 µs`) to preempt starting a fresh full tick when tick threads are contended, preventing `p99` hop starvation without starving simulation.
 3. **Optional read-only budgeted mid-tick safe-point drain:**
    - For busy regions mid-tick (e.g., 20 ms into a heavy redstone tick), expose an opt-in **strictly read-only** high-priority query lane drained at clean vanilla phase boundaries (between block ticks, entity ticks, and packet flush) under a hard micro-budget (`<= 250–500 µs`).

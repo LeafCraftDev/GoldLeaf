@@ -156,6 +156,7 @@ public final class ChunkFarmPinEvaluator {
     private final Long2ObjectOpenHashMap<QualificationWindow> candidates;
     private final Long2LongOpenHashMap lastObservedMechanicalTotals;
     private final Long2LongOpenHashMap lastObservedMechanicalTicks;
+    private boolean emergencyYieldActive;
 
     public ChunkFarmPinEvaluator() {
         this(Config.defaults());
@@ -246,6 +247,9 @@ public final class ChunkFarmPinEvaluator {
             return false;
         }
 
+        final boolean emergency = !Double.isFinite(regionEwmaMspt) || regionEwmaMspt >= cfg.emergencyOverrideMsptMs();
+        this.emergencyYieldActive = emergency;
+
         // Rule 3a: Immediate per-chunk lag-source disqualification
         if (pendingBlockTicks > cfg.maxScheduledTicksBeforeUnpin()
             || mechanicalOpsDelta > cfg.maxMechanicalOpsPerTick()
@@ -255,16 +259,17 @@ public final class ChunkFarmPinEvaluator {
             return false;
         }
 
-        // Rule 3b: Emergency MSPT hard-override (global yield)
-        if (!Double.isFinite(regionEwmaMspt) || regionEwmaMspt >= cfg.emergencyOverrideMsptMs()) {
+        // Rule 3b: Emergency MSPT hard-override (global yield; suppresses isPinned while retaining pins for recovery)
+        if (emergency) {
             return false;
         }
 
         final long safeTick = sanitizeTick(currentTick);
 
-        // Rule 1: Live non-sticky mechanical signal
+        // Rule 1: Live non-sticky mechanical signal (passive block entities require live tick/op activity)
+        final boolean hasLiveMechanicalWork = pendingBlockTicks > 0 || mechanicalOpsDelta > 0;
         final boolean liveSignal = pendingBlockTicks >= cfg.minScheduledBlockTicks()
-            || activeMechanicalBlockEntities >= cfg.minActiveBlockEntities()
+            || (activeMechanicalBlockEntities >= cfg.minActiveBlockEntities() && hasLiveMechanicalWork)
             || mechanicalOpsDelta >= cfg.minMechanicalOpsPerTick();
 
         // Rule 2: Existing pin grace window & refresh
@@ -392,8 +397,11 @@ public final class ChunkFarmPinEvaluator {
 
         final long previous = this.lastObservedMechanicalTotals.get(chunkKey);
         final long rawDelta;
-        if (previous == UNSET_SENTINEL || total < previous) {
-            // First observation or counters drained/wrapped: treat current total as delta since reset
+        if (previous == UNSET_SENTINEL) {
+            // Seed unknown or post-eviction baselines conservatively without treating historical totals as a single-tick burst.
+            rawDelta = 0L;
+        } else if (total < previous) {
+            // Known counter drain/reset: current total reflects live ops since the drain.
             rawDelta = total;
         } else {
             rawDelta = total - previous;
@@ -414,7 +422,7 @@ public final class ChunkFarmPinEvaluator {
      */
     public boolean isPinned(final long chunkKey, final long currentTick) {
         final Config cfg = currentConfig();
-        if (!cfg.enabled()) {
+        if (!cfg.enabled() || this.emergencyYieldActive) {
             return false;
         }
         final long lastActiveTick = this.pinnedChunks.get(chunkKey);
@@ -422,6 +430,10 @@ public final class ChunkFarmPinEvaluator {
             return false;
         }
         return isWithinWindow(lastActiveTick, sanitizeTick(currentTick), cfg.pinGraceTicks());
+    }
+
+    public boolean isEmergencyYieldActive() {
+        return this.emergencyYieldActive;
     }
 
     /**
@@ -482,6 +494,7 @@ public final class ChunkFarmPinEvaluator {
         this.lastObservedMechanicalTotals.trim(INITIAL_MAP_CAPACITY);
         this.lastObservedMechanicalTicks.clear();
         this.lastObservedMechanicalTicks.trim(INITIAL_MAP_CAPACITY);
+        this.emergencyYieldActive = false;
     }
 
     public int pinnedCount() {
@@ -507,6 +520,7 @@ public final class ChunkFarmPinEvaluator {
         }
         copy.lastObservedMechanicalTotals.putAll(this.lastObservedMechanicalTotals);
         copy.lastObservedMechanicalTicks.putAll(this.lastObservedMechanicalTicks);
+        copy.emergencyYieldActive = this.emergencyYieldActive;
         return copy;
     }
 
@@ -515,7 +529,11 @@ public final class ChunkFarmPinEvaluator {
      * {@code other} during a Folia region merge, enforcing {@link Config#maxPinnedChunks()}.
      */
     public void mergeFrom(final @Nullable ChunkFarmPinEvaluator other, final long currentTick) {
-        if (other == null || other.isEmpty()) {
+        if (other == null) {
+            return;
+        }
+        this.emergencyYieldActive = this.emergencyYieldActive || other.emergencyYieldActive;
+        if (other.isEmpty()) {
             return;
         }
         final Config cfg = currentConfig();
@@ -673,10 +691,10 @@ public final class ChunkFarmPinEvaluator {
         if (this.lastObservedMechanicalTotals.size() < maxBaselines) {
             return;
         }
-        // Evict oldest unpinned baseline (fallback to global oldest if all are pinned)
+        // Evict oldest unprotected baseline (protecting pinned & candidate chunks; fallback to global oldest)
         long victimKey = 0L;
         long victimTick = Long.MAX_VALUE;
-        boolean foundUnpinned = false;
+        boolean foundUnprotected = false;
         boolean foundAny = false;
         final ObjectIterator<Long2LongMap.Entry> it =
             this.lastObservedMechanicalTicks.long2LongEntrySet().fastIterator();
@@ -684,15 +702,15 @@ public final class ChunkFarmPinEvaluator {
             final Long2LongMap.Entry entry = it.next();
             final long key = entry.getLongKey();
             final long seenTick = entry.getLongValue();
-            final boolean pinned = this.pinnedChunks.containsKey(key);
-            if (!pinned) {
-                if (!foundUnpinned || seenTick < victimTick) {
-                    foundUnpinned = true;
+            final boolean protectedKey = this.pinnedChunks.containsKey(key) || this.candidates.containsKey(key);
+            if (!protectedKey) {
+                if (!foundUnprotected || seenTick < victimTick) {
+                    foundUnprotected = true;
                     foundAny = true;
                     victimTick = seenTick;
                     victimKey = key;
                 }
-            } else if (!foundUnpinned && (!foundAny || seenTick < victimTick)) {
+            } else if (!foundUnprotected && (!foundAny || seenTick < victimTick)) {
                 foundAny = true;
                 victimTick = seenTick;
                 victimKey = key;

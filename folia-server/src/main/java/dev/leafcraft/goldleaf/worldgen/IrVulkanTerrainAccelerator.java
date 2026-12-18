@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.WorldGenContext;
 import net.minecraft.world.level.levelgen.Beardifier;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
@@ -75,6 +76,8 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
     private final ExecutorService compilerExecutor;
     private final ExecutorService waveDispatchExecutor;
     private final ExecutorService hostApplyExecutor;
+    private final @Nullable ExecutorService nativeCpuSpilloverExecutor;
+    private final int nativeCpuSpilloverThreadCount;
     private final WorldgenWaveCoalescer<TerrainTask, CompletableFuture<Boolean>> terrainWaveCoalescer;
     private final CompactSectionWritebackBufferPool writebackBufferPool;
     private final @Nullable NativeCpuTerrainAccelerator hybridCpuDelegate;
@@ -120,9 +123,11 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         }
 
         final int configuredApply = cfg != null && cfg.worldgen != null ? cfg.worldgen.applyPoolThreads : 0;
-        final int applyThreads = configuredApply > 0
-            ? Math.min(64, configuredApply)
-            : Math.max(2, Math.min(16, Runtime.getRuntime().availableProcessors() / 2));
+        final int applyThreads = WorldgenWorkerPacer.resolveHostApplyThreads(
+            configuredApply,
+            Runtime.getRuntime().availableProcessors(),
+            1
+        );
 
         this.compilerExecutor = Executors.newSingleThreadExecutor(r -> {
             final Thread t = new Thread(r, "GoldLeaf-Vulkan-Compiler-" + this.deviceIndex);
@@ -154,6 +159,17 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
             cpuDel = new NativeCpuTerrainAccelerator(nativeCacheDir);
         }
         this.hybridCpuDelegate = cpuDel;
+        if (cpuDel != null) {
+            final int spilloverThreads = IrOpenClTerrainAccelerator.resolveTier1SpilloverThreadCount(cfg);
+            this.nativeCpuSpilloverExecutor = IrOpenClTerrainAccelerator.createSharedTier1SpilloverExecutor(
+                "GoldLeaf-Vulkan-Spillover-" + this.deviceIndex,
+                spilloverThreads
+            );
+            this.nativeCpuSpilloverThreadCount = spilloverThreads;
+        } else {
+            this.nativeCpuSpilloverExecutor = null;
+            this.nativeCpuSpilloverThreadCount = 0;
+        }
 
         this.terrainWaveCoalescer = new WorldgenWaveCoalescer<>(
             waveMax,
@@ -183,6 +199,18 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         return this.cpuFallbackChunks.sum();
     }
 
+    public int nativeCpuSpilloverThreadCount() {
+        return this.nativeCpuSpilloverThreadCount;
+    }
+
+    ExecutorService hostApplyExecutor() {
+        return this.hostApplyExecutor;
+    }
+
+    @Nullable ExecutorService nativeCpuSpilloverExecutor() {
+        return this.nativeCpuSpilloverExecutor;
+    }
+
     public long coalescedWaves() {
         return this.coalescedWaves.sum();
     }
@@ -193,6 +221,11 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         return cfg != null && cfg.worldgen != null
             ? ParityMode.fromConfig(cfg.worldgen.parityMode)
             : ParityMode.VANILLA_EXACT;
+    }
+
+    @Override
+    public boolean isSurfaceAlreadyApplied(final @Nullable ChunkAccess chunk) {
+        return chunk != null && this.hybridCpuDelegate != null && this.hybridCpuDelegate.isSurfaceAlreadyApplied(chunk);
     }
 
     @Override
@@ -211,7 +244,7 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         }
         if (!isGpuReady()) {
             this.cpuFallbackChunks.add(n);
-            return WaveResult.noneHandled(n);
+            return delegateUnhandledTerrainToNativeCpu(context, tasks, new boolean[n]);
         }
         final List<CompletableFuture<CompletableFuture<Boolean>>> submitted = new ArrayList<>(n);
         final boolean[] eligible = new boolean[n];
@@ -244,6 +277,41 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
                 handled[i] = false;
             }
         }
+        return delegateUnhandledTerrainToNativeCpu(context, tasks, handled);
+    }
+
+    private WaveResult delegateUnhandledTerrainToNativeCpu(
+        final @Nullable WorldGenContext context,
+        final List<TerrainTask> tasks,
+        final boolean[] handled
+    ) {
+        final NativeCpuTerrainAccelerator cpuDelegate = this.hybridCpuDelegate;
+        if (cpuDelegate == null || this.closed.get()) {
+            return new WaveResult(handled, 0L, 0L, 0L);
+        }
+        final List<TerrainTask> unhandled = new ArrayList<>();
+        final int[] origIdx = new int[tasks.size()];
+        int count = 0;
+        for (int i = 0; i < tasks.size(); i++) {
+            if (!handled[i]) {
+                unhandled.add(tasks.get(i));
+                origIdx[count++] = i;
+            }
+        }
+        if (count == 0) {
+            return new WaveResult(handled, 0L, 0L, 0L);
+        }
+        try {
+            final WaveResult cpuRes = cpuDelegate.accelerateTerrain(context, unhandled);
+            for (int j = 0; j < count; j++) {
+                if (cpuRes.isHandled(j)) {
+                    handled[origIdx[j]] = true;
+                    this.hybridCpuChunks.increment();
+                }
+            }
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-Vulkan S-004] Tier-1 Native CPU TERRAIN fallback failed for {} chunks", count, ex);
+        }
         return new WaveResult(handled, 0L, 0L, 0L);
     }
 
@@ -275,7 +343,8 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
             return results;
         }
 
-        if (this.hybridCpuDelegate != null) {
+        final ExecutorService spillover = this.nativeCpuSpilloverExecutor;
+        if (this.hybridCpuDelegate != null && spillover != null) {
             final HybridWorldgenDispatcher.DispatchDecision decision = HybridWorldgenDispatcher.decide(
                 HybridWorldgenDispatcher.Policy.fromConfig(),
                 n,
@@ -285,22 +354,15 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
                 true
             );
             if (decision.tier() == HybridWorldgenDispatcher.ExecutionTier.TIER_1_NATIVE_CPU) {
-                final WaveResult cpuRes = this.hybridCpuDelegate.accelerateTerrain(null, batch);
-                boolean allHandled = true;
-                for (int i = 0; i < n; i++) {
-                    if (!cpuRes.handled()[i]) {
-                        allHandled = false;
-                        break;
-                    }
-                }
-                if (allHandled) {
-                    this.hybridCpuChunks.add(n);
-                    final List<CompletableFuture<Boolean>> done = new ArrayList<>(n);
-                    for (int i = 0; i < n; i++) {
-                        done.add(CompletableFuture.completedFuture(Boolean.TRUE));
-                    }
-                    return done;
-                }
+                final NativeCpuTerrainAccelerator cpuDelegate = this.hybridCpuDelegate;
+                return dispatchHybridCpuTerrainWaveAsync(
+                    batch,
+                    task -> cpuDelegate.accelerateTerrain(null, List.of(task)).isHandled(0),
+                    task -> task.chunk().getPos(),
+                    spillover,
+                    this.closed,
+                    this.hybridCpuChunks
+                );
             }
         }
 
@@ -324,6 +386,65 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
             return results;
         }
         return dispatchTerrainWaveWithKernelAsync(batch, compiled);
+    }
+
+    static <T> List<CompletableFuture<Boolean>> dispatchHybridCpuTerrainWaveAsync(
+        final List<T> hybridTasks,
+        final java.util.function.Predicate<T> taskRunner,
+        final java.util.function.Function<T, net.minecraft.world.level.ChunkPos> chunkPosExtractor,
+        final ExecutorService workerExecutor,
+        final AtomicBoolean closedFlag,
+        final LongAdder hybridChunkCounter
+    ) {
+        final int n = hybridTasks.size();
+        final List<CompletableFuture<Boolean>> futures = new ArrayList<>(n);
+        if (closedFlag.get() || workerExecutor.isShutdown()) {
+            for (int i = 0; i < n; i++) {
+                futures.add(CompletableFuture.completedFuture(Boolean.FALSE));
+            }
+            return futures;
+        }
+        for (int i = 0; i < n; i++) {
+            final T task = hybridTasks.get(i);
+            final CompletableFuture<Boolean> fut = new CompletableFuture<>();
+            futures.add(fut);
+            try {
+                workerExecutor.execute(() -> {
+                    if (closedFlag.get()) {
+                        fut.complete(Boolean.FALSE);
+                        return;
+                    }
+                    try {
+                        final boolean handled = taskRunner.test(task);
+                        if (handled) {
+                            hybridChunkCounter.increment();
+                        }
+                        fut.complete(handled);
+                    } catch (final Throwable t) {
+                        if (t instanceof Error fatalError) {
+                            fut.completeExceptionally(fatalError);
+                            return;
+                        }
+                        LOGGER.warn(
+                            "[GoldLeaf-Vulkan S-004] Async Tier-1 Native CPU hybrid TERRAIN task failed for chunk {}",
+                            chunkPosExtractor.apply(task),
+                            t
+                        );
+                        fut.complete(Boolean.FALSE);
+                    }
+                });
+            } catch (final RejectedExecutionException ex) {
+                if (!closedFlag.get()) {
+                    LOGGER.warn(
+                        "[GoldLeaf-Vulkan S-004] nativeCpuSpilloverExecutor rejected Tier-1 Native CPU hybrid TERRAIN task for chunk {}",
+                        chunkPosExtractor.apply(task),
+                        ex
+                    );
+                }
+                fut.complete(Boolean.FALSE);
+            }
+        }
+        return futures;
     }
 
     private List<CompletableFuture<Boolean>> dispatchTerrainWaveWithKernelAsync(
@@ -655,12 +776,16 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
         } finally {
             this.waveDispatchExecutor.shutdownNow();
             this.hostApplyExecutor.shutdownNow();
-            this.compilerExecutor.shutdownNow();
-            try {
-                this.compilerExecutor.awaitTermination(250, TimeUnit.MILLISECONDS);
-            } catch (final InterruptedException ie) {
-                Thread.currentThread().interrupt();
+            if (this.nativeCpuSpilloverExecutor != null) {
+                this.nativeCpuSpilloverExecutor.shutdownNow();
             }
+            this.compilerExecutor.shutdownNow();
+            awaitExecutorTermination(this.waveDispatchExecutor, 250L);
+            awaitExecutorTermination(this.hostApplyExecutor, 250L);
+            if (this.nativeCpuSpilloverExecutor != null) {
+                awaitExecutorTermination(this.nativeCpuSpilloverExecutor, 250L);
+            }
+            awaitExecutorTermination(this.compilerExecutor, 250L);
             if (this.hybridCpuDelegate != null) {
                 this.hybridCpuDelegate.close();
             }
@@ -670,6 +795,14 @@ public final class IrVulkanTerrainAccelerator implements TerrainGenerationAccele
                 this.originsStagingBuffer = null;
                 this.originsStagingCapSections = 0;
             }
+        }
+    }
+
+    private static void awaitExecutorTermination(final ExecutorService executor, final long timeoutMs) {
+        try {
+            executor.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (final InterruptedException ie) {
+            Thread.currentThread().interrupt();
         }
     }
 }

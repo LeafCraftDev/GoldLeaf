@@ -56,6 +56,8 @@ final class Layer1SpiAndLifecycleCoverageTest {
 
     private PaperCompatStatusSpi.@Nullable Provider prevStatus;
     private PaperThreadingSpi.@Nullable Provider prevThreading;
+    private boolean prevDeferUnloadedStubs;
+    private boolean prevSimOnlyAdmission;
     private PaperVoxelArenaSpi.@Nullable Provider prevVoxel;
     private @Nullable SectionLifecycleSpi prevSection;
     private @Nullable DirectVisualStreamSpi prevStream;
@@ -64,6 +66,8 @@ final class Layer1SpiAndLifecycleCoverageTest {
     void snapshotAndClearSpis() {
         this.prevStatus = PaperCompatStatusSpi.get();
         this.prevThreading = PaperThreadingSpi.get();
+        this.prevDeferUnloadedStubs = PaperThreadingSpi.isDeferUnloadedRegionizerStubsEnabled();
+        this.prevSimOnlyAdmission = PaperThreadingSpi.isSimulationOnlyRegionizerAdmissionEnabled();
         this.prevVoxel = PaperVoxelArenaSpi.get();
         this.prevSection = SectionLifecycleSpi.get();
         this.prevStream = DirectVisualStreamSpi.get();
@@ -78,6 +82,8 @@ final class Layer1SpiAndLifecycleCoverageTest {
     void resetAllSpis() {
         PaperCompatStatusSpi.register(this.prevStatus);
         PaperThreadingSpi.register(this.prevThreading);
+        PaperThreadingSpi.setDeferUnloadedRegionizerStubsEnabled(this.prevDeferUnloadedStubs);
+        PaperThreadingSpi.setSimulationOnlyRegionizerAdmissionEnabled(this.prevSimOnlyAdmission);
         PaperVoxelArenaSpi.register(this.prevVoxel);
         SectionLifecycleSpi.register(this.prevSection);
         DirectVisualStreamSpi.register(this.prevStream);

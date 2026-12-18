@@ -89,3 +89,10 @@ Layer 2 implements protocol adapters cleanly outside core Folia patches, each in
   - `GoldLeaf/docs/adr/goldleaf-ADR-007-plugin-safety-preflight-and-runtime-hazard-spi.md`
   - `docs/adr/ADR-102-coverage-guided-fuzz-testing-and-parser-input-hardening.md`
   - `docs/dev/RULES.md` (`F-001..F-003`, `S-004`, `S-005`)
+
+- External Client Protocol Projects (Clean-Room Server Interoperability):
+  - **Servux:** [`maruohon/servux`](https://github.com/maruohon/servux) (masa) & `26.x` maintenance [`sakura-ryoko/servux`](https://github.com/sakura-ryoko/servux)
+  - **Syncmatica:** [`End-Tech/syncmatica`](https://github.com/End-Tech/syncmatica) (endte) & `26.x` maintenance [`sakura-ryoko/syncmatica`](https://github.com/sakura-ryoko/syncmatica)
+  - **Jade:** [`Snownee/Jade`](https://github.com/Snownee/Jade)
+  - **AppleSkin:** [`squeek502/AppleSkin`](https://github.com/squeek502/AppleSkin)
+  - **Xaero's Minimap / World Map:** Xaero (`chocolateminecraft.com`, `xaerominimap:main` / `xaeroworldmap:main` world-ID protocol)

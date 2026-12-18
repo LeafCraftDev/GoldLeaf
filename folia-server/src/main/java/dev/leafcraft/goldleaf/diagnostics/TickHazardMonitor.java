@@ -65,6 +65,9 @@ public final class TickHazardMonitor {
     private static final ArrayBlockingQueue<WrongRegionBlameEvent> BLAME_QUEUE =
         new ArrayBlockingQueue<>(BLAME_QUEUE_CAPACITY);
     private static final AtomicBoolean BLAME_WORKER_STARTED = new AtomicBoolean(false);
+    private static final ArrayBlockingQueue<String> HAZARD_LOG_QUEUE =
+        new ArrayBlockingQueue<>(BLAME_QUEUE_CAPACITY);
+    private static final AtomicBoolean HAZARD_LOG_WORKER_STARTED = new AtomicBoolean(false);
 
     private static final CopyOnWriteArrayList<TickHazardListener> LISTENERS = new CopyOnWriteArrayList<>();
     private static final LongAdder SYNC_CHUNK_LOADS = new LongAdder();
@@ -78,6 +81,7 @@ public final class TickHazardMonitor {
     private static volatile boolean hazardHooksActive = false;
     private static volatile @Nullable ClassOwnerResolver classOwnerResolver;
     private static volatile @Nullable Consumer<WrongRegionBlame> blameObserverForTest;
+    private static volatile @Nullable Consumer<String> hazardLogObserverForTest;
 
     private TickHazardMonitor() {
     }
@@ -95,6 +99,10 @@ public final class TickHazardMonitor {
 
     static void setBlameObserverForTest(final @Nullable Consumer<WrongRegionBlame> observer) {
         blameObserverForTest = observer;
+    }
+
+    static void setHazardLogObserverForTest(final @Nullable Consumer<String> observer) {
+        hazardLogObserverForTest = observer;
     }
 
     /**
@@ -170,6 +178,30 @@ public final class TickHazardMonitor {
         LOCALITY_AUTO_ROUTED_MUTATIONS.reset();
     }
 
+    /**
+     * Formats the exact runtime hazard counter summary for startup/shutdown audit logs.
+     */
+    public static String formatSummaryLine() {
+        return "[GoldLeaf-Hazard-Summary] active=" + hazardHooksActive
+            + " syncChunkLoads=" + syncChunkLoadCount()
+            + " tickStalls=" + tickStallCount()
+            + " wrongRegionAccesses=" + wrongRegionAccessCount()
+            + " compatDeadlockWounds=" + compatDeadlockWoundCount()
+            + " compatBlockingCalls=" + compatBlockingCallCount()
+            + " localityImplicitReads=" + localityImplicitReadCount()
+            + " localityAutoRoutedMutations=" + localityAutoRoutedMutationCount();
+    }
+
+    /**
+     * Emits {@link #formatSummaryLine()} at INFO level when runtime hazard hooks are enabled.
+     */
+    public static void logSummaryIfActive() {
+        if (!hazardHooksActive) {
+            return;
+        }
+        LOGGER.info("{}", formatSummaryLine());
+    }
+
     public static void recordCompatDeadlockWound(
         final long woundedChainId,
         final long winnerChainId,
@@ -220,10 +252,15 @@ public final class TickHazardMonitor {
             return;
         }
         SYNC_CHUNK_LOADS.increment();
+        final String resolvedCaller = callerClass != null ? callerClass : resolveExternalCallerClass();
+        enqueueHazardLog(
+            "[GoldLeaf-Hazard] SYNC_CHUNK_LOAD world=" + worldName
+                + " chunk=(" + chunkX + "," + chunkZ + ")"
+                + " caller=" + (resolvedCaller != null ? resolvedCaller : "unknown")
+        );
         if (LISTENERS.isEmpty()) {
             return;
         }
-        final String resolvedCaller = callerClass != null ? callerClass : resolveExternalCallerClass();
         for (final TickHazardListener listener : LISTENERS) {
             try {
                 listener.onSyncChunkLoad(worldName, chunkX, chunkZ, resolvedCaller);
@@ -266,6 +303,11 @@ public final class TickHazardMonitor {
             return;
         }
         TICK_STALLS.increment();
+        enqueueHazardLog(
+            "[GoldLeaf-Hazard] TICK_STALL region=" + regionId
+                + " durationMs=" + String.format(java.util.Locale.ROOT, "%.2f", durationNanos / 1_000_000.0D)
+                + " phase=" + tickPhase
+        );
         for (final TickHazardListener listener : LISTENERS) {
             try {
                 listener.onTickStall(regionId, durationNanos, tickPhase);
@@ -281,6 +323,7 @@ public final class TickHazardMonitor {
             return;
         }
         WRONG_REGION_ACCESSES.increment();
+        enqueueHazardLog("[GoldLeaf-Hazard] WRONG_REGION_ACCESS reason=" + reason + " context=" + context);
         for (final TickHazardListener listener : LISTENERS) {
             try {
                 listener.onWrongRegionAccess(reason, context);
@@ -359,6 +402,42 @@ public final class TickHazardMonitor {
                     ));
                 }
                 return;
+            }
+        }
+    }
+
+    private static void enqueueHazardLog(final String message) {
+        if (HAZARD_LOG_QUEUE.offer(message)) {
+            ensureHazardLogWorkerStarted();
+        }
+    }
+
+    private static void ensureHazardLogWorkerStarted() {
+        if (!HAZARD_LOG_WORKER_STARTED.compareAndSet(false, true)) {
+            return;
+        }
+        final Thread worker = new Thread(TickHazardMonitor::runHazardLogWorkerLoop, "GoldLeaf-TickHazard-LogWorker");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private static void runHazardLogWorkerLoop() {
+        while (!Thread.currentThread().isInterrupted()) {
+            final String message;
+            try {
+                message = HAZARD_LOG_QUEUE.take();
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            try {
+                LOGGER.warn("{}", message);
+                final Consumer<String> observer = hazardLogObserverForTest;
+                if (observer != null) {
+                    observer.accept(message);
+                }
+            } catch (final Throwable t) {
+                LOGGER.warn("GoldLeaf tick-hazard log worker fault while emitting hazard event", t);
             }
         }
     }

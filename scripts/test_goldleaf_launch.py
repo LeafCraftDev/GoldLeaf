@@ -808,6 +808,83 @@ class GoldLeafLauncherTest(unittest.TestCase):
         self.assertEqual(sum(1 for a in overrides if a.startswith("-XX:ParallelGCThreads=")), 1)
         self.assertEqual(sum(1 for a in overrides if a.startswith("-Dio.netty.allocator.numDirectArenas=")), 1)
 
+    def test_static_shard_and_static_shard_g1_profiles_and_calibrated_ram_budget(self) -> None:
+        # 1. static-shard on >= 6 cores + > 8 GiB host selects GenZGC, -Xms == -Xmx, -XX:-ZUncommit, PreTouch
+        z_args, z_prof = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="static-shard",
+            max_ram="5376m",
+            logical_cores=16,
+            host_ram_bytes=32 * 1024**3,
+        )
+        self.assertEqual(z_prof, "static-shard")
+        self.assertIn("-Xms5376m", z_args)
+        self.assertIn("-Xmx5376m", z_args)
+        self.assertIn("-XX:+UseZGC", z_args)
+        self.assertIn("-XX:-ZUncommit", z_args)
+        self.assertIn("-XX:+DisableExplicitGC", z_args)
+        self.assertIn("-XX:+PerfDisableSharedMem", z_args)
+        self.assertIn("-XX:+AlwaysPreTouch", z_args)
+        self.assertIn("-XX:+UseCompactObjectHeaders", z_args)
+
+        # 2. static-shard on <= 8 GiB host omits AlwaysPreTouch; long uncommit-delay >= 300 enables ZUncommit
+        z_small_host, _ = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="static-shard",
+            max_ram="2G",
+            uncommit_delay=300,
+            logical_cores=8,
+            host_ram_bytes=8 * 1024**3,
+        )
+        self.assertNotIn("-XX:+AlwaysPreTouch", z_small_host)
+        self.assertIn("-XX:+ZUncommit", z_small_host)
+        self.assertIn("-XX:ZUncommitDelay=300", z_small_host)
+
+        # 3. static-shard falls back to static-shard-g1 on < 6 cores or < 1536 MiB heap
+        fb_cores, fb_prof = LAUNCHER.resolve_jvm_args(
+            [],
+            java_major=25,
+            gc_profile="static-shard",
+            max_ram="4G",
+            logical_cores=4,
+            host_ram_bytes=16 * 1024**3,
+        )
+        self.assertEqual(fb_prof, "static-shard-g1")
+        self.assertIn("-XX:+UseG1GC", fb_cores)
+        self.assertIn("-Xms4G", fb_cores)
+        self.assertIn("-Xmx4G", fb_cores)
+        self.assertIn("-XX:MaxGCPauseMillis=25", fb_cores)
+        self.assertIn("-XX:MaxTenuringThreshold=12", fb_cores)
+        self.assertNotIn("-XX:MaxTenuringThreshold=1", fb_cores)
+        self.assertNotIn("-XX:MaxGCPauseMillis=200", fb_cores)
+
+        # 4. Calibrated compute_ram_limit_budget matches scripts/goldleaf_ram_budget.py 1:1
+        b8_z = LAUNCHER.compute_ram_limit_budget("8G", gpu_enabled=False, gc_profile="static-shard")
+        self.assertEqual(b8_z["xms_mb"], 5376)
+        self.assertEqual(b8_z["xmx_mb"], 5376)
+        self.assertEqual(b8_z["offheap_slab_mb"], 384)
+        self.assertEqual(b8_z["jvm_overhead_mb"], 2432)
+
+        b8_g1 = LAUNCHER.compute_ram_limit_budget("8G", gpu_enabled=False, gc_profile="static-shard-g1")
+        self.assertEqual(b8_g1["xms_mb"], 5824)
+        self.assertEqual(b8_g1["xmx_mb"], 5824)
+        self.assertEqual(b8_g1["offheap_slab_mb"], 768)
+        self.assertEqual(b8_g1["jvm_overhead_mb"], 1600)
+
+        b4_z = LAUNCHER.compute_ram_limit_budget("4G", gpu_enabled=False, gc_profile="static-shard")
+        self.assertEqual(b4_z["xms_mb"], 1920)
+        self.assertEqual(b4_z["xmx_mb"], 1920)
+        self.assertEqual(b4_z["offheap_slab_mb"], 256)
+        self.assertEqual(b4_z["jvm_overhead_mb"], 1920)
+
+        b12_z = LAUNCHER.compute_ram_limit_budget("12G", gpu_enabled=False, gc_profile="static-shard")
+        self.assertEqual(b12_z["xms_mb"], 8960)
+        self.assertEqual(b12_z["xmx_mb"], 8960)
+        self.assertEqual(b12_z["offheap_slab_mb"], 512)
+        self.assertEqual(b12_z["jvm_overhead_mb"], 2816)
+
     def test_resolve_launch_env_sets_linux_glibc_caps_respecting_user_env(self) -> None:
         env, injected = LAUNCHER.resolve_launch_env(
             {"PATH": "/usr/bin"}, gc_profile="auto", no_native_caps=False, platform_name="linux"

@@ -120,16 +120,24 @@ public final class TicklessEntityScheduler {
     private boolean[] slotWasWithin128 = new boolean[INITIAL_SLOT_CAPACITY];
     private boolean[] slotIsMob = new boolean[INITIAL_SLOT_CAPACITY];
     private boolean[] slotIsOrb = new boolean[INITIAL_SLOT_CAPACITY];
+    private boolean[] slotStackedOnEntity = new boolean[INITIAL_SLOT_CAPACITY];
     private int[] slotToMobListIdx = new int[INITIAL_SLOT_CAPACITY];
     private long[] slotProximityCellKey = new long[INITIAL_SLOT_CAPACITY];
+    private int[] slotProximityBucketIdx = new int[INITIAL_SLOT_CAPACITY];
+    private int[] slotWakeableBucketIdx = new int[INITIAL_SLOT_CAPACITY];
     private final IntArrayList dormantMobSlots = new IntArrayList(32);
     private final Long2ObjectOpenHashMap<IntArrayList> proximityCellBuckets = new Long2ObjectOpenHashMap<>(256);
+    private final Long2ObjectOpenHashMap<IntArrayList> wakeableProximityBuckets = new Long2ObjectOpenHashMap<>(64);
     private int dormantOrbCount;
+    private int dormantStackedCount;
+    private final IntOpenHashSet passiveWokenVehicles = new IntOpenHashSet(32);
     private int[] proximityScratch = new int[32];
 
     {
         Arrays.fill(this.slotToMobListIdx, -1);
         Arrays.fill(this.slotProximityCellKey, ABSENT_CELL_KEY);
+        Arrays.fill(this.slotProximityBucketIdx, -1);
+        Arrays.fill(this.slotWakeableBucketIdx, -1);
     }
 
     // Environmental transition tracking per region
@@ -191,7 +199,7 @@ public final class TicklessEntityScheduler {
     }
 
     public boolean isDormant(final Entity entity) {
-        return this.wheel.containsEntityId(entity.getId());
+        return entity.goldleaf$dormant && this.wheel.containsEntityId(entity.getId());
     }
 
     /**
@@ -529,8 +537,24 @@ public final class TicklessEntityScheduler {
         if (entity == null || entity.isRemoved() || !entity.isAlive() || this.isDormant(entity)) {
             return false;
         }
+        if (!this.passiveWokenVehicles.isEmpty()
+            && (entity instanceof AbstractBoat || entity instanceof AbstractMinecart)
+            && this.passiveWokenVehicles.contains(entity.getId())) {
+            final double pdx = entity.getX() - entity.xo;
+            final double pdy = entity.getY() - entity.yo;
+            final double pdz = entity.getZ() - entity.zo;
+            final boolean vehicleDisturbed = (pdx * pdx + pdy * pdy + pdz * pdz) > 1.0E-6D
+                || !entity.onGround()
+                || (entity instanceof AbstractBoat b && (b.getHurtTime() > 0 || b.getDamage() > 0.0F))
+                || (entity instanceof AbstractMinecart c && (c.getHurtTime() > 0 || c.getDamage() > 0.0F))
+                || (entity.isVehicle() && !hasOnlySleepEligibleVehiclePassengers(entity));
+            if (vehicleDisturbed) {
+                this.passiveWokenVehicles.remove(entity.getId());
+                this.wakeStackedColumnNeighbors(worldData, entity.xo, entity.yo, entity.zo, gameTime, this.inEntityTickLoop);
+            }
+        }
         if (entity.isPassenger()
-            || entity.isVehicle()
+            || (entity.isVehicle() && (!isSleepEligibleVehicle(entity) || !hasOnlySleepEligibleVehiclePassengers(entity)))
             || entity.isInWater()
             || entity.isInLava()
             || entity.isOnFire()
@@ -545,9 +569,24 @@ public final class TicklessEntityScheduler {
         final double dy = entity.getY() - entity.yo;
         final double dz = entity.getZ() - entity.zo;
         final double moveSq = dx * dx + dy * dy + dz * dz;
-        if (entity instanceof ItemEntity || entity instanceof ExperienceOrb) {
-            // ItemEntity/ExperienceOrb apply gravity before Paper's 3-of-4 move() skip, leaving vy in [-0.25, 0.05] at rest.
+        if (entity instanceof ItemEntity) {
+            // ItemEntity applies gravity before Paper's 3-of-4 move() skip, leaving vy in [-0.25, 0.05] at rest.
             if (vel.horizontalDistanceSqr() > 1.0E-5D || vel.y > 0.05D || vel.y < -0.25D || moveSq > 1.0E-6D) {
+                entity.goldleaf$resetNonMobQuietTicks();
+                return false;
+            }
+        } else if (entity instanceof ExperienceOrb orb) {
+            if (orb.paper$hasFollowingPlayer()) {
+                entity.goldleaf$resetNonMobQuietTicks();
+                return false;
+            }
+            // Orbs resting inside dense boat/minecart piles may receive tiny horizontal unstuck/bounce nudges
+            // while remaining confined to their resting anchor for the full quiet window (wakes at 8b on player approach).
+            if (Math.abs(dy) > 1.0E-3D
+                || vel.y > 0.10D
+                || vel.y < -0.25D
+                || moveSq > 1.0E-2D
+                || !entity.goldleaf$checkEquilibriumAnchor(entity.getX(), entity.getZ(), 0.25D)) {
                 entity.goldleaf$resetNonMobQuietTicks();
                 return false;
             }
@@ -568,6 +607,7 @@ public final class TicklessEntityScheduler {
 
         final long delay;
         final double wakeRadiusSq;
+        final boolean stackedOnEntity;
         if (entity instanceof ItemEntity item) {
             final int despawnRate = item.paper$getDespawnRate();
             if (despawnRate <= 0) {
@@ -582,10 +622,12 @@ public final class TicklessEntityScheduler {
             if (quiet < quietWindowTicks) {
                 return false;
             }
-            if (!isVerifiedSolidFloor(level, entity, false)) {
+            final int floorKind = verifySolidFloorKind(level, entity, false);
+            if (floorKind == 0) {
                 entity.goldleaf$resetNonMobQuietTicks();
                 return false;
             }
+            stackedOnEntity = floorKind == 2;
             wakeRadiusSq = (item.pickupDelay == 32767) ? 0.0D : ITEM_PICKUP_WAKE_RADIUS_SQ;
             if (wakeRadiusSq > 0.0D
                 && this.isAnyPlayerWithinSq(worldData, item.getX(), item.getY(), item.getZ(), wakeRadiusSq)) {
@@ -608,10 +650,12 @@ public final class TicklessEntityScheduler {
             if (quiet < quietWindowTicks) {
                 return false;
             }
-            if (!isVerifiedSolidFloor(level, entity, false)) {
+            final int floorKind = verifySolidFloorKind(level, entity, false);
+            if (floorKind == 0) {
                 entity.goldleaf$resetNonMobQuietTicks();
                 return false;
             }
+            stackedOnEntity = floorKind == 2;
             wakeRadiusSq = ORB_FOLLOW_WAKE_RADIUS_SQ;
             if (this.isAnyPlayerWithinSq(worldData, orb.getX(), orb.getY(), orb.getZ(), wakeRadiusSq)) {
                 entity.goldleaf$resetNonMobQuietTicks();
@@ -635,10 +679,12 @@ public final class TicklessEntityScheduler {
             if (quiet < quietWindowTicks) {
                 return false;
             }
-            if (!isVerifiedSolidFloor(level, entity, entity instanceof AbstractMinecart)) {
+            final int floorKind = verifySolidFloorKind(level, entity, entity instanceof AbstractMinecart);
+            if (floorKind == 0) {
                 entity.goldleaf$resetNonMobQuietTicks();
                 return false;
             }
+            stackedOnEntity = floorKind == 2;
             wakeRadiusSq = VEHICLE_PROXIMITY_WAKE_RADIUS_SQ;
             if (this.isAnyPlayerWithinSq(worldData, entity.getX(), entity.getY(), entity.getZ(), wakeRadiusSq)) {
                 entity.goldleaf$resetNonMobQuietTicks();
@@ -650,7 +696,7 @@ public final class TicklessEntityScheduler {
             return false;
         }
 
-        return this.putNonMobToSleep(worldData, entity, gameTime, gameTime + delay, wakeRadiusSq);
+        return this.putNonMobToSleepInternal(worldData, entity, gameTime, gameTime + delay, wakeRadiusSq, stackedOnEntity);
     }
 
     /**
@@ -664,6 +710,17 @@ public final class TicklessEntityScheduler {
         final long deadlineTick,
         final double wakeRadiusSq
     ) {
+        return this.putNonMobToSleepInternal(worldData, entity, sleepStartTick, deadlineTick, wakeRadiusSq, false);
+    }
+
+    private boolean putNonMobToSleepInternal(
+        final RegionizedWorldData worldData,
+        final Entity entity,
+        final long sleepStartTick,
+        final long deadlineTick,
+        final double wakeRadiusSq,
+        final boolean stackedOnEntity
+    ) {
         if (entity.isRemoved() || this.isDormant(entity)) {
             return false;
         }
@@ -674,11 +731,8 @@ public final class TicklessEntityScheduler {
         final int slot = this.wheel.schedule(entity, sleepStartTick, deadlineTick);
         this.ensureSlotMetaCapacity(slot + 1);
 
-        final int cx = entity.chunkPosition().x();
-        final int cz = entity.chunkPosition().z();
-        final int sy = entity.getBlockY() >> 4;
-        this.waitQueue.register(slot, cx, sy, cz, false, false);
-
+        // Stationary non-mobs wake spatially via O(1) proximityCellBuckets on local block edits (<=2.5b),
+        // avoiding 27-section waitqueue fan-out when distant leaves/grass mutate (ADR-049, S-001).
         final double ex = entity.getX();
         final double ey = entity.getY();
         final double ez = entity.getZ();
@@ -688,10 +742,25 @@ public final class TicklessEntityScheduler {
         this.slotWakeRadiusSq[slot] = wakeRadiusSq;
         this.slotHostileDespawnable[slot] = false;
         this.slotWasWithin128[slot] = false;
+        this.slotStackedOnEntity[slot] = stackedOnEntity;
+        if (stackedOnEntity) {
+            this.dormantStackedCount++;
+        }
+        this.passiveWokenVehicles.remove(entity.getId());
         this.linkNonMobSlot(slot, Mth.floor(ex) >> 2, Mth.floor(ez) >> 2, entity instanceof ExperienceOrb);
 
         entity.goldleaf$dormant = true;
         entity.goldleaf$resetNonMobQuietTicks();
+        if (entity.isVehicle()) {
+            final List<Entity> passengers = entity.getPassengers();
+            for (int i = 0, n = passengers.size(); i < n; i++) {
+                final Entity p = passengers.get(i);
+                if (p != null) {
+                    p.goldleaf$dormant = true;
+                    p.goldleaf$resetNonMobQuietTicks();
+                }
+            }
+        }
         this.totalSleeps++;
         return true;
     }
@@ -762,7 +831,48 @@ public final class TicklessEntityScheduler {
         return false;
     }
 
-    private static boolean isVerifiedSolidFloor(
+    private static boolean hasOnlySleepEligibleVehiclePassengers(final Entity vehicle) {
+        final List<Entity> passengers = vehicle.getPassengers();
+        if (passengers.isEmpty()) {
+            return true;
+        }
+        for (int i = 0, n = passengers.size(); i < n; i++) {
+            final Entity p = passengers.get(i);
+            if (p == null
+                || !isSleepEligibleVehicle(p)
+                || p.isVehicle()
+                || p.isRemoved()
+                || !p.isAlive()
+                || p.isInWater()
+                || p.isInLava()
+                || p.isOnFire()
+                || p.isInPowderSnow
+                || p.portalProcess != null) {
+                return false;
+            }
+            if (p instanceof AbstractBoat b && (b.getHurtTime() > 0 || b.getDamage() > 0.0F)) {
+                return false;
+            }
+            if (p instanceof AbstractMinecart c && (c.getHurtTime() > 0 || c.getDamage() > 0.0F)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSpecialNonSleepFloor(final BlockState state) {
+        return state.is(Blocks.SLIME_BLOCK)
+            || state.is(Blocks.HONEY_BLOCK)
+            || state.is(Blocks.SOUL_SAND)
+            || state.is(Blocks.MAGMA_BLOCK)
+            || state.is(Blocks.ICE)
+            || state.is(Blocks.PACKED_ICE)
+            || state.is(Blocks.BLUE_ICE)
+            || state.is(Blocks.BUBBLE_COLUMN)
+            || state.is(Blocks.HOPPER);
+    }
+
+    private static int verifySolidFloorKind(
         final ServerLevel level,
         final Entity entity,
         final boolean allowRail
@@ -774,34 +884,61 @@ public final class TicklessEntityScheduler {
         probe.set(bx, by, bz);
         final BlockState floor = level.getBlockStateIfLoaded(probe);
         if (floor == null) {
-            return false;
+            return 0;
         }
         if (allowRail && floor.getBlock() instanceof net.minecraft.world.level.block.BaseRailBlock railBlock) {
-            return isSafeFlatUnpoweredRail(floor, railBlock);
+            return isSafeFlatUnpoweredRail(floor, railBlock) ? 1 : 0;
         }
-        if (floor.is(Blocks.SLIME_BLOCK)
-            || floor.is(Blocks.HONEY_BLOCK)
-            || floor.is(Blocks.SOUL_SAND)
-            || floor.is(Blocks.MAGMA_BLOCK)
-            || floor.is(Blocks.ICE)
-            || floor.is(Blocks.PACKED_ICE)
-            || floor.is(Blocks.BLUE_ICE)
-            || floor.is(Blocks.BUBBLE_COLUMN)
-            || floor.is(Blocks.HOPPER)) {
-            return false;
+        if (isSpecialNonSleepFloor(floor)) {
+            return 0;
         }
         if (!floor.isCollisionShapeFullBlock(level, probe)) {
-            return false;
+            // Entities resting atop dry passable vegetation (SHORT_GRASS/FLOWERS) or hard-colliding
+            // boats/compound vehicles (height 0.5625..1.125) have onGround()=true over solid floor 1..2
+            // blocks below; onBlockMutated wakes all non-mobs within [by-1.5, by+2.5] (S-001).
+            if (!floor.getFluidState().isEmpty()
+                || !floor.getCollisionShape(level, probe).isEmpty()
+                || !entity.onGround()
+                || !(entity instanceof ItemEntity || entity instanceof ExperienceOrb || isSleepEligibleVehicle(entity))) {
+                return 0;
+            }
+            probe.set(bx, by - 1, bz);
+            final BlockState lowerFloor = level.getBlockStateIfLoaded(probe);
+            if (lowerFloor == null || isSpecialNonSleepFloor(lowerFloor)) {
+                return 0;
+            }
+            boolean lowerOk = (allowRail && lowerFloor.getBlock() instanceof net.minecraft.world.level.block.BaseRailBlock railBlock)
+                ? isSafeFlatUnpoweredRail(lowerFloor, railBlock)
+                : lowerFloor.isCollisionShapeFullBlock(level, probe);
+            if (!lowerOk) {
+                if (!lowerFloor.getFluidState().isEmpty() || !lowerFloor.getCollisionShape(level, probe).isEmpty()) {
+                    return 0;
+                }
+                probe.set(bx, by - 2, bz);
+                final BlockState lower2 = level.getBlockStateIfLoaded(probe);
+                if (lower2 == null || isSpecialNonSleepFloor(lower2)) {
+                    return 0;
+                }
+                lowerOk = (allowRail && lower2.getBlock() instanceof net.minecraft.world.level.block.BaseRailBlock railBlock2)
+                    ? isSafeFlatUnpoweredRail(lower2, railBlock2)
+                    : lower2.isCollisionShapeFullBlock(level, probe);
+                if (!lowerOk) {
+                    return 0;
+                }
+            }
+            probe.set(bx, by + 1, bz);
+            final BlockState above = level.getBlockStateIfLoaded(probe);
+            return (above != null && above.getFluidState().isEmpty()) ? 2 : 0;
         }
         probe.set(bx, by + 1, bz);
         final BlockState atEntity = level.getBlockStateIfLoaded(probe);
         if (atEntity == null) {
-            return false;
+            return 0;
         }
         if (allowRail && atEntity.getBlock() instanceof net.minecraft.world.level.block.BaseRailBlock railBlock) {
-            return isSafeFlatUnpoweredRail(atEntity, railBlock);
+            return isSafeFlatUnpoweredRail(atEntity, railBlock) ? 1 : 0;
         }
-        return atEntity.getFluidState().isEmpty();
+        return atEntity.getFluidState().isEmpty() ? 1 : 0;
     }
 
     private static boolean isSafeFlatUnpoweredRail(
@@ -834,11 +971,89 @@ public final class TicklessEntityScheduler {
         if (entity instanceof Mob mob) {
             mob.goldleaf$resetSleepQuietTicks();
         }
+        boolean wokeRoot = false;
+        if (entity.isPassenger()) {
+            final Entity root = entity.getRootVehicle();
+            if (root != null && root != entity) {
+                wokeRoot = this.wakeEntity(worldData, root, currentGameTime);
+            }
+        }
         final int slot = this.wheel.slotOf(entity.getId());
         if (slot < 0) {
-            return false;
+            return wokeRoot;
         }
-        return this.wakeSlotInternal(slot, worldData, currentGameTime, false, this.inEntityTickLoop);
+        return this.wakeSlotInternal(slot, worldData, currentGameTime, false, this.inEntityTickLoop) || wokeRoot;
+    }
+
+    /**
+     * Block-granular mutation interrupt: wakes all dormant mobs watching section
+     * {@code (blockX >> 4, blockY >> 4, blockZ >> 4)} (and sun-sensitive mobs on light edits),
+     * plus dormant non-mobs within physical interaction range ({@code <= 2.5} blocks) of
+     * {@code (blockX, blockY, blockZ)} ({@code TICKLESS-03}, {@code S-001}).
+     */
+    public int onBlockMutated(
+        final RegionizedWorldData worldData,
+        final int blockX,
+        final int blockY,
+        final int blockZ,
+        final boolean lightPropertiesChanged,
+        final long currentGameTime
+    ) {
+        if (this.wheel.isEmpty()) {
+            return 0;
+        }
+        final int chunkX = blockX >> 4;
+        final int sectionY = blockY >> 4;
+        final int chunkZ = blockZ >> 4;
+        final boolean enqueueSameTick = this.inEntityTickLoop;
+        int woken = this.waitQueue.drainSection(
+            chunkX,
+            sectionY,
+            chunkZ,
+            slot -> this.wakeSlotInternal(slot, worldData, currentGameTime, false, enqueueSameTick)
+        );
+        if (lightPropertiesChanged && this.waitQueue.sunSensitiveCount() > 0) {
+            woken += this.waitQueue.drainSunColumn(
+                chunkX,
+                chunkZ,
+                slot -> this.wakeSlotInternal(slot, worldData, currentGameTime, false, enqueueSameTick)
+            );
+        }
+        if (!this.proximityCellBuckets.isEmpty()) {
+            final double centerX = blockX + 0.5D;
+            final double centerZ = blockZ + 0.5D;
+            final double minY = blockY - 1.5D;
+            final double maxY = blockY + 2.5D;
+            final int cellX = blockX >> 2;
+            final int cellZ = blockZ >> 2;
+            int wakeCount = 0;
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    final IntArrayList bucket = this.proximityCellBuckets.get(packProximityCellKey(cellX + dx, cellZ + dz));
+                    if (bucket == null || bucket.isEmpty()) {
+                        continue;
+                    }
+                    for (int i = 0, n = bucket.size(); i < n; i++) {
+                        final int s = bucket.getInt(i);
+                        final double sy = this.slotY[s];
+                        if (sy >= minY && sy <= maxY
+                            && Math.abs(this.slotX[s] - centerX) <= 2.5D
+                            && Math.abs(this.slotZ[s] - centerZ) <= 2.5D) {
+                            if (wakeCount >= this.proximityScratch.length) {
+                                this.proximityScratch = Arrays.copyOf(this.proximityScratch, this.proximityScratch.length << 1);
+                            }
+                            this.proximityScratch[wakeCount++] = s;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < wakeCount; i++) {
+                if (this.wakeSlotInternal(this.proximityScratch[i], worldData, currentGameTime, false, enqueueSameTick)) {
+                    woken++;
+                }
+            }
+        }
+        return woken;
     }
 
     /**
@@ -871,6 +1086,34 @@ public final class TicklessEntityScheduler {
                 slot -> this.wakeSlotInternal(slot, worldData, currentGameTime, false, enqueueSameTick)
             );
         }
+        if (!this.proximityCellBuckets.isEmpty()) {
+            final int baseCellX = chunkX << 2;
+            final int baseCellZ = chunkZ << 2;
+            int wakeCount = 0;
+            for (int dz = 0; dz < 4; dz++) {
+                for (int dx = 0; dx < 4; dx++) {
+                    final IntArrayList bucket = this.proximityCellBuckets.get(packProximityCellKey(baseCellX + dx, baseCellZ + dz));
+                    if (bucket == null || bucket.isEmpty()) {
+                        continue;
+                    }
+                    for (int i = 0, n = bucket.size(); i < n; i++) {
+                        final int s = bucket.getInt(i);
+                        final int by = Mth.floor(this.slotY[s]);
+                        if ((by >> 4) == sectionY || ((by - 1) >> 4) == sectionY) {
+                            if (wakeCount >= this.proximityScratch.length) {
+                                this.proximityScratch = Arrays.copyOf(this.proximityScratch, this.proximityScratch.length << 1);
+                            }
+                            this.proximityScratch[wakeCount++] = s;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < wakeCount; i++) {
+                if (this.wakeSlotInternal(this.proximityScratch[i], worldData, currentGameTime, false, enqueueSameTick)) {
+                    woken++;
+                }
+            }
+        }
         return woken;
     }
 
@@ -886,6 +1129,7 @@ public final class TicklessEntityScheduler {
             mob.goldleaf$resetSleepQuietTicks();
         }
         final int eid = entity.getId();
+        this.passiveWokenVehicles.remove(eid);
         final int slot = this.wheel.slotOf(eid);
         if (slot >= 0) {
             this.unlinkSlotSpatial(slot);
@@ -894,6 +1138,21 @@ public final class TicklessEntityScheduler {
         }
         if (this.sameTickWakeIds.remove(eid)) {
             this.sameTickWakeQueue.remove(entity);
+        }
+    }
+
+    /**
+     * Unlinks a removed entity and, when a supporting vehicle is removed while stacked dormant
+     * entities exist, immediately wakes any dormant entities resting in its column ({@code S-001}, {@code S-002}).
+     */
+    public void onEntityRemoved(
+        final RegionizedWorldData worldData,
+        final Entity entity,
+        final long currentGameTime
+    ) {
+        this.onEntityRemoved(entity);
+        if (this.dormantStackedCount > 0 && (entity instanceof AbstractBoat || entity instanceof AbstractMinecart)) {
+            this.wakeStackedColumnNeighbors(worldData, entity.getX(), entity.getY(), entity.getZ(), currentGameTime, this.inEntityTickLoop);
         }
     }
 
@@ -915,6 +1174,7 @@ public final class TicklessEntityScheduler {
             this.waitQueue.unlink(slot);
             if (entity != null) {
                 entity.goldleaf$dormant = false;
+                clearPassengerDormantFlags(entity);
                 if (!entity.isRemoved()) {
                     final long sleptTicks = Math.max(0L, lastTick - sleepStart);
                     this.applyLosslessCatchUp(entity, sleptTicks);
@@ -951,6 +1211,7 @@ public final class TicklessEntityScheduler {
             this.waitQueue.unlink(slot);
             if (entity != null) {
                 entity.goldleaf$dormant = false;
+                clearPassengerDormantFlags(entity);
                 if (!entity.isRemoved()) {
                     final long sleptTicks = Math.max(0L, lastTick - sleepStart);
                     this.applyLosslessCatchUp(entity, sleptTicks);
@@ -983,6 +1244,7 @@ public final class TicklessEntityScheduler {
                 final Entity entity = this.wheel.entityAt(slot);
                 if (entity != null) {
                     entity.goldleaf$dormant = false;
+                    clearPassengerDormantFlags(entity);
                 }
             });
         }
@@ -990,11 +1252,17 @@ public final class TicklessEntityScheduler {
         this.waitQueue.clear();
         this.dormantMobSlots.clear();
         this.proximityCellBuckets.clear();
+        this.wakeableProximityBuckets.clear();
         this.dormantOrbCount = 0;
+        this.dormantStackedCount = 0;
+        this.passiveWokenVehicles.clear();
         Arrays.fill(this.slotIsMob, false);
         Arrays.fill(this.slotIsOrb, false);
+        Arrays.fill(this.slotStackedOnEntity, false);
         Arrays.fill(this.slotToMobListIdx, -1);
         Arrays.fill(this.slotProximityCellKey, ABSENT_CELL_KEY);
+        Arrays.fill(this.slotProximityBucketIdx, -1);
+        Arrays.fill(this.slotWakeableBucketIdx, -1);
         this.sameTickWakeQueue.clear();
         this.sameTickWakeIds.clear();
         this.envInitialized = false;
@@ -1015,6 +1283,17 @@ public final class TicklessEntityScheduler {
         final boolean fromTimer,
         final boolean enqueueSameTick
     ) {
+        return this.wakeSlotInternal(slot, worldData, currentGameTime, fromTimer, enqueueSameTick, !fromTimer);
+    }
+
+    private boolean wakeSlotInternal(
+        final int slot,
+        final RegionizedWorldData worldData,
+        final long currentGameTime,
+        final boolean fromTimer,
+        final boolean enqueueSameTick,
+        final boolean wakeStacked
+    ) {
         final long sleepStart = this.wheel.sleepStartTickAt(slot);
         final Entity entity = this.wheel.unlinkSlot(slot);
         this.unlinkSlotSpatial(slot);
@@ -1023,6 +1302,7 @@ public final class TicklessEntityScheduler {
             return false;
         }
         entity.goldleaf$dormant = false;
+        clearPassengerDormantFlags(entity);
         if (entity.isRemoved()) {
             return false;
         }
@@ -1044,6 +1324,15 @@ public final class TicklessEntityScheduler {
                 dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.DORMANT_TRACKER_PARK.get(worldData);
             if (park != null) {
                 park.unparkEntity(worldData, entity, true);
+                if (entity.isVehicle()) {
+                    final List<Entity> passengers = entity.getPassengers();
+                    for (int i = 0, n = passengers.size(); i < n; i++) {
+                        final Entity p = passengers.get(i);
+                        if (p != null) {
+                            park.unparkEntity(worldData, p, true);
+                        }
+                    }
+                }
             }
         }
         if (fromTimer) {
@@ -1056,7 +1345,75 @@ public final class TicklessEntityScheduler {
                 this.sameTickWakeQueue.addLast(entity);
             }
         }
+        // If a hard-colliding supporting vehicle wakes via interrupt, wake any dormant entities resting on top (S-001).
+        // Passive player-proximity wakes defer stacked wake until actual movement/damage/boarding/removal.
+        if (entity instanceof AbstractBoat || entity instanceof AbstractMinecart) {
+            if (wakeStacked) {
+                this.passiveWokenVehicles.remove(entity.getId());
+                if (this.dormantStackedCount > 0) {
+                    this.wakeStackedColumnNeighbors(worldData, entity.getX(), entity.getY(), entity.getZ(), currentGameTime, enqueueSameTick);
+                }
+            } else if (!fromTimer && this.dormantStackedCount > 0) {
+                this.passiveWokenVehicles.add(entity.getId());
+            }
+        }
         return true;
+    }
+
+    private static void clearPassengerDormantFlags(final Entity entity) {
+        if (entity.isVehicle()) {
+            final List<Entity> passengers = entity.getPassengers();
+            for (int i = 0, n = passengers.size(); i < n; i++) {
+                final Entity p = passengers.get(i);
+                if (p != null) {
+                    p.goldleaf$dormant = false;
+                    p.goldleaf$resetNonMobQuietTicks();
+                }
+            }
+        }
+    }
+
+    private void wakeStackedColumnNeighbors(
+        final RegionizedWorldData worldData,
+        final double vx,
+        final double vy,
+        final double vz,
+        final long currentGameTime,
+        final boolean enqueueSameTick
+    ) {
+        if (this.proximityCellBuckets.isEmpty()) {
+            return;
+        }
+        final int cx = Mth.floor(vx) >> 2;
+        final int cz = Mth.floor(vz) >> 2;
+        int[] wakeSlots = null;
+        int wakeCount = 0;
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                final IntArrayList bucket = this.proximityCellBuckets.get(packProximityCellKey(cx + dx, cz + dz));
+                if (bucket == null || bucket.isEmpty()) {
+                    continue;
+                }
+                for (int i = 0, n = bucket.size(); i < n; i++) {
+                    final int s = bucket.getInt(i);
+                    if (this.slotStackedOnEntity[s]
+                        && Math.abs(this.slotX[s] - vx) <= 1.6D
+                        && Math.abs(this.slotZ[s] - vz) <= 1.6D
+                        && this.slotY[s] >= vy + 0.20D
+                        && this.slotY[s] <= vy + 2.0D) {
+                        if (wakeSlots == null) {
+                            wakeSlots = new int[8];
+                        } else if (wakeCount >= wakeSlots.length) {
+                            wakeSlots = Arrays.copyOf(wakeSlots, wakeSlots.length << 1);
+                        }
+                        wakeSlots[wakeCount++] = s;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < wakeCount; i++) {
+            this.wakeSlotInternal(wakeSlots[i], worldData, currentGameTime, false, enqueueSameTick);
+        }
     }
 
     private void checkPlayerProximityInterrupts(
@@ -1098,8 +1455,8 @@ public final class TicklessEntityScheduler {
             }
         }
 
-        // 2. Dormant non-Mob O(P) spatial-cell lane (probing 4x4-block cells around each player)
-        if (!this.proximityCellBuckets.isEmpty() && count > 0) {
+        // 2. Dormant non-Mob O(P) spatial-cell lane (probes only wakeRadiusSq > 0 buckets, skipping unpickable shulkers in O(1))
+        if (!this.wakeableProximityBuckets.isEmpty() && count > 0) {
             final int cellRadius = this.dormantOrbCount > 0 ? 2 : 1;
             for (int pi = 0; pi < count; pi++) {
                 final ServerPlayer p = players.get(pi);
@@ -1113,7 +1470,7 @@ public final class TicklessEntityScheduler {
                 final int pcz = Mth.floor(pz) >> 2;
                 for (int dz = -cellRadius; dz <= cellRadius; dz++) {
                     for (int dx = -cellRadius; dx <= cellRadius; dx++) {
-                        final IntArrayList bucket = this.proximityCellBuckets.get(packProximityCellKey(pcx + dx, pcz + dz));
+                        final IntArrayList bucket = this.wakeableProximityBuckets.get(packProximityCellKey(pcx + dx, pcz + dz));
                         if (bucket == null || bucket.isEmpty()) {
                             continue;
                         }
@@ -1139,7 +1496,7 @@ public final class TicklessEntityScheduler {
         }
 
         for (int i = 0; i < toWakeCount; i++) {
-            this.wakeSlotInternal(this.proximityScratch[i], worldData, gameTime, false, false);
+            this.wakeSlotInternal(this.proximityScratch[i], worldData, gameTime, false, false, false);
         }
     }
 
@@ -1170,7 +1527,19 @@ public final class TicklessEntityScheduler {
             bucket = new IntArrayList(4);
             this.proximityCellBuckets.put(key, bucket);
         }
+        this.slotProximityBucketIdx[slot] = bucket.size();
         bucket.add(slot);
+        if (this.slotWakeRadiusSq[slot] > 0.0D) {
+            IntArrayList wakeBucket = this.wakeableProximityBuckets.get(key);
+            if (wakeBucket == null) {
+                wakeBucket = new IntArrayList(4);
+                this.wakeableProximityBuckets.put(key, wakeBucket);
+            }
+            this.slotWakeableBucketIdx[slot] = wakeBucket.size();
+            wakeBucket.add(slot);
+        } else {
+            this.slotWakeableBucketIdx[slot] = -1;
+        }
     }
 
     private void unlinkSlotSpatial(final int slot) {
@@ -1195,22 +1564,44 @@ public final class TicklessEntityScheduler {
         final long key = this.slotProximityCellKey[slot];
         if (key != ABSENT_CELL_KEY) {
             final IntArrayList bucket = this.proximityCellBuckets.get(key);
-            if (bucket != null) {
-                for (int i = bucket.size() - 1; i >= 0; i--) {
-                    if (bucket.getInt(i) == slot) {
-                        final int last = bucket.size() - 1;
-                        if (i != last) {
-                            bucket.set(i, bucket.getInt(last));
-                        }
-                        bucket.removeInt(last);
-                        break;
-                    }
+            final int idx = this.slotProximityBucketIdx[slot];
+            if (bucket != null && idx >= 0 && idx < bucket.size() && bucket.getInt(idx) == slot) {
+                final int last = bucket.size() - 1;
+                if (idx != last) {
+                    final int movedSlot = bucket.getInt(last);
+                    bucket.set(idx, movedSlot);
+                    this.slotProximityBucketIdx[movedSlot] = idx;
                 }
+                bucket.removeInt(last);
                 if (bucket.isEmpty()) {
                     this.proximityCellBuckets.remove(key);
                 }
             }
+            final int wakeIdx = this.slotWakeableBucketIdx[slot];
+            if (wakeIdx >= 0) {
+                final IntArrayList wakeBucket = this.wakeableProximityBuckets.get(key);
+                if (wakeBucket != null && wakeIdx < wakeBucket.size() && wakeBucket.getInt(wakeIdx) == slot) {
+                    final int last = wakeBucket.size() - 1;
+                    if (wakeIdx != last) {
+                        final int movedSlot = wakeBucket.getInt(last);
+                        wakeBucket.set(wakeIdx, movedSlot);
+                        this.slotWakeableBucketIdx[movedSlot] = wakeIdx;
+                    }
+                    wakeBucket.removeInt(last);
+                    if (wakeBucket.isEmpty()) {
+                        this.wakeableProximityBuckets.remove(key);
+                    }
+                }
+                this.slotWakeableBucketIdx[slot] = -1;
+            }
             this.slotProximityCellKey[slot] = ABSENT_CELL_KEY;
+            this.slotProximityBucketIdx[slot] = -1;
+        }
+        if (this.slotStackedOnEntity[slot]) {
+            this.slotStackedOnEntity[slot] = false;
+            if (this.dormantStackedCount > 0) {
+                this.dormantStackedCount--;
+            }
         }
         if (this.slotIsOrb[slot]) {
             this.slotIsOrb[slot] = false;
@@ -1472,10 +1863,15 @@ public final class TicklessEntityScheduler {
         this.slotWasWithin128 = Arrays.copyOf(this.slotWasWithin128, newCap);
         this.slotIsMob = Arrays.copyOf(this.slotIsMob, newCap);
         this.slotIsOrb = Arrays.copyOf(this.slotIsOrb, newCap);
+        this.slotStackedOnEntity = Arrays.copyOf(this.slotStackedOnEntity, newCap);
         this.slotToMobListIdx = Arrays.copyOf(this.slotToMobListIdx, newCap);
         Arrays.fill(this.slotToMobListIdx, oldCap, newCap, -1);
         this.slotProximityCellKey = Arrays.copyOf(this.slotProximityCellKey, newCap);
         Arrays.fill(this.slotProximityCellKey, oldCap, newCap, ABSENT_CELL_KEY);
+        this.slotProximityBucketIdx = Arrays.copyOf(this.slotProximityBucketIdx, newCap);
+        Arrays.fill(this.slotProximityBucketIdx, oldCap, newCap, -1);
+        this.slotWakeableBucketIdx = Arrays.copyOf(this.slotWakeableBucketIdx, newCap);
+        Arrays.fill(this.slotWakeableBucketIdx, oldCap, newCap, -1);
     }
 
     private static final class MinTtlVisitor implements Brain.Visitor {
@@ -1983,6 +2379,25 @@ public final class TicklessEntityScheduler {
         }
 
         @Override
+        public void onBlockMutated(
+            final ServerLevel level,
+            final RegionizedWorldData worldData,
+            final int blockX,
+            final int blockY,
+            final int blockZ,
+            final boolean lightPropertiesChanged
+        ) {
+            final TicklessEntityScheduler existing = getExisting(worldData);
+            if (existing == null || existing.dormantCount() == 0) {
+                return;
+            }
+            final long gameTime = existing.isInEntityTickLoop()
+                ? existing.activeTickGameTime
+                : level.getGameTime();
+            existing.onBlockMutated(worldData, blockX, blockY, blockZ, lightPropertiesChanged, gameTime);
+        }
+
+        @Override
         public boolean trySleepQuiescentEntity(
             final ServerLevel level,
             final RegionizedWorldData worldData,
@@ -2062,7 +2477,10 @@ public final class TicklessEntityScheduler {
             }
             final TicklessEntityScheduler existing = getExisting(worldData);
             if (existing != null) {
-                existing.onEntityRemoved(entity);
+                final long t = existing.isInEntityTickLoop()
+                    ? existing.activeTickGameTime
+                    : (entity.level() instanceof ServerLevel sl ? sl.getGameTime() : existing.wheel.currentTick());
+                existing.onEntityRemoved(worldData, entity, t);
             } else {
                 entity.goldleaf$lastTickedGameTime = Long.MIN_VALUE;
                 entity.goldleaf$dormant = false;

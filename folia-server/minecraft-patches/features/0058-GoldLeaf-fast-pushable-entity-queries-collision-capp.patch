@@ -1,0 +1,664 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:57:04 -0600
+Subject: [PATCH] GoldLeaf: fast pushable entity queries, collision capping,
+ and direct AABB probes
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index 5af6c07e7f1d092b10762b752cb10eac07ac9792..f168f9744eb90fb6d84b1f079bdb64e38bd071e1 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -52,6 +52,7 @@ public final class ChunkEntitySlices {
+     private final EntityCollectionBySection pushableEntities;
+     private final EntityCollectionBySection nonItemEntities;
+     private int goldleaf$itemCount;
++    private int goldleaf$livingCount;
+     private int goldleaf$customComponentItemCount;
+     private long goldleaf$nextPickableCheckTick = Long.MIN_VALUE;
+     private it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<net.minecraft.world.item.Item> goldleaf$itemTypes;
+@@ -280,6 +281,9 @@ public final class ChunkEntitySlices {
+         if (goldleaf$isPushableCandidate(entity)) {
+             this.pushableEntities.addEntity(entity, sectionIndex);
+         }
++        if (entity instanceof net.minecraft.world.entity.LivingEntity) {
++            this.goldleaf$livingCount++;
++        }
+         if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity itemEntity)) {
+             this.nonItemEntities.addEntity(entity, sectionIndex);
+         } else {
+@@ -333,6 +337,9 @@ public final class ChunkEntitySlices {
+         if (goldleaf$isPushableCandidate(entity)) {
+             this.pushableEntities.removeEntity(entity, sectionIndex);
+         }
++        if (entity instanceof net.minecraft.world.entity.LivingEntity && this.goldleaf$livingCount > 0) {
++            this.goldleaf$livingCount--;
++        }
+         if (!(entity instanceof net.minecraft.world.entity.item.ItemEntity itemEntity)) {
+             this.nonItemEntities.removeEntity(entity, sectionIndex);
+         } else {
+@@ -540,6 +547,264 @@ public final class ChunkEntitySlices {
+         this.pushableEntities.getEntities(except, box, into, predicate);
+     }
+ 
++    public int goldleaf$getPushableEntitiesFast(
++        final Entity except,
++        final AABB box,
++        final List<Entity> into,
++        final boolean playerCollisionsEnabled,
++        final boolean minecartsOnly,
++        final int maxUnriddenVehicles
++    ) {
++        if (this.pushableEntities.count == 0 || except == null) {
++            return 0;
++        }
++        final boolean hasLiving = this.goldleaf$livingCount > 0;
++        if (maxUnriddenVehicles < 0 && (minecartsOnly || !hasLiving)) {
++            return 0;
++        }
++        if (this.pushableEntities.count > dev.leafcraft.goldleaf.compute.EntityCollisionGrid.DENSITY_THRESHOLD
++            && this.world instanceof ServerLevel serverLevel) {
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = serverLevel.getCurrentWorldData();
++            if (worldData != null && worldData.paper$extensions != null) {
++                final dev.leafcraft.goldleaf.compute.EntityCollisionGrid grid =
++                    dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ENTITY_COLLISION_GRID.get(worldData);
++                if (grid != null) {
++                    grid.ensureTick(serverLevel.getGameTime());
++                    final long chunkKey = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ);
++                    final int[] heads = grid.beginChunkIndexAndGetHeads(chunkKey);
++                    if (heads != null) {
++                        final BasicEntityList<Entity>[] bySec = this.pushableEntities.entitiesBySection;
++                        for (int s = 0; s < bySec.length; ++s) {
++                            final BasicEntityList<Entity> secList = bySec[s];
++                            if (secList != null && !secList.isEmpty()) {
++                                grid.indexSectionBatchForChunk(chunkKey, heads, secList.storage, Math.min(secList.storage.length, secList.size()));
++                            }
++                        }
++                    }
++                    return grid.queryChunkPushableFast(
++                        this.chunkX,
++                        this.chunkZ,
++                        except,
++                        box,
++                        into,
++                        playerCollisionsEnabled,
++                        minecartsOnly,
++                        maxUnriddenVehicles,
++                        hasLiving
++                    );
++                }
++            }
++        }
++        final boolean exceptIsVehicle = except instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat
++            || except instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
++        if (!exceptIsVehicle && !except.isPushable()) {
++            return 0;
++        }
++        final int min = Mth.clamp(Mth.floor(box.minY - 2.0) >> 4, this.minSection, this.maxSection);
++        final int max = Mth.clamp(Mth.floor(box.maxY + 2.0) >> 4, this.minSection, this.maxSection);
++        final BasicEntityList<Entity>[] bySec = this.pushableEntities.entitiesBySection;
++        final boolean capUnridden = maxUnriddenVehicles != 0;
++        final int unriddenLimit = Math.max(0, maxUnriddenVehicles);
++        final boolean canEarlyExit = capUnridden && (minecartsOnly || !hasLiving);
++        int unriddenAdded = 0;
++        for (int section = min; section <= max; ++section) {
++            final BasicEntityList<Entity> list = bySec[section - this.minSection];
++            if (list == null) {
++                continue;
++            }
++            final Entity[] storage = list.storage;
++            for (int i = 0, len = Math.min(storage.length, list.size()); i < len; ++i) {
++                final Entity candidate = storage[i];
++                if (candidate == null || candidate == except || candidate.isRemoved()) {
++                    continue;
++                }
++                if (minecartsOnly) {
++                    if (!(candidate instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart cart)) {
++                        continue;
++                    }
++                    final boolean isUnriddenNonFurnace = !cart.isVehicle() && !cart.isFurnace();
++                    if (capUnridden && isUnriddenNonFurnace && unriddenAdded >= unriddenLimit) {
++                        continue;
++                    }
++                    if (!cart.getBoundingBox().intersects(box)) {
++                        continue;
++                    }
++                    if (!exceptIsVehicle && !except.canCollideWithBukkit(cart)) {
++                        continue;
++                    }
++                    into.add(cart);
++                    if (isUnriddenNonFurnace) {
++                        unriddenAdded++;
++                        if (canEarlyExit && unriddenAdded >= unriddenLimit) {
++                            return unriddenAdded;
++                        }
++                    }
++                    continue;
++                }
++                final boolean candIsBoat = candidate instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat;
++                final net.minecraft.world.entity.vehicle.minecart.AbstractMinecart candCart =
++                    !candIsBoat && candidate instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart mc
++                        ? mc
++                        : null;
++                if (candIsBoat || candCart != null) {
++                    final boolean isUnriddenNonFurnace =
++                        !candidate.isVehicle() && (candCart == null || !candCart.isFurnace());
++                    if (capUnridden && isUnriddenNonFurnace && unriddenAdded >= unriddenLimit) {
++                        continue;
++                    }
++                    if (!candidate.getBoundingBox().intersects(box)) {
++                        continue;
++                    }
++                    if (!exceptIsVehicle && !except.canCollideWithBukkit(candidate)) {
++                        continue;
++                    }
++                    into.add(candidate);
++                    if (isUnriddenNonFurnace) {
++                        unriddenAdded++;
++                        if (canEarlyExit && unriddenAdded >= unriddenLimit) {
++                            return unriddenAdded;
++                        }
++                    }
++                    continue;
++                }
++                if (!candidate.getBoundingBox().intersects(box)) {
++                    continue;
++                }
++                if (candidate.isSpectator()
++                    || !candidate.isPushable()
++                    || !candidate.canCollideWithBukkit(except)) {
++                    continue;
++                }
++                if (!exceptIsVehicle && !except.canCollideWithBukkit(candidate)) {
++                    continue;
++                }
++                if (!playerCollisionsEnabled && candidate instanceof net.minecraft.world.entity.player.Player) {
++                    continue;
++                }
++                into.add(candidate);
++            }
++        }
++        return unriddenAdded;
++    }
++
++    public boolean goldleaf$hasPushableHardCollisionDirect(final Entity except, final AABB box, final Predicate<? super Entity> predicate) {
++        if (this.pushableEntities.count == 0) {
++            return false;
++        }
++        if (this.pushableEntities.count > dev.leafcraft.goldleaf.compute.EntityCollisionGrid.DENSITY_THRESHOLD
++            && this.world instanceof ServerLevel serverLevel) {
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = serverLevel.getCurrentWorldData();
++            if (worldData != null && worldData.paper$extensions != null) {
++                final dev.leafcraft.goldleaf.compute.EntityCollisionGrid grid =
++                    dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ENTITY_COLLISION_GRID.get(worldData);
++                if (grid != null) {
++                    grid.ensureTick(serverLevel.getGameTime());
++                    final long chunkKey = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ);
++                    final int[] heads = grid.beginChunkIndexAndGetHeads(chunkKey);
++                    if (heads != null) {
++                        final BasicEntityList<Entity>[] bySec = this.pushableEntities.entitiesBySection;
++                        for (int s = 0; s < bySec.length; ++s) {
++                            final BasicEntityList<Entity> secList = bySec[s];
++                            if (secList != null && !secList.isEmpty()) {
++                                grid.indexSectionBatchForChunk(chunkKey, heads, secList.storage, Math.min(secList.storage.length, secList.size()));
++                            }
++                        }
++                    }
++                    return grid.hasAnyHardCollisionInChunk(this.chunkX, this.chunkZ, except, box, predicate);
++                }
++            }
++        }
++        final int min = Mth.clamp(Mth.floor(box.minY - 2.0) >> 4, this.minSection, this.maxSection);
++        final int max = Mth.clamp(Mth.floor(box.maxY + 2.0) >> 4, this.minSection, this.maxSection);
++        final BasicEntityList<Entity>[] bySec = this.pushableEntities.entitiesBySection;
++        for (int section = min; section <= max; ++section) {
++            final BasicEntityList<Entity> list = bySec[section - this.minSection];
++            if (list == null) {
++                continue;
++            }
++            final Entity[] storage = list.storage;
++            for (int i = 0, len = Math.min(storage.length, list.size()); i < len; ++i) {
++                final Entity entity = storage[i];
++                if (entity == null || entity == except || entity.isSpectator() || !entity.getBoundingBox().intersects(box)) {
++                    continue;
++                }
++                if (predicate != null && !predicate.test(entity)) {
++                    continue;
++                }
++                if (except == null ? entity.canBeCollidedWith(null) : except.canCollideWith(entity)) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    public boolean goldleaf$collectHardCollisionAABBs(
++        final Entity except,
++        final AABB box,
++        final List<AABB> into,
++        final Predicate<? super Entity> predicate,
++        final boolean usePushableSlices
++    ) {
++        final EntityCollectionBySection source = usePushableSlices ? this.pushableEntities : this.hardCollidingEntities;
++        if (source.count == 0) {
++            return false;
++        }
++        if (source.count > dev.leafcraft.goldleaf.compute.EntityCollisionGrid.DENSITY_THRESHOLD
++            && this.world instanceof ServerLevel serverLevel) {
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = serverLevel.getCurrentWorldData();
++            if (worldData != null && worldData.paper$extensions != null) {
++                final dev.leafcraft.goldleaf.compute.EntityCollisionGrid grid = usePushableSlices
++                    ? dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.ENTITY_COLLISION_GRID.get(worldData)
++                    : dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.HARD_COLLISION_GRID.get(worldData);
++                if (grid != null) {
++                    grid.ensureTick(serverLevel.getGameTime());
++                    final long chunkKey = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(this.chunkX, this.chunkZ);
++                    final int[] heads = grid.beginChunkIndexAndGetHeads(chunkKey);
++                    if (heads != null) {
++                        final BasicEntityList<Entity>[] bySec = source.entitiesBySection;
++                        for (int s = 0; s < bySec.length; ++s) {
++                            final BasicEntityList<Entity> secList = bySec[s];
++                            if (secList != null && !secList.isEmpty()) {
++                                grid.indexSectionBatchForChunk(chunkKey, heads, secList.storage, Math.min(secList.storage.length, secList.size()));
++                            }
++                        }
++                    }
++                    return grid.collectHardCollisionAABBsInChunk(this.chunkX, this.chunkZ, except, box, into, predicate);
++                }
++            }
++        }
++        final int min = Mth.clamp(Mth.floor(box.minY - 2.0) >> 4, this.minSection, this.maxSection);
++        final int max = Mth.clamp(Mth.floor(box.maxY + 2.0) >> 4, this.minSection, this.maxSection);
++        final BasicEntityList<Entity>[] bySec = source.entitiesBySection;
++        boolean ret = false;
++        for (int section = min; section <= max; ++section) {
++            final BasicEntityList<Entity> list = bySec[section - this.minSection];
++            if (list == null) {
++                continue;
++            }
++            final Entity[] storage = list.storage;
++            for (int i = 0, len = Math.min(storage.length, list.size()); i < len; ++i) {
++                final Entity entity = storage[i];
++                if (entity == null || entity == except || entity.isSpectator()) {
++                    continue;
++                }
++                final AABB candBox = entity.getBoundingBox();
++                if (!candBox.intersects(box)) {
++                    continue;
++                }
++                if (predicate != null && !predicate.test(entity)) {
++                    continue;
++                }
++                if (except == null ? entity.canBeCollidedWith(null) : except.canCollideWith(entity)) {
++                    into.add(candBox);
++                    ret = true;
++                }
++            }
++        }
++        return ret;
++    }
++
+     private static final Predicate<Entity> GOLDLEAF_PICKABLE_ITEM_PREDICATE =
+         e -> e instanceof net.minecraft.world.entity.item.ItemEntity item && item.pickupDelay <= 0;
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index 942a339c8c46af3251def0ff35d257eaeb21745b..a3588db7115bbf74e259251e986f61be6320b516 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -810,6 +810,139 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         }
+     }
+ 
++    public void goldleaf$getPushableEntitiesFast(
++        final Entity except,
++        final AABB box,
++        final List<Entity> into,
++        final boolean playerCollisionsEnabled,
++        final boolean minecartsOnly,
++        final int maxUnriddenVehicles
++    ) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++
++        final int minRegionX = minChunkX >> REGION_SHIFT;
++        final int minRegionZ = minChunkZ >> REGION_SHIFT;
++        final int maxRegionX = maxChunkX >> REGION_SHIFT;
++        final int maxRegionZ = maxChunkZ >> REGION_SHIFT;
++
++        int remainingUnridden = maxUnriddenVehicles;
++        for (int currRegionZ = minRegionZ; currRegionZ <= maxRegionZ; ++currRegionZ) {
++            final int minZ = currRegionZ == minRegionZ ? minChunkZ & REGION_MASK : 0;
++            final int maxZ = currRegionZ == maxRegionZ ? maxChunkZ & REGION_MASK : REGION_MASK;
++
++            for (int currRegionX = minRegionX; currRegionX <= maxRegionX; ++currRegionX) {
++                final ChunkSlicesRegion region = this.getRegion(currRegionX, currRegionZ);
++                if (region == null) {
++                    continue;
++                }
++                final int minX = currRegionX == minRegionX ? minChunkX & REGION_MASK : 0;
++                final int maxX = currRegionX == maxRegionX ? maxChunkX & REGION_MASK : REGION_MASK;
++                for (int currZ = minZ; currZ <= maxZ; ++currZ) {
++                    for (int currX = minX; currX <= maxX; ++currX) {
++                        final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                            continue;
++                        }
++                        final int added = chunk.goldleaf$getPushableEntitiesFast(
++                            except, box, into, playerCollisionsEnabled, minecartsOnly, remainingUnridden
++                        );
++                        if (remainingUnridden > 0 && added > 0) {
++                            remainingUnridden = remainingUnridden <= added ? -1 : (remainingUnridden - added);
++                            if (minecartsOnly && remainingUnridden < 0) {
++                                return;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    public boolean goldleaf$hasPushableHardCollisionDirect(final Entity except, final AABB box, final Predicate<? super Entity> predicate) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++
++        final int minRegionX = minChunkX >> REGION_SHIFT;
++        final int minRegionZ = minChunkZ >> REGION_SHIFT;
++        final int maxRegionX = maxChunkX >> REGION_SHIFT;
++        final int maxRegionZ = maxChunkZ >> REGION_SHIFT;
++
++        for (int currRegionZ = minRegionZ; currRegionZ <= maxRegionZ; ++currRegionZ) {
++            final int minZ = currRegionZ == minRegionZ ? minChunkZ & REGION_MASK : 0;
++            final int maxZ = currRegionZ == maxRegionZ ? maxChunkZ & REGION_MASK : REGION_MASK;
++
++            for (int currRegionX = minRegionX; currRegionX <= maxRegionX; ++currRegionX) {
++                final ChunkSlicesRegion region = this.getRegion(currRegionX, currRegionZ);
++                if (region == null) {
++                    continue;
++                }
++                final int minX = currRegionX == minRegionX ? minChunkX & REGION_MASK : 0;
++                final int maxX = currRegionX == maxRegionX ? maxChunkX & REGION_MASK : REGION_MASK;
++                for (int currZ = minZ; currZ <= maxZ; ++currZ) {
++                    for (int currX = minX; currX <= maxX; ++currX) {
++                        final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
++                        if (chunk != null
++                            && chunk.status.isOrAfter(FullChunkStatus.FULL)
++                            && chunk.goldleaf$hasPushableHardCollisionDirect(except, box, predicate)) {
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++        return false;
++    }
++
++    public boolean goldleaf$collectHardCollisionAABBs(
++        final Entity except,
++        final AABB box,
++        final List<AABB> into,
++        final Predicate<? super Entity> predicate,
++        final boolean usePushableSlices
++    ) {
++        final int minChunkX = (Mth.floor(box.minX) - 2) >> 4;
++        final int minChunkZ = (Mth.floor(box.minZ) - 2) >> 4;
++        final int maxChunkX = (Mth.floor(box.maxX) + 2) >> 4;
++        final int maxChunkZ = (Mth.floor(box.maxZ) + 2) >> 4;
++
++        final int minRegionX = minChunkX >> REGION_SHIFT;
++        final int minRegionZ = minChunkZ >> REGION_SHIFT;
++        final int maxRegionX = maxChunkX >> REGION_SHIFT;
++        final int maxRegionZ = maxChunkZ >> REGION_SHIFT;
++
++        boolean ret = false;
++        for (int currRegionZ = minRegionZ; currRegionZ <= maxRegionZ; ++currRegionZ) {
++            final int minZ = currRegionZ == minRegionZ ? minChunkZ & REGION_MASK : 0;
++            final int maxZ = currRegionZ == maxRegionZ ? maxChunkZ & REGION_MASK : REGION_MASK;
++
++            for (int currRegionX = minRegionX; currRegionX <= maxRegionX; ++currRegionX) {
++                final ChunkSlicesRegion region = this.getRegion(currRegionX, currRegionZ);
++                if (region == null) {
++                    continue;
++                }
++                final int minX = currRegionX == minRegionX ? minChunkX & REGION_MASK : 0;
++                final int maxX = currRegionX == maxRegionX ? maxChunkX & REGION_MASK : REGION_MASK;
++                for (int currZ = minZ; currZ <= maxZ; ++currZ) {
++                    for (int currX = minX; currX <= maxX; ++currX) {
++                        final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
++                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                            continue;
++                        }
++                        if (chunk.goldleaf$collectHardCollisionAABBs(except, box, into, predicate, usePushableSlices)) {
++                            ret = true;
++                        }
++                    }
++                }
++            }
++        }
++        return ret;
++    }
++
+     public boolean goldleaf$anyChunkMayHaveVillagerItem(
+         final net.minecraft.world.entity.npc.villager.Villager villager,
+         final AABB box
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 432b71fe232818bc5c6a8547200308dfd1a46485..88965578c4111ff829d9daba08b8365161824ad1 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -2164,24 +2164,28 @@ public final class CollisionUtil {
+         // Vanilla for hard collisions has this backwards, and they expand by +epsilon but this causes terrible problems
+         // specifically with boat collisions.
+         aabb = aabb.inflate(-COLLISION_EPSILON, -COLLISION_EPSILON, -COLLISION_EPSILON);
+-        // GoldLeaf start - zero-alloc short-circuit existence probe for checkOnly hard-collision queries (S-001)
+-        if (checkOnly
+-            && (entity == null || !((ChunkSystemEntity)entity).moonrise$isHardColliding())
+-            && world instanceof ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel csLevel) {
+-            return csLevel.moonrise$getEntityLookup().goldleaf$hasHardCollidingEntityDirect(entity, aabb, predicate);
++        // GoldLeaf start - zero-alloc short-circuit existence probe & direct AABB collection (S-001)
++        if (world instanceof ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel csLevel) {
++            final boolean isHardColliding = entity != null && ((ChunkSystemEntity)entity).moonrise$isHardColliding();
++            final boolean isVehicle = entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat
++                || entity instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
++            if (!isHardColliding) {
++                if (checkOnly) {
++                    return csLevel.moonrise$getEntityLookup().goldleaf$hasHardCollidingEntityDirect(entity, aabb, predicate);
++                }
++                return csLevel.moonrise$getEntityLookup().goldleaf$collectHardCollisionAABBs(entity, aabb, into, predicate, false);
++            }
++            if (isVehicle) {
++                if (checkOnly) {
++                    return csLevel.moonrise$getEntityLookup().goldleaf$hasPushableHardCollisionDirect(entity, aabb, predicate);
++                }
++                return csLevel.moonrise$getEntityLookup().goldleaf$collectHardCollisionAABBs(entity, aabb, into, predicate, true);
++            }
+         }
+-        // GoldLeaf end - zero-alloc short-circuit existence probe
++        // GoldLeaf end - zero-alloc short-circuit existence probe & direct AABB collection
+         final List<Entity> entities;
+         if (entity != null && ((ChunkSystemEntity)entity).moonrise$isHardColliding()) {
+-            if (entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat
+-                || entity instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart) {
+-                entities = new java.util.ArrayList<>(8);
+-                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)world)
+-                    .moonrise$getEntityLookup()
+-                    .goldleaf$getPushableEntities(entity, aabb, entities, predicate);
+-            } else {
+-                entities = world.getEntities(entity, aabb, predicate);
+-            }
++            entities = world.getEntities(entity, aabb, predicate);
+         } else {
+             entities = ((ChunkSystemEntityGetter)world).moonrise$getHardCollidingEntities(entity, aabb, predicate);
+         }
+diff --git a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+index 62c01fcebca60bccb17550336de63dc2d81599fb..c0d2fb58b3844fe4c7d56ff9b9ba741a517e09cf 100644
+--- a/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
++++ b/net/minecraft/world/entity/vehicle/boat/AbstractBoat.java
+@@ -367,10 +367,18 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+             }
+         }
+ 
++        final int maxCollisions = this.level().paperConfig().collisions.maxEntityCollisions;
++        final boolean capUnridden = maxCollisions > 0 && !this.isVehicle();
++        int queryCap = 0;
++        if (capUnridden) {
++            this.numCollisions = Math.max(0, this.numCollisions - maxCollisions);
++            final int remaining = maxCollisions - this.numCollisions;
++            queryCap = remaining > 0 ? remaining : -1;
++        }
+         final java.util.ArrayList<Entity> entities = GOLDLEAF_BOAT_PUSH_SCRATCH.get();
+         entities.clear();
+         try {
+-            this.level().getPushableEntitiesInto(this, this.getBoundingBox().inflate(0.2F, -0.01F, 0.2F), entities);
++            this.level().getPushableEntitiesFastInto(this, this.getBoundingBox().inflate(0.2F, -0.01F, 0.2F), entities, false, queryCap);
+             if (!entities.isEmpty()) {
+                 boolean addNewPassengers = !this.level().isClientSide() && !(this.getControllingPassenger() instanceof Player);
+ 
+@@ -385,6 +393,17 @@ public abstract class AbstractBoat extends VehicleEntity implements Leashable {
+                             && !entity.is(EntityTypeTags.CANNOT_BE_PUSHED_ONTO_BOATS)) {
+                             entity.startRiding(this);
+                         } else {
++                            final boolean isUnriddenVehiclePush = capUnridden
++                                && !entity.isVehicle()
++                                && (entity instanceof AbstractBoat
++                                    || (entity instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart cart && !cart.isFurnace()));
++                            if (isUnriddenVehiclePush) {
++                                if (this.numCollisions >= maxCollisions) {
++                                    continue;
++                                }
++                                entity.numCollisions++;
++                                this.numCollisions++;
++                            }
+                             this.push(entity);
+                         }
+                     }
+diff --git a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+index 96008eb9e87c3532ddf6221946d915970ba3eabb..963a9b57a007a4a4f920fe1fa75f7dc5c0595791 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
++++ b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java
+@@ -179,6 +179,9 @@ public abstract class AbstractMinecart extends VehicleEntity {
+             return false;
+         }
+ 
++        if (org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length == 0) {
++            return true;
++        }
+         org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent((org.bukkit.entity.Vehicle) this.getBukkitEntity(), entity.getBukkitEntity());
+         return collisionEvent.callEvent();
+         // Paper end - fix VehicleEntityCollisionEvent not called when colliding with player
+diff --git a/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java b/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java
+index 2cd608eff290420f9c7e65f9e96556c529a64562..3a1fefbc9cfb528e4c62f17ec0881bd73413ca34 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java
++++ b/net/minecraft/world/entity/vehicle/minecart/OldMinecartBehavior.java
+@@ -360,17 +360,30 @@ public class OldMinecartBehavior extends MinecartBehavior {
+ 
+     @Override
+     public boolean pushAndPickupEntities() {
++        final boolean fastRideable =
++            this.minecart.isRideable() && this.getDeltaMovement().horizontalDistanceSqr() >= 0.01;
++        final int maxCollisions = this.level().paperConfig().collisions.maxEntityCollisions;
++        final boolean capUnridden = maxCollisions > 0 && !this.minecart.isVehicle() && !this.minecart.isFurnace();
++        int queryCap = 0;
++        if (capUnridden) {
++            this.minecart.numCollisions = Math.max(0, this.minecart.numCollisions - maxCollisions);
++            final int remaining = maxCollisions - this.minecart.numCollisions;
++            if (!fastRideable && remaining <= 0) {
++                return false;
++            }
++            queryCap = remaining > 0 ? remaining : -1;
++        }
+         AABB hitbox = this.minecart.getBoundingBox().inflate(0.2F, 0.0, 0.2F);
+         final boolean hasCollisionListeners =
+             org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length != 0;
+         final java.util.ArrayList<Entity> entities = GOLDLEAF_MINECART_PUSH_SCRATCH.get();
+         entities.clear();
+         try {
+-            this.level().getPushableEntitiesInto(this.minecart, hitbox, entities);
++            this.level().getPushableEntitiesFastInto(this.minecart, hitbox, entities, !fastRideable, queryCap);
+             if (entities.isEmpty()) {
+                 return false;
+             }
+-            if (this.minecart.isRideable() && this.getDeltaMovement().horizontalDistanceSqr() >= 0.01) {
++            if (fastRideable) {
+                 for (int i = 0, n = entities.size(); i < n; i++) {
+                     final Entity entity = entities.get(i);
+                     if (!(entity instanceof Player)
+@@ -394,6 +407,17 @@ public class OldMinecartBehavior extends MinecartBehavior {
+                         // CraftBukkit end
+                         entity.startRiding(this.minecart);
+                     } else {
++                        final boolean isUnriddenVehiclePush = capUnridden
++                            && !entity.isVehicle()
++                            && (entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat
++                                || (entity instanceof AbstractMinecart otherCart && !otherCart.isFurnace()));
++                        if (isUnriddenVehiclePush) {
++                            if (this.minecart.numCollisions >= maxCollisions) {
++                                continue;
++                            }
++                            entity.numCollisions++;
++                            this.minecart.numCollisions++;
++                        }
+                         // CraftBukkit start
+                         if (hasCollisionListeners && !this.minecart.isPassengerOfSameVehicle(entity)) {
+                             org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+@@ -412,6 +436,14 @@ public class OldMinecartBehavior extends MinecartBehavior {
+                         continue;
+                     }
+                     if (!this.minecart.hasPassenger(entity) && entity.isPushable()) {
++                        final boolean isUnriddenCartPush = capUnridden && !entity.isVehicle() && !entity.isFurnace();
++                        if (isUnriddenCartPush) {
++                            if (this.minecart.numCollisions >= maxCollisions) {
++                                continue;
++                            }
++                            entity.numCollisions++;
++                            this.minecart.numCollisions++;
++                        }
+                         // CraftBukkit start
+                         if (hasCollisionListeners) {
+                             org.bukkit.event.vehicle.VehicleEntityCollisionEvent collisionEvent = new org.bukkit.event.vehicle.VehicleEntityCollisionEvent(
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index d05c1b3c9877a88a1811ddd47209cf4f877fac34..dcc83b5fbd7ad237d6bd7e996afca699ea714eb7 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -2128,12 +2128,37 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     // Paper start - allocation-free pushable entity query into TickThread scratch list
+     public void getPushableEntitiesInto(final Entity pusher, final AABB boundingBox, final List<Entity> into) {
++        this.getPushableEntitiesFastInto(pusher, boundingBox, into, false, 0);
++    }
++
++    public void getPushableEntitiesFastInto(
++        final Entity pusher,
++        final AABB boundingBox,
++        final List<Entity> into,
++        final boolean minecartsOnly,
++        final int maxUnriddenVehicles
++    ) {
+         final AABB queryBox = this.clampCrossSeamEntityQueryBox(boundingBox);
+         if (queryBox == null) {
+             return;
+         }
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel)this, queryBox, "Cannot getEntities asynchronously"); // Folia - region threading
+         Profiler.get().incrementCounter("getEntities");
++        if (!this.isClientSide() && this.getScoreboard().getPlayerTeams().isEmpty()) {
++            final boolean playerCollisionsEnabled =
++                io.papermc.paper.configuration.GlobalConfiguration.get().collisions.enablePlayerCollisions;
++            ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this)
++                .moonrise$getEntityLookup()
++                .goldleaf$getPushableEntitiesFast(
++                    pusher, queryBox, into, playerCollisionsEnabled, minecartsOnly, maxUnriddenVehicles
++                );
++            if (!minecartsOnly && !this.dragonParts().isEmpty()) {
++                ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities(
++                    (Level)(Object)this, pusher, queryBox, EntitySelector.pushableBy(pusher), into
++                );
++            }
++            return;
++        }
+         final Predicate<? super Entity> selector = EntitySelector.pushableBy(pusher);
+         ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)this).moonrise$getEntityLookup().goldleaf$getPushableEntities(pusher, queryBox, into, selector);
+         ca.spottedleaf.moonrise.common.PlatformHooks.get().addToGetEntities((Level)(Object)this, pusher, queryBox, selector, into);

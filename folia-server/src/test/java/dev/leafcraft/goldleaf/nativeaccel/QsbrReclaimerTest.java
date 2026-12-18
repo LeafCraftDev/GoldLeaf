@@ -315,4 +315,49 @@ class QsbrReclaimerTest {
             workers.awaitTermination(5L, TimeUnit.SECONDS);
         }
     }
+
+    @Test
+    void testIdleBucketFirstLeaseDoesNotTriggerFalsePositiveStalledWatchdog() throws Exception {
+        QsbrReclaimer.drainQuiescentForTests();
+
+        // Simulate a server sitting idle for 10s before first player login (currentBucket allocated 10s ago with 0 leases)
+        final java.lang.reflect.Field currentBucketField = QsbrReclaimer.class.getDeclaredField("currentBucket");
+        currentBucketField.setAccessible(true);
+        final QsbrReclaimer.EpochPinCounter idleBucket = (QsbrReclaimer.EpochPinCounter) currentBucketField.get(null);
+        final java.lang.reflect.Field createdNanosField = QsbrReclaimer.EpochPinCounter.class.getDeclaredField("createdNanos");
+        createdNanosField.setAccessible(true);
+        createdNanosField.setLong(idleBucket, System.nanoTime() - TimeUnit.SECONDS.toNanos(10L));
+
+        // Reset watchdog rate limit so a false-positive warning is guaranteed to fire if the bug exists
+        final java.lang.reflect.Field lastWarnField = QsbrReclaimer.class.getDeclaredField("LAST_WATCHDOG_WARN_NANOS");
+        lastWarnField.setAccessible(true);
+        ((AtomicLong) lastWarnField.get(null)).set(0L);
+
+        final long warningsBefore = QsbrReclaimer.stalledLeaseWarningCount();
+        final QsbrReclaimer.EpochPinCounter freshLease = QsbrReclaimer.pinAsyncLease();
+        try {
+            assertEquals(idleBucket, freshLease, "First lease after idle period pins the current idle bucket");
+            QsbrReclaimer.tryAdvanceEpoch();
+            assertEquals(
+                warningsBefore,
+                QsbrReclaimer.stalledLeaseWarningCount(),
+                "Brand-new lease on an idle bucket must NOT trigger stalled async lease watchdog (GLF-3)"
+            );
+
+            // Positive verification: once a pinned lease genuinely stalls past 5s, the watchdog MUST still fire (S-004).
+            final java.lang.reflect.Field firstPinField = QsbrReclaimer.EpochPinCounter.class.getDeclaredField("firstPinNanos");
+            firstPinField.setAccessible(true);
+            firstPinField.setLong(freshLease, System.nanoTime() - TimeUnit.SECONDS.toNanos(6L));
+            ((AtomicLong) lastWarnField.get(null)).set(0L);
+            QsbrReclaimer.tryAdvanceEpoch();
+            assertEquals(
+                warningsBefore + 1L,
+                QsbrReclaimer.stalledLeaseWarningCount(),
+                "Genuinely stalled async lease (>5s since pin) MUST trigger stalled-lease watchdog"
+            );
+        } finally {
+            QsbrReclaimer.releaseAsyncLease(freshLease);
+        }
+        QsbrReclaimer.drainQuiescentForTests();
+    }
 }

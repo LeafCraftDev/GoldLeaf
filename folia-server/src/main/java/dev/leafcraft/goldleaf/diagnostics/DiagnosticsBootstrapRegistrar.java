@@ -128,6 +128,12 @@ public final class DiagnosticsBootstrapRegistrar {
                 registerLiveCommands();
                 BootShutdownTelemetry.global().logBootSummary();
                 emitStartupSummaryWithAdvisories();
+                if (TickHazardMonitor.isActive()) {
+                    LOGGER.info(
+                        "[GoldLeaf-Hazard-Status] Runtime hazard hooks ACTIVE (stallThresholdMs={})",
+                        GoldLeafConfig.get().diagnostics.runtimeHazardStallThresholdMs
+                    );
+                }
             }
 
             @Override
@@ -153,6 +159,7 @@ public final class DiagnosticsBootstrapRegistrar {
                     lcaNetEngine.close();
                 }
                 SyntheticPlayerService.global().shutdownAll();
+                TickHazardMonitor.logSummaryIfActive();
                 dev.leafcraft.goldleaf.GoldLeafBootstrap.shutdown();
                 BootShutdownTelemetry.global().logShutdownSummaryAndAudit();
             }

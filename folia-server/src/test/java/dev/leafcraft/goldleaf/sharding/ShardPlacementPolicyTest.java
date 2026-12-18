@@ -353,4 +353,65 @@ final class ShardPlacementPolicyTest {
             "Non-positive costReduction due to seamPerimeterWeight must be rejected"
         );
     }
+
+    @Test
+    void saturatedFallbackRoutesStrongMajorityAwayFromHeavilyOverloadedShard() {
+        // Both shards exceed soft caps (softPlayerCap=100, msptSoftCeiling=40.0):
+        // shard-a is severely overloaded (500p / 85 ms) vs shard-b lightly over cap (110p / 42 ms).
+        final List<ShardPlacementPolicy.ShardCandidate> saturatedCluster = List.of(
+            new ShardPlacementPolicy.ShardCandidate("shard-a", "global", 1_000, 500, 85.0D, true),
+            new ShardPlacementPolicy.ShardCandidate("shard-b", "global", 1_000, 110, 42.0D, true)
+        );
+        int routedToLight = 0;
+        int routedToHeavy = 0;
+        final int totalSuperRegions = 256;
+        for (int i = 0; i < totalSuperRegions; i++) {
+            final String chosen = ShardPlacementPolicy.selectPrimaryForRegion(
+                WORLD, i * 4, 0, "global", null, saturatedCluster, List.of(), 100, 40.0D
+            );
+            if ("shard-b".equals(chosen)) {
+                routedToLight++;
+            } else if ("shard-a".equals(chosen)) {
+                routedToHeavy++;
+            }
+        }
+        assertEquals(totalSuperRegions, routedToLight + routedToHeavy);
+        assertTrue(
+            routedToLight >= 180,
+            "Inverse-overload weighted E-HRW must route >= 70% of saturated placements to lightly overloaded shard-b, got "
+                + routedToLight + "/" + totalSuperRegions + " (heavy=" + routedToHeavy + ")"
+        );
+    }
+
+    @Test
+    void rankCandidatesForRegionAndIsDesignatedBackupEnforceBoundariesAndActiveFiltering() {
+        final List<ShardPlacementPolicy.ShardCandidate> mixed = List.of(
+            new ShardPlacementPolicy.ShardCandidate("shard-a", "eu", 1_000, 10, 10.0D, true),
+            new ShardPlacementPolicy.ShardCandidate("shard-b", "eu", 1_000, 10, 10.0D, true),
+            new ShardPlacementPolicy.ShardCandidate("shard-dead", "eu", 1_000, 0, 5.0D, false)
+        );
+        assertTrue(ShardPlacementPolicy.rankCandidatesForRegion(WORLD, 0, 0, null, 2).isEmpty());
+        assertTrue(ShardPlacementPolicy.rankCandidatesForRegion(WORLD, 0, 0, List.of(), 2).isEmpty());
+        assertTrue(ShardPlacementPolicy.rankCandidatesForRegion(WORLD, 0, 0, mixed, 0).isEmpty());
+        final List<String> ranked = ShardPlacementPolicy.rankCandidatesForRegion(WORLD, 2, 3, mixed, 5);
+        assertEquals(2, ranked.size());
+        assertFalse(ranked.contains("shard-dead"));
+
+        assertFalse(ShardPlacementPolicy.isDesignatedBackup(
+            WORLD, 2, 3, "shard-a", "shard-a", List.of(), List.of(), mixed, 2, true, true,
+            ShardPlacementPolicy.PolicyMode.SPATIAL_DECLUSTERED_RAID1
+        ));
+        assertFalse(ShardPlacementPolicy.isDesignatedBackup(
+            WORLD, 2, 3, "shard-a", " ", List.of(), List.of(), mixed, 2, true, true,
+            ShardPlacementPolicy.PolicyMode.SPATIAL_DECLUSTERED_RAID1
+        ));
+        assertTrue(ShardPlacementPolicy.isDesignatedBackup(
+            WORLD, 2, 3, "shard-a", "shard-b", List.of(), List.of(), mixed, 2, true, true,
+            ShardPlacementPolicy.PolicyMode.SPATIAL_DECLUSTERED_RAID1
+        ));
+        assertFalse(ShardPlacementPolicy.isDesignatedBackup(
+            WORLD, 2, 3, "shard-a", "shard-b", List.of(), List.of(), mixed, 1, true, true,
+            ShardPlacementPolicy.PolicyMode.SPATIAL_DECLUSTERED_RAID1
+        ));
+    }
 }

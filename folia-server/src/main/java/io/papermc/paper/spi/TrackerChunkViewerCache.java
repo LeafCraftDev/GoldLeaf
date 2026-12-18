@@ -76,6 +76,7 @@ public final class TrackerChunkViewerCache {
         public double[] y = new double[16];
         public double[] z = new double[16];
         public int[] viewDistBlocks = new int[16];
+        public int[] viewerSlots = new int[16];
         public byte[] flags = new byte[16];
         public @Nullable ServerPlayer[] players = new ServerPlayer[16];
         public @Nullable ServerPlayerConnection[] connections = new ServerPlayerConnection[16];
@@ -87,6 +88,7 @@ public final class TrackerChunkViewerCache {
                 this.y = new double[next];
                 this.z = new double[next];
                 this.viewDistBlocks = new int[next];
+                this.viewerSlots = new int[next];
                 this.flags = new byte[next];
                 this.players = new ServerPlayer[next];
                 this.connections = new ServerPlayerConnection[next];
@@ -132,6 +134,7 @@ public final class TrackerChunkViewerCache {
         ) {
             this.players[idx] = player;
             this.connections[idx] = connection;
+            this.viewerSlots[idx] = player != null ? player.goldleaf$trackerDenseSlot : -1;
             this.flags[idx] = flag;
             if (flag == FLAG_SKIP) {
                 return;
@@ -247,6 +250,7 @@ public final class TrackerChunkViewerCache {
                 this.y = new double[16];
                 this.z = new double[16];
                 this.viewDistBlocks = new int[16];
+                this.viewerSlots = new int[16];
                 this.flags = new byte[16];
                 this.players = new ServerPlayer[16];
                 this.connections = new ServerPlayerConnection[16];

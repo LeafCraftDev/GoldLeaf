@@ -201,7 +201,9 @@ public final class PluginPreflightDiscoveryHook {
         Objects.requireNonNull(archives, "archives");
         if (archives.isEmpty()) {
             final PreflightReport empty = new PreflightReport(List.of(), List.of());
-            lastReport = empty;
+            if (lastReport.scannedArchives().isEmpty()) {
+                lastReport = empty;
+            }
             return empty;
         }
 

@@ -57,14 +57,78 @@ final class StorageMemoryEnvelopeTest {
 
         assertEquals(8 * 1024 * 1024, GoldLeafActivePinnedArena.resolveDefaultSlabBytesForHeap(4L * GIB));
         assertEquals(4, GoldLeafActivePinnedArena.resolveDefaultMaxPooledSlabsForHeap(4L * GIB));
-        assertEquals(256L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 4L * GIB));
+        assertEquals(384L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 4L * GIB));
 
         assertEquals(8 * 1024 * 1024, GoldLeafActivePinnedArena.resolveDefaultSlabBytesForHeap(8L * GIB));
         assertEquals(8, GoldLeafActivePinnedArena.resolveDefaultMaxPooledSlabsForHeap(8L * GIB));
-        assertEquals(512L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 8L * GIB));
+        assertEquals(768L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 8L * GIB));
+
+        // Unified total-RAM dynamic C budget (goldleaf-ADR-053): expands when Java heap is uncommitted,
+        // contracts cleanly as committed Java heap rises, and honors configured floor & 2048 MiB cap.
+        assertEquals(
+            2048L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 5440L * MIB, 1024L * MIB, true, false),
+            "8G GPU G1 with 1G committed heap should expand C cap up to the 2048 MiB dynamic ceiling"
+        );
+        assertEquals(
+            1208L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 5440L * MIB, 5000L * MIB, true, false),
+            "8G GPU G1 with 5G committed heap should contract C cap dynamically to remaining headroom"
+        );
+        assertEquals(
+            768L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 5440L * MIB, 5440L * MIB, true, false),
+            "8G GPU G1 at full -Xmx commit must retain its 768 MiB floor"
+        );
+        assertEquals(
+            1216L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 4096, 2048L * MIB, 512L * MIB, true, false),
+            "4G GPU G1 with 512M committed heap should expand up to half of usable (4096 - 1664 = 2432 -> 1216M)"
+        );
+        assertEquals(
+            384L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 4096, 2048L * MIB, 2048L * MIB, true, false),
+            "4G GPU G1 at full -Xmx commit must retain its 384 MiB floor"
+        );
+        // ZGC static-shard uses leaner static C floors (256/384/384/512 MiB) matching goldleaf_ram_budget.py 1:1
+        assertEquals(
+            256L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 4096, 1920L * MIB, 1920L * MIB, false, true),
+            "4G CPU ZGC static-shard at full -Xmx commit must retain its 256 MiB floor"
+        );
+        assertEquals(
+            384L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 5376L * MIB, 5376L * MIB, false, true),
+            "8G CPU ZGC static-shard at full -Xmx commit must retain its 384 MiB floor"
+        );
+        assertEquals(
+            512L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 12288, 8960L * MIB, 8960L * MIB, false, true),
+            "12G CPU ZGC static-shard at full -Xmx commit must retain its 512 MiB floor"
+        );
+        assertEquals(
+            Long.MAX_VALUE,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(0, 8192, 5440L * MIB, 5440L * MIB, true, false),
+            "Explicit max-offheap-slab-mb=0 must remain unbounded even when total-ram-limit-mb is set"
+        );
 
         assertEquals(Long.MAX_VALUE, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(0, 512L * MIB));
         assertEquals(32L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(32, 8L * GIB));
+
+        // Dedicated GPU writer-slab headroom (goldleaf-ADR-053): 0 on CPU-only / unbounded / disabled,
+        // auto-scaled on GPU hosts, clamped to <= totalBudget / 2.
+        assertEquals(0L, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, Long.MAX_VALUE, 2));
+        assertEquals(0L, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(0, 384L * MIB, 2));
+        assertEquals(0L, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 384L * MIB, 0));
+        assertEquals(21L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 64L * MIB, 1));
+        assertEquals(42L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 256L * MIB, 1));
+        assertEquals(64L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 256L * MIB, 2));
+        assertEquals(64L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 384L * MIB, 1));
+        assertEquals(64L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 384L * MIB, 2));
+        assertEquals(85L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 512L * MIB, 2));
+        assertEquals(128L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(-1, 512L * MIB, 4));
+        assertEquals(48L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(48, 384L * MIB, 0));
+        assertEquals(192L * MIB, GoldLeafActivePinnedArena.resolveGpuWriterHeadroomBytesForConfig(300, 384L * MIB, 2));
     }
 
     @Test

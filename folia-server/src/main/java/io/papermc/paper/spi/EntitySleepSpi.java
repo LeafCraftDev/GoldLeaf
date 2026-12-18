@@ -158,6 +158,29 @@ public final class EntitySleepSpi {
         );
 
         /**
+         * Block-granular variant of {@link #onSectionMutated}: wakes dormant mobs watching
+         * {@code (blockX >> 4, blockY >> 4, blockZ >> 4)} and only dormant stationary non-mobs
+         * within physical interaction range of {@code (blockX, blockY, blockZ)} ({@code S-001}).
+         *
+         * @param level                  owning server level
+         * @param worldData              owning region world data
+         * @param blockX                 mutated block X coordinate
+         * @param blockY                 mutated block Y coordinate
+         * @param blockZ                 mutated block Z coordinate
+         * @param lightPropertiesChanged whether sky/block light properties changed at this block
+         */
+        default void onBlockMutated(
+            final ServerLevel level,
+            final RegionizedWorldData worldData,
+            final int blockX,
+            final int blockY,
+            final int blockZ,
+            final boolean lightPropertiesChanged
+        ) {
+            this.onSectionMutated(level, worldData, blockX >> 4, blockY >> 4, blockZ >> 4, lightPropertiesChanged);
+        }
+
+        /**
          * Deterministically unlinks {@code entity} from the timer wheel, waitqueues, and
          * {@code sameTickWakeQueue} on chunk demotion ({@code 31 -> 32}), unload, or removal
          * ({@code S-002}, {@code F-001}).
@@ -400,6 +423,20 @@ public final class EntitySleepSpi {
         final Provider p = provider;
         if (p != null) {
             p.onSectionMutated(level, worldData, chunkX, sectionY, chunkZ, lightPropertiesChanged);
+        }
+    }
+
+    public static void onBlockMutated(
+        final ServerLevel level,
+        final RegionizedWorldData worldData,
+        final int blockX,
+        final int blockY,
+        final int blockZ,
+        final boolean lightPropertiesChanged
+    ) {
+        final Provider p = provider;
+        if (p != null) {
+            p.onBlockMutated(level, worldData, blockX, blockY, blockZ, lightPropertiesChanged);
         }
     }
 

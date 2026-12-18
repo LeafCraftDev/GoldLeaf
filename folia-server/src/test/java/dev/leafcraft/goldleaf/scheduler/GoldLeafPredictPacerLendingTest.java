@@ -124,4 +124,45 @@ class GoldLeafPredictPacerLendingTest {
             "CHUNK_GEN_DISPATCH ceiling must not be penalized by a borrower's breach"
         );
     }
+
+    @Test
+    void testRegionLocalPacersIsolateHealthyRegionsFromSpikingPeerAndResetCleanly() {
+        assertEquals(
+            "goldleaf:predict_pacer",
+            dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.PREDICT_PACER.name()
+        );
+        final int healthyCount = 11;
+        final GoldLeafPredictPacer[] healthy = new GoldLeafPredictPacer[healthyCount];
+        for (int i = 0; i < healthyCount; i++) {
+            healthy[i] = new GoldLeafPredictPacer();
+        }
+        final GoldLeafPredictPacer spiking = new GoldLeafPredictPacer();
+
+        long now = TimeUnit.SECONDS.toNanos(100L);
+        int healthyPinnedCount = 0;
+        // 60 seconds at 100ms cadence (600 evaluations): 1 region spikes to 45ms every 4s, 11 regions stay at 12ms
+        for (int step = 0; step < 600; step++) {
+            now += TimeUnit.MILLISECONDS.toNanos(100L);
+            final double spikeMspt = (step % 40 == 0) ? 45.0D : 12.0D;
+            spiking.evaluateLaneBudgetNanos(GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH, spikeMspt, 40.0D, 0L, false, now);
+            for (int r = 0; r < healthyCount; r++) {
+                healthy[r].evaluateLaneBudgetNanos(GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH, 12.0D, 40.0D, 0L, false, now);
+                if (healthy[r].currentPublishedMs(GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH) < 11.99D) {
+                    healthyPinnedCount++;
+                }
+            }
+        }
+        assertEquals(0, healthyPinnedCount, "Healthy region-local pacers must never be pinned by a spiking peer region");
+        assertTrue(
+            spiking.currentPublishedMs(GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH) < 12.0D,
+            "Spiking region's own pacer must absorb its breaches"
+        );
+
+        // RegionLocal reset() restores full ceilings and clears lending/activity timestamps
+        spiking.recordLaneActivity(GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH, now);
+        assertFalse(spiking.isChunkGenQuiescent(now));
+        spiking.reset();
+        assertEquals(12.0D, spiking.currentPublishedMs(GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH), 1e-9D);
+        assertTrue(spiking.isChunkGenQuiescent(now));
+    }
 }

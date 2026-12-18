@@ -9,6 +9,10 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.ticks.LevelChunkTicks;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -167,5 +171,38 @@ class RegionShellPoolTest {
         final RegionizedWorldData healthy = new RegionizedWorldData(level, region);
         assertTrue(pool.releaseShell(healthy));
         assertEquals(1, pool.getPooledCount());
+    }
+
+    @Test
+    void canPoolRejectsShellHoldingEmptyBlockOrFluidTickContainers() {
+        final ServerLevel level = mockLevel();
+        final TickRegions.TickRegionData region = Mockito.mock(TickRegions.TickRegionData.class);
+        final RegionShellPool pool = new RegionShellPool(2);
+
+        final RegionizedWorldData withEmptyBlockContainer = new RegionizedWorldData(level, region);
+        withEmptyBlockContainer.getBlockLevelTicks().addContainer(new ChunkPos(-104, 115), new LevelChunkTicks<Block>());
+        assertEquals(0, withEmptyBlockContainer.getBlockLevelTicks().count(), "Precondition: 0 scheduled ticks");
+        assertFalse(
+            withEmptyBlockContainer.canPool(),
+            "Shell holding an empty block LevelChunkTicks container must fail canPool() closed"
+        );
+        assertFalse(
+            pool.releaseShell(withEmptyBlockContainer),
+            "RegionShellPool must reject shells with registered block tick containers"
+        );
+        assertEquals(0, pool.getPooledCount());
+
+        final RegionizedWorldData withEmptyFluidContainer = new RegionizedWorldData(level, region);
+        withEmptyFluidContainer.getFluidLevelTicks().addContainer(new ChunkPos(-104, 115), new LevelChunkTicks<Fluid>());
+        assertEquals(0, withEmptyFluidContainer.getFluidLevelTicks().count(), "Precondition: 0 scheduled ticks");
+        assertFalse(
+            withEmptyFluidContainer.canPool(),
+            "Shell holding an empty fluid LevelChunkTicks container must fail canPool() closed"
+        );
+        assertFalse(
+            pool.releaseShell(withEmptyFluidContainer),
+            "RegionShellPool must reject shells with registered fluid tick containers"
+        );
+        assertEquals(0, pool.getPooledCount());
     }
 }

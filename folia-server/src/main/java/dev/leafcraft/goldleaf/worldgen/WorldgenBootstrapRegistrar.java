@@ -237,6 +237,30 @@ public final class WorldgenBootstrapRegistrar {
             }
 
             @Override
+            public boolean tryComputeChunkLightScoped(
+                final ChunkAccess chunk,
+                final Boolean[] emptySections,
+                final boolean hasSkyLight,
+                final java.util.function.Consumer<PaperWorldgenSpi.PrecomputedChunkLight> consumer
+            ) {
+                final TerrainGenerationAccelerator accel = TerrainGenerationAccelerator.get();
+                if (accel instanceof NativeCpuTerrainAccelerator nativeCpu) {
+                    return nativeCpu.tryComputeChunkLightScoped(chunk, emptySections, hasSkyLight, consumer);
+                }
+                final PaperWorldgenSpi.PrecomputedChunkLight accelRes =
+                    accel.tryComputeChunkLight(chunk, emptySections, hasSkyLight);
+                if (accelRes != null) {
+                    consumer.accept(accelRes);
+                    return true;
+                }
+                final GoldLeafConfig cfg = GoldLeafConfig.get();
+                if (cfg == null || cfg.worldgen == null || !cfg.worldgen.gpuLightEnabled) {
+                    return NativeCpuLightEngine.computeChunkLightScoped(chunk, emptySections, hasSkyLight, consumer);
+                }
+                return false;
+            }
+
+            @Override
             public @Nullable CompletableFuture<PaperWorldgenSpi.@Nullable PrecomputedChunkLight> tryComputeChunkLightAsync(
                 final ChunkAccess chunk,
                 final Boolean[] emptySections,

@@ -54,10 +54,14 @@ public final class NativeOffHeapAllocator {
     private static final AtomicLong LAST_TRIM_NANOS = new AtomicLong(Long.MIN_VALUE);
     private static final AtomicLong TOTAL_NATIVE_TRIMS = new AtomicLong();
     private static final AtomicLong LAST_RECLAIM_NANOS = new AtomicLong(Long.MIN_VALUE);
+    private static final AtomicLong LAST_GPU_RECLAIM_NANOS = new AtomicLong(Long.MIN_VALUE);
     private static final ThreadLocal<Boolean> IN_RECLAIM = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> IN_GPU_WRITER_RECLAIM = new ThreadLocal<>();
     private static final CopyOnWriteArrayList<LongConsumer> RECLAIM_HOOKS = new CopyOnWriteArrayList<>();
     private static volatile @Nullable LongSupplier globalBudgetSupplier;
     private static volatile long globalBudgetOverrideBytes = -1L;
+    private static volatile @Nullable LongSupplier gpuWriterHeadroomSupplier;
+    private static volatile long gpuWriterHeadroomOverrideBytes = -1L;
 
     private static final MethodHandle CALLOC;
     private static final MethodHandle FREE;
@@ -186,6 +190,49 @@ public final class NativeOffHeapAllocator {
     }
 
     /**
+     * Resolves the dedicated byte band inside {@link #effectiveGlobalOffHeapBudgetBytes()} reserved
+     * exclusively for GPU DMA writer slabs ({@code goldleaf-ADR-053}). Returns {@code 0} when the
+     * global budget is unlimited, on CPU-only hosts, or when explicitly disabled, and is clamped to
+     * at most half of the global ceiling so standard residency callers always retain at least 50%.
+     */
+    public static long effectiveGpuWriterHeadroomBytes() {
+        final long budget = effectiveGlobalOffHeapBudgetBytes();
+        if (budget == Long.MAX_VALUE || budget <= 0L) {
+            return 0L;
+        }
+        final long override = gpuWriterHeadroomOverrideBytes;
+        final long raw;
+        if (override >= 0L) {
+            raw = override;
+        } else {
+            final LongSupplier supplier = gpuWriterHeadroomSupplier;
+            raw = supplier != null ? Math.max(0L, supplier.getAsLong()) : 0L;
+        }
+        return Math.min(raw, budget / 2L);
+    }
+
+    /**
+     * Resolves the standard (non-GPU-writer) budgeted off-heap ceiling:
+     * {@code effectiveGlobalOffHeapBudgetBytes() - effectiveGpuWriterHeadroomBytes()}.
+     */
+    public static long effectiveStandardOffHeapBudgetBytes() {
+        final long budget = effectiveGlobalOffHeapBudgetBytes();
+        if (budget == Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        return Math.max(0L, budget - effectiveGpuWriterHeadroomBytes());
+    }
+
+    /**
+     * Returns {@code true} when unified reserved off-heap bytes have reached or exceeded the
+     * standard (non-GPU-writer) budget ceiling ({@code B - H}).
+     */
+    public static boolean isOverStandardBudget() {
+        final long budget = effectiveStandardOffHeapBudgetBytes();
+        return budget != Long.MAX_VALUE && RESERVED_OFFHEAP_BYTES.get() >= budget;
+    }
+
+    /**
      * Returns {@code true} when unified reserved off-heap bytes have reached or exceeded the
      * effective global budget ceiling.
      */
@@ -211,12 +258,38 @@ public final class NativeOffHeapAllocator {
     }
 
     /**
+     * Registers the default supplier for {@link #effectiveGpuWriterHeadroomBytes()} (typically
+     * {@code GoldLeafActivePinnedArena.global()::effectiveGpuWriterHeadroomBytes}).
+     */
+    public static void setDefaultGpuWriterHeadroomSupplier(final @Nullable LongSupplier supplier) {
+        gpuWriterHeadroomSupplier = supplier;
+    }
+
+    /**
+     * Overrides the dedicated GPU writer-slab headroom band ({@code > 0} fixed bytes clamped to
+     * half the global ceiling, {@code 0} disabled, {@code < 0} revert to default supplier).
+     */
+    public static void setGpuWriterHeadroomOverrideBytes(final long bytes) {
+        gpuWriterHeadroomOverrideBytes = bytes;
+    }
+
+    /**
+     * Returns {@code true} when the current thread is executing inside a reclaim callback triggered
+     * by a GPU writer-slab reservation (allowing reclaim hooks to protect recycled GPU slabs from
+     * non-GPU eviction).
+     */
+    public static boolean isCurrentReclaimForGpuWriter() {
+        return Boolean.TRUE.equals(IN_GPU_WRITER_RECLAIM.get());
+    }
+
+    /**
      * Resets peak/spill telemetry and reclaim rate-limiting state for deterministic unit tests.
      */
     public static void resetBudgetTelemetryForTest() {
         PEAK_RESERVED_OFFHEAP_BYTES.set(Math.max(0L, RESERVED_OFFHEAP_BYTES.get()));
         BUDGET_SPILLS.set(0L);
         LAST_RECLAIM_NANOS.set(Long.MIN_VALUE);
+        LAST_GPU_RECLAIM_NANOS.set(Long.MIN_VALUE);
     }
 
     /**
@@ -266,15 +339,32 @@ public final class NativeOffHeapAllocator {
     }
 
     /**
-     * Atomically reserves {@code bytes} in the Global CAS Ledger for external native allocations
-     * (e.g., OpenCL-pinned slabs). Invokes registered reclaim hooks before failing closed and
-     * returning {@code null} ({@code S-002}, {@code S-004}).
+     * Atomically reserves {@code bytes} in the Global CAS Ledger for standard external native
+     * allocations (capped at {@link #effectiveStandardOffHeapBudgetBytes()}). Invokes registered
+     * reclaim hooks before failing closed and returning {@code null} ({@code S-002}, {@code S-004}).
      */
     public static @Nullable ExternalReservation tryReserveExternalBytes(final long bytes) {
+        return tryReserveExternalBytesInternal(bytes, false);
+    }
+
+    /**
+     * GPU writer-slab variant of {@link #tryReserveExternalBytes(long)} allowed to draw from the
+     * dedicated {@link #effectiveGpuWriterHeadroomBytes()} band up to the hard global ceiling
+     * {@link #effectiveGlobalOffHeapBudgetBytes()} ({@code goldleaf-ADR-053}, {@code S-002},
+     * {@code S-004}).
+     */
+    public static @Nullable ExternalReservation tryReserveExternalBytesForGpuWriter(final long bytes) {
+        return tryReserveExternalBytesInternal(bytes, true);
+    }
+
+    private static @Nullable ExternalReservation tryReserveExternalBytesInternal(
+        final long bytes,
+        final boolean forGpuWriter
+    ) {
         if (bytes <= 0L) {
             throw new IllegalArgumentException("bytes must be > 0, got " + bytes);
         }
-        if (!tryReserveInternalBytes(bytes)) {
+        if (!tryReserveInternalBytes(bytes, forGpuWriter)) {
             return null;
         }
         return new ExternalReservation(bytes);
@@ -309,8 +399,10 @@ public final class NativeOffHeapAllocator {
         }
     }
 
-    private static boolean tryCasReserve(final long bytes) {
-        final long budget = effectiveGlobalOffHeapBudgetBytes();
+    private static boolean tryCasReserve(final long bytes, final boolean forGpuWriter) {
+        final long budget = forGpuWriter
+            ? effectiveGlobalOffHeapBudgetBytes()
+            : effectiveStandardOffHeapBudgetBytes();
         while (true) {
             final long cur = RESERVED_OFFHEAP_BYTES.get();
             if (budget != Long.MAX_VALUE && cur > budget - bytes) {
@@ -324,21 +416,25 @@ public final class NativeOffHeapAllocator {
         }
     }
 
-    private static boolean triggerReclaimCascade(final long targetBytes) {
+    private static boolean triggerReclaimCascade(final long targetBytes, final boolean forGpuWriter) {
         if (Boolean.TRUE.equals(IN_RECLAIM.get()) || RECLAIM_HOOKS.isEmpty()) {
             return false;
         }
+        final AtomicLong lastReclaim = forGpuWriter ? LAST_GPU_RECLAIM_NANOS : LAST_RECLAIM_NANOS;
         final long now = System.nanoTime();
         while (true) {
-            final long last = LAST_RECLAIM_NANOS.get();
+            final long last = lastReclaim.get();
             if (last != Long.MIN_VALUE && (now - last) < RECLAIM_MIN_INTERVAL_NANOS) {
                 return false;
             }
-            if (LAST_RECLAIM_NANOS.compareAndSet(last, now)) {
+            if (lastReclaim.compareAndSet(last, now)) {
                 break;
             }
         }
         IN_RECLAIM.set(Boolean.TRUE);
+        if (forGpuWriter) {
+            IN_GPU_WRITER_RECLAIM.set(Boolean.TRUE);
+        }
         try {
             for (final LongConsumer hook : RECLAIM_HOOKS) {
                 try {
@@ -350,18 +446,25 @@ public final class NativeOffHeapAllocator {
             return true;
         } finally {
             IN_RECLAIM.remove();
+            if (forGpuWriter) {
+                IN_GPU_WRITER_RECLAIM.remove();
+            }
         }
     }
 
-    private static boolean tryReserveInternalBytes(final long bytes) {
-        if (tryCasReserve(bytes)) {
+    private static boolean tryReserveInternalBytes(final long bytes, final boolean forGpuWriter) {
+        if (tryCasReserve(bytes, forGpuWriter)) {
             return true;
         }
-        if (triggerReclaimCascade(bytes) && tryCasReserve(bytes)) {
+        if (triggerReclaimCascade(bytes, forGpuWriter) && tryCasReserve(bytes, forGpuWriter)) {
             return true;
         }
         BUDGET_SPILLS.incrementAndGet();
         return false;
+    }
+
+    private static boolean tryReserveInternalBytes(final long bytes) {
+        return tryReserveInternalBytes(bytes, false);
     }
 
     /**
@@ -487,6 +590,29 @@ public final class NativeOffHeapAllocator {
         final long alignment,
         final boolean registerCleaner
     ) {
+        return tryAllocateZeroedInternal(sizeBytes, alignment, registerCleaner, false);
+    }
+
+    /**
+     * GPU writer-slab variant of {@link #tryAllocateZeroed(long, long, boolean)} allowed to draw
+     * from the dedicated {@link #effectiveGpuWriterHeadroomBytes()} band up to the hard global
+     * ceiling {@link #effectiveGlobalOffHeapBudgetBytes()} ({@code goldleaf-ADR-053},
+     * {@code S-002}, {@code S-004}).
+     */
+    public static @Nullable NativeBlock tryAllocateZeroedForGpuWriter(
+        final long sizeBytes,
+        final long alignment,
+        final boolean registerCleaner
+    ) {
+        return tryAllocateZeroedInternal(sizeBytes, alignment, registerCleaner, true);
+    }
+
+    private static @Nullable NativeBlock tryAllocateZeroedInternal(
+        final long sizeBytes,
+        final long alignment,
+        final boolean registerCleaner,
+        final boolean forGpuWriter
+    ) {
         if (sizeBytes <= 0L) {
             throw new IllegalArgumentException("sizeBytes must be > 0, got " + sizeBytes);
         }
@@ -498,7 +624,7 @@ public final class NativeOffHeapAllocator {
         final long rawAddr;
         final long alignedAddr;
         if (alignment <= 16L) {
-            if (!tryReserveInternalBytes(sizeBytes)) {
+            if (!tryReserveInternalBytes(sizeBytes, forGpuWriter)) {
                 return null;
             }
             try {
@@ -510,7 +636,7 @@ public final class NativeOffHeapAllocator {
                 throw t;
             }
         } else if (sizeBytes >= 131_072L && alignment <= 4096L) {
-            if (!tryReserveInternalBytes(sizeBytes)) {
+            if (!tryReserveInternalBytes(sizeBytes, forGpuWriter)) {
                 return null;
             }
             long reserved = sizeBytes;
@@ -522,7 +648,7 @@ public final class NativeOffHeapAllocator {
                     alignedAddr = exactAddr;
                 } else {
                     callFree(exactAddr);
-                    if (!tryReserveInternalBytes(alignment)) {
+                    if (!tryReserveInternalBytes(alignment, forGpuWriter)) {
                         RESERVED_OFFHEAP_BYTES.addAndGet(-reserved);
                         return null;
                     }
@@ -537,7 +663,7 @@ public final class NativeOffHeapAllocator {
             }
         } else {
             final long paddedBytes = Math.addExact(sizeBytes, alignment);
-            if (!tryReserveInternalBytes(paddedBytes)) {
+            if (!tryReserveInternalBytes(paddedBytes, forGpuWriter)) {
                 return null;
             }
             try {

@@ -57,7 +57,9 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-049](goldleaf-ADR-049-tickless-entity-scheduling-and-unified-io-uring-native-compute-ring.md) | Tickless Entity Scheduling (`NO_HZ` + Timer Wheel + Section-Epoch Waitqueues) and Unified `io_uring`-Style Native Compute Ring (`TICKLESS-01..07`) | Accepted (Implemented — Milestones 1 & 2, ABI `3u`) |
 | [goldleaf-ADR-050](goldleaf-ADR-050-zero-alloc-connection-ring-and-vfs-extent-latched-lca-io.md) | Zero-Allocation Bounded `Connection` Packet Ring Buffer and VFS Extent-Latched `.lca` Concurrent I/O (`NETVFS-01..06`) | Accepted (Implemented — Milestones 1 & 2) |
 | [goldleaf-ADR-051](goldleaf-ADR-051-linux-epoll-default-broadcast-waves-and-tracker-viewer-caches.md) | Linux `epoll` Default Transport, Tuned Opt-In `io_uring`, Tick-Coalesced Broadcast Waves, and Per-Chunk Tracker Viewer Caches | Accepted (Implemented) |
+| [goldleaf-ADR-052](goldleaf-ADR-052-zero-copy-lca-lod-supply-pipeline-for-voxy-and-distant-horizons.md) | Zero-Copy `.lca` LOD Supply Pipeline (`goldleaf:lod_v1`) for Voxy & Distant Horizons | Accepted (Implemented) |
+| [goldleaf-ADR-053](goldleaf-ADR-053-static-memory-envelope-zero-full-gc-and-bounded-shard-capacity.md) | Static-Memory Runtime Envelope, Zero-Full-GC Stillness SLO, and Bounded-Shard Capacity Knees (`STATICMEM-01..07`) | Proposed (`EXP-1..EXP-4` Complete; Tracks A–F Ready for Approval) |
 
-## Template
+## Template & External Attribution
 
-Use [ADR-TEMPLATE.md](ADR-TEMPLATE.md) when recording a new GoldLeaf architectural decision.
+Use [ADR-TEMPLATE.md](ADR-TEMPLATE.md) when recording a new GoldLeaf architectural decision, and register verified primary external citations (papers, specs, libraries, prior art) in both the ADR's `## References` section and [../REFERENCES.md](../REFERENCES.md).

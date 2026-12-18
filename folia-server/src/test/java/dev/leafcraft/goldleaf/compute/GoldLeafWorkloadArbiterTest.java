@@ -438,4 +438,115 @@ class GoldLeafWorkloadArbiterTest {
             GoldLeafConfig.init(defaultDir);
         }
     }
+
+    @Test
+    void testP1WorldgenVramBudgetCapAndP2AntiStarvationFairness() {
+        final long totalVram = 100L * 1024L * 1024L;
+        final GoldLeafWorkloadArbiter arbiter = new GoldLeafWorkloadArbiter(
+            testPolicy(true, 250L, 60, totalVram, true, 4)
+        );
+        final long t0 = TimeUnit.SECONDS.toNanos(50L);
+
+        // 1. 5 concurrent 64 MiB P1_WORLDGEN waves into a 100 MiB total VRAM cap must admit only 1 and spill 4
+        final List<GoldLeafWorkloadArbiter.Lease> admittedP1 = new ArrayList<>();
+        int vramSpills = 0;
+        for (int i = 0; i < 5; i++) {
+            final var adm = arbiter.tryAcquireGpuDispatch(
+                GoldLeafWorkloadArbiter.PriorityLane.P1_WORLDGEN,
+                64L * 1024L * 1024L,
+                16,
+                1,
+                null,
+                t0 + i * 1_000L
+            );
+            if (adm.admittedGpu() && adm.lease() != null) {
+                admittedP1.add(adm.lease());
+            } else if (adm.spillReason() == GoldLeafWorkloadArbiter.SpillReason.VRAM_BUDGET_EXCEEDED) {
+                vramSpills++;
+            }
+        }
+        assertEquals(1, admittedP1.size(), "P1_WORLDGEN must enforce maxTotalVramBytes (100 MiB)");
+        assertEquals(4, vramSpills, "Excess P1_WORLDGEN waves must spill with VRAM_BUDGET_EXCEEDED");
+        assertTrue(arbiter.snapshot().activeWorldgenVramBytes() <= totalVram);
+        for (final var lease : admittedP1) {
+            lease.closeAt(t0 + TimeUnit.MILLISECONDS.toNanos(10L));
+        }
+
+        // 2. Under continuous 33 Hz exploration waves (gap 30 ms < 250 ms quiet window, activeP1 == 0 between waves),
+        //    bounded P2 anti-starvation admits periodic P2 dispatches instead of spilling 100% forever.
+        long now = t0 + TimeUnit.MILLISECONDS.toNanos(20L);
+        int p2AdmittedUnderWaves = 0;
+        for (int wave = 0; wave < 24; wave++) {
+            final var wg = arbiter.tryAcquireGpuDispatch(
+                GoldLeafWorkloadArbiter.PriorityLane.P1_WORLDGEN,
+                32L * 1024L * 1024L,
+                16,
+                1,
+                null,
+                now
+            );
+            assertTrue(wg.admittedGpu() && wg.lease() != null);
+            wg.lease().closeAt(now + TimeUnit.MILLISECONDS.toNanos(10L));
+            now += TimeUnit.MILLISECONDS.toNanos(30L);
+
+            final var p2 = arbiter.tryAcquireGpuDispatch(
+                GoldLeafWorkloadArbiter.PriorityLane.P2_STEADY_STATE_IO_NET,
+                4L * 1024L * 1024L,
+                16,
+                16,
+                null,
+                now
+            );
+            if (p2.admittedGpu() && p2.lease() != null) {
+                p2AdmittedUnderWaves++;
+                p2.lease().close();
+            }
+        }
+        assertTrue(p2AdmittedUnderWaves >= 2, "P2 anti-starvation must admit periodic dispatches when activeP1==0, got " + p2AdmittedUnderWaves);
+        assertEquals(0L, arbiter.snapshot().activeWorldgenVramBytes());
+        assertEquals(0L, arbiter.snapshot().activeSteadyStateVramBytes());
+    }
+
+    @Test
+    void testArbiterPolicyCompactConstructorValidationGuards() {
+        final long validQuiet = TimeUnit.MILLISECONDS.toNanos(50L);
+        final long validP2 = TimeUnit.MILLISECONDS.toNanos(1L);
+        final long validVram = 1024L * 1024L;
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet - 1L, 50, validVram, validP2, 1, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 9, validVram, validP2, 1, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 91, validVram, validP2, 1, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 50, 0L, validP2, 1, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 50, validVram, validP2 - 1L, 1, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 50, validVram, TimeUnit.MILLISECONDS.toNanos(10L) + 1L, 1, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 50, validVram, validP2, 0, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 50, validVram, validP2, 1, -1, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        assertThrows(IllegalArgumentException.class, () -> new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 50, validVram, validP2, 1, 81, false, 16, false, 16, false, 4, false, 4, false, 100
+        ));
+        // Exact boundary values succeed cleanly
+        final var minBound = new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 10, 1L, validP2, 1, 0, false, 16, false, 16, false, 4, false, 4, false, 100
+        );
+        final var maxBound = new GoldLeafWorkloadArbiter.ArbiterPolicy(
+            true, validQuiet, 90, validVram, TimeUnit.MILLISECONDS.toNanos(10L), 1, 80, false, 16, false, 16, false, 4, false, 4, false, 100
+        );
+        assertEquals(10, minBound.steadyStateMaxVramSharePct());
+        assertEquals(90, maxBound.steadyStateMaxVramSharePct());
+    }
 }

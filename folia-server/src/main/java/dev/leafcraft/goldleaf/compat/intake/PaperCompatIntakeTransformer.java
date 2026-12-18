@@ -81,6 +81,7 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         new PaperCompatIntakeTransformer(new CompatIntakeCache(Path.of("."), "26.3"));
 
     static {
+        BytecodeFoliaPreflightProvider.setDefaultDiskCache(GLOBAL.cache());
         TickHazardMonitor.setClassOwnerResolver(new TickHazardMonitor.ClassOwnerResolver() {
             @Override
             public @Nullable String describeClassOwner(final String className) {
@@ -129,8 +130,33 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
                 List.of()
             );
         }
-        final CompatStaticAnalysisReport report = BytecodeFoliaPreflightProvider.classifyArchive(jarPath);
+        final BytecodeFoliaPreflightProvider.ArchiveClassification classification =
+            BytecodeFoliaPreflightProvider.classifyArchiveWithCache(jarPath, this.cache);
+        final CompatStaticAnalysisReport report = classification.report();
         final List<String> codes = report.deviationCodes().stream().map(DeviationCode::name).toList();
+        long warnCount = 0;
+        long critCount = 0;
+        for (final var diag : report.diagnostics()) {
+            if ("CRITICAL".equalsIgnoreCase(diag.severity())) {
+                critCount++;
+            } else if ("WARNING".equalsIgnoreCase(diag.severity())) {
+                warnCount++;
+            }
+        }
+        long bridgedCount = report.ownershipDiagnostics().stream()
+            .filter(d -> "OWNERSHIP_ADR044_BRIDGED".equals(d.code()))
+            .count();
+        LOGGER.info(
+            "[GoldLeaf First-Load Analysis] {} tier={} foliaDeclared={} cached={} elapsedMs={} critical={} warnings={} bridged={}",
+            report.artifactName(),
+            report.compatTier(),
+            foliaSupported,
+            classification.cacheHit(),
+            String.format(java.util.Locale.ROOT, "%.2f", classification.elapsedNanos() / 1_000_000.0),
+            critCount,
+            warnCount,
+            bridgedCount
+        );
 
         if (report.compatTier() == CompatTier.COMPAT_REJECTED_UNSAFE) {
             String reason = "Rejected fail-closed by GoldLeaf compatibility intake (COMPAT-08)";
@@ -208,10 +234,69 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         final byte[] originalClassBytes,
         final boolean foliaSupported
     ) {
-        if (foliaSupported || PaperCompatLocalitySpi.isStrictLocalityMode()) {
+        if (PaperCompatLocalitySpi.isStrictLocalityMode()) {
             return originalClassBytes;
         }
+        if (foliaSupported) {
+            if (!PaperCompatIntakeSpi.isPaperLibEnvironmentClassName(internalClassName)) {
+                return originalClassBytes;
+            }
+            return transformPaperLibEnvironmentOnly(jarPath, internalClassName, originalClassBytes);
+        }
         return transformClassBytes(jarPath, internalClassName, originalClassBytes, Map.of(), false);
+    }
+
+    private byte[] transformPaperLibEnvironmentOnly(
+        final @Nullable Path jarPath,
+        final String internalClassName,
+        final byte[] originalClassBytes
+    ) {
+        Objects.requireNonNull(internalClassName, "internalClassName");
+        Objects.requireNonNull(originalClassBytes, "originalClassBytes");
+
+        final Path effectiveJarPath = jarPath != null ? jarPath : this.classToJarMap.get(internalClassName);
+        String sha = null;
+        if (effectiveJarPath != null) {
+            try {
+                sha = this.jarShaCache.computeIfAbsent(effectiveJarPath, p -> {
+                    try {
+                        return CompatIntakeCache.sha256Hex(p);
+                    } catch (final IOException ex) {
+                        throw new IllegalStateException("Failed to hash archive " + p, ex);
+                    }
+                });
+                final byte[] cached = this.cache.getCachedClass(sha, internalClassName);
+                if (cached != null) {
+                    return cached;
+                }
+            } catch (final RuntimeException ex) {
+                throw new IllegalStateException(
+                    "Fail-closed intake cache error for " + effectiveJarPath + " (S-004)",
+                    ex
+                );
+            }
+        }
+
+        final ClassHierarchyResolver resolver = createArchiveAwareResolver(effectiveJarPath, Map.of());
+        final ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        final ClassModel model = cf.parse(originalClassBytes);
+        if (!isPaperLibEnvironmentClass(model)) {
+            return originalClassBytes;
+        }
+
+        final byte[] transformed = cf.transformClass(
+            model,
+            ClassTransform.transformingMethodBodies(buildPaperLibVersionOnlyTransform())
+        );
+        verifyTransformedBytecode(cf, internalClassName, transformed);
+        if (sha != null) {
+            try {
+                this.cache.putCachedClass(sha, internalClassName, transformed);
+            } catch (final IOException ex) {
+                LOGGER.warn("Failed to persist PaperLib compat cache for {}#{}", sha, internalClassName, ex);
+            }
+        }
+        return transformed;
     }
 
     /**
@@ -262,14 +347,15 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         final ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
         final ClassModel model = cf.parse(remapped);
 
+        final boolean rewritePaperLibVersion = isPaperLibEnvironmentClass(model);
         byte[] transformed;
-        if (!remappedFlag[0] && !hasTransformSites(model, hardenSafeCollections)) {
+        if (!remappedFlag[0] && !hasTransformSites(model, hardenSafeCollections, rewritePaperLibVersion)) {
             // Class has no rewrite targets; keep verified original bytes and run ASM structural validation.
             verifyAsmStructure(internalClassName, originalClassBytes);
             transformed = originalClassBytes;
         } else {
             transformed = cf.transformClass(model, ClassTransform.transformingMethodBodies(
-                buildCodeTransform(hardenSafeCollections)
+                buildCodeTransform(hardenSafeCollections, rewritePaperLibVersion)
             ));
             // Dual verification (JDK 25 ClassFile#verify + ASM structural scan) — fail closed (S-004).
             verifyTransformedBytecode(cf, internalClassName, transformed);
@@ -296,7 +382,27 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         return transformed;
     }
 
-    private static CodeTransform buildCodeTransform(final boolean hardenSafeCollections) {
+    private static CodeTransform buildPaperLibVersionOnlyTransform() {
+        return (builder, element) -> {
+            if (element instanceof InvokeInstruction inv
+                && "org/bukkit/Bukkit".equals(inv.owner().asInternalName())
+                && "getVersion".equals(inv.name().stringValue())
+                && "()Ljava/lang/String;".equals(inv.type().stringValue())) {
+                builder.invokestatic(
+                    CD_REFLECTION_INTAKE,
+                    "paperLibBukkitVersion",
+                    MethodTypeDesc.ofDescriptor("()Ljava/lang/String;")
+                );
+                return;
+            }
+            builder.with(element);
+        };
+    }
+
+    private static CodeTransform buildCodeTransform(
+        final boolean hardenSafeCollections,
+        final boolean rewritePaperLibVersion
+    ) {
         return (builder, element) -> {
             if (hardenSafeCollections && element instanceof NewObjectInstruction newInst) {
                 final String target = newInst.className().asInternalName();
@@ -332,6 +438,18 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
                         builder.invokespecial(CD_INSERTION_ORDER_MAP, "<init>", MethodTypeDesc.ofDescriptor(desc));
                         return;
                     }
+                }
+
+                if (rewritePaperLibVersion
+                    && "org/bukkit/Bukkit".equals(owner)
+                    && "getVersion".equals(name)
+                    && "()Ljava/lang/String;".equals(desc)) {
+                    builder.invokestatic(
+                        CD_REFLECTION_INTAKE,
+                        "paperLibBukkitVersion",
+                        MethodTypeDesc.ofDescriptor("()Ljava/lang/String;")
+                    );
+                    return;
                 }
 
                 // Reflection intake trampolines (GoldLeafReflectionIntake).
@@ -428,7 +546,46 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         return "()V".equals(desc) || "(I)V".equals(desc) || "(Ljava/util/Collection;)V".equals(desc);
     }
 
-    private static boolean hasTransformSites(final ClassModel model, final boolean hardenSafeCollections) {
+    private static boolean isPaperLibEnvironmentClass(final ClassModel model) {
+        if (!PaperCompatIntakeSpi.isPaperLibEnvironmentClassName(model.thisClass().asInternalName())) {
+            return false;
+        }
+        boolean hasMinecraftVersionIntField = false;
+        for (final java.lang.classfile.FieldModel field : model.fields()) {
+            if ("minecraftVersion".equals(field.fieldName().stringValue())
+                && "I".equals(field.fieldType().stringValue())) {
+                hasMinecraftVersionIntField = true;
+                break;
+            }
+        }
+        if (!hasMinecraftVersionIntField) {
+            return false;
+        }
+        for (final java.lang.classfile.MethodModel method : model.methods()) {
+            final java.util.Optional<java.lang.classfile.CodeModel> codeOpt = method.code();
+            if (codeOpt.isEmpty()) {
+                continue;
+            }
+            for (final java.lang.classfile.CodeElement element : codeOpt.get()) {
+                if (element instanceof InvokeInstruction inv
+                    && "org/bukkit/Bukkit".equals(inv.owner().asInternalName())
+                    && "getVersion".equals(inv.name().stringValue())
+                    && "()Ljava/lang/String;".equals(inv.type().stringValue())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasTransformSites(
+        final ClassModel model,
+        final boolean hardenSafeCollections,
+        final boolean rewritePaperLibVersion
+    ) {
+        if (rewritePaperLibVersion) {
+            return true;
+        }
         for (final java.lang.classfile.MethodModel method : model.methods()) {
             final java.util.Optional<java.lang.classfile.CodeModel> codeOpt = method.code();
             if (codeOpt.isEmpty()) {

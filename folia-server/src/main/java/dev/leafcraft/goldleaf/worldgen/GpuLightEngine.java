@@ -533,55 +533,92 @@ public final class GpuLightEngine implements AutoCloseable {
         }
     }
 
+    static int countActiveLightSections(final ChunkAccess chunk, final Boolean[] emptySections) {
+        final LevelChunkSection[] sections = chunk.getSections();
+        for (int s = sections.length - 1; s >= 0; s--) {
+            final boolean isEmpty = (emptySections != null && s < emptySections.length && Boolean.TRUE.equals(emptySections[s]))
+                || sections[s] == null
+                || sections[s].hasOnlyAir();
+            if (!isEmpty) {
+                return s + 1;
+            }
+        }
+        return 0;
+    }
+
     /**
      * Packs all active sections ({@code 0..highestNonEmptySection}) of {@code chunk} into a compact
      * {@code (emission << 4) | opacity} byte array. Returns {@code null} if any block in the chunk
      * is conditionally full-opaque (sided transparency such as stairs/slabs/snow layers), triggering
      * exact CPU Starlight fallback.
      */
-    @SuppressWarnings("unchecked")
     static @Nullable PackedLightChunk packChunkVoxels(final ChunkAccess chunk, final Boolean[] emptySections) {
-        final LevelChunkSection[] sections = chunk.getSections();
-        int highestNonEmpty = -1;
-        for (int s = sections.length - 1; s >= 0; s--) {
-            final boolean isEmpty = (emptySections != null && s < emptySections.length && Boolean.TRUE.equals(emptySections[s]))
-                || sections[s] == null
-                || sections[s].hasOnlyAir();
-            if (!isEmpty) {
-                highestNonEmpty = s;
-                break;
-            }
-        }
-        if (highestNonEmpty < 0) {
+        final int activeSections = countActiveLightSections(chunk, emptySections);
+        if (activeSections == 0) {
             return new PackedLightChunk(0, false, new byte[0]);
         }
-
-        final int activeSections = highestNonEmpty + 1;
         final byte[] voxelInfo = new byte[activeSections * 4096];
+        final int[] meta2 = new int[2];
+        if (!packChunkVoxelsInto(chunk, emptySections, voxelInfo, meta2)) {
+            return null;
+        }
+        return new PackedLightChunk(meta2[0], meta2[1] != 0, voxelInfo);
+    }
+
+    /**
+     * Packs all active sections ({@code 0..activeSections-1}) of {@code chunk} into caller-supplied
+     * {@code dstVoxelInfo} with zero per-chunk {@code byte[]} allocation, writing {@code activeSections}
+     * to {@code outMeta2[0]} and {@code hasBlockEmission ? 1 : 0} to {@code outMeta2[1]}.
+     *
+     * <p>Every byte in {@code dstVoxelInfo[0..activeSections*4096)} is written explicitly so callers
+     * may reuse pooled buffers across chunks without stale data.</p>
+     *
+     * @return {@code true} if packed cleanly; {@code false} if conditionally full-opaque or buffer too small
+     */
+    @SuppressWarnings("unchecked")
+    static boolean packChunkVoxelsInto(
+        final ChunkAccess chunk,
+        final Boolean[] emptySections,
+        final byte[] dstVoxelInfo,
+        final int[] outMeta2
+    ) {
+        final int activeSections = countActiveLightSections(chunk, emptySections);
+        if (activeSections == 0) {
+            outMeta2[0] = 0;
+            outMeta2[1] = 0;
+            return true;
+        }
+        if (dstVoxelInfo == null || dstVoxelInfo.length < activeSections * 4096) {
+            return false;
+        }
+
+        final LevelChunkSection[] sections = chunk.getSections();
         boolean hasBlockEmission = false;
         final int[] scratch = UNPACK_SCRATCH.get();
 
         for (int s = 0; s < activeSections; s++) {
+            final int secBase = s * 4096;
             final LevelChunkSection section = sections[s];
             if (section == null || section.hasOnlyAir()) {
+                Arrays.fill(dstVoxelInfo, secBase, secBase + 4096, (byte) 0);
                 continue;
             }
-            final int secBase = s * 4096;
             final PalettedContainer<BlockState> states = section.getStates();
             final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> coldBacking =
                 states.paper$getColdBacking();
             if (coldBacking != null) {
                 final byte hint = coldBacking.lightOpacityHint();
                 if (hint == LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING) {
-                    Arrays.fill(voxelInfo, secBase, secBase + 4096, (byte) 15);
+                    Arrays.fill(dstVoxelInfo, secBase, secBase + 4096, (byte) 15);
                     continue;
                 }
                 if (hint == LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING) {
+                    Arrays.fill(dstVoxelInfo, secBase, secBase + 4096, (byte) 0);
                     continue;
                 }
-                final int bulkPacked = coldBacking.packLightVoxels(voxelInfo, secBase);
+                final int bulkPacked = coldBacking.packLightVoxels(dstVoxelInfo, secBase);
                 if (bulkPacked == -1) {
-                    return null;
+                    return false;
                 }
                 if (bulkPacked >= 0) {
                     if (bulkPacked > 0) {
@@ -592,14 +629,14 @@ public final class GpuLightEngine implements AutoCloseable {
                 for (int i = 0; i < 4096; i++) {
                     final BlockState st = coldBacking.getByIndex(i);
                     if (((StarlightAbstractBlockState) st).starlight$isConditionallyFullOpaque()) {
-                        return null;
+                        return false;
                     }
                     final int op = st.getLightDampening() & 0x0F;
                     final int em = st.getLightEmission() & 0x0F;
                     if (em > 0) {
                         hasBlockEmission = true;
                     }
-                    voxelInfo[secBase + i] = (byte) ((em << 4) | op);
+                    dstVoxelInfo[secBase + i] = (byte) ((em << 4) | op);
                 }
                 continue;
             }
@@ -609,7 +646,7 @@ public final class GpuLightEngine implements AutoCloseable {
             if (palette instanceof SingleValuePalette<BlockState> single) {
                 final BlockState st = single.valueFor(0);
                 if (((StarlightAbstractBlockState) st).starlight$isConditionallyFullOpaque()) {
-                    return null;
+                    return false;
                 }
                 final int op = st.getLightDampening() & 0x0F;
                 final int em = st.getLightEmission() & 0x0F;
@@ -617,9 +654,7 @@ public final class GpuLightEngine implements AutoCloseable {
                     hasBlockEmission = true;
                 }
                 final byte packed = (byte) ((em << 4) | op);
-                if (packed != 0) {
-                    Arrays.fill(voxelInfo, secBase, secBase + 4096, packed);
-                }
+                Arrays.fill(dstVoxelInfo, secBase, secBase + 4096, packed);
                 continue;
             }
 
@@ -630,7 +665,7 @@ public final class GpuLightEngine implements AutoCloseable {
                 for (int p = 0; p < palSize; p++) {
                     final BlockState st = palette.valueFor(p);
                     if (((StarlightAbstractBlockState) st).starlight$isConditionallyFullOpaque()) {
-                        return null;
+                        return false;
                     }
                     final int op = st.getLightDampening() & 0x0F;
                     final int em = st.getLightEmission() & 0x0F;
@@ -643,29 +678,33 @@ public final class GpuLightEngine implements AutoCloseable {
                         allZero = false;
                     }
                 }
-                if (!allZero) {
+                if (allZero) {
+                    Arrays.fill(dstVoxelInfo, secBase, secBase + 4096, (byte) 0);
+                } else {
                     final BitStorage storage = data.storage();
                     storage.unpack(scratch);
                     for (int i = 0; i < 4096; i++) {
-                        voxelInfo[secBase + i] = lut[scratch[i]];
+                        dstVoxelInfo[secBase + i] = lut[scratch[i]];
                     }
                 }
             } else {
                 for (int i = 0; i < 4096; i++) {
                     final BlockState st = states.get(i);
                     if (((StarlightAbstractBlockState) st).starlight$isConditionallyFullOpaque()) {
-                        return null;
+                        return false;
                     }
                     final int op = st.getLightDampening() & 0x0F;
                     final int em = st.getLightEmission() & 0x0F;
                     if (em > 0) {
                         hasBlockEmission = true;
                     }
-                    voxelInfo[secBase + i] = (byte) ((em << 4) | op);
+                    dstVoxelInfo[secBase + i] = (byte) ((em << 4) | op);
                 }
             }
         }
-        return new PackedLightChunk(activeSections, hasBlockEmission, voxelInfo);
+        outMeta2[0] = activeSections;
+        outMeta2[1] = hasBlockEmission ? 1 : 0;
+        return true;
     }
 
     public static String buildLightKernelSource() {

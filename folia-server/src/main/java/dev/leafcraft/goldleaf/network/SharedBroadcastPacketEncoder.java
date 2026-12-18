@@ -242,7 +242,12 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 final Channel candidate = this.channels[i];
                 if (conn != null && candidate != null) {
                     try {
-                        final ChannelBroadcastState resolved = resolveConnectionState(conn, candidate, currentEpoch);
+                        final Object rawState = conn.goldleaf$broadcastState;
+                        final ChannelBroadcastState resolved = (currentEpoch != Long.MIN_VALUE
+                            && rawState instanceof ChannelBroadcastState existing
+                            && existing.checkedEpoch == currentEpoch)
+                            ? existing
+                            : resolveConnectionState(conn, candidate, currentEpoch);
                         if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
                             ch = candidate;
                             st = resolved;
@@ -350,6 +355,24 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             return (maxDx * maxDx + maxDz * maxDz) <= radiusSq;
         }
 
+        /**
+         * Returns {@code true} only when EVERY viewer inside this verified chunk crowd lies
+         * strictly outside {@code radiusSq} horizontally from {@code (ex, ez)} (fail-closed when
+         * viewer bounds are absent, {@code S-001}).
+         */
+        boolean isOutsideHorizontalRadiusSq(final double ex, final double ez, final double radiusSq) {
+            if (!this.hasViewerBounds) {
+                return false;
+            }
+            final double dx = ex < this.minViewerX ? (this.minViewerX - ex) : (ex > this.maxViewerX ? (ex - this.maxViewerX) : 0.0D);
+            final double dz = ez < this.minViewerZ ? (this.minViewerZ - ez) : (ez > this.maxViewerZ ? (ez - this.maxViewerZ) : 0.0D);
+            return (dx * dx + dz * dz) > radiusSq;
+        }
+
+        boolean hasZeroFallbackViewers() {
+            return this.fallbackCount == 0;
+        }
+
         boolean containsMember(final int eventLoopSlot, final int localViewerId) {
             if (localViewerId < 0) {
                 return false;
@@ -406,6 +429,31 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.maxViewerX = 0.0D;
             this.minViewerZ = 0.0D;
             this.maxViewerZ = 0.0D;
+        }
+    }
+
+    /**
+     * Per-chunk conservative 3-ring LOD partition built once per {@code (chunk, combatPinned)}
+     * per tracker tick so every moving entity in that chunk dispatches via {@code O(eventLoopCount)}
+     * {@link WaveViewerGroup} bulk runs instead of {@code O(P)} per-viewer distance checks
+     * ({@code goldleaf-ADR-036}, {@code goldleaf-ADR-051}, {@code S-001}).
+     */
+    static final class ChunkLodPartition {
+        @Nullable WaveViewerGroup ring1Group;
+        @Nullable WaveViewerGroup ring2Group;
+        @Nullable WaveViewerGroup ring3Group;
+        int ring2ViewerCount;
+        int ring3ViewerCount;
+        double losslessRadiusSq;
+        double ring2RadiusSq;
+        boolean combatPinned;
+
+        void clearRefs() {
+            this.ring1Group = null;
+            this.ring2Group = null;
+            this.ring3Group = null;
+            this.ring2ViewerCount = 0;
+            this.ring3ViewerCount = 0;
         }
     }
 
@@ -617,6 +665,14 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         @Nullable ChunkProxyFanOutGroup[] fanOutChunkValues = new ChunkProxyFanOutGroup[32];
         int fanOutChunkCount;
 
+        NearbyPlayers.@Nullable TrackedChunk lastLodChunk;
+        boolean lastLodCombatPinned;
+        @Nullable ChunkLodPartition lastLodPartition;
+        NearbyPlayers.@Nullable TrackedChunk[] lodChunkKeys = new NearbyPlayers.TrackedChunk[32];
+        boolean[] lodChunkCombatFlags = new boolean[32];
+        @Nullable ChunkLodPartition[] lodChunkValues = new ChunkLodPartition[32];
+        int lodChunkCount;
+
         final Deflater deflater = new Deflater();
         byte[] deflateInScratch = new byte[INITIAL_SCRATCH_CAPACITY];
         byte[] deflateOutScratch = new byte[INITIAL_SCRATCH_CAPACITY];
@@ -689,6 +745,46 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.lastFanOutGroup = group;
         }
 
+        @Nullable ChunkLodPartition findLodPartitionForChunk(
+            final NearbyPlayers.TrackedChunk chunk,
+            final boolean combatPinned
+        ) {
+            if (this.lastLodChunk == chunk && this.lastLodCombatPinned == combatPinned) {
+                return this.lastLodPartition;
+            }
+            for (int i = 0; i < this.lodChunkCount; i++) {
+                if (this.lodChunkKeys[i] == chunk && this.lodChunkCombatFlags[i] == combatPinned) {
+                    final ChunkLodPartition p = this.lodChunkValues[i];
+                    this.lastLodChunk = chunk;
+                    this.lastLodCombatPinned = combatPinned;
+                    this.lastLodPartition = p;
+                    return p;
+                }
+            }
+            return null;
+        }
+
+        void mapChunkToLodPartition(
+            final NearbyPlayers.TrackedChunk chunk,
+            final boolean combatPinned,
+            final ChunkLodPartition partition
+        ) {
+            final int idx = this.lodChunkCount;
+            if (idx >= this.lodChunkKeys.length) {
+                final int next = this.lodChunkKeys.length << 1;
+                this.lodChunkKeys = Arrays.copyOf(this.lodChunkKeys, next);
+                this.lodChunkCombatFlags = Arrays.copyOf(this.lodChunkCombatFlags, next);
+                this.lodChunkValues = Arrays.copyOf(this.lodChunkValues, next);
+            }
+            this.lodChunkKeys[idx] = chunk;
+            this.lodChunkCombatFlags[idx] = combatPinned;
+            this.lodChunkValues[idx] = partition;
+            this.lodChunkCount = idx + 1;
+            this.lastLodChunk = chunk;
+            this.lastLodCombatPinned = combatPinned;
+            this.lastLodPartition = partition;
+        }
+
         void clearGroups() {
             this.lastGroupChunk = null;
             this.lastGroup = null;
@@ -697,6 +793,19 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 this.chunkGroupValues[i] = null;
             }
             this.chunkGroupCount = 0;
+            this.lastLodChunk = null;
+            this.lastLodCombatPinned = false;
+            this.lastLodPartition = null;
+            for (int i = 0; i < this.lodChunkCount; i++) {
+                final ChunkLodPartition p = this.lodChunkValues[i];
+                if (p != null) {
+                    p.clearRefs();
+                    this.lodChunkValues[i] = null;
+                }
+                this.lodChunkKeys[i] = null;
+                this.lodChunkCombatFlags[i] = false;
+            }
+            this.lodChunkCount = 0;
             for (int i = 0; i < this.uniqueGroupCount; i++) {
                 final WaveViewerGroup g = this.uniqueGroups[i];
                 if (g != null) {
@@ -2025,12 +2134,29 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     if (group != null) {
                         final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
                         final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
-                        boolean canBypassLod = group.isWithinHorizontalRadiusSq(entity.getX(), entity.getZ(), losslessRadiusSq);
-                        if (!canBypassLod && pktKind == BroadcastLodController.PACKET_COSMETIC_STATELESS) {
-                            final int entityId = entity.getId();
-                            final long gameTime = batch.activeGameTime;
-                            canBypassLod = lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime)
-                                && lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime);
+                        final double ex = entity.getX();
+                        final double ez = entity.getZ();
+                        boolean canBypassLod = group.isWithinHorizontalRadiusSq(ex, ez, losslessRadiusSq);
+                        final int entityId = entity.getId();
+                        final long gameTime = batch.activeGameTime;
+                        final boolean ring2Due = !canBypassLod && lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime);
+                        final boolean ring3Due = !canBypassLod && lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime);
+                        if (!canBypassLod) {
+                            // O(1) full-crowd drop when no viewer lies in Ring 1, no fallback/interceptor viewer exists,
+                            // and neither Ring 2 nor Ring 3 is due on this tick (ADR-051, S-001).
+                            if (!ring2Due && !ring3Due
+                                && group.hasZeroFallbackViewers()
+                                && group.isOutsideHorizontalRadiusSq(ex, ez, losslessRadiusSq)) {
+                                final int droppedViewers = group.totalEligibleCount;
+                                if (droppedViewers > 0) {
+                                    TOTAL_LOD_DROPPED_DELIVERIES.addAndGet(droppedViewers);
+                                }
+                                return true;
+                            }
+                            if (pktKind == BroadcastLodController.PACKET_COSMETIC_STATELESS) {
+                                canBypassLod = ring2Due
+                                    && (ring3Due || group.isWithinHorizontalRadiusSq(ex, ez, lod.ring2RadiusSq()));
+                            }
                         }
                         if (canBypassLod) {
                             final int groupOutcome = this.tryBroadcastResolvedGroup(
@@ -2044,6 +2170,11 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 this.fallbackCount.incrementAndGet();
                                 return false;
                             }
+                        } else if (this.tryBroadcastChunkLodPartition(
+                            entity, verifiedChunk, packet, pktKind, lod, combatPinned, ring2Due, ring3Due, batch, currentEpoch
+                        )) {
+                            this.sharedBroadcastCount.incrementAndGet();
+                            return true;
                         }
                     }
                 }
@@ -2390,6 +2521,368 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
     }
 
+    private boolean tryBroadcastChunkLodPartition(
+        final Entity entity,
+        final NearbyPlayers.TrackedChunk verifiedChunk,
+        final Packet<? super ClientGamePacketListener> packet,
+        final byte pktKind,
+        final BroadcastLodController lod,
+        final boolean combatPinned,
+        final boolean ring2Due,
+        final boolean ring3Due,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        final ChunkLodPartition part = resolveOrBuildChunkLodPartition(
+            verifiedChunk, entity.getBlockX() >> 4, entity.getBlockZ() >> 4, lod, combatPinned, batch, currentEpoch
+        );
+        if (part == null) {
+            return false;
+        }
+        int dropped = 0;
+        if (!ring2Due && part.ring2ViewerCount > 0) {
+            dropped += part.ring2ViewerCount;
+        }
+        if (!ring3Due && part.ring3ViewerCount > 0) {
+            dropped += part.ring3ViewerCount;
+        }
+        if (dropped > 0) {
+            TOTAL_LOD_DROPPED_DELIVERIES.addAndGet(dropped);
+        }
+
+        final boolean sendR1 = part.ring1Group != null;
+        final boolean sendR2 = ring2Due && part.ring2Group != null;
+        final boolean sendR3 = ring3Due && part.ring3Group != null;
+        if (!sendR1 && !sendR2 && !sendR3) {
+            return true;
+        }
+
+        if (sendR1 && !this.dispatchLodWaveGroup(entity, part.ring1Group, packet, batch, currentEpoch)) {
+            return false;
+        }
+        if (sendR2 || sendR3) {
+            final Packet<? super ClientGamePacketListener> decimatedPkt =
+                pktKind == BroadcastLodController.PACKET_COSMETIC_POS
+                    ? ClientboundEntityPositionSyncPacket.of(entity)
+                    : packet;
+            if (sendR2 && !this.dispatchLodWaveGroup(entity, part.ring2Group, decimatedPkt, batch, currentEpoch)) {
+                return false;
+            }
+            if (sendR3 && !this.dispatchLodWaveGroup(entity, part.ring3Group, decimatedPkt, batch, currentEpoch)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean dispatchLodWaveGroup(
+        final Entity entity,
+        final WaveViewerGroup group,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        final ServerPlayerConnection excludeSelfConn =
+            entity instanceof ServerPlayer selfPlayer ? selfPlayer.connection : null;
+        int excludeSlot = -1;
+        int excludeLocalViewerId = -1;
+        boolean excludeIsEligible = false;
+        if (excludeSelfConn != null && entity instanceof ServerPlayer selfPlayer) {
+            final Connection selfConn = selfPlayer.connection != null ? selfPlayer.connection.connection : null;
+            if (selfConn != null && selfConn.goldleaf$broadcastState instanceof ChannelBroadcastState selfSt
+                && selfSt.checkedEpoch == currentEpoch
+                && selfSt.activeInEpoch
+                && !selfSt.hasInterceptor
+                && selfSt.encoderCtx != null) {
+                if (selfSt.waveEpoch == currentEpoch
+                    && group.containsMember(selfSt.eventLoopSlot, selfSt.localViewerId)) {
+                    excludeSlot = selfSt.eventLoopSlot;
+                    excludeLocalViewerId = selfSt.localViewerId;
+                    excludeIsEligible = true;
+                } else if (group.fallbackCount > 0 && group.fallbackViewers != null) {
+                    for (int i = 0; i < group.fallbackCount; i++) {
+                        if (group.fallbackViewers[i] == excludeSelfConn && group.fallbackStates != null && group.fallbackStates[i] != null) {
+                            excludeIsEligible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        final int effectiveEligible = group.totalEligibleCount - (excludeIsEligible ? 1 : 0);
+        if (effectiveEligible <= 0 && group.fallbackCount == 0) {
+            return true;
+        }
+        if (group.bucketCount == 0) {
+            // Ring consists solely of interceptor/fallback viewers (e.g. GrimAC, ADR-009): deliver per-player fail-closed.
+            for (int i = 0; i < group.fallbackCount; i++) {
+                final ServerPlayerConnection fbViewer = group.fallbackViewers != null ? group.fallbackViewers[i] : null;
+                if (fbViewer != null && fbViewer != excludeSelfConn) {
+                    fbViewer.send(packet);
+                }
+            }
+            return true;
+        }
+
+        final ByteBuf payload;
+        final boolean releasePayload;
+        if (this.cachedPlayProtocol != null) {
+            if (!serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                return false;
+            }
+            payload = batch.serializeScratch;
+            releasePayload = false;
+        } else {
+            try {
+                payload = this.packetSerializer.apply(packet);
+            } catch (final Throwable t) {
+                if (t instanceof Error err) {
+                    throw err;
+                }
+                LOGGER.warn("SharedBroadcastPacketEncoder failed to serialize LOD partition packet {}; falling back", packet.getClass().getName(), t);
+                return false;
+            }
+            if (payload == null) {
+                return false;
+            }
+            releasePayload = true;
+        }
+
+        try {
+            final int slabOffset = batch.framedSlabLen;
+            final int framedLen = frameWirePacketIntoBatch(payload, group.primaryThreshold, batch);
+            if (framedLen <= 0) {
+                return false;
+            }
+            for (int s = 0; s < group.bucketCount; s++) {
+                final int slot = group.eventLoopSlots[s];
+                final int exclId = slot == excludeSlot ? excludeLocalViewerId : -1;
+                batch.buckets[slot].appendGroupPacket(group.bucketGroupIds[s], slabOffset, framedLen, exclId);
+            }
+            if (group.fallbackCount > 0 && group.fallbackViewers != null) {
+                ByteBuf fallbackSharedBuf = null;
+                try {
+                    for (int i = 0; i < group.fallbackCount; i++) {
+                        final ServerPlayerConnection fbViewer = group.fallbackViewers[i];
+                        if (fbViewer == null || fbViewer == excludeSelfConn) {
+                            continue;
+                        }
+                        final Channel fbCh = group.fallbackChannels != null ? group.fallbackChannels[i] : null;
+                        final ChannelBroadcastState fbSt = group.fallbackStates != null ? group.fallbackStates[i] : null;
+                        if (fbCh != null && fbSt != null) {
+                            if (fallbackSharedBuf == null) {
+                                fallbackSharedBuf = ByteBufAllocator.DEFAULT.ioBuffer(payload.readableBytes());
+                                fallbackSharedBuf.writeBytes(payload, payload.readerIndex(), payload.readableBytes());
+                            }
+                            writeFallbackSlice(fbCh, fbSt, fallbackSharedBuf, group.fallbackViewers, i, packet);
+                        } else {
+                            fbViewer.send(packet);
+                        }
+                    }
+                } finally {
+                    if (fallbackSharedBuf != null) {
+                        ReferenceCountUtil.safeRelease(fallbackSharedBuf);
+                    }
+                }
+            }
+            return true;
+        } finally {
+            if (releasePayload) {
+                ReferenceCountUtil.safeRelease(payload);
+            } else {
+                batch.serializeScratch.clear();
+            }
+        }
+    }
+
+    private static @Nullable ChunkLodPartition resolveOrBuildChunkLodPartition(
+        final NearbyPlayers.TrackedChunk verifiedChunk,
+        final int chunkX,
+        final int chunkZ,
+        final BroadcastLodController lod,
+        final boolean combatPinned,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+        final double ring2RadiusSq = lod.ring2RadiusSq();
+        final ChunkLodPartition existing = batch.findLodPartitionForChunk(verifiedChunk, combatPinned);
+        if (existing != null
+            && existing.losslessRadiusSq == losslessRadiusSq
+            && existing.ring2RadiusSq == ring2RadiusSq) {
+            return existing;
+        }
+        final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> players =
+            verifiedChunk.getPlayers(NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
+        if (players == null || players.size() == 0) {
+            return null;
+        }
+        final ServerPlayer[] playersRaw = players.getRawDataUnchecked();
+        final int playerCount = players.size();
+        batch.ensureViewerCapacity(playerCount);
+        final ServerPlayerConnection[] allViewers = batch.viewerScratch;
+        final Channel[] allChannels = batch.channelScratch;
+        final ChannelBroadcastState[] allStates = batch.stateScratch;
+        final byte[] rings = new byte[playerCount];
+
+        final double chunkMinX = chunkX << 4;
+        final double chunkMaxX = chunkMinX + 16.0D;
+        final double chunkMinZ = chunkZ << 4;
+        final double chunkMaxZ = chunkMinZ + 16.0D;
+
+        int resolvedCount = 0;
+        int r1Count = 0, r2Count = 0, r3Count = 0;
+        try {
+            for (int i = 0; i < playerCount; i++) {
+                final ServerPlayer player = playersRaw[i];
+                if (player == null || player.isShardReplica || player.connection == null) {
+                    continue;
+                }
+                Channel ch = null;
+                ChannelBroadcastState st = null;
+                final Connection conn = player.connection.connection;
+                if (conn != null) {
+                    final Channel candidate = conn.channel;
+                    if (candidate != null) {
+                        try {
+                            final ChannelBroadcastState resolved = resolveConnectionState(conn, candidate, currentEpoch);
+                            if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
+                                ch = candidate;
+                                st = resolved;
+                                if (resolved.canPreFrame && resolved.prependerCtx != null && resolved.waveEpoch != currentEpoch) {
+                                    final int slot = batch.getOrCreateEventLoopSlot(candidate.eventLoop());
+                                    resolved.eventLoopSlot = slot;
+                                    resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx);
+                                    resolved.waveEpoch = currentEpoch;
+                                }
+                            }
+                        } catch (final Throwable t) {
+                            if (t instanceof Error err) {
+                                throw err;
+                            }
+                            LOGGER.warn("Falling back to Ring-1 delivery after LOD partition channel inspection error", t);
+                        }
+                    }
+                }
+                final byte ring;
+                if (ch == null || st == null) {
+                    // Interceptor / non-eligible channels stay in lossless Ring 1 (GrimAC/PacketEvents, ADR-009).
+                    ring = BroadcastLodController.RING_1;
+                } else {
+                    final double px = player.getX();
+                    final double pz = player.getZ();
+                    final double dx = px < chunkMinX ? (chunkMinX - px) : (px > chunkMaxX ? (px - chunkMaxX) : 0.0D);
+                    final double dz = pz < chunkMinZ ? (chunkMinZ - pz) : (pz > chunkMaxZ ? (pz - chunkMaxZ) : 0.0D);
+                    final double minDistSq = dx * dx + dz * dz;
+                    if (minDistSq <= losslessRadiusSq) {
+                        ring = BroadcastLodController.RING_1;
+                    } else if (combatPinned || minDistSq <= ring2RadiusSq) {
+                        ring = BroadcastLodController.RING_2;
+                    } else {
+                        ring = BroadcastLodController.RING_3;
+                    }
+                }
+                allViewers[resolvedCount] = player.connection;
+                allChannels[resolvedCount] = ch;
+                allStates[resolvedCount] = st;
+                rings[resolvedCount] = ring;
+                if (ring == BroadcastLodController.RING_1) {
+                    r1Count++;
+                } else if (ring == BroadcastLodController.RING_2) {
+                    r2Count++;
+                } else {
+                    r3Count++;
+                }
+                resolvedCount++;
+            }
+
+            final ChunkLodPartition built = new ChunkLodPartition();
+            built.losslessRadiusSq = losslessRadiusSq;
+            built.ring2RadiusSq = ring2RadiusSq;
+            built.combatPinned = combatPinned;
+            built.ring2ViewerCount = r2Count;
+            built.ring3ViewerCount = r3Count;
+            if (r1Count > 0) {
+                built.ring1Group = buildRingWaveGroup(
+                    allViewers, allChannels, allStates, rings, resolvedCount, BroadcastLodController.RING_1, r1Count, batch
+                );
+            }
+            if (r2Count > 0) {
+                built.ring2Group = buildRingWaveGroup(
+                    allViewers, allChannels, allStates, rings, resolvedCount, BroadcastLodController.RING_2, r2Count, batch
+                );
+            }
+            if (r3Count > 0) {
+                built.ring3Group = buildRingWaveGroup(
+                    allViewers, allChannels, allStates, rings, resolvedCount, BroadcastLodController.RING_3, r3Count, batch
+                );
+            }
+            batch.mapChunkToLodPartition(verifiedChunk, combatPinned, built);
+            return built;
+        } finally {
+            for (int i = 0; i < resolvedCount; i++) {
+                allViewers[i] = null;
+                allChannels[i] = null;
+                allStates[i] = null;
+            }
+        }
+    }
+
+    private static WaveViewerGroup buildRingWaveGroup(
+        final ServerPlayerConnection[] allViewers,
+        final Channel[] allChannels,
+        final ChannelBroadcastState[] allStates,
+        final byte[] rings,
+        final int totalCount,
+        final int targetRing,
+        final int ringSize,
+        final TrackerBatchState batch
+    ) {
+        final ServerPlayerConnection[] viewers = batch.ring2ViewerScratch;
+        final Channel[] channels = batch.ring2ChannelScratch;
+        final ChannelBroadcastState[] states = batch.ring2StateScratch;
+        int pos = 0;
+        int totalEligible = 0;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount = 0;
+        try {
+            for (int i = 0; i < totalCount; i++) {
+                if (rings[i] != targetRing) {
+                    continue;
+                }
+                final ChannelBroadcastState st = allStates[i];
+                viewers[pos] = allViewers[i];
+                channels[pos] = allChannels[i];
+                states[pos] = st;
+                pos++;
+                if (st != null) {
+                    totalEligible++;
+                    if (st.canPreFrame && st.prependerCtx != null) {
+                        if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                            primaryThreshold = st.compressionThreshold;
+                        }
+                        if (st.compressionThreshold == primaryThreshold) {
+                            preFrameCount++;
+                        }
+                    }
+                }
+                if (pos == ringSize) {
+                    break;
+                }
+            }
+            return registerOrDeduplicateResolvedGroup(
+                null, viewers, channels, states, pos, totalEligible, primaryThreshold, preFrameCount, batch
+            );
+        } finally {
+            for (int i = 0; i < pos; i++) {
+                viewers[i] = null;
+                channels[i] = null;
+                states[i] = null;
+            }
+        }
+    }
+
     private boolean tryBroadcastWithLod(
         final Entity entity,
         final Set<ServerPlayerConnection> seenBy,
@@ -2422,6 +2915,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
 
         int r1Count = 0, r1Eligible = 0, r1PrimaryThresh = INELIGIBLE_COMPRESSION_THRESHOLD, r1PreFrame = 0;
         int r2Count = 0, r2Eligible = 0, r2PrimaryThresh = INELIGIBLE_COMPRESSION_THRESHOLD, r2PreFrame = 0;
+        boolean r1WroteViewers = false;
+        boolean r2WroteViewers = false;
         int dropped = 0;
 
         try {
@@ -2429,40 +2924,25 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
                 cached.ensureStatesResolved(currentEpoch, batch.refreshedPlayersEpoch);
                 final int cachedCount = Math.min(cached.count, r1Viewers.length);
-                for (int i = 0; i < cachedCount; i++) {
-                    final ServerPlayer player = cached.players[i];
-                    final Channel ch = cached.eligibleChannels[i];
-                    final ChannelBroadcastState st = cached.eligibleStates[i];
-                    int ring = BroadcastLodController.RING_1;
-                    // Never decimate channels with active packet interceptors (e.g. GrimAC / PacketEvents, ADR-009).
-                    if (player != null && ch != null) {
-                        final double dx = player.getX() - ex;
-                        final double dz = player.getZ() - ez;
-                        ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
-                        if ((ring == BroadcastLodController.RING_2 && !ring2Due)
-                            || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
-                            dropped++;
-                            continue;
-                        }
-                    }
-                    if (splitPosSync && ring != BroadcastLodController.RING_1) {
-                        r2Viewers[r2Count] = cached.viewers[i];
-                        r2Channels[r2Count] = ch;
-                        r2States[r2Count] = st;
-                        r2Count++;
-                        if (st != null) {
-                            r2Eligible++;
-                            if (st.canPreFrame && st.prependerCtx != null) {
-                                if (r2PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
-                                    r2PrimaryThresh = st.compressionThreshold;
-                                }
-                                if (st.compressionThreshold == r2PrimaryThresh) {
-                                    r2PreFrame++;
-                                }
+                final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+                final boolean omitEligibleViewers = this.cachedPlayProtocol != null;
+                if (!ring2Due && !ring3Due) {
+                    for (int i = 0; i < cachedCount; i++) {
+                        final ServerPlayer player = cached.players[i];
+                        final Channel ch = cached.eligibleChannels[i];
+                        final ChannelBroadcastState st = cached.eligibleStates[i];
+                        if (player != null && ch != null) {
+                            final double dx = player.getX() - ex;
+                            final double dz = player.getZ() - ez;
+                            if (dx * dx + dz * dz > losslessRadiusSq) {
+                                dropped++;
+                                continue;
                             }
                         }
-                    } else {
-                        r1Viewers[r1Count] = cached.viewers[i];
+                        if (!omitEligibleViewers || st == null) {
+                            r1Viewers[r1Count] = cached.viewers[i];
+                            r1WroteViewers = true;
+                        }
                         r1Channels[r1Count] = ch;
                         r1States[r1Count] = st;
                         r1Count++;
@@ -2478,8 +2958,67 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             }
                         }
                     }
+                } else {
+                    for (int i = 0; i < cachedCount; i++) {
+                        final ServerPlayer player = cached.players[i];
+                        final Channel ch = cached.eligibleChannels[i];
+                        final ChannelBroadcastState st = cached.eligibleStates[i];
+                        int ring = BroadcastLodController.RING_1;
+                        // Never decimate channels with active packet interceptors (e.g. GrimAC / PacketEvents, ADR-009).
+                        if (player != null && ch != null) {
+                            final double dx = player.getX() - ex;
+                            final double dz = player.getZ() - ez;
+                            ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
+                            if ((ring == BroadcastLodController.RING_2 && !ring2Due)
+                                || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
+                                dropped++;
+                                continue;
+                            }
+                        }
+                        if (splitPosSync && ring != BroadcastLodController.RING_1) {
+                            if (!omitEligibleViewers || st == null) {
+                                r2Viewers[r2Count] = cached.viewers[i];
+                                r2WroteViewers = true;
+                            }
+                            r2Channels[r2Count] = ch;
+                            r2States[r2Count] = st;
+                            r2Count++;
+                            if (st != null) {
+                                r2Eligible++;
+                                if (st.canPreFrame && st.prependerCtx != null) {
+                                    if (r2PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                        r2PrimaryThresh = st.compressionThreshold;
+                                    }
+                                    if (st.compressionThreshold == r2PrimaryThresh) {
+                                        r2PreFrame++;
+                                    }
+                                }
+                            }
+                        } else {
+                            if (!omitEligibleViewers || st == null) {
+                                r1Viewers[r1Count] = cached.viewers[i];
+                                r1WroteViewers = true;
+                            }
+                            r1Channels[r1Count] = ch;
+                            r1States[r1Count] = st;
+                            r1Count++;
+                            if (st != null) {
+                                r1Eligible++;
+                                if (st.canPreFrame && st.prependerCtx != null) {
+                                    if (r1PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                        r1PrimaryThresh = st.compressionThreshold;
+                                    }
+                                    if (st.compressionThreshold == r1PrimaryThresh) {
+                                        r1PreFrame++;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
+                r1WroteViewers = true;
+                r2WroteViewers = true;
                 for (final ServerPlayerConnection viewer : seenBy) {
                     if (r1Count + r2Count >= r1Viewers.length) {
                         break;
@@ -2561,29 +3100,45 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
 
             if (r1Count > 0) {
-                this.dispatchLodSubset(packet, r1Viewers, r1Channels, r1States, r1Count, r1Eligible, r1PrimaryThresh, r1PreFrame, batch, currentEpoch);
+                if (!this.dispatchLodSubset(packet, r1Viewers, r1Channels, r1States, r1Count, r1Eligible, r1PrimaryThresh, r1PreFrame, batch, currentEpoch, r1WroteViewers)) {
+                    for (final ServerPlayerConnection viewer : seenBy) {
+                        if (viewer != null) {
+                            viewer.send(packet);
+                        }
+                    }
+                }
             }
             if (r2Count > 0) {
                 final Packet<? super ClientGamePacketListener> syncPkt = ClientboundEntityPositionSyncPacket.of(entity);
-                this.dispatchLodSubset(syncPkt, r2Viewers, r2Channels, r2States, r2Count, r2Eligible, r2PrimaryThresh, r2PreFrame, batch, currentEpoch);
+                if (!this.dispatchLodSubset(syncPkt, r2Viewers, r2Channels, r2States, r2Count, r2Eligible, r2PrimaryThresh, r2PreFrame, batch, currentEpoch, r2WroteViewers)) {
+                    for (final ServerPlayerConnection viewer : seenBy) {
+                        if (viewer != null) {
+                            viewer.send(syncPkt);
+                        }
+                    }
+                }
             }
             this.sharedBroadcastCount.incrementAndGet();
             return true;
         } finally {
-            for (int i = 0; i < r1Count; i++) {
-                r1Viewers[i] = null;
-                r1Channels[i] = null;
-                r1States[i] = null;
+            if (r1Count > 0) {
+                if (r1WroteViewers) {
+                    Arrays.fill(r1Viewers, 0, r1Count, null);
+                }
+                Arrays.fill(r1Channels, 0, r1Count, null);
+                Arrays.fill(r1States, 0, r1Count, null);
             }
-            for (int i = 0; i < r2Count; i++) {
-                r2Viewers[i] = null;
-                r2Channels[i] = null;
-                r2States[i] = null;
+            if (r2Count > 0) {
+                if (r2WroteViewers) {
+                    Arrays.fill(r2Viewers, 0, r2Count, null);
+                }
+                Arrays.fill(r2Channels, 0, r2Count, null);
+                Arrays.fill(r2States, 0, r2Count, null);
             }
         }
     }
 
-    private void dispatchLodSubset(
+    private boolean dispatchLodSubset(
         final Packet<? super ClientGamePacketListener> packet,
         final ServerPlayerConnection[] viewers,
         final Channel[] channels,
@@ -2593,20 +3148,27 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final int primaryThreshold,
         final int preFrameCount,
         final TrackerBatchState batch,
-        final long currentEpoch
+        final long currentEpoch,
+        final boolean viewersPopulated
     ) {
         if (eligibleCount == 0) {
+            if (!viewersPopulated) {
+                return false;
+            }
             for (int i = 0; i < count; i++) {
                 sendFallbackIfPresent(viewers, i, packet);
             }
-            return;
+            return true;
         }
         if (this.cachedPlayProtocol != null) {
             if (!serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                if (!viewersPopulated) {
+                    return false;
+                }
                 for (int i = 0; i < count; i++) {
                     sendFallbackIfPresent(viewers, i, packet);
                 }
-                return;
+                return true;
             }
             try {
                 final int slabOffset = batch.framedSlabLen;
@@ -2630,16 +3192,20 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     canUsePreFramed,
                     needsEncoderFallback
                 );
+                return true;
             } finally {
                 batch.serializeScratch.clear();
             }
         } else {
             final ByteBuf sharedBuf = this.packetSerializer.apply(packet);
             if (sharedBuf == null) {
+                if (!viewersPopulated) {
+                    return false;
+                }
                 for (int i = 0; i < count; i++) {
                     sendFallbackIfPresent(viewers, i, packet);
                 }
-                return;
+                return true;
             }
             try {
                 final int slabOffset = batch.framedSlabLen;
@@ -2663,6 +3229,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     canUsePreFramed,
                     needsEncoderFallback
                 );
+                return true;
             } finally {
                 ReferenceCountUtil.safeRelease(sharedBuf);
             }

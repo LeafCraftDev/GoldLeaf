@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.worldgen;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.config.HardwareEnvelope;
 import dev.leafcraft.goldleaf.storage.LcaChunkResidencyCache;
 import io.github.dailystruggle.bytecode.transpile.BytecodeConceptIr;
 import io.github.dailystruggle.bytecode.transpile.BytecodeSsaLifter;
@@ -82,6 +83,9 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     private final ExecutorService waveDispatchExecutor;
     private final ExecutorService biomeDispatchExecutor;
     private final ExecutorService hostApplyExecutor;
+    private final @Nullable ExecutorService nativeCpuSpilloverExecutor;
+    private final boolean ownsNativeCpuSpilloverExecutor;
+    private final int nativeCpuSpilloverThreadCount;
     private final ExecutorService terrainContinuationExecutor;
     private final CompactSectionWritebackBufferPool writebackBufferPool;
     private final GpuOrePlacementEngine orePlacementEngine;
@@ -437,15 +441,21 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final LongAdder coalescedWaves = new LongAdder();
     private final LongAdder gpuAcceleratedChunks = new LongAdder();
+    static final int COMPACT_WAVE_MIN_CHECKOUT_BYTES = 128 * 1024;
+    static final int COMPACT_WAVE_EST_BYTES_PER_SECTION = 256;
+
     private final LongAdder cpuFallbackChunks = new LongAdder();
     private final LongAdder gpuWaveOffHeapSpills = new LongAdder();
+    private final LongAdder gpuCompactStreamRetries = new LongAdder();
     private final LongAdder surfaceSpecialFallbackChunks = new LongAdder();
     private final LongAdder totalGpuKernelNanos = new LongAdder();
     private final LongAdder totalReadbackNanos = new LongAdder();
     private final LongAdder totalHostApplyNanos = new LongAdder();
     private final OpenClFailureCircuitBreaker gpuCircuitBreaker = new OpenClFailureCircuitBreaker("worldgen");
     private final @Nullable NativeCpuTerrainAccelerator hybridCpuDelegate;
+    private final boolean ownsHybridCpuDelegate;
     private final LongAdder hybridCpuTerrainChunks = new LongAdder();
+    private final LongAdder nativeCpuFallbackChunks = new LongAdder();
 
     public OpenClFailureCircuitBreaker gpuCircuitBreaker() {
         return this.gpuCircuitBreaker;
@@ -455,22 +465,134 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         return this.hybridCpuTerrainChunks.sum();
     }
 
+    public long nativeCpuFallbackChunks() {
+        return this.nativeCpuFallbackChunks.sum();
+    }
+
+    static Path resolveNativeCpuCacheDir(final Path openClCacheDir) {
+        final Path normalized = Objects.requireNonNull(openClCacheDir, "openClCacheDir").toAbsolutePath().normalize();
+        return normalized.getParent() != null
+            ? normalized.getParent().resolve("goldleaf-native-cpu")
+            : normalized.resolve("native-cpu");
+    }
+
+    static @Nullable NativeCpuTerrainAccelerator createSharedNativeCpuDelegate(final Path openClCacheDir) {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        final boolean nativeCpuEnabled = cfg == null || cfg.worldgen == null || cfg.worldgen.nativeCpuEnabled;
+        final boolean aotEnabled = cfg != null && cfg.worldgen != null && cfg.worldgen.nativeCpuAotCompile;
+        if (!nativeCpuEnabled
+            || NativeCpuWorldgenBridge.isDisabledByProperty()
+            || (!NativeCpuWorldgenBridge.isAvailable() && !aotEnabled)) {
+            return null;
+        }
+        return new NativeCpuTerrainAccelerator(resolveNativeCpuCacheDir(openClCacheDir));
+    }
+
+    static int resolveTier1SpilloverThreadCount(final @Nullable GoldLeafConfig cfg) {
+        final int configured = cfg != null && cfg.worldgen != null ? cfg.worldgen.nativeCpuSpilloverThreads : 0;
+        return WorldgenWorkerPacer.resolveTier1SpilloverThreads(configured, cfg, HardwareEnvelope.detect());
+    }
+
+    static ExecutorService createSharedTier1SpilloverExecutor(final String threadPrefix, final int threadCount) {
+        final int threads = Math.max(1, Math.min(64, threadCount));
+        final int spilloverPriority = Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1);
+        final AtomicInteger spilloverThreadIds = new AtomicInteger(1);
+        return Executors.newFixedThreadPool(threads, runnable -> {
+            final Thread t = new Thread(runnable, threadPrefix + "-" + spilloverThreadIds.getAndIncrement());
+            t.setDaemon(true);
+            t.setPriority(spilloverPriority);
+            return t;
+        });
+    }
+
     public long gpuWaveOffHeapSpills() {
         return this.gpuWaveOffHeapSpills.sum();
     }
 
+    public long gpuCompactStreamRetries() {
+        return this.gpuCompactStreamRetries.sum();
+    }
+
+    /**
+     * Estimates the contiguous {@code ActiveSlab} tail capacity to require at checkout for a
+     * compacted GPU DMA wave ({@code goldleaf-ADR-053}). Uses ~11x Overworld average headroom
+     * ({@code 256 B/section}, floor {@code 128 KiB}, ceiling {@code worstCaseBytes}) so 8 MiB
+     * slabs pack to 95-98% instead of retiring half-empty on 24-64 chunk waves.
+     */
+    static int estimateCompactWaveCheckoutBytes(
+        final int waveSize,
+        final int sectionCount,
+        final int worstCaseBytes
+    ) {
+        if (worstCaseBytes <= 0) {
+            return 0;
+        }
+        if (worstCaseBytes <= COMPACT_WAVE_MIN_CHECKOUT_BYTES) {
+            return worstCaseBytes;
+        }
+        final long estimated = (long) Math.max(1, waveSize)
+            * (long) Math.max(1, sectionCount)
+            * COMPACT_WAVE_EST_BYTES_PER_SECTION;
+        return (int) Math.max(COMPACT_WAVE_MIN_CHECKOUT_BYTES, Math.min(worstCaseBytes, estimated));
+    }
+
+    /**
+     * Computes the guaranteed-larger slab checkout size for the bounded single retry after
+     * {@link GoldLeafOpenClBridge#ERR_COMPACT_STREAM_TOO_SMALL}, strictly exceeding
+     * {@code currentBudgetBytes} so the undersized slab stays available for smaller waves while
+     * bounding the request by {@code worstCaseBytes}.
+     */
+    static int computeCompactOverflowRetryBytes(
+        final int neededBytes,
+        final int currentBudgetBytes,
+        final int worstCaseBytes
+    ) {
+        if (worstCaseBytes <= 0) {
+            return 0;
+        }
+        if (neededBytes <= 0 || neededBytes > worstCaseBytes) {
+            return worstCaseBytes;
+        }
+        final long minTarget = Math.max((long) neededBytes + 4096L, (long) Math.max(0, currentBudgetBytes) + 4096L);
+        return (int) Math.min(worstCaseBytes, minTarget);
+    }
+
+    public int nativeCpuSpilloverThreadCount() {
+        return this.nativeCpuSpilloverThreadCount;
+    }
+
     public IrOpenClTerrainAccelerator(final Path cacheDir) {
-        this(new OpenClKernelCache(cacheDir), 0, 1);
+        this(new OpenClKernelCache(cacheDir), 0, 1, null, null, 0);
     }
 
     public IrOpenClTerrainAccelerator(final OpenClKernelCache kernelCache, final int deviceIndex) {
-        this(kernelCache, deviceIndex, 1);
+        this(kernelCache, deviceIndex, 1, null, null, 0);
     }
 
     public IrOpenClTerrainAccelerator(
         final OpenClKernelCache kernelCache,
         final int deviceIndex,
         final int totalDeviceCount
+    ) {
+        this(kernelCache, deviceIndex, totalDeviceCount, null, null, 0);
+    }
+
+    IrOpenClTerrainAccelerator(
+        final OpenClKernelCache kernelCache,
+        final int deviceIndex,
+        final int totalDeviceCount,
+        final @Nullable NativeCpuTerrainAccelerator sharedCpuDelegate
+    ) {
+        this(kernelCache, deviceIndex, totalDeviceCount, sharedCpuDelegate, null, 0);
+    }
+
+    IrOpenClTerrainAccelerator(
+        final OpenClKernelCache kernelCache,
+        final int deviceIndex,
+        final int totalDeviceCount,
+        final @Nullable NativeCpuTerrainAccelerator sharedCpuDelegate,
+        final @Nullable ExecutorService sharedSpilloverExecutor,
+        final int sharedSpilloverThreadCount
     ) {
         this.kernelCache = Objects.requireNonNull(kernelCache, "kernelCache");
         this.deviceIndex = deviceIndex;
@@ -503,9 +625,11 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         });
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         final int configuredApplyThreads = cfg != null && cfg.worldgen != null ? cfg.worldgen.applyPoolThreads : 0;
-        final int applyThreads = configuredApplyThreads > 0
-            ? Math.max(2, Math.min(64, configuredApplyThreads) / safeDeviceCount)
-            : Math.max(4, Runtime.getRuntime().availableProcessors() / (2 * safeDeviceCount));
+        final int applyThreads = WorldgenWorkerPacer.resolveHostApplyThreads(
+            configuredApplyThreads,
+            Runtime.getRuntime().availableProcessors(),
+            safeDeviceCount
+        );
         final AtomicInteger applyThreadIds = new AtomicInteger(1);
         this.hostApplyExecutor = Executors.newFixedThreadPool(applyThreads, runnable -> {
             final Thread t = new Thread(runnable, "goldleaf-opencl-host-apply" + gpuTag + "-" + applyThreadIds.getAndIncrement());
@@ -525,13 +649,35 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         this.orePlacementEngine = new GpuOrePlacementEngine(this.kernelCache, this.deviceIndex, this.compilerExecutor);
         this.lightEngine = new GpuLightEngine(this.deviceIndex, this.kernelCache);
         this.lightEngine.warmCompileAsync();
-        final boolean enableHybridCpu = cfg != null && cfg.worldgen != null
-            && cfg.worldgen.nativeCpuEnabled
-            && cfg.worldgen.nativeCpuAotCompile
-            && !dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge.isDisabledByProperty();
-        this.hybridCpuDelegate = enableHybridCpu
-            ? new NativeCpuTerrainAccelerator(Path.of("cache", "goldleaf-native-cpu"))
-            : null;
+        if (sharedCpuDelegate != null) {
+            this.hybridCpuDelegate = sharedCpuDelegate;
+            this.ownsHybridCpuDelegate = false;
+        } else {
+            final NativeCpuTerrainAccelerator created = createSharedNativeCpuDelegate(this.kernelCache.cacheDir());
+            this.hybridCpuDelegate = created;
+            this.ownsHybridCpuDelegate = created != null;
+        }
+        if (this.hybridCpuDelegate != null) {
+            if (sharedSpilloverExecutor != null) {
+                this.nativeCpuSpilloverExecutor = sharedSpilloverExecutor;
+                this.ownsNativeCpuSpilloverExecutor = false;
+                this.nativeCpuSpilloverThreadCount = sharedSpilloverThreadCount > 0
+                    ? sharedSpilloverThreadCount
+                    : resolveTier1SpilloverThreadCount(cfg);
+            } else {
+                final int spilloverThreads = resolveTier1SpilloverThreadCount(cfg);
+                this.nativeCpuSpilloverExecutor = createSharedTier1SpilloverExecutor(
+                    "goldleaf-tier1-spillover" + gpuTag,
+                    spilloverThreads
+                );
+                this.ownsNativeCpuSpilloverExecutor = true;
+                this.nativeCpuSpilloverThreadCount = spilloverThreads;
+            }
+        } else {
+            this.nativeCpuSpilloverExecutor = null;
+            this.ownsNativeCpuSpilloverExecutor = false;
+            this.nativeCpuSpilloverThreadCount = 0;
+        }
         final boolean unifiedIgpu = GoldLeafOpenClBridge.isInitializedAndAvailable()
             && GoldLeafOpenClBridge.deviceIsUnifiedMemory(this.deviceIndex);
         final int configuredWaveMax = cfg != null && cfg.worldgen != null
@@ -572,6 +718,10 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     ExecutorService hostApplyExecutor() {
         return this.hostApplyExecutor;
+    }
+
+    @Nullable ExecutorService nativeCpuSpilloverExecutor() {
+        return this.nativeCpuSpilloverExecutor;
     }
 
     public ExecutorService terrainContinuationExecutor() {
@@ -1392,6 +1542,10 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     @Override
     public CompletableFuture<Boolean> submitBiomeAsync(final WorldGenContext context, final BiomeTask task) {
+        return withNativeCpuBiomeFallback(context, task, submitBiomeAsyncGpuOnly(context, task));
+    }
+
+    private CompletableFuture<Boolean> submitBiomeAsyncGpuOnly(final WorldGenContext context, final BiomeTask task) {
         if (!isGpuReady() || !isEligibleForGpuBiomes(task)) {
             this.cpuFallbackChunks.increment();
             return CompletableFuture.completedFuture(Boolean.FALSE);
@@ -1536,8 +1690,12 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     @Override
     public WaveResult accelerateBiomes(final WorldGenContext context, final List<BiomeTask> tasks) {
-        if (tasks.isEmpty() || !isGpuReady()) {
-            return WaveResult.noneHandled(tasks.size());
+        if (tasks.isEmpty()) {
+            return WaveResult.noneHandled(0);
+        }
+        if (!isGpuReady()) {
+            this.cpuFallbackChunks.add(tasks.size());
+            return delegateUnhandledBiomesToNativeCpu(context, tasks, new boolean[tasks.size()]);
         }
         if (tasks.size() == 1) {
             final Boolean handled = submitBiomeAsync(context, tasks.get(0)).join();
@@ -1565,14 +1723,14 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final boolean[] flags = new boolean[tasks.size()];
         if (requests.isEmpty()) {
             this.cpuFallbackChunks.add(tasks.size());
-            return new WaveResult(flags, 0L, 0L, 0L);
+            return delegateUnhandledBiomesToNativeCpu(context, tasks, flags);
         }
         final List<@Nullable PrimedBiomePayload> payloads = dispatchBiomeWaveBatchAsync(requests);
         for (int i = 0; i < eligibleCount; i++) {
             final PrimedBiomePayload payload = i < payloads.size() ? payloads.get(i) : null;
             flags[origIndices[i]] = applyPrimedBiomePayload(tasks.get(origIndices[i]).chunk(), payload);
         }
-        return new WaveResult(flags, 0L, 0L, 0L);
+        return delegateUnhandledBiomesToNativeCpu(context, tasks, flags);
     }
 
     private boolean isEligibleForGpuBiomes(final BiomeTask task) {
@@ -1913,6 +2071,10 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     @Override
     public CompletableFuture<Boolean> submitTerrainAsync(final @Nullable WorldGenContext context, final TerrainTask task) {
+        return withNativeCpuTerrainFallback(context, task, submitTerrainAsyncGpuOnly(task));
+    }
+
+    private CompletableFuture<Boolean> submitTerrainAsyncGpuOnly(final TerrainTask task) {
         if (!isGpuReady() || !isEligibleForGpuVolume(task)) {
             this.cpuFallbackChunks.increment();
             return CompletableFuture.completedFuture(Boolean.FALSE);
@@ -2125,8 +2287,12 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
 
     @Override
     public WaveResult accelerateTerrain(final @Nullable WorldGenContext context, final List<TerrainTask> tasks) {
-        if (tasks.isEmpty() || !isGpuReady()) {
-            return WaveResult.noneHandled(tasks.size());
+        if (tasks.isEmpty()) {
+            return WaveResult.noneHandled(0);
+        }
+        if (!isGpuReady()) {
+            this.cpuFallbackChunks.add(tasks.size());
+            return delegateUnhandledTerrainToNativeCpu(context, tasks, new boolean[tasks.size()]);
         }
         if (tasks.size() == 1) {
             final Boolean handled = submitTerrainAsync(context, tasks.get(0)).join();
@@ -2137,6 +2303,322 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final boolean[] flags = new boolean[tasks.size()];
         for (int i = 0; i < tasks.size(); i++) {
             flags[i] = i < futures.size() && Boolean.TRUE.equals(futures.get(i).join());
+        }
+        return delegateUnhandledTerrainToNativeCpu(context, tasks, flags);
+    }
+
+    private CompletableFuture<Boolean> withNativeCpuBiomeFallback(
+        final WorldGenContext context,
+        final BiomeTask task,
+        final CompletableFuture<Boolean> gpuFuture
+    ) {
+        final ExecutorService spillover = this.nativeCpuSpilloverExecutor;
+        if (this.hybridCpuDelegate == null || spillover == null || this.closed.get()) {
+            return gpuFuture;
+        }
+        return attachNativeCpuFallback(
+            gpuFuture,
+            spillover,
+            this.closed,
+            () -> tryNativeCpuBiomeFallback(context, task),
+            "BIOMES",
+            task.chunk().getPos()
+        );
+    }
+
+    private CompletableFuture<Boolean> withNativeCpuTerrainFallback(
+        final @Nullable WorldGenContext context,
+        final TerrainTask task,
+        final CompletableFuture<Boolean> gpuFuture
+    ) {
+        final ExecutorService spillover = this.nativeCpuSpilloverExecutor;
+        if (this.hybridCpuDelegate == null || spillover == null || this.closed.get()) {
+            return gpuFuture;
+        }
+        return attachNativeCpuFallback(
+            gpuFuture,
+            spillover,
+            this.closed,
+            () -> tryNativeCpuTerrainFallback(context, task),
+            "TERRAIN",
+            task.chunk().getPos()
+        );
+    }
+
+    static CompletableFuture<Boolean> attachNativeCpuFallback(
+        final CompletableFuture<Boolean> gpuFuture,
+        final ExecutorService fallbackExecutor,
+        final AtomicBoolean closedFlag,
+        final java.util.function.BooleanSupplier fallbackAction,
+        final String stageLabel,
+        final ChunkPos chunkPos
+    ) {
+        if (gpuFuture.isDone()) {
+            if (!gpuFuture.isCompletedExceptionally() && Boolean.TRUE.equals(gpuFuture.getNow(null))) {
+                return gpuFuture;
+            }
+            if (gpuFuture.isCompletedExceptionally()) {
+                try {
+                    gpuFuture.getNow(null);
+                } catch (final java.util.concurrent.CompletionException ce) {
+                    final Throwable cause = ce.getCause() != null ? ce.getCause() : ce;
+                    if (cause instanceof Error) {
+                        return gpuFuture;
+                    }
+                    LOGGER.warn(
+                        "[GoldLeaf-OpenCL S-004] Completed GPU {} future failed for chunk {}; routing to Tier-1 Native CPU fallback",
+                        stageLabel,
+                        chunkPos,
+                        cause
+                    );
+                } catch (final java.util.concurrent.CancellationException ce) {
+                    LOGGER.warn(
+                        "[GoldLeaf-OpenCL S-004] Completed GPU {} future was cancelled for chunk {}; routing to Tier-1 Native CPU fallback",
+                        stageLabel,
+                        chunkPos,
+                        ce
+                    );
+                }
+            }
+            return CompletableFuture.completedFuture(fallbackAction.getAsBoolean());
+        }
+        final CompletableFuture<Boolean> out = new CompletableFuture<>();
+        gpuFuture.whenComplete((handled, err) -> {
+            if (err == null && Boolean.TRUE.equals(handled)) {
+                out.complete(Boolean.TRUE);
+                return;
+            }
+            if (err != null) {
+                final Throwable unwrapped = err instanceof java.util.concurrent.CompletionException ce && ce.getCause() != null
+                    ? ce.getCause()
+                    : err;
+                if (unwrapped instanceof Error fatalError) {
+                    out.completeExceptionally(fatalError);
+                    return;
+                }
+                if (closedFlag.get() || fallbackExecutor.isShutdown()) {
+                    out.completeExceptionally(unwrapped);
+                    return;
+                }
+                LOGGER.warn(
+                    "[GoldLeaf-OpenCL S-004] Async GPU {} failed for chunk {}; routing to Tier-1 Native CPU fallback",
+                    stageLabel,
+                    chunkPos,
+                    unwrapped
+                );
+            } else if (closedFlag.get() || fallbackExecutor.isShutdown()) {
+                out.complete(Boolean.FALSE);
+                return;
+            }
+            try {
+                fallbackExecutor.execute(() -> {
+                    if (closedFlag.get()) {
+                        out.complete(Boolean.FALSE);
+                        return;
+                    }
+                    try {
+                        out.complete(fallbackAction.getAsBoolean());
+                    } catch (final Throwable t) {
+                        if (t instanceof Error fatalError) {
+                            out.completeExceptionally(fatalError);
+                            return;
+                        }
+                        LOGGER.warn(
+                            "[GoldLeaf-OpenCL S-004] Tier-1 Native CPU {} fallback threw for chunk {}",
+                            stageLabel,
+                            chunkPos,
+                            t
+                        );
+                        out.complete(Boolean.FALSE);
+                    }
+                });
+            } catch (final RejectedExecutionException ex) {
+                if (!closedFlag.get()) {
+                    LOGGER.warn(
+                        "[GoldLeaf-OpenCL S-004] nativeCpuSpilloverExecutor rejected Tier-1 {} fallback for chunk {}",
+                        stageLabel,
+                        chunkPos,
+                        ex
+                    );
+                }
+                out.complete(Boolean.FALSE);
+            }
+        });
+        return out;
+    }
+
+    static <T> List<CompletableFuture<Boolean>> dispatchHybridCpuTerrainWaveAsync(
+        final List<T> hybridTasks,
+        final java.util.function.Predicate<T> taskRunner,
+        final Function<T, ChunkPos> chunkPosExtractor,
+        final ExecutorService workerExecutor,
+        final AtomicBoolean closedFlag,
+        final LongAdder hybridChunkCounter,
+        final String logPrefix
+    ) {
+        final int n = hybridTasks.size();
+        final List<CompletableFuture<Boolean>> futures = new ArrayList<>(n);
+        if (closedFlag.get() || workerExecutor.isShutdown()) {
+            for (int i = 0; i < n; i++) {
+                futures.add(CompletableFuture.completedFuture(Boolean.FALSE));
+            }
+            return futures;
+        }
+        for (int i = 0; i < n; i++) {
+            final T task = hybridTasks.get(i);
+            final CompletableFuture<Boolean> fut = new CompletableFuture<>();
+            futures.add(fut);
+            try {
+                workerExecutor.execute(() -> {
+                    if (closedFlag.get()) {
+                        fut.complete(Boolean.FALSE);
+                        return;
+                    }
+                    try {
+                        final boolean handled = taskRunner.test(task);
+                        if (handled) {
+                            hybridChunkCounter.increment();
+                        }
+                        fut.complete(handled);
+                    } catch (final Throwable t) {
+                        if (t instanceof Error fatalError) {
+                            fut.completeExceptionally(fatalError);
+                            return;
+                        }
+                        LOGGER.warn(
+                            "[{} S-004] Async Tier-1 Native CPU hybrid TERRAIN task failed for chunk {}",
+                            logPrefix,
+                            chunkPosExtractor.apply(task),
+                            t
+                        );
+                        fut.complete(Boolean.FALSE);
+                    }
+                });
+            } catch (final RejectedExecutionException ex) {
+                if (!closedFlag.get()) {
+                    LOGGER.warn(
+                        "[{} S-004] nativeCpuSpilloverExecutor rejected Tier-1 Native CPU hybrid TERRAIN task for chunk {}",
+                        logPrefix,
+                        chunkPosExtractor.apply(task),
+                        ex
+                    );
+                }
+                fut.complete(Boolean.FALSE);
+            }
+        }
+        return futures;
+    }
+
+    private boolean tryNativeCpuBiomeFallback(final WorldGenContext context, final BiomeTask task) {
+        final NativeCpuTerrainAccelerator cpuDelegate = this.hybridCpuDelegate;
+        if (cpuDelegate == null || this.closed.get()) {
+            return false;
+        }
+        try {
+            final boolean handled = cpuDelegate.accelerateBiomes(context, List.of(task)).isHandled(0);
+            if (handled) {
+                this.nativeCpuFallbackChunks.increment();
+            }
+            return handled;
+        } catch (final RuntimeException ex) {
+            LOGGER.warn(
+                "[GoldLeaf-OpenCL S-004] Tier-1 Native CPU BIOMES fallback failed for chunk {}; falling back to vanilla Java",
+                task.chunk().getPos(),
+                ex
+            );
+            return false;
+        }
+    }
+
+    private boolean tryNativeCpuTerrainFallback(final @Nullable WorldGenContext context, final TerrainTask task) {
+        final NativeCpuTerrainAccelerator cpuDelegate = this.hybridCpuDelegate;
+        if (cpuDelegate == null || this.closed.get()) {
+            return false;
+        }
+        try {
+            final boolean handled = cpuDelegate.accelerateTerrain(context, List.of(task)).isHandled(0);
+            if (handled) {
+                this.nativeCpuFallbackChunks.increment();
+                this.hybridCpuTerrainChunks.increment();
+            }
+            return handled;
+        } catch (final RuntimeException ex) {
+            LOGGER.warn(
+                "[GoldLeaf-OpenCL S-004] Tier-1 Native CPU TERRAIN fallback failed for chunk {}; falling back to vanilla Java",
+                task.chunk().getPos(),
+                ex
+            );
+            return false;
+        }
+    }
+
+    private WaveResult delegateUnhandledBiomesToNativeCpu(
+        final WorldGenContext context,
+        final List<BiomeTask> tasks,
+        final boolean[] flags
+    ) {
+        final NativeCpuTerrainAccelerator cpuDelegate = this.hybridCpuDelegate;
+        if (cpuDelegate == null || this.closed.get()) {
+            return new WaveResult(flags, 0L, 0L, 0L);
+        }
+        final List<BiomeTask> unhandled = new ArrayList<>();
+        final int[] unhandledIdx = new int[tasks.size()];
+        int count = 0;
+        for (int i = 0; i < tasks.size(); i++) {
+            if (!flags[i]) {
+                unhandled.add(tasks.get(i));
+                unhandledIdx[count++] = i;
+            }
+        }
+        if (count == 0) {
+            return new WaveResult(flags, 0L, 0L, 0L);
+        }
+        try {
+            final WaveResult cpuRes = cpuDelegate.accelerateBiomes(context, unhandled);
+            for (int j = 0; j < count; j++) {
+                if (cpuRes.isHandled(j)) {
+                    flags[unhandledIdx[j]] = true;
+                    this.nativeCpuFallbackChunks.increment();
+                }
+            }
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-OpenCL S-004] Tier-1 Native CPU BIOMES batch fallback failed for {} chunks", count, ex);
+        }
+        return new WaveResult(flags, 0L, 0L, 0L);
+    }
+
+    private WaveResult delegateUnhandledTerrainToNativeCpu(
+        final @Nullable WorldGenContext context,
+        final List<TerrainTask> tasks,
+        final boolean[] flags
+    ) {
+        final NativeCpuTerrainAccelerator cpuDelegate = this.hybridCpuDelegate;
+        if (cpuDelegate == null || this.closed.get()) {
+            return new WaveResult(flags, 0L, 0L, 0L);
+        }
+        final List<TerrainTask> unhandled = new ArrayList<>();
+        final int[] unhandledIdx = new int[tasks.size()];
+        int count = 0;
+        for (int i = 0; i < tasks.size(); i++) {
+            if (!flags[i]) {
+                unhandled.add(tasks.get(i));
+                unhandledIdx[count++] = i;
+            }
+        }
+        if (count == 0) {
+            return new WaveResult(flags, 0L, 0L, 0L);
+        }
+        try {
+            final WaveResult cpuRes = cpuDelegate.accelerateTerrain(context, unhandled);
+            for (int j = 0; j < count; j++) {
+                if (cpuRes.isHandled(j)) {
+                    flags[unhandledIdx[j]] = true;
+                    this.nativeCpuFallbackChunks.increment();
+                    this.hybridCpuTerrainChunks.increment();
+                }
+            }
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-OpenCL S-004] Tier-1 Native CPU TERRAIN batch fallback failed for {} chunks", count, ex);
         }
         return new WaveResult(flags, 0L, 0L, 0L);
     }
@@ -2172,9 +2654,11 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             this.cpuFallbackChunks.add(n);
             return results;
         }
-        // Hybrid Native-CPU + GPU dispatch (goldleaf-ADR-029 §2): route sparse exploration waves
-        // (< gpu-min-wave-size) or saturated spillover inline to Tier 1 Native CPU with clean GPU fallback.
-        if (this.hybridCpuDelegate != null) {
+        // Hybrid Native-CPU + GPU dispatch (goldleaf-ADR-029 §2, goldleaf-ADR-053): offload sparse
+        // waves (< gpu-min-wave-size) or spillover asynchronously onto nativeCpuSpilloverExecutor so
+        // waveDispatchExecutor, hostApplyExecutor, and WorldgenWaveCoalescer#inFlightWaves stay unblocked.
+        final ExecutorService spillover = this.nativeCpuSpilloverExecutor;
+        if (this.hybridCpuDelegate != null && spillover != null) {
             final HybridWorldgenDispatcher.DispatchDecision decision = HybridWorldgenDispatcher.decide(
                 HybridWorldgenDispatcher.Policy.fromConfig(),
                 n,
@@ -2188,22 +2672,16 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 for (int i = 0; i < n; i++) {
                     hybridTasks.add(preparedBatch.get(i).task());
                 }
-                final WaveResult cpuRes = this.hybridCpuDelegate.accelerateTerrain(null, hybridTasks);
-                boolean allHandled = true;
-                for (int i = 0; i < n; i++) {
-                    if (!cpuRes.handled()[i]) {
-                        allHandled = false;
-                        break;
-                    }
-                }
-                if (allHandled) {
-                    this.hybridCpuTerrainChunks.add(n);
-                    final List<CompletableFuture<Boolean>> done = new ArrayList<>(n);
-                    for (int i = 0; i < n; i++) {
-                        done.add(CompletableFuture.completedFuture(Boolean.TRUE));
-                    }
-                    return done;
-                }
+                final NativeCpuTerrainAccelerator cpuDelegate = this.hybridCpuDelegate;
+                return dispatchHybridCpuTerrainWaveAsync(
+                    hybridTasks,
+                    task -> cpuDelegate.accelerateTerrain(null, List.of(task)).isHandled(0),
+                    task -> task.chunk().getPos(),
+                    spillover,
+                    this.closed,
+                    this.hybridCpuTerrainChunks,
+                    "GoldLeaf-OpenCL"
+                );
             }
         }
         final TerrainTask first = preparedBatch.get(0).task();
@@ -2796,12 +3274,22 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
         final long dmaBytes = activeArena.totalDmaBytesTransferred();
         final long rawBytes = activeArena.totalUncompactedSlotBytes();
         final double dmaRatio = dmaBytes > 0L ? ((double) rawBytes / (double) dmaBytes) : 0.0;
+        final long gpuHeadroomBytes = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.effectiveGpuWriterHeadroomBytes();
+        final long reservedOffHeapBytes = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.totalReservedOffHeapBytes();
+        final long globalOffHeapCapBytes = dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator.effectiveGlobalOffHeapBudgetBytes();
+        final String offHeapCapStr = globalOffHeapCapBytes == Long.MAX_VALUE
+            ? "unbounded"
+            : String.format(Locale.ROOT, "%.1f", globalOffHeapCapBytes / (1024.0 * 1024.0));
         LOGGER.info(
-            "[GoldLeaf-OpenCL] Telemetry ({}): waves={}, gpuChunks={}, cpuFallback={}, surfSpecialFallback={}, gpuCarved={}, carverOverflow={}, avgChunksPerWave={}, gpuKernel={}ms, readback={}ms, hostApply={}ms, zeroCopyDma=[dmaMiB={}, rawMiB={}, ratio={}x, activatedSec={}, slabsAlloc={}, slabsRecycled={}, livePinnedMiB={}], biomePrime=[sub={}, hitReady={}, hitInFlight={}, evict={}], fusedPrime=[sub={}, hitReady={}, hitInFlight={}, evict={}], oreBatches={}, oreVeins={}, oreVoxels={}, oreKern={}ms, oreRead={}ms, oreOverflow={}, oreProf=[{}], light=[{}, vramLightAttached={}], vramStages=[{}]",
+            "[GoldLeaf-OpenCL] Telemetry ({}): waves={}, gpuChunks={}, cpuFallback={}, nativeCpuFallback={}, hybridCpu={}, offHeapSpills={}, spilloverThreads={}, surfSpecialFallback={}, gpuCarved={}, carverOverflow={}, avgChunksPerWave={}, gpuKernel={}ms, readback={}ms, hostApply={}ms, zeroCopyDma=[dmaMiB={}, rawMiB={}, ratio={}x, activatedSec={}, slabsAlloc={}, slabsRecycled={}, retSlabs={}, livePinnedMiB={}, tailRetries={}, gpuHeadroomMiB={}, offHeapResMiB={}/{}], biomePrime=[sub={}, hitReady={}, hitInFlight={}, evict={}], fusedPrime=[sub={}, hitReady={}, hitInFlight={}, evict={}], oreBatches={}, oreVeins={}, oreVoxels={}, oreKern={}ms, oreRead={}ms, oreOverflow={}, oreProf=[{}], light=[{}, vramLightAttached={}], vramStages=[{}]",
             phase,
             waves,
             accel,
             fallback,
+            this.nativeCpuFallbackChunks.sum(),
+            this.hybridCpuTerrainChunks.sum(),
+            this.gpuWaveOffHeapSpills.sum(),
+            this.nativeCpuSpilloverThreadCount,
             this.surfaceSpecialFallbackChunks.sum(),
             this.gpuCarvedChunks.sum(),
             this.carverOverflowFallbackChunks.sum(),
@@ -2815,7 +3303,12 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             activeArena.totalZeroCopySectionsActivated(),
             activeArena.totalSlabsAllocated(),
             activeArena.totalSlabsRecycled(),
+            activeArena.retiredLiveSlabCount(),
             String.format(Locale.ROOT, "%.2f", activeArena.livePinnedBytes() / (1024.0 * 1024.0)),
+            this.gpuCompactStreamRetries.sum(),
+            String.format(Locale.ROOT, "%.1f", gpuHeadroomBytes / (1024.0 * 1024.0)),
+            String.format(Locale.ROOT, "%.1f", reservedOffHeapBytes / (1024.0 * 1024.0)),
+            offHeapCapStr,
             this.biomePrimedSubmitted.sum(),
             this.biomePrimedHitsReady.sum(),
             this.biomePrimedHitsInFlight.sum(),
@@ -2871,20 +3364,32 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             this.waveDispatchExecutor.shutdownNow();
             this.biomeDispatchExecutor.shutdownNow();
             this.hostApplyExecutor.shutdownNow();
+            if (this.ownsNativeCpuSpilloverExecutor && this.nativeCpuSpilloverExecutor != null) {
+                this.nativeCpuSpilloverExecutor.shutdownNow();
+            }
             this.terrainContinuationExecutor.shutdownNow();
             this.compilerExecutor.shutdownNow();
-            try {
-                this.compilerExecutor.awaitTermination(250, TimeUnit.MILLISECONDS);
-            } catch (final InterruptedException ie) {
-                Thread.currentThread().interrupt();
+            awaitExecutorTermination(this.waveDispatchExecutor, 250L);
+            awaitExecutorTermination(this.hostApplyExecutor, 250L);
+            if (this.ownsNativeCpuSpilloverExecutor && this.nativeCpuSpilloverExecutor != null) {
+                awaitExecutorTermination(this.nativeCpuSpilloverExecutor, 250L);
             }
-            if (this.hybridCpuDelegate != null) {
+            awaitExecutorTermination(this.compilerExecutor, 250L);
+            if (this.ownsHybridCpuDelegate && this.hybridCpuDelegate != null) {
                 this.hybridCpuDelegate.close();
             }
             this.lightEngine.close();
             this.orePlacementEngine.close();
             this.writebackBufferPool.close();
             this.kernelCache.close();
+        }
+    }
+
+    private static void awaitExecutorTermination(final ExecutorService executor, final long timeoutMs) {
+        try {
+            executor.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (final InterruptedException ie) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -3577,71 +4082,89 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
             final int worstCaseBytes = waveSize * sectionCount * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
             final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena activeArena =
                 dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
-            final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
-                activeArena.tryCheckoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
-            if (activeSlab == null) {
-                this.gpuWaveOffHeapSpills.increment();
-                waveBuffer.clearActiveSlab();
-                if (this.vanillaSurfaceBufferPool.size() < 32) {
-                    this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
-                }
-                for (final int origIdx : eligibleIndices) {
-                    final FusedPrimeRequest req = batch.get(origIdx);
-                    req.biomeFuture().complete(null);
-                    req.terrainFuture().complete(null);
-                }
-                return results;
-            }
             final long[] timings = new long[2];
-            try {
+            final int[] outStreamBytes1 = new int[1];
+            int requiredSlabBytes = estimateCompactWaveCheckoutBytes(waveSize, sectionCount, worstCaseBytes);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
+                    activeArena.tryCheckoutWriterSlab(compiled.vramStageProgram().deviceIndex(), requiredSlabBytes);
+                if (activeSlab == null) {
+                    this.gpuWaveOffHeapSpills.increment();
+                    waveBuffer.clearActiveSlab();
+                    if (this.vanillaSurfaceBufferPool.size() < 32) {
+                        this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
+                    }
+                    for (final int origIdx : eligibleIndices) {
+                        final FusedPrimeRequest req = batch.get(origIdx);
+                        req.biomeFuture().complete(null);
+                        req.terrainFuture().complete(null);
+                    }
+                    return results;
+                }
                 final int waveSlabOffset = activeSlab.bumpCursor();
                 final int waveSlabBudget = activeSlab.remaining();
-                final int[] outStreamBytes1 = new int[1];
-                final int err = compiled.vramStageProgram().executeCompactToActiveSlab(
-                    originsXyz4,
-                    null,
-                    prelimCorners4,
-                    beardMeta2,
-                    beardItems8,
-                    beardCursor,
-                    carverMeta,
-                    null,
-                    0,
-                    wordsPerCol,
-                    firstMinY + 1,
-                    firstMinY + firstSizeY - 1 - 7,
-                    waveSize,
-                    sectionCount,
-                    seaLevel,
-                    deepFluidY,
-                    firstMinY,
-                    biomeZoomSeed,
-                    activeSlab.buffer(),
-                    waveSlabOffset,
-                    waveSlabBudget,
-                    waveBuffer.streamIndexDirectBuffer(),
-                    outStreamBytes1,
-                    waveBuffer.metaDirectBuffer(),
-                    waveBuffer.heightmapsDirectBuffer(),
-                    outChunkFlags,
-                    outCarverEvents,
-                    outCarverCounts,
-                    useVramLight ? waveBuffer.vramSkyDirectBuffer() : null,
-                    useVramLight ? waveBuffer.vramBlkDirectBuffer() : null,
-                    useVramLight ? waveBuffer.vramLightFlagsDirectBuffer() : null,
-                    outVramLightMeta2,
-                    outCoreBiomes,
-                    timings
-                );
-                if (err != 0) {
-                    throw new IllegalStateException("OpenCL executeVramPipeline(fusedPrime) failed (err=" + err + ")");
+                boolean retryWithLargerSlab = false;
+                int neededBytes = 0;
+                try {
+                    outStreamBytes1[0] = 0;
+                    final int err = compiled.vramStageProgram().executeCompactToActiveSlab(
+                        originsXyz4,
+                        null,
+                        prelimCorners4,
+                        beardMeta2,
+                        beardItems8,
+                        beardCursor,
+                        carverMeta,
+                        null,
+                        0,
+                        wordsPerCol,
+                        firstMinY + 1,
+                        firstMinY + firstSizeY - 1 - 7,
+                        waveSize,
+                        sectionCount,
+                        seaLevel,
+                        deepFluidY,
+                        firstMinY,
+                        biomeZoomSeed,
+                        activeSlab.buffer(),
+                        waveSlabOffset,
+                        waveSlabBudget,
+                        waveBuffer.streamIndexDirectBuffer(),
+                        outStreamBytes1,
+                        waveBuffer.metaDirectBuffer(),
+                        waveBuffer.heightmapsDirectBuffer(),
+                        outChunkFlags,
+                        outCarverEvents,
+                        outCarverCounts,
+                        useVramLight ? waveBuffer.vramSkyDirectBuffer() : null,
+                        useVramLight ? waveBuffer.vramBlkDirectBuffer() : null,
+                        useVramLight ? waveBuffer.vramLightFlagsDirectBuffer() : null,
+                        outVramLightMeta2,
+                        outCoreBiomes,
+                        timings
+                    );
+                    if (attempt == 0 && waveSlabBudget < worstCaseBytes
+                        && (err == GoldLeafOpenClBridge.ERR_COMPACT_STREAM_TOO_SMALL || err == -3)) {
+                        neededBytes = err == GoldLeafOpenClBridge.ERR_COMPACT_STREAM_TOO_SMALL
+                            ? outStreamBytes1[0]
+                            : worstCaseBytes;
+                        retryWithLargerSlab = true;
+                        this.gpuCompactStreamRetries.increment();
+                    } else if (err != 0) {
+                        throw new IllegalStateException("OpenCL executeVramPipeline(fusedPrime) failed (err=" + err + ")");
+                    } else {
+                        final int actualStreamBytes = outStreamBytes1[0];
+                        activeSlab.commitBytes(actualStreamBytes);
+                        activeArena.recordWaveDmaTelemetry(actualStreamBytes, worstCaseBytes);
+                        waveBuffer.bindActiveSlab(activeSlab, waveSlabOffset, actualStreamBytes);
+                        break;
+                    }
+                } finally {
+                    activeArena.returnWriterSlab(activeSlab);
                 }
-                final int actualStreamBytes = outStreamBytes1[0];
-                activeSlab.commitBytes(actualStreamBytes);
-                activeArena.recordWaveDmaTelemetry(actualStreamBytes, worstCaseBytes);
-                waveBuffer.bindActiveSlab(activeSlab, waveSlabOffset, actualStreamBytes);
-            } finally {
-                activeArena.returnWriterSlab(activeSlab);
+                if (retryWithLargerSlab) {
+                    requiredSlabBytes = computeCompactOverflowRetryBytes(neededBytes, waveSlabBudget, worstCaseBytes);
+                }
             }
             waveBuffer.setGpuHeightmapsValid(true);
             waveBuffer.setVramLightValid(useVramLight);
@@ -3932,64 +4455,82 @@ public final class IrOpenClTerrainAccelerator implements TerrainGenerationAccele
                 final int worstCaseBytes = waveSize * sectionCount * CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION;
                 final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena activeArena =
                     dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global();
-                final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
-                    activeArena.tryCheckoutWriterSlab(compiled.vramStageProgram().deviceIndex(), worstCaseBytes);
-                if (activeSlab == null) {
-                    this.gpuWaveOffHeapSpills.increment();
-                    waveBuffer.clearActiveSlab();
-                    this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
-                    this.cpuFallbackChunks.add(n);
-                    return results;
-                }
                 final long[] timings = new long[2];
                 final int[] outStreamBytes1 = new int[1];
-                try {
+                int requiredSlabBytes = estimateCompactWaveCheckoutBytes(waveSize, sectionCount, worstCaseBytes);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    final dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.ActiveSlab activeSlab =
+                        activeArena.tryCheckoutWriterSlab(compiled.vramStageProgram().deviceIndex(), requiredSlabBytes);
+                    if (activeSlab == null) {
+                        this.gpuWaveOffHeapSpills.increment();
+                        waveBuffer.clearActiveSlab();
+                        this.vanillaSurfaceBufferPool.offerFirst(waveBuffer);
+                        this.cpuFallbackChunks.add(n);
+                        return results;
+                    }
                     final int waveSlabOffset = activeSlab.bumpCursor();
                     final int waveSlabBudget = activeSlab.remaining();
-                    final int err = compiled.vramStageProgram().executeCompactToActiveSlab(
-                        originsXyz4,
-                        useStage0BiomeHalo ? null : biomesHalo,
-                        prelimCorners4,
-                        beardMeta2,
-                        beardItems8,
-                        beardCursor,
-                        carverMeta,
-                        carverMasksFlat,
-                        carvedChunkCount,
-                        wordsPerCol,
-                        firstMinY + 1,
-                        firstMinY + firstSizeY - 1 - 7,
-                        waveSize,
-                        sectionCount,
-                        seaLevel,
-                        deepFluidY,
-                        firstMinY,
-                        biomeZoomSeed,
-                        activeSlab.buffer(),
-                        waveSlabOffset,
-                        waveSlabBudget,
-                        waveBuffer.streamIndexDirectBuffer(),
-                        outStreamBytes1,
-                        waveBuffer.metaDirectBuffer(),
-                        waveBuffer.heightmapsDirectBuffer(),
-                        outChunkFlags,
-                        outCarverEvents,
-                        outCarverCounts,
-                        useVramLight ? waveBuffer.vramSkyDirectBuffer() : null,
-                        useVramLight ? waveBuffer.vramBlkDirectBuffer() : null,
-                        useVramLight ? waveBuffer.vramLightFlagsDirectBuffer() : null,
-                        outVramLightMeta2,
-                        timings
-                    );
-                    if (err != 0) {
-                        throw new IllegalStateException("OpenCL executeVramPipeline(compact) failed (err=" + err + ")");
+                    boolean retryWithLargerSlab = false;
+                    int neededBytes = 0;
+                    try {
+                        outStreamBytes1[0] = 0;
+                        final int err = compiled.vramStageProgram().executeCompactToActiveSlab(
+                            originsXyz4,
+                            useStage0BiomeHalo ? null : biomesHalo,
+                            prelimCorners4,
+                            beardMeta2,
+                            beardItems8,
+                            beardCursor,
+                            carverMeta,
+                            carverMasksFlat,
+                            carvedChunkCount,
+                            wordsPerCol,
+                            firstMinY + 1,
+                            firstMinY + firstSizeY - 1 - 7,
+                            waveSize,
+                            sectionCount,
+                            seaLevel,
+                            deepFluidY,
+                            firstMinY,
+                            biomeZoomSeed,
+                            activeSlab.buffer(),
+                            waveSlabOffset,
+                            waveSlabBudget,
+                            waveBuffer.streamIndexDirectBuffer(),
+                            outStreamBytes1,
+                            waveBuffer.metaDirectBuffer(),
+                            waveBuffer.heightmapsDirectBuffer(),
+                            outChunkFlags,
+                            outCarverEvents,
+                            outCarverCounts,
+                            useVramLight ? waveBuffer.vramSkyDirectBuffer() : null,
+                            useVramLight ? waveBuffer.vramBlkDirectBuffer() : null,
+                            useVramLight ? waveBuffer.vramLightFlagsDirectBuffer() : null,
+                            outVramLightMeta2,
+                            timings
+                        );
+                        if (attempt == 0 && waveSlabBudget < worstCaseBytes
+                            && (err == GoldLeafOpenClBridge.ERR_COMPACT_STREAM_TOO_SMALL || err == -3)) {
+                            neededBytes = err == GoldLeafOpenClBridge.ERR_COMPACT_STREAM_TOO_SMALL
+                                ? outStreamBytes1[0]
+                                : worstCaseBytes;
+                            retryWithLargerSlab = true;
+                            this.gpuCompactStreamRetries.increment();
+                        } else if (err != 0) {
+                            throw new IllegalStateException("OpenCL executeVramPipeline(compact) failed (err=" + err + ")");
+                        } else {
+                            final int actualStreamBytes = outStreamBytes1[0];
+                            activeSlab.commitBytes(actualStreamBytes);
+                            activeArena.recordWaveDmaTelemetry(actualStreamBytes, worstCaseBytes);
+                            waveBuffer.bindActiveSlab(activeSlab, waveSlabOffset, actualStreamBytes);
+                            break;
+                        }
+                    } finally {
+                        activeArena.returnWriterSlab(activeSlab);
                     }
-                    final int actualStreamBytes = outStreamBytes1[0];
-                    activeSlab.commitBytes(actualStreamBytes);
-                    activeArena.recordWaveDmaTelemetry(actualStreamBytes, worstCaseBytes);
-                    waveBuffer.bindActiveSlab(activeSlab, waveSlabOffset, actualStreamBytes);
-                } finally {
-                    activeArena.returnWriterSlab(activeSlab);
+                    if (retryWithLargerSlab) {
+                        requiredSlabBytes = computeCompactOverflowRetryBytes(neededBytes, waveSlabBudget, worstCaseBytes);
+                    }
                 }
                 waveBuffer.setGpuHeightmapsValid(true);
                 waveBuffer.setVramLightValid(useVramLight);

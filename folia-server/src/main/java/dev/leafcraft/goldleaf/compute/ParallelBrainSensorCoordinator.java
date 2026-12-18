@@ -267,114 +267,228 @@ public final class ParallelBrainSensorCoordinator {
 
         try {
             // Serial TickThread snapshot (F-001): capture loaded LivingEntities + collect due sensors
-            for (final Entity entity : worldData.getLoadedEntities()) {
-                if (!(entity instanceof LivingEntity living) || !living.isAlive() || living.isRemoved()) {
-                    continue;
-                }
-                final int idx = ts.livingCount++;
-                ts.ensureLivingCapacity(ts.livingCount);
-                ts.livingRefs[idx] = living;
-                final double x = living.getX();
-                final double y = living.getY();
-                final double z = living.getZ();
-                ts.lx[idx] = x;
-                ts.ly[idx] = y;
-                ts.lz[idx] = z;
-                final AABB box = living.getBoundingBox();
-                ts.bMinX[idx] = box.minX;
-                ts.bMinY[idx] = box.minY;
-                ts.bMinZ[idx] = box.minZ;
-                ts.bMaxX[idx] = box.maxX;
-                ts.bMaxY[idx] = box.maxY;
-                ts.bMaxZ[idx] = box.maxZ;
-                final double hw = Math.max(
-                    Math.max(box.maxX - x, x - box.minX),
-                    Math.max(box.maxZ - z, z - box.minZ)
-                );
-                if (hw > ts.maxHalfWidth) {
-                    ts.maxHalfWidth = hw;
-                }
-
-                // Never force-materialize lazy empty Brains on non-Brain mobs (ADR-037)
-                final Brain<?> brain = living.goldleaf$getBrainIfInitialized();
-                if (brain == null) {
-                    continue;
-                }
-                final Collection<? extends Sensor<?>> sensors = brain.goldleaf$getSensors();
-                if (sensors.isEmpty()) {
-                    continue;
-                }
-                boolean mobHasDueSensor = false;
-                for (final Sensor<?> sensor : sensors) {
-                    if (!sensor.goldleaf$isDueThisTick()) {
+            final int loadedLivingCount = worldData.goldleaf$getLoadedLivingEntityCount();
+            final LivingEntity[] loadedLivingRaw = loadedLivingCount > 0 ? worldData.goldleaf$getLoadedLivingEntitiesRaw() : null;
+            if (loadedLivingRaw != null) {
+                for (int li = 0; li < loadedLivingCount; li++) {
+                    final LivingEntity living = loadedLivingRaw[li];
+                    if (living == null || !living.isAlive() || living.isRemoved()) {
                         continue;
                     }
-                    final Class<?> sCls = sensor.getClass();
-                    if (sCls == NearestLivingEntitySensor.class) {
-                        final int t = ts.taskCount++;
-                        ts.ensureTaskCapacity(ts.taskCount);
-                        ts.taskKind[t] = TASK_NEAREST_LIVING;
-                        ts.taskSensors[t] = sensor;
-                        ts.taskLivingIdx[t] = idx;
-                        ts.taskFollowRange[t] = living.getAttributeValue(Attributes.FOLLOW_RANGE);
-                        ts.taskOutputs[t] = null;
-                        needLivingGrid = true;
-                        mobHasDueSensor = true;
-                    } else if (sCls == PlayerSensor.class) {
-                        final int t = ts.taskCount++;
-                        ts.ensureTaskCapacity(ts.taskCount);
-                        ts.taskKind[t] = TASK_PLAYER;
-                        ts.taskSensors[t] = sensor;
-                        ts.taskLivingIdx[t] = idx;
-                        ts.taskFollowRange[t] = living.getAttributeValue(Attributes.FOLLOW_RANGE);
-                        ts.taskOutputs[t] = null;
-                        needPlayers = true;
-                        mobHasDueSensor = true;
-                    } else if (sCls == SecondaryPoiSensor.class && living instanceof Villager villager) {
-                        final Set<Block> secondaryPoi = villager.getVillagerData().profession().value().secondaryPoi();
-                        if (secondaryPoi.isEmpty()) {
+                    final int idx = ts.livingCount++;
+                    ts.ensureLivingCapacity(ts.livingCount);
+                    ts.livingRefs[idx] = living;
+                    final double x = living.getX();
+                    final double y = living.getY();
+                    final double z = living.getZ();
+                    ts.lx[idx] = x;
+                    ts.ly[idx] = y;
+                    ts.lz[idx] = z;
+                    final AABB box = living.getBoundingBox();
+                    ts.bMinX[idx] = box.minX;
+                    ts.bMinY[idx] = box.minY;
+                    ts.bMinZ[idx] = box.minZ;
+                    ts.bMaxX[idx] = box.maxX;
+                    ts.bMaxY[idx] = box.maxY;
+                    ts.bMaxZ[idx] = box.maxZ;
+                    final double hw = Math.max(
+                        Math.max(box.maxX - x, x - box.minX),
+                        Math.max(box.maxZ - z, z - box.minZ)
+                    );
+                    if (hw > ts.maxHalfWidth) {
+                        ts.maxHalfWidth = hw;
+                    }
+
+                    // Never force-materialize lazy empty Brains on non-Brain mobs (ADR-037)
+                    final Brain<?> brain = living.goldleaf$getBrainIfInitialized();
+                    if (brain == null) {
+                        continue;
+                    }
+                    final Collection<? extends Sensor<?>> sensors = brain.goldleaf$getSensors();
+                    if (sensors.isEmpty()) {
+                        continue;
+                    }
+                    boolean mobHasDueSensor = false;
+                    for (final Sensor<?> sensor : sensors) {
+                        if (!sensor.goldleaf$isDueThisTick()) {
                             continue;
                         }
-                        final BlockPos center = villager.blockPosition();
-                        final int baseCx = center.getX() >> 4;
-                        final int baseCz = center.getZ() >> 4;
-                        final LevelChunk[] chunks = new LevelChunk[9];
-                        boolean allLoadedOwned = true;
-                        for (int dz = -1; dz <= 1 && allLoadedOwned; dz++) {
-                            for (int dx = -1; dx <= 1; dx++) {
-                                final int cx = baseCx + dx;
-                                final int cz = baseCz + dz;
-                                if (!TickThread.isTickThreadFor(level, cx, cz)) {
-                                    allLoadedOwned = false;
-                                    break;
-                                }
-                                final ChunkAccess ca = level.getChunkIfLoadedImmediately(cx, cz);
-                                if (!(ca instanceof LevelChunk lc)) {
-                                    allLoadedOwned = false;
-                                    break;
-                                }
-                                chunks[(dz + 1) * 3 + (dx + 1)] = lc;
+                        final Class<?> sCls = sensor.getClass();
+                        if (sCls == NearestLivingEntitySensor.class) {
+                            final int t = ts.taskCount++;
+                            ts.ensureTaskCapacity(ts.taskCount);
+                            ts.taskKind[t] = TASK_NEAREST_LIVING;
+                            ts.taskSensors[t] = sensor;
+                            ts.taskLivingIdx[t] = idx;
+                            ts.taskFollowRange[t] = living.getAttributeValue(Attributes.FOLLOW_RANGE);
+                            ts.taskOutputs[t] = null;
+                            needLivingGrid = true;
+                            mobHasDueSensor = true;
+                        } else if (sCls == PlayerSensor.class) {
+                            final int t = ts.taskCount++;
+                            ts.ensureTaskCapacity(ts.taskCount);
+                            ts.taskKind[t] = TASK_PLAYER;
+                            ts.taskSensors[t] = sensor;
+                            ts.taskLivingIdx[t] = idx;
+                            ts.taskFollowRange[t] = living.getAttributeValue(Attributes.FOLLOW_RANGE);
+                            ts.taskOutputs[t] = null;
+                            needPlayers = true;
+                            mobHasDueSensor = true;
+                        } else if (sCls == SecondaryPoiSensor.class && living instanceof Villager villager) {
+                            final Set<Block> secondaryPoi = villager.getVillagerData().profession().value().secondaryPoi();
+                            if (secondaryPoi.isEmpty()) {
+                                continue;
                             }
+                            final BlockPos center = villager.blockPosition();
+                            final int baseCx = center.getX() >> 4;
+                            final int baseCz = center.getZ() >> 4;
+                            final LevelChunk[] chunks = new LevelChunk[9];
+                            boolean allLoadedOwned = true;
+                            for (int dz = -1; dz <= 1 && allLoadedOwned; dz++) {
+                                for (int dx = -1; dx <= 1; dx++) {
+                                    final int cx = baseCx + dx;
+                                    final int cz = baseCz + dz;
+                                    if (!TickThread.isTickThreadFor(level, cx, cz)) {
+                                        allLoadedOwned = false;
+                                        break;
+                                    }
+                                    final ChunkAccess ca = level.getChunkIfLoadedImmediately(cx, cz);
+                                    if (!(ca instanceof LevelChunk lc)) {
+                                        allLoadedOwned = false;
+                                        break;
+                                    }
+                                    chunks[(dz + 1) * 3 + (dx + 1)] = lc;
+                                }
+                            }
+                            if (!allLoadedOwned) {
+                                continue;
+                            }
+                            final int t = ts.taskCount++;
+                            ts.ensureTaskCapacity(ts.taskCount);
+                            ts.taskKind[t] = TASK_SECONDARY_POI;
+                            ts.taskSensors[t] = sensor;
+                            ts.taskLivingIdx[t] = idx;
+                            ts.taskCenterX[t] = center.getX();
+                            ts.taskCenterY[t] = center.getY();
+                            ts.taskCenterZ[t] = center.getZ();
+                            ts.taskSecondaryBlocks[t] = secondaryPoi;
+                            ts.taskNeighborChunks[t] = chunks;
+                            ts.taskOutputs[t] = null;
+                            mobHasDueSensor = true;
                         }
-                        if (!allLoadedOwned) {
-                            continue;
-                        }
-                        final int t = ts.taskCount++;
-                        ts.ensureTaskCapacity(ts.taskCount);
-                        ts.taskKind[t] = TASK_SECONDARY_POI;
-                        ts.taskSensors[t] = sensor;
-                        ts.taskLivingIdx[t] = idx;
-                        ts.taskCenterX[t] = center.getX();
-                        ts.taskCenterY[t] = center.getY();
-                        ts.taskCenterZ[t] = center.getZ();
-                        ts.taskSecondaryBlocks[t] = secondaryPoi;
-                        ts.taskNeighborChunks[t] = chunks;
-                        ts.taskOutputs[t] = null;
-                        mobHasDueSensor = true;
+                    }
+                    if (mobHasDueSensor) {
+                        dueBrainMobs++;
                     }
                 }
-                if (mobHasDueSensor) {
-                    dueBrainMobs++;
+            } else {
+                for (final Entity entity : worldData.getLoadedEntities()) {
+                    if (!(entity instanceof LivingEntity living) || !living.isAlive() || living.isRemoved()) {
+                        continue;
+                    }
+                    final int idx = ts.livingCount++;
+                    ts.ensureLivingCapacity(ts.livingCount);
+                    ts.livingRefs[idx] = living;
+                    final double x = living.getX();
+                    final double y = living.getY();
+                    final double z = living.getZ();
+                    ts.lx[idx] = x;
+                    ts.ly[idx] = y;
+                    ts.lz[idx] = z;
+                    final AABB box = living.getBoundingBox();
+                    ts.bMinX[idx] = box.minX;
+                    ts.bMinY[idx] = box.minY;
+                    ts.bMinZ[idx] = box.minZ;
+                    ts.bMaxX[idx] = box.maxX;
+                    ts.bMaxY[idx] = box.maxY;
+                    ts.bMaxZ[idx] = box.maxZ;
+                    final double hw = Math.max(
+                        Math.max(box.maxX - x, x - box.minX),
+                        Math.max(box.maxZ - z, z - box.minZ)
+                    );
+                    if (hw > ts.maxHalfWidth) {
+                        ts.maxHalfWidth = hw;
+                    }
+                    final Brain<?> brain = living.goldleaf$getBrainIfInitialized();
+                    if (brain == null) {
+                        continue;
+                    }
+                    final Collection<? extends Sensor<?>> sensors = brain.goldleaf$getSensors();
+                    if (sensors.isEmpty()) {
+                        continue;
+                    }
+                    boolean mobHasDueSensor = false;
+                    for (final Sensor<?> sensor : sensors) {
+                        if (!sensor.goldleaf$isDueThisTick()) {
+                            continue;
+                        }
+                        final Class<?> sCls = sensor.getClass();
+                        if (sCls == NearestLivingEntitySensor.class) {
+                            final int t = ts.taskCount++;
+                            ts.ensureTaskCapacity(ts.taskCount);
+                            ts.taskKind[t] = TASK_NEAREST_LIVING;
+                            ts.taskSensors[t] = sensor;
+                            ts.taskLivingIdx[t] = idx;
+                            ts.taskFollowRange[t] = living.getAttributeValue(Attributes.FOLLOW_RANGE);
+                            ts.taskOutputs[t] = null;
+                            needLivingGrid = true;
+                            mobHasDueSensor = true;
+                        } else if (sCls == PlayerSensor.class) {
+                            final int t = ts.taskCount++;
+                            ts.ensureTaskCapacity(ts.taskCount);
+                            ts.taskKind[t] = TASK_PLAYER;
+                            ts.taskSensors[t] = sensor;
+                            ts.taskLivingIdx[t] = idx;
+                            ts.taskFollowRange[t] = living.getAttributeValue(Attributes.FOLLOW_RANGE);
+                            ts.taskOutputs[t] = null;
+                            needPlayers = true;
+                            mobHasDueSensor = true;
+                        } else if (sCls == SecondaryPoiSensor.class && living instanceof Villager villager) {
+                            final Set<Block> secondaryPoi = villager.getVillagerData().profession().value().secondaryPoi();
+                            if (secondaryPoi.isEmpty()) {
+                                continue;
+                            }
+                            final BlockPos center = villager.blockPosition();
+                            final int baseCx = center.getX() >> 4;
+                            final int baseCz = center.getZ() >> 4;
+                            final LevelChunk[] chunks = new LevelChunk[9];
+                            boolean allLoadedOwned = true;
+                            for (int dz = -1; dz <= 1 && allLoadedOwned; dz++) {
+                                for (int dx = -1; dx <= 1; dx++) {
+                                    final int cx = baseCx + dx;
+                                    final int cz = baseCz + dz;
+                                    if (!TickThread.isTickThreadFor(level, cx, cz)) {
+                                        allLoadedOwned = false;
+                                        break;
+                                    }
+                                    final ChunkAccess ca = level.getChunkIfLoadedImmediately(cx, cz);
+                                    if (!(ca instanceof LevelChunk lc)) {
+                                        allLoadedOwned = false;
+                                        break;
+                                    }
+                                    chunks[(dz + 1) * 3 + (dx + 1)] = lc;
+                                }
+                            }
+                            if (!allLoadedOwned) {
+                                continue;
+                            }
+                            final int t = ts.taskCount++;
+                            ts.ensureTaskCapacity(ts.taskCount);
+                            ts.taskKind[t] = TASK_SECONDARY_POI;
+                            ts.taskSensors[t] = sensor;
+                            ts.taskLivingIdx[t] = idx;
+                            ts.taskCenterX[t] = center.getX();
+                            ts.taskCenterY[t] = center.getY();
+                            ts.taskCenterZ[t] = center.getZ();
+                            ts.taskSecondaryBlocks[t] = secondaryPoi;
+                            ts.taskNeighborChunks[t] = chunks;
+                            ts.taskOutputs[t] = null;
+                            mobHasDueSensor = true;
+                        }
+                    }
+                    if (mobHasDueSensor) {
+                        dueBrainMobs++;
+                    }
                 }
             }
 

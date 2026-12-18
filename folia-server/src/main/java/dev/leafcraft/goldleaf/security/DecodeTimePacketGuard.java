@@ -61,8 +61,19 @@ public final class DecodeTimePacketGuard {
 
         synchronized boolean tryConsume(final long nowMillis, final int capacity, final double refillPerSec) {
             if (nowMillis > this.lastRefillMillis) {
-                final double elapsedSec = (nowMillis - this.lastRefillMillis) / 1000.0;
-                this.tokens = Math.min(capacity, this.tokens + elapsedSec * refillPerSec);
+                final long elapsedMillis = nowMillis - this.lastRefillMillis;
+                final double elapsedSec = elapsedMillis / 1000.0;
+                final double effectiveCap;
+                if (elapsedMillis >= STALL_GRACE_GAP_MILLIS) {
+                    final double graceRate = Math.min(refillPerSec, STALL_SUSTAINED_RATE_PER_SEC);
+                    effectiveCap = Math.min(
+                        capacity * MAX_STALL_GRACE_CAPACITY_MULTIPLIER,
+                        capacity + elapsedSec * graceRate
+                    );
+                } else {
+                    effectiveCap = capacity;
+                }
+                this.tokens = Math.min(effectiveCap, this.tokens + elapsedSec * refillPerSec);
                 this.lastRefillMillis = nowMillis;
             }
             if (this.tokens >= 1.0) {
@@ -75,6 +86,9 @@ public final class DecodeTimePacketGuard {
 
     private static final int DEFAULT_BURST_CAPACITY = 100;
     private static final double DEFAULT_BURST_REFILL_PER_SEC = 100.0;
+    private static final long STALL_GRACE_GAP_MILLIS = 1_000L;
+    private static final double STALL_SUSTAINED_RATE_PER_SEC = 35.0;
+    private static final double MAX_STALL_GRACE_CAPACITY_MULTIPLIER = 3.0;
 
     private final ConcurrentHashMap<UUID, MalformedTracker> malformedTrackers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, BurstBucket> burstBuckets = new ConcurrentHashMap<>();

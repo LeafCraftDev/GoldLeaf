@@ -27,3 +27,10 @@ replay_pid*
 # Python bytecode caches
 __pycache__/
 *.py[cod]
+
+# Local runtime & native cache directories
+.goldleaf-native-cache/
+/libraries/
+/logs/
+/versions/
+/goldleaf-lod-client/logs/

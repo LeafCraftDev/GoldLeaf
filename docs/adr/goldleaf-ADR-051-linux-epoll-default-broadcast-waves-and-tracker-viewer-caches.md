@@ -124,6 +124,10 @@ forbid:
 - `GoldLeaf/folia-server/src/main/java/io/papermc/paper/spi/PaperNetworkSpi.java`
 - `GoldLeaf/docs/UPSTREAM_CANDIDATES.md` (`P-04`, `P-10`, `P-12`)
 - Related ADRs: `goldleaf-ADR-001`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-021`, `goldleaf-ADR-039`
+- External Literature, Specifications & Libraries:
+  - Linux manual page [`epoll(7)`](https://www.kernel.org/doc/man-pages/online/pages/man7/epoll.7.html).
+  - J. Axboe, *"Efficient IO with `io_uring`,"* Linux Kernel `5.1+`, 2019 ([kernel.dk/io_uring.pdf](https://kernel.dk/io_uring.pdf)).
+  - [`netty/netty`](https://github.com/netty/netty) (Apache-2.0; native Linux `epoll` and `io_uring` transports).
 
 ---
 

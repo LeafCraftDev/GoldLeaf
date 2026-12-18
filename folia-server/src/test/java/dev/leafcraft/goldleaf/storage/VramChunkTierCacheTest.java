@@ -6,8 +6,11 @@ import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -35,6 +38,7 @@ class VramChunkTierCacheTest {
         private final AtomicBoolean failReads;
         private final AtomicBoolean failWrites;
         private final AtomicInteger closeCount;
+        private final AtomicReference<Runnable> onReadHook = new AtomicReference<>();
 
         MockSlabHandle(
             final int sizeBytes,
@@ -79,6 +83,10 @@ class VramChunkTierCacheTest {
             final int dstOffset,
             final int length
         ) {
+            final Runnable hook = this.onReadHook.get();
+            if (hook != null) {
+                hook.run();
+            }
             if (this.closed.get() || this.failReads.get() || !dstDirectBuf.isDirect()) {
                 return false;
             }
@@ -333,6 +341,114 @@ class VramChunkTierCacheTest {
             tickThread.join(5_000L);
             assertTrue(rejectedRead.get());
             assertTrue(rejectedWrite.get());
+        }
+    }
+
+    @Test
+    void slabRotationsPruneHostIndexAndKeepNewerSlabEntriesIntact() {
+        // 2 x 8 KiB slabs = 16 KiB ring; ~1.6 KiB entries fit <= 5 per slab (<= 10 across 2 slabs)
+        final MockVramBackend backend = new MockVramBackend(true, 64L * 1024L * 1024L, 2);
+        final int[] dict = new int[] {0, 1};
+        try (VramChunkTierCache cache = new VramChunkTierCache(backend, 8 * 1024, 4 * 1024, 1)) {
+            for (int i = 0; i < 10_000; i++) {
+                final long tok = cache.beginWrite("minecraft:overworld", i, 0);
+                cache.commitWrite(
+                    tok,
+                    "minecraft:overworld",
+                    i,
+                    0,
+                    sampleFrame(i, 1280, dict),
+                    sampleMeta(i, 0, i)
+                );
+            }
+            assertTrue(cache.slabRotations() > 100L, "Expected hundreds of slab rotations");
+            assertTrue(
+                cache.cachedEntryCount() <= 16,
+                "indexByWorld must stay bounded to active slabs, got " + cache.cachedEntryCount()
+            );
+            assertEquals(0, cache.activeWriteFenceCount(), "Write fence map must be empty after commits");
+
+            // Overwrite chunk (50000, 0) in slab A, advance into slab B, overwrite (50000, 0) in slab B,
+            // then rotate slab A: slab B's newer copy of (50000, 0) must remain readable.
+            final RawChunkFrameSnapshot v1 = sampleFrame(111, 2800, dict);
+            final RawChunkFrameSnapshot v2 = sampleFrame(222, 2800, dict);
+            assertTrue(cache.putCleanFrame("minecraft:overworld", 50_000, 0, v1, sampleMeta(50_000, 0, 1L)));
+            // Fill rest of current slab and cross into next slab.
+            for (int j = 1; j <= 4; j++) {
+                assertTrue(cache.putCleanFrame("minecraft:overworld", 50_000 + j, 0, sampleFrame(j, 2800, dict), sampleMeta(50_000 + j, 0, j)));
+            }
+            // Now write v2 for (50000, 0) into the newer slab, then force the older slab to wrap once.
+            assertTrue(cache.putCleanFrame("minecraft:overworld", 50_000, 0, v2, sampleMeta(50_000, 0, 2L)));
+            assertTrue(cache.putCleanFrame("minecraft:overworld", 60_001, 0, sampleFrame(61, 2800, dict), sampleMeta(60_001, 0, 61L)));
+            assertTrue(cache.putCleanFrame("minecraft:overworld", 60_002, 0, sampleFrame(62, 2800, dict), sampleMeta(60_002, 0, 62L)));
+
+            final VramChunkTierCache.VramCachedChunk hit = cache.tryRead("minecraft:overworld", 50_000, 0);
+            assertNotNull(hit, "Wrapping older slab must not prune newer copy of same chunk in other slab");
+            assertArrayEquals(v2.chunkFrame(), hit.frame().chunkFrame());
+            assertEquals(2L, hit.meta().lastUpdateTick());
+
+            // Out-of-order concurrent write tokens: newer token commits first, older token must not overwrite it.
+            final long olderTok = cache.beginWrite("minecraft:overworld", 70_000, 0);
+            final long newerTok = cache.beginWrite("minecraft:overworld", 70_000, 0);
+            final RawChunkFrameSnapshot newerFrame = sampleFrame(900, 512, dict);
+            cache.commitWrite(newerTok, "minecraft:overworld", 70_000, 0, newerFrame, sampleMeta(70_000, 0, 900L));
+            cache.commitWrite(olderTok, "minecraft:overworld", 70_000, 0, sampleFrame(800, 512, dict), sampleMeta(70_000, 0, 800L));
+            final VramChunkTierCache.VramCachedChunk afterOop = cache.tryRead("minecraft:overworld", 70_000, 0);
+            assertNotNull(afterOop);
+            assertArrayEquals(newerFrame.chunkFrame(), afterOop.frame().chunkFrame());
+            assertEquals(900L, afterOop.meta().lastUpdateTick());
+        }
+    }
+
+    @Test
+    void stalledSlabWrapDrainTimeoutPreservesExistingEntriesInTargetSlab() throws Exception {
+        // 2 x 8 KiB slabs; ~1.8 KiB entries fit 4 per slab so the 9th write triggers wrap onto slab 0.
+        final MockVramBackend backend = new MockVramBackend(true, 64L * 1024L * 1024L, 2);
+        final int[] dict = new int[] {0, 1};
+        try (VramChunkTierCache cache = new VramChunkTierCache(backend, 8 * 1024, 4 * 1024, 1)) {
+            for (int i = 0; i < 4; i++) {
+                assertTrue(cache.putCleanFrame("minecraft:overworld", i, 0, sampleFrame(i, 1500, dict), sampleMeta(i, 0, i)));
+            }
+            assertEquals(0L, cache.slabRotations(), "First 4 chunks must fit in slab 0");
+            for (int i = 4; i < 8; i++) {
+                assertTrue(cache.putCleanFrame("minecraft:overworld", i, 0, sampleFrame(i, 1500, dict), sampleMeta(i, 0, i)));
+            }
+            assertEquals(1L, cache.slabRotations(), "Next 4 chunks must fill slab 1");
+
+            final CountDownLatch readEntered = new CountDownLatch(1);
+            final CountDownLatch releaseRead = new CountDownLatch(1);
+            backend.handles.get(0).onReadHook.set(() -> {
+                readEntered.countDown();
+                try {
+                    releaseRead.await(5, TimeUnit.SECONDS);
+                } catch (final InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            final AtomicReference<VramChunkTierCache.VramCachedChunk> stalledReadResult = new AtomicReference<>();
+            final Thread reader = new Thread(() -> stalledReadResult.set(cache.tryRead("minecraft:overworld", 0, 0)));
+            reader.start();
+            assertTrue(readEntered.await(5, TimeUnit.SECONDS), "Stalled reader did not enter readSlice");
+
+            // Attempt to wrap onto slab 0 while reader is stalled (> 2ms drain timeout) -> must fail closed
+            assertFalse(
+                cache.putCleanFrame("minecraft:overworld", 8, 0, sampleFrame(8, 1500, dict), sampleMeta(8, 0, 8L)),
+                "Wrap onto slab with stalled reader must abort"
+            );
+            assertEquals(1L, cache.slabRotations(), "Aborted wrap must not increment slabRotations");
+
+            backend.handles.get(0).onReadHook.set(null);
+            releaseRead.countDown();
+            reader.join(5_000L);
+            assertNotNull(stalledReadResult.get(), "In-flight reader must still complete cleanly");
+
+            // All 4 entries in slab 0 must still be readable (generation must NOT have been bumped on aborted wrap)
+            for (int i = 0; i < 4; i++) {
+                final VramChunkTierCache.VramCachedChunk hit = cache.tryRead("minecraft:overworld", i, 0);
+                assertNotNull(hit, "Chunk (" + i + ", 0) in slab 0 must remain valid after aborted wrap");
+                assertEquals(i, hit.meta().lastUpdateTick());
+            }
         }
     }
 }

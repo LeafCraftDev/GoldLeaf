@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:51:23 -0600
+Subject: [PATCH] GoldLeaf: wire built-in region-aware Spark profiler tick
+ hooks
+
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index b21c6d79fb061cf5c476fc66b9f07c9cde151dca..13c9399df8d9c8010294d3c135356f0bbd44e917 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -187,8 +187,19 @@ public final class RegionizedServer {
+ 
+         @Override
+         protected void tickRegion(final long tickCount, final long startTime, final long scheduledEnd) {
+-            this.drainTasks();
+-            this.server.globalTick(tickCount);
++            final MinecraftServer mcServer = MinecraftServer.getServer();
++            final org.bukkit.craftbukkit.CraftServer craftServer = mcServer != null ? mcServer.server : null;
++            if (craftServer != null && craftServer.spark != null) {
++                craftServer.spark.tickStart();
++            }
++            try {
++                this.drainTasks();
++                this.server.globalTick(tickCount);
++            } finally {
++                if (craftServer != null && craftServer.spark != null) {
++                    craftServer.spark.tickEnd((System.nanoTime() - startTime) / 1.0E6D);
++                }
++            }
+         }
+ 
+         private void drainTasks() {
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 571fc7b6b51ad9726ba0cf72b6850919e7d9fc2f..e91c55e324e4894869c35af62c8129990028245c 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -136,6 +136,10 @@ public final class TickRegionScheduler {
+         return this.scheduler.getAliveThreads().length;
+     }
+ 
++    public Thread[] getAliveThreads() {
++        return this.scheduler.getAliveThreads();
++    }
++
+     // Paper start - live active region & idle tick-thread telemetry (goldleaf-ADR-039)
+     public static int getActiveTickingRegions() {
+         return ACTIVE_TICKING_REGIONS.get();
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index bef3f6d4373277ab4271cb318d6dba1a452ac7ea..a4ce5d28d0d5c22a4ebfeeaed63c01b5350c5926 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1703,7 +1703,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         };
+         // Folia end - region threading
+ 
+-        this.server.spark.tickStart(); // Paper - spark
++        //this.server.spark.tickStart(); // Paper - spark // Folia - region threading - moved to RegionizedServer global tick
+         new com.destroystokyo.paper.event.server.ServerTickStartEvent((int)region.getCurrentTick()).callEvent(); // Paper - Server Tick Events // Folia - region threading
+         // Folia start - region threading
+         if (region != null) {
+@@ -1808,7 +1808,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         long remaining = scheduledEnd - endTime; // Folia - region ticking
+         new com.destroystokyo.paper.event.server.ServerTickEndEvent((int)io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick(), ((double)(endTime - startTime) / 1000000D), remaining).callEvent(); // Folia - region ticking
+         // Paper end - Server Tick Events
+-        this.server.spark.tickEnd(((double)(endTime - startTime) / 1000000D)); // Paper - spark // Folia - region threading
++        //this.server.spark.tickEnd(((double)(endTime - startTime) / 1000000D)); // Paper - spark // Folia - region threading - moved to RegionizedServer global tick
+         // Folia - region threading
+     }
+ 

@@ -5,6 +5,7 @@ import ca.spottedleaf.moonrise.spi.DirectSectionSerializationSpi;
 import ca.spottedleaf.moonrise.spi.DirectVisualStreamSpi;
 import ca.spottedleaf.moonrise.spi.LazyEntityHydrationSpi;
 import ca.spottedleaf.moonrise.spi.OffHeapMemoryPressureSpi;
+import ca.spottedleaf.moonrise.spi.PlayerWorkingSetPagerSpi;
 import ca.spottedleaf.moonrise.spi.RegionStorageSpi;
 import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
@@ -59,10 +60,26 @@ public final class StorageBootstrapRegistrar {
             SectionLifecycleSpi.resetDefault();
             DirectVisualStreamSpi.resetDefault();
         }
-        LazyEntityHydrationSpi.register((world, chunkX, chunkZ) -> {
-            final GoldLeafConfig cfg = GoldLeafConfig.get();
-            return cfg != null && cfg.storage != null && cfg.storage.lazyEntityHydration;
+        LazyEntityHydrationSpi.register(new LazyEntityHydrationSpi() {
+            @Override
+            public boolean shouldDeferHydration(final net.minecraft.server.level.ServerLevel world, final int chunkX, final int chunkZ) {
+                final GoldLeafConfig cfg = GoldLeafConfig.get();
+                return LazyEntityHydrationPolicy.shouldDeferHydration(world, chunkX, chunkZ, cfg != null ? cfg.storage : null);
+            }
+
+            @Override
+            public int trackingRangeChunks(final net.minecraft.server.level.ServerLevel world) {
+                final GoldLeafConfig cfg = GoldLeafConfig.get();
+                if (cfg == null || cfg.storage == null || !cfg.storage.lazyEntityHydration) {
+                    return 0;
+                }
+                if (LazyEntityHydrationPolicy.isHeapUnderPressure(cfg.storage)) {
+                    return 0;
+                }
+                return LazyEntityHydrationPolicy.maxTrackingRangeChunks(world);
+            }
         });
+        PlayerWorkingSetPagerSpi.register(GoldLeafWorkingSetPager.global());
         OffHeapMemoryPressureSpi.registerOccupancySupplier(NativeOffHeapAllocator::globalBudgetOccupancyRatio);
     }
 

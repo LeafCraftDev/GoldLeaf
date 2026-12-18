@@ -5,6 +5,7 @@ Subject: [PATCH] GoldLeaf: fast inverted visibility check on CraftPlayer
 
 
 diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index 89c3f0cfe699bef386b0aad5ff93493eac78ca3c..d7af8fe09adb4865af3b9bf200264c4ae88f2e2e 100644
 --- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
 @@ -2221,6 +2221,16 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa

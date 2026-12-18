@@ -580,4 +580,84 @@ class NativeOffHeapAllocatorAndGcFixesTest {
             NativeOffHeapAllocator.resetBudgetTelemetryForTest();
         }
     }
+
+    @Test
+    void dedicatedGpuWriterHeadroomProtectsGpuReservationsAndSeparatesReclaimPriority() {
+        final long baseline = NativeOffHeapAllocator.totalReservedOffHeapBytes();
+        final long standardBand = 512L * 1024L;
+        final long gpuHeadroom = 512L * 1024L;
+        final long hardCap = baseline + standardBand + gpuHeadroom;
+
+        final AtomicInteger standardReclaimCalls = new AtomicInteger();
+        final AtomicInteger gpuReclaimCalls = new AtomicInteger();
+        final LongConsumer hook = ignored -> {
+            if (NativeOffHeapAllocator.isCurrentReclaimForGpuWriter()) {
+                gpuReclaimCalls.incrementAndGet();
+            } else {
+                standardReclaimCalls.incrementAndGet();
+            }
+        };
+
+        NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(hardCap);
+        NativeOffHeapAllocator.setGpuWriterHeadroomOverrideBytes(gpuHeadroom);
+        NativeOffHeapAllocator.resetBudgetTelemetryForTest();
+        NativeOffHeapAllocator.registerReclaimHook(hook);
+        NativeOffHeapAllocator.ExternalReservation std1 = null;
+        NativeOffHeapAllocator.ExternalReservation gpu1 = null;
+        NativeOffHeapAllocator.NativeBlock gpuBlock = null;
+        try {
+            assertEquals(gpuHeadroom, NativeOffHeapAllocator.effectiveGpuWriterHeadroomBytes());
+            assertEquals(baseline + standardBand, NativeOffHeapAllocator.effectiveStandardOffHeapBudgetBytes());
+
+            // Standard caller fills up to B - H, then fails closed without touching GPU headroom
+            std1 = NativeOffHeapAllocator.tryReserveExternalBytes(standardBand);
+            assertNotNull(std1);
+            assertTrue(NativeOffHeapAllocator.isOverStandardBudget());
+            assertFalse(NativeOffHeapAllocator.isOverGlobalBudget());
+            assertNull(
+                NativeOffHeapAllocator.tryReserveExternalBytes(64L * 1024L),
+                "Standard reservation must not invade dedicated GPU writer headroom"
+            );
+            assertNull(
+                NativeOffHeapAllocator.tryAllocateZeroed(64L * 1024L, 16L, false),
+                "Standard NativeBlock allocation must not invade dedicated GPU writer headroom"
+            );
+            assertEquals(1, standardReclaimCalls.get(), "Standard saturation must trigger standard reclaim");
+            assertEquals(0, gpuReclaimCalls.get(), "Standard saturation must not set GPU reclaim flag");
+
+            // GPU writer succeeds cleanly inside [B - H, B] and never breaches hard cap B
+            gpu1 = NativeOffHeapAllocator.tryReserveExternalBytesForGpuWriter(256L * 1024L);
+            assertNotNull(gpu1, "GPU writer reservation must draw from dedicated headroom band");
+            gpuBlock = NativeOffHeapAllocator.tryAllocateZeroedForGpuWriter(256L * 1024L, 16L, false);
+            assertNotNull(gpuBlock, "GPU writer NativeBlock must draw from dedicated headroom band");
+            assertTrue(NativeOffHeapAllocator.isOverGlobalBudget());
+            assertEquals(hardCap, NativeOffHeapAllocator.totalReservedOffHeapBytes());
+
+            // GPU writer fails closed above hard cap B and invokes GPU reclaim independently of standard cooldown
+            assertNull(
+                NativeOffHeapAllocator.tryReserveExternalBytesForGpuWriter(64L * 1024L),
+                "GPU writer must still obey hard global ceiling B"
+            );
+            assertEquals(1, gpuReclaimCalls.get(), "GPU writer saturation must trigger GPU reclaim independently");
+            assertTrue(
+                NativeOffHeapAllocator.peakReservedOffHeapBytes() <= hardCap,
+                "Peak reserved bytes must never exceed hardCap"
+            );
+        } finally {
+            if (gpuBlock != null) {
+                gpuBlock.freeNow();
+            }
+            if (gpu1 != null) {
+                gpu1.close();
+            }
+            if (std1 != null) {
+                std1.close();
+            }
+            NativeOffHeapAllocator.unregisterReclaimHook(hook);
+            NativeOffHeapAllocator.setGpuWriterHeadroomOverrideBytes(-1L);
+            NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(-1L);
+            NativeOffHeapAllocator.resetBudgetTelemetryForTest();
+        }
+        assertEquals(baseline, NativeOffHeapAllocator.totalReservedOffHeapBytes());
+    }
 }

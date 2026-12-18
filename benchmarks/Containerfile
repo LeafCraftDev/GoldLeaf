@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Portable GoldLeaf Third-Party Verification & Benchmark Container
+#
+# Build from the GoldLeaf repository root:
+#   podman build -f benchmarks/Containerfile -t goldleaf-verify:26.3 .
+#
+# Run artifact + .lca zero-lock-in self-verification against a downloaded release JAR:
+#   podman run --rm \
+#     -v ./jars:/jars:ro,Z \
+#     -v ./out:/out:Z \
+#     goldleaf-verify:26.3 lca-self-test --jar /jars/goldleaf-26.3.jar --synthetic --out-dir /out
+
+FROM fedora:42
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+        java-25-openjdk-headless \
+        python3 \
+        gh \
+        procps-ng \
+        util-linux \
+    && dnf clean all
+
+WORKDIR /opt/goldleaf-verify
+COPY benchmarks/verify_goldleaf.py /opt/goldleaf-verify/verify_goldleaf.py
+RUN chmod +x /opt/goldleaf-verify/verify_goldleaf.py \
+    && mkdir -p /jars /worlds /out
+
+ENTRYPOINT ["python3", "/opt/goldleaf-verify/verify_goldleaf.py"]
+CMD ["--help"]

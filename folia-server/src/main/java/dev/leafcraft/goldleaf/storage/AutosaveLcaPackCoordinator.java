@@ -19,11 +19,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.world.level.block.Block;
@@ -548,8 +550,11 @@ public final class AutosaveLcaPackCoordinator {
 
         final boolean needGatherPin = sink == SectionPackSink.FLUSH_DISK || sink == SectionPackSink.ATTACH_RAM_AND_FLUSH_DISK;
         final boolean needAttachPin = sink == SectionPackSink.ATTACH_RAM || sink == SectionPackSink.ATTACH_RAM_AND_FLUSH_DISK;
-        final boolean gpuHost = computeService != null && computeService.isGpuInitializedAndAvailable();
-        final int deviceIndex = gpuHost ? 0 : -1;
+        // Direct slab writes here are CPU ByteBuffer copies (either from LcaSectionPackKernel's
+        // pooled host output buffer or CPU encoding), never OpenCL DMA targets. Always check out
+        // unpinned CPU (-1) slabs so autosave compaction neither cannibalizes gpu0's pinned
+        // DeviceWriterPool nor invades the dedicated GPU worldgen headroom band (goldleaf-ADR-053, S-002).
+        final int deviceIndex = -1;
         final int requiredBytes = Math.max(65536, total * LcaSectionPackKernel.SECTION_VOXELS);
 
         final GoldLeafWorkloadArbiter.ArbiterPolicy policy = arbiter.currentPolicy();
@@ -860,51 +865,81 @@ public final class AutosaveLcaPackCoordinator {
         );
     }
 
+    private static final int MAX_POOLED_CPU_SLAB_SCRATCH = 64;
+    private static final ConcurrentLinkedQueue<CpuSlabScratch> CPU_SLAB_SCRATCH_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger CPU_SLAB_SCRATCH_POOL_SIZE = new AtomicInteger();
+
+    private static final class CpuSlabScratch {
+        final int[] runtimeVoxels = new int[LcaSectionPackKernel.SECTION_VOXELS];
+        final LcaBlockSection.EncodeScratch encodeScratch = new LcaBlockSection.EncodeScratch();
+        final LcaBlockSection.EncodedPayloadResult payloadResult = new LcaBlockSection.EncodedPayloadResult();
+    }
+
+    private static CpuSlabScratch acquireCpuSlabScratch() {
+        final CpuSlabScratch pooled = CPU_SLAB_SCRATCH_POOL.poll();
+        if (pooled != null) {
+            CPU_SLAB_SCRATCH_POOL_SIZE.decrementAndGet();
+            return pooled;
+        }
+        return new CpuSlabScratch();
+    }
+
+    private static void releaseCpuSlabScratch(final CpuSlabScratch scratch) {
+        scratch.payloadResult.reset();
+        if (CPU_SLAB_SCRATCH_POOL_SIZE.incrementAndGet() <= MAX_POOLED_CPU_SLAB_SCRATCH) {
+            CPU_SLAB_SCRATCH_POOL.offer(scratch);
+        } else {
+            CPU_SLAB_SCRATCH_POOL_SIZE.decrementAndGet();
+        }
+    }
+
     private static SlabSliceHandle encodeSingleCpuToSlab(
         final LcaSectionPackKernel.SectionInput sec,
         final GoldLeafActivePinnedArena.ActiveSlab slab,
         final boolean needGatherPin,
         final boolean needAttachPin
     ) {
-        final int[] runtimeVoxels = new int[LcaSectionPackKernel.SECTION_VOXELS];
-        sec.writeRuntimeVoxels4096To(runtimeVoxels);
-        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(runtimeVoxels);
-        if (encoded == null) {
-            return SlabSliceHandle.uniform(runtimeVoxels[0]);
-        }
-        final int payLen = encoded.payloadByteLength();
-        final byte[] wireFrame = encoded.toWireSectionFrameBytes();
-        final int payOff = wireFrame.length - payLen;
-        final int off = slab.commitBytes(payLen);
-        final ByteBuffer slabBuf = slab.buffer();
-        slabBuf.put(off, wireFrame, payOff, payLen);
-        boolean gatherPinned = false;
-        boolean attachPinned = false;
-        if (needGatherPin) {
-            gatherPinned = slab.acquireGatherWritePin();
-            if (!gatherPinned) {
-                throw new IllegalStateException("Failed to acquire gather-write pin on active writer slab");
+        final CpuSlabScratch ws = acquireCpuSlabScratch();
+        try {
+            sec.writeRuntimeVoxels4096To(ws.runtimeVoxels);
+            final LcaBlockSection.EncodedPayloadResult out = ws.payloadResult;
+            if (!LcaBlockSection.encodeFromRuntimeVoxelsToScratch(ws.runtimeVoxels, ws.encodeScratch, out)) {
+                return SlabSliceHandle.uniform(ws.runtimeVoxels[0]);
             }
+            final int payLen = out.payloadLength;
+            final int off = slab.commitBytes(payLen);
+            final ByteBuffer slabBuf = slab.buffer();
+            slabBuf.put(off, out.payloadBuf, out.payloadOffset, payLen);
+            boolean gatherPinned = false;
+            boolean attachPinned = false;
+            if (needGatherPin) {
+                gatherPinned = slab.acquireGatherWritePin();
+                if (!gatherPinned) {
+                    throw new IllegalStateException("Failed to acquire gather-write pin on active writer slab");
+                }
+            }
+            if (needAttachPin) {
+                slab.beginWaveRead();
+                attachPinned = true;
+            }
+            return new SlabSliceHandle(
+                slab,
+                slabBuf,
+                off,
+                payLen,
+                out.curveId,
+                out.blockMode,
+                out.flatBits,
+                out.octreeMask64,
+                out.paletteRuntimeIds,
+                LcaSectionPackKernel.OUT_MODE_DELTA_ROARING,
+                -1,
+                gatherPinned,
+                attachPinned
+            );
+        } finally {
+            releaseCpuSlabScratch(ws);
         }
-        if (needAttachPin) {
-            slab.beginWaveRead();
-            attachPinned = true;
-        }
-        return new SlabSliceHandle(
-            slab,
-            slabBuf,
-            off,
-            payLen,
-            encoded.curveId(),
-            encoded.blockMode(),
-            encoded.flatBits(),
-            encoded.octreeMask64(),
-            encoded.paletteRuntimeIds(),
-            LcaSectionPackKernel.OUT_MODE_DELTA_ROARING,
-            -1,
-            gatherPinned,
-            attachPinned
-        );
     }
 
     private static final VarHandle SEG_LONG_LE_VH =
@@ -913,10 +948,13 @@ public final class AutosaveLcaPackCoordinator {
         ThreadLocal.withInitial(() -> new byte[LcaSectionPackKernel.SECTION_VOXELS]);
 
     /**
-     * Releases the calling thread's cached CPU fallback ordinal scratch ({@code S-002}).
+     * Releases the calling thread's cached CPU fallback ordinal scratch and pooled CPU slab workspaces ({@code S-002}).
      */
     public static void clearThreadLocalScratch() {
         CPU_FALLBACK_ORDINAL_SCRATCH.remove();
+        while (CPU_SLAB_SCRATCH_POOL.poll() != null) {
+            CPU_SLAB_SCRATCH_POOL_SIZE.decrementAndGet();
+        }
     }
     private static final int[][] CURVE_TO_YZX = new int[4][LcaSectionPackKernel.SECTION_VOXELS];
 
@@ -1595,13 +1633,17 @@ public final class AutosaveLcaPackCoordinator {
     }
 
     private static LcaSectionPackKernel.DecodedSection encodeSingleCpu(final LcaSectionPackKernel.SectionInput sec) {
-        final int[] runtimeVoxels = new int[LcaSectionPackKernel.SECTION_VOXELS];
-        sec.writeRuntimeVoxels4096To(runtimeVoxels);
-        final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(runtimeVoxels);
-        if (encoded == null) {
-            return new LcaSectionPackKernel.DecodedSection(LcaSectionPackKernel.OUT_MODE_UNIFORM, null, runtimeVoxels[0]);
+        final CpuSlabScratch ws = acquireCpuSlabScratch();
+        try {
+            sec.writeRuntimeVoxels4096To(ws.runtimeVoxels);
+            final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(ws.runtimeVoxels, ws.encodeScratch);
+            if (encoded == null) {
+                return new LcaSectionPackKernel.DecodedSection(LcaSectionPackKernel.OUT_MODE_UNIFORM, null, ws.runtimeVoxels[0]);
+            }
+            return new LcaSectionPackKernel.DecodedSection(LcaSectionPackKernel.OUT_MODE_DELTA_ROARING, encoded, -1);
+        } finally {
+            releaseCpuSlabScratch(ws);
         }
-        return new LcaSectionPackKernel.DecodedSection(LcaSectionPackKernel.OUT_MODE_DELTA_ROARING, encoded, -1);
     }
 
     private static ComputeService.@Nullable ComputeKernelHandle getOrAcquireKernelHandle(

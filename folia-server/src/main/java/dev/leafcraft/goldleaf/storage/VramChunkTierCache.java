@@ -135,11 +135,25 @@ public final class VramChunkTierCache implements AutoCloseable {
         }
     }
 
+    private record SlabEntryRef(String worldId, long chunkKey, VramChunkEntry entry) {
+    }
+
+    private static final class WriteFenceState {
+        volatile int activeWrites;
+        volatile long maxCommittedToken;
+    }
+
+    private static final int PUT_FAILED = 0;
+    private static final int PUT_STORED = 1;
+    private static final int PUT_STALE_SKIPPED = 2;
+
     private static final class SlabSlot {
         final VramSlabHandle handle;
         final AtomicLong generation = new AtomicLong(1L);
         final AtomicInteger inFlightReads = new AtomicInteger(0);
+        volatile boolean wrapping;
         int writeCursor;
+        final ArrayList<SlabEntryRef> residentEntries = new ArrayList<>();
 
         SlabSlot(final VramSlabHandle handle) {
             this.handle = handle;
@@ -265,8 +279,7 @@ public final class VramChunkTierCache implements AutoCloseable {
 
     private final ConcurrentHashMap<String, ConcurrentHashMap<Long, VramChunkEntry>> indexByWorld =
         new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<FenceKey, AtomicInteger> inFlightWrites = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<FenceKey, AtomicLong> lastCommittedTokens = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<FenceKey, WriteFenceState> activeWriteFences = new ConcurrentHashMap<>();
     private final AtomicLong writeTokenSeq = new AtomicLong(1L);
 
     private final AtomicLong hits = new AtomicLong();
@@ -454,12 +467,10 @@ public final class VramChunkTierCache implements AutoCloseable {
     public long beginWrite(final String worldId, final int chunkX, final int chunkZ) {
         final String wid = normalizeWorldId(worldId);
         final FenceKey fk = new FenceKey(wid, CoordinateUtils.getChunkKey(chunkX, chunkZ));
-        this.inFlightWrites.compute(fk, (ignored, count) -> {
-            if (count == null) {
-                return new AtomicInteger(1);
-            }
-            count.incrementAndGet();
-            return count;
+        this.activeWriteFences.compute(fk, (ignored, state) -> {
+            final WriteFenceState target = state != null ? state : new WriteFenceState();
+            target.activeWrites++;
+            return target;
         });
         return this.writeTokenSeq.getAndIncrement();
     }
@@ -481,24 +492,35 @@ public final class VramChunkTierCache implements AutoCloseable {
         final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
         final FenceKey fk = new FenceKey(wid, chunkKey);
         try {
-            final AtomicLong latest = this.lastCommittedTokens.computeIfAbsent(fk, ignored -> new AtomicLong(0L));
-            final long prevToken = latest.getAndAccumulate(writeToken, Math::max);
-            if (writeToken < prevToken) {
+            final boolean[] stale = new boolean[1];
+            this.activeWriteFences.compute(fk, (ignored, state) -> {
+                if (state == null) {
+                    return null;
+                }
+                if (writeToken < state.maxCommittedToken) {
+                    stale[0] = true;
+                } else {
+                    state.maxCommittedToken = writeToken;
+                }
+                return state;
+            });
+            if (stale[0]) {
                 return;
             }
             if (frame == null || meta == null) {
-                removeEntry(wid, chunkKey);
+                removeEntryIfCommitCurrent(wid, chunkKey, fk, writeToken);
                 return;
             }
             ensureOffTick("commitWrite");
             final SlabSlot[] slots = ensureRingInitialized();
             if (slots == null) {
-                removeEntry(wid, chunkKey);
+                removeEntryIfCommitCurrent(wid, chunkKey, fk, writeToken);
                 return;
             }
-            if (!putCleanFrameLocked(slots, wid, chunkKey, frame, meta)) {
+            final int result = putCleanFrameLocked(slots, wid, chunkKey, frame, meta, fk, writeToken);
+            if (result == PUT_FAILED) {
                 // Fail closed: never retain a stale prior version if the new durable frame could not be cached.
-                removeEntry(wid, chunkKey);
+                removeEntryIfCommitCurrent(wid, chunkKey, fk, writeToken);
             }
         } finally {
             releaseWriteFence(fk);
@@ -560,7 +582,7 @@ public final class VramChunkTierCache implements AutoCloseable {
         if (isWriteFenced(fk)) {
             return false;
         }
-        return putCleanFrameLocked(slots, wid, chunkKey, frame, meta);
+        return putCleanFrameLocked(slots, wid, chunkKey, frame, meta, fk, -1L) == PUT_STORED;
     }
 
     /**
@@ -600,6 +622,10 @@ public final class VramChunkTierCache implements AutoCloseable {
             this.misses.incrementAndGet();
             return null;
         }
+        if (slot.wrapping) {
+            this.misses.incrementAndGet();
+            return null;
+        }
         final int totalLen = entry.frameLen + entry.metaLen;
         if (totalLen <= 0 || totalLen > this.maxEntryBytes) {
             worldMap.remove(chunkKey, entry);
@@ -609,7 +635,7 @@ public final class VramChunkTierCache implements AutoCloseable {
 
         slot.inFlightReads.incrementAndGet();
         try {
-            if (this.closed.get() || slot.generation.get() != entry.slabGen || isWriteFenced(fk)) {
+            if (this.closed.get() || slot.wrapping || slot.generation.get() != entry.slabGen || isWriteFenced(fk)) {
                 this.misses.incrementAndGet();
                 return null;
             }
@@ -703,25 +729,30 @@ public final class VramChunkTierCache implements AutoCloseable {
         return total;
     }
 
+    public int activeWriteFenceCount() {
+        return this.activeWriteFences.size();
+    }
+
     @Override
     public void close() {
         if (!this.closed.compareAndSet(false, true)) {
             return;
         }
         this.indexByWorld.clear();
-        this.inFlightWrites.clear();
-        this.lastCommittedTokens.clear();
+        this.activeWriteFences.clear();
         this.initAndWriteLock.lock();
         try {
             final SlabSlot[] slots = this.ring;
             this.ring = null;
             if (slots != null) {
                 for (final SlabSlot slot : slots) {
+                    slot.wrapping = true;
                     slot.generation.incrementAndGet();
                     final long deadline = System.nanoTime() + SLAB_WRAP_DRAIN_NANOS;
                     while (slot.inFlightReads.get() > 0 && System.nanoTime() < deadline) {
                         Thread.onSpinWait();
                     }
+                    slot.residentEntries.clear();
                     slot.handle.close();
                 }
             }
@@ -730,12 +761,14 @@ public final class VramChunkTierCache implements AutoCloseable {
         }
     }
 
-    private boolean putCleanFrameLocked(
+    private int putCleanFrameLocked(
         final SlabSlot[] slots,
         final String worldId,
         final long chunkKey,
         final RawChunkFrameSnapshot frame,
-        final LcaDecodedChunkMeta meta
+        final LcaDecodedChunkMeta meta,
+        final FenceKey fk,
+        final long commitToken
     ) {
         final byte[] chunkFrame = frame.chunkFrame();
         final byte[] metaBytes;
@@ -743,14 +776,14 @@ public final class VramChunkTierCache implements AutoCloseable {
             metaBytes = encodeMeta(meta);
         } catch (final IOException ex) {
             LOGGER.warn("[GoldLeaf-VRAM S-004] Failed to encode chunk meta for VRAM tier", ex);
-            return false;
+            return PUT_FAILED;
         }
         final int frameLen = chunkFrame.length;
         final int metaLen = metaBytes.length;
         final int totalLen = frameLen + metaLen;
         if (totalLen <= 0 || totalLen > this.maxEntryBytes) {
             this.oversizeSkips.incrementAndGet();
-            return false;
+            return PUT_FAILED;
         }
         final int alignedLen = (totalLen + 15) & ~15;
 
@@ -762,26 +795,37 @@ public final class VramChunkTierCache implements AutoCloseable {
         this.initAndWriteLock.lock();
         try {
             if (this.closed.get() || this.ring != slots) {
-                return false;
+                return PUT_FAILED;
+            }
+            if (commitToken >= 0L) {
+                if (isStaleCommitToken(fk, commitToken)) {
+                    return PUT_STALE_SKIPPED;
+                }
+            } else if (isWriteFenced(fk)) {
+                return PUT_FAILED;
             }
             SlabSlot slot = slots[this.activeRingIdx];
             if (alignedLen > slot.handle.sizeBytes()) {
                 this.oversizeSkips.incrementAndGet();
-                return false;
+                return PUT_FAILED;
             }
             if (slot.writeCursor > slot.handle.sizeBytes() - alignedLen) {
                 final int nextIdx = (this.activeRingIdx + 1) % slots.length;
                 final SlabSlot nextSlot = slots[nextIdx];
-                // Bump generation first so new reads fail closed immediately without seeing stale bytes.
-                nextSlot.generation.incrementAndGet();
+                // Block new readers before draining active ones; roll back without bumping generation on timeout.
+                nextSlot.wrapping = true;
                 final long deadline = System.nanoTime() + SLAB_WRAP_DRAIN_NANOS;
                 while (nextSlot.inFlightReads.get() > 0 && System.nanoTime() < deadline) {
                     Thread.onSpinWait();
                 }
                 if (nextSlot.inFlightReads.get() > 0) {
-                    return false;
+                    nextSlot.wrapping = false;
+                    return PUT_FAILED;
                 }
+                nextSlot.generation.incrementAndGet();
+                pruneSlabEntriesLocked(nextSlot);
                 nextSlot.writeCursor = 0;
+                nextSlot.wrapping = false;
                 this.activeRingIdx = nextIdx;
                 this.slabRotations.incrementAndGet();
                 slot = nextSlot;
@@ -794,7 +838,7 @@ public final class VramChunkTierCache implements AutoCloseable {
                     "[GoldLeaf-VRAM S-004] OpenCL writeSlice failed on slab {} offset {} len={}",
                     this.activeRingIdx, writeOffset, totalLen
                 );
-                return false;
+                return PUT_FAILED;
             }
             slot.writeCursor = writeOffset + alignedLen;
             final VramChunkEntry entry = new VramChunkEntry(
@@ -813,11 +857,45 @@ public final class VramChunkTierCache implements AutoCloseable {
             this.indexByWorld
                 .computeIfAbsent(worldId, ignored -> new ConcurrentHashMap<>())
                 .put(chunkKey, entry);
+            slot.residentEntries.add(new SlabEntryRef(worldId, chunkKey, entry));
             this.puts.incrementAndGet();
-            return true;
+            return PUT_STORED;
         } finally {
             this.initAndWriteLock.unlock();
         }
+    }
+
+    private void pruneSlabEntriesLocked(final SlabSlot slot) {
+        final ArrayList<SlabEntryRef> entries = slot.residentEntries;
+        for (int i = 0, n = entries.size(); i < n; i++) {
+            final SlabEntryRef ref = entries.get(i);
+            final ConcurrentHashMap<Long, VramChunkEntry> worldMap = this.indexByWorld.get(ref.worldId());
+            if (worldMap != null) {
+                worldMap.remove(ref.chunkKey(), ref.entry());
+            }
+        }
+        entries.clear();
+    }
+
+    private void removeEntryIfCommitCurrent(
+        final String worldId,
+        final long chunkKey,
+        final FenceKey fk,
+        final long writeToken
+    ) {
+        this.initAndWriteLock.lock();
+        try {
+            if (!isStaleCommitToken(fk, writeToken)) {
+                removeEntry(worldId, chunkKey);
+            }
+        } finally {
+            this.initAndWriteLock.unlock();
+        }
+    }
+
+    private boolean isStaleCommitToken(final FenceKey fk, final long writeToken) {
+        final WriteFenceState state = this.activeWriteFences.get(fk);
+        return state != null && writeToken < state.maxCommittedToken;
     }
 
     private void removeEntry(final String worldId, final long chunkKey) {
@@ -828,13 +906,13 @@ public final class VramChunkTierCache implements AutoCloseable {
     }
 
     private boolean isWriteFenced(final FenceKey fk) {
-        final AtomicInteger c = this.inFlightWrites.get(fk);
-        return c != null && c.get() > 0;
+        final WriteFenceState state = this.activeWriteFences.get(fk);
+        return state != null && state.activeWrites > 0;
     }
 
     private void releaseWriteFence(final FenceKey fk) {
-        this.inFlightWrites.computeIfPresent(fk, (ignored, count) ->
-            count.decrementAndGet() <= 0 ? null : count
+        this.activeWriteFences.computeIfPresent(fk, (ignored, state) ->
+            --state.activeWrites <= 0 ? null : state
         );
     }
 

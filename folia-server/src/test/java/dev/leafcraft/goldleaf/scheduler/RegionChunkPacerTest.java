@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
@@ -36,14 +37,14 @@ public final class RegionChunkPacerTest {
         final RegionChunkPacer pacer = new RegionChunkPacer(RegionChunkPacer.Config.defaults());
         long now = 1_000_000_000L;
 
-        // First breach cuts from 1.0 -> 0.75
-        pacer.onTickEnd(55L * MS, now);
+        // First full-budget breach (50 ms -> severity 1.0) cuts from 1.0 -> 0.75
+        pacer.onTickEnd(50L * MS, now);
         assertEquals(0.75D, pacer.aimdScale(), 1e-6D);
         assertTrue(pacer.isPacingActive());
 
-        // Second breach past 250 ms cooldown cuts 0.75 -> 0.5625
+        // Second full-budget breach past 250 ms cooldown cuts 0.75 -> 0.5625
         now += 300L * MS;
-        pacer.onTickEnd(60L * MS, now);
+        pacer.onTickEnd(50L * MS, now);
         assertEquals(0.5625D, pacer.aimdScale(), 1e-6D);
 
         // Sustained breach floors cleanly at minScale (0.15)
@@ -195,5 +196,112 @@ public final class RegionChunkPacerTest {
         wilderness.mergeConservativeFrom(splitChild);
         assertTrue(wilderness.isGenMsptGatingActive());
         assertEquals(0.0D, wilderness.regionGenMsptScale(), 1e-9D);
+    }
+
+    @Test
+    void allocateIntegerBudgetsNeverExceedsTotalBudgetAcrossRandomizedInputs() {
+        // Explicit witnesses: zero/negative budget and sumMinGrants > totalBudget
+        final Map<Long, Integer> thirteen = new LinkedHashMap<>();
+        final Map<Long, Double> thirteenWeights = new LinkedHashMap<>();
+        for (long id = 1L; id <= 13L; id++) {
+            thirteen.put(id, 5);
+            thirteenWeights.put(id, (double) id);
+        }
+        final Map<Long, Integer> zeroAlloc = RegionChunkPacer.allocateIntegerBudgets(thirteen, thirteenWeights, 0, 2);
+        assertEquals(0, zeroAlloc.values().stream().mapToInt(Integer::intValue).sum());
+        final Map<Long, Integer> negAlloc = RegionChunkPacer.allocateIntegerBudgets(thirteen, thirteenWeights, -5, 2);
+        assertEquals(0, negAlloc.values().stream().mapToInt(Integer::intValue).sum());
+        final Map<Long, Integer> tightAlloc = RegionChunkPacer.allocateIntegerBudgets(thirteen, thirteenWeights, 4, 2);
+        assertEquals(4, tightAlloc.values().stream().mapToInt(Integer::intValue).sum());
+
+        // 1,000 randomized tuples: sum(grants) <= max(0, totalBudget) and 0 <= grant[k] <= demand[k]
+        final Random rng = new Random(20261216L);
+        for (int trial = 0; trial < 1_000; trial++) {
+            final int n = 1 + rng.nextInt(25);
+            final int totalBudget = rng.nextInt(41);
+            final int minPerActive = rng.nextInt(6);
+            final Map<Long, Integer> demands = new LinkedHashMap<>(n * 2);
+            final Map<Long, Double> weights = new LinkedHashMap<>(n * 2);
+            int sumDemands = 0;
+            for (int i = 0; i < n; i++) {
+                final int d = rng.nextInt(16);
+                demands.put((long) i, d);
+                weights.put((long) i, 0.1D + rng.nextDouble() * 50.0D);
+                sumDemands += d;
+            }
+            final Map<Long, Integer> grants = RegionChunkPacer.allocateIntegerBudgets(demands, weights, totalBudget, minPerActive);
+            int sumGrants = 0;
+            for (final Map.Entry<Long, Integer> e : demands.entrySet()) {
+                final int g = grants.getOrDefault(e.getKey(), 0);
+                assertTrue(g >= 0 && g <= e.getValue(), "Grant out of [0, demand] on trial " + trial);
+                sumGrants += g;
+            }
+            assertTrue(
+                sumGrants <= totalBudget,
+                "Over-budget on trial " + trial + ": sumGrants=" + sumGrants + " > totalBudget=" + totalBudget
+            );
+            assertEquals(
+                Math.min(totalBudget, sumDemands),
+                sumGrants,
+                "Allocation must conserve available budget up to total demand on trial " + trial
+            );
+        }
+    }
+
+    @Test
+    void bimodalTicksKeepSpikeEnvelopeAboveSoftThresholdAndScale400PlayerGenBudgetByAimd() {
+        // 1. 400 generating players at aimdScale = 0.15 and low EWMA (14.26 ms) must NOT bypass AIMD
+        final RegionChunkPacer.RegionGenBudget throttled400 = RegionChunkPacer.computeRegionGenBudget(
+            800L,
+            400,
+            0.15D,
+            14.26D
+        );
+        assertTrue(
+            throttled400.totalBudget() <= 120,
+            "400 players at aimdScale=0.15 must stay AIMD-bounded (<= 120), got " + throttled400.totalBudget()
+        );
+        assertEquals(0, throttled400.minPerPlayer(), "Throttled AIMD must drop per-player floor to 0");
+
+        // 2. Bimodal 3x10ms + 1x100ms trace must keep effectiveRegionMsptMs >= 30ms with zero dips after warmup
+        final RegionChunkPacer bimodal = new RegionChunkPacer(RegionChunkPacer.Config.defaults());
+        long now = 10_000L * MS;
+        int dipsBelowSoft = 0;
+        for (int tick = 0; tick < 360; tick++) {
+            now += 50L * MS;
+            final long dur = (tick % 4 == 3) ? 100L * MS : 10L * MS;
+            bimodal.onTickEnd(dur, now);
+            if (tick >= 4 && bimodal.effectiveRegionMsptMs() < RegionChunkPacer.DEFAULT_GEN_MSPT_SOFT_THRESHOLD_MS) {
+                dipsBelowSoft++;
+            }
+        }
+        assertEquals(0, dipsBelowSoft, "Fast-attack/slow-decay envelope must prevent bimodal dips below 30ms");
+        assertTrue(bimodal.isGenMsptGatingActive());
+
+        // 3. Variance-aware chunk-drain pacer reflects stdDev on bimodal chunk task durations
+        final RegionChunkPacer drainPacer = new RegionChunkPacer(RegionChunkPacer.Config.defaults());
+        for (int cycle = 0; cycle < 10; cycle++) {
+            for (int i = 0; i < 9; i++) {
+                drainPacer.recordChunkTaskDuration(100_000L);
+            }
+            drainPacer.recordChunkTaskDuration(25_000_000L);
+        }
+        assertTrue(
+            drainPacer.chunkDrainPacer().estimator().standardDeviation() > 3_000_000.0D,
+            "Fractional EWMA must track bimodal chunk task standard deviation"
+        );
+        assertTrue(
+            drainPacer.chunkDrainPacer().predictedCostNanos()
+                > Math.round(drainPacer.chunkDrainPacer().estimator().mean() * 1.10D) + 3_000_000L,
+            "Drain pacer prediction must incorporate stdDev cushion"
+        );
+
+        // 4. Graded AIMD distinguishes mild overshoot (38.5ms) from severe spike (150ms)
+        final RegionChunkPacer mild = new RegionChunkPacer(RegionChunkPacer.Config.defaults());
+        final RegionChunkPacer severe = new RegionChunkPacer(RegionChunkPacer.Config.defaults());
+        mild.onTickEnd(38_500_000L, 1_000L * MS);
+        severe.onTickEnd(150_000_000L, 1_000L * MS);
+        assertTrue(mild.aimdScale() > 0.95D, "Mild 38.5ms tick should apply soft proportional cut, got " + mild.aimdScale());
+        assertEquals(0.75D * 0.75D, severe.aimdScale(), 1e-6D, "Severe 150ms spike should apply clamped 2x cut");
     }
 }

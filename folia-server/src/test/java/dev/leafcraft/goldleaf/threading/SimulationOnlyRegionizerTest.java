@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.threading;
 
+import ca.spottedleaf.concurrentutil.util.Priority;
 import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
 import ca.spottedleaf.moonrise.common.util.TickThread;
 import ca.spottedleaf.moonrise.patches.chunk_system.level.entity.ChunkEntitySlices;
@@ -10,12 +11,21 @@ import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskSchedule
 import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import io.papermc.paper.spi.PaperThreadingSpi;
+import io.papermc.paper.threadedregions.RegionizedTaskQueue;
 import io.papermc.paper.threadedregions.ThreadedRegionizer;
+import io.papermc.paper.threadedregions.TickRegions;
+import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.FullChunkStatus;
@@ -396,5 +406,433 @@ class SimulationOnlyRegionizerTest {
         cfg.threading.simulationOnlyRegionizerAdmission = false;
         ThreadingBootstrapRegistrar.register(cfg);
         assertFalse(PaperThreadingSpi.isSimulationOnlyRegionizerAdmissionEnabled());
+    }
+
+    @Test
+    void prioritisedQueueSplitSkipsCompletedAndCancelledTombstonesForRemovedDeadSections() throws Exception {
+        final ServerLevel world = Mockito.mock(ServerLevel.class);
+        @SuppressWarnings("unchecked")
+        final net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey =
+            Mockito.mock(net.minecraft.resources.ResourceKey.class);
+        Mockito.when(dimKey.identifier()).thenReturn(net.minecraft.resources.Identifier.withDefaultNamespace("overworld"));
+        Mockito.when(world.dimension()).thenReturn(dimKey);
+
+        final RegionizedTaskQueue.WorldRegionTaskData worldTaskData = new RegionizedTaskQueue.WorldRegionTaskData(world);
+        final ThreadedRegionizer.RegionCallbacks<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> callbacks =
+            new ThreadedRegionizer.RegionCallbacks<>() {
+                @Override
+                public TickRegions.TickRegionSectionData createNewSectionData(final int sx, final int sz, final int shift) {
+                    return null;
+                }
+
+                @Override
+                public TickRegions.TickRegionData createNewData(
+                    final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> forRegion
+                ) {
+                    final TickRegions.TickRegionData data = Mockito.mock(TickRegions.TickRegionData.class);
+                    final RegionizedTaskQueue.RegionTaskQueueData queueData =
+                        new RegionizedTaskQueue.RegionTaskQueueData(worldTaskData, data);
+                    Mockito.when(data.getTaskQueueData()).thenReturn(queueData);
+                    return data;
+                }
+
+                @Override public void onRegionCreate(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionDestroy(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionActive(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionInactive(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void preMerge(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> from, final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> into) {}
+                @Override public void preSplit(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> from, final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> into) {}
+            };
+
+        final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> regioniser =
+            new ThreadedRegionizer<>(8, 0.5D, 1, 1, 4, world, callbacks);
+        setField(world, "regioniser", regioniser);
+
+        // Two surviving regions at sections (0, 0) and (6, 0); section (3, 0) was already deleted as dead before split()
+        regioniser.addChunk(0, 0);
+        regioniser.addChunk(96, 0);
+        final var targetA = regioniser.getRegionAtUnsynchronised(0, 0);
+        final var targetB = regioniser.getRegionAtUnsynchronised(96, 0);
+        assertNotNull(targetA);
+        assertNotNull(targetB);
+
+        final Long2ReferenceOpenHashMap<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> into =
+            new Long2ReferenceOpenHashMap<>();
+        into.put(CoordinateUtils.getChunkKey(0, 0), targetA);
+        into.put(CoordinateUtils.getChunkKey(6, 0), targetB);
+
+        final TickRegions.TickRegionData sourceData = Mockito.mock(TickRegions.TickRegionData.class);
+        final RegionizedTaskQueue.RegionTaskQueueData sourceQueueData =
+            new RegionizedTaskQueue.RegionTaskQueueData(worldTaskData, sourceData);
+
+        final Class<?> taskClass = Class.forName(
+            "io.papermc.paper.threadedregions.RegionizedTaskQueue$PrioritisedQueue$ChunkBasedPriorityTask"
+        );
+        final Constructor<?> taskCtor = taskClass.getDeclaredConstructor(
+            RegionizedTaskQueue.WorldRegionTaskData.class,
+            int.class,
+            int.class,
+            boolean.class,
+            Runnable.class,
+            Priority.class
+        );
+        taskCtor.setAccessible(true);
+
+        final Class<?> refCountClass = Class.forName("io.papermc.paper.threadedregions.RegionizedTaskQueue$ReferenceCountData");
+        final Constructor<?> refCountCtor = refCountClass.getDeclaredConstructor();
+        refCountCtor.setAccessible(true);
+
+        // Live tasks for surviving sections (0, 0) and (6, 0)
+        final Object liveTaskA = taskCtor.newInstance(worldTaskData, 1, 1, true, (Runnable) () -> {}, Priority.NORMAL);
+        setField(liveTaskA, "referenceCounter", refCountCtor.newInstance());
+        final Object liveTaskB = taskCtor.newInstance(worldTaskData, 97, 1, true, (Runnable) () -> {}, Priority.NORMAL);
+        setField(liveTaskB, "referenceCounter", refCountCtor.newInstance());
+
+        // Completed/cancelled tombstone whose section (3, 0) was removed as dead prior to split
+        final Object deadTombstone = taskCtor.newInstance(worldTaskData, 49, 1, true, (Runnable) () -> {}, Priority.COMPLETING);
+        setField(deadTombstone, "referenceCounter", null);
+
+        final Field chunkQueueField = RegionizedTaskQueue.RegionTaskQueueData.class.getDeclaredField("chunkQueue");
+        chunkQueueField.setAccessible(true);
+        final Object sourceChunkQueue = chunkQueueField.get(sourceQueueData);
+        final Field queuesField = sourceChunkQueue.getClass().getDeclaredField("queues");
+        queuesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final ArrayDeque<Object>[] sourceQueues = (ArrayDeque<Object>[]) queuesField.get(sourceChunkQueue);
+        sourceQueues[Priority.NORMAL.priority].addLast(liveTaskA);
+        sourceQueues[Priority.NORMAL.priority].addLast(deadTombstone);
+        sourceQueues[Priority.NORMAL.priority].addLast(liveTaskB);
+
+        final Method splitMethod = RegionizedTaskQueue.RegionTaskQueueData.class.getDeclaredMethod(
+            "split",
+            ThreadedRegionizer.class,
+            Long2ReferenceOpenHashMap.class
+        );
+        splitMethod.setAccessible(true);
+        splitMethod.invoke(sourceQueueData, regioniser, into);
+
+        // Surviving live tasks routed cleanly to targetA & targetB; dead tombstone discarded
+        @SuppressWarnings("unchecked")
+        final ArrayDeque<Object>[] targetAQueues = (ArrayDeque<Object>[]) queuesField.get(
+            chunkQueueField.get(targetA.getData().getTaskQueueData())
+        );
+        @SuppressWarnings("unchecked")
+        final ArrayDeque<Object>[] targetBQueues = (ArrayDeque<Object>[]) queuesField.get(
+            chunkQueueField.get(targetB.getData().getTaskQueueData())
+        );
+        assertEquals(1, targetAQueues[Priority.NORMAL.priority].size(), "Live task A must route to target region A");
+        assertEquals(1, targetBQueues[Priority.NORMAL.priority].size(), "Live task B must route to target region B");
+
+        // Fail-closed check: a genuinely LIVE task with a missing target section MUST still throw IllegalStateException (S-004)
+        final RegionizedTaskQueue.RegionTaskQueueData brokenSource =
+            new RegionizedTaskQueue.RegionTaskQueueData(worldTaskData, sourceData);
+        final Object orphanedLive = taskCtor.newInstance(worldTaskData, 49, 1, true, (Runnable) () -> {}, Priority.NORMAL);
+        setField(orphanedLive, "referenceCounter", refCountCtor.newInstance());
+        @SuppressWarnings("unchecked")
+        final ArrayDeque<Object>[] brokenQueues = (ArrayDeque<Object>[]) queuesField.get(chunkQueueField.get(brokenSource));
+        brokenQueues[Priority.NORMAL.priority].addLast(orphanedLive);
+        final var ex = assertThrows(
+            java.lang.reflect.InvocationTargetException.class,
+            () -> splitMethod.invoke(brokenSource, regioniser, into)
+        );
+        assertTrue(ex.getCause() instanceof IllegalStateException, "Orphaned live task must fail closed with IllegalStateException");
+    }
+
+    @Test
+    void inaccessibleStubDemotionSerializesAgainstTicketLockAreaAdmission() throws Exception {
+        final ServerLevel world = Mockito.mock(ServerLevel.class);
+        final ServerChunkCache chunkCache = Mockito.mock(ServerChunkCache.class);
+        Mockito.when(world.getChunkSource()).thenReturn(chunkCache);
+        @SuppressWarnings("unchecked")
+        final net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey =
+            Mockito.mock(net.minecraft.resources.ResourceKey.class);
+        Mockito.when(dimKey.identifier()).thenReturn(net.minecraft.resources.Identifier.withDefaultNamespace("overworld"));
+        Mockito.when(world.dimension()).thenReturn(dimKey);
+
+        final ThreadedRegionizer.RegionCallbacks<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> callbacks =
+            new ThreadedRegionizer.RegionCallbacks<>() {
+                @Override public TickRegions.TickRegionSectionData createNewSectionData(final int sx, final int sz, final int shift) { return null; }
+                @Override public TickRegions.TickRegionData createNewData(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> forRegion) { return Mockito.mock(TickRegions.TickRegionData.class); }
+                @Override public void onRegionCreate(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionDestroy(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionActive(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionInactive(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void preMerge(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> from, final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> into) {}
+                @Override public void preSplit(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> from, final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> into) {}
+            };
+        final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> regioniser =
+            new ThreadedRegionizer<>(8, 0.5D, 1, 1, 4, world, callbacks);
+        setField(world, "regioniser", regioniser);
+        regioniser.addChunk(32, 0);
+        final var owningRegion = regioniser.getRegionAtUnsynchronised(32, 0);
+        assertNotNull(owningRegion);
+
+        final ChunkTaskScheduler taskScheduler = Mockito.mock(ChunkTaskScheduler.class);
+        final ChunkHolderManager manager = new ChunkHolderManager(world, taskScheduler);
+        setField(taskScheduler, "chunkHolderManager", manager);
+
+        PaperThreadingSpi.setSimulationOnlyRegionizerAdmissionEnabled(true);
+        PaperThreadingSpi.setDeferUnloadedRegionizerStubsEnabled(true);
+
+        final NewChunkHolder holder = new NewChunkHolder(world, 32, 0, taskScheduler);
+        setField(holder, "paper$inRegioniser", 1);
+        setField(holder, "currentFullChunkStatus", FullChunkStatus.INACCESSIBLE);
+        setField(holder, "pendingFullChunkStatus", FullChunkStatus.INACCESSIBLE);
+        setField(holder, "currentTicketLevel", ChunkHolderManager.MAX_TICKET_LEVEL);
+
+        // Hold ticketLockArea on (32, 0) on a concurrent thread simulating mid-flight addTicketAtLevel(TASK_QUEUE_TICKET)
+        final CountDownLatch lockAcquired = new CountDownLatch(1);
+        final CountDownLatch releaseLock = new CountDownLatch(1);
+        final AtomicReference<Throwable> ticketThreadErr = new AtomicReference<>();
+        final Thread ticketAdder = new Thread(() -> {
+            final var lockNode = manager.ticketLockArea.lock(32, 0);
+            try {
+                lockAcquired.countDown();
+                assertTrue(releaseLock.await(5, TimeUnit.SECONDS));
+                // Insert non-visual ticket before releasing ticketLockArea (same atomic section as addTicketAtLevel)
+                final Method addNoLock = ChunkHolderManager.class.getDeclaredMethod(
+                    "addTicketAtLevel",
+                    TicketType.class,
+                    long.class,
+                    int.class,
+                    Object.class,
+                    boolean.class
+                );
+                addNoLock.setAccessible(true);
+                addNoLock.invoke(
+                    manager,
+                    ChunkTaskScheduler.CHUNK_LOAD,
+                    CoordinateUtils.getChunkKey(32, 0),
+                    ChunkHolderManager.MAX_TICKET_LEVEL,
+                    42L,
+                    false
+                );
+            } catch (final Throwable t) {
+                ticketThreadErr.set(t);
+            } finally {
+                manager.ticketLockArea.unlock(lockNode);
+            }
+        }, "TestTicketAdder");
+        ticketAdder.start();
+        assertTrue(lockAcquired.await(5, TimeUnit.SECONDS));
+
+        // Start a region-owned TickThreadRunner attempting stub demotion while ticketLockArea is held
+        final Class<?> runnerClass = Class.forName("io.papermc.paper.threadedregions.TickRegionScheduler$TickThreadRunner");
+        final Constructor<?> runnerCtor = runnerClass.getDeclaredConstructor(ThreadGroup.class, Runnable.class, String.class);
+        runnerCtor.setAccessible(true);
+        final AtomicBoolean demoted = new AtomicBoolean(true);
+        final AtomicReference<Throwable> demoteErr = new AtomicReference<>();
+        final CountDownLatch demoteStarted = new CountDownLatch(1);
+        final Thread demoter = (Thread) runnerCtor.newInstance(
+            Thread.currentThread().getThreadGroup(),
+            (Runnable) () -> {
+                demoteStarted.countDown();
+                try {
+                    demoted.set(holder.paper$tryDemoteInaccessibleStub());
+                } catch (final Throwable t) {
+                    demoteErr.set(t);
+                }
+            },
+            "TestDemoteTickThread"
+        );
+        setField(demoter, "currentTickingRegion", owningRegion);
+        demoter.start();
+        assertTrue(demoteStarted.await(5, TimeUnit.SECONDS));
+
+        // Wait briefly for demoter to contend on ticketLockArea; without serialization it completes immediately and evicts
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150L);
+        while (demoter.isAlive() && demoter.getState() == Thread.State.RUNNABLE && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        releaseLock.countDown();
+        ticketAdder.join(5_000L);
+        demoter.join(5_000L);
+
+        assertNull(ticketThreadErr.get(), () -> "Ticket thread threw: " + ticketThreadErr.get());
+        assertNull(demoteErr.get(), () -> "Demote thread threw: " + demoteErr.get());
+        assertFalse(demoted.get(), "Stub demotion must wait on ticketLockArea and observe the newly added non-visual ticket");
+        assertTrue(holder.paper$isInRegioniser(), "Holder with active non-visual ticket must remain admitted in ThreadedRegionizer");
+    }
+
+    @Test
+    void concurrentAddAndRemoveInSameRegionSectionNeverLosesBitsetOrCount() throws Exception {
+        final ServerLevel world = Mockito.mock(ServerLevel.class);
+        @SuppressWarnings("unchecked")
+        final net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimKey =
+            Mockito.mock(net.minecraft.resources.ResourceKey.class);
+        Mockito.when(dimKey.identifier()).thenReturn(net.minecraft.resources.Identifier.withDefaultNamespace("overworld"));
+        Mockito.when(world.dimension()).thenReturn(dimKey);
+
+        final ThreadedRegionizer.RegionCallbacks<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> callbacks =
+            new ThreadedRegionizer.RegionCallbacks<>() {
+                @Override public TickRegions.TickRegionSectionData createNewSectionData(final int sx, final int sz, final int shift) { return null; }
+                @Override public TickRegions.TickRegionData createNewData(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> forRegion) { return Mockito.mock(TickRegions.TickRegionData.class); }
+                @Override public void onRegionCreate(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionDestroy(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionActive(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void onRegionInactive(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {}
+                @Override public void preMerge(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> from, final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> into) {}
+                @Override public void preSplit(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> from, final List<ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData>> into) {}
+            };
+
+        final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> regioniser =
+            new ThreadedRegionizer<>(8, 0.5D, 1, 1, 4, world, callbacks);
+
+        // Pin one anchor chunk in section (0, 0) so fast-path (!isEmpty / !hasOnlyOneChunk) is exercised
+        // heavily alongside 0 <-> 1 transitions across 4 concurrent threads owning disjoint chunks in the same section.
+        regioniser.addChunk(0, 0);
+
+        final int threads = 4;
+        final int iterations = 600;
+        final CountDownLatch startGate = new CountDownLatch(1);
+        final AtomicReference<Throwable> firstError = new AtomicReference<>();
+        final Thread[] workers = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            workers[t] = new Thread(() -> {
+                try {
+                    startGate.await();
+                    for (int iter = 0; iter < iterations && firstError.get() == null; iter++) {
+                        // Each thread owns 4 disjoint chunks in the same 64-bit word (z = 0..3, x = 1..15)
+                        // so concurrent bitwise |= and &= ~ directly contend on chunksBitset[0] and chunkCount.
+                        final int baseX = 1 + tid * 3;
+                        for (int dx = 0; dx < 3; dx++) {
+                            regioniser.addChunk(baseX + dx, 0);
+                        }
+                        for (int dx = 0; dx < 3; dx++) {
+                            regioniser.removeChunk(baseX + dx, 0);
+                        }
+                    }
+                } catch (final Throwable err) {
+                    firstError.compareAndSet(null, err);
+                }
+            }, "SectionRaceWorker-" + tid);
+            workers[t].start();
+        }
+        startGate.countDown();
+        for (final Thread w : workers) {
+            w.join(15_000L);
+            assertFalse(w.isAlive(), "Worker thread must finish without deadlock");
+        }
+        assertNull(firstError.get(), () -> "Concurrent section addChunk/removeChunk threw: " + firstError.get());
+
+        // Anchor chunk (0, 0) must still be present and removing it must leave chunkCount == 0 cleanly
+        regioniser.removeChunk(0, 0);
+        final Field sectionsField = ThreadedRegionizer.class.getDeclaredField("sections");
+        sectionsField.setAccessible(true);
+        final Object sectionsMap = sectionsField.get(regioniser);
+        final Method getMethod = sectionsMap.getClass().getMethod("get", long.class);
+        final var section = (ThreadedRegionizer.ThreadedRegionSection<?, ?>) getMethod.invoke(
+            sectionsMap,
+            CoordinateUtils.getChunkKey(0, 0)
+        );
+        assertNotNull(section);
+        assertTrue(section.getChunks().isEmpty(), "All chunks in section (0, 0) must be removed cleanly");
+        final Field chunkCountField = section.getClass().getDeclaredField("chunkCount");
+        chunkCountField.setAccessible(true);
+        assertEquals(0, chunkCountField.getInt(section), "chunkCount must return cleanly to 0 with zero drift");
+    }
+
+    @Test
+    void hasNonVisualTicketsNeverThrowsOnConcurrentTicketMutation() throws Exception {
+        final ServerLevel world = Mockito.mock(ServerLevel.class);
+        final ServerChunkCache chunkCache = Mockito.mock(ServerChunkCache.class);
+        Mockito.when(world.getChunkSource()).thenReturn(chunkCache);
+        final ChunkTaskScheduler taskScheduler = Mockito.mock(ChunkTaskScheduler.class);
+        final ChunkHolderManager manager = new ChunkHolderManager(world, taskScheduler);
+        setField(taskScheduler, "chunkHolderManager", manager);
+
+        PaperThreadingSpi.setSimulationOnlyRegionizerAdmissionEnabled(true);
+        final long key = CoordinateUtils.getChunkKey(40, 0);
+
+        // Keep at least one ticket present so the TicketSet stays resident while other tickets churn rapidly
+        manager.addTicketAtLevel(
+            RegionizedPlayerChunkLoader.PLAYER_TICKET,
+            key,
+            ChunkHolderManager.FULL_LOADED_TICKET_LEVEL,
+            1L
+        );
+
+        final CountDownLatch startGate = new CountDownLatch(1);
+        final AtomicBoolean running = new AtomicBoolean(true);
+        final AtomicReference<Throwable> firstErr = new AtomicReference<>();
+
+        final Thread writer = new Thread(() -> {
+            try {
+                startGate.await();
+                for (int i = 0; i < 4_000 && firstErr.get() == null; i++) {
+                    final long id = 100L + (i & 7);
+                    manager.addTicketAtLevel(
+                        ChunkTaskScheduler.CHUNK_LOAD,
+                        key,
+                        ChunkHolderManager.FULL_LOADED_TICKET_LEVEL,
+                        id
+                    );
+                    manager.addTicketAtLevel(
+                        RegionizedPlayerChunkLoader.PLAYER_TICKET_DELAYED,
+                        key,
+                        ChunkHolderManager.FULL_LOADED_TICKET_LEVEL,
+                        id + 1000L
+                    );
+                    manager.removeTicketAtLevel(
+                        ChunkTaskScheduler.CHUNK_LOAD,
+                        key,
+                        ChunkHolderManager.FULL_LOADED_TICKET_LEVEL,
+                        id
+                    );
+                    manager.removeTicketAtLevel(
+                        RegionizedPlayerChunkLoader.PLAYER_TICKET_DELAYED,
+                        key,
+                        ChunkHolderManager.FULL_LOADED_TICKET_LEVEL,
+                        id + 1000L
+                    );
+                }
+            } catch (final Throwable t) {
+                firstErr.compareAndSet(null, t);
+            } finally {
+                running.set(false);
+            }
+        }, "TicketMutator");
+
+        final Thread[] readers = new Thread[2];
+        for (int r = 0; r < readers.length; r++) {
+            readers[r] = new Thread(() -> {
+                try {
+                    startGate.await();
+                    while (running.get() && firstErr.get() == null) {
+                        manager.hasNonVisualTickets(40, 0);
+                        manager.shouldAdmitToRegionizer(40, 0, ChunkHolderManager.FULL_LOADED_TICKET_LEVEL);
+                    }
+                } catch (final Throwable t) {
+                    firstErr.compareAndSet(null, t);
+                }
+            }, "NonVisualReader-" + r);
+            readers[r].start();
+        }
+        writer.start();
+        startGate.countDown();
+        writer.join(15_000L);
+        for (final Thread reader : readers) {
+            reader.join(15_000L);
+            assertFalse(reader.isAlive(), "Reader thread must terminate cleanly");
+        }
+        assertNull(firstErr.get(), () -> "Concurrent hasNonVisualTickets threw: " + firstErr.get());
+        assertFalse(manager.hasNonVisualTickets(40, 0), "Only pure visual PLAYER_TICKET should remain");
+
+        // Verify non-visual ticket add/remove/replace visibility
+        manager.addTicketAtLevel(
+            ChunkTaskScheduler.CHUNK_LOAD,
+            key,
+            ChunkHolderManager.FULL_LOADED_TICKET_LEVEL,
+            777L
+        );
+        assertTrue(manager.hasNonVisualTickets(40, 0), "Non-visual CHUNK_LOAD must report true");
+        manager.removeTicketAtLevel(
+            ChunkTaskScheduler.CHUNK_LOAD,
+            key,
+            ChunkHolderManager.FULL_LOADED_TICKET_LEVEL,
+            777L
+        );
+        assertFalse(manager.hasNonVisualTickets(40, 0), "Removing last non-visual ticket must return false");
     }
 }

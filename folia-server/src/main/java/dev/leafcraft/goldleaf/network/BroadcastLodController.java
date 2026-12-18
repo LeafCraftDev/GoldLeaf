@@ -41,6 +41,7 @@ public final class BroadcastLodController {
     public static final int RING_3 = 3;
 
     private static final int COMBAT_PIN_WINDOW_TICKS = 100;
+    private static final int MSPT_ENTER_DEBOUNCE_TICKS = 40; // 2 s sustained overload before MSPT-only LOD entry
     private static final int RING2_MODERATE_STRIDE = 2; // 10 Hz
     private static final int RING2_SEVERE_STRIDE = 4;   // 5 Hz
     private static final int RING3_STRIDE = 10;         // 2 Hz
@@ -57,6 +58,7 @@ public final class BroadcastLodController {
 
     private int peakViewersInTick;
     private double lastEwmaMspt;
+    private int msptOverloadTicks;
 
     /**
      * Classifies a broadcast-eligible packet as critical (never decimated), cosmetic relative
@@ -81,8 +83,16 @@ public final class BroadcastLodController {
         if (source == null) {
             return false;
         }
-        if (source.isVehicle() || source.isPassenger()) {
+        if (source.isPassenger() && source instanceof LivingEntity) {
             return true;
+        }
+        if (source.isVehicle()) {
+            final java.util.List<Entity> passengers = source.getPassengers();
+            for (int i = 0, n = passengers.size(); i < n; i++) {
+                if (passengers.get(i) instanceof LivingEntity) {
+                    return true;
+                }
+            }
         }
         if (source instanceof LivingEntity living) {
             if (living.hurtTime > 0 || living.isSwinging()) {
@@ -102,10 +112,13 @@ public final class BroadcastLodController {
 
     /**
      * Updates hysteresis state at the start of a region tracker tick using {@link GoldLeafConfig}.
+     * Requires {@value #MSPT_ENTER_DEBOUNCE_TICKS} consecutive overloaded ticks for MSPT-only
+     * entry when viewer count is below {@code enterViewers} so transient join-ramp spikes do not
+     * self-trap moderate crowds in {@link Mode#CROWD_LOD} ({@code goldleaf-ADR-051}).
      */
     public void beginTrackerTick(final int regionPlayerCount, final double ewmaMspt) {
         final GoldLeafConfig.Network net = GoldLeafConfig.get().network;
-        this.beginTrackerTickWithConfig(
+        this.beginTrackerTickInternal(
             regionPlayerCount,
             ewmaMspt,
             net.broadcastLodEnabled,
@@ -114,7 +127,8 @@ public final class BroadcastLodController {
             net.broadcastLodEnterMspt,
             net.broadcastLodExitMspt,
             net.broadcastLodRing1Radius,
-            net.broadcastLodRing2Radius
+            net.broadcastLodRing2Radius,
+            MSPT_ENTER_DEBOUNCE_TICKS
         );
     }
 
@@ -131,6 +145,32 @@ public final class BroadcastLodController {
         final double exitMspt,
         final int ring1Radius,
         final int ring2Radius
+    ) {
+        this.beginTrackerTickInternal(
+            observedViewers,
+            ewmaMspt,
+            enabled,
+            enterViewers,
+            exitViewers,
+            enterMspt,
+            exitMspt,
+            ring1Radius,
+            ring2Radius,
+            1
+        );
+    }
+
+    private void beginTrackerTickInternal(
+        final int observedViewers,
+        final double ewmaMspt,
+        final boolean enabled,
+        final int enterViewers,
+        final int exitViewers,
+        final double enterMspt,
+        final double exitMspt,
+        final int ring1Radius,
+        final int ring2Radius,
+        final int msptEnterDebounceTicks
     ) {
         this.enabled = enabled;
         this.enterViewers = Math.max(16, enterViewers);
@@ -149,16 +189,25 @@ public final class BroadcastLodController {
         if (!this.enabled) {
             this.mode = Mode.NORMAL;
             this.severeLoad = false;
+            this.msptOverloadTicks = 0;
             return;
         }
 
+        if (ewmaMspt >= this.enterMspt) {
+            this.msptOverloadTicks = Math.min(Integer.MAX_VALUE - 1, this.msptOverloadTicks + 1);
+        } else {
+            this.msptOverloadTicks = 0;
+        }
+
         if (this.mode == Mode.NORMAL) {
-            if (effectiveViewers >= this.enterViewers || ewmaMspt >= this.enterMspt) {
+            if (effectiveViewers >= this.enterViewers
+                || this.msptOverloadTicks >= Math.max(1, msptEnterDebounceTicks)) {
                 this.mode = Mode.CROWD_LOD;
             }
         } else {
             if (effectiveViewers <= this.exitViewers && ewmaMspt <= this.exitMspt) {
                 this.mode = Mode.NORMAL;
+                this.msptOverloadTicks = 0;
             }
         }
         this.severeLoad = this.mode == Mode.CROWD_LOD
@@ -245,5 +294,6 @@ public final class BroadcastLodController {
         this.severeLoad = false;
         this.peakViewersInTick = 0;
         this.lastEwmaMspt = 0.0D;
+        this.msptOverloadTicks = 0;
     }
 }

@@ -96,18 +96,27 @@ public final class PaperCompatIntakeSpi {
         return p.evaluateArchive(jarPath, foliaSupported);
     }
 
+    public static boolean isPaperLibEnvironmentClassName(final @Nullable String internalClassName) {
+        return internalClassName != null
+            && (internalClassName.endsWith("/environments/Environment")
+                || "io/papermc/lib/environments/Environment".equals(internalClassName));
+    }
+
     public static byte[] transformClassIfNeeded(
         final @Nullable Path jarPath,
         final String internalClassName,
         final byte[] originalClassBytes,
         final boolean foliaSupported
     ) {
-        if (foliaSupported || PaperCompatLocalitySpi.isStrictLocalityMode()) {
+        if (PaperCompatLocalitySpi.isStrictLocalityMode()) {
+            return originalClassBytes;
+        }
+        if (foliaSupported && !isPaperLibEnvironmentClassName(internalClassName)) {
             return originalClassBytes;
         }
         final Provider p = provider;
         return p != null
-            ? p.transformClassIfNeeded(jarPath, internalClassName, originalClassBytes, false)
+            ? p.transformClassIfNeeded(jarPath, internalClassName, originalClassBytes, foliaSupported)
             : originalClassBytes;
     }
 }

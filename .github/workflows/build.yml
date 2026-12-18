@@ -7,9 +7,60 @@ on:
   pull_request:
 
 jobs:
+  # Stage 0 deterministic PR intake gate & diff-scoped PIT planner (< 5 s).
+  # Runs on pull_request before compiling Minecraft so testless or speculative
+  # PRs fail fast without burning heavy Gradle/native CI minutes.
+  pr-intake:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.intake.outputs.status }}
+      route_tier: ${{ steps.intake.outputs.route_tier }}
+      honeypot_triggered: ${{ steps.intake.outputs.honeypot_triggered }}
+      heavy_bypassed: ${{ steps.intake.outputs.heavy_bypassed }}
+      has_pit: ${{ steps.intake.outputs.has_pit }}
+      pit_targets: ${{ steps.intake.outputs.pit_targets }}
+      pit_tests: ${{ steps.intake.outputs.pit_tests }}
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Run Stage 0 PR intake gate
+        id: intake
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+        run: |
+          python3 scripts/pr_intake_gate.py \
+            --base "$PR_BASE_SHA" \
+            --head HEAD \
+            --pr-body-env PR_BODY \
+            --pr-title "$PR_TITLE" \
+            --pr-labels "$PR_LABELS" \
+            --pr-author "$PR_AUTHOR" \
+            --repo-owner "$REPO_OWNER" \
+            --author-association "$AUTHOR_ASSOCIATION" \
+            --json-out pr-intake-report.json
+      - name: Upload PR intake report
+        if: always() && hashFiles('pr-intake-report.json') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-intake-report
+          path: pr-intake-report.json
+          retention-days: 7
+
   build:
-    # Only run on PRs if the source branch is on someone else's repo
-    if: ${{ github.event_name != 'pull_request' || github.repository != github.event.pull_request.head.repo.full_name }}
+    needs: [pr-intake]
+    # Run on push or on fork PRs once Stage 0 intake passes (same-repo PRs build on push).
+    if: ${{ !cancelled() && needs.pr-intake.result != 'failure' && needs.pr-intake.result != 'cancelled' && (github.event_name != 'pull_request' || github.repository != github.event.pull_request.head.repo.full_name) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,26 +89,61 @@ jobs:
       - name: Build
         run: ./gradlew build --stacktrace
 
+      - name: Canary Stress & Fuzz Suites
+        run: ./gradlew :folia-server:canaryTest --stacktrace
+
+      - name: Native C11 Sanitizers (ASan + UBSan)
+        run: ./gradlew :folia-server:testGoldLeafNativeSanitizers :folia-server:testGoldLeafWorldgenVanillaSanitizers --stacktrace
+
+      - name: Native C11 Smoke Fuzzing (libFuzzer + ASan + UBSan)
+        run: ./gradlew fuzzGoldLeafNativeSmoke --console=plain --stacktrace
+
       - name: Generate Native Compile Commands & JaCoCo Coverage
         run: ./gradlew generateGoldLeafNativeCompileCommands :folia-api:jacocoTestReport :folia-server:jacocoTestReport --stacktrace
+
+      - name: Changed-Line Coverage Gate (min 80%)
+        if: github.event_name == 'pull_request' && needs.pr-intake.outputs.heavy_bypassed != 'true'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/diff_coverage.py --baseline "$PR_BASE_SHA" --min 0.80
+
+      - name: Diff-Scoped PIT Mutation Gate (PRs)
+        if: github.event_name == 'pull_request' && needs.pr-intake.outputs.has_pit == 'true' && needs.pr-intake.outputs.heavy_bypassed != 'true'
+        env:
+          PIT_TARGETS: ${{ needs.pr-intake.outputs.pit_targets }}
+          PIT_TESTS: ${{ needs.pr-intake.outputs.pit_tests }}
+        run: |
+          ./gradlew :folia-server:pitest -Pmutation \
+            -PmutationTargets="$PIT_TARGETS" \
+            -PmutationTests="$PIT_TESTS" \
+            -PmutationThreshold=60 \
+            --no-daemon --stacktrace
 
       - name: Test Python Tooling (Launcher & Patch Audit)
         run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
       - name: Native C11 Static Analysis (clang-tidy)
         run: |
+          set -euo pipefail
           mkdir -p build/reports/goldleaf-patch-audit
-          if command -v clang-tidy >/dev/null 2>&1; then
-            clang-tidy -p folia-server/build/native \
-              -checks='-*,bugprone-*,cert-*,clang-analyzer-*,-bugprone-casting-through-void,-bugprone-easily-swappable-parameters,-bugprone-multi-level-implicit-pointer-conversion,-bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,-cert-err33-c,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.performance.Padding' \
-              folia-server/native/goldleaf_opencl.c \
-              folia-server/native/goldleaf_native_core.c \
-              folia-server/native/goldleaf_native_avx2.c \
-              folia-server/native/goldleaf_worldgen_vanilla.c \
-              > build/reports/goldleaf-patch-audit/clang-tidy.log 2>&1 || true
-          else
-            echo "clang-tidy not installed on runner; skipping native clang-tidy pass."
+          if ! command -v clang-tidy >/dev/null 2>&1 || [[ ! -f /usr/include/vulkan/vulkan.h ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang-tidy libvulkan-dev
           fi
+          clang-tidy -p folia-server/build/native \
+            -checks='-*,bugprone-*,cert-*,clang-analyzer-*,-bugprone-casting-through-void,-bugprone-easily-swappable-parameters,-bugprone-multi-level-implicit-pointer-conversion,-bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,-cert-err33-c,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.performance.Padding' \
+            --warnings-as-errors='*' \
+            folia-server/native/goldleaf_opencl.c \
+            folia-server/native/goldleaf_vulkan.c \
+            folia-server/native/goldleaf_native_core.c \
+            folia-server/native/goldleaf_compute_ring.c \
+            folia-server/native/goldleaf_native_avx2.c \
+            folia-server/native/goldleaf_native_avx512.c \
+            folia-server/native/goldleaf_worldgen_vanilla.c \
+            > build/reports/goldleaf-patch-audit/clang-tidy.log 2>&1 || {
+              cat build/reports/goldleaf-patch-audit/clang-tidy.log
+              exit 1
+            }
 
       - name: Patch-Hunk Static Audit
         run: ./gradlew patchStaticAudit --stacktrace
@@ -79,3 +165,56 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew sonar --stacktrace
+
+  # Single required status check for Branch Rulesets & fork-safe PR review routing.
+  ci-ok:
+    needs: [pr-intake, build]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Write PR gate summary
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          ROUTE_TIER: ${{ needs.pr-intake.outputs.route_tier }}
+          HONEYPOT_TRIGGERED: ${{ needs.pr-intake.outputs.honeypot_triggered }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          jobs = {k: v.get("result", "unknown") for k, v in needs.items()}
+          failed = [k for k, r in jobs.items() if r in {"failure", "cancelled"}]
+          summary = {
+              "pr_number": int(os.environ["PR_NUMBER"]),
+              "head_sha": os.environ["HEAD_SHA"],
+              "overall": "FAIL" if failed else "PASS",
+              "failed_jobs": failed,
+              "jobs": jobs,
+              "route_tier": os.environ.get("ROUTE_TIER") or "standard",
+              "honeypot_triggered": os.environ.get("HONEYPOT_TRIGGERED") == "true",
+          }
+          with open("pr-gate-summary.json", "w", encoding="utf-8") as fh:
+              json.dump(summary, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - name: Upload PR gate summary
+        if: always() && github.event_name == 'pull_request' && hashFiles('pr-gate-summary.json') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-gate-summary
+          path: pr-gate-summary.json
+          retention-days: 7
+
+      - name: Check job results
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "*|*" cancelled "*) echo "A required job failed or was cancelled."; exit 1 ;;
+          esac

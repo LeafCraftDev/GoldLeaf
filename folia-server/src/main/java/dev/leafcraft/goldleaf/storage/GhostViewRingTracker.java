@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.storage;
 
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
@@ -42,6 +43,24 @@ public final class GhostViewRingTracker {
 
     /** Internal map sentinel for a ghosted chunk whose digest was invalidated while still on client. */
     public static final long INVALIDATED_SENTINEL = Long.MIN_VALUE + 1L;
+
+    /** Sentinel eviction sequence stamped on direct-streamed chunks never evicted from server RAM ({@code PAGER-04}). */
+    public static final long NEVER_EVICTED = -1L;
+
+    /** Bounded FIFO shadow ring capacity beyond {@code visualRadius} with O(1) index ({@code PAGER-04}). */
+    public static final int SHADOW_RING_CAPACITY = 2048;
+    private static final int SHADOW_RING_MASK = SHADOW_RING_CAPACITY - 1;
+    private static final int SHADOW_INDEX_CAPACITY = SHADOW_RING_CAPACITY * 2;
+    private static final int SHADOW_INDEX_MASK = SHADOW_INDEX_CAPACITY - 1;
+    private static final int SHADOW_INDEX_REHASH_THRESHOLD = (SHADOW_INDEX_CAPACITY * 3) / 4;
+    private static final int SHADOW_SLOT_EMPTY = -1;
+    private static final int SHADOW_SLOT_TOMBSTONE = -2;
+
+    private static final double REFAULT_EWMA_ALPHA = 0.25D;
+    private static final double SCAN_DECAY_FACTOR = 0.90D;
+    private static final double REFAULT_EXPAND_THRESHOLD = 0.18D;
+    private static final double SCAN_CONTRACT_THRESHOLD = 0.08D;
+    private static final int SCAN_STEPS_BEFORE_CONTRACT = 8;
 
     private static final long NORMALIZED_ABSENT_COLLISION = Long.MIN_VALUE + 2L;
     private static final long NORMALIZED_INVALIDATED_COLLISION = Long.MIN_VALUE + 3L;
@@ -122,6 +141,23 @@ public final class GhostViewRingTracker {
     private final @Nullable GhostChunkInvalidationRegistry invalidationRegistry;
     private final long viewerId;
     private final Long2LongOpenHashMap ghostDigests;
+    private final Long2LongOpenHashMap ghostEvictSeqs;
+    private final long[] shadowRingKeys = new long[SHADOW_RING_CAPACITY];
+    private final long[] shadowRingEvictSeqs = new long[SHADOW_RING_CAPACITY];
+    private final long[] shadowIndexKeys = new long[SHADOW_INDEX_CAPACITY];
+    private final int[] shadowIndexSlots = new int[SHADOW_INDEX_CAPACITY];
+    private int shadowRingHead;
+    private int shadowRingCount;
+    private int shadowIndexLiveCount;
+    private int shadowIndexTombstoneCount;
+
+    private long evictSeq;
+    private double refaultPressure;
+    private int effectiveEvictMargin;
+    private boolean adaptiveMarginActive;
+    private int consecutiveQuietSteps;
+    private long refaultHitCount;
+    private long directStreamedGhostCount;
 
     private long evictionCount;
     private long recallCount;
@@ -151,6 +187,11 @@ public final class GhostViewRingTracker {
         this.viewerId = viewerId;
         this.ghostDigests = new Long2LongOpenHashMap(INITIAL_MAP_CAPACITY);
         this.ghostDigests.defaultReturnValue(INVALIDATED_OR_ABSENT);
+        this.ghostEvictSeqs = new Long2LongOpenHashMap(INITIAL_MAP_CAPACITY);
+        this.ghostEvictSeqs.defaultReturnValue(NEVER_EVICTED);
+        Arrays.fill(this.shadowRingEvictSeqs, NEVER_EVICTED);
+        Arrays.fill(this.shadowIndexSlots, SHADOW_SLOT_EMPTY);
+        this.effectiveEvictMargin = nonNull.evictMarginBeyondSim();
     }
 
     public GhostViewRingTracker(
@@ -163,6 +204,12 @@ public final class GhostViewRingTracker {
         this.viewerId = viewerId;
         this.ghostDigests = new Long2LongOpenHashMap(INITIAL_MAP_CAPACITY);
         this.ghostDigests.defaultReturnValue(INVALIDATED_OR_ABSENT);
+        this.ghostEvictSeqs = new Long2LongOpenHashMap(INITIAL_MAP_CAPACITY);
+        this.ghostEvictSeqs.defaultReturnValue(NEVER_EVICTED);
+        Arrays.fill(this.shadowRingEvictSeqs, NEVER_EVICTED);
+        Arrays.fill(this.shadowIndexSlots, SHADOW_SLOT_EMPTY);
+        final Config initial = configSupplier.get();
+        this.effectiveEvictMargin = initial != null ? initial.evictMarginBeyondSim() : DEFAULT_EVICT_MARGIN_BEYOND_SIM;
     }
 
     /**
@@ -325,7 +372,8 @@ public final class GhostViewRingTracker {
             return false;
         }
         final long safeSim = Math.max(0, effectiveSimDistance);
-        final long rEvict = safeSim + cfg.evictMarginBeyondSim();
+        final long margin = this.adaptiveMarginActive ? Math.max(1, this.effectiveEvictMargin) : cfg.evictMarginBeyondSim();
+        final long rEvict = safeSim + margin;
         final long chebyshevDistance = Math.max(Math.abs((long) dx), Math.abs((long) dz));
         if (chebyshevDistance <= rEvict) {
             return false;
@@ -358,7 +406,8 @@ public final class GhostViewRingTracker {
     ) {
         final Config cfg = currentConfig();
         final long safeSim = Math.max(0, effectiveSimDistance);
-        final long rEvict = safeSim + cfg.evictMarginBeyondSim();
+        final long margin = this.adaptiveMarginActive ? Math.max(1, this.effectiveEvictMargin) : cfg.evictMarginBeyondSim();
+        final long rEvict = safeSim + margin;
         final long rRecall = Math.max(safeSim, rEvict - cfg.recallHysteresis());
         final long chebyshevDistance = Math.max(Math.abs((long) dx), Math.abs((long) dz));
         if (chebyshevDistance <= rRecall) {
@@ -387,17 +436,47 @@ public final class GhostViewRingTracker {
     }
 
     /**
-     * Records {@code chunkKey} as ghosted with its normalized {@code sectionEpochDigest} and
-     * registers the viewer in the attached {@link GhostChunkInvalidationRegistry} if present.
+     * Records {@code chunkKey} as ghosted after a server chunk eviction, incrementing the monotonic
+     * {@code evictSeq} counter ({@code goldleaf-ADR-047} {@code PAGER-04}).
      *
      * @return {@code true} if newly ghosted; {@code false} if already ghosted (digest refreshed)
      */
     public boolean markGhosted(final long chunkKey, final long sectionEpochDigest) {
+        return markGhosted(chunkKey, sectionEpochDigest, true);
+    }
+
+    /**
+     * Records a zero-hydration direct-streamed chunk ({@code DIRECT_IO_INFLIGHT -> GHOST_DIGEST})
+     * with {@code evictSeq = NEVER_EVICTED} without advancing {@code evictSeq}, preventing fresh
+     * streaming terrain from falsely triggering short refault distances ({@code PAGER-04}).
+     */
+    public boolean markDirectStreamedGhosted(final long chunkKey, final long sectionEpochDigest) {
+        return markGhosted(chunkKey, sectionEpochDigest, false);
+    }
+
+    /**
+     * Records {@code chunkKey} as ghosted with its normalized {@code sectionEpochDigest}, stamping
+     * monotonic {@code evictSeq} strictly when {@code fromServerEviction == true} ({@code PAGER-04}).
+     */
+    public boolean markGhosted(
+        final long chunkKey,
+        final long sectionEpochDigest,
+        final boolean fromServerEviction
+    ) {
         final long normalized = normalizeDigest(sectionEpochDigest);
         final long prev = this.ghostDigests.put(chunkKey, normalized);
         final boolean newlyGhosted = (prev == INVALIDATED_OR_ABSENT);
-        if (newlyGhosted) {
-            this.evictionCount++;
+        if (fromServerEviction) {
+            if (newlyGhosted) {
+                this.evictionCount++;
+            }
+            this.evictSeq++;
+            this.ghostEvictSeqs.put(chunkKey, this.evictSeq);
+        } else {
+            if (newlyGhosted) {
+                this.directStreamedGhostCount++;
+            }
+            this.ghostEvictSeqs.put(chunkKey, NEVER_EVICTED);
         }
         if (this.invalidationRegistry != null) {
             this.invalidationRegistry.registerGhost(this.viewerId, chunkKey);
@@ -448,11 +527,36 @@ public final class GhostViewRingTracker {
      *         or was invalidated locally or by a cross-viewer mutation
      */
     public long pollRecallDigest(final long chunkKey) {
+        return pollRecallDigest(chunkKey, 0, currentConfig().evictMarginBeyondSim(), 0.0D);
+    }
+
+    /**
+     * Removes {@code chunkKey} from the ghost ring and updates refault-distance adaptive eviction
+     * telemetry ({@code goldleaf-ADR-047} {@code PAGER-04}).
+     *
+     * @param activeWorkingSetChunks Chebyshev active set size {@code (2 * (sim + margin) + 1)^2}
+     *                               (pass {@code <= 0} to skip adaptive margin updates)
+     * @param maxEvictMargin         upper bound {@code max(1, visualRadius - simRadius)}
+     * @param heapUsedRatio          current tenured heap occupancy ratio in {@code [0.0, 1.0]}
+     */
+    public long pollRecallDigest(
+        final long chunkKey,
+        final int activeWorkingSetChunks,
+        final int maxEvictMargin,
+        final double heapUsedRatio
+    ) {
         final long stored = this.ghostDigests.remove(chunkKey);
+        final long recordedEvictSeq = this.ghostEvictSeqs.remove(chunkKey);
         if (stored == INVALIDATED_OR_ABSENT) {
+            if (activeWorkingSetChunks > 0) {
+                recordShadowRefaultCheck(chunkKey, activeWorkingSetChunks, maxEvictMargin, heapUsedRatio);
+            }
             return INVALIDATED_OR_ABSENT;
         }
         this.recallCount++;
+        if (activeWorkingSetChunks > 0 && recordedEvictSeq != NEVER_EVICTED) {
+            applyRefaultSample(this.evictSeq - recordedEvictSeq, activeWorkingSetChunks, maxEvictMargin, heapUsedRatio);
+        }
         final boolean externallyInvalidated = this.invalidationRegistry != null
             && this.invalidationRegistry.unregisterGhostAndPollInvalidated(this.viewerId, chunkKey);
         if (stored == INVALIDATED_SENTINEL) {
@@ -463,6 +567,207 @@ public final class GhostViewRingTracker {
             return INVALIDATED_OR_ABSENT;
         }
         return stored;
+    }
+
+    /**
+     * Checks whether {@code chunkKey} re-entered from the bounded beyond-visual shadow ring
+     * ({@value #SHADOW_RING_CAPACITY} entries) and updates refault pressure if found ({@code PAGER-04}).
+     */
+    public boolean recordShadowRefaultCheck(
+        final long chunkKey,
+        final int activeWorkingSetChunks,
+        final int maxEvictMargin,
+        final double heapUsedRatio
+    ) {
+        final long shadowSeq = removeFromShadowRing(chunkKey);
+        if (shadowSeq == NEVER_EVICTED) {
+            return false;
+        }
+        if (activeWorkingSetChunks > 0) {
+            applyRefaultSample(this.evictSeq - shadowSeq, activeWorkingSetChunks, maxEvictMargin, heapUsedRatio);
+        }
+        return true;
+    }
+
+    /**
+     * Advances the monotonic anti-stall decay cadence on a player chunk-step or fixed tick window
+     * without refaults, contracting {@link #effectiveEvictMargin()} back toward {@code 1} during
+     * straight-line exploration scans even when outer evictions have frozen ({@code PAGER-04}).
+     */
+    public void onChunkTravelStep(final int maxEvictMargin, final double heapUsedRatio) {
+        this.adaptiveMarginActive = true;
+        this.refaultPressure *= SCAN_DECAY_FACTOR;
+        if (this.refaultPressure < 1e-4D) {
+            this.refaultPressure = 0.0D;
+        }
+        this.consecutiveQuietSteps++;
+        final int safeMax = Math.max(1, maxEvictMargin);
+        final int heapCeiling = Double.isFinite(heapUsedRatio) && heapUsedRatio >= HIGH_PRESSURE_HEAP_RATIO
+            ? Math.min(safeMax, Math.max(1, currentConfig().evictMarginBeyondSim()))
+            : safeMax;
+        if (this.effectiveEvictMargin > heapCeiling) {
+            this.effectiveEvictMargin = heapCeiling;
+        }
+        if (this.refaultPressure <= SCAN_CONTRACT_THRESHOLD
+            && this.consecutiveQuietSteps >= SCAN_STEPS_BEFORE_CONTRACT
+            && this.effectiveEvictMargin > 1) {
+            this.effectiveEvictMargin--;
+            this.consecutiveQuietSteps = 0;
+        }
+    }
+
+    private void applyRefaultSample(
+        final long refaultDistance,
+        final int activeWorkingSetChunks,
+        final int maxEvictMargin,
+        final double heapUsedRatio
+    ) {
+        this.adaptiveMarginActive = true;
+        final int safeMax = Math.max(1, maxEvictMargin);
+        final boolean shortRefault = refaultDistance >= 0L && refaultDistance <= activeWorkingSetChunks;
+        if (shortRefault) {
+            this.refaultHitCount++;
+            this.consecutiveQuietSteps = 0;
+            this.refaultPressure = this.refaultPressure + REFAULT_EWMA_ALPHA * (1.0D - this.refaultPressure);
+            final boolean heapSafe = !Double.isFinite(heapUsedRatio) || heapUsedRatio < HIGH_PRESSURE_HEAP_RATIO;
+            if (heapSafe && this.refaultPressure >= REFAULT_EXPAND_THRESHOLD && this.effectiveEvictMargin < safeMax) {
+                this.effectiveEvictMargin++;
+            }
+        } else {
+            this.refaultPressure *= SCAN_DECAY_FACTOR;
+            this.consecutiveQuietSteps++;
+            if (this.refaultPressure <= SCAN_CONTRACT_THRESHOLD
+                && this.consecutiveQuietSteps >= SCAN_STEPS_BEFORE_CONTRACT
+                && this.effectiveEvictMargin > 1) {
+                this.effectiveEvictMargin--;
+                this.consecutiveQuietSteps = 0;
+            }
+        }
+        if (Double.isFinite(heapUsedRatio) && heapUsedRatio >= CRITICAL_PRESSURE_HEAP_RATIO) {
+            this.effectiveEvictMargin = 1;
+        } else if (this.effectiveEvictMargin > safeMax) {
+            this.effectiveEvictMargin = safeMax;
+        }
+    }
+
+    private void recordInShadowRing(final long chunkKey, final long recordedEvictSeq) {
+        if (recordedEvictSeq == NEVER_EVICTED) {
+            return;
+        }
+        final int idx = this.shadowRingHead;
+        if (this.shadowRingCount == SHADOW_RING_CAPACITY && this.shadowRingEvictSeqs[idx] != NEVER_EVICTED) {
+            removeShadowIndexIfSlotMatches(this.shadowRingKeys[idx], idx);
+            this.shadowRingEvictSeqs[idx] = NEVER_EVICTED;
+        }
+        this.shadowRingKeys[idx] = chunkKey;
+        this.shadowRingEvictSeqs[idx] = recordedEvictSeq;
+        this.shadowRingHead = (idx + 1) & SHADOW_RING_MASK;
+        if (this.shadowRingCount < SHADOW_RING_CAPACITY) {
+            this.shadowRingCount++;
+        }
+        putShadowIndex(chunkKey, idx);
+    }
+
+    private long removeFromShadowRing(final long chunkKey) {
+        if (this.shadowIndexLiveCount == 0) {
+            return NEVER_EVICTED;
+        }
+        int pos = shadowHash(chunkKey);
+        for (int probe = 0; probe < SHADOW_INDEX_CAPACITY; probe++) {
+            final int slot = this.shadowIndexSlots[pos];
+            if (slot == SHADOW_SLOT_EMPTY) {
+                return NEVER_EVICTED;
+            }
+            if (slot >= 0 && this.shadowIndexKeys[pos] == chunkKey) {
+                final long seq = this.shadowRingEvictSeqs[slot];
+                this.shadowRingEvictSeqs[slot] = NEVER_EVICTED;
+                this.shadowIndexSlots[pos] = SHADOW_SLOT_TOMBSTONE;
+                this.shadowIndexLiveCount--;
+                this.shadowIndexTombstoneCount++;
+                return seq;
+            }
+            pos = (pos + 1) & SHADOW_INDEX_MASK;
+        }
+        return NEVER_EVICTED;
+    }
+
+    private void putShadowIndex(final long chunkKey, final int ringSlot) {
+        if (this.shadowIndexLiveCount + this.shadowIndexTombstoneCount >= SHADOW_INDEX_REHASH_THRESHOLD) {
+            rehashShadowIndex();
+        }
+        int pos = shadowHash(chunkKey);
+        int firstTombstone = -1;
+        for (int probe = 0; probe < SHADOW_INDEX_CAPACITY; probe++) {
+            final int slot = this.shadowIndexSlots[pos];
+            if (slot == SHADOW_SLOT_EMPTY) {
+                final int insertPos = firstTombstone >= 0 ? firstTombstone : pos;
+                if (firstTombstone >= 0) {
+                    this.shadowIndexTombstoneCount--;
+                }
+                this.shadowIndexKeys[insertPos] = chunkKey;
+                this.shadowIndexSlots[insertPos] = ringSlot;
+                this.shadowIndexLiveCount++;
+                return;
+            }
+            if (slot == SHADOW_SLOT_TOMBSTONE) {
+                if (firstTombstone < 0) {
+                    firstTombstone = pos;
+                }
+            } else if (this.shadowIndexKeys[pos] == chunkKey) {
+                if (slot != ringSlot) {
+                    this.shadowRingEvictSeqs[slot] = NEVER_EVICTED;
+                }
+                this.shadowIndexSlots[pos] = ringSlot;
+                return;
+            }
+            pos = (pos + 1) & SHADOW_INDEX_MASK;
+        }
+        rehashShadowIndex();
+        putShadowIndex(chunkKey, ringSlot);
+    }
+
+    private void removeShadowIndexIfSlotMatches(final long chunkKey, final int expectedSlot) {
+        int pos = shadowHash(chunkKey);
+        for (int probe = 0; probe < SHADOW_INDEX_CAPACITY; probe++) {
+            final int slot = this.shadowIndexSlots[pos];
+            if (slot == SHADOW_SLOT_EMPTY) {
+                return;
+            }
+            if (slot >= 0 && this.shadowIndexKeys[pos] == chunkKey) {
+                if (slot == expectedSlot) {
+                    this.shadowIndexSlots[pos] = SHADOW_SLOT_TOMBSTONE;
+                    this.shadowIndexLiveCount--;
+                    this.shadowIndexTombstoneCount++;
+                }
+                return;
+            }
+            pos = (pos + 1) & SHADOW_INDEX_MASK;
+        }
+    }
+
+    private void rehashShadowIndex() {
+        Arrays.fill(this.shadowIndexSlots, SHADOW_SLOT_EMPTY);
+        this.shadowIndexLiveCount = 0;
+        this.shadowIndexTombstoneCount = 0;
+        for (int slot = 0; slot < SHADOW_RING_CAPACITY; slot++) {
+            if (this.shadowRingEvictSeqs[slot] == NEVER_EVICTED) {
+                continue;
+            }
+            final long key = this.shadowRingKeys[slot];
+            int pos = shadowHash(key);
+            while (this.shadowIndexSlots[pos] != SHADOW_SLOT_EMPTY) {
+                pos = (pos + 1) & SHADOW_INDEX_MASK;
+            }
+            this.shadowIndexKeys[pos] = key;
+            this.shadowIndexSlots[pos] = slot;
+            this.shadowIndexLiveCount++;
+        }
+    }
+
+    private static int shadowHash(final long key) {
+        long z = (key ^ (key >>> 33)) * 0xFF51_AFD7_ED55_8CCDL;
+        z = (z ^ (z >>> 33)) * 0xC4CE_B9FE_1A85_EC53L;
+        return (int) (z ^ (z >>> 33)) & SHADOW_INDEX_MASK;
     }
 
     /**
@@ -510,8 +815,12 @@ public final class GhostViewRingTracker {
      */
     public boolean onLeaveBroadcastView(final long chunkKey) {
         final long removed = this.ghostDigests.remove(chunkKey);
+        final long recordedEvictSeq = this.ghostEvictSeqs.remove(chunkKey);
         if (removed == INVALIDATED_OR_ABSENT) {
             return false;
+        }
+        if (recordedEvictSeq != NEVER_EVICTED) {
+            recordInShadowRing(chunkKey, recordedEvictSeq);
         }
         if (this.invalidationRegistry != null) {
             this.invalidationRegistry.unregisterGhost(this.viewerId, chunkKey);
@@ -544,10 +853,42 @@ public final class GhostViewRingTracker {
         final int cleared = this.ghostDigests.size();
         this.ghostDigests.clear();
         this.ghostDigests.trim(INITIAL_MAP_CAPACITY);
+        this.ghostEvictSeqs.clear();
+        this.ghostEvictSeqs.trim(INITIAL_MAP_CAPACITY);
+        this.shadowRingHead = 0;
+        this.shadowRingCount = 0;
+        this.shadowIndexLiveCount = 0;
+        this.shadowIndexTombstoneCount = 0;
+        Arrays.fill(this.shadowRingEvictSeqs, NEVER_EVICTED);
+        Arrays.fill(this.shadowIndexSlots, SHADOW_SLOT_EMPTY);
         if (this.invalidationRegistry != null) {
             this.invalidationRegistry.unregisterViewer(this.viewerId);
         }
         return cleared;
+    }
+
+    public long currentEvictSeq() {
+        return this.evictSeq;
+    }
+
+    public double refaultPressure() {
+        return this.refaultPressure;
+    }
+
+    public int effectiveEvictMargin() {
+        return this.effectiveEvictMargin;
+    }
+
+    public int shadowRingCount() {
+        return this.shadowRingCount;
+    }
+
+    public long refaultHitCount() {
+        return this.refaultHitCount;
+    }
+
+    public long directStreamedGhostCount() {
+        return this.directStreamedGhostCount;
     }
 
     public int ghostedCount() {
