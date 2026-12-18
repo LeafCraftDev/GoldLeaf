@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
@@ -247,6 +248,20 @@ public final class PaperWorldgenSpi {
             return null;
         }
 
+        default boolean tryComputeChunkLightScoped(
+            final ChunkAccess chunk,
+            final Boolean[] emptySections,
+            final boolean hasSkyLight,
+            final Consumer<PrecomputedChunkLight> consumer
+        ) {
+            final PrecomputedChunkLight light = this.tryComputeChunkLight(chunk, emptySections, hasSkyLight);
+            if (light == null) {
+                return false;
+            }
+            consumer.accept(light);
+            return true;
+        }
+
         default @Nullable CompletableFuture<@Nullable PrecomputedChunkLight> tryComputeChunkLightAsync(
             final ChunkAccess chunk,
             final Boolean[] emptySections,
@@ -446,6 +461,16 @@ public final class PaperWorldgenSpi {
     ) {
         final Provider p = provider;
         return p != null ? p.tryComputeChunkLight(chunk, emptySections, hasSkyLight) : null;
+    }
+
+    public static boolean tryComputeChunkLightScoped(
+        final ChunkAccess chunk,
+        final Boolean[] emptySections,
+        final boolean hasSkyLight,
+        final Consumer<PrecomputedChunkLight> consumer
+    ) {
+        final Provider p = provider;
+        return p != null && p.tryComputeChunkLightScoped(chunk, emptySections, hasSkyLight, consumer);
     }
 
     public static @Nullable CompletableFuture<@Nullable PrecomputedChunkLight> tryComputeChunkLightAsync(

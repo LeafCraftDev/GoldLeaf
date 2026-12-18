@@ -126,7 +126,7 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
-@@ -240,7 +_,952 @@
+@@ -240,7 +_,1038 @@
      })
  }
  
@@ -163,6 +163,88 @@
 +val goldLeafVulkanSrcFile = layout.projectDirectory.file("native/goldleaf_vulkan.c")
 +val goldLeafJava25Launcher = project.javaToolchains.launcherFor {
 +    languageVersion.set(JavaLanguageVersion.of(25))
++}
++
++// GoldLeaf - [DSN-1] incremental 4-D server thread-ownership contract snapshot bundled into folia-server.jar
++abstract class GenerateServerOwnershipSnapshotTask : DefaultTask() {
++    @get:Classpath
++    abstract val cliClasspath: ConfigurableFileCollection
++
++    @get:InputFiles
++    @get:PathSensitive(PathSensitivity.RELATIVE)
++    abstract val serverClassesDir: DirectoryProperty
++
++    @get:InputFiles
++    @get:PathSensitive(PathSensitivity.RELATIVE)
++    abstract val apiClassesDir: DirectoryProperty
++
++    @get:OutputFile
++    abstract val contractsOutputFile: RegularFileProperty
++
++    @get:OutputFile
++    abstract val jsonOutputFile: RegularFileProperty
++
++    @get:LocalState
++    abstract val cacheDir: DirectoryProperty
++
++    @get:Internal
++    abstract val javaExecutable: Property<String>
++
++    @TaskAction
++    fun generate() {
++        val cacheFile = cacheDir.get().asFile.resolve("server-ownership-cache.bin")
++        val contractsOut = contractsOutputFile.get().asFile
++        val jsonOut = jsonOutputFile.get().asFile
++        cacheFile.parentFile.mkdirs()
++        contractsOut.parentFile.mkdirs()
++        jsonOut.parentFile.mkdirs()
++
++        val cp = cliClasspath.files.joinToString(File.pathSeparator) { it.absolutePath }
++        val cmd = listOf(
++            javaExecutable.get(),
++            "-Xmx2g",
++            "-cp", cp,
++            "io.github.dailystruggle.bytecode.ownership.ServerOwnershipCli",
++            "--classes", serverClassesDir.get().asFile.absolutePath,
++            "--classes", apiClassesDir.get().asFile.absolutePath,
++            "--cache", cacheFile.absolutePath,
++            "--out-contracts", contractsOut.absolutePath,
++            "--out-json", jsonOut.absolutePath
++        )
++        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
++        val output = proc.inputStream.bufferedReader().readText()
++        val exitCode = proc.waitFor()
++        if (output.isNotBlank()) {
++            logger.lifecycle(output.trim())
++        }
++        if (exitCode != 0) {
++            throw GradleException(
++                "generateServerOwnershipSnapshot failed (exit=$exitCode):\n$output"
++            )
++        }
++    }
++}
++
++val generateServerOwnershipSnapshot = tasks.register<GenerateServerOwnershipSnapshotTask>("generateServerOwnershipSnapshot") {
++    group = "build"
++    description = "Incrementally scans compiled folia-server and folia-api bytecode to bundle META-INF/goldleaf/server-ownership-contracts.bin."
++    dependsOn(verifyBytecodeApiFreshness)
++    cliClasspath.from(configurations.runtimeClasspath.map { cfg ->
++        cfg.filter { it.name.contains("bytecode-api") }
++    })
++    serverClassesDir.set(tasks.named<JavaCompile>("compileJava").flatMap { it.destinationDirectory })
++    apiClassesDir.set(project(":folia-api").tasks.named<JavaCompile>("compileJava").flatMap { it.destinationDirectory })
++    contractsOutputFile.set(layout.buildDirectory.file("generated/goldleaf-ownership/META-INF/goldleaf/server-ownership-contracts.bin"))
++    jsonOutputFile.set(layout.buildDirectory.file("goldleaf-ownership/server-ownership-report.json"))
++    cacheDir.set(layout.buildDirectory.dir("goldleaf-ownership"))
++    javaExecutable.set(goldLeafJava25Launcher.map { it.executablePath.asFile.absolutePath })
++}
++
++tasks.jar {
++    dependsOn(generateServerOwnershipSnapshot)
++    from(generateServerOwnershipSnapshot.flatMap { it.contractsOutputFile }) {
++        into("META-INF/goldleaf")
++    }
 +}
 +
 +val compileGoldLeafOpenClNative = tasks.register("compileGoldLeafOpenClNative") {
@@ -1013,6 +1095,10 @@
 +
 +tasks.named("compileJava") {
 +    dependsOn(verifyBytecodeApiFreshness)
++}
++
++tasks.named("check") {
++    dependsOn(testGoldLeafNativeSanitizers, testGoldLeafWorldgenVanillaSanitizers)
 +}
 +
 +tasks.named<Copy>("processResources") {

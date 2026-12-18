@@ -46,7 +46,8 @@ public final class OfflinePluginAuditCli {
         @Nullable Path markdownOut,
         boolean failOnWarn,
         OutputFormat format,
-        boolean sharded
+        boolean sharded,
+        @Nullable Path ownershipSnapshot
     ) {
         public Options {
             Objects.requireNonNull(pluginsDir, "pluginsDir");
@@ -59,7 +60,7 @@ public final class OfflinePluginAuditCli {
             final @Nullable Path markdownOut,
             final boolean failOnWarn
         ) {
-            this(pluginsDir, jsonOut, markdownOut, failOnWarn, OutputFormat.TEXT, false);
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, OutputFormat.TEXT, false, null);
         }
 
         public Options(
@@ -69,7 +70,18 @@ public final class OfflinePluginAuditCli {
             final boolean failOnWarn,
             final OutputFormat format
         ) {
-            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, false);
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, false, null);
+        }
+
+        public Options(
+            final Path pluginsDir,
+            final @Nullable Path jsonOut,
+            final @Nullable Path markdownOut,
+            final boolean failOnWarn,
+            final OutputFormat format,
+            final boolean sharded
+        ) {
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded, null);
         }
     }
 
@@ -119,6 +131,7 @@ public final class OfflinePluginAuditCli {
         Path pluginsDir = Path.of("plugins");
         Path jsonOut = null;
         Path markdownOut = null;
+        Path ownershipSnapshot = null;
         boolean failOnWarn = false;
         boolean sharded = false;
         OutputFormat format = OutputFormat.TEXT;
@@ -132,6 +145,7 @@ public final class OfflinePluginAuditCli {
                 case "--format" -> format = OutputFormat.parse(requireArg(args, ++i, arg));
                 case "--fail-on-warn", "--strict" -> failOnWarn = true;
                 case "--sharded" -> sharded = true;
+                case "--ownership-snapshot" -> ownershipSnapshot = Path.of(requireArg(args, ++i, arg));
                 default -> {
                     if (arg.startsWith("-")) {
                         throw new IllegalArgumentException("Unknown --audit-plugins option: " + arg);
@@ -140,7 +154,7 @@ public final class OfflinePluginAuditCli {
                 }
             }
         }
-        return new Options(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded);
+        return new Options(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded, ownershipSnapshot);
     }
 
     public static AuditResult run(final Options options) {
@@ -182,7 +196,33 @@ public final class OfflinePluginAuditCli {
             return new AuditResult(2, errorReport);
         }
 
-        final PluginPreflightDiscoveryHook.PreflightReport report = PluginPreflightDiscoveryHook.runPreflight(jars);
+        final boolean installedOverride = options.ownershipSnapshot() != null;
+        if (installedOverride) {
+            try {
+                BytecodeFoliaPreflightProvider.loadOwnershipSnapshotOverride(options.ownershipSnapshot());
+            } catch (final IOException ex) {
+                final PluginPreflightDiscoveryHook.PreflightFinding snapError =
+                    new PluginPreflightDiscoveryHook.PreflightFinding(
+                        options.ownershipSnapshot(),
+                        "OWNERSHIP_SNAPSHOT_LOAD_ERROR",
+                        PluginPreflightDiscoveryHook.FindingSeverity.CRITICAL,
+                        "Failed to load --ownership-snapshot " + options.ownershipSnapshot() + ": " + ex.getMessage()
+                    );
+                return new AuditResult(
+                    2,
+                    new PluginPreflightDiscoveryHook.PreflightReport(List.of(), List.of(snapError))
+                );
+            }
+        }
+
+        final PluginPreflightDiscoveryHook.PreflightReport report;
+        try {
+            report = PluginPreflightDiscoveryHook.runPreflight(jars);
+        } finally {
+            if (installedOverride) {
+                BytecodeFoliaPreflightProvider.clearOwnershipSnapshotOverride();
+            }
+        }
 
         try {
             if (options.jsonOut() != null) {

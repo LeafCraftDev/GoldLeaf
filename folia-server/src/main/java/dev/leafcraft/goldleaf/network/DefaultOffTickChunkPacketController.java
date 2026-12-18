@@ -290,8 +290,13 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             final ClientboundLevelChunkPacketData data = ClientboundLevelChunkPacketData.createDeferred(chunk);
             final ClientboundLightUpdatePacketData light =
                 new ClientboundLightUpdatePacketData(chunkPos, level.getLightEngine(), null, null);
-            lease = DeferredChunkSectionCodec.captureChunkWireLease(chunk);
             packet = new ClientboundLevelChunkWithLightPacket(chunkPos.x(), chunkPos.z(), data, light);
+            try {
+                lease = DeferredChunkSectionCodec.captureChunkWireLease(chunk);
+            } catch (final Throwable captureErr) {
+                packet.goldleaf$releaseDirectResources();
+                throw captureErr;
+            }
         } catch (final RuntimeException error) {
             LOGGER.warn(
                 "Deferred off-tick ChunkWireLease capture failed for ({}, {}); falling back to synchronous send",
@@ -427,8 +432,13 @@ public final class DefaultOffTickChunkPacketController implements OffTickChunkPa
             final ClientboundLevelChunkPacketData data = ClientboundLevelChunkPacketData.createDeferred(chunk);
             final ClientboundLightUpdatePacketData light =
                 new ClientboundLightUpdatePacketData(chunkPos, level.getLightEngine(), null, null);
-            lease = DeferredChunkSectionCodec.captureChunkWireLease(chunk);
             packet = new ClientboundLevelChunkWithLightPacket(chunkPos.x(), chunkPos.z(), data, light);
+            try {
+                lease = DeferredChunkSectionCodec.captureChunkWireLease(chunk);
+            } catch (final Throwable captureErr) {
+                packet.goldleaf$releaseDirectResources();
+                throw captureErr;
+            }
         } catch (final RuntimeException error) {
             LOGGER.warn(
                 "Deferred Anti-Xray ChunkWireLease capture failed for ({}, {}); falling back to CPU Anti-Xray",

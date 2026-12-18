@@ -14,20 +14,20 @@
   <text class="title" x="28" y="34">Milestone 6.1: QuicksilverChunkFanOutStore Deduplication Telemetry</text>
   <text class="sub" x="28" y="54">Shared compressed chunk acquires, fan-out dedup hits, digest-ref hits, view-stitch skips, and releases</text>
   <rect class="card" x="50" y="72" width="670" height="280"/>
-  <rect x="89.2" y="312.0" width="71.5" height="2.0" fill="#38bdf8" rx="5"/>
-  <text class="val" x="125.0" y="304.0" text-anchor="middle">0</text>
+  <rect x="89.2" y="120.3" width="71.5" height="191.7" fill="#38bdf8" rx="5"/>
+  <text class="val" x="125.0" y="112.3" text-anchor="middle">69,282</text>
   <text class="lbl" x="125.0" y="332" text-anchor="middle">Acquires</text>
-  <rect x="219.2" y="312.0" width="71.5" height="2.0" fill="#10b981" rx="5"/>
-  <text class="val" x="255.0" y="304.0" text-anchor="middle">0</text>
+  <rect x="219.2" y="124.9" width="71.5" height="187.1" fill="#10b981" rx="5"/>
+  <text class="val" x="255.0" y="116.9" text-anchor="middle">67,629</text>
   <text class="lbl" x="255.0" y="332" text-anchor="middle">FanOut Dedup</text>
-  <rect x="349.2" y="312.0" width="71.5" height="2.0" fill="#a78bfa" rx="5"/>
-  <text class="val" x="385.0" y="304.0" text-anchor="middle">0</text>
+  <rect x="349.2" y="130.3" width="71.5" height="181.7" fill="#a78bfa" rx="5"/>
+  <text class="val" x="385.0" y="122.3" text-anchor="middle">65,669</text>
   <text class="lbl" x="385.0" y="332" text-anchor="middle">DigestRef Hits</text>
   <rect x="479.2" y="312.0" width="71.5" height="2.0" fill="#f59e0b" rx="5"/>
   <text class="val" x="515.0" y="304.0" text-anchor="middle">0</text>
   <text class="lbl" x="515.0" y="332" text-anchor="middle">ViewStitch Skips</text>
-  <rect x="609.2" y="312.0" width="71.5" height="2.0" fill="#22d3ee" rx="5"/>
-  <text class="val" x="645.0" y="304.0" text-anchor="middle">0</text>
+  <rect x="609.2" y="120.3" width="71.5" height="191.7" fill="#22d3ee" rx="5"/>
+  <text class="val" x="645.0" y="112.3" text-anchor="middle">69,282</text>
   <text class="lbl" x="645.0" y="332" text-anchor="middle">Releases (S-002)</text>
   <line class="axis" x1="60" y1="312" x2="710" y2="312"/>
 </svg>

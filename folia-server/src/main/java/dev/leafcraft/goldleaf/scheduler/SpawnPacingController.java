@@ -134,6 +134,31 @@ public final class SpawnPacingController {
     }
 
     /**
+     * Pure region-pressure gate for traveling-player spawn damping ({@code REQ-GL-PARITY-001},
+     * {@code goldleaf-ADR-008}). Returns {@code false} on healthy {@code 20.0 TPS} regions when
+     * both rolling MSPT and loaded entity count remain below their enter thresholds, guaranteeing
+     * {@code 0%} gameplay deviation under normal load.
+     */
+    public static boolean isTravelDampingActive(
+        final boolean enabled,
+        final double enterMspt,
+        final int enterEntities,
+        final double currentMspt5s,
+        final int regionEntityCount
+    ) {
+        if (!enabled) {
+            return false;
+        }
+        if (Double.isFinite(enterMspt) && enterMspt <= 0.0D) {
+            return true;
+        }
+        if (Double.isFinite(currentMspt5s) && Double.isFinite(enterMspt) && currentMspt5s >= enterMspt) {
+            return true;
+        }
+        return enterEntities > 0 && regionEntityCount >= enterEntities;
+    }
+
+    /**
      * Collects the region's currently fast-traveling players once per tick into
      * {@link dev.leafcraft.goldleaf.threading.SpawnRateBudget} so per-chunk checks can reject chunks
      * outside {@code 128} blocks of all fast-travelers in {@code O(fastTravelers)} instead of
@@ -153,6 +178,9 @@ public final class SpawnPacingController {
             final dev.leafcraft.goldleaf.threading.SpawnRateBudget budget =
                 dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.SPAWN_RATE_BUDGET.get(worldData);
             if (budget != null) {
+                if (budget.travelDampingGateTick == currentGameTime && !budget.travelDampingActiveThisTick) {
+                    return false;
+                }
                 final java.util.ArrayList<ServerPlayer> ft = budget.tickFastTravelersForUpdate(currentGameTime);
                 for (int i = 0, len = localPlayers.size(); i < len; i++) {
                     final ServerPlayer player = localPlayers.get(i);
@@ -185,6 +213,9 @@ public final class SpawnPacingController {
             final dev.leafcraft.goldleaf.threading.SpawnRateBudget budget =
                 dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.SPAWN_RATE_BUDGET.get(worldData);
             if (budget != null) {
+                if (budget.travelDampingGateTick == currentGameTime && !budget.travelDampingActiveThisTick) {
+                    return false;
+                }
                 final long chunkKey = (((long) chunkX) << 32) | (chunkZ & 0xFFFF_FFFFL);
                 final byte cached = budget.lookupChunkFastTravel(currentGameTime, chunkKey);
                 if (cached != 0) {
@@ -313,6 +344,15 @@ public final class SpawnPacingController {
         final dev.leafcraft.goldleaf.threading.SpawnRateBudget budget =
             dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.SPAWN_RATE_BUDGET.get(worldData);
         budget.spawnedThisTick = 0;
+        final double mspt = TickRegionScheduler.getCurrentRegionRollingMspt5s();
+        budget.travelDampingGateTick = currentGameTime;
+        budget.travelDampingActiveThisTick = isTravelDampingActive(
+            cfg.travelSpawnDampingEnabled,
+            cfg.travelSpawnDampingEnterMspt,
+            cfg.travelSpawnDampingEnterEntities,
+            mspt,
+            worldData.getLocalEntities() != null ? worldData.getEntityCount() : 0
+        );
         if (!cfg.regionSpawnRateLimitEnabled) {
             return Integer.MAX_VALUE;
         }
@@ -322,7 +362,6 @@ public final class SpawnPacingController {
             budget.windowTick = currentGameTime;
             budget.spawnedInWindow = 0;
         }
-        final double mspt = TickRegionScheduler.getCurrentRegionRollingMspt5s();
         return computeRemainingTickBudget(
             true,
             cfg.regionSpawnRateLimitEnterMspt,

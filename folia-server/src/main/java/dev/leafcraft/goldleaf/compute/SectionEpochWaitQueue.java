@@ -28,20 +28,47 @@ public final class SectionEpochWaitQueue {
     private static final int INITIAL_SLOT_CAPACITY = 64;
     private static final int MAX_POOLED_LISTS = 256;
 
-    private final Long2ObjectOpenHashMap<IntArrayList> sectionBuckets = new Long2ObjectOpenHashMap<>(64, 0.75F);
-    private final Long2ObjectOpenHashMap<IntArrayList> sunColumnBuckets = new Long2ObjectOpenHashMap<>(16, 0.75F);
+    private static final class SlotBucket {
+        int[] slots = new int[4];
+        byte[] subIndices = new byte[4];
+        int size;
+
+        int add(final int slot, final byte subIdx) {
+            final int pos = this.size;
+            if (pos >= this.slots.length) {
+                final int next = this.slots.length << 1;
+                this.slots = Arrays.copyOf(this.slots, next);
+                this.subIndices = Arrays.copyOf(this.subIndices, next);
+            }
+            this.slots[pos] = slot;
+            this.subIndices[pos] = subIdx;
+            this.size = pos + 1;
+            return pos;
+        }
+
+        void clear() {
+            this.size = 0;
+        }
+    }
+
+    private final Long2ObjectOpenHashMap<SlotBucket> sectionBuckets = new Long2ObjectOpenHashMap<>(64, 0.75F);
+    private final Long2ObjectOpenHashMap<SlotBucket> sunColumnBuckets = new Long2ObjectOpenHashMap<>(16, 0.75F);
     private final IntArrayList sunSensitiveSlots = new IntArrayList(16);
     private final IntArrayList dayTimeScheduledSlots = new IntArrayList(16);
-    private final ArrayDeque<IntArrayList> listPool = new ArrayDeque<>(32);
+    private final ArrayDeque<SlotBucket> bucketPool = new ArrayDeque<>(32);
 
     private long[] slotSectionKeys = new long[INITIAL_SLOT_CAPACITY * MAX_WATCHED_SECTIONS];
+    private int[] slotSectionPos = new int[INITIAL_SLOT_CAPACITY * MAX_WATCHED_SECTIONS];
     private byte[] slotSectionCounts = new byte[INITIAL_SLOT_CAPACITY];
     private long[] slotSunColumnKeys = new long[INITIAL_SLOT_CAPACITY];
+    private int[] slotSunColumnPos = new int[INITIAL_SLOT_CAPACITY];
     private int[] slotSunListIndex = new int[INITIAL_SLOT_CAPACITY];
     private int[] slotDayTimeListIndex = new int[INITIAL_SLOT_CAPACITY];
     private int[] drainScratch = new int[32];
 
     public SectionEpochWaitQueue() {
+        Arrays.fill(this.slotSectionPos, UNINDEXED);
+        Arrays.fill(this.slotSunColumnPos, UNINDEXED);
         Arrays.fill(this.slotSunListIndex, UNINDEXED);
         Arrays.fill(this.slotDayTimeListIndex, UNINDEXED);
     }
@@ -98,8 +125,8 @@ public final class SectionEpochWaitQueue {
                 for (int dy = -1; dy <= 1; dy++) {
                     final long key = packSectionKey(cx, centerSectionY + dy, cz);
                     this.slotSectionKeys[base + idx] = key;
+                    this.slotSectionPos[base + idx] = this.addToBucket(this.sectionBuckets, key, slot, (byte) idx);
                     idx++;
-                    this.addToBucket(this.sectionBuckets, key, slot);
                 }
             }
         }
@@ -111,7 +138,7 @@ public final class SectionEpochWaitQueue {
             this.slotSunListIndex[slot] = sunIdx;
             final long colKey = CoordinateUtils.getChunkKey(centerChunkX, centerChunkZ);
             this.slotSunColumnKeys[slot] = colKey;
-            this.addToBucket(this.sunColumnBuckets, colKey, slot);
+            this.slotSunColumnPos[slot] = this.addToBucket(this.sunColumnBuckets, colKey, slot, (byte) 0);
         }
         if (dayTimeScheduled) {
             final int dtIdx = this.dayTimeScheduledSlots.size();
@@ -133,14 +160,22 @@ public final class SectionEpochWaitQueue {
             final int base = slot * MAX_WATCHED_SECTIONS;
             for (int i = 0; i < count; i++) {
                 final long key = this.slotSectionKeys[base + i];
-                this.removeFromBucket(this.sectionBuckets, key, slot);
+                final int pos = this.slotSectionPos[base + i];
+                this.slotSectionPos[base + i] = UNINDEXED;
+                if (pos != UNINDEXED) {
+                    this.removeFromSectionBucketO1(key, pos);
+                }
             }
             this.slotSectionCounts[slot] = 0;
         }
         final int sunIdx = this.slotSunListIndex[slot];
         if (sunIdx != UNINDEXED) {
             this.swapRemove(this.sunSensitiveSlots, this.slotSunListIndex, slot, sunIdx);
-            this.removeFromBucket(this.sunColumnBuckets, this.slotSunColumnKeys[slot], slot);
+            final int colPos = this.slotSunColumnPos[slot];
+            this.slotSunColumnPos[slot] = UNINDEXED;
+            if (colPos != UNINDEXED) {
+                this.removeFromSunColumnBucketO1(this.slotSunColumnKeys[slot], colPos);
+            }
             this.slotSunColumnKeys[slot] = 0L;
         }
         final int dtIdx = this.slotDayTimeListIndex[slot];
@@ -160,8 +195,8 @@ public final class SectionEpochWaitQueue {
         final int chunkZ,
         final IntConsumer slotConsumer
     ) {
-        final IntArrayList bucket = this.sectionBuckets.get(packSectionKey(chunkX, sectionY, chunkZ));
-        return this.dispatchBucketSnapshot(bucket, slotConsumer);
+        final SlotBucket bucket = this.sectionBuckets.get(packSectionKey(chunkX, sectionY, chunkZ));
+        return this.dispatchSlotBucketSnapshot(bucket, slotConsumer);
     }
 
     /**
@@ -170,8 +205,8 @@ public final class SectionEpochWaitQueue {
      * {@code TICKLESS-03}).
      */
     public int drainSunColumn(final int chunkX, final int chunkZ, final IntConsumer slotConsumer) {
-        final IntArrayList bucket = this.sunColumnBuckets.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
-        return this.dispatchBucketSnapshot(bucket, slotConsumer);
+        final SlotBucket bucket = this.sunColumnBuckets.get(CoordinateUtils.getChunkKey(chunkX, chunkZ));
+        return this.dispatchSlotBucketSnapshot(bucket, slotConsumer);
     }
 
     /**
@@ -194,19 +229,36 @@ public final class SectionEpochWaitQueue {
      * Clears all waitqueues and resets reverse-index arrays ({@code S-002}).
      */
     public void clear() {
-        for (final IntArrayList list : this.sectionBuckets.values()) {
-            this.recycleList(list);
+        for (final SlotBucket bucket : this.sectionBuckets.values()) {
+            this.recycleBucket(bucket);
         }
         this.sectionBuckets.clear();
-        for (final IntArrayList list : this.sunColumnBuckets.values()) {
-            this.recycleList(list);
+        for (final SlotBucket bucket : this.sunColumnBuckets.values()) {
+            this.recycleBucket(bucket);
         }
         this.sunColumnBuckets.clear();
         this.sunSensitiveSlots.clear();
         this.dayTimeScheduledSlots.clear();
         Arrays.fill(this.slotSectionCounts, (byte) 0);
+        Arrays.fill(this.slotSectionPos, UNINDEXED);
+        Arrays.fill(this.slotSunColumnPos, UNINDEXED);
         Arrays.fill(this.slotSunListIndex, UNINDEXED);
         Arrays.fill(this.slotDayTimeListIndex, UNINDEXED);
+    }
+
+    private int dispatchSlotBucketSnapshot(final SlotBucket bucket, final IntConsumer slotConsumer) {
+        if (bucket == null || bucket.size == 0) {
+            return 0;
+        }
+        final int n = bucket.size;
+        if (n > this.drainScratch.length) {
+            this.drainScratch = new int[Math.max(n, this.drainScratch.length << 1)];
+        }
+        System.arraycopy(bucket.slots, 0, this.drainScratch, 0, n);
+        for (int i = 0; i < n; i++) {
+            slotConsumer.accept(this.drainScratch[i]);
+        }
+        return n;
     }
 
     private int dispatchBucketSnapshot(final IntArrayList bucket, final IntConsumer slotConsumer) {
@@ -225,43 +277,55 @@ public final class SectionEpochWaitQueue {
         return n;
     }
 
-    private void addToBucket(
-        final Long2ObjectOpenHashMap<IntArrayList> map,
+    private int addToBucket(
+        final Long2ObjectOpenHashMap<SlotBucket> map,
         final long key,
-        final int slot
+        final int slot,
+        final byte subIdx
     ) {
-        IntArrayList list = map.get(key);
-        if (list == null) {
-            list = this.acquireList();
-            map.put(key, list);
+        SlotBucket bucket = map.get(key);
+        if (bucket == null) {
+            bucket = this.acquireBucket();
+            map.put(key, bucket);
         }
-        list.add(slot);
+        return bucket.add(slot, subIdx);
     }
 
-    private void removeFromBucket(
-        final Long2ObjectOpenHashMap<IntArrayList> map,
-        final long key,
-        final int slot
-    ) {
-        final IntArrayList list = map.get(key);
-        if (list == null) {
+    private void removeFromSectionBucketO1(final long key, final int pos) {
+        final SlotBucket bucket = this.sectionBuckets.get(key);
+        if (bucket == null || pos >= bucket.size) {
             return;
         }
-        final int size = list.size();
-        final int[] elements = list.elements();
-        for (int i = 0; i < size; i++) {
-            if (elements[i] == slot) {
-                final int lastIdx = size - 1;
-                if (i != lastIdx) {
-                    elements[i] = elements[lastIdx];
-                }
-                list.size(lastIdx);
-                if (lastIdx == 0) {
-                    map.remove(key);
-                    this.recycleList(list);
-                }
-                return;
-            }
+        final int lastIdx = bucket.size - 1;
+        if (pos != lastIdx) {
+            final int movedSlot = bucket.slots[lastIdx];
+            final byte movedSub = bucket.subIndices[lastIdx];
+            bucket.slots[pos] = movedSlot;
+            bucket.subIndices[pos] = movedSub;
+            this.slotSectionPos[movedSlot * MAX_WATCHED_SECTIONS + movedSub] = pos;
+        }
+        bucket.size = lastIdx;
+        if (lastIdx == 0) {
+            this.sectionBuckets.remove(key);
+            this.recycleBucket(bucket);
+        }
+    }
+
+    private void removeFromSunColumnBucketO1(final long key, final int pos) {
+        final SlotBucket bucket = this.sunColumnBuckets.get(key);
+        if (bucket == null || pos >= bucket.size) {
+            return;
+        }
+        final int lastIdx = bucket.size - 1;
+        if (pos != lastIdx) {
+            final int movedSlot = bucket.slots[lastIdx];
+            bucket.slots[pos] = movedSlot;
+            this.slotSunColumnPos[movedSlot] = pos;
+        }
+        bucket.size = lastIdx;
+        if (lastIdx == 0) {
+            this.sunColumnBuckets.remove(key);
+            this.recycleBucket(bucket);
         }
     }
 
@@ -281,19 +345,19 @@ public final class SectionEpochWaitQueue {
         indexMap[slot] = UNINDEXED;
     }
 
-    private IntArrayList acquireList() {
-        final IntArrayList pooled = this.listPool.pollFirst();
+    private SlotBucket acquireBucket() {
+        final SlotBucket pooled = this.bucketPool.pollFirst();
         if (pooled != null) {
             pooled.clear();
             return pooled;
         }
-        return new IntArrayList(4);
+        return new SlotBucket();
     }
 
-    private void recycleList(final IntArrayList list) {
-        list.clear();
-        if (this.listPool.size() < MAX_POOLED_LISTS) {
-            this.listPool.addFirst(list);
+    private void recycleBucket(final SlotBucket bucket) {
+        bucket.clear();
+        if (this.bucketPool.size() < MAX_POOLED_LISTS) {
+            this.bucketPool.addFirst(bucket);
         }
     }
 
@@ -307,10 +371,14 @@ public final class SectionEpochWaitQueue {
             newCap <<= 1;
         }
         this.slotSectionKeys = Arrays.copyOf(this.slotSectionKeys, newCap * MAX_WATCHED_SECTIONS);
+        this.slotSectionPos = Arrays.copyOf(this.slotSectionPos, newCap * MAX_WATCHED_SECTIONS);
         this.slotSectionCounts = Arrays.copyOf(this.slotSectionCounts, newCap);
         this.slotSunColumnKeys = Arrays.copyOf(this.slotSunColumnKeys, newCap);
+        this.slotSunColumnPos = Arrays.copyOf(this.slotSunColumnPos, newCap);
         this.slotSunListIndex = Arrays.copyOf(this.slotSunListIndex, newCap);
         this.slotDayTimeListIndex = Arrays.copyOf(this.slotDayTimeListIndex, newCap);
+        Arrays.fill(this.slotSectionPos, oldCap * MAX_WATCHED_SECTIONS, newCap * MAX_WATCHED_SECTIONS, UNINDEXED);
+        Arrays.fill(this.slotSunColumnPos, oldCap, newCap, UNINDEXED);
         Arrays.fill(this.slotSunListIndex, oldCap, newCap, UNINDEXED);
         Arrays.fill(this.slotDayTimeListIndex, oldCap, newCap, UNINDEXED);
     }

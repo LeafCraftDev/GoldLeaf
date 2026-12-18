@@ -571,7 +571,11 @@ public final class LcaNativeChunkDescriptor implements SparseLcaChunkDescriptorS
         if (this.sectionEpochs[sectionIdx] != expectedEpoch) {
             return false;
         }
-        BACKINGS_VH.setRelease(this.directBackings, sectionIdx, next);
+        final ColdSectionBackingSpi<BlockState> prev =
+            (ColdSectionBackingSpi<BlockState>) BACKINGS_VH.getAndSet(this.directBackings, sectionIdx, next);
+        if (prev != null && prev != next) {
+            prev.onDetachedFromContainer();
+        }
         if (next == null) {
             this.uniformStates[sectionIdx] = uniformFallback != null && !uniformFallback.isAir() ? uniformFallback : null;
         } else {
@@ -1144,10 +1148,14 @@ public final class LcaNativeChunkDescriptor implements SparseLcaChunkDescriptorS
             this.skyLightMaterialized = true;
             releaseLightHolderOnly();
         }
-        // Release strong references to section backings so SlabSliceView's Cleaner retires
-        // slab leases safely after any concurrent reader completes (DSN-3, S-002).
+        // Deterministically retire all off-heap section backings via QSBR so slabs and dirty overlays
+        // recycle in milliseconds instead of waiting for GC Cleaner discovery (goldleaf-ADR-053, S-002).
         for (int i = 0; i < this.sectionCount; i++) {
-            BACKINGS_VH.setRelease(this.directBackings, i, null);
+            final ColdSectionBackingSpi<BlockState> backing =
+                (ColdSectionBackingSpi<BlockState>) BACKINGS_VH.getAndSet(this.directBackings, i, null);
+            if (backing != null) {
+                backing.onDetachedFromContainer();
+            }
         }
     }
 

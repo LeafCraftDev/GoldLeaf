@@ -2,6 +2,7 @@ package dev.leafcraft.goldleaf.security;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.scheduler.RegionChunkPacer;
+import dev.leafcraft.goldleaf.telemetry.PostGcHeapOccupancyProbe;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -48,6 +49,14 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
         this(heapOccupancySupplier, heapOccupancySupplier);
     }
 
+    /**
+     * Creates an isolated instance backed by a caller-supplied heap-occupancy probe for
+     * deterministic testing independent of live JUnit worker JVM heap usage.
+     */
+    public static AdaptiveChunkGenBackpressure withHeapOccupancySupplier(final DoubleSupplier heapOccupancySupplier) {
+        return new AdaptiveChunkGenBackpressure(heapOccupancySupplier, heapOccupancySupplier);
+    }
+
     AdaptiveChunkGenBackpressure(
         final DoubleSupplier heapOccupancySupplier,
         final DoubleSupplier tenuredHeapOccupancySupplier
@@ -70,38 +79,13 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
         return Math.min(1.0, (double) used / (double) max);
     }
 
-    private static final java.lang.management.@org.jspecify.annotations.Nullable MemoryPoolMXBean TENURED_HEAP_POOL = findTenuredHeapPool();
-
-    private static java.lang.management.@org.jspecify.annotations.Nullable MemoryPoolMXBean findTenuredHeapPool() {
-        for (final java.lang.management.MemoryPoolMXBean pool : java.lang.management.ManagementFactory.getMemoryPoolMXBeans()) {
-            if (pool.getType() != java.lang.management.MemoryType.HEAP) {
-                continue;
-            }
-            final String name = pool.getName();
-            if (name != null && (name.contains("Old") || name.contains("Tenured") || name.contains("ZHeap"))) {
-                return pool;
-            }
-        }
-        return null;
-    }
-
     /**
-     * Returns current tenured/old-generation heap occupancy in {@code [0.0, 1.0]}, falling back to
-     * {@link #currentJvmHeapOccupancy()} if no tenured pool is exposed. Using tenured occupancy
-     * prevents transient G1 young-gen Eden bursts from falsely pausing speculative GPU priming.
+     * Returns cached post-GC live-set heap occupancy in {@code [0.0, 1.0]} via
+     * {@link PostGcHeapOccupancyProbe#global()}, preventing transient young-gen allocation
+     * sawtooths and per-player JMX allocations ({@code S-005}).
      */
     public static double currentTenuredHeapOccupancy() {
-        final java.lang.management.MemoryPoolMXBean pool = TENURED_HEAP_POOL;
-        if (pool != null) {
-            final java.lang.management.MemoryUsage usage = pool.getUsage();
-            if (usage != null) {
-                final long max = usage.getMax() > 0L ? usage.getMax() : Runtime.getRuntime().maxMemory();
-                if (max > 0L && max != Long.MAX_VALUE) {
-                    return Math.min(1.0, (double) Math.max(0L, usage.getUsed()) / (double) max);
-                }
-            }
-        }
-        return currentJvmHeapOccupancy();
+        return PostGcHeapOccupancyProbe.global().sampleOccupancy();
     }
 
     /**
@@ -236,13 +220,22 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
 
         final long decayNanos = TimeUnit.SECONDS.toNanos(cfg.chunkGenDebtDecaySeconds);
         final double currentDebt = ref.updateAndGet(prev -> prev.decayed(nowNanos, decayNanos)).value();
-        if (currentDebt < DEBT_THRESHOLD_FOR_PACING) {
+        if (currentDebt <= 0.0D) {
             return new PacingDecision(heapMaxGens, baseSendDistance, heapPaced);
         }
 
-        final double pressure = Math.min(1.0, (currentDebt - DEBT_THRESHOLD_FOR_PACING) / (MAX_DEBT_FOR_FLOOR - DEBT_THRESHOLD_FOR_PACING));
-        final double queueScale = Math.min(2.0, (double) pendingGlobalGenQueue / (double) cfg.chunkGenSaturationWatermark);
-        final double severity = Math.min(1.0, pressure * Math.min(1.0, 0.5 + 0.5 * queueScale));
+        final double queueFactor = (double) pendingGlobalGenQueue / (double) Math.max(1, cfg.chunkGenSaturationWatermark);
+        final double effectiveThreshold = queueFactor >= 2.0D
+            ? Math.max(1.0D, DEBT_THRESHOLD_FOR_PACING / queueFactor)
+            : DEBT_THRESHOLD_FOR_PACING;
+        if (currentDebt < effectiveThreshold) {
+            return new PacingDecision(heapMaxGens, baseSendDistance, heapPaced);
+        }
+
+        final double pressureSpan = Math.max(1.0D, MAX_DEBT_FOR_FLOOR - effectiveThreshold);
+        final double pressure = Math.min(1.0D, (currentDebt - effectiveThreshold) / pressureSpan);
+        final double queueScale = Math.min(2.0D, queueFactor);
+        final double severity = Math.min(1.0D, pressure * Math.min(1.0D, 0.5D + 0.5D * queueScale));
 
         final long queuePacedMaxGens = baseMaxGenerations <= 0L
             ? 0L

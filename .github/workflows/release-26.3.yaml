@@ -14,6 +14,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 concurrency:
   cancel-in-progress: false
@@ -71,23 +73,100 @@ jobs:
           git config --global user.name "GitHub Actions"
           ./gradlew applyAllPatches --console=plain --stacktrace
 
+      - name: Install Native Cross-Compilation Toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang \
+            clang-tidy \
+            libvulkan-dev \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            gcc-mingw-w64-x86-64
+
       - name: Test and Build Paperclip JAR
         run: |
           set -euo pipefail
           ./gradlew test :folia-server:createPaperclipJar --console=plain --stacktrace
 
+      - name: Native C11 Sanitizers (ASan + UBSan)
+        run: |
+          set -euo pipefail
+          ./gradlew :folia-server:testGoldLeafNativeSanitizers :folia-server:testGoldLeafWorldgenVanillaSanitizers --console=plain --stacktrace
+
+      - name: Native C11 Smoke Fuzzing (libFuzzer + ASan + UBSan)
+        run: |
+          set -euo pipefail
+          ./gradlew fuzzGoldLeafNativeSmoke --console=plain --stacktrace
+
+      - name: Test Python Tooling (Launcher, Invariants & Patch Audit)
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Native C11 Static Analysis (clang-tidy)
+        run: |
+          set -euo pipefail
+          ./gradlew generateGoldLeafNativeCompileCommands --console=plain --stacktrace
+          mkdir -p build/reports/goldleaf-patch-audit
+          if ! command -v clang-tidy >/dev/null 2>&1 || [[ ! -f /usr/include/vulkan/vulkan.h ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang-tidy libvulkan-dev
+          fi
+          clang-tidy -p folia-server/build/native \
+            -checks='-*,bugprone-*,cert-*,clang-analyzer-*,-bugprone-casting-through-void,-bugprone-easily-swappable-parameters,-bugprone-multi-level-implicit-pointer-conversion,-bugprone-reserved-identifier,-cert-dcl37-c,-cert-dcl51-cpp,-cert-err33-c,-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,-clang-analyzer-optin.performance.Padding' \
+            --warnings-as-errors='*' \
+            folia-server/native/goldleaf_opencl.c \
+            folia-server/native/goldleaf_vulkan.c \
+            folia-server/native/goldleaf_native_core.c \
+            folia-server/native/goldleaf_compute_ring.c \
+            folia-server/native/goldleaf_native_avx2.c \
+            folia-server/native/goldleaf_native_avx512.c \
+            folia-server/native/goldleaf_worldgen_vanilla.c \
+            > build/reports/goldleaf-patch-audit/clang-tidy.log 2>&1 || {
+              cat build/reports/goldleaf-patch-audit/clang-tidy.log
+              exit 1
+            }
+
+      - name: Patch-Hunk Static Audit & Invariant Regression-Lock Gate
+        run: |
+          set -euo pipefail
+          ./gradlew patchStaticAudit writeInvariantTestReceipt --console=plain --stacktrace
+          ./gradlew verifyInvariantGate -PverifyTestResults=true -PrequireReceipt=true --console=plain --stacktrace
+
       - name: ADR-007 Preflight & Runtime Hazard Verification Gate
         run: |
           set -euo pipefail
-          ./gradlew :folia-server:test \
-            --tests "dev.leafcraft.goldleaf.diagnostics.PluginPreflightAndHazardTest" \
-            --tests "dev.leafcraft.goldleaf.diagnostics.Stage5WiringTest" \
-            --console=plain --stacktrace
+          python3 - <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET
+          results_dir = pathlib.Path("folia-server/build/test-results/test")
+          required = [
+              "dev.leafcraft.goldleaf.diagnostics.PluginPreflightAndHazardTest",
+              "dev.leafcraft.goldleaf.diagnostics.Stage5WiringTest",
+          ]
+          for cls in required:
+              xml_files = sorted(
+                  p for p in results_dir.glob(f"TEST-{cls}*.xml")
+                  if p.name == f"TEST-{cls}.xml" or p.name.startswith(f"TEST-{cls}-")
+              )
+              if not xml_files:
+                  sys.exit(f"ERROR: Missing JUnit XML report for {cls} in {results_dir}")
+              tests = failures = errors = 0
+              for xml_file in xml_files:
+                  root = ET.parse(xml_file).getroot()
+                  tests += int(root.attrib.get("tests", "0"))
+                  failures += int(root.attrib.get("failures", "0"))
+                  errors += int(root.attrib.get("errors", "0"))
+              if tests <= 0 or failures > 0 or errors > 0:
+                  sys.exit(f"ERROR: Gate failed for {cls}: tests={tests}, failures={failures}, errors={errors}")
+              print(f"PASS: {cls} ({tests} tests across {len(xml_files)} report(s), 0 failures, 0 errors)")
+          PY
           if [[ -n "${LEAFFUZZ_GATE_SCRIPT:-}" && -x "${LEAFFUZZ_GATE_SCRIPT}" ]]; then
             echo "Running LeafFuzz release-candidate gate (${LEAFFUZZ_GATE_SCRIPT})"
             "${LEAFFUZZ_GATE_SCRIPT}" folia-server/build/libs/*paperclip*.jar
           else
-            echo "LeafFuzz external acceptance harness not configured in runner environment; unit/SPI gates passed."
+            echo "LeafFuzz external acceptance harness not configured in runner environment; unit/SPI/sanitizer/invariant gates passed."
           fi
 
       - name: Package Release Artifacts and Checksums
@@ -116,6 +195,18 @@ jobs:
           export ARTIFACT_SHA256="$SHA256"
           echo "ARTIFACT_SHA256=$SHA256" >> "$GITHUB_ENV"
 
+          python3 scripts/generate_sbom_and_provenance.py \
+            --jar "dist/${ARTIFACT_NAME}" \
+            --sbom-out "dist/${ARTIFACT_NAME}.sbom.json" \
+            --provenance-out "dist/native-provenance.json" \
+            --native-src-dir "folia-server/native" \
+            --mc-version "${MC_VERSION}" \
+            --build-number "${BUILD_NUMBER}" \
+            --commit "${GITHUB_SHA}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --timestamp "${BUILD_STARTED_AT}"
+          cp "dist/${ARTIFACT_NAME}.sbom.json" "dist/${LATEST_ARTIFACT_NAME}.sbom.json"
+
           python3 - <<'PY' > dist/build-metadata.json
           import json
           import os
@@ -139,9 +230,26 @@ jobs:
               "sha256": os.environ["ARTIFACT_SHA256"],
               "url": f"https://github.com/{repo}/releases/download/{tag}/{artifact}",
               "latest_url": f"https://github.com/{repo}/releases/download/{latest_tag}/{latest_artifact}",
+              "sbom_url": f"https://github.com/{repo}/releases/download/{tag}/{artifact}.sbom.json",
+              "native_provenance_url": f"https://github.com/{repo}/releases/download/{tag}/native-provenance.json",
           }
           print(json.dumps(metadata, indent=2))
           PY
+
+      - name: Attest SLSA Build Provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/${{ env.ARTIFACT_NAME }}
+            dist/${{ env.LATEST_ARTIFACT_NAME }}
+
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest-sbom@v4
+        with:
+          subject-path: |
+            dist/${{ env.ARTIFACT_NAME }}
+            dist/${{ env.LATEST_ARTIFACT_NAME }}
+          sbom-path: dist/${{ env.ARTIFACT_NAME }}.sbom.json
 
       - name: Upload Workflow Artifacts
         uses: actions/upload-artifact@v4
@@ -173,11 +281,21 @@ jobs:
           \`\`\`bash
           java -Xms4G -Xmx4G -jar ${ARTIFACT_NAME} --nogui
           \`\`\`
+
+          #### Third-Party Verification
+          \`\`\`bash
+          # Verify SLSA Build Provenance & CycloneDX SBOM via Sigstore / GitHub CLI
+          gh attestation verify ${ARTIFACT_NAME} -R ${GITHUB_REPOSITORY}
+          gh attestation verify ${ARTIFACT_NAME} -R ${GITHUB_REPOSITORY} --predicate-type https://cyclonedx.org/bom
+          sha256sum -c ${ARTIFACT_NAME}.sha256
+          \`\`\`
           EOF
 
           gh release create "$RELEASE_TAG" \
             "dist/${ARTIFACT_NAME}" \
             "dist/${ARTIFACT_NAME}.sha256" \
+            "dist/${ARTIFACT_NAME}.sbom.json" \
+            "dist/native-provenance.json" \
             "dist/build-metadata.json" \
             --target "$GITHUB_SHA" \
             --title "GoldLeaf ${MC_VERSION} (Build ${BUILD_NUMBER})" \
@@ -217,12 +335,16 @@ jobs:
             gh release upload "$LATEST_TAG" \
               "dist/${LATEST_ARTIFACT_NAME}" \
               "dist/${LATEST_ARTIFACT_NAME}.sha256" \
+              "dist/${LATEST_ARTIFACT_NAME}.sbom.json" \
+              "dist/native-provenance.json" \
               "dist/build-metadata.json" \
               --clobber
           else
             gh release create "$LATEST_TAG" \
               "dist/${LATEST_ARTIFACT_NAME}" \
               "dist/${LATEST_ARTIFACT_NAME}.sha256" \
+              "dist/${LATEST_ARTIFACT_NAME}.sbom.json" \
+              "dist/native-provenance.json" \
               "dist/build-metadata.json" \
               --target "$GITHUB_SHA" \
               --title "GoldLeaf ${MC_VERSION} (Latest - Build ${BUILD_NUMBER})" \

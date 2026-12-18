@@ -298,6 +298,77 @@ class RegionizerStubDeferralAndFanOutTest {
         }
     }
 
+    @Test
+    void workStealingBalancesFrontLoadedStragglersAndBoundedTimeoutFailsClosed() {
+        final RegionReadOnlyFanOut fanOut = new RegionReadOnlyFanOut(
+            true,
+            10.0D,
+            5.0D,
+            4,
+            max -> Math.min(max, 3),
+            () -> 50.0D,
+            () -> 99L,
+            java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(150L)
+        );
+        try {
+            // 1. Front-loaded straggler workload (heavy work concentrated in first quarter [0..256)):
+            //    dynamic work-stealing distributes chunks across multiple threads instead of pinning slice 0 to owner.
+            final int total = 1024;
+            final java.util.Set<Long> frontThreads = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            final boolean[] visited = new boolean[total];
+            assertTrue(fanOut.dispatchRange(total, 16, (s, e) -> {
+                for (int i = s; i < e; i++) {
+                    visited[i] = true;
+                    if (i < 256) {
+                        frontThreads.add(Thread.currentThread().threadId());
+                        try {
+                            Thread.sleep(0L, 100_000); // ~0.1 ms per heavy front item -> ~25 ms total work
+                        } catch (final InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            }));
+            for (int i = 0; i < total; i++) {
+                assertTrue(visited[i], "Work-stealing missed index " + i);
+            }
+            assertTrue(
+                frontThreads.size() >= 2,
+                "Dynamic work-stealing must let multiple threads share front-loaded straggler chunks, got " + frontThreads.size()
+            );
+
+            // 2. Hung worker trips bounded dispatch timeout cleanly and fails closed without hanging caller
+            final long ownerThreadId = Thread.currentThread().threadId();
+            final java.util.concurrent.CountDownLatch releaseHung = new java.util.concurrent.CountDownLatch(1);
+            final long startNanos = System.nanoTime();
+            try {
+                final boolean ok = fanOut.dispatchRange(256, 32, (s, e) -> {
+                    if (Thread.currentThread().threadId() != ownerThreadId) {
+                        try {
+                            releaseHung.await(5L, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (final InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                        }
+                    } else {
+                        try {
+                            Thread.sleep(10L);
+                        } catch (final InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                });
+                final long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                assertFalse(ok, "Hung worker must fail closed via bounded timeout");
+                assertTrue(elapsedMs < 2_000L, "Bounded await must return promptly on hung worker, took " + elapsedMs + " ms");
+                assertTrue(fanOut.workerExceptionFallbacks() >= 1L);
+            } finally {
+                releaseHung.countDown();
+            }
+        } finally {
+            fanOut.shutdown();
+        }
+    }
+
     private static ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> createTestRegionizer(
         final ServerLevel world,
         final int emptySectionCreateRadius,

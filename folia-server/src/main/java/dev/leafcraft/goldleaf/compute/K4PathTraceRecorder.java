@@ -7,7 +7,16 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.BlockTags;
@@ -19,25 +28,46 @@ import net.minecraft.world.level.pathfinder.Node;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Opt-in GoldLeaf K4 {@code PathFinder} diagnostic trace recorder ({@code goldleaf-ADR-035}).
  *
- * <p>Zero overhead when {@code -Dgoldleaf.k4.trace.file} is unset.</p>
+ * <p>Zero overhead when {@code -Dgoldleaf.k4.trace.file} is unset. When enabled, {@link #record}
+ * captures trace frames on the calling region tick thread without locks or blocking disk I/O
+ * ({@code S-005}) and enqueues them onto a bounded lock-free queue drained by a dedicated off-tick
+ * daemon writer thread.</p>
+ *
+ * @governedBy goldleaf-ADR-035
+ * @trace S-002, S-004, S-005
  */
 public final class K4PathTraceRecorder {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(K4PathTraceRecorder.class);
+
+    static final int DEFAULT_QUEUE_CAPACITY = 4096;
+    static final long DEFAULT_DROP_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    private static final long WRITER_PARK_NANOS = TimeUnit.MILLISECONDS.toNanos(50L);
+    private static final long SHUTDOWN_AWAIT_MILLIS = 2000L;
+    private static final byte[] FILE_MAGIC = "GLK4TR01".getBytes(StandardCharsets.US_ASCII);
 
     private static final @Nullable String TRACE_FILE = System.getProperty("goldleaf.k4.trace.file");
     private static final int TRACE_MAX = Integer.getInteger("goldleaf.k4.trace.max", 200000);
     public static final boolean ENABLED =
         TRACE_FILE != null && !TRACE_FILE.isEmpty() && TRACE_MAX > 0;
 
-    private static final Object LOCK = new Object();
-    private static volatile boolean done = false;
-    private static boolean terrainDumped = false;
-    private static int traceCount = 0;
-    private static @Nullable BufferedOutputStream traceOut = null;
+    private static final @Nullable AsyncTraceSink DEFAULT_SINK = ENABLED
+        ? new AsyncTraceSink(
+            Path.of(TRACE_FILE),
+            Path.of(TRACE_FILE + ".terrain.bin"),
+            TRACE_MAX,
+            DEFAULT_QUEUE_CAPACITY,
+            DEFAULT_DROP_WARN_INTERVAL_NANOS,
+            true,
+            true
+        )
+        : null;
 
     private K4PathTraceRecorder() {
     }
@@ -91,7 +121,8 @@ public final class K4PathTraceRecorder {
         final int reachRange,
         final net.minecraft.world.level.pathfinder.@Nullable Path path
     ) {
-        if (done || TRACE_FILE == null) {
+        final AsyncTraceSink sink = DEFAULT_SINK;
+        if (sink == null || sink.isClosed()) {
             return;
         }
         final int bx = fromPos.getX();
@@ -196,60 +227,282 @@ public final class K4PathTraceRecorder {
         bb.put((byte) 0);
         bb.put((byte) 0);
 
-        synchronized (LOCK) {
-            if (done) {
+        if (sink.tryClaimTerrainCapture()) {
+            final byte[] terrain = new byte[97 * 8 * 97];
+            int tIdx = 0;
+            for (int ty = 99; ty <= 106; ty++) {
+                for (int tz = -48; tz <= 48; tz++) {
+                    for (int tx = -48; tx <= 48; tx++) {
+                        mpos.set(tx, ty, tz);
+                        terrain[tIdx++] = classifyBlock(level, mpos);
+                    }
+                }
+            }
+            sink.submitTerrain(terrain);
+        }
+        sink.offerRecord(rec);
+    }
+
+    /**
+     * Deterministically drains queued trace records and closes the off-tick writer thread
+     * during server teardown ({@code S-002}). Safe and allocation-free when tracing is disabled.
+     */
+    public static void shutdown() {
+        final AsyncTraceSink sink = DEFAULT_SINK;
+        if (sink != null) {
+            sink.shutdown();
+        }
+    }
+
+    /**
+     * Bounded lock-free off-tick trace writer isolating all filesystem I/O from region tick threads
+     * ({@code S-005}). Package-private for deterministic Gate 1 unit testing.
+     */
+    static final class AsyncTraceSink {
+
+        private final Path tracePath;
+        private final Path terrainPath;
+        private final int maxRecords;
+        private final int queueCapacity;
+        private final long dropWarnIntervalNanos;
+        private final boolean registerShutdownHook;
+        private final boolean autoStartWriter;
+
+        private final ConcurrentLinkedQueue<byte[]> queue = new ConcurrentLinkedQueue<>();
+        private final AtomicInteger queueDepth = new AtomicInteger(0);
+        private final AtomicInteger acceptedRecords = new AtomicInteger(0);
+        private final AtomicInteger inFlightProducers = new AtomicInteger(0);
+        private final AtomicLong droppedRecords = new AtomicLong(0);
+        private final AtomicLong dropWarningsEmitted = new AtomicLong(0);
+        private final AtomicLong lastDropWarnNanos = new AtomicLong(0);
+        private final AtomicReference<byte @Nullable []> pendingTerrain = new AtomicReference<>(null);
+        private final AtomicBoolean terrainCaptured = new AtomicBoolean(false);
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final AtomicBoolean writerStarted = new AtomicBoolean(false);
+        private final CountDownLatch writerDone = new CountDownLatch(1);
+        private volatile @Nullable Thread writerThread = null;
+
+        AsyncTraceSink(
+            final Path tracePath,
+            final Path terrainPath,
+            final int maxRecords,
+            final int queueCapacity,
+            final long dropWarnIntervalNanos,
+            final boolean registerShutdownHook,
+            final boolean autoStartWriter
+        ) {
+            this.tracePath = Objects.requireNonNull(tracePath, "tracePath");
+            this.terrainPath = Objects.requireNonNull(terrainPath, "terrainPath");
+            if (maxRecords <= 0) {
+                throw new IllegalArgumentException("maxRecords must be positive: " + maxRecords);
+            }
+            if (queueCapacity <= 0) {
+                throw new IllegalArgumentException("queueCapacity must be positive: " + queueCapacity);
+            }
+            this.maxRecords = maxRecords;
+            this.queueCapacity = queueCapacity;
+            this.dropWarnIntervalNanos = Math.max(0L, dropWarnIntervalNanos);
+            this.registerShutdownHook = registerShutdownHook;
+            this.autoStartWriter = autoStartWriter;
+        }
+
+        boolean isClosed() {
+            return this.closed.get();
+        }
+
+        boolean tryClaimTerrainCapture() {
+            return !this.closed.get() && this.terrainCaptured.compareAndSet(false, true);
+        }
+
+        boolean submitTerrain(final byte[] terrain) {
+            Objects.requireNonNull(terrain, "terrain");
+            this.inFlightProducers.incrementAndGet();
+            try {
+                if (this.closed.get()) {
+                    return false;
+                }
+                this.pendingTerrain.set(terrain);
+                if (this.autoStartWriter) {
+                    startWriter();
+                }
+                return true;
+            } finally {
+                this.inFlightProducers.decrementAndGet();
+                wakeWriter();
+            }
+        }
+
+        boolean offerRecord(final byte[] rec) {
+            Objects.requireNonNull(rec, "rec");
+            this.inFlightProducers.incrementAndGet();
+            try {
+                if (this.closed.get()) {
+                    return false;
+                }
+                while (true) {
+                    final int cur = this.acceptedRecords.get();
+                    if (cur >= this.maxRecords) {
+                        this.closed.set(true);
+                        return false;
+                    }
+                    if (this.acceptedRecords.compareAndSet(cur, cur + 1)) {
+                        break;
+                    }
+                }
+                while (true) {
+                    final int depth = this.queueDepth.get();
+                    if (depth >= this.queueCapacity) {
+                        this.acceptedRecords.decrementAndGet();
+                        recordDrop();
+                        return false;
+                    }
+                    if (this.queueDepth.compareAndSet(depth, depth + 1)) {
+                        break;
+                    }
+                }
+                this.queue.add(rec);
+                if (this.autoStartWriter) {
+                    startWriter();
+                }
+                if (this.acceptedRecords.get() >= this.maxRecords) {
+                    this.closed.set(true);
+                }
+                return true;
+            } finally {
+                this.inFlightProducers.decrementAndGet();
+                wakeWriter();
+            }
+        }
+
+        void startWriter() {
+            if (!this.writerStarted.compareAndSet(false, true)) {
                 return;
             }
+            final Thread t = new Thread(this::writerLoop, "GoldLeaf-K4TraceWriter");
+            t.setDaemon(true);
+            this.writerThread = t;
+            if (this.registerShutdownHook) {
+                try {
+                    Runtime.getRuntime().addShutdownHook(new Thread(this::shutdown, "GoldLeaf-K4TraceFlush"));
+                } catch (final IllegalStateException e) {
+                    LOGGER.warn("JVM already shutting down; skipping K4 trace shutdown hook registration", e);
+                }
+            }
+            t.start();
+        }
+
+        long droppedCount() {
+            return this.droppedRecords.get();
+        }
+
+        long dropWarningCount() {
+            return this.dropWarningsEmitted.get();
+        }
+
+        int acceptedCount() {
+            return this.acceptedRecords.get();
+        }
+
+        void shutdown() {
+            this.closed.set(true);
+            final long spinDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100L);
+            while (this.inFlightProducers.get() > 0 && System.nanoTime() < spinDeadline) {
+                Thread.onSpinWait();
+            }
+            if (!this.writerStarted.get()) {
+                return;
+            }
+            wakeWriter();
             try {
-                if (traceOut == null) {
-                    final Path outPath = Path.of(TRACE_FILE);
-                    if (outPath.getParent() != null) {
-                        Files.createDirectories(outPath.getParent());
-                    }
-                    traceOut = new BufferedOutputStream(Files.newOutputStream(outPath), 1 << 16);
-                    traceOut.write("GLK4TR01".getBytes(StandardCharsets.US_ASCII));
-                    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                        synchronized (LOCK) {
-                            if (traceOut != null) {
-                                try {
-                                    traceOut.flush();
-                                    traceOut.close();
-                                } catch (final IOException e) {
-                                    LoggerFactory.getLogger(K4PathTraceRecorder.class)
-                                        .warn("GoldLeaf K4 trace flush failed on shutdown", e);
-                                }
-                                traceOut = null;
-                                done = true;
-                            }
-                        }
-                    }, "GoldLeaf-K4TraceFlush"));
+                if (!this.writerDone.await(SHUTDOWN_AWAIT_MILLIS, TimeUnit.MILLISECONDS)) {
+                    LOGGER.warn(
+                        "GoldLeaf K4 trace writer did not finish flushing within {} ms",
+                        SHUTDOWN_AWAIT_MILLIS
+                    );
                 }
-                if (!terrainDumped) {
-                    terrainDumped = true;
-                    final byte[] terrain = new byte[97 * 8 * 97];
-                    int tIdx = 0;
-                    for (int ty = 99; ty <= 106; ty++) {
-                        for (int tz = -48; tz <= 48; tz++) {
-                            for (int tx = -48; tx <= 48; tx++) {
-                                mpos.set(tx, ty, tz);
-                                terrain[tIdx++] = classifyBlock(level, mpos);
-                            }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                LOGGER.warn("Interrupted while waiting for GoldLeaf K4 trace writer shutdown", e);
+            }
+        }
+
+        private void recordDrop() {
+            final long totalDropped = this.droppedRecords.incrementAndGet();
+            final long now = System.nanoTime();
+            final long prev = this.lastDropWarnNanos.get();
+            if ((prev == 0L || now - prev >= this.dropWarnIntervalNanos)
+                && this.lastDropWarnNanos.compareAndSet(prev, now)) {
+                this.dropWarningsEmitted.incrementAndGet();
+                LOGGER.warn(
+                    "GoldLeaf K4 trace queue full (capacity={}); dropped {} record(s) without blocking region tick",
+                    this.queueCapacity,
+                    totalDropped
+                );
+            }
+        }
+
+        private void wakeWriter() {
+            final Thread t = this.writerThread;
+            if (t != null) {
+                LockSupport.unpark(t);
+            }
+        }
+
+        private void writerLoop() {
+            BufferedOutputStream out = null;
+            try {
+                while (true) {
+                    boolean didWork = false;
+                    final byte[] terrain = this.pendingTerrain.getAndSet(null);
+                    if (terrain != null) {
+                        didWork = true;
+                        final Path parent = this.terrainPath.getParent();
+                        if (parent != null) {
+                            Files.createDirectories(parent);
                         }
+                        Files.write(this.terrainPath, terrain);
                     }
-                    Files.write(Path.of(TRACE_FILE + ".terrain.bin"), terrain);
-                }
-                traceOut.write(rec);
-                traceCount++;
-                if (traceCount >= TRACE_MAX) {
-                    traceOut.flush();
-                    traceOut.close();
-                    traceOut = null;
-                    done = true;
+                    byte[] rec;
+                    while ((rec = this.queue.poll()) != null) {
+                        this.queueDepth.decrementAndGet();
+                        didWork = true;
+                        if (out == null) {
+                            final Path parent = this.tracePath.getParent();
+                            if (parent != null) {
+                                Files.createDirectories(parent);
+                            }
+                            out = new BufferedOutputStream(Files.newOutputStream(this.tracePath), 1 << 16);
+                            out.write(FILE_MAGIC);
+                        }
+                        out.write(rec);
+                    }
+                    if (this.closed.get()
+                        && this.inFlightProducers.get() == 0
+                        && this.queue.isEmpty()
+                        && this.pendingTerrain.get() == null) {
+                        break;
+                    }
+                    if (!didWork) {
+                        LockSupport.parkNanos(WRITER_PARK_NANOS);
+                    }
                 }
             } catch (final IOException e) {
-                LoggerFactory.getLogger(K4PathTraceRecorder.class)
-                    .warn("GoldLeaf K4 trace write failed; disabling trace recorder", e);
-                done = true;
+                LOGGER.warn("GoldLeaf K4 trace write failed; disabling trace recorder", e);
+                this.closed.set(true);
+                this.pendingTerrain.set(null);
+                while (this.queue.poll() != null) {
+                    this.queueDepth.decrementAndGet();
+                }
+            } finally {
+                if (out != null) {
+                    try {
+                        out.flush();
+                        out.close();
+                    } catch (final IOException e) {
+                        LOGGER.warn("GoldLeaf K4 trace flush/close failed", e);
+                    }
+                }
+                this.writerDone.countDown();
             }
         }
     }

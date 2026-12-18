@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:21:56 -0600
+Subject: [PATCH] GoldLeaf: off-region entity mutation routing for damage,
+ potion effects, and villager remove
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEnderDragonPart.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEnderDragonPart.java
+index 91f1fd782e79a6b454abef825357baf38a9842c2..c37a9751c9cb7aa1990cadd56d0cd39ac64fad56 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEnderDragonPart.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEnderDragonPart.java
+@@ -26,16 +26,25 @@ public class CraftEnderDragonPart extends CraftComplexPart implements EnderDrago
+ 
+     @Override
+     public void damage(double amount, DamageSource damageSource) {
++        if (this.routeEntityMutationIfOffRegion("LivingEntity#damage", () -> this.damage(amount, damageSource))) {
++            return;
++        }
+         this.getParent().damage(amount, damageSource);
+     }
+ 
+     @Override
+     public void damage(double amount) {
++        if (this.routeEntityMutationIfOffRegion("LivingEntity#damage", () -> this.damage(amount))) {
++            return;
++        }
+         this.getParent().damage(amount);
+     }
+ 
+     @Override
+     public void damage(double amount, Entity source) {
++        if (this.routeEntityMutationIfOffRegion("LivingEntity#damage", () -> this.damage(amount, source))) {
++            return;
++        }
+         this.getParent().damage(amount, source);
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java
+index 4fdfdf09146b546d3161d76deb81dd075363a3f7..3eac24786182a1103d3485b66559bd228e4dc013 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java
+@@ -430,11 +430,17 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+ 
+     @Override
+     public void damage(double amount) {
++        if (this.routeEntityMutationIfOffRegion("LivingEntity#damage", () -> this.damage(amount))) {
++            return;
++        }
+         this.damage(amount, this.getHandle().damageSources().generic());
+     }
+ 
+     @Override
+     public void damage(double amount, org.bukkit.entity.Entity source) {
++        if (this.routeEntityMutationIfOffRegion("LivingEntity#damage", () -> this.damage(amount, source))) {
++            return;
++        }
+         final DamageSource reason;
+         if (source instanceof LivingEntity) {
+             reason = ((CraftLivingEntity) source).getHandle().createDamageSource();
+@@ -448,15 +454,18 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+     @Override
+     public void damage(double amount, org.bukkit.damage.DamageSource damageSource) {
+         Preconditions.checkArgument(damageSource != null, "damageSource cannot be null");
++        if (this.routeEntityMutationIfOffRegion("LivingEntity#damage", () -> this.damage(amount, damageSource))) {
++            return;
++        }
+ 
+         this.damage(amount, ((CraftDamageSource) damageSource).getHandle());
+     }
+ 
+     private void damage(double amount, DamageSource damageSource) {
+-        Preconditions.checkState(!this.getHandle().generation, "Cannot damage entity during world generation");
++        final net.minecraft.world.entity.LivingEntity rawHandle = (net.minecraft.world.entity.LivingEntity) this.entity;
++        Preconditions.checkState(!rawHandle.generation, "Cannot damage entity during world generation");
+ 
+-        final net.minecraft.world.entity.LivingEntity handle = this.getHandle();
+-        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(handle)) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(rawHandle)) {
+             if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+                 io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("LivingEntity#damage");
+                 this.taskScheduler.scheduleImmediate(nmsEntity -> {
+@@ -466,9 +475,10 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+                 }, null);
+                 return;
+             }
+-            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(handle, "Cannot damage entity asynchronously");
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(rawHandle, "Cannot damage entity asynchronously");
+         }
+ 
++        final net.minecraft.world.entity.LivingEntity handle = this.getHandle();
+         this.entity.hurtServer((ServerLevel) handle.level(), damageSource, (float) amount);
+     }
+ 
+@@ -542,9 +552,9 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+ 
+     @Override
+     public boolean addPotionEffect(PotionEffect effect) {
+-        final net.minecraft.world.entity.LivingEntity handle = this.getHandle();
++        final net.minecraft.world.entity.LivingEntity rawHandle = (net.minecraft.world.entity.LivingEntity) this.entity;
+         final MobEffectInstance nmsEffect = org.bukkit.craftbukkit.potion.CraftPotionUtil.fromBukkit(effect);
+-        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(handle)) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(rawHandle)) {
+             if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+                 io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("LivingEntity#addPotionEffect");
+                 this.taskScheduler.scheduleImmediate(nmsEntity -> {
+@@ -556,7 +566,7 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+             }
+         }
+         org.spigotmc.AsyncCatcher.catchOp("effect add"); // Paper
+-        return handle.addEffect(nmsEffect, EntityPotionEffectEvent.Cause.PLUGIN); // Paper - Don't ignore icon
++        return this.getHandle().addEffect(nmsEffect, EntityPotionEffectEvent.Cause.PLUGIN); // Paper - Don't ignore icon
+     }
+ 
+     @Override
+@@ -581,9 +591,9 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+ 
+     @Override
+     public void removePotionEffect(PotionEffectType type) {
+-        final net.minecraft.world.entity.LivingEntity handle = this.getHandle();
++        final net.minecraft.world.entity.LivingEntity rawHandle = (net.minecraft.world.entity.LivingEntity) this.entity;
+         final net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect> holder = CraftPotionEffectType.bukkitToMinecraftHolder(type);
+-        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(handle)) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(rawHandle)) {
+             if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+                 io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("LivingEntity#removePotionEffect");
+                 this.taskScheduler.scheduleImmediate(nmsEntity -> {
+@@ -594,7 +604,7 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+                 return;
+             }
+         }
+-        handle.removeEffect(holder, EntityPotionEffectEvent.Cause.PLUGIN);
++        this.getHandle().removeEffect(holder, EntityPotionEffectEvent.Cause.PLUGIN);
+     }
+ 
+     @Override
+@@ -608,8 +618,8 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+ 
+     @Override
+     public boolean clearActivePotionEffects() {
+-        final net.minecraft.world.entity.LivingEntity handle = this.getHandle();
+-        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(handle)) {
++        final net.minecraft.world.entity.LivingEntity rawHandle = (net.minecraft.world.entity.LivingEntity) this.entity;
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(rawHandle)) {
+             if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+                 io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("LivingEntity#clearActivePotionEffects");
+                 this.taskScheduler.scheduleImmediate(nmsEntity -> {
+@@ -620,7 +630,7 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+                 return true;
+             }
+         }
+-        return handle.removeAllEffects(EntityPotionEffectEvent.Cause.PLUGIN);
++        return this.getHandle().removeAllEffects(EntityPotionEffectEvent.Cause.PLUGIN);
+     }
+ 
+     @Override
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftVillager.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftVillager.java
+index 1ad99732f60f2182285fba1b52c01c61418b6262..fd032d2ee1619fd6fbcd33498a799831a9ce6958 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftVillager.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftVillager.java
+@@ -42,6 +42,9 @@ public class CraftVillager extends CraftAbstractVillager implements Villager {
+ 
+     @Override
+     public void remove() {
++        if (this.routeEntityMutationIfOffRegion("Entity#remove", this::remove)) {
++            return;
++        }
+         this.getHandle().releaseAllPois();
+ 
+         super.remove();

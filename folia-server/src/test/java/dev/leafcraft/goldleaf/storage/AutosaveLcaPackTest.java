@@ -598,4 +598,135 @@ class AutosaveLcaPackTest {
             h.releaseAllPins();
         }
     }
+
+    @Test
+    void packBatchToSlabAlwaysUsesUnpinnedCpuSlabsAndRespectsGpuWriterHeadroom(@TempDir final Path cacheDir) {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final int[] palIds = new int[] {Block.getId(air), Block.getId(stone)};
+        final byte[] ords = new byte[LcaSectionPackKernel.SECTION_VOXELS];
+        Arrays.fill(ords, 0, 2048, (byte) 1);
+        final LcaSectionPackKernel.SectionInput input = new LcaSectionPackKernel.SectionInput(ords, palIds);
+        final List<LcaSectionPackKernel.SectionInput> batch = List.of(input, input);
+
+        // Arena cap B = 512 KiB, dedicated GPU headroom H = 256 KiB -> standard CPU ceiling B - H = 256 KiB
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+            256 * 1024, 2L * 1024L * 1024L, 2, 512 * 1024L, 256 * 1024L
+        );
+        final GoldLeafWorkloadArbiter arbiter = new GoldLeafWorkloadArbiter(policy(true, true, 16, 250L));
+        try (GoldLeafComputeServiceImpl service = new GoldLeafComputeServiceImpl(
+            AutosaveLcaPackTest::computePolicy, cacheDir, false, arbiter
+        )) {
+            // Initialize OpenCL if present on this host so computeService.isGpuInitializedAndAvailable() is exercised
+            service.isGpuAvailable();
+
+            // 1. Even on a GPU host, packBatchToSlab performs CPU copies and MUST check out deviceIndex = -1
+            //    without consuming GPU pinned memory (goldleaf-ADR-053, S-002).
+            final AutosaveLcaPackCoordinator.SlabBatchResult res = AutosaveLcaPackCoordinator.packBatchToSlab(
+                batch,
+                SectionPackSink.ATTACH_RAM,
+                arbiter,
+                service,
+                null,
+                arena,
+                TimeUnit.SECONDS.toNanos(10L)
+            );
+            assertEquals(2, res.slices().size());
+            final GoldLeafActivePinnedArena.ActiveSlab firstSlab = res.slices().get(0).slab();
+            assertNotNull(firstSlab);
+            assertEquals(-1, firstSlab.deviceIndex(), "packBatchToSlab must use unpinned CPU (-1) slabs");
+            assertFalse(firstSlab.isPinned(), "packBatchToSlab must not allocate GPU pinned slabs");
+            assertEquals(0L, arena.livePinnedBytes(), "packBatchToSlab must not inflate GPU livePinnedBytes");
+
+            // Retire firstSlab while pinned so standard CPU ceiling (256 KiB) is completely occupied
+            firstSlab.retire();
+
+            // 2. With [0, B - H] saturated, packBatchToSlab must fail closed and NEVER invade [B - H, B] GPU headroom
+            final AutosaveLcaPackCoordinator.SlabBatchResult blocked = AutosaveLcaPackCoordinator.packBatchToSlab(
+                batch,
+                SectionPackSink.ATTACH_RAM,
+                arbiter,
+                service,
+                null,
+                arena,
+                TimeUnit.SECONDS.toNanos(10L)
+            );
+            assertTrue(blocked.slices().isEmpty(), "packBatchToSlab must not invade GPU writer headroom");
+            assertEquals(
+                GoldLeafWorkloadArbiter.SpillReason.OFFHEAP_BUDGET_EXHAUSTED,
+                blocked.lastSpillReason()
+            );
+
+            // 3. Meanwhile, a real GPU writer (deviceIndex = 0) MUST still succeed inside [B - H, B]
+            final GoldLeafActivePinnedArena.ActiveSlab gpuSlab = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            assertNotNull(gpuSlab, "GPU writer must still have protected [B - H, B] headroom");
+            assertEquals(0, gpuSlab.deviceIndex());
+            gpuSlab.retire();
+
+            for (final var slice : res.slices()) {
+                slice.releaseAllPins();
+            }
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+        }
+    }
+
+    @Test
+    void cpuSlabDirectScratchWriteMatchesReferenceLcaBlockSectionBitForBit(@TempDir final Path cacheDir) {
+        final List<LcaSectionPackKernel.SectionInput> diverse = buildDiverseSections(12, 0xA5A5_1234L);
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+            512 * 1024, 4L * 1024L * 1024L, 2, 2L * 1024L * 1024L, 0L
+        );
+        // Disable GPU autosave so every section executes through encodeSingleCpuToSlab
+        final GoldLeafWorkloadArbiter arbiter = new GoldLeafWorkloadArbiter(policy(false, false, 64, 250L));
+        try (GoldLeafComputeServiceImpl service = new GoldLeafComputeServiceImpl(
+            AutosaveLcaPackTest::computePolicy, cacheDir, false, arbiter
+        )) {
+            final AutosaveLcaPackCoordinator.SlabBatchResult res = AutosaveLcaPackCoordinator.packBatchToSlab(
+                diverse,
+                SectionPackSink.FLUSH_DISK,
+                arbiter,
+                service,
+                null,
+                arena,
+                TimeUnit.SECONDS.toNanos(10L)
+            );
+            assertEquals(diverse.size(), res.slices().size());
+            final int[] voxels = new int[LcaSectionPackKernel.SECTION_VOXELS];
+            for (int i = 0; i < diverse.size(); i++) {
+                final var sec = diverse.get(i);
+                final var slice = res.slices().get(i);
+                try {
+                    sec.writeRuntimeVoxels4096To(voxels);
+                    final LcaBlockSection expected = LcaBlockSection.encodeFromRuntimeVoxels(voxels);
+                    if (expected == null) {
+                        assertEquals(LcaSectionPackKernel.OUT_MODE_UNIFORM, slice.outMode());
+                        assertEquals(voxels[0], slice.uniformStateId());
+                    } else {
+                        assertEquals(expected.curveId(), slice.curveId(), "curveId mismatch at " + i);
+                        assertEquals(expected.blockMode(), slice.blockMode(), "blockMode mismatch at " + i);
+                        assertEquals(expected.flatBits(), slice.flatBits(), "flatBits mismatch at " + i);
+                        assertEquals(expected.octreeMask64(), slice.octreeMask64(), "octreeMask mismatch at " + i);
+                        assertArrayEquals(expected.paletteRuntimeIds(), slice.paletteRuntimeIds(), "palette mismatch at " + i);
+                        final byte[] expectedWire = expected.toWireSectionFrameBytes();
+                        final int payLen = expected.payloadByteLength();
+                        final byte[] expectedPayload = Arrays.copyOfRange(
+                            expectedWire, expectedWire.length - payLen, expectedWire.length
+                        );
+                        final byte[] actualPayload = new byte[slice.payloadLength()];
+                        slice.slab().buffer().get(slice.payloadOffset(), actualPayload, 0, actualPayload.length);
+                        assertArrayEquals(expectedPayload, actualPayload, "Slab payload mismatch at " + i);
+                    }
+                } finally {
+                    slice.releaseAllPins();
+                }
+            }
+        } finally {
+            AutosaveLcaPackCoordinator.clearThreadLocalScratch();
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+        }
+    }
 }

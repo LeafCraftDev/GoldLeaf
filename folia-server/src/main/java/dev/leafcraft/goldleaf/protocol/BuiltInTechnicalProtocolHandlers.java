@@ -64,12 +64,19 @@ public final class BuiltInTechnicalProtocolHandlers {
     private static final JadeHandler JADE = new JadeHandler();
     private static final AppleSkinHandler APPLESKIN = new AppleSkinHandler();
     private static final MapWorldIdHandler MAP_WORLD_ID = new MapWorldIdHandler();
+    private static final dev.leafcraft.goldleaf.lod.GoldLeafLodProtocolHandler GOLDLEAF_LOD =
+        new dev.leafcraft.goldleaf.lod.GoldLeafLodProtocolHandler(dev.leafcraft.goldleaf.lod.GoldLeafLodService.global());
 
     private BuiltInTechnicalProtocolHandlers() {
     }
 
     public static void setPayloadSender(final @Nullable PayloadSender sender) {
         payloadSender = sender;
+    }
+
+    public static boolean sendPayload(final UUID playerId, final String channelId, final byte[] payload) {
+        final PayloadSender sender = payloadSender;
+        return sender != null && sender.send(playerId, channelId, payload);
     }
 
     public static void setPlayerStateProvider(final @Nullable PlayerStateProvider provider) {
@@ -108,6 +115,14 @@ public final class BuiltInTechnicalProtocolHandlers {
         syncSingle(registry, MAP_WORLD_ID, config != null && config.mapWorldIdEnabled);
     }
 
+    public static void syncLodFromConfig(
+        final TechnicalProtocolRegistry registry,
+        final GoldLeafConfig.@Nullable Lod config
+    ) {
+        Objects.requireNonNull(registry, "registry");
+        syncSingle(registry, GOLDLEAF_LOD, config != null && config.enabled);
+    }
+
     private static void syncSingle(
         final TechnicalProtocolRegistry registry,
         final ClientProtocolHandler handler,
@@ -140,6 +155,10 @@ public final class BuiltInTechnicalProtocolHandlers {
 
     public static MapWorldIdHandler mapWorldId() {
         return MAP_WORLD_ID;
+    }
+
+    public static dev.leafcraft.goldleaf.lod.GoldLeafLodProtocolHandler goldleafLod() {
+        return GOLDLEAF_LOD;
     }
 
     private abstract static class AbstractQueryProtocolHandler<Q> implements ClientProtocolHandler {

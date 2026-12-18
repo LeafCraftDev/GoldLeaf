@@ -289,4 +289,169 @@ final class CompressedWireSliceCacheTest {
             }
         }
     }
+
+    @Test
+    void supersessionAndInvalidationChurnKeepsEvictionQueueBoundedToActiveEntries() {
+        final byte[] payload = syntheticChunkWirePayload(256, 42L);
+        try (CompressedWireSliceCache cache = new CompressedWireSliceCache(
+            PooledByteBufAllocator.DEFAULT, 16, 4L * 1024L * 1024L, 4, true
+        )) {
+            // 100,000 epoch supersessions across 2 coordinates well below entryLimit=16
+            for (long epoch = 1L; epoch <= 50_000L; epoch++) {
+                cache.putEncodedSections(
+                    new CompressedWireSliceCache.SliceKey("minecraft:overworld", 0, 0, epoch),
+                    payload,
+                    false
+                );
+                cache.putEncodedSections(
+                    new CompressedWireSliceCache.SliceKey("minecraft:overworld", 1, 0, epoch),
+                    payload,
+                    false
+                );
+            }
+            assertEquals(2, cache.activeEntries());
+            assertEquals(2, cache.evictionQueueSize(), "FIFO queue must match active entries without stale tombstones");
+            assertEquals(0L, cache.evictions());
+
+            // Invalidate by key and by coord -> FIFO queue unlinks immediately in O(1)
+            assertTrue(cache.invalidate(new CompressedWireSliceCache.SliceKey("minecraft:overworld", 0, 0, 50_000L)));
+            assertEquals(1, cache.activeEntries());
+            assertEquals(1, cache.evictionQueueSize());
+
+            assertTrue(cache.invalidateCoord("minecraft:overworld", 1, 0));
+            assertEquals(0, cache.activeEntries());
+            assertEquals(0, cache.evictionQueueSize());
+            assertEquals(0L, cache.liveBytes());
+
+            // Compressed supersession + FIFO eviction releases every pooled ByteBuf cleanly (S-002)
+            for (int cx = 0; cx < 32; cx++) {
+                cache.putEncodedSections(
+                    new CompressedWireSliceCache.SliceKey("minecraft:overworld", cx, 10, 1L),
+                    payload,
+                    true
+                );
+                cache.putEncodedSections(
+                    new CompressedWireSliceCache.SliceKey("minecraft:overworld", cx, 10, 2L),
+                    payload,
+                    true
+                );
+            }
+            assertEquals(16, cache.activeEntries());
+            assertEquals(16, cache.evictionQueueSize());
+            cache.clear();
+            assertEquals(0, cache.activeEntries());
+            assertEquals(0, cache.evictionQueueSize());
+            assertEquals(cache.ownedBufAcquires(), cache.ownedBufReleases());
+        }
+    }
+
+    @Test
+    void oversizedPayloadSkipDuplicateKeyNoopByteLimitEvictionAndMissTelemetry() {
+        try (CompressedWireSliceCache cache = new CompressedWireSliceCache(
+            PooledByteBufAllocator.DEFAULT, 16, 1024L, 4, true
+        )) {
+            // Absent key/coord invalidation returns false and miss counter increments
+            final CompressedWireSliceCache.SliceKey missing =
+                new CompressedWireSliceCache.SliceKey("minecraft:overworld", 9, 9, 1L);
+            assertFalse(cache.invalidate(missing));
+            assertFalse(cache.invalidateCoord("minecraft:overworld", 9, 9));
+            assertEquals(null, cache.getEncodedSections(missing));
+            assertEquals(1L, cache.misses());
+
+            // Oversized payload (> maxBytes = 1024) is skipped cleanly
+            cache.putEncodedSections(
+                new CompressedWireSliceCache.SliceKey("minecraft:overworld", 0, 0, 1L),
+                syntheticChunkWirePayload(2048, 1L),
+                false
+            );
+            assertEquals(0, cache.activeEntries());
+            assertEquals(0, cache.evictionQueueSize());
+
+            // Duplicate key put is a safe no-op without inflating liveBytes or evictionQueueSize
+            final CompressedWireSliceCache.SliceKey k1 =
+                new CompressedWireSliceCache.SliceKey("minecraft:overworld", 1, 0, 1L);
+            final byte[] p400 = syntheticChunkWirePayload(400, 11L);
+            cache.putEncodedSections(k1, p400, false);
+            final long bytesAfterFirst = cache.liveBytes();
+            cache.putEncodedSections(k1, p400, false);
+            assertEquals(1, cache.activeEntries());
+            assertEquals(1, cache.evictionQueueSize());
+            assertEquals(bytesAfterFirst, cache.liveBytes());
+            assertNotNull(cache.getEncodedSections(k1));
+            assertEquals(1L, cache.hits());
+
+            // Byte-limit eviction keeps liveBytes <= 1024 when inserting 3 x 400B entries
+            cache.putEncodedSections(new CompressedWireSliceCache.SliceKey("minecraft:overworld", 2, 0, 1L), p400, false);
+            cache.putEncodedSections(new CompressedWireSliceCache.SliceKey("minecraft:overworld", 3, 0, 1L), p400, false);
+            assertTrue(cache.liveBytes() <= 1024L);
+            assertEquals(cache.activeEntries(), cache.evictionQueueSize());
+            assertTrue(cache.evictions() >= 1L);
+        }
+    }
+
+    @Test
+    void directByteBufPutAcquireAndZlibDirectRoundTripPreserveBitExactPayloadWithZeroLeaks() throws Exception {
+        try (CompressedWireSliceCache cache = new CompressedWireSliceCache(
+            PooledByteBufAllocator.DEFAULT, 16, 256L * 1024L, 6, true
+        )) {
+            final byte[] rawBytes = syntheticChunkWirePayload(4096, 98765L);
+            final ByteBuf direct = PooledByteBufAllocator.DEFAULT.directBuffer(rawBytes.length);
+            try {
+                direct.writeBytes(rawBytes);
+                final CompressedWireSliceCache.SliceKey key =
+                    new CompressedWireSliceCache.SliceKey("minecraft:overworld", 4, 5, 77L);
+                cache.putEncodedSectionsDirect(key, direct, true);
+                // Duplicate direct put is a no-op
+                cache.putEncodedSectionsDirect(key, direct, true);
+                assertEquals(1, cache.activeEntries());
+                assertEquals(1, cache.evictionQueueSize());
+
+                // Materialize heap copy lazily from direct buffer
+                final byte[] materialized = cache.getEncodedSections(key);
+                assertNotNull(materialized);
+                assertArrayEquals(rawBytes, materialized);
+
+                // Acquire uncompressed direct slice & compressed direct slice and verify bit-exact zlib decompression
+                final ByteBuf uncomp = cache.acquireUncompressedSlice(key);
+                final ByteBuf comp = cache.acquireCompressedSlice(key);
+                assertNotNull(uncomp);
+                assertNotNull(comp);
+                try {
+                    assertEquals(rawBytes.length, uncomp.readableBytes());
+                    final ByteBuf restored = cache.decompressZlibDirect(comp, rawBytes.length, true);
+                    try {
+                        assertEquals(rawBytes.length, restored.readableBytes());
+                        final byte[] restoredBytes = new byte[rawBytes.length];
+                        restored.getBytes(restored.readerIndex(), restoredBytes);
+                        assertArrayEquals(rawBytes, restoredBytes);
+                    } finally {
+                        restored.release();
+                    }
+                    final ByteBuf restoredJdk = cache.decompressZlibDirect(comp, rawBytes.length, false);
+                    try {
+                        assertEquals(rawBytes.length, restoredJdk.readableBytes());
+                        final byte[] restoredJdkBytes = new byte[rawBytes.length];
+                        restoredJdk.getBytes(restoredJdk.readerIndex(), restoredJdkBytes);
+                        assertArrayEquals(rawBytes, restoredJdkBytes);
+                    } finally {
+                        restoredJdk.release();
+                    }
+                } finally {
+                    uncomp.release();
+                    comp.release();
+                }
+
+                // Oversize direct buffer is skipped cleanly
+                final CompressedWireSliceCache.SliceKey missing =
+                    new CompressedWireSliceCache.SliceKey("minecraft:overworld", 8, 8, 1L);
+                assertEquals(null, cache.acquireUncompressedSlice(missing));
+                assertEquals(null, cache.acquireCompressedSlice(missing));
+            } finally {
+                direct.release();
+            }
+            cache.clear();
+            assertEquals(0, cache.activeEntries());
+            assertEquals(cache.ownedBufAcquires(), cache.ownedBufReleases());
+        }
+    }
 }

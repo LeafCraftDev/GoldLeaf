@@ -139,3 +139,8 @@ Measured via `scripts/bench_goldleaf_chunky_10k.py` (`minecraft:overworld`, seed
   - `GoldLeaf/docs/adr/goldleaf-ADR-016-boot-shutdown-telemetry-leyden-aot-and-plugin-warmup.md`
   - `resource/LeafGen/docs/adr/leafgen-ADR-003-gpu-structure-grid-beardifier-and-lca-template-stamps.md`
   - `resource/LeafGen/docs/adr/leafgen-ADR-008-ir-idiom-recognition-unified-gpu-lowering-and-anti-regression-gates.md`
+
+- External Literature, Specifications & Ecosystem Prior Art:
+  - G. M. Amdahl, *"Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities,"* *AFIPS Spring Joint Computer Conference*, Vol. 30, pp. 483–485, 1967, [DOI: 10.1145/1465482.1465560](https://doi.org/10.1145/1465482.1465560).
+  - Khronos Group, [The OpenCL Specification](https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_API.html) (`-cl-std=CL1.2`).
+  - [`RelativityMC/C2ME-fabric`](https://github.com/RelativityMC/C2ME-fabric) (`c2me-opts-dfc` & `c2me-opts-accel-opencl` ecosystem prior art).

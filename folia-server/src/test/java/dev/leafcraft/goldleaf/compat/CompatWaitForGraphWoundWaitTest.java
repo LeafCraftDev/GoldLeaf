@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.leafcraft.goldleaf.compat.CompatWaitForGraph.WoundDecision;
 import dev.leafcraft.goldleaf.diagnostics.TickHazardMonitor;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -104,5 +105,70 @@ final class CompatWaitForGraphWoundWaitTest {
         assertTrue(overflowWound.capOverflow());
         assertEquals(9999L, overflowWound.woundedChainId());
         assertEquals(1L, wfg.capOverflows());
+    }
+
+    @Test
+    void overflowPreservesOldestChainStarvationFreedomAcross200RandomizedAcyclicGraphs() {
+        final Random rng = new Random(20261216L);
+        int oldestWounded = 0;
+        for (int trial = 0; trial < 200; trial++) {
+            final CompatWaitForGraph wfg = new CompatWaitForGraph();
+            final int nodeCount = 66 + rng.nextInt(15); // 66..80 nodes (> MAX_WFG_NODES = 64)
+            final long[] chainIds = new long[nodeCount];
+            for (int i = 0; i < nodeCount; i++) {
+                final long cid = 101L + i;
+                final long lamport = 101L + rng.nextInt(10_000);
+                chainIds[i] = cid;
+                wfg.registerChainTicket(new CausalTicket(cid, 1L, 0L, lamport, 1, "r:" + cid));
+            }
+            // Build an acyclic chain 101 -> 102 -> ... -> (101 + nodeCount - 1)
+            for (int i = 0; i < nodeCount - 1; i++) {
+                final CausalTicket waiter = new CausalTicket(chainIds[i], 1L, 0L, 101L + i, 1, "r:" + chainIds[i]);
+                assertNull(wfg.registerWaitEdgeSync(waiter, chainIds[i + 1], "e:" + i));
+            }
+            // Incoming strictly OLDEST chain (lamportTs = 1) attaches to the head of the chain -> triggers overflow
+            final CausalTicket oldest = new CausalTicket(1L, 1L, 0L, 1L, 0, "r:oldest");
+            final WoundDecision decision = wfg.registerWaitEdgeSync(oldest, chainIds[0], "e:overflow");
+            assertNotNull(decision, "Expected cap overflow wound on trial " + trial);
+            assertTrue(decision.capOverflow());
+            if (decision.woundedChainId() == oldest.chainId()) {
+                oldestWounded++;
+            }
+            assertEquals(oldest.chainId(), decision.winnerChainId(), "Oldest chain must win on trial " + trial);
+        }
+        assertEquals(0, oldestWounded, "Oldest chain must never be wounded on MAX_WFG_NODES overflow");
+    }
+
+    @Test
+    void terminalClearRemovesMetadataWhileAbandonedRegistrationsStayBounded() {
+        final CompatWaitForGraph wfg = new CompatWaitForGraph();
+        final CausalTicket c1 = new CausalTicket(1L, 1L, 0L, 10L, 1, "res:1");
+        final CausalTicket c2 = new CausalTicket(2L, 1L, 0L, 20L, 1, "res:2");
+        wfg.registerChainTicket(c1);
+        wfg.registerChainTicket(c2);
+        assertNull(wfg.registerWaitEdgeSync(c1, c2.chainId(), "res:2"));
+        assertTrue(wfg.canRetryAfterWound(c2.chainId()));
+        assertEquals(2, wfg.trackedChainCount());
+        assertEquals(1, wfg.trackedRetryCount());
+
+        // Terminal clear removes edges, ticketsByChain, and retryCounts
+        wfg.clearChainSync(c2.chainId());
+        assertEquals(0, wfg.trackedEdgeCount());
+        assertEquals(1, wfg.trackedChainCount());
+        assertEquals(0, wfg.trackedRetryCount());
+
+        wfg.submitClearChainAsync(c1.chainId());
+        wfg.drainCoordinatorInbox();
+        assertEquals(0, wfg.trackedChainCount());
+
+        // 5,000 abandoned registrations without clearChain must stay strictly bounded <= MAX_TRACKED_CHAINS (4096)
+        for (int i = 1; i <= 5_000; i++) {
+            wfg.registerChainTicket(new CausalTicket(10_000L + i, 1L, 0L, 10_000L + i, 1, "abandoned:" + i));
+        }
+        assertTrue(
+            wfg.trackedChainCount() <= CompatWaitForGraph.MAX_TRACKED_CHAINS,
+            "Abandoned chain registrations must stay <= " + CompatWaitForGraph.MAX_TRACKED_CHAINS
+                + ", got " + wfg.trackedChainCount()
+        );
     }
 }

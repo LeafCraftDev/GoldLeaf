@@ -366,4 +366,69 @@ class LcaChunkResidencyCacheTest {
         assertFalse(tallSnap.isClean(), "Frozen snapshot with dirty section 35 must not report isClean()");
         assertEquals(999, tallSnap.lookupDirtyRuntimeState(35, 19));
     }
+
+    @Test
+    void fifoRotationWith300DirtyEntriesStillEvictsCleanEntriesAndEnforcesByteBudgets() {
+        // Constructor & static byte-budget resolution boundaries
+        assertThrows(IllegalArgumentException.class, () -> new LcaChunkResidencyCache(0));
+        assertThrows(IllegalArgumentException.class, () -> new LcaChunkResidencyCache(-5, 1024L));
+        final long mib = 1024L * 1024L;
+        final long gib = 1024L * mib;
+        assertEquals(0L, LcaChunkResidencyCache.resolveMaxResidentBytesForConfig(0, 8L * gib));
+        assertEquals(16L * mib, LcaChunkResidencyCache.resolveMaxResidentBytesForConfig(16, 512L * mib));
+        assertEquals(8L * mib, LcaChunkResidencyCache.resolveMaxResidentBytesForConfig(-1, gib));
+        assertEquals(32L * mib, LcaChunkResidencyCache.resolveMaxResidentBytesForConfig(-1, 4L * gib));
+        assertEquals(64L * mib, LcaChunkResidencyCache.resolveMaxResidentBytesForConfig(-1, 8L * gib));
+
+        // Zero byte cap or single oversized frame skips caching safely without throwing
+        final LcaChunkResidencyCache zeroCap = new LcaChunkResidencyCache(8, 0L);
+        zeroCap.installBaseFrame(ChunkPos.pack(0, 0), dummyFrame(4189, 24));
+        assertEquals(0, zeroCap.residentCount());
+        assertEquals(0L, zeroCap.residentBytes());
+
+        final LcaChunkResidencyCache tinyCap = new LcaChunkResidencyCache(8, 64L);
+        tinyCap.installBaseFrame(ChunkPos.pack(0, 0), dummyFrame(4189, 24));
+        assertEquals(0, tinyCap.residentCount());
+
+        // Bucket 3 invariant: 300 dirty + 212 clean in cap=512 FIFO rotates dirty entries without starving clean installs
+        final LcaChunkResidencyCache cache = new LcaChunkResidencyCache(512, 16L * mib);
+        for (int i = 0; i < 300; i++) {
+            final long dirtyKey = ChunkPos.pack(i, 0);
+            cache.installBaseFrame(dirtyKey, dummyFrame(4189, 24));
+            assertTrue(cache.recordDirtyVoxel(dirtyKey, 0, 1, 77));
+        }
+        for (int i = 0; i < 212; i++) {
+            cache.installBaseFrame(ChunkPos.pack(i, 1), dummyFrame(4189, 24));
+        }
+        assertEquals(512, cache.residentCount());
+        final long evictionsBefore = cache.cleanBudgetEvictions();
+
+        int installedNewClean = 0;
+        for (int i = 0; i < 50; i++) {
+            final long freshKey = ChunkPos.pack(i, 2);
+            cache.installBaseFrame(freshKey, dummyFrame(4189, 24));
+            if (cache.getReadSnapshot(freshKey) != null) {
+                installedNewClean++;
+            }
+        }
+        assertTrue(installedNewClean >= 48, "FIFO dirty rotation must admit clean installs without starvation, got " + installedNewClean);
+        assertTrue(cache.cleanBudgetEvictions() - evictionsBefore >= 48L);
+        assertEquals(512, cache.residentCount());
+        assertTrue(cache.residentBytes() > 0L);
+
+        // All 300 dirty chunks retain their uncommitted edits intact (S-002)
+        for (int i = 0; i < 300; i++) {
+            assertEquals(77, cache.readLiveRuntimeStateId(ChunkPos.pack(i, 0), 0, 1, 0, 0));
+        }
+
+        // Byte-budget eviction triggers when residentBytes + incomingBytes > maxResidentBytesOverride
+        final int frameBytes = dummyFrame(4189, 24).chunkFrame().length;
+        final LcaChunkResidencyCache byteBound = new LcaChunkResidencyCache(64, frameBytes * 2L);
+        byteBound.installBaseFrame(ChunkPos.pack(1, 10), dummyFrame(4189, 24));
+        byteBound.installBaseFrame(ChunkPos.pack(2, 10), dummyFrame(4189, 24));
+        byteBound.installBaseFrame(ChunkPos.pack(3, 10), dummyFrame(4189, 24));
+        assertTrue(byteBound.residentBytes() <= frameBytes * 2L);
+        assertEquals(2, byteBound.residentCount());
+        assertEquals(1L, byteBound.cleanBudgetEvictions());
+    }
 }

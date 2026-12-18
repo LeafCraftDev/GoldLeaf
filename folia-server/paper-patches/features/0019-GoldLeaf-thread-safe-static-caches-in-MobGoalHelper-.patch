@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:06:05 -0600
+Subject: [PATCH] GoldLeaf: thread-safe static caches in MobGoalHelper and
+ CraftSoundGroup
+
+
+diff --git a/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java b/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java
+index 0388d663152458feaddf2fb8cf19b8bf64f3ad74..08d3b9ec03306a8bbea23f1a0580c00359d9639d 100644
+--- a/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java
++++ b/src/main/java/com/destroystokyo/paper/entity/ai/MobGoalHelper.java
+@@ -10,6 +10,7 @@ import java.util.Arrays;
+ import java.util.Comparator;
+ import java.util.EnumSet;
+ import java.util.HashMap;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.LinkedHashMap;
+ import java.util.Map;
+ import java.util.Set;
+@@ -22,7 +23,7 @@ import org.bukkit.entity.*;
+ 
+ public class MobGoalHelper {
+ 
+-    private static final Map<Class<? extends Goal>, Class<? extends Mob>> GENERIC_TYPE_CACHE = new HashMap<>();
++    private static final Map<Class<? extends Goal>, Class<? extends Mob>> GENERIC_TYPE_CACHE = new ConcurrentHashMap<>(); // GoldLeaf - region threading
+     public static final Map<Class<? extends net.minecraft.world.entity.Mob>, Class<? extends Mob>> BUKKIT_BRIDGE = Util.make(new LinkedHashMap<>(), map -> {
+         //<editor-fold defaultstate="collapsed" desc="bukkitMap Entities">
+         // Start generate - MobGoalHelper#BUKKIT_BRIDGE
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftSoundGroup.java b/src/main/java/org/bukkit/craftbukkit/CraftSoundGroup.java
+index c61612e5fd6cb37c8d7816e98065d405b2e74353..32f2d0827c62975557ec9691c511e1e5346a48e2 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftSoundGroup.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftSoundGroup.java
+@@ -1,6 +1,6 @@
+ package org.bukkit.craftbukkit;
+ 
+-import java.util.HashMap;
++import java.util.concurrent.ConcurrentHashMap;
+ import net.minecraft.world.level.block.SoundType;
+ import org.bukkit.Sound;
+ import org.bukkit.SoundGroup;
+@@ -8,7 +8,7 @@ import org.bukkit.SoundGroup;
+ public class CraftSoundGroup implements SoundGroup {
+ 
+     private final net.minecraft.world.level.block.SoundType handle;
+-    private static final HashMap<SoundType, CraftSoundGroup> SOUND_GROUPS = new HashMap<>();
++    private static final ConcurrentHashMap<SoundType, CraftSoundGroup> SOUND_GROUPS = new ConcurrentHashMap<>(); // GoldLeaf - region threading
+ 
+     public static SoundGroup getSoundGroup(SoundType soundEffectType) {
+         return CraftSoundGroup.SOUND_GROUPS.computeIfAbsent(soundEffectType, CraftSoundGroup::new);

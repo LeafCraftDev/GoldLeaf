@@ -271,6 +271,18 @@ public final class NativeCpuTerrainAccelerator implements TerrainGenerationAccel
         return NativeCpuLightEngine.computeChunkLight(chunk, emptySections, hasSkyLight);
     }
 
+    boolean tryComputeChunkLightScoped(
+        final ChunkAccess chunk,
+        final Boolean[] emptySections,
+        final boolean hasSkyLight,
+        final java.util.function.Consumer<io.papermc.paper.spi.PaperWorldgenSpi.PrecomputedChunkLight> consumer
+    ) {
+        if (this.closed.get()) {
+            return false;
+        }
+        return NativeCpuLightEngine.computeChunkLightScoped(chunk, emptySections, hasSkyLight, consumer);
+    }
+
     @Override
     public WaveResult accelerateBiomes(final WorldGenContext context, final List<BiomeTask> tasks) {
         if (tasks.isEmpty() || this.closed.get()) {

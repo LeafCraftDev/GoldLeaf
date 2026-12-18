@@ -42,6 +42,7 @@ class GoldLeafConfigTest {
         assertEquals(2, config.worldgen.waveFlushDeadlineMs);
         assertTrue(config.worldgen.autoPaceGenerationWorkers);
         assertEquals(0, config.worldgen.applyPoolThreads);
+        assertEquals(0, config.worldgen.nativeCpuSpilloverThreads);
         assertFalse(config.worldgen.gpuSurfaceEnabled);
         assertFalse(config.worldgen.hilbertOreVeins);
         assertFalse(config.worldgen.gpuLightEnabled);
@@ -50,6 +51,7 @@ class GoldLeafConfigTest {
         assertEquals(2, config.storage.coldChunkMinRevisits);
         assertTrue(config.storage.directLcaVisualStreaming);
         assertTrue(config.storage.ghostViewRingEnabled);
+        assertFalse(config.storage.vramChunkTierEnabled);
         assertEquals(32, config.storage.ghostViewRingMaxEvictionsPerTick);
         assertEquals(32, config.storage.directLcaStreamMaxInflightPerPlayer);
         assertEquals(256, config.antiExploit.chunkGenSaturationWatermark);
@@ -404,11 +406,12 @@ class GoldLeafConfigTest {
             "protocols.jade-enabled",
             "protocols.appleskin-enabled",
             "protocols.map-world-id-enabled",
+            "lod.enabled",
             "bots.enabled",
             "security.disable-chat-signing",
             "sharding.enabled"
         );
-        assertEquals(24, expected.size());
+        assertEquals(25, expected.size());
         assertEquals(expected, leaves);
         assertFalse(Files.exists(configDir.resolve(GoldLeafConfig.SHARDING_FILE_NAME)));
     }
@@ -433,7 +436,7 @@ class GoldLeafConfigTest {
         assertEquals(400, loaded.diagnostics.bootTelemetrySlowPluginMs);
 
         final java.util.Set<String> leaves = collectYamlLeafPaths(configFile);
-        assertEquals(26, leaves.size(), "Expected 24 curated keys + 2 explicit overrides, got " + leaves);
+        assertEquals(27, leaves.size(), "Expected 25 curated keys + 2 explicit overrides, got " + leaves);
         assertTrue(leaves.contains("threading.max-chunk-task-drain-ms"));
         assertTrue(leaves.contains("diagnostics.boot-telemetry-slow-plugin-ms"));
         assertFalse(leaves.contains("threading.region-pacer-min-scale"));
@@ -463,7 +466,7 @@ class GoldLeafConfigTest {
         final GoldLeafConfig first = GoldLeafConfig.load(configFile);
         assertTrue(first.sharding.enabled);
         assertTrue(Files.isRegularFile(shardingFile));
-        assertEquals(24, collectYamlLeafPaths(configFile).size());
+        assertEquals(25, collectYamlLeafPaths(configFile).size());
         final java.util.Set<String> shardingLeaves = collectYamlLeafPaths(shardingFile);
         assertFalse(shardingLeaves.contains("enabled"), "enabled toggle must live only in goldleaf.yml");
         assertTrue(shardingLeaves.contains("node-id"));
@@ -543,5 +546,79 @@ class GoldLeafConfigTest {
 
         Files.writeString(shardingFile, "peers: [unterminated\n", StandardCharsets.UTF_8);
         assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(configFile));
+    }
+
+    @Test
+    void validatesNativeCpuSpilloverThreadsBoundsFailClosed() throws Exception {
+        final Path validFile = this.tempDir.resolve("spillover-valid.yml");
+        Files.writeString(validFile, "worldgen:\n  native-cpu-spillover-threads: 16\n", StandardCharsets.UTF_8);
+        final GoldLeafConfig loaded = GoldLeafConfig.load(validFile);
+        assertEquals(16, loaded.worldgen.nativeCpuSpilloverThreads);
+
+        final Path negFile = this.tempDir.resolve("spillover-neg.yml");
+        Files.writeString(negFile, "worldgen:\n  native-cpu-spillover-threads: -1\n", StandardCharsets.UTF_8);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(negFile));
+
+        final Path tooHighFile = this.tempDir.resolve("spillover-high.yml");
+        Files.writeString(tooHighFile, "worldgen:\n  native-cpu-spillover-threads: 65\n", StandardCharsets.UTF_8);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(tooHighFile));
+    }
+
+    @Test
+    void validatesGpuWriterSlabHeadroomBoundsFailClosed() throws Exception {
+        final GoldLeafConfig defaults = GoldLeafConfig.defaults();
+        assertEquals(-1, defaults.storage.gpuWriterSlabHeadroomMb);
+
+        final Path disabledFile = this.tempDir.resolve("gpu-headroom-disabled.yml");
+        Files.writeString(disabledFile, "storage:\n  gpu-writer-slab-headroom-mb: 0\n", StandardCharsets.UTF_8);
+        assertEquals(0, GoldLeafConfig.load(disabledFile).storage.gpuWriterSlabHeadroomMb);
+
+        final Path validHalfFile = this.tempDir.resolve("gpu-headroom-valid-half.yml");
+        Files.writeString(
+            validHalfFile,
+            "storage:\n  max-offheap-slab-mb: 128\n  gpu-writer-slab-headroom-mb: 64\n",
+            StandardCharsets.UTF_8
+        );
+        final GoldLeafConfig valid = GoldLeafConfig.load(validHalfFile);
+        assertEquals(128, valid.storage.maxOffheapSlabMb);
+        assertEquals(64, valid.storage.gpuWriterSlabHeadroomMb);
+
+        final Path tooLowNeg = this.tempDir.resolve("gpu-headroom-neg.yml");
+        Files.writeString(tooLowNeg, "storage:\n  gpu-writer-slab-headroom-mb: -2\n", StandardCharsets.UTF_8);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(tooLowNeg));
+
+        final Path tooSmallPos = this.tempDir.resolve("gpu-headroom-small.yml");
+        Files.writeString(tooSmallPos, "storage:\n  gpu-writer-slab-headroom-mb: 4\n", StandardCharsets.UTF_8);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(tooSmallPos));
+
+        final Path overHalfCap = this.tempDir.resolve("gpu-headroom-over-half.yml");
+        Files.writeString(
+            overHalfCap,
+            "storage:\n  max-offheap-slab-mb: 128\n  gpu-writer-slab-headroom-mb: 65\n",
+            StandardCharsets.UTF_8
+        );
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(overHalfCap));
+    }
+
+    @Test
+    void validatesTotalRamLimitMbBoundsFailClosed() throws Exception {
+        final GoldLeafConfig defaults = GoldLeafConfig.defaults();
+        assertEquals(0, defaults.storage.totalRamLimitMb);
+
+        final Path validFile = this.tempDir.resolve("total-ram-valid.yml");
+        Files.writeString(validFile, "storage:\n  total-ram-limit-mb: 8192\n", StandardCharsets.UTF_8);
+        assertEquals(8192, GoldLeafConfig.load(validFile).storage.totalRamLimitMb);
+
+        final Path disabledFile = this.tempDir.resolve("total-ram-zero.yml");
+        Files.writeString(disabledFile, "storage:\n  total-ram-limit-mb: 0\n", StandardCharsets.UTF_8);
+        assertEquals(0, GoldLeafConfig.load(disabledFile).storage.totalRamLimitMb);
+
+        final Path tooLowNeg = this.tempDir.resolve("total-ram-neg.yml");
+        Files.writeString(tooLowNeg, "storage:\n  total-ram-limit-mb: -1\n", StandardCharsets.UTF_8);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(tooLowNeg));
+
+        final Path tooSmallPos = this.tempDir.resolve("total-ram-small.yml");
+        Files.writeString(tooSmallPos, "storage:\n  total-ram-limit-mb: 512\n", StandardCharsets.UTF_8);
+        assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(tooSmallPos));
     }
 }

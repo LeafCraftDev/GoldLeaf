@@ -162,3 +162,8 @@ forbid:
   - `goldleaf-ADR-001`, `goldleaf-ADR-003`, `goldleaf-ADR-004`, `goldleaf-ADR-005`, `goldleaf-ADR-008`, `goldleaf-ADR-009`, `goldleaf-ADR-016`, `goldleaf-ADR-017`, `goldleaf-ADR-024`, `goldleaf-ADR-026`, `goldleaf-ADR-027`, `goldleaf-ADR-028`
   - `docs/adr/ADR-131-three-regime-mob-ai-encoding-and-technical-farm-parity-proofs.md`
   - `docs/dev/RULES.md` (`F-001..F-003`, `S-002`, `S-004`, `S-005`, `Rule D-002`)
+
+- External Literature & Specifications:
+  - G. M. Amdahl, *"Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities,"* *AFIPS Spring Joint Computer Conference*, Vol. 30, pp. 483–485, 1967, [DOI: 10.1145/1465482.1465560](https://doi.org/10.1145/1465482.1465560).
+  - OpenJDK [JEP 454: Foreign Function & Memory API](https://openjdk.org/jeps/454).
+  - Khronos Group, [The OpenCL Specification](https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_API.html) & [The Vulkan Specification](https://www.khronos.org/registry/vulkan/specs/1.2-extensions/html/chap2.html).

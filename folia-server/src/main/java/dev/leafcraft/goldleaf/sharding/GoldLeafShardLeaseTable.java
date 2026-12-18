@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import net.minecraft.server.level.ServerLevel;
 import org.jspecify.annotations.Nullable;
@@ -35,21 +36,47 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
 
     private final String localNodeId;
     private final LongSupplier clockMs;
+    private final long initialEpochFloor;
+    private final AtomicLong expiredEpochWatermark = new AtomicLong(0L);
     private final ConcurrentHashMap<SectionKey, RegionLeaseRecord> leases = new ConcurrentHashMap<>();
     private volatile int handoffHysteresisBlocks = 0;
     private volatile @Nullable CrowdOffloadMembershipCheck crowdOffloadMembershipCheck;
 
     public GoldLeafShardLeaseTable(final String localNodeId) {
-        this(localNodeId, System::currentTimeMillis);
+        this(localNodeId, System::currentTimeMillis, computeWallClockEpochFloor(System::currentTimeMillis));
     }
 
     public GoldLeafShardLeaseTable(final String localNodeId, final LongSupplier clockMs) {
+        this(localNodeId, clockMs, 0L);
+    }
+
+    public GoldLeafShardLeaseTable(
+        final String localNodeId,
+        final LongSupplier clockMs,
+        final long initialEpochFloor
+    ) {
         Objects.requireNonNull(localNodeId, "localNodeId");
         if (localNodeId.isBlank()) {
             throw new IllegalArgumentException("localNodeId must not be blank");
         }
         this.localNodeId = localNodeId;
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
+        this.initialEpochFloor = Math.max(0L, initialEpochFloor);
+        this.expiredEpochWatermark.set(this.initialEpochFloor);
+    }
+
+    public static long computeWallClockEpochFloor(final LongSupplier clockMs) {
+        Objects.requireNonNull(clockMs, "clockMs");
+        final long nowMs = Math.max(0L, clockMs.getAsLong());
+        return nowMs > (Long.MAX_VALUE / 1_000L) ? (Long.MAX_VALUE / 2L) : nowMs * 1_000L;
+    }
+
+    public long initialEpochFloor() {
+        return this.initialEpochFloor;
+    }
+
+    public long expiredEpochWatermark() {
+        return this.expiredEpochWatermark.get();
     }
 
     public String localNodeId() {
@@ -92,18 +119,24 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
         final AtomicBoolean granted = new AtomicBoolean(false);
         final RegionLeaseRecord result = this.leases.compute(key, (k, existing) -> {
             if (existing == null || existing.isExpiredAt(now)) {
-                final long nextEpoch = existing == null ? Math.max(1L, expectedEpoch + 1L) : existing.leaseEpoch() + 1L;
+                final long prevEpoch = existing == null ? expectedEpoch : existing.leaseEpoch();
+                final long floor = existing != null
+                    ? this.expiredEpochWatermark.accumulateAndGet(existing.leaseEpoch(), Math::max)
+                    : this.expiredEpochWatermark.get();
+                final long baseEpoch = Math.max(prevEpoch, floor);
+                final long nextEpoch = Math.max(1L, baseEpoch + 1L);
                 granted.set(true);
                 return new RegionLeaseRecord(worldId, sectionX, sectionZ, ownerShardId, nextEpoch, expiresAt);
             }
             if (existing.ownerShardId().equals(ownerShardId) || existing.leaseEpoch() == expectedEpoch) {
                 granted.set(true);
+                final long nextEpoch = Math.max(existing.leaseEpoch(), this.initialEpochFloor) + 1L;
                 return new RegionLeaseRecord(
                     worldId,
                     sectionX,
                     sectionZ,
                     ownerShardId,
-                    existing.leaseEpoch() + 1L,
+                    nextEpoch,
                     expiresAt
                 );
             }
@@ -113,18 +146,46 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
     }
 
     /**
-     * Applies an inbound peer lease announcement iff no active lease exists or the inbound
-     * {@code leaseEpoch} strictly dominates the local record (stale-epoch fencing per {@code S-004}).
+     * Applies an inbound peer lease announcement iff no active lease exists, the inbound
+     * {@code leaseEpoch} strictly dominates the local record, or on equal epoch the inbound
+     * {@code ownerShardId} wins deterministic lexicographic tie-breaking (rejecting already-expired
+     * remote records over active local leases per {@code S-004}).
      */
     public boolean applyRemoteLease(final RegionLeaseRecord record) {
         Objects.requireNonNull(record, "record");
         final long now = this.clockMs.getAsLong();
+        final boolean remoteExpired = record.isExpiredAt(now);
         final SectionKey key = new SectionKey(record.worldName(), record.sectionX(), record.sectionZ());
         final AtomicBoolean applied = new AtomicBoolean(false);
         this.leases.compute(key, (k, existing) -> {
-            if (existing == null || existing.isExpiredAt(now) || record.leaseEpoch() > existing.leaseEpoch()) {
+            if (existing == null || existing.isExpiredAt(now)) {
+                if (existing != null) {
+                    this.expiredEpochWatermark.accumulateAndGet(existing.leaseEpoch(), Math::max);
+                }
+                if (remoteExpired) {
+                    this.expiredEpochWatermark.accumulateAndGet(record.leaseEpoch(), Math::max);
+                    return null;
+                }
                 applied.set(true);
                 return record;
+            }
+            if (remoteExpired) {
+                return existing;
+            }
+            if (record.leaseEpoch() > existing.leaseEpoch()) {
+                applied.set(true);
+                return record;
+            }
+            if (record.leaseEpoch() == existing.leaseEpoch()) {
+                final int ownerCmp = record.ownerShardId().compareTo(existing.ownerShardId());
+                if (ownerCmp < 0) {
+                    applied.set(true);
+                    return record;
+                }
+                if (ownerCmp == 0 && record.expiresAtMillis() > existing.expiresAtMillis()) {
+                    applied.set(true);
+                    return record;
+                }
             }
             return existing;
         });
@@ -160,6 +221,7 @@ public final class GoldLeafShardLeaseTable implements RegionShardFence {
             return null;
         }
         if (record.isExpiredAt(this.clockMs.getAsLong())) {
+            this.expiredEpochWatermark.accumulateAndGet(record.leaseEpoch(), Math::max);
             this.leases.remove(new SectionKey(worldId, sectionX, sectionZ), record);
             return null;
         }

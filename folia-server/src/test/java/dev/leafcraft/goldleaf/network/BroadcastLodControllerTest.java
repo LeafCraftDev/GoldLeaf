@@ -153,13 +153,98 @@ class BroadcastLodControllerTest {
 
         // Entity at origin: furthest AABB corner is (10, 8) -> distSq = 164 <= 576 (24^2)
         assertTrue(group.isWithinHorizontalRadiusSq(0.0D, 0.0D, 24.0D * 24.0D));
-        // Entity at (20, 0): furthest AABB corner is (-10, 8) -> dx=30, dz=8 -> distSq=964 > 576
+        assertFalse(group.isOutsideHorizontalRadiusSq(0.0D, 0.0D, 24.0D * 24.0D));
+        // Entity at (20, 0): furthest AABB corner is (-10, 8) -> dx=30, dz=8 -> distSq=964 > 576,
+        // nearest AABB point is (10, 0) -> distSq=100 <= 576 (partially inside Ring 1)
         assertFalse(group.isWithinHorizontalRadiusSq(20.0D, 0.0D, 24.0D * 24.0D));
+        assertFalse(group.isOutsideHorizontalRadiusSq(20.0D, 0.0D, 24.0D * 24.0D));
+        // Entity at (35, 0): nearest AABB point is (10, 0) -> distSq=625 > 576 (100% outside Ring 1)
+        assertTrue(group.isOutsideHorizontalRadiusSq(35.0D, 0.0D, 24.0D * 24.0D));
+        assertTrue(group.hasZeroFallbackViewers());
         // Combat-pinned Ring-2 radius (64^2 = 4096): distSq=964 <= 4096
         assertTrue(group.isWithinHorizontalRadiusSq(20.0D, 0.0D, 64.0D * 64.0D));
 
         group.clearRefs();
         assertFalse(group.hasViewerBounds);
         assertFalse(group.isWithinHorizontalRadiusSq(0.0D, 0.0D, 24.0D * 24.0D));
+        assertFalse(group.isOutsideHorizontalRadiusSq(100.0D, 100.0D, 24.0D * 24.0D),
+            "Unbounded group must fail closed and never O(1)-drop");
+    }
+
+    @Test
+    void liveBeginTrackerTickDebouncesTransientMsptSpikesBeforeEnteringLod() {
+        final BroadcastLodController ctrl = new BroadcastLodController();
+        // 39 ticks (< 2 s) of high MSPT below enterViewers (512) must stay NORMAL
+        for (int i = 0; i < 39; i++) {
+            ctrl.beginTrackerTick(200, 35.0D);
+        }
+        assertEquals(BroadcastLodController.Mode.NORMAL, ctrl.mode());
+
+        // Single drop below enterMspt resets debounce counter
+        ctrl.beginTrackerTick(200, 20.0D);
+        ctrl.beginTrackerTick(200, 35.0D);
+        assertEquals(BroadcastLodController.Mode.NORMAL, ctrl.mode());
+
+        // 40 consecutive overloaded ticks (2 s sustained) engages CROWD_LOD
+        for (int i = 0; i < 39; i++) {
+            ctrl.beginTrackerTick(200, 35.0D);
+        }
+        assertEquals(BroadcastLodController.Mode.CROWD_LOD, ctrl.mode());
+
+        // Viewer count >= enterViewers still engages immediately on first tick
+        ctrl.reset();
+        ctrl.beginTrackerTick(600, 10.0D);
+        assertEquals(BroadcastLodController.Mode.CROWD_LOD, ctrl.mode());
+    }
+
+    @Test
+    void chunkLodPartitionClearsAllReferencesAndDormantParkStridesStormBuckets() {
+        final SharedBroadcastPacketEncoder.ChunkLodPartition part = new SharedBroadcastPacketEncoder.ChunkLodPartition();
+        part.ring1Group = new SharedBroadcastPacketEncoder.WaveViewerGroup();
+        part.ring2Group = new SharedBroadcastPacketEncoder.WaveViewerGroup();
+        part.ring3Group = new SharedBroadcastPacketEncoder.WaveViewerGroup();
+        part.ring2ViewerCount = 120;
+        part.ring3ViewerCount = 80;
+        part.clearRefs();
+        assertEquals(0, part.ring2ViewerCount);
+        assertEquals(0, part.ring3ViewerCount);
+        assertTrue(part.ring1Group == null && part.ring2Group == null && part.ring3Group == null);
+
+        // DormantTrackerPark storm-bucket stride vs non-storm immediate unpark
+        final DormantTrackerPark park = new DormantTrackerPark();
+        final io.papermc.paper.threadedregions.RegionizedWorldData worldData =
+            mock(io.papermc.paper.threadedregions.RegionizedWorldData.class);
+        worldData.trackerEntities = new ca.spottedleaf.moonrise.common.list.ReferenceList<>(
+            new net.minecraft.world.entity.Entity[0]
+        );
+        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk chunk =
+            mock(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk.class);
+        final ca.spottedleaf.moonrise.common.list.ReferenceList<net.minecraft.server.level.ServerPlayer> viewers =
+            new ca.spottedleaf.moonrise.common.list.ReferenceList<>(new net.minecraft.server.level.ServerPlayer[0]);
+        viewers.add(mock(net.minecraft.server.level.ServerPlayer.class));
+        when(chunk.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.VIEW_DISTANCE))
+            .thenReturn(viewers);
+        when(chunk.goldleaf$getViewDistanceUpdateCount()).thenReturn(1L);
+
+        final long chunkKey = 0L;
+        for (int i = 0; i < 4; i++) {
+            final net.minecraft.world.entity.Entity e = mock(net.minecraft.world.entity.Entity.class);
+            when(e.getId()).thenReturn(1000 + i);
+            when(e.isRemoved()).thenReturn(false);
+            worldData.trackerEntities.add(e);
+            assertTrue(park.park(worldData, e, chunkKey, chunk, 1L));
+        }
+        assertEquals(4, park.totalParkedCount());
+
+        // Mutate viewer count on non-stride tick (tick=1, threshold=4 -> storm bucket stays parked)
+        when(chunk.goldleaf$getViewDistanceUpdateCount()).thenReturn(2L);
+        assertEquals(0, park.unparkDirtyChunks(worldData, 1L, 4),
+            "Storm bucket with steady viewers must wait for 20-tick stride");
+        assertEquals(4, park.totalParkedCount());
+
+        // On 20-tick stride boundary (tick=20), storm bucket unparks cleanly
+        assertEquals(4, park.unparkDirtyChunks(worldData, 20L, 4));
+        assertEquals(0, park.totalParkedCount());
+        assertEquals(4, worldData.trackerEntities.size());
     }
 }

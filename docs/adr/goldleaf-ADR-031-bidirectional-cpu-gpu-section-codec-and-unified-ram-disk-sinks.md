@@ -101,7 +101,7 @@ public enum SectionPackSink {
 
 #### 2.3 Cross-Chunk Disk-Save Coalescing
 
-- `LcaDirectSectionSerializer` shall submit eligible dirty sections (`2..16` local palette states) into a bounded cross-chunk coalescing micro-batch queue inside `AutosaveLcaModeAPackCoordinator` when `AutosaveLcaModeAPackCoordinator#isGpuPackingActive()` is `true` and `compute.arbiter.autosave-lca-pack-coalesce-disk-saves` is enabled.
+- `LcaDirectSectionSerializer` shall submit eligible dirty sections (`2..16` local palette states) into a bounded cross-chunk coalescing micro-batch queue inside `AutosaveLcaPackCoordinator` when `AutosaveLcaPackCoordinator#isGpuPackingActive()` is `true` and `compute.arbiter.autosave-lca-pack-coalesce-disk-saves` is enabled.
 - Moonrise's off-tick I/O save worker submits dirty sections and awaits the coalesced `CompletableFuture` on the I/O worker thread (never on any Folia region tick thread, `S-005`). A fixed bounded coalescing window (`<= 64` sections or `<= 2 ms` flush deadline, with immediate flush on `save-all flush` or shutdown) aggregates dirty sections across concurrent Moonrise I/O saves so disk autosaves reliably satisfy `compute.arbiter.autosave-lca-pack-min-sections` (`>= 16`) instead of falling back to CPU on single-chunk saves.
 - On CPU-only hosts (`!isGpuPackingActive()`), the coalescer shall short-circuit immediately via a cached volatile read with zero queuing delay and zero allocation (`S-005`), packing directly into an unpinned direct `ActiveSlab` via Tier 1 C11 or Tier 0 Java.
 
@@ -169,7 +169,7 @@ All knobs live under `config/goldleaf.yml` with fail-closed validation bounds (`
 |---|---:|---|---|
 | `network.off-tick-chunk-packet-encoding` | `true` | `boolean` | Enables deferred off-tick `ClientboundLevelChunkPacketData` encoding (`ready = false -> true`) on `GoldLeaf-ChunkEncode-*` workers for clean (non-Anti-Xray) chunk sends. Coexists cleanly with the existing `network.anti-xray-off-tick-encoding` (`GoldLeafConfig.network.antiXrayOffTickEncoding`) toggle, which continues to govern Paper Anti-Xray off-tick encoding. |
 | `compute.arbiter.autosave-lca-pack-direct-slab` | `true` | `boolean` | Routes both GPU and CPU Mode A packers directly into `GoldLeafActivePinnedArena.ActiveSlab` (`SectionPackSink`) with zero heap `LcaModeABlockSection` copy. |
-| `compute.arbiter.autosave-lca-pack-coalesce-disk-saves` | `true` | `boolean` (auto-bypassed on CPU-only hosts) | Enables cross-chunk disk-save coalescing (`<= 64` sections / `<= 2 ms` deadline) in `AutosaveLcaModeAPackCoordinator`. |
+| `compute.arbiter.autosave-lca-pack-coalesce-disk-saves` | `true` | `boolean` (auto-bypassed on CPU-only hosts) | Enables cross-chunk disk-save coalescing (`<= 64` sections / `<= 2 ms` deadline) in `AutosaveLcaPackCoordinator`. |
 | `compute.arbiter.wire-unpack-gpu-enabled` | `false` | `boolean` (opt-in until `Gate 10` passes) | Enables `goldleaf:lca_mode_a_unpack_wire_batch` under `P2_STEADY_STATE_IO_NET`. |
 | `compute.arbiter.wire-unpack-min-sections` | `32` | `>= 1` (clamped if `< 1`) | Minimum queued sections to dispatch clean wire unpack onto a discrete GPU. |
 | `compute.arbiter.anti-xray-min-sections` | `16` | `>= 1` (clamped if `< 1`) | Minimum queued sections to dispatch Anti-Xray Mode 1/2 wire unpack onto a discrete GPU. |
@@ -192,7 +192,7 @@ Implementation shall proceed in four priority-ordered rollout stages, each indep
    - Implemented deferred `ClientboundLevelChunkPacketData` / `ClientboundLevelChunkWithLightPacket` (`ready = false -> true`), `DefaultOffTickChunkPacketController` clean-send off-tick dispatch, and `ThreadLocal<WireScratch>` zero-alloc `writeCleanWire` + direct flat-bitpack streaming in `GoldLeafOffHeapModeABlockSectionBacking`, followed by a 4,096-slot 4-way `ReadCache` with admission filter and bulk off-heap payload copy to eliminate Delta-Roaring random-read thrashing on region tick threads.
    - Live 8-bot `32 b/s` `VD=10` cold-reload JFR verification reduced `goldleaf-gpu` hottest-region `msptMed` from `49.4 ms` to `35.1 ms` and `msptMax` from `52.7 ms` to `35.9 ms` (below stock Folia `37.6 ms`) with `0.0%` elytra-wall rate, `0` kicks/errors, and all 6 `GoldLeaf-ChunkEncode-*` workers combined consuming `1.2%` of total JVM CPU (`0.7%` on region tick threads).
 2. **Stage B (P1 — Immediate) — Shared `ActiveSlab` Pack-End Sink (`SectionPackSink`) + Cross-Chunk Disk Coalescing — *Implemented*:**
-   - Implemented `SectionPackSink` (`ATTACH_RAM`, `FLUSH_DISK`, `ATTACH_RAM_AND_FLUSH_DISK`), dual-counter `gatherWritePinCount` reclamation in `GoldLeafActivePinnedArena.ActiveSlab`, zero-heap-copy `AutosaveLcaModeAPackCoordinator#packBatchToSlab`, bounded cross-chunk disk-save coalescing (`<= 64` sections / `<= 2 ms`), and `GoldLeafSectionLifecycleManager` / `LcaDirectSectionSerializer` wiring.
+   - Implemented `SectionPackSink` (`ATTACH_RAM`, `FLUSH_DISK`, `ATTACH_RAM_AND_FLUSH_DISK`), dual-counter `gatherWritePinCount` reclamation in `GoldLeafActivePinnedArena.ActiveSlab`, zero-heap-copy `AutosaveLcaPackCoordinator#packBatchToSlab`, bounded cross-chunk disk-save coalescing (`<= 64` sections / `<= 2 ms`), and `GoldLeafSectionLifecycleManager` / `LcaDirectSectionSerializer` wiring.
    - Verified with `AutosaveLcaModeAPackTest`, `ZeroCopyGpuDmaActivationTest`, and the live 12-bot autosave A/B benchmark (`scripts/bench_goldleaf_smp_autosave_ab.py`, `109,156` coordinator GPU-packed sections, `0` errors).
 3. **Stage C (P2 — Conditional on Post-Stage-A Profiling) — GPU Batch Wire Unpack (+ Anti-Xray) — *Deferred (Not Implemented)*:**
    - Post-Stage-A JFR profiling confirmed off-tick CPU wire workers are not saturated (`1.2%` total JVM CPU across 6 workers), so GPU batch wire unpack (`goldleaf:lca_mode_a_unpack_wire_batch`) remains deferred unless future Anti-Xray Mode 2 or multi-bot login/teleport storm profiling demonstrates CPU worker saturation.
@@ -253,7 +253,7 @@ Every implementation stage of `goldleaf-ADR-031` shall satisfy these mechanical 
 - **Pack-End Storage & Compute:**
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/GoldLeafWorkloadArbiter.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/LcaModeAPackKernel.java`
-  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/AutosaveLcaModeAPackCoordinator.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/AutosaveLcaPackCoordinator.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/GoldLeafActivePinnedArena.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/GoldLeafSectionLifecycleManager.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/LcaDirectSectionSerializer.java`
@@ -281,3 +281,8 @@ Every implementation stage of `goldleaf-ADR-031` shall satisfy these mechanical 
   - [`goldleaf-ADR-029`](goldleaf-ADR-029-ir-generated-native-cpu-worldgen-and-heterogeneous-accelerator-roadmap.md)
   - [`goldleaf-ADR-030`](goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md)
   - [`goldleaf-ADR-032`](goldleaf-ADR-032-vram-before-dma-tiered-section-residency-and-compute-chaining.md)
+
+- **External Libraries & Specifications:**
+  - E. Biggers, [`ebiggers/libdeflate`](https://github.com/ebiggers/libdeflate) (MIT; runtime-loaded native whole-buffer DEFLATE/zlib acceleration).
+  - OpenJDK [JEP 454: Foreign Function & Memory API](https://openjdk.org/jeps/454).
+  - Khronos Group, [The OpenCL Specification](https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_API.html).

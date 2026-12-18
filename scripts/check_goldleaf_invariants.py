@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GoldLeaf ADR-to-Requirement Invariant & Regression-Lock Gate.
 
-Enforces six fail-closed mechanical locks across GoldLeaf:
+Enforces seven fail-closed mechanical locks across GoldLeaf:
   1. 100% ADR <-> REQUIREMENTS.md <-> TRACEABILITY.md completeness & status escalation.
   2. 100% implementing-symbol and test-file existence for ACTIVE / PARTIAL requirements.
   3. Declarative static invariant predicates (`docs/INVARIANT_CONTRACTS.json`: config
@@ -12,6 +12,9 @@ Enforces six fail-closed mechanical locks across GoldLeaf:
      traced test files without a governing ADR update in the same diff).
   6. Diff-to-axis coupling with verified fresh JUnit test results (content-hashed Gradle
      receipt or configurable `--junit-dir` XML freshness check).
+  7. Canonical `docs/DEFINITIONS.md` accuracy, Markdown link/anchor integrity, live
+     code-registry non-drift (`DEF-001`..`DEF-005`), and normative deep-link coverage
+     (`DEF-006`).
 
 Stdlib Python 3.12+ only. Zero external dependencies. Fail-closed (`S-004`).
 """
@@ -406,6 +409,7 @@ def compute_worktree_digest(repo_root: Path, diff_base: str = "HEAD") -> dict[st
         "scripts",
         "docs/REQUIREMENTS.md",
         "docs/TRACEABILITY.md",
+        "docs/DEFINITIONS.md",
         "docs/INVARIANT_CONTRACTS.json",
         "docs/adr",
     )
@@ -1025,6 +1029,26 @@ def evaluate_all(
                         continue
                     verified_test_classes.append(test_cls)
 
+    # --- Lock 7: Canonical Definitions, Link Integrity & Non-Drift Gate (`DEF-001`..`DEF-006`) ---
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import check_goldleaf_definitions as defs_gate
+
+    defs_findings, defs_summary = defs_gate.evaluate_all(repo_root)
+    for df in defs_findings:
+        if df.severity == "ERROR":
+            findings.append(
+                Finding(
+                    df.rule_id,
+                    "ERROR",
+                    "REQ-GL-ARCH-003",
+                    "goldleaf-ADR-001",
+                    df.message,
+                    df.location,
+                )
+            )
+
     summary = {
         "repo_root": str(repo_root),
         "head_sha": head_sha,
@@ -1036,6 +1060,8 @@ def evaluate_all(
         "config_default_predicates": len(contracts.get("config_defaults", [])),
         "source_assertions": len(contracts.get("source_assertions", [])),
         "forbid_patterns": len(contracts.get("forbid_patterns", [])),
+        "definitions_count": defs_summary["definitions_count"],
+        "definitions_warnings": defs_summary["warnings"],
         "touched_files": len(touched_files),
         "affected_requirements": [r.req_id for r in affected_rows],
         "verified_test_classes": verified_test_classes,

@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 20:21:56 -0600
+Subject: [PATCH] GoldLeaf: off-region bridges for eyeHeight, entity
+ visibility, unloadChunk, and reloadData
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 181f4aa2131839ae16e4207e142f5fbbfb2724c5..ac8ba4d3ee41dc2baa4f57dcbaad229619075a23 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -1161,6 +1161,12 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public void reloadData() {
++        if (!io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()
++            && io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++            io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("Server#reloadData");
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(this::reloadData);
++            return;
++        }
+         ReloadCommand.reload(this.console);
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 5e9dee425cb5d20c54cb6bffeb5ac842fc1642b9..96c479dc8e55c0120a5007ef96cbf2a6c1765164 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -467,6 +467,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public boolean unloadChunk(int x, int z, boolean save) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x, z)
++            && io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++            io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("World#unloadChunk");
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
++                this.world, x, z, () -> this.unloadChunk0(x, z, save)
++            );
++            return true;
++        }
+         return this.unloadChunk0(x, z, save);
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java
+index 3750ab0b6af2dae3a0c08c3c3b93d17130418857..4fdfdf09146b546d3161d76deb81dd075363a3f7 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftLivingEntity.java
+@@ -199,6 +199,9 @@ public class CraftLivingEntity extends CraftEntity implements LivingEntity {
+ 
+     @Override
+     public double getEyeHeight() {
++        if (this.canReadEntityStateOffRegion("LivingEntity#getEyeHeight")) {
++            return ((net.minecraft.world.entity.LivingEntity) this.entity).getEyeHeight();
++        }
+         return this.getHandle().getEyeHeight();
+     }
+ 
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index efd647bf2f8994cfc7d7cfbed692c1bec9701e61..5d03d4df80661e4b2df77c35ed7810202ab43c5f 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -2045,6 +2045,9 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     private void hideEntity0(@Nullable Plugin plugin, org.bukkit.entity.Entity entity) {
+         Preconditions.checkArgument(entity != null, "Entity hidden cannot be null");
++        if (this.routeEntityMutationIfOffRegion("Player#hideEntity", () -> this.hideEntity0(plugin, entity))) {
++            return;
++        }
+         if (this.getHandle().connection == null) return;
+         if (this.equals(entity)) return;
+ 
+@@ -2127,6 +2130,9 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     private void showEntity0(@Nullable Plugin plugin, org.bukkit.entity.Entity entity) {
+         Preconditions.checkArgument(entity != null, "Entity show cannot be null");
++        if (this.routeEntityMutationIfOffRegion("Player#showEntity", () -> this.showEntity0(plugin, entity))) {
++            return;
++        }
+         if (this.getHandle().connection == null) return;
+         if (this.equals(entity)) return;
+ 

@@ -3148,4 +3148,435 @@ class IrOpenClTerrainAcceleratorTest {
         );
         assertFalse(accelerated, "Native CPU ore acceleration must fail closed when build height exceeds 512 blocks");
     }
+
+    @Test
+    void sharedNativeCpuDelegateResolvesSiblingCacheDirAndRespectsNonOwnedClose(@TempDir final Path tempDir) {
+        final Path openClDir = tempDir.resolve("cache").resolve("goldleaf-opencl");
+        final Path expectedNativeDir = tempDir.resolve("cache").resolve("goldleaf-native-cpu");
+        assertEquals(
+            expectedNativeDir.toAbsolutePath().normalize(),
+            IrOpenClTerrainAccelerator.resolveNativeCpuCacheDir(openClDir)
+        );
+
+        final NativeCpuTerrainAccelerator shared = new NativeCpuTerrainAccelerator(expectedNativeDir);
+        try {
+            final IrOpenClTerrainAccelerator accel = new IrOpenClTerrainAccelerator(
+                new OpenClKernelCache(openClDir),
+                0,
+                2,
+                shared
+            );
+            accel.close();
+            // Shared delegate is owned by caller (e.g. MultiGpuTerrainAccelerator), so closing the
+            // OpenCL accelerator must leave the shared delegate usable until its owner closes it (S-002).
+            assertEquals(0L, accel.nativeCpuFallbackChunks());
+            assertEquals(0, shared.accelerateTerrain(null, java.util.List.of()).handledCount());
+        } finally {
+            shared.close();
+        }
+    }
+
+    @Test
+    void attachNativeCpuFallbackSkipsExecutorHopOnGpuSuccessAndOffloadsOnlyFailures() throws Exception {
+        final java.util.concurrent.atomic.AtomicInteger executorSubmits = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.ExecutorService backing = java.util.concurrent.Executors.newSingleThreadExecutor();
+        final java.util.concurrent.ExecutorService countingExec = new java.util.concurrent.AbstractExecutorService() {
+            private volatile boolean shutdown;
+
+            @Override
+            public void shutdown() {
+                this.shutdown = true;
+                backing.shutdown();
+            }
+
+            @Override
+            public java.util.List<Runnable> shutdownNow() {
+                this.shutdown = true;
+                return backing.shutdownNow();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return this.shutdown || backing.isShutdown();
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return backing.isTerminated();
+            }
+
+            @Override
+            public boolean awaitTermination(final long timeout, final TimeUnit unit) throws InterruptedException {
+                return backing.awaitTermination(timeout, unit);
+            }
+
+            @Override
+            public void execute(final Runnable command) {
+                executorSubmits.incrementAndGet();
+                backing.execute(command);
+            }
+        };
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final ChunkPos pos = new ChunkPos(3, -5);
+        try {
+            // 1. In-flight GPU success completes inline with ZERO hostApplyExecutor hop and ZERO fallback calls.
+            final java.util.concurrent.atomic.AtomicInteger fallbackCalls = new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.CompletableFuture<Boolean> okGpu = new java.util.concurrent.CompletableFuture<>();
+            final java.util.concurrent.CompletableFuture<Boolean> okOut = IrOpenClTerrainAccelerator.attachNativeCpuFallback(
+                okGpu,
+                countingExec,
+                closed,
+                () -> {
+                    fallbackCalls.incrementAndGet();
+                    return true;
+                },
+                "TERRAIN",
+                pos
+            );
+            okGpu.complete(Boolean.TRUE);
+            assertTrue(okOut.get(5, TimeUnit.SECONDS));
+            assertEquals(0, executorSubmits.get(), "Successful GPU chunk must complete inline without hopping onto hostApplyExecutor");
+            assertEquals(0, fallbackCalls.get(), "Successful GPU chunk must never invoke Tier-1 fallback");
+
+            // 2. GPU decline (Boolean.FALSE) offloads to fallbackExecutor and runs Tier-1 fallback.
+            final java.util.concurrent.CompletableFuture<Boolean> declinedGpu = new java.util.concurrent.CompletableFuture<>();
+            final java.util.concurrent.CompletableFuture<Boolean> declinedOut = IrOpenClTerrainAccelerator.attachNativeCpuFallback(
+                declinedGpu,
+                countingExec,
+                closed,
+                () -> {
+                    fallbackCalls.incrementAndGet();
+                    return true;
+                },
+                "TERRAIN",
+                pos
+            );
+            declinedGpu.complete(Boolean.FALSE);
+            assertTrue(declinedOut.get(5, TimeUnit.SECONDS));
+            assertEquals(1, executorSubmits.get());
+            assertEquals(1, fallbackCalls.get());
+
+            // 3. Non-fatal RuntimeException offloads to fallbackExecutor.
+            final java.util.concurrent.CompletableFuture<Boolean> failedGpu = new java.util.concurrent.CompletableFuture<>();
+            final java.util.concurrent.CompletableFuture<Boolean> failedOut = IrOpenClTerrainAccelerator.attachNativeCpuFallback(
+                failedGpu,
+                countingExec,
+                closed,
+                () -> {
+                    fallbackCalls.incrementAndGet();
+                    return true;
+                },
+                "BIOMES",
+                pos
+            );
+            failedGpu.completeExceptionally(new IllegalStateException("transient gpu error"));
+            assertTrue(failedOut.get(5, TimeUnit.SECONDS));
+            assertEquals(2, executorSubmits.get());
+            assertEquals(2, fallbackCalls.get());
+
+            // 4. Fatal Error propagates directly without submitting to fallbackExecutor.
+            final java.util.concurrent.CompletableFuture<Boolean> fatalGpu = new java.util.concurrent.CompletableFuture<>();
+            final java.util.concurrent.CompletableFuture<Boolean> fatalOut = IrOpenClTerrainAccelerator.attachNativeCpuFallback(
+                fatalGpu,
+                countingExec,
+                closed,
+                () -> true,
+                "TERRAIN",
+                pos
+            );
+            fatalGpu.completeExceptionally(new AssertionError("fatal"));
+            final var execEx = org.junit.jupiter.api.Assertions.assertThrows(
+                java.util.concurrent.ExecutionException.class,
+                () -> fatalOut.get(5, TimeUnit.SECONDS)
+            );
+            assertTrue(execEx.getCause() instanceof AssertionError);
+            assertEquals(2, executorSubmits.get());
+
+            // 5. RejectedExecutionException completes cleanly with Boolean.FALSE (never hangs, S-002/S-004).
+            final java.util.concurrent.ExecutorService rejectingExec = new java.util.concurrent.AbstractExecutorService() {
+                @Override public void shutdown() {}
+                @Override public java.util.List<Runnable> shutdownNow() { return java.util.List.of(); }
+                @Override public boolean isShutdown() { return false; }
+                @Override public boolean isTerminated() { return false; }
+                @Override public boolean awaitTermination(final long t, final TimeUnit u) { return true; }
+                @Override public void execute(final Runnable command) {
+                    throw new java.util.concurrent.RejectedExecutionException("pool full");
+                }
+            };
+            final java.util.concurrent.CompletableFuture<Boolean> rejGpu = new java.util.concurrent.CompletableFuture<>();
+            final java.util.concurrent.CompletableFuture<Boolean> rejOut = IrOpenClTerrainAccelerator.attachNativeCpuFallback(
+                rejGpu,
+                rejectingExec,
+                closed,
+                () -> true,
+                "TERRAIN",
+                pos
+            );
+            rejGpu.complete(Boolean.FALSE);
+            assertFalse(rejOut.get(5, TimeUnit.SECONDS));
+
+            // 6. Closed flag completes immediately with Boolean.FALSE without submitting ([DSN-1]).
+            closed.set(true);
+            final java.util.concurrent.CompletableFuture<Boolean> closedGpu = new java.util.concurrent.CompletableFuture<>();
+            final java.util.concurrent.CompletableFuture<Boolean> closedOut = IrOpenClTerrainAccelerator.attachNativeCpuFallback(
+                closedGpu,
+                countingExec,
+                closed,
+                () -> true,
+                "TERRAIN",
+                pos
+            );
+            closedGpu.complete(Boolean.FALSE);
+            assertFalse(closedOut.get(5, TimeUnit.SECONDS));
+            assertEquals(2, executorSubmits.get());
+        } finally {
+            countingExec.shutdownNow();
+            backing.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void dispatchHybridCpuTerrainWaveAsyncReturnsImmediatelyAndRunsInParallel() throws Exception {
+        final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.LongAdder counter = new java.util.concurrent.atomic.LongAdder();
+        try {
+            final java.util.concurrent.CountDownLatch bothEntered = new java.util.concurrent.CountDownLatch(2);
+            final java.util.concurrent.CountDownLatch releaseWorkers = new java.util.concurrent.CountDownLatch(1);
+            final var tasks = java.util.List.of(new ChunkPos(0, 0), new ChunkPos(1, 0));
+
+            final var futures = IrOpenClTerrainAccelerator.dispatchHybridCpuTerrainWaveAsync(
+                tasks,
+                pos -> {
+                    bothEntered.countDown();
+                    try {
+                        assertTrue(releaseWorkers.await(5, TimeUnit.SECONDS), "Worker should be released");
+                    } catch (final InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                    return true;
+                },
+                pos -> pos,
+                pool,
+                closed,
+                counter,
+                "GoldLeaf-OpenCL"
+            );
+            assertEquals(2, futures.size());
+            // Caller returned immediately before workers were released (waveDispatchExecutor never blocked).
+            assertFalse(futures.get(0).isDone());
+            assertFalse(futures.get(1).isDone());
+            assertTrue(bothEntered.await(5, TimeUnit.SECONDS), "Both sparse-wave chunks must execute in parallel");
+            releaseWorkers.countDown();
+            assertTrue(futures.get(0).get(5, TimeUnit.SECONDS));
+            assertTrue(futures.get(1).get(5, TimeUnit.SECONDS));
+            assertEquals(2L, counter.sum());
+
+            // Partial failure / runtime exception must isolate to that chunk while preserving sibling success.
+            final var partialTasks = java.util.List.of(new ChunkPos(2, 0), new ChunkPos(3, 0), new ChunkPos(4, 0));
+            final var partialFutures = IrOpenClTerrainAccelerator.dispatchHybridCpuTerrainWaveAsync(
+                partialTasks,
+                pos -> {
+                    if (pos.x() == 3) {
+                        return false;
+                    }
+                    if (pos.x() == 4) {
+                        throw new IllegalStateException("synthetic chunk fault");
+                    }
+                    return true;
+                },
+                pos -> pos,
+                pool,
+                closed,
+                counter,
+                "GoldLeaf-OpenCL"
+            );
+            assertTrue(partialFutures.get(0).get(5, TimeUnit.SECONDS));
+            assertFalse(partialFutures.get(1).get(5, TimeUnit.SECONDS));
+            assertFalse(partialFutures.get(2).get(5, TimeUnit.SECONDS));
+            assertEquals(3L, counter.sum());
+
+            // Closed accelerator fails closed immediately without submitting ([DSN-1]).
+            closed.set(true);
+            final var closedFutures = IrOpenClTerrainAccelerator.dispatchHybridCpuTerrainWaveAsync(
+                tasks,
+                pos -> true,
+                pos -> pos,
+                pool,
+                closed,
+                counter,
+                "GoldLeaf-OpenCL"
+            );
+            assertFalse(closedFutures.get(0).get(5, TimeUnit.SECONDS));
+            assertFalse(closedFutures.get(1).get(5, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void noiseBasedChunkGeneratorAsyncPostTerrainConsumesSurfaceAndCarverFlagsOnce() throws Exception {
+        final byte[] classBytes;
+        try (java.io.InputStream in = net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator.class
+            .getResourceAsStream("NoiseBasedChunkGenerator.class")) {
+            assertNotNull(in, "Compiled NoiseBasedChunkGenerator.class must be readable on test classpath");
+            classBytes = in.readAllBytes();
+        }
+        final java.lang.classfile.ClassModel model = java.lang.classfile.ClassFile.of().parse(classBytes);
+        int surfaceCalls = 0;
+        int carverCalls = 0;
+        for (final java.lang.classfile.MethodModel method : model.methods()) {
+            final var codeOpt = method.code();
+            if (codeOpt.isEmpty()) {
+                continue;
+            }
+            for (final java.lang.classfile.CodeElement elem : codeOpt.get()) {
+                if (elem instanceof java.lang.classfile.instruction.InvokeInstruction inv
+                    && "io/papermc/paper/spi/PaperWorldgenSpi".equals(inv.owner().asInternalName())) {
+                    final String name = inv.name().stringValue();
+                    if ("isSurfaceAlreadyApplied".equals(name)) {
+                        surfaceCalls++;
+                    } else if ("isCarverAlreadyApplied".equals(name)) {
+                        carverCalls++;
+                    }
+                }
+            }
+        }
+        // Async postTerrainStage captures surface/carver once each (plus 1 sync-path surface check):
+        // double-consuming destructive one-shot sets in cpuPost must never recur (goldleaf-ADR-053).
+        assertEquals(2, surfaceCalls, "NoiseBasedChunkGenerator must call isSurfaceAlreadyApplied once in async postTerrainStage and once in sync fillFromNoise");
+        assertEquals(1, carverCalls, "NoiseBasedChunkGenerator must call isCarverAlreadyApplied exactly once in async postTerrainStage");
+    }
+
+    @Test
+    void dedicatedTier1SpilloverExecutorIsolatesHostApplyAndHonorsSharedOwnership(@TempDir final Path tempDir) throws Exception {
+        final NativeCpuTerrainAccelerator sharedCpu = new NativeCpuTerrainAccelerator(tempDir.resolve("native-cpu"));
+        final java.util.concurrent.ExecutorService sharedSpillover =
+            IrOpenClTerrainAccelerator.createSharedTier1SpilloverExecutor("goldleaf-test-spillover", 2);
+        try {
+            // Verify daemon + below-NORM thread priority invariant (S-005)
+            final var threadProps = sharedSpillover.submit(() -> new Object[] {
+                Thread.currentThread().isDaemon(),
+                Thread.currentThread().getPriority(),
+                Thread.currentThread().getName()
+            }).get(5, TimeUnit.SECONDS);
+            assertTrue((Boolean) threadProps[0], "Spillover workers must be daemon threads");
+            assertEquals(
+                Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1),
+                (Integer) threadProps[1],
+                "Spillover workers must run below NORM_PRIORITY so Folia region ticks are never starved (S-005)"
+            );
+            assertTrue(((String) threadProps[2]).startsWith("goldleaf-test-spillover-"));
+
+            // 1. Shared spillover executor: distinct from hostApplyExecutor and NOT shut down when delegate closes (S-002)
+            final IrOpenClTerrainAccelerator sharedDelegate = new IrOpenClTerrainAccelerator(
+                new OpenClKernelCache(tempDir.resolve("ocl-shared")),
+                0,
+                2,
+                sharedCpu,
+                sharedSpillover,
+                2
+            );
+            try {
+                assertNotNull(sharedDelegate.nativeCpuSpilloverExecutor());
+                assertTrue(
+                    sharedDelegate.nativeCpuSpilloverExecutor() == sharedSpillover,
+                    "Delegate must reuse the shared Tier-1 spillover executor"
+                );
+                assertTrue(
+                    sharedDelegate.hostApplyExecutor() != sharedDelegate.nativeCpuSpilloverExecutor(),
+                    "hostApplyExecutor must be isolated from nativeCpuSpilloverExecutor to prevent head-of-line blocking"
+                );
+                assertEquals(2, sharedDelegate.nativeCpuSpilloverThreadCount());
+
+                // Saturating spillover workers must never stall sub-ms hostApplyExecutor tasks
+                final java.util.concurrent.CountDownLatch saturated = new java.util.concurrent.CountDownLatch(2);
+                final java.util.concurrent.CountDownLatch releaseSpillover = new java.util.concurrent.CountDownLatch(1);
+                for (int i = 0; i < 2; i++) {
+                    sharedSpillover.execute(() -> {
+                        saturated.countDown();
+                        try {
+                            releaseSpillover.await(5, TimeUnit.SECONDS);
+                        } catch (final InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                }
+                assertTrue(saturated.await(5, TimeUnit.SECONDS));
+                try {
+                    final String applyResult = sharedDelegate.hostApplyExecutor()
+                        .submit(() -> "gpu-writeback-ok")
+                        .get(2, TimeUnit.SECONDS);
+                    assertEquals("gpu-writeback-ok", applyResult);
+                } finally {
+                    releaseSpillover.countDown();
+                }
+            } finally {
+                sharedDelegate.close();
+            }
+            assertFalse(sharedSpillover.isShutdown(), "Closing a non-owning delegate must not shut down shared spillover executor (S-002)");
+
+            // 2. Self-owned spillover executor: distinct from hostApplyExecutor and shut down on close() (S-002)
+            final IrOpenClTerrainAccelerator ownedDelegate = new IrOpenClTerrainAccelerator(
+                new OpenClKernelCache(tempDir.resolve("ocl-owned")),
+                0,
+                1,
+                sharedCpu,
+                null,
+                0
+            );
+            final java.util.concurrent.ExecutorService ownedSpillover = ownedDelegate.nativeCpuSpilloverExecutor();
+            assertNotNull(ownedSpillover);
+            assertTrue(ownedSpillover != ownedDelegate.hostApplyExecutor());
+            assertTrue(ownedDelegate.nativeCpuSpilloverThreadCount() >= 1);
+            ownedDelegate.close();
+            assertTrue(ownedSpillover.isShutdown(), "Closing an owning delegate must shut down its dedicated spillover executor (S-002)");
+        } finally {
+            sharedSpillover.shutdownNow();
+            sharedSpillover.awaitTermination(5, TimeUnit.SECONDS);
+            sharedCpu.close();
+        }
+    }
+
+    @Test
+    void compactWaveCheckoutEstimatorAndOverflowRetryBoundsPackSlabsTightly() {
+        final int sec = 24;
+        final int vbs = CompactVanillaSurfaceWritebackBuffer.VOXEL_BYTES_PER_SECTION; // 4096
+
+        // 1-chunk wave worstCase (96 KiB) <= 128 KiB floor -> exact worstCase
+        assertEquals(1 * sec * vbs, IrOpenClTerrainAccelerator.estimateCompactWaveCheckoutBytes(1, sec, 1 * sec * vbs));
+        // 4..16 chunk waves -> 128 KiB floor (vs 384 KiB..1.5 MiB worstCase)
+        assertEquals(128 * 1024, IrOpenClTerrainAccelerator.estimateCompactWaveCheckoutBytes(4, sec, 4 * sec * vbs));
+        assertEquals(128 * 1024, IrOpenClTerrainAccelerator.estimateCompactWaveCheckoutBytes(8, sec, 8 * sec * vbs));
+        assertEquals(128 * 1024, IrOpenClTerrainAccelerator.estimateCompactWaveCheckoutBytes(16, sec, 16 * sec * vbs));
+        // 24-chunk wave -> 144 KiB (vs 2.25 MiB worstCase); 64-chunk wave -> 384 KiB (vs 6.0 MiB worstCase)
+        assertEquals(24 * sec * 256, IrOpenClTerrainAccelerator.estimateCompactWaveCheckoutBytes(24, sec, 24 * sec * vbs));
+        assertEquals(64 * sec * 256, IrOpenClTerrainAccelerator.estimateCompactWaveCheckoutBytes(64, sec, 64 * sec * vbs));
+        assertEquals(0, IrOpenClTerrainAccelerator.estimateCompactWaveCheckoutBytes(8, sec, 0));
+
+        // Soft overflow retry strictly exceeds currentBudgetBytes and covers neededBytes + 4 KiB margin
+        final int worst64 = 64 * sec * vbs; // 6 MiB
+        assertEquals(
+            200 * 1024 + 4096,
+            IrOpenClTerrainAccelerator.computeCompactOverflowRetryBytes(200 * 1024, 160 * 1024, worst64)
+        );
+        // Even if needed <= currentBudget, retry still skips the undersized slab
+        assertEquals(
+            160 * 1024 + 4096,
+            IrOpenClTerrainAccelerator.computeCompactOverflowRetryBytes(140 * 1024, 160 * 1024, worst64)
+        );
+        // Out-of-range neededBytes fails closed to worstCaseBytes
+        assertEquals(worst64, IrOpenClTerrainAccelerator.computeCompactOverflowRetryBytes(0, 160 * 1024, worst64));
+        assertEquals(worst64, IrOpenClTerrainAccelerator.computeCompactOverflowRetryBytes(worst64 + 1, 160 * 1024, worst64));
+        assertEquals(worst64, IrOpenClTerrainAccelerator.computeCompactOverflowRetryBytes(worst64 - 1024, 160 * 1024, worst64));
+
+        // Dedicated soft-overflow sentinel must never collide with fatal/transient OpenCL cl_int codes
+        assertEquals(-1001, GoldLeafOpenClBridge.ERR_COMPACT_STREAM_TOO_SMALL);
+        assertEquals(
+            OpenClFailureCircuitBreaker.ErrorKind.OTHER,
+            OpenClFailureCircuitBreaker.classifyErrorCode(GoldLeafOpenClBridge.ERR_COMPACT_STREAM_TOO_SMALL)
+        );
+    }
 }

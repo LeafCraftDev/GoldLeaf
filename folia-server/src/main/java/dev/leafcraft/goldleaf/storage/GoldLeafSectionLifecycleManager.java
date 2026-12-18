@@ -139,7 +139,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         final int chunkX = chunk.locX;
         final int chunkZ = chunk.locZ;
 
-        if (cfg.storage.lazyEntityHydration && cfg.storage.lazyEntityRefreeze) {
+        if (LazyEntityHydrationPolicy.shouldRefreezeEntities(world, chunkX, chunkZ, cfg.storage)) {
             scheduleEntityRefreeze(world, chunk, chunkX, chunkZ, quietDelayMs);
         }
 
@@ -794,6 +794,12 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         if (!isChunkStillLoaded(world, chunkRef.get())) {
                             return;
                         }
+                        final GoldLeafConfig liveCfg = GoldLeafConfig.get();
+                        if (!LazyEntityHydrationPolicy.shouldRefreezeEntities(
+                            world, chunkX, chunkZ, liveCfg != null ? liveCfg.storage : null
+                        )) {
+                            return;
+                        }
                         final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder holder =
                             ((ChunkSystemServerLevel) world).moonrise$getChunkTaskScheduler()
                                 .chunkHolderManager.getChunkHolder(chunkX, chunkZ);
@@ -894,6 +900,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                             && attachChunk != null
                             && !attachChunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
                             compactedBacking.setOuterRingReadOnly(true);
+                        }
+                        if (compactedBacking instanceof GoldLeafOffHeapBlockSectionBacking oh && attachChunk != null) {
+                            adoptBackingIntoChunk(attachChunk, attachSec, oh);
                         }
                         attachSec.paper$swapDirectBacking(observedEpoch, compactedBacking, uniformFallback);
                         this.dirtyCompactions.incrementAndGet();
@@ -1685,6 +1694,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 if (chunk != null && !chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
                     entry.backing.setOuterRingReadOnly(true);
                 }
+                if (entry.backing instanceof GoldLeafOffHeapBlockSectionBacking oh && chunk != null) {
+                    adoptBackingIntoChunk(chunk, sec, oh);
+                }
                 states.paper$attachColdBacking(entry.backing, entry.uniformState);
             }
             switch (entry.kind) {
@@ -1704,6 +1716,20 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
             && cfg.compute != null
             && cfg.compute.arbiter != null
             && cfg.compute.arbiter.autosaveLcaPackDirectSlab;
+    }
+
+    private static void adoptBackingIntoChunk(
+        final LevelChunk chunk,
+        final LevelChunkSection section,
+        final GoldLeafOffHeapBlockSectionBacking backing
+    ) {
+        final int count = chunk.paper$getSectionCountRaw();
+        for (int i = 0; i < count; i++) {
+            if (chunk.paper$getSectionIfMaterialized(i) == section) {
+                backing.adoptIntoChunkLeaseGroup(GoldLeafChunkOffHeapLeaseGroup.getOrCreateForChunk(chunk), i);
+                return;
+            }
+        }
     }
 
     private static void releaseAbortedBacking(final @Nullable ColdSectionBackingSpi<BlockState> backing) {

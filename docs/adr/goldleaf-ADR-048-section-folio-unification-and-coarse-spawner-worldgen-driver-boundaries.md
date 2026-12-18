@@ -161,6 +161,6 @@ All modifications remain strictly inside `:GoldLeaf:folia-server`:
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/LcaNativeChunkDescriptor.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/DensityFunctionIrLowerer.java`
   - `GoldLeaf/folia-server/src/main/java/io/papermc/paper/spi/PaperWorldgenSpi.java`
-- Foundational OS & Systems Literature:
-  - M. Wilcox, Linux Kernel `struct folio` (`include/linux/mm_types.h`, Linux `5.16+`) and `xarray` (`lib/xarray.c`) sparse sidecar metadata.
-  - Linux Kernel `struct sched_class` coarse scheduling driver boundary; Khronos Vulkan command-buffer submission vs. legacy OpenGL fine-grained immediate-mode interception.
+- Foundational OS, Systems & Compute Specifications:
+  - M. Wilcox, Linux Kernel `struct folio` (`include/linux/mm_types.h`, Linux `5.16+`) and [XArray (`lib/xarray.c`)](https://docs.kernel.org/core-api/xarray.html) sparse sidecar metadata.
+  - Linux Kernel `struct sched_class` coarse scheduling driver boundary; Khronos Group, [The Vulkan Specification](https://www.khronos.org/registry/vulkan/specs/1.2-extensions/html/chap2.html) (coarse command-buffer submission vs. legacy immediate-mode interception) and [The OpenCL Specification](https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_API.html).

@@ -149,9 +149,13 @@ public final class ChunkFarmPinEvaluatorTest {
         }
         assertEquals(0, evaluator.pinnedCount());
 
-        // Two active hoppers/furnaces sustained for 3 distinct ticks -> pins
+        // Two idle hoppers/furnaces with zero live work MUST NOT pin; with live work (>= 1 op/tick) -> pins
+        final long dualIdleKey = chunkKey(3, 1);
+        assertFalse(qualifyChunk(evaluator, dualIdleKey, 200L, 0, 2, 0));
+        assertFalse(evaluator.isPinned(dualIdleKey, 202L));
+
         final long dualMachineKey = chunkKey(3, 0);
-        assertTrue(qualifyChunk(evaluator, dualMachineKey, 200L, 0, 2, 0));
+        assertTrue(qualifyChunk(evaluator, dualMachineKey, 200L, 0, 2, 1));
         assertTrue(evaluator.isPinned(dualMachineKey, 202L));
 
         // >= 2 scheduled block ticks sustained for 3 distinct ticks -> pins
@@ -273,7 +277,7 @@ public final class ChunkFarmPinEvaluatorTest {
         }
 
         // Refresh on final grace tick 202 extends grace window through tick 302
-        assertTrue(evaluator.shouldPinChunk(key, 202L, 0, 2, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertTrue(evaluator.shouldPinChunk(key, 202L, 0, 2, 1, ChunkExecutionMask.NONE, CALM_MSPT));
         assertTrue(evaluator.shouldPinChunk(key, 302L, 0, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
         assertEquals(1, evaluator.pinnedCount());
 
@@ -307,10 +311,10 @@ public final class ChunkFarmPinEvaluatorTest {
 
         // 3. executionMask != NONE immediately unpins an already-pinned chunk
         final long kMasked = chunkKey(3, 0);
-        assertTrue(qualifyChunk(evaluator, kMasked, 100L, 0, 3, 0));
+        assertTrue(qualifyChunk(evaluator, kMasked, 100L, 0, 3, 1));
         assertTrue(evaluator.isPinned(kMasked, 102L));
         assertFalse(evaluator.shouldPinChunk(
-            kMasked, 103L, 0, 3, 0, ChunkExecutionMask.SUPPRESS_REDSTONE, CALM_MSPT
+            kMasked, 103L, 0, 3, 1, ChunkExecutionMask.SUPPRESS_REDSTONE, CALM_MSPT
         ));
         assertFalse(evaluator.isPinned(kMasked, 103L));
 
@@ -375,7 +379,7 @@ public final class ChunkFarmPinEvaluatorTest {
         final long k4 = chunkKey(4, 4);
 
         assertTrue(qualifyChunk(evaluator, k1, 8L, 2, 0, 0));   // lastActive 10
-        assertTrue(qualifyChunk(evaluator, k2, 23L, 0, 2, 0));  // lastActive 25
+        assertTrue(qualifyChunk(evaluator, k2, 23L, 0, 2, 1));  // lastActive 25
         assertTrue(qualifyChunk(evaluator, k3, 27L, 0, 0, 2));  // lastActive 29
         assertTrue(qualifyChunk(evaluator, k4, 28L, 2, 0, 0));  // lastActive 30
         assertEquals(4, evaluator.pinnedCount());
@@ -452,5 +456,53 @@ public final class ChunkFarmPinEvaluatorTest {
         target.mergeFrom(regionA);
         assertEquals(3, target.pinnedCount());
         assertTrue(target.isPinned(shared, 165L));
+    }
+
+    @Test
+    void idleHoppersNeverSaturateCapEmergencyYieldSuppressesIsPinnedAndBaselineSweepStaysSafe() {
+        final ChunkFarmPinEvaluator evaluator = new ChunkFarmPinEvaluator();
+
+        // 1. 64 chunks with 2 idle hoppers (0 ops, 0 ticks) must never saturate the 64-pin cap
+        for (int i = 0; i < 64; i++) {
+            assertFalse(qualifyChunk(evaluator, chunkKey(i, 10), 100L, 0, 2, 0));
+        }
+        assertEquals(0, evaluator.pinnedCount(), "Idle mechanical block entities must not occupy pin slots");
+
+        // A real active farm (2 hoppers + 1 op/tick) qualifies cleanly
+        final long farmKey = chunkKey(500, 500);
+        assertTrue(qualifyChunk(evaluator, farmKey, 120L, 0, 2, 1));
+        assertEquals(1, evaluator.pinnedCount());
+        assertTrue(evaluator.isPinned(farmKey, 122L));
+
+        // 2. Emergency MSPT (>= 48ms) must suppress BOTH shouldPinChunk() AND isPinned(), then recover cleanly
+        assertFalse(evaluator.shouldPinChunk(farmKey, 123L, 0, 2, 1, ChunkExecutionMask.NONE, 49.0D));
+        assertFalse(evaluator.isPinned(farmKey, 123L), "isPinned must return false while emergency MSPT yield is active");
+        assertTrue(evaluator.shouldPinChunk(farmKey, 124L, 0, 2, 1, ChunkExecutionMask.NONE, 32.0D));
+        assertTrue(evaluator.isPinned(farmKey, 124L), "isPinned must resume once MSPT recovers below emergency ceiling");
+
+        // 3. Sweeping >512 chunks never evicts a pinned farm's baseline, and unknown baselines seed conservatively at 0
+        final ChunkActivityCounters farmCounters = new ChunkActivityCounters();
+        for (int i = 0; i < 310; i++) {
+            farmCounters.recordHopperTransfer();
+        }
+        // First observation of cumulative 310 seeds baseline conservatively (delta = 0, not 310 > 256)
+        assertEquals(0, evaluator.computeMechanicalOpsDelta(farmKey, 125L, farmCounters));
+
+        // Sweep 520 unrelated chunks (> 512 baseline cap)
+        final ChunkActivityCounters sweepCounters = new ChunkActivityCounters();
+        sweepCounters.recordRedstoneUpdate();
+        for (int i = 0; i < 520; i++) {
+            evaluator.computeMechanicalOpsDelta(chunkKey(10_000 + i, 0), 126L + (i / 100), sweepCounters);
+        }
+
+        // Add 5 legitimate ops to the pinned farm: baseline survived sweep -> delta is exactly 5 (not 315 > 256!)
+        for (int i = 0; i < 5; i++) {
+            farmCounters.recordHopperTransfer();
+        }
+        assertEquals(5, evaluator.computeMechanicalOpsDelta(farmKey, 132L, farmCounters));
+
+        // Even for a brand-new/evicted chunk whose counter already sits at 315, first observation returns 0
+        final long uncachedKey = chunkKey(99_999, 99_999);
+        assertEquals(0, evaluator.computeMechanicalOpsDelta(uncachedKey, 133L, farmCounters));
     }
 }

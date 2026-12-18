@@ -618,4 +618,477 @@ class ActiveSlabUnifiedResidencyTest {
             QsbrReclaimer.tryAdvanceAndDrain(256);
         }
     }
+
+    @Test
+    void dedicatedGpuWriterSlabHeadroomProtectsGpuSlabsFromCpuStarvationAndReclaim() {
+        final int slabBytes = 256 * 1024;
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+            slabBytes,
+            0L,
+            4,
+            slabBytes * 4L, // 1024 KiB hard cap
+            slabBytes * 2L  // 512 KiB dedicated GPU writer headroom (CPU cap = 512 KiB)
+        );
+        final List<GoldLeafActivePinnedArena.ActiveSlab> liveSlabs = new ArrayList<>();
+        try {
+            assertEquals(slabBytes * 2L, arena.effectiveGpuWriterHeadroomBytes());
+            assertEquals(slabBytes * 2L, arena.effectiveStandardMaxTotalOffHeapBytes());
+
+            // 1. CPU residency (deviceIndex = -1) fills up to B - H = 512 KiB, then fails closed
+            final GoldLeafActivePinnedArena.ActiveSlab cpu1 = arena.tryCheckoutWriterSlab(-1, 64 * 1024);
+            final GoldLeafActivePinnedArena.ActiveSlab cpu2 = arena.tryCheckoutWriterSlab(-1, 64 * 1024);
+            assertNotNull(cpu1);
+            assertNotNull(cpu2);
+            liveSlabs.add(cpu1);
+            liveSlabs.add(cpu2);
+            assertTrue(arena.isOverOffHeapBudget(), "CPU standard ceiling must report saturated at B - H");
+            assertFalse(arena.isOverGlobalOffHeapBudget(), "Global ceiling must still have GPU headroom available");
+            assertNull(
+                arena.tryCheckoutWriterSlab(-1, 64 * 1024),
+                "CPU checkout must not consume dedicated GPU writer-slab headroom"
+            );
+
+            // 2. GPU writer (deviceIndex = 0) still checks out 2 fresh slabs inside [B - H, B]
+            final GoldLeafActivePinnedArena.ActiveSlab gpu1 = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            final GoldLeafActivePinnedArena.ActiveSlab gpu2 = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            assertNotNull(gpu1, "GPU writer must succeed inside dedicated headroom after CPU saturation");
+            assertNotNull(gpu2, "Second GPU writer slab must succeed up to hard ceiling B");
+            liveSlabs.add(gpu1);
+            liveSlabs.add(gpu2);
+            assertEquals(slabBytes * 4L, arena.liveOffHeapBytes());
+            assertTrue(arena.isOverGlobalOffHeapBudget());
+            assertNull(
+                arena.tryCheckoutWriterSlab(0, 64 * 1024),
+                "GPU writer must fail closed once full hard ceiling B is reached"
+            );
+
+            // 3. Retiring gpu1 keeps it pooled inside [B - H, B], and CPU-only trim must NOT evict it
+            gpu1.retire();
+            liveSlabs.remove(gpu1);
+            assertEquals(slabBytes, arena.pooledOffHeapBytes(), "Emptied GPU slab must remain pooled inside [B - H, B]");
+            assertEquals(0L, arena.trimPooledSlabs(slabBytes, false), "CPU reclaim must never evict pooled GPU slabs");
+            assertEquals(slabBytes, arena.pooledOffHeapBytes(), "Pooled GPU slab must remain intact after CPU reclaim");
+
+            // GPU writer reuses recycled gpu1 with 0 additional bytes
+            final GoldLeafActivePinnedArena.ActiveSlab gpuReused = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            assertNotNull(gpuReused, "GPU writer must reuse its retained pooled slab at cap");
+            liveSlabs.add(gpuReused);
+            assertEquals(slabBytes * 4L, arena.liveOffHeapBytes());
+
+            // 4. Retiring cpu1 while liveOffHeapBytes > B - H proactively evicts the CPU slab
+            cpu1.retire();
+            liveSlabs.remove(cpu1);
+            assertEquals(
+                slabBytes * 3L,
+                arena.liveOffHeapBytes(),
+                "Emptied CPU slab above standard ceiling B - H must be proactively evicted"
+            );
+        } finally {
+            for (final GoldLeafActivePinnedArena.ActiveSlab s : liveSlabs) {
+                s.retire();
+            }
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.tryAdvanceAndDrain(256);
+        }
+    }
+
+    @Test
+    void bestFitDeviceWriterPoolPacksTightestTailFirstAndRetainsPartialSlabsAcrossLargeWaves() {
+        final int slabBytes = 1024 * 1024; // 1 MiB slabs
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+            slabBytes,
+            0L,
+            16,
+            16L * slabBytes,
+            0L
+        );
+        final List<GoldLeafActivePinnedArena.ActiveSlab> tracked = new ArrayList<>();
+        final List<java.lang.ref.Cleaner.Cleanable> leases = new ArrayList<>();
+        final Object leaseAnchor = new Object();
+        try {
+            // 1. Check out 4 concurrent slabs and leave staggered partial tails (200, 400, 600, 800 KiB)
+            final GoldLeafActivePinnedArena.ActiveSlab s200 = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            final GoldLeafActivePinnedArena.ActiveSlab s400 = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            final GoldLeafActivePinnedArena.ActiveSlab s600 = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            final GoldLeafActivePinnedArena.ActiveSlab s800 = arena.tryCheckoutWriterSlab(0, 64 * 1024);
+            assertNotNull(s200);
+            assertNotNull(s400);
+            assertNotNull(s600);
+            assertNotNull(s800);
+            tracked.addAll(List.of(s200, s400, s600, s800));
+            for (final GoldLeafActivePinnedArena.ActiveSlab s : List.of(s200, s400, s600, s800)) {
+                leases.add(s.retain(leaseAnchor));
+            }
+            s200.commitBytes(slabBytes - 200 * 1024);
+            s400.commitBytes(slabBytes - 400 * 1024);
+            s600.commitBytes(slabBytes - 600 * 1024);
+            s800.commitBytes(slabBytes - 800 * 1024);
+            // Return tightest first, freshest last so LIFO order would get best-fit wrong
+            arena.returnWriterSlab(s200);
+            arena.returnWriterSlab(s400);
+            arena.returnWriterSlab(s600);
+            arena.returnWriterSlab(s800);
+
+            // 2. Large wave (900 KiB) fits none of the 4 partial slabs -> allocates a 5th slab
+            // WITHOUT prematurely retiring ANY of the 4 partial slabs (old MAX_RETAINED=2 retired 2!).
+            final GoldLeafActivePinnedArena.ActiveSlab s900 = arena.tryCheckoutWriterSlab(0, 900 * 1024);
+            assertNotNull(s900);
+            tracked.add(s900);
+            leases.add(s900.retain(leaseAnchor));
+            assertFalse(s200.isRetired(), "200 KiB partial slab must not be retired by a larger wave");
+            assertFalse(s400.isRetired(), "400 KiB partial slab must not be retired by a larger wave");
+            assertFalse(s600.isRetired(), "600 KiB partial slab must not be retired by a larger wave");
+            assertFalse(s800.isRetired(), "800 KiB partial slab must not be retired by a larger wave");
+            s900.commitBytes(64 * 1024); // 960 KiB remaining
+            arena.returnWriterSlab(s900);
+
+            // 3. Best-fit: 300 KiB checkout MUST pick s400 (tightest eligible), NOT s900 or s800
+            final GoldLeafActivePinnedArena.ActiveSlab pick300 = arena.tryCheckoutWriterSlab(0, 300 * 1024);
+            assertEquals(s400, pick300, "Best-fit must select tightest eligible slab (s400)");
+            arena.returnWriterSlab(pick300);
+
+            // 4. Best-fit: 128 KiB checkout MUST pick s200 and drain it below 64 KiB -> retires packed!
+            final GoldLeafActivePinnedArena.ActiveSlab pick128 = arena.tryCheckoutWriterSlab(0, 128 * 1024);
+            assertEquals(s200, pick128, "Best-fit must drain tightest eligible slab (s200) first");
+            pick128.commitBytes(150 * 1024); // 50 KiB left (< 64 KiB floor -> 95.1% packed)
+            arena.returnWriterSlab(pick128);
+            assertTrue(s200.isRetired(), "Slab drained below 64 KiB floor must retire packed");
+
+            // 5. Pool overflow (> 8 retained slabs) retires the MOST-FULL slab (smallest remaining),
+            // never a nearly-empty slab.
+            final List<GoldLeafActivePinnedArena.ActiveSlab> nine = new ArrayList<>();
+            for (int i = 0; i < 9; i++) {
+                final GoldLeafActivePinnedArena.ActiveSlab s = arena.tryCheckoutWriterSlab(1, 64 * 1024);
+                assertNotNull(s);
+                leases.add(s.retain(leaseAnchor));
+                // Commit descending amounts so index 0 has the smallest remaining (100 KiB)
+                s.commitBytes(slabBytes - (100 + i * 80) * 1024);
+                nine.add(s);
+                tracked.add(s);
+            }
+            for (final GoldLeafActivePinnedArena.ActiveSlab s : nine) {
+                arena.returnWriterSlab(s);
+            }
+            assertTrue(
+                nine.get(0).isRetired(),
+                "Overflow eviction must target the most-full slab (smallest remaining tail)"
+            );
+            for (int i = 1; i < 9; i++) {
+                assertFalse(nine.get(i).isRetired(), "Less-full slab #" + i + " must remain retained in writer pool");
+            }
+        } finally {
+            for (final java.lang.ref.Cleaner.Cleanable lease : leases) {
+                lease.clean();
+            }
+            for (final GoldLeafActivePinnedArena.ActiveSlab s : tracked) {
+                s.retire();
+            }
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.tryAdvanceAndDrain(256);
+        }
+    }
+
+    @Test
+    void evacRegistryModesEvacuateMultiChunkBackingsAndRecycleCleanlyWithoutLeaks() {
+        for (final GoldLeafActivePinnedArena.EvacRegistryMode mode : GoldLeafActivePinnedArena.EvacRegistryMode.values()) {
+            final int handlesBefore = GoldLeafActivePinnedArena.offHeapEvacHandleLiveCount();
+            final long offHeapBefore = NativeOffHeapAllocator.liveAllocatedBytes();
+            // 4 MiB slabs hold > 3,000 flat-1bit (512 B) slices, spanning > 6 weak chunks (512) & > 3 off-heap chunks (1024)
+            final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+                4 * 1024 * 1024, 0L, 4, 16L * 1024L * 1024L, 0L, mode
+            );
+            final BlockState stone = Blocks.STONE.defaultBlockState();
+            final BlockState air = Blocks.AIR.defaultBlockState();
+            final int stoneId = Block.getId(stone);
+            final int airId = Block.getId(air);
+            final int[] voxels = new int[4096];
+            for (int i = 0; i < 4096; i++) {
+                voxels[i] = (i & 1) == 0 ? stoneId : airId;
+            }
+            final List<GoldLeafOffHeapBlockSectionBacking> backings = new ArrayList<>(3200);
+            try {
+                // Allocate 3,200 backings in waves, releasing earlier ones mid-fill to trigger lazy dead-ref sweep too
+                for (int i = 0; i < 3200; i++) {
+                    final var res = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                        voxels, arena, Block::stateById, Block::getId, "minecraft:overworld"
+                    );
+                    assertNotNull(res);
+                    final GoldLeafOffHeapBlockSectionBacking b = res.compactedBacking();
+                    assertNotNull(b);
+                    backings.add(b);
+                    // Release 80% as we go to trigger chunk-rollover lazy sweep
+                    if (i >= 600 && (i % 5) != 0) {
+                        backings.get(i - 600).releaseSnapshotLease();
+                    }
+                }
+                // Release remaining non-survivors up to index 3200 so only ~10% remain live on the source slab
+                final List<GoldLeafOffHeapBlockSectionBacking> survivors = new ArrayList<>();
+                for (int i = 0; i < backings.size(); i++) {
+                    final GoldLeafOffHeapBlockSectionBacking b = backings.get(i);
+                    if ((i % 20) == 0 && !b.isLeaseReleased()) {
+                        survivors.add(b);
+                    } else {
+                        b.releaseSnapshotLease();
+                    }
+                }
+                assertFalse(survivors.isEmpty(), "Must retain live survivors for evacuation in mode=" + mode);
+                final GoldLeafActivePinnedArena.ActiveSlab srcSlab = survivors.get(0).activeSlab();
+                assertNotNull(srcSlab);
+                srcSlab.retire();
+                assertTrue(srcSlab.liveRefCount() > 0);
+                assertTrue(srcSlab.liveOccupancyRatio() < 0.25);
+
+                final int evacuated = arena.evacuateSparseSlabs(0.25, 0L, survivors.size() + 64, System.nanoTime());
+                assertEquals(survivors.size(), evacuated, "Every survivor must evacuate in mode=" + mode);
+                final GoldLeafActivePinnedArena.ActiveSlab destSlab = survivors.get(0).activeSlab();
+                assertNotNull(destSlab);
+                for (final GoldLeafOffHeapBlockSectionBacking s : survivors) {
+                    assertTrue(s.activeSlab() != srcSlab, "Survivor must move off source slab in mode=" + mode);
+                    assertEquals(stone, s.getByIndex(0));
+                    assertEquals(air, s.getByIndex(1));
+                }
+                // Release survivors, retire destination writer slab, and drain QSBR to recycle srcSlab deterministically
+                for (final GoldLeafOffHeapBlockSectionBacking s : survivors) {
+                    s.releaseSnapshotLease();
+                }
+                destSlab.retire();
+                QsbrReclaimer.drainQuiescentForTests();
+                assertEquals(0, srcSlab.liveRefCount(), "Evacuated source slab must reach 0 live refs in mode=" + mode);
+                assertEquals(0, destSlab.liveRefCount(), "Destination slab must reach 0 live refs in mode=" + mode);
+                assertEquals(0, srcSlab.evacOffHeapChunkCount(), "Evacuated source slab must free all off-heap slot chunks");
+                assertEquals(0, destSlab.evacOffHeapChunkCount(), "Destination slab must free all off-heap slot chunks");
+                arena.trimPooledSlabs(Long.MAX_VALUE);
+            } finally {
+                for (final GoldLeafOffHeapBlockSectionBacking b : backings) {
+                    b.releaseSnapshotLease();
+                }
+                arena.trimPooledSlabs(Long.MAX_VALUE);
+                QsbrReclaimer.drainQuiescentForTests();
+            }
+            assertEquals(0L, arena.liveOffHeapBytes(), "Arena must free all slabs in mode=" + mode);
+            assertEquals(
+                handlesBefore,
+                GoldLeafActivePinnedArena.offHeapEvacHandleLiveCount(),
+                "Zero handle-table leaks permitted in mode=" + mode
+            );
+            assertTrue(
+                NativeOffHeapAllocator.liveAllocatedBytes() <= offHeapBefore,
+                "Zero off-heap metadata/slab leaks permitted in mode=" + mode
+                    + " (before=" + offHeapBefore + ", after=" + NativeOffHeapAllocator.liveAllocatedBytes() + ")"
+            );
+        }
+    }
+
+    @Test
+    void offHeapSlotConcurrentReleaseDetachAndEvacuateStayLeakFree() throws Exception {
+        final int handlesBefore = GoldLeafActivePinnedArena.offHeapEvacHandleLiveCount();
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(
+            2 * 1024 * 1024, 0L, 4, 8L * 1024L * 1024L, 0L, GoldLeafActivePinnedArena.EvacRegistryMode.OFFHEAP_SLOT
+        );
+        final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+        final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i & 1) == 0 ? stoneId : airId;
+        }
+        final List<GoldLeafOffHeapBlockSectionBacking> all = new ArrayList<>(400);
+        final ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            for (int i = 0; i < 400; i++) {
+                final var res = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                    voxels, arena, Block::stateById, Block::getId, "minecraft:overworld"
+                );
+                assertNotNull(res);
+                assertNotNull(res.compactedBacking());
+                all.add(res.compactedBacking());
+            }
+            final GoldLeafActivePinnedArena.ActiveSlab src = all.get(0).activeSlab();
+            assertNotNull(src);
+            src.retire();
+
+            final List<Future<?>> futures = new ArrayList<>();
+            futures.add(pool.submit(() -> {
+                for (int i = 0; i < all.size(); i += 2) {
+                    all.get(i).releaseSnapshotLease();
+                }
+            }));
+            futures.add(pool.submit(() -> {
+                for (int i = 1; i < all.size(); i += 4) {
+                    all.get(i).onDetachedFromContainer();
+                }
+            }));
+            futures.add(pool.submit(() -> {
+                for (int pass = 0; pass < 8; pass++) {
+                    arena.evacuateSparseSlabs(0.95, 0L, 128, System.nanoTime());
+                }
+            }));
+            futures.add(pool.submit(() -> {
+                for (int i = 0; i < all.size(); i += 3) {
+                    all.get(i).releaseSnapshotLease();
+                }
+            }));
+            for (final Future<?> f : futures) {
+                f.get(15L, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(5L, java.util.concurrent.TimeUnit.SECONDS);
+            for (final GoldLeafOffHeapBlockSectionBacking b : all) {
+                b.releaseSnapshotLease();
+            }
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+        }
+        assertEquals(
+            handlesBefore,
+            GoldLeafActivePinnedArena.offHeapEvacHandleLiveCount(),
+            "Concurrent release/detach/evacuate must leave 0 leaked offheap-slot handles"
+        );
+    }
+
+    @Test
+    void dirtyOverlayTrimsCleanCpuSlabsBeforeHeapFallback() {
+        QsbrReclaimer.drainQuiescentForTests();
+        GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        GoldLeafOffHeapBlockSectionBacking.resetDirtyOverlayTrimCooldownForTests();
+        final GoldLeafActivePinnedArena global = GoldLeafActivePinnedArena.global();
+        global.trimPooledSlabs(Long.MAX_VALUE);
+
+        // Pool one clean CPU slab in the global arena so trimPooledSlabs(..., false) has reclaimable bytes
+        final GoldLeafActivePinnedArena.ActiveSlab pooledCpu = global.checkoutWriterSlab(-1, 64 * 1024);
+        final int cpuSlabCap = pooledCpu.capacity();
+        pooledCpu.retire();
+        assertTrue(global.pooledOffHeapBytes() >= cpuSlabCap, "Clean CPU slab should be pooled");
+
+        final GoldLeafActivePinnedArena localArena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 2, 1024 * 1024, 0L);
+        final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+        final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i & 1) == 0 ? stoneId : airId;
+        }
+        final var res = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+            voxels, localArena, Block::stateById, Block::getId, "minecraft:overworld"
+        );
+        assertNotNull(res);
+        final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
+        assertNotNull(backing);
+
+        try {
+            // Pin global budget right at current usage so DIRTY_OVERLAY_POOL's first acquire hits the cap
+            final long curReserved = NativeOffHeapAllocator.totalReservedOffHeapBytes();
+            NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(curReserved);
+            NativeOffHeapAllocator.setGpuWriterHeadroomOverrideBytes(0L);
+            GoldLeafOffHeapBlockSectionBacking.resetDirtyOverlayTrimCooldownForTests();
+
+            final long pooledBefore = global.pooledOffHeapBytes();
+            backing.setByIndex(0, Blocks.DIAMOND_BLOCK.defaultBlockState());
+            assertEquals(Blocks.DIAMOND_BLOCK.defaultBlockState(), backing.getByIndex(0));
+            assertTrue(
+                global.pooledOffHeapBytes() < pooledBefore,
+                "Dirty overlay saturation must trim clean pooled CPU slabs before heap fallback"
+            );
+        } finally {
+            NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(-1L);
+            NativeOffHeapAllocator.setGpuWriterHeadroomOverrideBytes(-1L);
+            backing.releaseSnapshotLease();
+            localArena.trimPooledSlabs(Long.MAX_VALUE);
+            global.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+            GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        }
+    }
+
+    @Test
+    void chunkLeaseGroupConsolidatesAndDeterministicallyRecyclesSlabsWithoutGc() {
+        QsbrReclaimer.drainQuiescentForTests();
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 4, 4L * 1024L * 1024L, 0L);
+        final GoldLeafChunkOffHeapLeaseGroup group = new GoldLeafChunkOffHeapLeaseGroup(24);
+        final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+        final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i & 1) == 0 ? stoneId : airId;
+        }
+        try {
+            GoldLeafActivePinnedArena.ActiveSlab sharedSlab = null;
+            for (int sec = 0; sec < 12; sec++) {
+                final var res = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                    voxels, arena, Block::stateById, Block::getId, "minecraft:overworld"
+                );
+                assertNotNull(res);
+                final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
+                assertNotNull(backing);
+                sharedSlab = backing.activeSlab();
+                backing.adoptIntoChunkLeaseGroup(group, sec);
+                backing.setByIndex(sec, Blocks.DIAMOND_BLOCK.defaultBlockState());
+            }
+            assertNotNull(sharedSlab);
+            assertEquals(12, group.activeLeaseCount());
+            assertEquals(12, sharedSlab.liveRefCount());
+
+            // Replacing section 0 deterministically retires the displaced backing via QSBR without waiting for GC
+            final var replacement = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                voxels, arena, Block::stateById, Block::getId, "minecraft:overworld"
+            );
+            assertNotNull(replacement);
+            assertNotNull(replacement.compactedBacking());
+            replacement.compactedBacking().adoptIntoChunkLeaseGroup(group, 0);
+            QsbrReclaimer.drainQuiescentForTests();
+            assertEquals(12, group.activeLeaseCount());
+            assertEquals(12, sharedSlab.liveRefCount(), "Displaced section 0 must retire deterministically via QSBR");
+
+            // Chunk unload retires all 12 sections deterministically (zero System.gc() needed!)
+            group.releaseAllOnUnload();
+            assertEquals(0, group.activeLeaseCount());
+            QsbrReclaimer.drainQuiescentForTests();
+            assertEquals(0, sharedSlab.liveRefCount(), "All slab slice leases must drop to 0 after unload + QSBR drain");
+        } finally {
+            group.releaseAllOnUnload();
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+            GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        }
+    }
+
+    @Test
+    void detachedSectionRetiresSlabSliceViaQsbrAndSnapshotCopyFailsClosedAfterRelease() {
+        QsbrReclaimer.drainQuiescentForTests();
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 4, 4L * 1024L * 1024L, 0L);
+        final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+        final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+        final int[] voxels = new int[4096];
+        for (int i = 0; i < 4096; i++) {
+            voxels[i] = (i & 1) == 0 ? stoneId : airId;
+        }
+        try {
+            final var res = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                voxels, arena, Block::stateById, Block::getId, "minecraft:overworld"
+            );
+            assertNotNull(res);
+            final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
+            assertNotNull(backing);
+            final GoldLeafActivePinnedArena.ActiveSlab slab = backing.activeSlab();
+            assertNotNull(slab);
+            assertEquals(1, slab.liveRefCount());
+
+            // Snapshot retains independent slice refcount
+            final var snap = backing.snapshotCopy();
+            assertNotNull(snap);
+            assertEquals(2, slab.liveRefCount());
+
+            // Detaching the live backing retires its slice via QSBR (1 -> stays alive until QSBR drain, then 2 -> 1)
+            backing.onDetachedFromContainer();
+            assertNull(backing.snapshotCopy(), "snapshotCopy must fail closed after detachment");
+            QsbrReclaimer.drainQuiescentForTests();
+            assertEquals(1, slab.liveRefCount(), "Detached backing must release its slab refcount via QSBR");
+
+            // Releasing the snapshot drops liveRefCount to 0 immediately
+            snap.releaseSnapshotLease();
+            assertEquals(0, slab.liveRefCount());
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+        }
+    }
 }

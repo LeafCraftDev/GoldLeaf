@@ -713,6 +713,42 @@ final class NativeChunkWireParityTest {
     }
 
     @Test
+    void dirtyHashOverlay8192SlotsEncodesNativelyWithoutFallback() {
+        assertTrue(GoldLeafNativeBridge.isLcaCodecEnabled());
+        final GoldLeafOffHeapBlockSectionBacking heavyDirty = buildFlatBacking(4, 6, 8192L);
+        try {
+            // Mutate 3,200 distinct voxels (> 3,072 = 75% of 4096) so OffHeapDirtyOverlay rehashes to 8,192 slots.
+            for (int pos = 0; pos < 3200; pos++) {
+                final int x = pos & 15;
+                final int z = (pos >>> 4) & 15;
+                final int y = (pos >>> 8) & 15;
+                heavyDirty.set(x, y, z, distinctBlockStates.get(40 + (pos % 12)));
+            }
+            final QsbrReclaimer.EpochPinCounter pin = QsbrReclaimer.pinAsyncLease();
+            final GoldLeafOffHeapBlockSectionBacking.WireLeaseSlot slot;
+            try {
+                slot = heavyDirty.tryCaptureWireLeaseSlot(pin.epoch());
+                assertNotNull(slot);
+                assertTrue(!slot.dirtyIsLinear);
+                assertEquals(8192, slot.dirtySlotCap);
+                slot.release();
+            } finally {
+                QsbrReclaimer.releaseAsyncLease(pin);
+            }
+
+            final ClientboundLevelChunkPacketData.SectionEncodeSnapshot[] chunk = {
+                snapshotOf((short) 4096, (short) 0, heavyDirty)
+            };
+            final byte[] ref = DeferredChunkSectionCodec.encodeSectionsJava(chunk);
+            final byte[] nat = DeferredChunkSectionCodec.encodeSections(chunk);
+            assertArrayEquals(ref, nat, "8192-slot dirty hash overlay must encode natively with bit-exact parity");
+        } finally {
+            heavyDirty.releaseSnapshotLease();
+            QsbrReclaimer.tryAdvanceEpoch();
+        }
+    }
+
+    @Test
     void stratifiedGate10ThroughputComparison() {
         assertTrue(GoldLeafNativeBridge.isLcaCodecEnabled());
         final GoldLeafOffHeapBlockSectionBacking flat4 = buildFlatBacking(4, 12, 1001L);

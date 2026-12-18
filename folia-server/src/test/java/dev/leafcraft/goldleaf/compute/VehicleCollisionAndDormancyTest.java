@@ -238,4 +238,306 @@ class VehicleCollisionAndDormancyTest {
         assertEquals(100L, globalEval.maxGenerationsThisTick());
         assertFalse(globalEval.backpressureActive());
     }
+
+    @Test
+    void compoundVehicleWithSleepEligibleBoatPassengerSleepsAndWakesTogetherOnPassengerInterrupt() {
+        final TicklessEntityScheduler scheduler = new TicklessEntityScheduler();
+        final ServerLevel level = mock(ServerLevel.class);
+        final RegionizedWorldData worldData = mock(RegionizedWorldData.class);
+        when(worldData.getLocalPlayers()).thenReturn(List.of());
+        when(worldData.goldleaf$removeFromEntityTickListDirect(any(Entity.class))).thenReturn(true);
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        when(level.getBlockStateIfLoaded(any(BlockPos.class))).thenAnswer(inv -> {
+            final BlockPos p = inv.getArgument(0);
+            return p.getY() <= 64 ? stone : air;
+        });
+
+        final Boat passengerBoat = mock(Boat.class);
+        when(passengerBoat.getId()).thenReturn(202);
+        when(passengerBoat.isAlive()).thenReturn(true);
+        when(passengerBoat.isRemoved()).thenReturn(false);
+        when(passengerBoat.isVehicle()).thenReturn(false);
+        when(passengerBoat.isPassenger()).thenReturn(true);
+        when(passengerBoat.isInWater()).thenReturn(false);
+        when(passengerBoat.isInLava()).thenReturn(false);
+        when(passengerBoat.isOnFire()).thenReturn(false);
+        when(passengerBoat.getHurtTime()).thenReturn(0);
+        when(passengerBoat.getDamage()).thenReturn(0.0F);
+
+        final Minecart cart = mockRestingCart(201, 5.5D, 65.0D, 5.5D, Vec3.ZERO);
+        when(cart.isVehicle()).thenReturn(true);
+        when(cart.getPassengers()).thenReturn(List.of(passengerBoat));
+        when(passengerBoat.getRootVehicle()).thenReturn(cart);
+
+        assertTrue(scheduler.trySleepQuiescentEntity(level, worldData, cart, 100L, 1, 600),
+            "Stationary minecart carrying quiescent boat must sleep as a compound vehicle unit");
+        assertTrue(scheduler.isDormant(cart));
+        assertTrue(cart.goldleaf$dormant);
+        assertTrue(passengerBoat.goldleaf$dormant);
+
+        // Waking the passenger boat must wake the root minecart and clear both dormant flags (S-001)
+        assertTrue(scheduler.wakeEntity(worldData, passengerBoat, 105L));
+        assertFalse(scheduler.isDormant(cart));
+        assertFalse(cart.goldleaf$dormant);
+        assertFalse(passengerBoat.goldleaf$dormant);
+
+        // A minecart carrying a non-vehicle passenger (e.g. Player) must NEVER sleep (S-001)
+        final net.minecraft.world.entity.player.Player rider = mock(net.minecraft.world.entity.player.Player.class);
+        when(cart.getPassengers()).thenReturn(List.of(rider));
+        assertFalse(scheduler.trySleepQuiescentEntity(level, worldData, cart, 110L, 1, 600));
+        assertFalse(scheduler.isDormant(cart));
+    }
+
+    @Test
+    void stackedEntitiesOnBoatsSleepOverSameSectionSolidFloorAndWakeOnVehicleInterrupt() {
+        final TicklessEntityScheduler scheduler = new TicklessEntityScheduler();
+        final ServerLevel level = mock(ServerLevel.class);
+        final RegionizedWorldData worldData = mock(RegionizedWorldData.class);
+        when(worldData.getLocalPlayers()).thenReturn(List.of());
+        when(worldData.goldleaf$removeFromEntityTickListDirect(any(Entity.class))).thenReturn(true);
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        when(level.getBlockStateIfLoaded(any(BlockPos.class))).thenAnswer(inv -> {
+            final BlockPos p = inv.getArgument(0);
+            return p.getY() <= 64 ? stone : air;
+        });
+
+        // Supporting boat resting directly on stone at y = 65.0
+        final Boat baseBoat = mock(Boat.class);
+        when(baseBoat.getId()).thenReturn(301);
+        when(baseBoat.isAlive()).thenReturn(true);
+        when(baseBoat.isRemoved()).thenReturn(false);
+        when(baseBoat.onGround()).thenReturn(true);
+        when(baseBoat.isPassenger()).thenReturn(false);
+        when(baseBoat.isVehicle()).thenReturn(false);
+        when(baseBoat.isInWater()).thenReturn(false);
+        when(baseBoat.isInLava()).thenReturn(false);
+        when(baseBoat.isOnFire()).thenReturn(false);
+        when(baseBoat.getHurtTime()).thenReturn(0);
+        when(baseBoat.getDamage()).thenReturn(0.0F);
+        when(baseBoat.getX()).thenReturn(8.5D);
+        when(baseBoat.getY()).thenReturn(65.0D);
+        when(baseBoat.getZ()).thenReturn(8.5D);
+        when(baseBoat.getBlockY()).thenReturn(65);
+        when(baseBoat.chunkPosition()).thenReturn(new ChunkPos(0, 0));
+        when(baseBoat.getDeltaMovement()).thenReturn(Vec3.ZERO);
+        when(baseBoat.goldleaf$checkEquilibriumAnchor(org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyDouble())).thenReturn(true);
+        when(baseBoat.goldleaf$incrementNonMobQuietTicks()).thenReturn(1);
+        baseBoat.xo = 8.5D;
+        baseBoat.yo = 65.0D;
+        baseBoat.zo = 8.5D;
+        assertTrue(scheduler.trySleepQuiescentEntity(level, worldData, baseBoat, 200L, 1, 600));
+
+        // ExperienceOrb resting atop the boat at y = 65.5625 (air at y=65, solid stone at y=64, both section 4)
+        final net.minecraft.world.entity.ExperienceOrb orb = mock(net.minecraft.world.entity.ExperienceOrb.class);
+        when(orb.getId()).thenReturn(302);
+        when(orb.isAlive()).thenReturn(true);
+        when(orb.isRemoved()).thenReturn(false);
+        when(orb.onGround()).thenReturn(true);
+        when(orb.isPassenger()).thenReturn(false);
+        when(orb.isVehicle()).thenReturn(false);
+        when(orb.isInWater()).thenReturn(false);
+        when(orb.isInLava()).thenReturn(false);
+        when(orb.isOnFire()).thenReturn(false);
+        when(orb.paper$hasFollowingPlayer()).thenReturn(false);
+        when(orb.getX()).thenReturn(8.6D);
+        when(orb.getY()).thenReturn(65.5625D);
+        when(orb.getZ()).thenReturn(8.6D);
+        when(orb.getBlockY()).thenReturn(65);
+        when(orb.chunkPosition()).thenReturn(new ChunkPos(0, 0));
+        when(orb.getDeltaMovement()).thenReturn(new Vec3(0.01D, -0.03D, 0.0D));
+        when(orb.goldleaf$checkEquilibriumAnchor(org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyDouble())).thenReturn(true);
+        when(orb.goldleaf$incrementNonMobQuietTicks()).thenReturn(1);
+        orb.xo = 8.59D;
+        orb.yo = 65.5625D;
+        orb.zo = 8.6D;
+        orb.age = 100;
+        assertTrue(scheduler.trySleepQuiescentEntity(level, worldData, orb, 200L, 1, 600),
+            "Orb resting atop a boat over same-section solid stone must enter dormancy");
+        assertTrue(scheduler.isDormant(orb));
+
+        // Interrupt-waking the supporting boat must immediately wake stacked entities in its column (S-001)
+        assertTrue(scheduler.wakeEntity(worldData, baseBoat, 205L));
+        assertFalse(scheduler.isDormant(baseBoat));
+        assertFalse(scheduler.isDormant(orb), "Interrupting supporting boat must wake stacked orb with 0-tick latency");
+
+        // Orb following a player must NEVER sleep
+        when(orb.paper$hasFollowingPlayer()).thenReturn(true);
+        assertFalse(scheduler.trySleepQuiescentEntity(level, worldData, orb, 210L, 1, 600));
+        assertFalse(scheduler.isDormant(orb));
+    }
+
+    @Test
+    void passiveProximityVehicleWakeDefersStackedItemWakeUntilVehicleMovesOrIsRemoved() {
+        final TicklessEntityScheduler scheduler = new TicklessEntityScheduler();
+        final ServerLevel level = mock(ServerLevel.class);
+        final RegionizedWorldData worldData = mock(RegionizedWorldData.class);
+        when(worldData.getLocalPlayers()).thenReturn(List.of());
+        when(worldData.goldleaf$removeFromEntityTickListDirect(any(Entity.class))).thenReturn(true);
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        when(level.getBlockStateIfLoaded(any(BlockPos.class))).thenAnswer(inv -> {
+            final BlockPos p = inv.getArgument(0);
+            return p.getY() <= 64 ? stone : air;
+        });
+
+        final Boat baseBoat = mock(Boat.class);
+        when(baseBoat.getId()).thenReturn(401);
+        when(baseBoat.isAlive()).thenReturn(true);
+        when(baseBoat.isRemoved()).thenReturn(false);
+        when(baseBoat.onGround()).thenReturn(true);
+        when(baseBoat.isPassenger()).thenReturn(false);
+        when(baseBoat.isVehicle()).thenReturn(false);
+        when(baseBoat.isInWater()).thenReturn(false);
+        when(baseBoat.isInLava()).thenReturn(false);
+        when(baseBoat.isOnFire()).thenReturn(false);
+        when(baseBoat.getHurtTime()).thenReturn(0);
+        when(baseBoat.getDamage()).thenReturn(0.0F);
+        when(baseBoat.getX()).thenReturn(8.5D);
+        when(baseBoat.getY()).thenReturn(65.0D);
+        when(baseBoat.getZ()).thenReturn(8.5D);
+        when(baseBoat.getBlockY()).thenReturn(65);
+        when(baseBoat.chunkPosition()).thenReturn(new ChunkPos(0, 0));
+        when(baseBoat.getDeltaMovement()).thenReturn(Vec3.ZERO);
+        when(baseBoat.goldleaf$checkEquilibriumAnchor(org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyDouble(), org.mockito.ArgumentMatchers.anyDouble())).thenReturn(true);
+        when(baseBoat.goldleaf$incrementNonMobQuietTicks()).thenReturn(1);
+        baseBoat.xo = 8.5D;
+        baseBoat.yo = 65.0D;
+        baseBoat.zo = 8.5D;
+        assertTrue(scheduler.trySleepQuiescentEntity(level, worldData, baseBoat, 300L, 1, 600));
+
+        final net.minecraft.world.entity.item.ItemEntity stackedItem = mock(net.minecraft.world.entity.item.ItemEntity.class);
+        when(stackedItem.getId()).thenReturn(402);
+        when(stackedItem.isAlive()).thenReturn(true);
+        when(stackedItem.isRemoved()).thenReturn(false);
+        when(stackedItem.onGround()).thenReturn(true);
+        when(stackedItem.isPassenger()).thenReturn(false);
+        when(stackedItem.isVehicle()).thenReturn(false);
+        when(stackedItem.isInWater()).thenReturn(false);
+        when(stackedItem.isInLava()).thenReturn(false);
+        when(stackedItem.isOnFire()).thenReturn(false);
+        when(stackedItem.paper$getDespawnRate()).thenReturn(6000);
+        when(stackedItem.getX()).thenReturn(8.5D);
+        when(stackedItem.getY()).thenReturn(65.5625D);
+        when(stackedItem.getZ()).thenReturn(8.5D);
+        when(stackedItem.getBlockY()).thenReturn(65);
+        when(stackedItem.chunkPosition()).thenReturn(new ChunkPos(0, 0));
+        when(stackedItem.getDeltaMovement()).thenReturn(Vec3.ZERO);
+        when(stackedItem.goldleaf$incrementNonMobQuietTicks()).thenReturn(1);
+        stackedItem.xo = 8.5D;
+        stackedItem.yo = 65.5625D;
+        stackedItem.zo = 8.5D;
+        stackedItem.pickupDelay = 32767;
+        stackedItem.age = 100;
+        assertTrue(scheduler.trySleepQuiescentEntity(level, worldData, stackedItem, 300L, 1, 600));
+        assertTrue(scheduler.isDormant(stackedItem));
+
+        // Player walks within 4b of baseBoat: boat wakes passively, stacked unpickable item stays dormant.
+        final net.minecraft.server.level.ServerPlayer passerby = mock(net.minecraft.server.level.ServerPlayer.class);
+        when(passerby.isSpectator()).thenReturn(false);
+        when(passerby.isRemoved()).thenReturn(false);
+        when(passerby.getX()).thenReturn(11.0D);
+        when(passerby.getY()).thenReturn(65.0D);
+        when(passerby.getZ()).thenReturn(8.5D);
+        when(passerby.getBlockX()).thenReturn(11);
+        when(passerby.getBlockY()).thenReturn(65);
+        when(passerby.getBlockZ()).thenReturn(8);
+        when(worldData.getLocalPlayers()).thenReturn(List.of(passerby));
+
+        scheduler.beginEntityTick(level, worldData, 301L);
+        assertFalse(scheduler.isDormant(baseBoat), "Boat must wake when player walks within 4b");
+        assertTrue(scheduler.isDormant(stackedItem), "Stacked item must stay dormant while proximity-woken boat has not moved");
+
+        // Once the awake boat actually moves, trySleepQuiescentEntity immediately wakes the stacked item (0-tick, S-001).
+        when(baseBoat.getX()).thenReturn(8.75D);
+        scheduler.trySleepQuiescentEntity(level, worldData, baseBoat, 301L, 1, 600);
+        assertFalse(scheduler.isDormant(stackedItem), "Stacked item must wake immediately once supporting boat moves");
+    }
+
+    @Test
+    void wakeableProximityBucketsSeparatePickableItemsFromUnpickableShulkers() {
+        final TicklessEntityScheduler scheduler = new TicklessEntityScheduler();
+        final ServerLevel level = mock(ServerLevel.class);
+        final RegionizedWorldData worldData = mock(RegionizedWorldData.class);
+        when(worldData.getLocalPlayers()).thenReturn(List.of());
+        when(worldData.goldleaf$removeFromEntityTickListDirect(any(Entity.class))).thenReturn(true);
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        when(level.getBlockStateIfLoaded(any(BlockPos.class))).thenAnswer(inv -> {
+            final BlockPos p = inv.getArgument(0);
+            return p.getY() <= 64 ? stone : air;
+        });
+
+        final net.minecraft.world.entity.item.ItemEntity unpickable = mock(net.minecraft.world.entity.item.ItemEntity.class);
+        when(unpickable.getId()).thenReturn(501);
+        when(unpickable.isAlive()).thenReturn(true);
+        when(unpickable.isRemoved()).thenReturn(false);
+        when(unpickable.onGround()).thenReturn(true);
+        when(unpickable.isPassenger()).thenReturn(false);
+        when(unpickable.isVehicle()).thenReturn(false);
+        when(unpickable.isInWater()).thenReturn(false);
+        when(unpickable.isInLava()).thenReturn(false);
+        when(unpickable.isOnFire()).thenReturn(false);
+        when(unpickable.paper$getDespawnRate()).thenReturn(6000);
+        when(unpickable.getX()).thenReturn(8.5D);
+        when(unpickable.getY()).thenReturn(65.0D);
+        when(unpickable.getZ()).thenReturn(8.5D);
+        when(unpickable.getBlockY()).thenReturn(65);
+        when(unpickable.chunkPosition()).thenReturn(new ChunkPos(0, 0));
+        when(unpickable.getDeltaMovement()).thenReturn(Vec3.ZERO);
+        when(unpickable.goldleaf$incrementNonMobQuietTicks()).thenReturn(1);
+        unpickable.xo = 8.5D;
+        unpickable.yo = 65.0D;
+        unpickable.zo = 8.5D;
+        unpickable.pickupDelay = 32767;
+        unpickable.age = 50;
+
+        final net.minecraft.world.entity.item.ItemEntity pickable = mock(net.minecraft.world.entity.item.ItemEntity.class);
+        when(pickable.getId()).thenReturn(502);
+        when(pickable.isAlive()).thenReturn(true);
+        when(pickable.isRemoved()).thenReturn(false);
+        when(pickable.onGround()).thenReturn(true);
+        when(pickable.isPassenger()).thenReturn(false);
+        when(pickable.isVehicle()).thenReturn(false);
+        when(pickable.isInWater()).thenReturn(false);
+        when(pickable.isInLava()).thenReturn(false);
+        when(pickable.isOnFire()).thenReturn(false);
+        when(pickable.paper$getDespawnRate()).thenReturn(6000);
+        when(pickable.getX()).thenReturn(8.6D);
+        when(pickable.getY()).thenReturn(65.0D);
+        when(pickable.getZ()).thenReturn(8.5D);
+        when(pickable.getBlockY()).thenReturn(65);
+        when(pickable.chunkPosition()).thenReturn(new ChunkPos(0, 0));
+        when(pickable.getDeltaMovement()).thenReturn(Vec3.ZERO);
+        when(pickable.goldleaf$incrementNonMobQuietTicks()).thenReturn(1);
+        pickable.xo = 8.6D;
+        pickable.yo = 65.0D;
+        pickable.zo = 8.5D;
+        pickable.pickupDelay = 0;
+        pickable.age = 50;
+
+        assertTrue(scheduler.trySleepQuiescentEntity(level, worldData, unpickable, 400L, 1, 600));
+        assertTrue(scheduler.trySleepQuiescentEntity(level, worldData, pickable, 400L, 1, 600));
+
+        // Player walks right next to both items: pickable item wakes, unpickable shulker stays dormant in O(1).
+        final net.minecraft.server.level.ServerPlayer passerby = mock(net.minecraft.server.level.ServerPlayer.class);
+        when(passerby.isSpectator()).thenReturn(false);
+        when(passerby.isRemoved()).thenReturn(false);
+        when(passerby.getX()).thenReturn(9.5D);
+        when(passerby.getY()).thenReturn(65.0D);
+        when(passerby.getZ()).thenReturn(8.5D);
+        when(passerby.getBlockX()).thenReturn(9);
+        when(passerby.getBlockY()).thenReturn(65);
+        when(passerby.getBlockZ()).thenReturn(8);
+        when(worldData.getLocalPlayers()).thenReturn(List.of(passerby));
+
+        scheduler.beginEntityTick(level, worldData, 401L);
+        assertFalse(scheduler.isDormant(pickable), "Pickable item must wake when player enters pickup proximity");
+        assertTrue(scheduler.isDormant(unpickable), "Unpickable item must stay dormant and skip proximity bucket scan");
+
+        // Local floor block break must still wake unpickable item via proximityCellBuckets (S-001).
+        scheduler.onBlockMutated(worldData, 8, 64, 8, false, 402L);
+        assertFalse(scheduler.isDormant(unpickable), "Floor block edit must still wake unpickable dormant item");
+    }
 }

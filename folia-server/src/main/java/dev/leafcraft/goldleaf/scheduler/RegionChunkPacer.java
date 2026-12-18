@@ -103,6 +103,10 @@ public final class RegionChunkPacer {
     }
 
     private static final double REGION_EWMA_ALPHA = 0.10D;
+    private static final double SPIKE_ENVELOPE_ALPHA_UP = 0.35D;
+    private static final double SPIKE_ENVELOPE_ALPHA_DOWN = 0.08D;
+    private static final double CHUNK_DRAIN_EWMA_ALPHA = 0.125D;
+    private static final double CHUNK_DRAIN_STDDEV_MULTIPLIER = 1.0D;
 
     private final Supplier<Config> configSupplier;
     private AimdLimiter aimdLimiter;
@@ -110,6 +114,7 @@ public final class RegionChunkPacer {
     private DynamicSimulationDistanceController dynamicSimController;
     private ChunkFarmPinEvaluator farmPinEvaluator;
     private double regionEwmaMsptMs = Double.NaN;
+    private double regionSpikeEnvelopeMsptMs = Double.NaN;
     private long currentTickStartNanos = Long.MIN_VALUE;
 
     public RegionChunkPacer() {
@@ -127,6 +132,7 @@ public final class RegionChunkPacer {
             INITIAL_CHUNK_TASK_EWMA_NANOS,
             new DynamicSimulationDistanceController(RegionChunkPacer::dynamicSimConfigFromGoldLeaf),
             new ChunkFarmPinEvaluator(RegionChunkPacer::farmPinConfigFromGoldLeaf),
+            Double.NaN,
             Double.NaN
         );
     }
@@ -137,18 +143,21 @@ public final class RegionChunkPacer {
         final long initialChunkTaskNanos,
         final DynamicSimulationDistanceController dynamicSimController,
         final ChunkFarmPinEvaluator farmPinEvaluator,
-        final double initialRegionEwmaMsptMs
+        final double initialRegionEwmaMsptMs,
+        final double initialSpikeEnvelopeMsptMs
     ) {
         this.configSupplier = Objects.requireNonNull(configSupplier, "configSupplier");
         final Config cfg = currentConfig();
         this.aimdLimiter = createAimdLimiter(cfg.minScale(), initialScale);
         this.chunkDrainPacer = BudgetPacer.ofEstimator(
-            EwmaEstimator.ofTaskPipe(Math.max(1L, initialChunkTaskNanos)),
-            cfg.drainSafetyMultiplier()
+            EwmaEstimator.ofAlpha(CHUNK_DRAIN_EWMA_ALPHA, (double) Math.max(1L, initialChunkTaskNanos)),
+            cfg.drainSafetyMultiplier(),
+            CHUNK_DRAIN_STDDEV_MULTIPLIER
         );
         this.dynamicSimController = Objects.requireNonNull(dynamicSimController, "dynamicSimController");
         this.farmPinEvaluator = Objects.requireNonNull(farmPinEvaluator, "farmPinEvaluator");
         this.regionEwmaMsptMs = initialRegionEwmaMsptMs;
+        this.regionSpikeEnvelopeMsptMs = initialSpikeEnvelopeMsptMs;
     }
 
     private static DynamicSimulationDistanceController.Config dynamicSimConfigFromGoldLeaf() {
@@ -229,6 +238,14 @@ public final class RegionChunkPacer {
         } else {
             this.regionEwmaMsptMs += REGION_EWMA_ALPHA * (tickMs - this.regionEwmaMsptMs);
         }
+        if (!Double.isFinite(this.regionSpikeEnvelopeMsptMs)) {
+            this.regionSpikeEnvelopeMsptMs = tickMs;
+        } else {
+            final double envAlpha = tickMs > this.regionSpikeEnvelopeMsptMs
+                ? SPIKE_ENVELOPE_ALPHA_UP
+                : SPIKE_ENVELOPE_ALPHA_DOWN;
+            this.regionSpikeEnvelopeMsptMs += envAlpha * (tickMs - this.regionSpikeEnvelopeMsptMs);
+        }
         final Config cfg = currentConfig();
         if (!cfg.enabled()) {
             return;
@@ -236,13 +253,23 @@ public final class RegionChunkPacer {
         if (Math.abs(this.aimdLimiter.floor() - cfg.minScale()) > 1e-9D) {
             this.aimdLimiter.updateBounds(cfg.minScale(), 1.0D);
         }
-        final long targetNanos = Math.round(cfg.targetMsptMs() * 1_000_000.0D);
-        final boolean breached = tickDurationNanos > targetNanos;
-        this.aimdLimiter.evaluate(1.0D, breached, 0L, false, false, nowNanos);
+        final double targetMs = cfg.targetMsptMs();
+        final double breachSeverity = tickMs <= targetMs
+            ? 0.0D
+            : Math.min(2.0D, (tickMs - targetMs) / Math.max(1.0D, 50.0D - targetMs));
+        this.aimdLimiter.evaluateGraded(1.0D, breachSeverity, 0L, false, false, nowNanos);
     }
 
     public double regionEwmaMsptMs() {
         return Double.isFinite(this.regionEwmaMsptMs) ? this.regionEwmaMsptMs : 0.0D;
+    }
+
+    public double regionSpikeEnvelopeMsptMs() {
+        return Double.isFinite(this.regionSpikeEnvelopeMsptMs) ? this.regionSpikeEnvelopeMsptMs : 0.0D;
+    }
+
+    public double effectiveRegionMsptMs() {
+        return Math.max(regionEwmaMsptMs(), regionSpikeEnvelopeMsptMs());
     }
 
     public DynamicSimulationDistanceController dynamicSimController() {
@@ -316,16 +343,16 @@ public final class RegionChunkPacer {
         if (!cfg.enabled()) {
             return 1.0D;
         }
-        return computeRegionGenMsptScale(regionEwmaMsptMs());
+        return computeRegionGenMsptScale(effectiveRegionMsptMs());
     }
 
     /**
-     * Returns {@code true} when pacing is enabled and this region's own EWMA MSPT is actively
+     * Returns {@code true} when pacing is enabled and this region's effective MSPT is actively
      * gating fresh chunk generation ({@code >= 30.0 ms}), independent of any other Folia region.
      */
     public boolean isGenMsptGatingActive() {
         final Config cfg = currentConfig();
-        return cfg.enabled() && computeRegionGenMsptScale(regionEwmaMsptMs()) < 0.999D;
+        return cfg.enabled() && computeRegionGenMsptScale(effectiveRegionMsptMs()) < 0.999D;
     }
 
     /**
@@ -352,6 +379,17 @@ public final class RegionChunkPacer {
             final int budget = Math.max(
                 1,
                 (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * clampedAimd * msptScale))
+            );
+            return new RegionGenBudget(budget, 0);
+        }
+        if (clampedAimd < 0.999D) {
+            final int scaledFloor = Math.max(
+                1,
+                (int) Math.min(Integer.MAX_VALUE, Math.round(activeGenPlayers * clampedAimd))
+            );
+            final int budget = Math.max(
+                scaledFloor,
+                (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * clampedAimd))
             );
             return new RegionGenBudget(budget, 0);
         }
@@ -418,7 +456,8 @@ public final class RegionChunkPacer {
             inheritedEwma,
             this.dynamicSimController.copyForSplit(),
             this.farmPinEvaluator.copyForSplit(),
-            this.regionEwmaMsptMs
+            this.regionEwmaMsptMs,
+            this.regionSpikeEnvelopeMsptMs
         );
         copy.currentTickStartNanos = this.currentTickStartNanos;
         return copy;
@@ -443,8 +482,9 @@ public final class RegionChunkPacer {
         final long otherEwma = other.chunkDrainPacer.estimator().meanNanos();
         if (otherEwma > thisEwma) {
             this.chunkDrainPacer = BudgetPacer.ofEstimator(
-                EwmaEstimator.ofTaskPipe(Math.max(1L, otherEwma)),
-                cfg.drainSafetyMultiplier()
+                EwmaEstimator.ofAlpha(CHUNK_DRAIN_EWMA_ALPHA, (double) Math.max(1L, otherEwma)),
+                cfg.drainSafetyMultiplier(),
+                CHUNK_DRAIN_STDDEV_MULTIPLIER
             );
         }
 
@@ -452,6 +492,11 @@ public final class RegionChunkPacer {
             this.regionEwmaMsptMs = Double.isFinite(this.regionEwmaMsptMs)
                 ? Math.max(this.regionEwmaMsptMs, other.regionEwmaMsptMs)
                 : other.regionEwmaMsptMs;
+        }
+        if (Double.isFinite(other.regionSpikeEnvelopeMsptMs)) {
+            this.regionSpikeEnvelopeMsptMs = Double.isFinite(this.regionSpikeEnvelopeMsptMs)
+                ? Math.max(this.regionSpikeEnvelopeMsptMs, other.regionSpikeEnvelopeMsptMs)
+                : other.regionSpikeEnvelopeMsptMs;
         }
         this.dynamicSimController.mergeFrom(other.dynamicSimController);
         this.farmPinEvaluator.mergeFrom(other.farmPinEvaluator);
@@ -480,7 +525,9 @@ public final class RegionChunkPacer {
 
     /**
      * Allocates integer per-player budgets via {@link WaterFillingAllocator#allocate(Map, Map, double)},
-     * guaranteeing at least {@code min(demand, minPerActive)} for every active player with positive demand.
+     * guaranteeing {@code 0 <= grant[k] <= demand[k]} and {@code sum(grants) <= Math.max(0, totalBudget)}
+     * for all inputs while honoring {@code min(demand, minPerActive)} floors whenever
+     * {@code sum(minGrants) <= totalBudget}.
      */
     public static Map<Long, Integer> allocateIntegerBudgets(
         final Map<Long, Integer> demands,
@@ -492,10 +539,19 @@ public final class RegionChunkPacer {
             return Collections.emptyMap();
         }
 
+        final int safeBudget = Math.max(0, totalBudget);
         final Map<Long, Integer> grants = new LinkedHashMap<>(demands.size() * 2);
+        if (safeBudget == 0) {
+            for (final Long key : demands.keySet()) {
+                grants.put(key, 0);
+            }
+            return grants;
+        }
+
+        final Map<Long, Double> minCaps = new LinkedHashMap<>(demands.size() * 2);
         final Map<Long, Double> residualDemands = new LinkedHashMap<>(demands.size() * 2);
         final int safeMin = Math.max(0, minPerActive);
-        int sumMinGrants = 0;
+        long sumMinGrants = 0L;
 
         for (final Map.Entry<Long, Integer> entry : demands.entrySet()) {
             final Long key = entry.getKey();
@@ -507,47 +563,77 @@ public final class RegionChunkPacer {
             final int minGrant = Math.min(demand, safeMin);
             grants.put(key, minGrant);
             sumMinGrants += minGrant;
+            if (minGrant > 0) {
+                minCaps.put(key, (double) minGrant);
+            }
             final int residual = demand - minGrant;
             if (residual > 0) {
                 residualDemands.put(key, (double) residual);
             }
         }
 
-        final int remainingBudget = Math.max(0, totalBudget - sumMinGrants);
+        if (sumMinGrants > safeBudget) {
+            for (final Long key : demands.keySet()) {
+                grants.put(key, 0);
+            }
+            allocateWaterFilledIntegers(grants, minCaps, weights, safeBudget);
+            return grants;
+        }
+
+        final int remainingBudget = safeBudget - (int) sumMinGrants;
         if (remainingBudget <= 0 || residualDemands.isEmpty()) {
             return grants;
         }
 
+        allocateWaterFilledIntegers(grants, residualDemands, weights, remainingBudget);
+        return grants;
+    }
+
+    private static void allocateWaterFilledIntegers(
+        final Map<Long, Integer> grants,
+        final Map<Long, Double> caps,
+        final Map<Long, Double> weights,
+        final int budget
+    ) {
+        if (budget <= 0 || caps.isEmpty()) {
+            return;
+        }
+
         final Map<Long, Double> waterFilled = WaterFillingAllocator.allocate(
-            residualDemands,
+            caps,
             weights,
-            (double) remainingBudget
+            (double) budget
         );
 
-        int allocatedResidual = 0;
-        final List<ResidualRemainder> remainders = new ArrayList<>(residualDemands.size());
-        for (final Map.Entry<Long, Double> entry : residualDemands.entrySet()) {
+        int allocated = 0;
+        final List<ResidualRemainder> remainders = new ArrayList<>(caps.size());
+        for (final Map.Entry<Long, Double> entry : caps.entrySet()) {
             final Long key = entry.getKey();
-            final int maxResidual = (int) Math.round(entry.getValue());
+            final int maxCap = (int) Math.round(entry.getValue());
             final double raw = waterFilled.getOrDefault(key, 0.0D);
-            final int floored = Math.min(maxResidual, Math.max(0, (int) Math.floor(raw + 1e-9D)));
+            final int allowed = Math.min(maxCap, Math.max(0, budget - allocated));
+            final int floored = Math.min(allowed, Math.max(0, (int) Math.floor(raw + 1e-9D)));
             grants.put(key, grants.getOrDefault(key, 0) + floored);
-            allocatedResidual += floored;
-            if (floored < maxResidual) {
+            allocated += floored;
+            if (floored < maxCap) {
                 final double frac = Math.max(0.0D, raw - floored);
                 final double w = weights != null && weights.get(key) != null ? weights.get(key) : 1.0D;
-                remainders.add(new ResidualRemainder(key, frac, w, maxResidual - floored));
+                remainders.add(new ResidualRemainder(key, frac, w, maxCap - floored));
             }
         }
 
-        int leftover = remainingBudget - allocatedResidual;
+        int leftover = budget - allocated;
         if (leftover > 0 && !remainders.isEmpty()) {
             remainders.sort((a, b) -> {
                 int cmp = Double.compare(b.fraction, a.fraction);
                 if (cmp != 0) {
                     return cmp;
                 }
-                return Double.compare(b.weight, a.weight);
+                cmp = Double.compare(b.weight, a.weight);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                return Long.compare(a.key, b.key);
             });
             for (final ResidualRemainder rem : remainders) {
                 if (leftover <= 0) {
@@ -559,8 +645,6 @@ public final class RegionChunkPacer {
                 }
             }
         }
-
-        return grants;
     }
 
     private record ResidualRemainder(Long key, double fraction, double weight, int headroom) {}

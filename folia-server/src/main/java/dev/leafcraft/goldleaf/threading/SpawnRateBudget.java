@@ -19,6 +19,8 @@ public final class SpawnRateBudget {
     public long windowTick = Long.MIN_VALUE;
     public int spawnedInWindow;
     public int spawnedThisTick;
+    public long travelDampingGateTick = Long.MIN_VALUE;
+    public boolean travelDampingActiveThisTick;
 
     private long fastTravelCacheTick = Long.MIN_VALUE;
     private final long[] fastTravelChunkKeys = new long[FAST_TRAVEL_CACHE_SLOTS];
@@ -64,6 +66,8 @@ public final class SpawnRateBudget {
         this.windowTick = Long.MIN_VALUE;
         this.spawnedInWindow = Math.max(from.spawnedInWindow, this.spawnedInWindow);
         this.spawnedThisTick = 0;
+        this.travelDampingGateTick = Long.MIN_VALUE;
+        this.travelDampingActiveThisTick = false;
         this.fastTravelCacheTick = Long.MIN_VALUE;
         this.tickFastTravelersGameTime = Long.MIN_VALUE;
         this.tickFastTravelers.clear();
@@ -74,6 +78,8 @@ public final class SpawnRateBudget {
         this.windowTick = Long.MIN_VALUE;
         this.spawnedInWindow = 0;
         this.spawnedThisTick = 0;
+        this.travelDampingGateTick = Long.MIN_VALUE;
+        this.travelDampingActiveThisTick = false;
         this.fastTravelCacheTick = Long.MIN_VALUE;
         this.tickFastTravelersGameTime = Long.MIN_VALUE;
         this.tickFastTravelers.clear();

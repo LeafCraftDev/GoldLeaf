@@ -410,6 +410,119 @@ final class PaperCompatIntakeTransformerTest {
         }
     }
 
+    @Test
+    void normalizesShadedPaperLibEnvironmentForNonFoliaAndFoliaPluginsWhileLeavingUnrelatedClassesUntouched(
+        @TempDir final Path tempDir
+    ) throws Exception {
+        // 1. Version normalization unit checks (MC 26.x+ rewritten for legacy PaperLib regex; 1.x untouched).
+        assertEquals(
+            "26.3-DEV-60550dc (MC: 1.26.3)",
+            GoldLeafReflectionIntake.normalizePaperLibVersion("26.3-DEV-60550dc (MC: 26.3)")
+        );
+        assertEquals(
+            "26.3.1-DEV (MC: 1.26.3)",
+            GoldLeafReflectionIntake.normalizePaperLibVersion("26.3.1-DEV (MC: 26.3.1)")
+        );
+        assertEquals(
+            "26.3-pre1 (MC: 1.26.3 Pre-Release 1)",
+            GoldLeafReflectionIntake.normalizePaperLibVersion("26.3-pre1 (MC: 26.3 Pre-Release 1)")
+        );
+        assertEquals(
+            "1.21.4-R0.1-SNAPSHOT (MC: 1.21.4)",
+            GoldLeafReflectionIntake.normalizePaperLibVersion("1.21.4-R0.1-SNAPSHOT (MC: 1.21.4)")
+        );
+        assertEquals(null, GoldLeafReflectionIntake.normalizePaperLibVersion(null));
+
+        // 2. Compile a shaded PaperLib Environment class matching EssentialsX/WorldGuard structure.
+        final byte[] envBytes = compileClass(
+            tempDir,
+            "shaded.paperlib.environments.Environment",
+            "package shaded.paperlib.environments;\n"
+                + "import java.util.regex.*;\n"
+                + "import org.bukkit.Bukkit;\n"
+                + "public class Environment {\n"
+                + "  private final int minecraftVersion;\n"
+                + "  private final int minecraftPatchVersion;\n"
+                + "  public Environment() {\n"
+                + "    this(Bukkit.getVersion());\n"
+                + "  }\n"
+                + "  public Environment(String raw) {\n"
+                + "    Matcher m = Pattern.compile(\"(?i)\\\\(MC: (\\\\d)\\\\.(\\\\d+)\\\\.?(\\\\d+?)?(?: (Pre-Release|Release Candidate) )?(\\\\d)?\\\\)\").matcher(raw);\n"
+                + "    int v = 0, p = 0;\n"
+                + "    if (m.find()) { v = Integer.parseInt(m.group(2)); if (m.group(3) != null) p = Integer.parseInt(m.group(3)); }\n"
+                + "    this.minecraftVersion = v;\n"
+                + "    this.minecraftPatchVersion = p;\n"
+                + "  }\n"
+                + "  public int getMinecraftVersion() { return minecraftVersion; }\n"
+                + "  public int getMinecraftPatchVersion() { return minecraftPatchVersion; }\n"
+                + "  public boolean isVersion(int major, int patch) {\n"
+                + "    return minecraftVersion > major || (minecraftVersion == major && minecraftPatchVersion >= patch);\n"
+                + "  }\n"
+                + "}\n"
+        );
+
+        // Verify raw MC 26.3 fails the legacy PaperLib regex while normalized MC 26.3 parses 26.3 (>= 15.2).
+        final ByteArrayClassLoader rawLoader = new ByteArrayClassLoader(getClass().getClassLoader());
+        final Class<?> rawEnvCls = rawLoader.define("shaded.paperlib.environments.Environment", envBytes);
+        final Object rawParsed = rawEnvCls.getDeclaredConstructor(String.class)
+            .newInstance("26.3-DEV-60550dc (MC: 26.3)");
+        assertEquals(0, rawEnvCls.getMethod("getMinecraftVersion").invoke(rawParsed));
+        assertFalse((Boolean) rawEnvCls.getMethod("isVersion", int.class, int.class).invoke(rawParsed, 15, 2));
+
+        final Object normParsed = rawEnvCls.getDeclaredConstructor(String.class)
+            .newInstance(GoldLeafReflectionIntake.normalizePaperLibVersion("26.3-DEV-60550dc (MC: 26.3)"));
+        assertEquals(26, rawEnvCls.getMethod("getMinecraftVersion").invoke(normParsed));
+        assertEquals(3, rawEnvCls.getMethod("getMinecraftPatchVersion").invoke(normParsed));
+        assertTrue((Boolean) rawEnvCls.getMethod("isVersion", int.class, int.class).invoke(normParsed, 15, 2));
+
+        // 3. Compile an unrelated class named Environment (no int minecraftVersion field).
+        final byte[] nonPaperLibEnvBytes = compileClass(
+            tempDir,
+            "unrelated.environments.Environment",
+            "package unrelated.environments;\n"
+                + "import org.bukkit.Bukkit;\n"
+                + "public class Environment {\n"
+                + "  public static String ver() { return Bukkit.getVersion(); }\n"
+                + "}\n"
+        );
+
+        final PaperCompatIntakeTransformer transformer =
+            new PaperCompatIntakeTransformer(new CompatIntakeCache(tempDir.resolve("cache_pl"), "26.3", "adr044-v4"));
+        final PaperCompatIntakeSpi.Provider prevProvider = PaperCompatIntakeSpi.get();
+        PaperCompatIntakeSpi.register(transformer);
+        try {
+            // Non-Folia plugin PaperLib Environment gets rewritten to GoldLeafReflectionIntake#paperLibBukkitVersion.
+            final byte[] nonFoliaOut = PaperCompatIntakeSpi.transformClassIfNeeded(
+                null, "shaded/paperlib/environments/Environment", envBytes, false
+            );
+            assertTrue(
+                containsAscii(nonFoliaOut, "paperLibBukkitVersion"),
+                "Non-Folia shaded PaperLib Environment must route Bukkit#getVersion through paperLibBukkitVersion"
+            );
+
+            // folia-supported: true plugin PaperLib Environment also gets rewritten cleanly.
+            final byte[] foliaOut = PaperCompatIntakeSpi.transformClassIfNeeded(
+                null, "shaded/paperlib/environments/Environment", envBytes, true
+            );
+            assertTrue(
+                containsAscii(foliaOut, "paperLibBukkitVersion"),
+                "Folia-supported shaded PaperLib Environment must route Bukkit#getVersion through paperLibBukkitVersion"
+            );
+
+            // Unrelated Environment without minecraftVersion field stays untouched for Folia-supported plugins.
+            final byte[] untouched = PaperCompatIntakeSpi.transformClassIfNeeded(
+                null, "unrelated/environments/Environment", nonPaperLibEnvBytes, true
+            );
+            assertSame(nonPaperLibEnvBytes, untouched);
+        } finally {
+            PaperCompatIntakeSpi.register(prevProvider);
+        }
+    }
+
+    private static boolean containsAscii(final byte[] bytes, final String needle) {
+        return new String(bytes, StandardCharsets.ISO_8859_1).contains(needle);
+    }
+
     private static byte[] compileClass(final Path tempDir, final String fqcn, final String source) throws IOException {
         final Path srcDir = tempDir.resolve("src_" + fqcn.replace('.', '_'));
         final Path outDir = tempDir.resolve("out_" + fqcn.replace('.', '_'));

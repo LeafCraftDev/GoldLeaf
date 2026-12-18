@@ -153,15 +153,17 @@ public final class K4PathMlpTest {
     void acquirePoiNegativeCacheEnforcesTtlSectionIsolationAndProximityBypass() {
         final AcquirePoiReachabilityCache cache = new AcquirePoiReachabilityCache();
         final net.minecraft.core.BlockPos mobA = new net.minecraft.core.BlockPos(4, 100, 4);
-        final net.minecraft.core.BlockPos mobB = new net.minecraft.core.BlockPos(12, 100, 12); // same section (0, 6, 0)
+        final net.minecraft.core.BlockPos mobB = new net.minecraft.core.BlockPos(6, 100, 6); // same 4x4x4 cell (1, 25, 1)
+        final net.minecraft.core.BlockPos mobOtherCellSameSection = new net.minecraft.core.BlockPos(12, 100, 12); // different 4x4x4 cell
         final net.minecraft.core.BlockPos mobOtherSection = new net.minecraft.core.BlockPos(20, 100, 4); // section (1, 6, 0)
         final net.minecraft.core.BlockPos farPoi = new net.minecraft.core.BlockPos(30, 100, 30);
         final net.minecraft.core.BlockPos nearPoi = new net.minecraft.core.BlockPos(8, 100, 4); // distSq = 16 <= 36
 
-        // Distant POI cached for same section, isolated from other sections, expires after jittered TTL (+/-25%)
+        // Distant POI cached for same 4x4x4 cell, isolated from other cells/sections, expires after jittered TTL (+/-25%)
         cache.recordUnreachableWithTtl(mobA, farPoi, 1000L, 80);
         assertTrue(cache.isNegativelyCachedUnchecked(mobA, farPoi, 1000L));
         assertTrue(cache.isNegativelyCachedUnchecked(mobB, farPoi, 1059L));
+        assertEquals(false, cache.isNegativelyCachedUnchecked(mobOtherCellSameSection, farPoi, 1010L));
         assertEquals(false, cache.isNegativelyCachedUnchecked(mobB, farPoi, 1101L));
         assertEquals(false, cache.isNegativelyCachedUnchecked(mobOtherSection, farPoi, 1010L));
 

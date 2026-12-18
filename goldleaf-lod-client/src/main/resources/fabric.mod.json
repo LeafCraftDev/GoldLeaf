@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "goldleaf-lod",
+  "version": "0.1.0+mc26.3",
+  "name": "GoldLeaf LOD Companion",
+  "description": "Zero-copy .lca LOD supply bridge (goldleaf:lod_v1) feeding unmodified Voxy and Distant Horizons clients from GoldLeaf servers.",
+  "authors": ["LeafCraftDev"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.leafcraft.goldleaf.lodclient.GoldLeafLodClientMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "minecraft": ">=26.3",
+    "fabric-api": "*"
+  },
+  "suggests": {
+    "voxy": "*",
+    "distanthorizons": "*"
+  }
+}

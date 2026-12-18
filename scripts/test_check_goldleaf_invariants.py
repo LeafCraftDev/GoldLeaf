@@ -66,6 +66,15 @@ def _make_synthetic_repo(root: Path) -> None:
         "| REQ-GL-ARCH-001 | Core | `goldleaf-ADR-001` | `GoldLeafConfig`, `SampleSpi` | `SampleInvariantTest` | `ACTIVE` |\n",
         encoding="utf-8",
     )
+    (root / "docs" / "DEFINITIONS.md").write_text(
+        "# Definitions\n\n"
+        "#### Core Invariant\n\n"
+        "- **Kind:** `concept` | **Domain:** `architecture`\n"
+        "- **Governed by:** `goldleaf-ADR-001`, `REQ-GL-ARCH-001`\n"
+        "- **Verified symbols:** `folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java#GoldLeafConfig`\n"
+        "- **Definition:** Synthetic repo core invariant entry.\n",
+        encoding="utf-8",
+    )
     (root / "folia-server" / "src" / "main" / "java" / "dev" / "leafcraft" / "goldleaf" / "config" / "GoldLeafConfig.java").write_text(
         "package dev.leafcraft.goldleaf.config;\n"
         "public final class GoldLeafConfig {\n"

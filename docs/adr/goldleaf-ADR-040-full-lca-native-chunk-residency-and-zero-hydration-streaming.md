@@ -87,3 +87,14 @@ forbid:
       from: "GoldLeaf/folia-server/src/main/java/ca/spottedleaf/moonrise/spi/**"
       to: ["dev.leafcraft.goldleaf.*"]
 ```
+
+
+---
+
+## References
+
+- Related ADRs: [`goldleaf-ADR-005`](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md), [`goldleaf-ADR-028`](goldleaf-ADR-028-native-c11-simd-accelerator-boundary-via-jdk25-ffm.md), [`goldleaf-ADR-030`](goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md), [`goldleaf-ADR-038`](goldleaf-ADR-038-tiered-ghost-residency-and-cpu-entity-collapse.md), [`goldleaf-ADR-045`](goldleaf-ADR-045-unified-zero-copy-chunk-residency-and-single-pass-native-wire-pipeline.md)
+- External Literature & Platform Specifications:
+  - S. Chambi, D. Lemire, O. Kaser, & R. Godin, *"Better bitmap performance with Roaring bitmaps,"* *Software: Practice and Experience*, 46(5):709–719, 2016, [DOI: 10.1002/spe.2325](https://doi.org/10.1002/spe.2325) / [arXiv:1402.6407](https://arxiv.org/abs/1402.6407).
+  - OpenJDK [JEP 454: Foreign Function & Memory API](https://openjdk.org/jeps/454).
+  - [`PaperMC/Folia`](https://github.com/PaperMC/Folia) & [`Tuinity/Moonrise`](https://github.com/Tuinity/Moonrise) (`RegionizedPlayerChunkLoader`).

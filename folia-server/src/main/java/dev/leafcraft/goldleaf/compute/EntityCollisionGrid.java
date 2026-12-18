@@ -35,6 +35,9 @@ public final class EntityCollisionGrid {
     private static final int NO_ENTRY = -1;
     private static final int CELLS_PER_CHUNK = 256;
     private static final int MAX_POOLED_CHUNKS = 128;
+    private static final byte FLAG_BOAT = 1;
+    private static final byte FLAG_MINECART = 2;
+    private static final byte FLAG_FURNACE_CART = 4;
 
     private final Long2ObjectOpenHashMap<int[]> chunkCellHeads = new Long2ObjectOpenHashMap<>(32);
     private final ArrayList<int[]> headPool = new ArrayList<>(32);
@@ -42,12 +45,41 @@ public final class EntityCollisionGrid {
 
     private Entity[] slotEntities = new Entity[INITIAL_CAPACITY];
     private int[] slotNext = new int[INITIAL_CAPACITY];
+    private byte[] slotFlags = new byte[INITIAL_CAPACITY];
     private int slotCount;
     private double maxHalfWidthX;
     private double maxHalfWidthZ;
     private long activeTickId = Long.MIN_VALUE;
+    private @org.jspecify.annotations.Nullable EntityCollisionGrid nonItemCompanion;
+    private @org.jspecify.annotations.Nullable EntityCollisionGrid allItemsCompanion;
 
     public EntityCollisionGrid() {
+    }
+
+    /**
+     * Returns a lazily allocated companion grid bound to the same region lifecycle and cleared
+     * automatically alongside this grid in {@link #clear()} ({@code S-002}, {@code F-001}).
+     */
+    public EntityCollisionGrid nonItemCompanion() {
+        EntityCollisionGrid companion = this.nonItemCompanion;
+        if (companion == null) {
+            companion = new EntityCollisionGrid();
+            this.nonItemCompanion = companion;
+        }
+        return companion;
+    }
+
+    /**
+     * Returns a lazily allocated companion grid for unfiltered {@code ItemEntity} queries
+     * (hoppers, villager sensors, merges) isolated from the pickable-only grid ({@code S-001}, {@code S-002}).
+     */
+    public EntityCollisionGrid allItemsCompanion() {
+        EntityCollisionGrid companion = this.allItemsCompanion;
+        if (companion == null) {
+            companion = new EntityCollisionGrid();
+            this.allItemsCompanion = companion;
+        }
+        return companion;
     }
 
     /** Packs a chunk coordinate {@code (chunkX, chunkZ)} matching {@code CoordinateUtils.getChunkKey}. */
@@ -97,28 +129,77 @@ public final class EntityCollisionGrid {
 
     /** Marks {@code chunkKey} as indexed for the current tick; returns {@code true} if newly marked. */
     public boolean beginChunkIndex(final long chunkKey) {
+        return this.beginChunkIndexAndGetHeads(chunkKey) != null;
+    }
+
+    /**
+     * Marks {@code chunkKey} as indexed and returns its newly acquired {@code int[256]} head array,
+     * or {@code null} if {@code chunkKey} was already indexed for the current tick.
+     */
+    public int @org.jspecify.annotations.Nullable [] beginChunkIndexAndGetHeads(final long chunkKey) {
         if (this.chunkCellHeads.containsKey(chunkKey)) {
-            return false;
+            return null;
         }
         final int[] heads = this.acquireChunkHeads();
         this.chunkCellHeads.put(chunkKey, heads);
         this.activeHeads.add(heads);
-        return true;
+        return heads;
     }
 
     /** Inserts a batch of entities from one section into {@code 1x1}-block per-chunk cells. */
     public void indexSectionBatch(final Entity[] raw, final int count) {
+        this.indexSectionBatchForChunk(Long.MIN_VALUE, null, raw, count, false);
+    }
+
+    /**
+     * Inserts a batch of entities owned by {@code ownerChunkKey} directly into {@code ownerHeads}
+     * without per-entity {@code chunkCellHeads} hash lookups ({@code S-001}).
+     */
+    public void indexSectionBatchForChunk(
+        final long ownerChunkKey,
+        final int[] ownerHeads,
+        final Entity[] raw,
+        final int count
+    ) {
+        this.indexSectionBatchForChunk(ownerChunkKey, ownerHeads, raw, count, false);
+    }
+
+    /**
+     * Inserts only pickable {@link net.minecraft.world.entity.item.ItemEntity} instances
+     * ({@code pickupDelay <= 0}) owned by {@code ownerChunkKey} into {@code ownerHeads}
+     * so unpickable dupe-pile items never pollute player pickup sweeps ({@code S-001}).
+     */
+    public void indexPickableItemBatchForChunk(
+        final long ownerChunkKey,
+        final int[] ownerHeads,
+        final Entity[] raw,
+        final int count
+    ) {
+        this.indexSectionBatchForChunk(ownerChunkKey, ownerHeads, raw, count, true);
+    }
+
+    private void indexSectionBatchForChunk(
+        final long ownerChunkKey,
+        final int @org.jspecify.annotations.Nullable [] ownerHeads,
+        final Entity[] raw,
+        final int count,
+        final boolean pickableItemsOnly
+    ) {
         if (count <= 0) {
             return;
         }
         this.ensureCapacity(this.slotCount + count);
         double maxHx = this.maxHalfWidthX;
         double maxHz = this.maxHalfWidthZ;
-        long cachedChunkKey = Long.MIN_VALUE;
-        int[] cachedHeads = null;
+        long cachedChunkKey = ownerHeads != null ? ownerChunkKey : Long.MIN_VALUE;
+        int[] cachedHeads = ownerHeads;
         for (int i = 0; i < count; i++) {
             final Entity e = raw[i];
             if (e == null || e.isRemoved()) {
+                continue;
+            }
+            if (pickableItemsOnly
+                && (!(e instanceof net.minecraft.world.entity.item.ItemEntity item) || item.pickupDelay > 0)) {
                 continue;
             }
             final AABB bb = e.getBoundingBox();
@@ -136,6 +217,7 @@ public final class EntityCollisionGrid {
             final int cellIdx = ((bz & 15) << 4) | (bx & 15);
             final int slot = this.slotCount++;
             this.slotEntities[slot] = e;
+            this.slotFlags[slot] = classifyEntityFlags(e);
             this.slotNext[slot] = cachedHeads[cellIdx];
             cachedHeads[cellIdx] = slot;
         }
@@ -173,8 +255,19 @@ public final class EntityCollisionGrid {
         final int cellIdx = ((bz & 15) << 4) | (bx & 15);
         final int slot = this.slotCount++;
         this.slotEntities[slot] = entity;
+        this.slotFlags[slot] = classifyEntityFlags(entity);
         this.slotNext[slot] = heads[cellIdx];
         heads[cellIdx] = slot;
+    }
+
+    private static byte classifyEntityFlags(final Entity entity) {
+        if (entity instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat) {
+            return FLAG_BOAT;
+        }
+        if (entity instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart cart) {
+            return cart.isFurnace() ? (byte) (FLAG_MINECART | FLAG_FURNACE_CART) : FLAG_MINECART;
+        }
+        return 0;
     }
 
     /**
@@ -255,6 +348,387 @@ public final class EntityCollisionGrid {
         this.scanChunkHeads(heads, lxMin, lxMax, lzMin, lzMax, except, queryBox, into, predicate);
     }
 
+    /**
+     * Short-circuit existence probe returning {@code true} on the very first entity in
+     * {@code (targetChunkX, targetChunkZ)} intersecting {@code queryBox} and matching
+     * {@code predicate} (zero list allocation, {@code S-001}).
+     */
+    public boolean hasAnyInChunk(
+        final int targetChunkX,
+        final int targetChunkZ,
+        final Entity except,
+        final AABB queryBox,
+        final Predicate<? super Entity> predicate
+    ) {
+        if (this.slotCount == 0) {
+            return false;
+        }
+        final int[] heads = this.chunkCellHeads.get(packChunkKey(targetChunkX, targetChunkZ));
+        if (heads == null) {
+            return false;
+        }
+        final double padX = this.maxHalfWidthX + 0.5D;
+        final double padZ = this.maxHalfWidthZ + 0.5D;
+        final int cBaseX = targetChunkX << 4;
+        final int cBaseZ = targetChunkZ << 4;
+        final int lxMin = Math.max(0, Mth.floor(queryBox.minX - padX) - cBaseX);
+        final int lxMax = Math.min(15, Mth.floor(queryBox.maxX + padX) - cBaseX);
+        if (lxMin > lxMax) {
+            return false;
+        }
+        final int lzMin = Math.max(0, Mth.floor(queryBox.minZ - padZ) - cBaseZ);
+        final int lzMax = Math.min(15, Mth.floor(queryBox.maxZ + padZ) - cBaseZ);
+        if (lzMin > lzMax) {
+            return false;
+        }
+        final Entity[] entities = this.slotEntities;
+        final int[] next = this.slotNext;
+        for (int lz = lzMin; lz <= lzMax; lz++) {
+            final int rowBase = lz << 4;
+            for (int lx = lxMin; lx <= lxMax; lx++) {
+                int slot = heads[rowBase | lx];
+                while (slot != NO_ENTRY) {
+                    final Entity candidate = entities[slot];
+                    slot = next[slot];
+                    if (candidate == null || candidate == except || candidate.isRemoved()) {
+                        continue;
+                    }
+                    if (!candidate.getBoundingBox().intersects(queryBox)) {
+                        continue;
+                    }
+                    if (predicate == null || predicate.test(candidate)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Zero-lambda, center-cell-first hard-collision existence probe inlining
+     * {@code CollisionUtil#getEntityHardCollisions} semantics ({@code S-001}).
+     */
+    public boolean hasAnyHardCollisionInChunk(
+        final int targetChunkX,
+        final int targetChunkZ,
+        final Entity except,
+        final AABB queryBox,
+        final Predicate<? super Entity> predicate
+    ) {
+        if (this.slotCount == 0) {
+            return false;
+        }
+        final int[] heads = this.chunkCellHeads.get(packChunkKey(targetChunkX, targetChunkZ));
+        if (heads == null) {
+            return false;
+        }
+        final double padX = this.maxHalfWidthX + 0.5D;
+        final double padZ = this.maxHalfWidthZ + 0.5D;
+        final int cBaseX = targetChunkX << 4;
+        final int cBaseZ = targetChunkZ << 4;
+        final int lxMin = Math.max(0, Mth.floor(queryBox.minX - padX) - cBaseX);
+        final int lxMax = Math.min(15, Mth.floor(queryBox.maxX + padX) - cBaseX);
+        if (lxMin > lxMax) {
+            return false;
+        }
+        final int lzMin = Math.max(0, Mth.floor(queryBox.minZ - padZ) - cBaseZ);
+        final int lzMax = Math.min(15, Mth.floor(queryBox.maxZ + padZ) - cBaseZ);
+        if (lzMin > lzMax) {
+            return false;
+        }
+        final Entity[] entities = this.slotEntities;
+        final int[] next = this.slotNext;
+        final int centerLx = Mth.clamp(Mth.floor((queryBox.minX + queryBox.maxX) * 0.5D) - cBaseX, lxMin, lxMax);
+        final int centerLz = Mth.clamp(Mth.floor((queryBox.minZ + queryBox.maxZ) * 0.5D) - cBaseZ, lzMin, lzMax);
+        if (probeHardCollisionCell(entities, next, heads[(centerLz << 4) | centerLx], except, queryBox, predicate)) {
+            return true;
+        }
+        for (int lz = lzMin; lz <= lzMax; lz++) {
+            final int rowBase = lz << 4;
+            for (int lx = lxMin; lx <= lxMax; lx++) {
+                if (lx == centerLx && lz == centerLz) {
+                    continue;
+                }
+                if (probeHardCollisionCell(entities, next, heads[rowBase | lx], except, queryBox, predicate)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean probeHardCollisionCell(
+        final Entity[] entities,
+        final int[] next,
+        int slot,
+        final Entity except,
+        final AABB queryBox,
+        final Predicate<? super Entity> predicate
+    ) {
+        while (slot != NO_ENTRY) {
+            final Entity candidate = entities[slot];
+            slot = next[slot];
+            if (candidate == null || candidate == except || candidate.isRemoved() || candidate.isSpectator()) {
+                continue;
+            }
+            if (!candidate.getBoundingBox().intersects(queryBox)) {
+                continue;
+            }
+            if (predicate != null && !predicate.test(candidate)) {
+                continue;
+            }
+            if (except == null ? candidate.canBeCollidedWith(null) : except.canCollideWith(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Zero-lambda fast-path pushable entity query used when scoreboard player teams are empty
+     * (matching {@code EntitySelector.pushableBy} fast-path, {@code S-001}).
+     *
+     * <p>Inlines {@code AbstractBoat}/{@code AbstractMinecart} pushability without per-candidate
+     * virtual/lambda dispatch, optionally filters to {@code AbstractMinecart} instances only,
+     * and optionally caps unridden non-furnace vehicles ({@code maxUnriddenVehicles > 0}, or
+     * {@code < 0} to skip all unridden non-furnace vehicles while still collecting living/ridden
+     * entities). Returns the number of unridden non-furnace vehicles added from this chunk.</p>
+     */
+    public int queryChunkPushableFast(
+        final int targetChunkX,
+        final int targetChunkZ,
+        final Entity except,
+        final AABB queryBox,
+        final List<Entity> into,
+        final boolean playerCollisionsEnabled,
+        final boolean minecartsOnly,
+        final int maxUnriddenVehicles,
+        final boolean hasLivingInChunk
+    ) {
+        if (this.slotCount == 0 || except == null) {
+            return 0;
+        }
+        final boolean exceptIsVehicle = except instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat
+            || except instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
+        if (!exceptIsVehicle && !except.isPushable()) {
+            return 0;
+        }
+        if (maxUnriddenVehicles < 0 && (minecartsOnly || !hasLivingInChunk)) {
+            return 0;
+        }
+        final int[] heads = this.chunkCellHeads.get(packChunkKey(targetChunkX, targetChunkZ));
+        if (heads == null) {
+            return 0;
+        }
+        final double padX = this.maxHalfWidthX + 0.5D;
+        final double padZ = this.maxHalfWidthZ + 0.5D;
+        final int cBaseX = targetChunkX << 4;
+        final int cBaseZ = targetChunkZ << 4;
+        final int lxMin = Math.max(0, Mth.floor(queryBox.minX - padX) - cBaseX);
+        final int lxMax = Math.min(15, Mth.floor(queryBox.maxX + padX) - cBaseX);
+        if (lxMin > lxMax) {
+            return 0;
+        }
+        final int lzMin = Math.max(0, Mth.floor(queryBox.minZ - padZ) - cBaseZ);
+        final int lzMax = Math.min(15, Mth.floor(queryBox.maxZ + padZ) - cBaseZ);
+        if (lzMin > lzMax) {
+            return 0;
+        }
+        final Entity[] entities = this.slotEntities;
+        final int[] next = this.slotNext;
+        final byte[] flags = this.slotFlags;
+        final double qMinX = queryBox.minX;
+        final double qMinY = queryBox.minY;
+        final double qMinZ = queryBox.minZ;
+        final double qMaxX = queryBox.maxX;
+        final double qMaxY = queryBox.maxY;
+        final double qMaxZ = queryBox.maxZ;
+        final boolean capUnridden = maxUnriddenVehicles != 0;
+        final int unriddenLimit = Math.max(0, maxUnriddenVehicles);
+        final boolean canEarlyExit = capUnridden && (minecartsOnly || !hasLivingInChunk);
+        int unriddenAdded = 0;
+
+        for (int lz = lzMin; lz <= lzMax; lz++) {
+            final int rowBase = lz << 4;
+            for (int lx = lxMin; lx <= lxMax; lx++) {
+                int slot = heads[rowBase | lx];
+                while (slot != NO_ENTRY) {
+                    final int curSlot = slot;
+                    final Entity candidate = entities[curSlot];
+                    slot = next[curSlot];
+                    if (candidate == null || candidate == except || candidate.isRemoved()) {
+                        continue;
+                    }
+                    final byte f = flags[curSlot];
+                    if (minecartsOnly) {
+                        if ((f & FLAG_MINECART) == 0) {
+                            continue;
+                        }
+                        final boolean isUnriddenNonFurnace = (f & FLAG_FURNACE_CART) == 0 && !candidate.isVehicle();
+                        if (capUnridden && isUnriddenNonFurnace && unriddenAdded >= unriddenLimit) {
+                            continue;
+                        }
+                        final AABB cb = candidate.getBoundingBox();
+                        if (qMinX >= cb.maxX || qMaxX <= cb.minX || qMinZ >= cb.maxZ || qMaxZ <= cb.minZ || qMinY >= cb.maxY || qMaxY <= cb.minY) {
+                            continue;
+                        }
+                        if (!exceptIsVehicle && !except.canCollideWithBukkit(candidate)) {
+                            continue;
+                        }
+                        into.add(candidate);
+                        if (isUnriddenNonFurnace) {
+                            unriddenAdded++;
+                            if (canEarlyExit && unriddenAdded >= unriddenLimit) {
+                                return unriddenAdded;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if ((f & (FLAG_BOAT | FLAG_MINECART)) != 0) {
+                        final boolean isUnriddenNonFurnace = (f & FLAG_FURNACE_CART) == 0 && !candidate.isVehicle();
+                        if (capUnridden && isUnriddenNonFurnace && unriddenAdded >= unriddenLimit) {
+                            continue;
+                        }
+                        final AABB cb = candidate.getBoundingBox();
+                        if (qMinX >= cb.maxX || qMaxX <= cb.minX || qMinZ >= cb.maxZ || qMaxZ <= cb.minZ || qMinY >= cb.maxY || qMaxY <= cb.minY) {
+                            continue;
+                        }
+                        if (!exceptIsVehicle && !except.canCollideWithBukkit(candidate)) {
+                            continue;
+                        }
+                        into.add(candidate);
+                        if (isUnriddenNonFurnace) {
+                            unriddenAdded++;
+                            if (canEarlyExit && unriddenAdded >= unriddenLimit) {
+                                return unriddenAdded;
+                            }
+                        }
+                        continue;
+                    }
+
+                    final AABB cb = candidate.getBoundingBox();
+                    if (qMinX >= cb.maxX || qMaxX <= cb.minX || qMinZ >= cb.maxZ || qMaxZ <= cb.minZ || qMinY >= cb.maxY || qMaxY <= cb.minY) {
+                        continue;
+                    }
+                    if (candidate.isSpectator()
+                        || !candidate.isPushable()
+                        || !candidate.canCollideWithBukkit(except)) {
+                        continue;
+                    }
+                    if (!exceptIsVehicle && !except.canCollideWithBukkit(candidate)) {
+                        continue;
+                    }
+                    if (!playerCollisionsEnabled && candidate instanceof net.minecraft.world.entity.player.Player) {
+                        continue;
+                    }
+                    into.add(candidate);
+                }
+            }
+        }
+        return unriddenAdded;
+    }
+
+    /**
+     * Zero-allocation single-pass collector appending colliding entity {@link AABB}s in
+     * {@code (targetChunkX, targetChunkZ)} directly into {@code into} without intermediate
+     * {@code ArrayList<Entity>} staging ({@code S-001}).
+     */
+    public boolean collectHardCollisionAABBsInChunk(
+        final int targetChunkX,
+        final int targetChunkZ,
+        final Entity except,
+        final AABB queryBox,
+        final List<AABB> into,
+        final Predicate<? super Entity> predicate
+    ) {
+        if (this.slotCount == 0) {
+            return false;
+        }
+        final int[] heads = this.chunkCellHeads.get(packChunkKey(targetChunkX, targetChunkZ));
+        if (heads == null) {
+            return false;
+        }
+        final double padX = this.maxHalfWidthX + 0.5D;
+        final double padZ = this.maxHalfWidthZ + 0.5D;
+        final int cBaseX = targetChunkX << 4;
+        final int cBaseZ = targetChunkZ << 4;
+        final int lxMin = Math.max(0, Mth.floor(queryBox.minX - padX) - cBaseX);
+        final int lxMax = Math.min(15, Mth.floor(queryBox.maxX + padX) - cBaseX);
+        if (lxMin > lxMax) {
+            return false;
+        }
+        final int lzMin = Math.max(0, Mth.floor(queryBox.minZ - padZ) - cBaseZ);
+        final int lzMax = Math.min(15, Mth.floor(queryBox.maxZ + padZ) - cBaseZ);
+        if (lzMin > lzMax) {
+            return false;
+        }
+        final Entity[] entities = this.slotEntities;
+        final int[] next = this.slotNext;
+        final byte[] flags = this.slotFlags;
+        final double qMinX = queryBox.minX;
+        final double qMinY = queryBox.minY;
+        final double qMinZ = queryBox.minZ;
+        final double qMaxX = queryBox.maxX;
+        final double qMaxY = queryBox.maxY;
+        final double qMaxZ = queryBox.maxZ;
+        final boolean exceptIsBoat = except instanceof net.minecraft.world.entity.vehicle.boat.AbstractBoat;
+        final boolean exceptIsCart = !exceptIsBoat && except instanceof net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
+        final boolean exceptIsVehicle = exceptIsBoat || exceptIsCart;
+        final boolean noCartListeners = !exceptIsCart
+            || org.bukkit.event.vehicle.VehicleEntityCollisionEvent.getHandlerList().getRegisteredListeners().length == 0;
+        final boolean exceptUnlinked = except != null && !except.isPassenger() && !except.isVehicle();
+        boolean ret = false;
+        for (int lz = lzMin; lz <= lzMax; lz++) {
+            final int rowBase = lz << 4;
+            for (int lx = lxMin; lx <= lxMax; lx++) {
+                int slot = heads[rowBase | lx];
+                while (slot != NO_ENTRY) {
+                    final int curSlot = slot;
+                    final Entity candidate = entities[curSlot];
+                    slot = next[curSlot];
+                    if (candidate == null || candidate == except || candidate.isRemoved()) {
+                        continue;
+                    }
+                    final AABB candBox = candidate.getBoundingBox();
+                    if (qMinX >= candBox.maxX || qMaxX <= candBox.minX || qMinZ >= candBox.maxZ || qMaxZ <= candBox.minZ || qMinY >= candBox.maxY || qMaxY <= candBox.minY) {
+                        continue;
+                    }
+                    final byte f = flags[curSlot];
+                    if ((f & (FLAG_BOAT | FLAG_MINECART)) != 0) {
+                        if (predicate != null && !predicate.test(candidate)) {
+                            continue;
+                        }
+                        if (exceptIsVehicle) {
+                            if (noCartListeners && (exceptUnlinked || (!candidate.isPassenger() && !candidate.isVehicle()))) {
+                                into.add(candBox);
+                                ret = true;
+                                continue;
+                            }
+                        } else if ((f & FLAG_BOAT) != 0 && except == null) {
+                            into.add(candBox);
+                            ret = true;
+                            continue;
+                        }
+                    } else {
+                        if (candidate.isSpectator()) {
+                            continue;
+                        }
+                        if (predicate != null && !predicate.test(candidate)) {
+                            continue;
+                        }
+                    }
+                    if (except == null ? candidate.canBeCollidedWith(null) : except.canCollideWith(candidate)) {
+                        into.add(candBox);
+                        ret = true;
+                    }
+                }
+            }
+        }
+        return ret;
+    }
+
     private void scanChunkHeads(
         final int[] heads,
         final int lxMin,
@@ -316,6 +790,12 @@ public final class EntityCollisionGrid {
             this.chunkCellHeads.clear();
         }
         this.activeTickId = Long.MIN_VALUE;
+        if (this.nonItemCompanion != null) {
+            this.nonItemCompanion.clear();
+        }
+        if (this.allItemsCompanion != null) {
+            this.allItemsCompanion.clear();
+        }
     }
 
     private void ensureCapacity(final int needed) {
@@ -328,5 +808,6 @@ public final class EntityCollisionGrid {
         }
         this.slotEntities = Arrays.copyOf(this.slotEntities, newCap);
         this.slotNext = Arrays.copyOf(this.slotNext, newCap);
+        this.slotFlags = Arrays.copyOf(this.slotFlags, newCap);
     }
 }

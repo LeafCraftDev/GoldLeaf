@@ -38,7 +38,7 @@ All Layer 1 patches layer after `0010-Region-profiler.patch` and shall not edit 
    - Adds a nullable `@Nullable ChunkActivityCounters activityCounters` sidecar field on `LevelChunk`, allocated lazily only when `telemetryActive` is true and a chunk records activity (cleared on chunk unload).
    - Tracks primitive `int` counters per tick window: `redstoneUpdates`, `hopperTransfers`, `pistonMoves`, `blockGrowths`, and `entityTicks`, incremented inline on the owning region thread with zero boxing and zero Bukkit event allocation.
    - Consumers drain and reset counters via `ChunkTickTelemetry#drainChunkActivity(LevelChunk)` on the owning region thread or via immutable tick-end snapshots published off-thread.
-3. **Pre-Tick, Pre-Event `ChunkExecutionMask` Bitmask Gate (`LevelChunk#executionMask`):**
+3. **Pre-Tick, Pre-Event `ChunkExecutionMask` Bitmask Gate (`LevelChunk#paper$executionMask`):**
    - Adds a single primitive `int executionMask` field on `LevelChunk` (default `0`, vanilla behavior) with explicit bit flags:
      - `SUPPRESS_REDSTONE` (`1 << 0`)
      - `SUPPRESS_HOPPERS` (`1 << 1`)

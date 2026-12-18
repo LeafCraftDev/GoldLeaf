@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:59:49 -0600
+Subject: [PATCH] GoldLeaf: daemon bStats Metrics thread and shutdown hook
+
+
+diff --git a/src/main/java/com/destroystokyo/paper/Metrics.java b/src/main/java/com/destroystokyo/paper/Metrics.java
+index 08745a35b1ce8cc56d970472088de3cd17b9e43a..93f4ffcf9f922fdd529ef66c6f9d5c9692e493e3 100644
+--- a/src/main/java/com/destroystokyo/paper/Metrics.java
++++ b/src/main/java/com/destroystokyo/paper/Metrics.java
+@@ -21,6 +21,7 @@ import java.util.concurrent.Callable;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.ScheduledExecutorService;
+ import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicReference;
+ import java.util.logging.Level;
+ import java.util.logging.Logger;
+ import java.util.regex.Matcher;
+@@ -36,7 +37,11 @@ public class Metrics {
+ 
+     // Executor service for requests
+     // We use an executor service because the Bukkit scheduler is affected by server lags
+-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
++    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1, runnable -> { // GoldLeaf - S-002 named daemon bStats thread
++        Thread thread = new Thread(runnable, "bStats-Metrics");
++        thread.setDaemon(true);
++        return thread;
++    });
+ 
+     // The version of this bStats class
+     public static final int B_STATS_VERSION = 1;
+@@ -89,6 +94,12 @@ public class Metrics {
+         charts.add(chart);
+     }
+ 
++    // GoldLeaf start - S-002 deterministic metrics executor teardown on shutdown
++    public void shutdown() {
++        this.scheduler.shutdownNow();
++    }
++    // GoldLeaf end - S-002 deterministic metrics executor teardown on shutdown
++
+     /**
+      * Starts the Scheduler which submits our data every 30 minutes.
+      */
+@@ -561,6 +572,17 @@ public class Metrics {
+     }
+ 
+     public static class PaperMetrics {
++        // GoldLeaf start - S-002 track active metrics instance for deterministic shutdown
++        private static final AtomicReference<Metrics> ACTIVE_METRICS = new AtomicReference<>();
++
++        public static void stopMetrics() {
++            Metrics active = ACTIVE_METRICS.getAndSet(null);
++            if (active != null) {
++                active.shutdown();
++            }
++        }
++        // GoldLeaf end - S-002 track active metrics instance for deterministic shutdown
++
+         public static void startMetrics() {
+             // Get the config file
+             File configFile = new File(new File((File) MinecraftServer.getServer().options.valueOf("plugins"), "bStats"), "config.yml");
+@@ -594,6 +616,10 @@ public class Metrics {
+             // Only start Metrics, if it's enabled in the config
+             if (config.getBoolean("enabled", true)) {
+                 Metrics metrics = new Metrics("Folia", serverUUID, logFailedRequests, Bukkit.getLogger()); // Folia - we have our own bstats page
++                Metrics previous = ACTIVE_METRICS.getAndSet(metrics); // GoldLeaf - S-002
++                if (previous != null) {
++                    previous.shutdown();
++                }
+ 
+                 metrics.addCustomChart(new Metrics.SimplePie("minecraft_version", () -> {
+                     String minecraftVersion = Bukkit.getVersion();

@@ -1246,6 +1246,14 @@ public final class GoldLeafOpenClBridge {
     public static final int STAGE_VRAM_LIGHT_U8 = 7;
     public static final int STAGE_PACK_SECTIONS_U8 = 8;
     public static final int STAGE_BIOMES_HALO_U8 = 9;
+    /**
+     * Soft tail-budget sentinel returned by {@code nativeExecuteVramPipeline} when a wave's
+     * compacted stream exceeds the caller's partial {@code ActiveSlab} remaining tail but stays
+     * within {@code worstCaseBytes}; {@code outStreamBytes1[0]} receives the exact required byte
+     * count so the caller can retry once with a larger slab without tripping the GPU circuit
+     * breaker ({@code goldleaf-ADR-053}, {@code S-004}).
+     */
+    public static final int ERR_COMPACT_STREAM_TOO_SMALL = -1001;
 
     public static String stageOpcodeName(final int opcode) {
         return switch (opcode) {

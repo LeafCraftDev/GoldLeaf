@@ -26,12 +26,20 @@
   <text class="lbl" x="62" y="86.0" text-anchor="end">31ms</text>
   <line class="axis" x1="70" y1="322" x2="710" y2="322"/>
   <line class="axis" x1="70" y1="82" x2="70" y2="322"/>
-  <text class="lbl" x="390.0" y="340" text-anchor="middle">250 bots</text>
-  <text class="note" x="390.0" y="354" text-anchor="middle">(250 live)</text>
-  <circle cx="390.0" cy="183.8" r="4.5" fill="#f59e0b"/>
-  <text class="val" x="390.0" y="174.8" text-anchor="middle">18.0ms</text>
-  <circle cx="390.0" cy="260.6" r="4.5" fill="#10b981"/>
-  <text class="val" x="390.0" y="276.6" text-anchor="middle">8.0ms</text>
-  <circle cx="520" cy="368" r="5" fill="#10b981"/><text class="lbl" x="532" y="372">RTT p50 (ms)</text>
-  <circle cx="630" cy="368" r="5" fill="#f59e0b"/><text class="lbl" x="642" y="372">RTT p95 (ms)</text>
+  <text class="lbl" x="230.0" y="340" text-anchor="middle">128 bots</text>
+  <text class="note" x="230.0" y="354" text-anchor="middle">(128 live)</text>
+  <text class="lbl" x="550.0" y="340" text-anchor="middle">256 bots</text>
+  <text class="note" x="550.0" y="354" text-anchor="middle">(256 live)</text>
+  <polyline fill="none" stroke="#f59e0b" stroke-width="2.5" points="230.0,289.6 550.0,299.2"/>
+  <polyline fill="none" stroke="#10b981" stroke-width="2.5" points="230.0,321.2 550.0,321.4"/>
+  <circle cx="230.0" cy="289.6" r="4.5" fill="#f59e0b"/>
+  <text class="val" x="230.0" y="280.6" text-anchor="middle">4.2ms</text>
+  <circle cx="230.0" cy="321.2" r="4.5" fill="#10b981"/>
+  <text class="val" x="230.0" y="312.2" text-anchor="middle">0.1ms</text>
+  <circle cx="550.0" cy="299.2" r="4.5" fill="#f59e0b"/>
+  <text class="val" x="550.0" y="290.2" text-anchor="middle">3.0ms</text>
+  <circle cx="550.0" cy="321.4" r="4.5" fill="#10b981"/>
+  <text class="val" x="550.0" y="337.4" text-anchor="middle">0.1ms</text>
+  <circle cx="520" cy="378" r="5" fill="#10b981"/><text class="lbl" x="532" y="382">RTT p50 (ms)</text>
+  <circle cx="630" cy="378" r="5" fill="#f59e0b"/><text class="lbl" x="642" y="382">RTT p95 (ms)</text>
 </svg>

@@ -48,7 +48,7 @@ Because `LCA_FORMAT_VERSION_V3` (`0x0003`) had not been released externally, `:a
 ### 2. Worldgen & OpenCL GPU Pipeline (`0018`, `goldleaf-ADR-017`, `goldleaf-ADR-024`)
 
 - **5-Mode `UpscaleFunction` Lowering (`DensityFunctionIrLowerer` + `goldleaf_opencl.c`):**
-  - Replace `InterpolatedFunction` lowering with all five `UpscaleFunction.Mode` filters (`NEAREST_NEIGHBOR`, `INTERPOLATE_LINEAR`, `INTERPOLATE_COSINE`, `INTERPOLATE_CUBIC`, `B_SPLINE_CUBIC`), evaluated strictly in `X -> Z -> Y` separable 1D passes in OpenCL `__local float` memory (`12` FMAs/voxel for 4-tap cubic vs. `64` corner fetches) using precomputed FP32 coefficient LUTs matching `Upscaler$Coefficients` (zero `FP64`).
+  - Replace `InterpolatedFunction` lowering with all five MC `26.4` `UpscaleFunction` `Mode` filters (`NEAREST_NEIGHBOR`, `INTERPOLATE_LINEAR`, `INTERPOLATE_COSINE`, `INTERPOLATE_CUBIC`, `B_SPLINE_CUBIC`), evaluated strictly in `X -> Z -> Y` separable 1D passes in OpenCL `__local float` memory (`12` FMAs/voxel for 4-tap cubic vs. `64` corner fetches) using precomputed FP32 coefficient LUTs matching `Upscaler$Coefficients` (zero `FP64`).
   - Expand coarse-grid dispatch bounds by each filter's `(before, after)` halo (`(0,0)`, `(0,1)`, or `(1,2)`).
   - Fail closed cleanly to CPU `DensitySampler` (`S-004`) when coarse cell sizes are non-divisors, exceed `__local` budget (`cellSize > 16`), or mix incompatible multi-rate coarse lattices.
 - **`DomainWarpFunction` Lowering:**
@@ -91,7 +91,7 @@ Because `LCA_FORMAT_VERSION_V3` (`0x0003`) had not been released externally, `:a
 
 ## References
 
-- [anvil-api-ADR-003](../../../RTP/api/anvil-api/docs/adr/anvil-api-ADR-003-hilbert-roaring-gray-chunk-archive.md) — Hilbert-Roaring-Gray Chunk Archive (`.lca` `V3` `BIOME_4096_MARKER = 65` specification)
+- `anvil-api-ADR-003` ([`External Monorepo Provenance`](../DEFINITIONS.md#external-monorepo-provenance) — `api/anvil-api` Hilbert-Roaring-Gray Chunk Archive `.lca` `V3` `BIOME_4096_MARKER = 65` specification)
 - [goldleaf-ADR-005](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md) — Native `.lca` Format Adoption
 - [goldleaf-ADR-017](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md) — Native Typed-AST-to-IR OpenCL Worldgen Pipeline
 - [goldleaf-ADR-024](goldleaf-ADR-024-datapack-worldgen-ast-coverage-and-parity-contract.md) — Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract

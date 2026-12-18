@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:59:49 -0600
+Subject: [PATCH] GoldLeaf: daemon RCON/Query threads and pre-audit subsystem
+ teardown
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index d8e971608bcf7b9dcd3925a4584e61342824a4d1..1ab8be6147b98b1b933fb9e6e87364bc26bb966e 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1172,6 +1172,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi.shutdown(); // Paper - clean shutdown of read-only fan-out pool (S-002)
+         io.papermc.paper.spi.PaperVoxelArenaSpi.shutdown(); // Paper - clean shutdown of persistent C11 voxel arena (S-002)
+         Util.shutdownExecutors();
++        com.destroystokyo.paper.Metrics.PaperMetrics.stopMetrics(); // GoldLeaf - S-002 clean bStats shutdown before audit
++        this.stopSubsystemsBeforeAudit(); // GoldLeaf - ADR-016 tear down RCON/Query/TextFilter/GUI/JsonRpc before audit
+         io.papermc.paper.spi.PaperDiagnosticsSpi.logShutdownSummaryAndAudit(); // GoldLeaf - ADR-016
+         this.onServerExit();
+         // Paper end - Improved watchdog support - move final shutdown items here
+@@ -1642,6 +1644,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     protected void onServerCrash(final CrashReport report) {
+     }
+ 
++    protected void stopSubsystemsBeforeAudit() { // GoldLeaf - ADR-016
++    }
++
+     protected void onServerExit() {
+     }
+ 
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index 33d27a3211f1f63102b282c53a5a26ee07f6c4fb..e136c52364ef3f755f52593e4d8d95403a7e38a1 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -88,6 +88,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+     public ServerLinks serverLinks;
+     private final Map<String, String> codeOfConductTexts;
+     private final @Nullable ManagementServer jsonRpcServer;
++    private final java.util.concurrent.atomic.AtomicBoolean subsystemsStopped = new java.util.concurrent.atomic.AtomicBoolean(false); // GoldLeaf - ADR-016 idempotent pre-audit teardown
+ 
+     public DedicatedServer(
+         joptsimple.OptionSet options, net.minecraft.server.WorldLoader.DataLoadContext worldLoader, // CraftBukkit - Signature changed
+@@ -508,7 +509,10 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+     }
+ 
+     @Override
+-    protected void onServerExit() {
++    protected void stopSubsystemsBeforeAudit() { // GoldLeaf - ADR-016 tear down subsystems before lingering-thread audit
++        if (!this.subsystemsStopped.compareAndSet(false, true)) {
++            return;
++        }
+         if (this.serverTextFilter != null) {
+             this.serverTextFilter.close();
+         }
+@@ -522,7 +526,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         }
+ 
+         if (this.queryThreadGs4 != null) {
+-            // this.queryThreadGs4.stop(); // Paper - don't wait for remote connections
++            this.queryThreadGs4.stopNonBlocking(); // GoldLeaf - ADR-016 non-blocking query socket teardown
+         }
+ 
+         if (this.jsonRpcServer != null) {
+@@ -532,6 +536,11 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+                 LOGGER.error("Interrupted while stopping the management server", e);
+             }
+         }
++    }
++
++    @Override
++    protected void onServerExit() {
++        this.stopSubsystemsBeforeAudit(); // GoldLeaf - ADR-016 idempotent fallback if onServerExit is called directly
+ 
+         this.hasFullyShutdown = true; // Paper - Improved watchdog support
+         System.exit(this.abnormalExit ? 70 : 0); // CraftBukkit // Paper - Improved watchdog support
+diff --git a/net/minecraft/server/rcon/thread/GenericThread.java b/net/minecraft/server/rcon/thread/GenericThread.java
+index 8460d5f5e2e0c0b45f309d499dbb2ad0a555c6ea..4b247231bd9a992c279a439ae43c0f8b05b53cf7 100644
+--- a/net/minecraft/server/rcon/thread/GenericThread.java
++++ b/net/minecraft/server/rcon/thread/GenericThread.java
+@@ -25,6 +25,7 @@ public abstract class GenericThread implements Runnable {
+ 
+         this.running = true;
+         this.thread = new Thread(this, this.name + " #" + UNIQUE_THREAD_ID.incrementAndGet());
++        this.thread.setDaemon(true); // GoldLeaf - ADR-016 RCON/Query listener must not hold JVM open after shutdown
+         this.thread.setUncaughtExceptionHandler(new DefaultUncaughtExceptionHandlerWithName(LOGGER));
+         this.thread.start();
+         LOGGER.info("Thread {} started", this.name);
+diff --git a/net/minecraft/server/rcon/thread/QueryThreadGs4.java b/net/minecraft/server/rcon/thread/QueryThreadGs4.java
+index 9c29b275236ad8a79beb130199113dcbda948a14..ad9068347be208809c8d48317028c5fe7f25bd3e 100644
+--- a/net/minecraft/server/rcon/thread/QueryThreadGs4.java
++++ b/net/minecraft/server/rcon/thread/QueryThreadGs4.java
+@@ -34,7 +34,7 @@ public class QueryThreadGs4 extends GenericThread {
+     private final int maxPlayers;
+     private final String serverName;
+     private final String worldName;
+-    private DatagramSocket socket;
++    private volatile DatagramSocket socket; // GoldLeaf - ADR-016 safe visibility for non-blocking shutdown
+     private final byte[] buffer = new byte[1460];
+     private String hostIp;
+     private String serverIp;
+@@ -305,6 +305,16 @@ public class QueryThreadGs4 extends GenericThread {
+         return this.running || this.initSocket() && super.start();
+     }
+ 
++    // GoldLeaf start - ADR-016 non-blocking query socket teardown on shutdown
++    public void stopNonBlocking() {
++        this.running = false;
++        DatagramSocket activeSocket = this.socket;
++        if (activeSocket != null) {
++            activeSocket.close();
++        }
++    }
++    // GoldLeaf end - ADR-016 non-blocking query socket teardown on shutdown
++
+     private void recoverSocketError(final Exception e) {
+         if (this.running) {
+             LOGGER.warn("Unexpected exception", e);
+diff --git a/net/minecraft/server/rcon/thread/RconClient.java b/net/minecraft/server/rcon/thread/RconClient.java
+index 2995d915a7cb433cc72084c341351ebc390c4f2d..3535488c3e8c9e15048612a43454e9def67e7f9e 100644
+--- a/net/minecraft/server/rcon/thread/RconClient.java
++++ b/net/minecraft/server/rcon/thread/RconClient.java
+@@ -144,6 +144,13 @@ public class RconClient extends GenericThread {
+         super.stop();
+     }
+ 
++    // GoldLeaf start - ADR-016 non-blocking client socket teardown on shutdown
++    public void stopNonBlocking() {
++        this.running = false;
++        this.closeSocket();
++    }
++    // GoldLeaf end - ADR-016 non-blocking client socket teardown on shutdown
++
+     private void closeSocket() {
+         try {
+             this.client.close();
+diff --git a/net/minecraft/server/rcon/thread/RconThread.java b/net/minecraft/server/rcon/thread/RconThread.java
+index 4bcd075ff359a4b11cd4ff362ae770585ad64cfb..36e38d8eec1abad31d8b70371e23c3d22d9993b3 100644
+--- a/net/minecraft/server/rcon/thread/RconThread.java
++++ b/net/minecraft/server/rcon/thread/RconThread.java
+@@ -17,7 +17,7 @@ public class RconThread extends GenericThread {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private final ServerSocket socket;
+     private final String rconPassword;
+-    private final List<RconClient> clients = Lists.newArrayList();
++    private final List<RconClient> clients = new java.util.concurrent.CopyOnWriteArrayList<>(); // GoldLeaf - thread-safe client teardown during shutdown
+     private final ServerInterface serverInterface;
+ 
+     private RconThread(final ServerInterface serverInterface, final ServerSocket socket, final String rconPassword) {
+@@ -106,9 +106,11 @@ public class RconThread extends GenericThread {
+     // Paper start - don't wait for remote connections
+     public void stopNonBlocking() {
+         this.running = false;
++        this.closeSocket(this.socket); // GoldLeaf - ADR-016 unblock ServerSocket.accept() immediately without waiting 500ms soTimeout
+         for (RconClient client : this.clients) {
+-            client.running = false;
++            client.stopNonBlocking(); // GoldLeaf - ADR-016 close client socket non-blockingly
+         }
++        this.clients.clear(); // GoldLeaf - S-002 release client references
+     }
+     // Paper end - don't wait for remote connections
+ 

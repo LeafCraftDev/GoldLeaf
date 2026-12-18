@@ -673,9 +673,27 @@ public final class DeferredChunkSectionCodec {
             );
         }
         if (rc != GoldLeafNativeBridge.GL_OK) {
+            int maxDirtyCap = 0;
+            int maxDirtySec = -1;
+            int maxDirtyMode = -1;
+            int maxDirtyBits = -1;
+            int maxDirtyPal = -1;
+            boolean maxDirtyLin = false;
+            for (int i = 0; i < sectionCount; i++) {
+                final long base = (long) i * GoldLeafNativeBridge.GL_WIRE_DESC_BYTES;
+                final int dcap = scratch.descsSeg.get(INT_LE, base + 84L);
+                if (dcap > maxDirtyCap || maxDirtySec < 0) {
+                    maxDirtyCap = dcap;
+                    maxDirtySec = i;
+                    maxDirtyMode = scratch.descsSeg.get(ValueLayout.JAVA_BYTE, base + 120L) & 0xFF;
+                    maxDirtyBits = scratch.descsSeg.get(ValueLayout.JAVA_BYTE, base + 121L) & 0xFF;
+                    maxDirtyLin = scratch.descsSeg.get(ValueLayout.JAVA_BYTE, base + 122L) != 0;
+                    maxDirtyPal = scratch.descsSeg.get(SHORT_LE, base + 116L) & 0xFFFF;
+                }
+            }
             LOGGER.warn(
-                "[GoldLeaf-WireCodec S-004] gl_lca_encode_chunk_sections_direct returned {} for {} sections; falling back to Java Tier-0",
-                rc, sectionCount
+                "[GoldLeaf-WireCodec S-004] gl_lca_encode_chunk_sections_direct returned {} for {} sections (peakDirtySec={} mode={} bitsOrCurve={} palLen={} dirtyCap={} dirtyLin={}); falling back to Java Tier-0",
+                rc, sectionCount, maxDirtySec, maxDirtyMode, maxDirtyBits, maxDirtyPal, maxDirtyCap, maxDirtyLin
             );
             return -1;
         }

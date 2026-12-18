@@ -147,6 +147,7 @@ Every major capability operators seek from C2ME/`c2me-ocl`, companion Fabric mod
   - `resource/LeafGen/docs/adr/leafgen-ADR-008-ir-idiom-recognition-unified-gpu-lowering-and-anti-regression-gates.md`
   - `resource/LeafGen/docs/adr/leafgen-ADR-009-bytecode-lifted-stateful-voxel-effect-ir-for-carvers-placements-and-features.md`
 - External ecosystem prior art:
-  - `RelativityMC/C2ME-fabric` & `c2me-ocl` (Density Function Compiler + OpenCL `BIOMES`/`NOISE` acceleration, Java 25+, datapack compatibility scope)
-  - `Steveplays28/noisium` (direct palette writes in terrain fill)
-  - `PaperMC/Folia` & `PaperMC/Moonrise` (Starlight light engine & `ChunkSystem`)
+  - [`RelativityMC/C2ME-fabric`](https://github.com/RelativityMC/C2ME-fabric) (`c2me-opts-dfc` Density Function Compiler & `c2me-opts-accel-opencl` OpenCL `BIOMES`/`NOISE` acceleration, datapack compatibility scope)
+  - [`Steveplays28/noisium`](https://github.com/Steveplays28/noisium) (archived; direct palette writes in terrain noise population)
+  - [`PaperMC/Folia`](https://github.com/PaperMC/Folia) & [`Tuinity/Moonrise`](https://github.com/Tuinity/Moonrise) (Starlight light engine & `ChunkSystem`)
+  - Khronos Group, [The OpenCL Specification](https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_API.html)

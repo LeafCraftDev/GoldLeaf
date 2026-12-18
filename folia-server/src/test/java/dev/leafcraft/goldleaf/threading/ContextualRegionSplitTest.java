@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.threading;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import io.papermc.paper.spi.PaperThreadingSpi;
 import io.papermc.paper.threadedregions.ThreadedRegionizer;
 import io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi;
 import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
@@ -13,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.server.level.ServerLevel;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.spongepowered.configurate.ConfigurateException;
 
@@ -31,9 +33,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class ContextualRegionSplitTest {
 
+    @BeforeEach
+    void setUp() {
+        PaperThreadingSpi.resetDefault();
+    }
+
     @AfterEach
     void tearDown() {
         ContextualRegionSplitSpi.resetDefault();
+        PaperThreadingSpi.resetDefault();
     }
 
     private static final class DummySectionData implements ThreadedRegionizer.ThreadedRegionSectionData {}
@@ -362,5 +370,42 @@ class ContextualRegionSplitTest {
         cfg.threading.contextualRegionSplitEnterMspt = 35.0D;
         cfg.threading.contextualRegionSplitCooldownSeconds = 2;
         assertThrows(ConfigurateException.class, cfg::validate);
+    }
+
+    @Test
+    void unsplittableRegionBacksOffAndCapEvictionPreservesActiveCooldowns() {
+        final GoldLeafContextualRegionSplitPolicy policy = new GoldLeafContextualRegionSplitPolicy(
+            true,
+            35.0D,
+            20,
+            max -> 2
+        );
+        final long t0 = TimeUnit.SECONDS.toNanos(500L);
+
+        // 1. Unsplittable 45 ms region queried 100 consecutive ticks (50ms spacing over 1s) attempts split once, not 100x
+        int allowedWithinBackoff = 0;
+        for (int i = 0; i < 100; i++) {
+            if (policy.shouldAttemptContextualSplit(null, 777L, 45.0D, t0 + TimeUnit.MILLISECONDS.toNanos(i * 10L))) {
+                allowedWithinBackoff++;
+            }
+        }
+        assertEquals(1, allowedWithinBackoff, "Attempt backoff must stop per-tick retry storms on unsplittable regions");
+
+        // After 2-second attempt backoff expires, another attempt is permitted
+        assertTrue(policy.shouldAttemptContextualSplit(null, 777L, 45.0D, t0 + TimeUnit.SECONDS.toNanos(3L)));
+
+        // 2. Inserting region 4,097 evicts only expired/oldest entries rather than wiping all 4,096 cooldowns
+        for (long rid = 1L; rid <= 4096L; rid++) {
+            policy.recordRegionSplit(rid, t0 + rid);
+        }
+        assertEquals(4096, policy.trackedCooldownCount());
+        policy.recordRegionSplit(4097L, t0 + 5000L);
+        assertEquals(
+            4096,
+            policy.trackedCooldownCount(),
+            "Cap eviction must prune expired/oldest entries instead of calling clear() at 4,096"
+        );
+        // Active non-oldest cooldown (region 4000) must still be preserved
+        assertFalse(policy.shouldAttemptContextualSplit(null, 4000L, 60.0D, t0 + TimeUnit.SECONDS.toNanos(10L)));
     }
 }

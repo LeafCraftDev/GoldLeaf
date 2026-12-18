@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
@@ -40,6 +41,10 @@ public final class GoldLeafReflectionIntake {
 
     private static final Pattern VERSIONED_CB_PATTERN =
         Pattern.compile("org\\.bukkit\\.craftbukkit\\.v1_\\d+_R\\d+\\.");
+    private static final Pattern PAPERLIB_YEAR_MC_VERSION = Pattern.compile(
+        "(\\(MC:\\s*)(\\d{2,})\\.(\\d+)(?:\\.\\d+)?((?:\\s+(?:Pre-Release|Release Candidate)\\s+\\d+)?\\))",
+        Pattern.CASE_INSENSITIVE
+    );
 
     private static final StackWalker CALLER_WALKER =
         StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
@@ -85,6 +90,35 @@ public final class GoldLeafReflectionIntake {
     public static String normalizeClassName(final String className) {
         Objects.requireNonNull(className, "className");
         return VERSIONED_CB_PATTERN.matcher(className).replaceFirst("org.bukkit.craftbukkit.");
+    }
+
+    /**
+     * Returns a version string compatible with legacy shaded {@code PaperLib}
+     * {@code Environment} regex parsers ({@code \(MC: (\d)\.(\d+)...\)}) on year-based
+     * Minecraft {@code 26.x+} servers while leaving global {@link org.bukkit.Bukkit#getVersion()}
+     * untouched everywhere else ({@code goldleaf-ADR-044} {@code COMPAT-04}).
+     */
+    public static String paperLibBukkitVersion() {
+        return normalizePaperLibVersion(org.bukkit.Bukkit.getVersion());
+    }
+
+    public static @Nullable String normalizePaperLibVersion(final @Nullable String rawVersion) {
+        if (rawVersion == null || rawVersion.isEmpty()) {
+            return rawVersion;
+        }
+        final Matcher matcher = PAPERLIB_YEAR_MC_VERSION.matcher(rawVersion);
+        if (!matcher.find()) {
+            return rawVersion;
+        }
+        final StringBuilder out = new StringBuilder(rawVersion.length() + 4);
+        matcher.appendReplacement(
+            out,
+            Matcher.quoteReplacement(
+                matcher.group(1) + "1." + matcher.group(2) + "." + matcher.group(3) + matcher.group(4)
+            )
+        );
+        matcher.appendTail(out);
+        return out.toString();
     }
 
     public static Class<?> forName(final String className) throws ClassNotFoundException {

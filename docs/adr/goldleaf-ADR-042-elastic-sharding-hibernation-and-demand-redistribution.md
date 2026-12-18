@@ -476,3 +476,8 @@ Implementation of `goldleaf-ADR-042` shall satisfy all four verification gates (
   - `Quicksilver/proxy/src/main/java/dev/leafcraft/quicksilver/QuicksilverConfig.java`
   - `Quicksilver/proxy/src/main/java/com/velocitypowered/proxy/connection/client/AuthSessionHandler.java`
   - `Quicksilver/proxy/src/main/java/com/velocitypowered/proxy/VelocityServer.java`
+
+- **External Literature & Specifications:**
+  - M. Holland & G. A. Gibson, *"Parity Declustering for Continuous Operation in Redundant Disk Arrays,"* *ASPLOS V*, pp. 23–35, 1992 ([CMU PDL PDF](https://www.pdl.cmu.edu/PDL-FTP/Declustering/ASPLOS.pdf)).
+  - G. Castagnoli, S. Bräuer, & M. Herrmann, *"Optimization of Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits,"* *IEEE Trans. Communications*, 41(6):883–892, 1993, [DOI: 10.1109/26.231911](https://doi.org/10.1109/26.231911) (CRC-32C framing, [RFC 3385](https://www.rfc-editor.org/info/rfc3385) / [RFC 3720](https://www.rfc-editor.org/info/rfc3720)).
+  - Y. Collet, [`lz4/lz4`](https://github.com/lz4/lz4) (BSD-2-Clause; LZ4 compression).

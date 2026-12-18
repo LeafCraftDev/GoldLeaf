@@ -1,114 +1,136 @@
 <div align="center">
-  <img src="./docs/assets/GoldLeaf_icon.svg" alt="GoldLeaf Emblem" width="128" height="128">
+  <img src="./docs/assets/GoldLeaf_icon.svg" alt="GoldLeaf Emblem" width="112" height="112">
   <h1>GoldLeaf</h1>
-  <p><strong>A vanilla-faithful Folia <code>26.3+</code> (JDK 25) server fork with zero-config Paper &amp; Folia plugin compatibility, native <code>.lca</code> storage, and SIMD/GPU acceleration — from 4-core workstations to multi-node clusters.</strong></p>
+  <p>A multithreaded <a href="https://github.com/PaperMC/Folia">Folia</a> server fork for Minecraft <code>26.3+</code> (Java 25) that runs standard Paper and Folia plugins without changing vanilla gameplay.</p>
   <p>
-    <a href="https://github.com/LeafCraftDev/GoldLeaf/releases">Downloads &amp; Releases</a> &middot;
-    <a href="./docs/OVERVIEW.md">Overview &amp; Design Guide</a> &middot;
-    <a href="./docs/adr/README.md">Architecture ADRs (001&ndash;050)</a> &middot;
-    <a href="./docs/SCORECARD.md">Barbell Scorecard</a> &middot;
-    <a href="./REGION_LOGIC.md">Folia Region Logic</a>
+    <a href="https://github.com/LeafCraftDev/GoldLeaf/releases">Releases</a> &middot;
+    <a href="./docs/OVERVIEW.md">Overview</a> &middot;
+    <a href="./docs/COMPATIBILITY.md">Plugin Compatibility</a> &middot;
+    <a href="./docs/OPERATORS_GUIDE.md">Operator Guide</a> &middot;
+    <a href="./docs/testing/SCORECARD.md">Benchmarks</a> &middot;
+    <a href="./docs/BUILDING.md">Building</a> &middot;
+    <a href="./SECURITY.md">Security</a> &middot;
+    <a href="./docs/ROADMAP.md">Roadmap</a>
   </p>
 </div>
 
 ---
 
-## What Is GoldLeaf?
+## Capabilities
 
-**GoldLeaf** is an open-source fork of [PaperMC/Folia](https://github.com/PaperMC/Folia) built for **Minecraft `26.3+`** on **Java 25**. It keeps Folia's regionized multithreading intact while fixing the bottlenecks that hold back servers of every size: zero-config lock-free Paper plugin compatibility, automatic multi-core thread tuning, faster `.lca` world storage and lower RAM residency, accelerated vanilla-exact worldgen, and faster restarts.
+GoldLeaf modifies server threading, storage, memory residency, and plugin compatibility while keeping Paper and Folia gameplay defaults intact (no bundled gameplay tweak toggles and no default mob or redstone throttling) and targeting public Bukkit, Paper, and Folia APIs.
 
----
+### Default Subsystems
 
-## Quick Start
+- **Multi-core region threading on 4-8+ core hosts:** Sizes Folia region tick threads from host core count when `threaded-regions.threads <= 0` (stock Folia defaults to 1 tick thread on `<= 8` cores).
+- **Paper and Folia plugin compatibility:** Plugins declaring `folia-supported: true` bypass intake; standard Bukkit and Paper plugins load through GoldLeaf's region-routing and cached bytecode intake layer ([`goldleaf-ADR-044`](./docs/adr/goldleaf-ADR-044-lock-free-paper-plugin-compatibility-engine.md)), active by default with no `goldleaf.yml` keys. Plugins that access private Minecraft internals or read `.mca` files directly fail closed at load time (see [`docs/COMPATIBILITY.md`](./docs/COMPATIBILITY.md)).
+- **Native `.lca` world storage:** New worlds default to `.lca` (`-53.5%` disk on the 4,096-chunk benchmark, `-47.6%` tight-heap RSS vs. stock Folia) with inline Hamming `(72,64)` [`SEC-DED`](docs/DEFINITIONS.md#hamming-sec-ded) 1-bit error recovery. Existing `.mca` worlds are detected and left unmodified; `--goldleaf-migrate` converts `.lca` worlds back to `.mca` with chunk-by-chunk SHA-256 verification.
+- **Accelerated world generation and restarts:** Precompiled native CPU SIMD code accelerates vanilla-exact world generation (`~3.5x` vs. Paper/Folia), and Project Leyden AOT cuts warm restarts from `~6.8 s` to `~2.3 s`.
+- **Region-aware Spark profiling:** `/spark profiler`, `/spark tps`, and `/spark health` are active by default.
 
-1. **Install Java 25** (JDK 25 is required for Minecraft `26.3+`).
-2. **Download or build the server JAR** from [GitHub Releases](https://github.com/LeafCraftDev/GoldLeaf/releases) (or build from source below) and start it like any Paper/Folia server:
-   ```bash
-   java -Xms4G -Xmx4G -jar goldleaf-26.3-paperclip.jar --nogui
-   ```
-3. **Your existing world stays untouched:** New worlds use GoldLeaf's `.lca` format by default, while existing `.mca` region folders are auto-detected and left unchanged (`auto-migrate-mca: false`). You can convert between `.lca` and `.mca` in either direction at any time using the MIT-licensed migration CLI (`--goldleaf-migrate --from lca --to mca --verify`).
-4. **Open Alpha scope:** Primary tested target is **single-machine Linux `x86_64` on JDK 25** (take regular world backups). `linux-aarch64` (QEMU-verified), `windows-x86_64` (CPU/worldgen `.dll`s only), macOS (no prebuilt `.dylib`s), optional OpenCL/Vulkan GPU offload, and multi-node sharding (`sharding.enabled: false`) are currently experimental.
+### Optional Subsystems (disabled by default in `config/goldleaf.yml`)
 
----
+- **GPU acceleration:** OpenCL / Vulkan worldgen and packet offload on GPU-equipped hosts (bypassed on CPU-only hosts).
+- **Technical SMP responders:** Region-safe protocol responders for `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, `XaeroMap`, and `/bot` fake players.
+- **Server hibernation:** Suspend idle servers to `0 MiB` RAM and wake on player join via CRIU.
 
-## Why GoldLeaf Exists
+### Companion Projects
 
-1. **Single-threaded Paper forks force an unfair trade.** Either one heavy storage hall or perimeter farm drags down TPS for the entire server, or admins turn on global throttling toggles (activation ranges, DAB, async hacks) that silently break vanilla redstone and farm mechanics.
-2. **Stock Folia leaves smaller hardware and standard Paper plugins behind.** By default, Folia collapses any machine with `<= 8` cores down to `1` tick thread, rejects non-Folia Paper plugins while stubbing core Bukkit APIs (`CraftScoreboard`, `createWorld`/`unloadWorld`, `CraftScheduler`, off-region `getTPS`), and still pays full vanilla `.mca` 4 KiB sector fragmentation and slow chunk-save stalls.
-3. **Worlds shouldn't be locked into proprietary formats.** Admins rightly distrust custom region formats that are hard to audit or impossible to convert back to vanilla `.mca`.
-
-GoldLeaf solves all three structurally—scaling from **4–8 core surplus workstations and everyday Paper SMPs** up to **500–2,000+ player multi-node worlds** while adding **zero gameplay-breaking defaults on top of Paper/Folia**.
+- **`Quicksilver`:** Distribute one continuous world across multiple servers with stay-in-play player transfers ([`startConfigCount=0`](docs/DEFINITIONS.md#startconfigcount)).
+- **`goldleaf-lod-client`:** Fabric client mod for 256-chunk distant terrain in Voxy and Distant Horizons.
+- **`api/anvil-api`:** Standalone MIT-licensed tool and library for reading and converting `.lca` / `.mca` worlds.
 
 ---
 
-## What GoldLeaf Does
+## Cross-Fork Comparison
 
-| Capability | Summary |
+| Server | Threading | Plugins | Storage | Worldgen / Scale | Trade-offs |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Paper** | Single thread | Bukkit / Paper | `.mca` | Java CPU, 1 server | One heavy area lags the whole server |
+| **Purpur / LeafMC** | Single thread | Bukkit / Paper | `.mca` / forks | Java CPU, 1 server | Ships gameplay toggles & lag-hiding throttling |
+| **Stock Folia** | Multi-thread (needs `16+` cores) | Folia-native only | `.mca` | Java CPU, 1 server | Breaks Paper plugins; `<= 8` cores uses 1 thread |
+| **Rust rewrites** *(Pumpkin, FerrumC)* | Multi-thread | None (no Bukkit/Paper) | Custom | Native CPU, 1 server | Partial vanilla/redstone/anti-cheat parity; `< 0.3 s` boot |
+| **GoldLeaf** | Multi-thread (`4+` cores) | Folia + Paper | `.lca` (`.mca` untouched) | Native CPU + optional GPU & multi-server | MC `26.3+` / Java 25 only; blocks unsafe NMS plugins; open alpha |
+
+Deep dive, hardware tiers, and benchmarks: [`docs/OVERVIEW.md`](./docs/OVERVIEW.md) · [`docs/COMPATIBILITY.md`](./docs/COMPATIBILITY.md) · [`docs/testing/SCORECARD.md`](./docs/testing/SCORECARD.md).
+
+---
+
+## Repository Layout
+
+| Path | Contents |
 | :--- | :--- |
-| **Zero-Config Paper & Folia Plugin Compatibility** | Native `folia-supported: true` plugins run with `~0 ns` intake overhead, while standard Paper/Spigot plugins run automatically out of the box with zero `goldleaf.yml` config via Engine-Managed Locality, `GlobalStatusPlane`, completed region-safe Bukkit APIs (`CraftScoreboard`, `createWorld`/`unloadWorld`, async `CraftScheduler`, off-region `getTPS`, intra-region `teleport0`), cached JDK 25 intake correction, and fail-closed `DEVIATION_*` diagnostics for encapsulation-bypassing plugins ([`ADR-044`](./docs/adr/goldleaf-ADR-044-lock-free-paper-plugin-compatibility-engine.md)). |
-| **Workstation-Aware Region Threading** | Automatically detects your CPU core count and enables multi-region tick parallelism on 4–8+ core machines while reserving headroom for networking, chunk I/O, and GC, paired with contextual empty-halo splitting and phase-split read-only fan-out ([`ADR-003`](./docs/adr/goldleaf-ADR-003-gradient-modeled-region-threading-and-small-machine-overhead-elimination.md), [`ADR-039`](./docs/adr/goldleaf-ADR-039-networking-allocations-regionizer-fanout-and-c11-voxel-arena.md), [`ADR-041`](./docs/adr/goldleaf-ADR-041-contextual-parallelism-spawner-empty-halo-and-c11-mob-engine.md)). |
-| **Native `.lca` Storage & Low-RAM Residency (Zero Lock-In)** | New worlds default to single-authoritative zero-LZ `.lca` v3 for `-53.5%` smaller region files on the 4,096-chunk benchmark (`6,144.6 B/ch`, up to `-60.9%` on Chunky 10k pregen), `7,449 ch/s` median (`8,192 ch/s` peak) warmed NVMe reloads at flat `50 ms` max tick RTT, Hamming `(72,64)` `SEC-DED` bit-rot self-healing, and `-47.6%` tight-heap RSS via zero-hydration visual streaming and Tier-2 Ghost View-Ring. Existing `.mca` worlds are auto-detected and left untouched, with a lossless MIT-licensed `.lca <-> .mca` CLI ([`ADR-005`](./docs/adr/goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md), [`ADR-014`](./docs/adr/goldleaf-ADR-014-zero-friction-migration-cli-honest-auto-tuner-and-technical-parity-surface.md), [`ADR-030`](./docs/adr/goldleaf-ADR-030-true-zero-copy-gpu-dma-and-disk-to-active-memory-activation.md), [`ADR-040`](./docs/adr/goldleaf-ADR-040-full-lca-native-chunk-residency-and-zero-hydration-streaming.md)). |
-| **Accelerated Vanilla-Exact Worldgen** | Ships precompiled native CPU (`AVX2` `1,043.5 ch/s` with no host compiler required, plus bundled `AVX-512`+`VNNI`/`VPOPCNTDQ`/`VBMI2` and `linux-aarch64` `NEON`/`SDOT`) and optional OpenCL (`1,226.2–1,257.3 ch/s` vanilla-exact / `1,730.2–1,765.1 ch/s` opt-in) / Vulkan SPIR-V (`504.9 ch/s`) GPU worldgen that matches vanilla `26.3` terrain—eliminating chunk-loading walls during fast elytra flight (`0.0%` vs `29.8–40.3%` on stock Folia/Paper) ([`ADR-017`](./docs/adr/goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md), [`ADR-029`](./docs/adr/goldleaf-ADR-029-ir-generated-native-cpu-worldgen-and-heterogeneous-accelerator-roadmap.md)). |
-| **Network, Entity & GPU Steady-State Acceleration** | Default-on `CompressedWireSliceCache` + `2.39x` native `libdeflate`, `24.40x` GPU tracker broad-phase (`>= 10k` pairs), `epoll` default + tuned `io_uring`, coalesced broadcast waves, parallel entity sensors/pathfinding, and farm-safe entity acceleration (`20.00 TPS` at `5.32–5.50 ms` max MSPT across 8 live survival regions; opt-in `8.62x–11.40x` fused `GpuChunkWirePipeline` and GPU/native entity offload) while preserving Overworld, Nether, and End technical farm behavior (`6/6` farms verified) ([`ADR-027`](./docs/adr/goldleaf-ADR-027-steady-state-gpu-cpu-workload-arbiter-and-non-worldgen-offload.md), [`ADR-031`](./docs/adr/goldleaf-ADR-031-bidirectional-cpu-gpu-section-codec-and-unified-ram-disk-sinks.md), [`ADR-035`](./docs/adr/goldleaf-ADR-035-write-through-dma-entity-compute-slab-and-heterogeneous-entity-offload.md)). |
-| **2.88–2.97x Faster Warm Restarts (Leyden AOT)** | Verified on OpenJDK 25: launching with `-XX:AOTCache` cuts warm startup from `6.74–6.83 s` to `2.27–2.36 s` (`Done 2.04 s`), paired with per-phase boot/shutdown timing reports and background plugin file prefetching ([`ADR-016`](./docs/adr/goldleaf-ADR-016-boot-shutdown-telemetry-leyden-aot-and-plugin-warmup.md)). |
-| **Paper/Folia Parity & Technical SMP Support** | Adds zero default-on gameplay-mechanic overrides on top of Paper/Folia (`paper-world-defaults.yml` and `spigot.yml` are preserved verbatim, and existing `paper-global.yml` files are never mutated; newly generated `paper-global.yml` files raise `chunk-loading-basic` `player-max-chunk-send-rate` / `player-max-chunk-load-rate` from `75/100` to `250/300` so high view-distance flight isn't artificially capped—enable `unsupported-settings` in `paper-global.yml` if your SMP uses TNT/sand duping or bedrock breaking). Includes opt-in, region-safe support for `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, `XaeroMap`, and fake players ([`ADR-010`](./docs/adr/goldleaf-ADR-010-region-safe-technical-client-protocol-spi.md), [`ADR-014`](./docs/adr/goldleaf-ADR-014-zero-friction-migration-cli-honest-auto-tuner-and-technical-parity-surface.md), [`ADR-015`](./docs/adr/goldleaf-ADR-015-region-safe-fake-player-and-bot-spi.md)). |
-| **Honest Diagnostics, Multi-Node Sharding & Hardening** | Scans plugins off-thread at boot (`--audit-plugins` CLI available offline), warns about config conflicts without silently rewriting your YAML, applies per-player chunk-gen backpressure and packet/NBT guards, and includes built-in opt-in `LSHD` v1 sharding + `Quicksilver` stay-in-play handoffs (`256/256` bots, `startConfigCount=0`, `0` drops) ([`ADR-007`](./docs/adr/goldleaf-ADR-007-plugin-safety-preflight-and-runtime-hazard-spi.md), [`ADR-011`](./docs/adr/goldleaf-ADR-011-folia-operational-ergonomics-and-region-context-watchdog-diagnostics.md), [`ADR-012`](./docs/adr/goldleaf-ADR-012-per-player-chunk-gen-backpressure-and-decode-time-exploit-hardening.md), [`ADR-036`](./docs/adr/goldleaf-ADR-036-spatial-load-balanced-placement-and-declustered-raid-redundancy.md)). |
-| **Layer-1 SPI / Layer-2 Hybrid Engine Separation** | Separates generic Paper/Folia extension hooks from GoldLeaf's worldgen, `.lca`, Paper compatibility, native SIMD/GPU, and sharding engines (`53` GoldLeaf feature patches: `41` Minecraft + `11` Paper + `1` API over Folia's `21` base patches, plus `~827 KiB` handwritten C11/OpenCL/Vulkan native code) so merge conflicts stay contained across MC `26.x` updates ([`ADR-001`](./docs/adr/goldleaf-ADR-001-folia-26x-thin-spi-fork-and-world-engine-plan.md)). |
-
-For a full plain-English walkthrough and comparison against Paper, Purpur/LeafMC, and stock Folia, read **[`docs/OVERVIEW.md`](./docs/OVERVIEW.md)**.
+| `folia-api/`, `folia-server/` | [`Paperweight`](docs/DEFINITIONS.md#paperweight) patch sets (`minecraft-patches/`, `paper-patches/`) and JDK 25 server sources |
+| `folia-server/native/` | C11 SIMD (`AVX2`/`AVX-512`/`NEON`), OpenCL/Vulkan kernels, and `fuzz/` libFuzzer harnesses |
+| `benchmarks/` | Containerized verification suite, `.lca` self-test, and cross-fork benchmark kit |
+| `goldleaf-lod-client/` | Fabric client mod for 256-chunk Voxy & Distant Horizons `.lca` LOD streaming |
+| `packaging/` | `Containerfile`, CRIU / Leyden AOT wake-on-join setup, and `oss-fuzz/` templates |
+| `docs/` | `OVERVIEW.md`, `COMPATIBILITY.md`, `OPERATORS_GUIDE.md`, `BUILDING.md`, `ROADMAP.md`, `REQUIREMENTS.md`, `testing/` (`SCORECARD.md`, methodology, suites), `adr/` (`001`-`053`) |
 
 ---
 
-## Configuration (`config/goldleaf.yml`)
+## Usage & Build
 
-`config/goldleaf.yml` governs **hardware scaling, storage, diagnostics, network offload, and opt-in integrations**—never gameplay mechanics. On disk, GoldLeaf writes a **curated set of core operator settings** while keeping internal engine defaults automatic unless explicitly overridden; multi-node cluster settings live in `config/goldleaf-sharding.yml` when `sharding.enabled: true`, and Paper plugin compatibility requires **zero** config keys. Upstream Paper/Spigot gameplay settings (`paper-world-defaults.yml`, `spigot.yml`, and existing `paper-global.yml` files) are never mutated; newly generated `paper-global.yml` files only raise `chunk-loading-basic` chunk send/load rate defaults (`75/100` -> `250/300`) to match `.lca`/SIMD/GPU streaming throughput. Invalid settings fail closed on startup rather than silently falling back.
+Download the JDK 25 Paperclip JAR from [Releases](https://github.com/LeafCraftDev/GoldLeaf/releases). Each block below is an independent task; run only what is needed (for supply-chain, `.lca` round-trip, and benchmark verification procedures, see [`docs/testing/`](./docs/testing/README.md)).
 
-- **`threading`** — Automatic tick-thread sizing for 4–8+ core machines (`auto-tune-workstation: true`), stub deferral, read-only fan-out, contextual region splitting, and opt-in dynamic simulation distance.
-- **`diagnostics`** — Startup hardware summary, boot/shutdown timing reports, chunk telemetry, and off-thread plugin safety checks.
-- **`storage`** — Region storage format (`lca` default for new worlds with non-destructive `.mca` auto-detection and `auto-migrate-mca: false`), zero-hydration visual streaming (`direct-lca-visual-streaming: true`), Tier-2 Ghost View-Ring (`ghost-view-ring-enabled: true`), backup guards, and codec options.
-- **`network`** — Off-tick chunk packet encoding (`off-tick-chunk-packet-encoding: true`), `CompressedWireSliceCache` + `2.39x` native `libdeflate`, negotiated `LCA_NET_V1` wire streaming, opt-in fused `GpuChunkWirePipeline`, and multi-node RPC hooks.
-- **`worldgen`** — Precompiled native CPU worldgen (`native-cpu-enabled: true`), optional OpenCL/Vulkan GPU worldgen (`opencl-gpu-enabled: false`, `gpu-backend: auto`), and chunk-worker pacing (vanilla-exact by default).
-- **`compute`** — Shared GPU/CPU background work scheduling, GPU autosave `.lca` packing, and crowded-hub `24.40x` GPU tracker broad-phase (bypassed automatically on CPU-only hosts).
-- **`entities`** — Plain-English entity acceleration and overload controls (`protect-mob-farms: true`, `confined-mob-epoch-folding: true`, `parallel-entity-sensors-enabled: true`, `parallel-pathfinding-enabled: true`, `cache-unreachable-villager-pois: true`, plus opt-in `gpu-acceleration`, `fast-pathfinding`, `throttle-distant-ai-under-load`, and `advanced.*`). Note: `travel-spawn-damping-enabled` (damps transient spawns only when every player within `128` blocks is sustained fast-traveling) and `region-spawn-rate-limit-enabled` (smooths natural spawn bursts only when rolling region MSPT `>= 30 ms`) default to `true`—zero effect on stationary players, AFK farms, or `< 30 ms` regions, and toggleable to `false` for pure vanilla overload behavior.
-- **`protocols`** — Opt-in region-safe `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, and `XaeroMap` protocol support (all `false` by default).
-- **`anti-exploit`** — Per-player tenured-heap chunk-gen backpressure (`watermark: 256`) and decode-time packet/NBT hardening.
-- **`bots`** — Opt-in region-safe loopback NMS fake player / bot guardrails (`false` by default).
-- **`security`** — Opt-in chat-signing disable (`disable-chat-signing: false`).
-- **`native-accel`** — Native C11/SIMD accelerator toggles (`enabled: true` with automatic Java fallback; per-kernel switches for `.lca` codec, anti-xray, lighting, path-type baking, tracker sweep, explosion raycasts, and Linux cgroup-v2 page-cache advisor).
-- **`sharding`** — Opt-in multi-node Folia region sharding (`enabled: false` by default; full cluster topology in `config/goldleaf-sharding.yml`).
+### Run the Server
 
----
-
-## Plugin Compatibility
-
-GoldLeaf runs both **native Folia plugins** and **standard Paper/Spigot plugins** on top of Folia's parallel regionized tick engine—with zero `goldleaf.yml` configuration and zero tick-thread locks ([`goldleaf-ADR-044`](./docs/adr/goldleaf-ADR-044-lock-free-paper-plugin-compatibility-engine.md)):
-
-- **Native `folia-supported: true` plugins** bypass the intake compatibility layer entirely (`~0 ns` overhead) while still benefiting from GoldLeaf's completed region-safe Bukkit APIs (`CraftScoreboard`, `createWorld`/`unloadWorld`, async `CraftScheduler`, off-region `getTPS`, intra-region `teleport0`, and `< 1 ms` sub-tick Engine-Managed Locality dispatch).
-- **Standard Paper/Spigot plugins** (`EssentialsX`, `Vault`, `PlaceholderAPI`, `WorldGuard`, `CoreProtect`, `WorldEdit`, `Multiverse`, etc.) automatically pass through `:bytecode-api` static analysis and cached JDK 25 load-time intake correction (`.goldleaf/compat-cache/`), using lock-free `GlobalStatusPlane` snapshots, non-blocking sub-tick completion + crash-safe escrow, and null-safe concurrent collection hardening—never de-parallelizing regions or wrapping listeners in tick-thread mutexes.
-- **Fail-closed safety boundary:** Plugins that bypass Bukkit/Paper contracts via `sun.misc.Unsafe`, `ByteBuddy` connection internals, private Moonrise/NMS reflection, or raw `.mca` file scrapers (`FAWE`, NMS-reflecting `ProtocolLib`/`Iris`, direct `.mca` tools) are flagged and rejected fail-closed with explicit `DEVIATION_*` diagnostics at boot and via the offline `--audit-plugins` CLI (recommend `WorldEdit` + GoldLeaf's `PaperBulkBlockEditSpi`, Folia-native `PacketEvents`, or `api/anvil-api`).
-- **Developer stock-Folia QA mode:** Pass `-Dgoldleaf.locality.strict=true` on the JVM command line to restore upstream stock-Folia `TickThread` exceptions and `TickHazardMonitor` auditing when testing cross-fork plugin portability.
-
----
-
-## Building from Source
-
-Requires **JDK 25**.
+Existing `.mca` worlds are auto-detected and left untouched (`auto-migrate-mca: false`):
 
 ```bash
-# Apply upstream Paper/Folia and GoldLeaf patches
-./gradlew applyAllPatches
+java -Xms4G -Xmx4G -jar goldleaf-26.3-paperclip.jar --nogui
+```
 
-# Build the runnable Paperclip JAR
+### Offline Plugin Audit (Optional)
+
+Scan a `plugins/` folder before booting the server without starting the world (see [`docs/COMPATIBILITY.md`](./docs/COMPATIBILITY.md) for what plugins work and [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md#2-offline-plugin-audit-runbook---audit-plugins) for all CLI flags):
+
+```bash
+java -jar goldleaf-26.3-paperclip.jar --audit-plugins ./plugins
+```
+
+### Export `.lca` Back to Vanilla `.mca` (Optional)
+
+Losslessly convert an `.lca` world back to vanilla `.mca` with chunk-by-chunk `--verify`:
+
+```bash
+java -jar goldleaf-26.3-paperclip.jar --goldleaf-migrate --from lca --to mca --world ./world --output ./world-mca --verify
+```
+
+### Build from Source
+
+Requires OpenJDK 25 (details in [`docs/BUILDING.md`](./docs/BUILDING.md)). Run both commands in order:
+
+```bash
+./gradlew applyAllPatches
 ./gradlew :folia-server:createPaperclipJar
 ```
 
-For architecture decisions, benchmark tables, and SPI contracts, browse **[`docs/adr/README.md`](./docs/adr/README.md)**.
+**Target support (Open Alpha):** Primary verified target is single-host **Linux `x86_64` on JDK 25** (keep world backups). `linux-aarch64` (QEMU-verified), `windows-x86_64` (CPU/worldgen `.dll`s), macOS, GPU offload, and multi-node sharding (`sharding.enabled: false`) are experimental.
 
 ---
 
-## Upstream Heritage & Licensing
+## Documentation
 
-GoldLeaf stands on the shoulders of [**PaperMC/Folia**](https://github.com/PaperMC/Folia) and [**PaperMC/Paper**](https://github.com/PaperMC/Paper).
+| Doc | Contents |
+| :--- | :--- |
+| [`docs/OVERVIEW.md`](./docs/OVERVIEW.md) | Full overview, hardware tiers, comparison matrix, and `config/goldleaf.yml` |
+| [`docs/COMPATIBILITY.md`](./docs/COMPATIBILITY.md) | Plugin compatibility guide, `--audit-plugins` results, replacements, and `DEVIATION_*` codes |
+| [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md) | Operator runbooks: `config/goldleaf.yml` key reference, `--audit-plugins`, `--goldleaf-migrate`, rollback & release verification |
+| [`docs/testing/SCORECARD.md`](./docs/testing/SCORECARD.md) | Benchmarks: `1->16` core scaling, `9/9` Paper+`GrimAC`, `6/6` farms, SSD [`WAF`](docs/DEFINITIONS.md#waf), `Quicksilver` |
+| [`docs/DEFINITIONS.md`](./docs/DEFINITIONS.md) | Canonical definitions: work classes, rules/gates, disambiguated taxonomies, domain terms & code-bound diagnostic registries |
+| [`docs/testing/`](./docs/testing/README.md) · [`SECURITY.md`](./SECURITY.md) | Testing standards, benchmark/parity methodology, CI/fuzz suites, third-party self-verification, VDP |
+| [`goldleaf-ADR-044`](./docs/adr/goldleaf-ADR-044-lock-free-paper-plugin-compatibility-engine.md) | Lock-free Paper-on-Folia plugin intake, completed Bukkit APIs, fail-closed rules |
+| [`docs/adr/README.md`](./docs/adr/README.md) · [`REGION_LOGIC.md`](./REGION_LOGIC.md) | ADRs `001`-`053` & Folia region scheduler |
+| [`docs/REQUIREMENTS.md`](./docs/REQUIREMENTS.md) · [`docs/TRACEABILITY.md`](./docs/TRACEABILITY.md) | Formal requirements & verification traceability |
+| [`docs/BUILDING.md`](./docs/BUILDING.md) · [`docs/ROADMAP.md`](./docs/ROADMAP.md) | Patch/native build workflow & alpha exit criteria |
+| [`goldleaf-lod-client/README.md`](./goldleaf-lod-client/README.md) · [`packaging/README.md`](./packaging/README.md) | Voxy/DH `.lca` LOD client & CRIU/AOT containers |
 
-- **GoldLeaf server patches & patcher:** Licensed under **GPLv3** (see [`PATCHES-LICENSE`](./PATCHES-LICENSE)).
-- **`.lca` binary specification & `.lca <-> .mca` migration CLI:** Licensed under **MIT** (`api/anvil-api`) for permanent world portability.
+---
+
+## Upstream & Licensing
+
+Upstream: [**PaperMC/Folia**](https://github.com/PaperMC/Folia), [**PaperMC/Paper**](https://github.com/PaperMC/Paper), [**Tuinity/Moonrise**](https://github.com/Tuinity/Moonrise), plus third-party libraries in [`docs/REFERENCES.md`](./docs/REFERENCES.md).
+
+- **Server patches & patcher:** **GPLv3** ([`PATCHES-LICENSE`](./PATCHES-LICENSE); never redistributes Mojang's JAR).
+- **`.lca` spec & `.lca <-> .mca` CLI:** **MIT** (`api/anvil-api`).

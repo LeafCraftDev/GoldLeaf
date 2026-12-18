@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:27:44 -0600
+Subject: [PATCH] Paper-Layer-1: tracking-range walk-in deferred entity
+ hydration hook
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 9db90f1cc2078a35d5c85572c79d9a4e815bcd05..858927a0e988009b6c7ab9ec128c3fc78460fbc3 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -1665,7 +1665,8 @@ public final class RegionizedPlayerChunkLoader {
+                 && ghostHeapRatio >= pager.triggerHeapRatio();
+             final int activeWorkingSetChunks = (2 * (tickViewDistance + effectivePagerMargin) + 1)
+                 * (2 * (tickViewDistance + effectivePagerMargin) + 1);
+-            final ChunkHolderManager chunkHolderManager = ghostCanEvict
++            final int entityTrackingChunks = ca.spottedleaf.moonrise.spi.LazyEntityHydrationSpi.getTrackingRangeChunks(this.world);
++            final ChunkHolderManager chunkHolderManager = (ghostCanEvict || entityTrackingChunks > tickViewDistance)
+                 ? ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                 : null;
+             final boolean directVisualStreamEnabled = pager != null && this.isDirectVisualStreamingAllowedForWorld();
+@@ -1778,48 +1779,68 @@ public final class RegionizedPlayerChunkLoader {
+                         }
+                         if (wantTick) {
+                             this.tickingQueue.enqueue(chunk);
+-                        } else if (ghostCanEvict
+-                            && squareDistance > ghostEvictDist
+-                            && ghostEvictionsThisTick < ghostMaxEvictions
+-                            && sendChunk
+-                            && sentChunk
+-                            && chunkHolderManager != null) {
+-                            final LevelChunk loadedChunk = ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
+-                            if (loadedChunk != null) {
+-                                final boolean isFreshUntouchedOuterChunk = loadedChunk.goldleaf$isGeneratedFresh()
+-                                    && !loadedChunk.goldleaf$isPostGenModified()
+-                                    && !loadedChunk.persistentDataContainer.dirty();
+-                                final boolean eligibleForGhost = isFreshUntouchedOuterChunk
+-                                    || (!loadedChunk.isUnsaved() && ghostHeapAtTrigger);
+-                                if (eligibleForGhost) {
+-                                    final boolean hasOtherTickets = chunkHolderManager.hasOtherChunkTickets(chunkX, chunkZ, PLAYER_TICKET, this.idBoxed);
+-                                    if (pager.shouldEvictOuter(
+-                                        dx,
+-                                        dz,
+-                                        tickViewDistance,
+-                                        ghostHeapRatio,
+-                                        hasOtherTickets,
+-                                        loadedChunk.isUnsaved(),
+-                                        isFreshUntouchedOuterChunk,
+-                                        ghostEvictionsThisTick
+-                                    )) {
+-                                        final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
+-                                        if (holder != null && holder.vanillaChunkHolder != null) {
+-                                            if (this.sentChunks.remove(chunk)) {
+-                                                this.goldleaf$notifyNearbySentChunksChanged(chunk); // GoldLeaf - invalidate chunk isChunkTracked cache
+-                                            }
+-                                            final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
+-                                            if (ch.moonrise$hasChunkBeenSent(this.player)) {
+-                                                ch.moonrise$removeReceivedChunk(this.player);
++                        } else {
++                            if (sendChunk
++                                && entityTrackingChunks > tickViewDistance
++                                && squareDistance <= entityTrackingChunks
++                                && chunkHolderManager != null) {
++                                final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder trackHolder =
++                                    chunkHolderManager.getChunkHolder(chunkX, chunkZ);
++                                if (trackHolder != null
++                                    && trackHolder.getEntityChunk() == null
++                                    && trackHolder.isEntityChunkNBTLoaded()) {
++                                    if (TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
++                                        trackHolder.paper$tryHydrateDeferredEntityChunk();
++                                    } else {
++                                        ((ChunkSystemServerLevel) this.world).moonrise$getChunkTaskScheduler().scheduleChunkTask(
++                                            chunkX, chunkZ, trackHolder::paper$tryHydrateDeferredEntityChunk, Priority.NORMAL
++                                        );
++                                    }
++                                }
++                            }
++                            if (ghostCanEvict
++                                && squareDistance > ghostEvictDist
++                                && ghostEvictionsThisTick < ghostMaxEvictions
++                                && sendChunk
++                                && sentChunk
++                                && chunkHolderManager != null) {
++                                final LevelChunk loadedChunk = ((ChunkSystemLevel) this.world).moonrise$getFullChunkIfLoaded(chunkX, chunkZ);
++                                if (loadedChunk != null) {
++                                    final boolean isFreshUntouchedOuterChunk = loadedChunk.goldleaf$isGeneratedFresh()
++                                        && !loadedChunk.goldleaf$isPostGenModified()
++                                        && !loadedChunk.persistentDataContainer.dirty();
++                                    final boolean eligibleForGhost = isFreshUntouchedOuterChunk
++                                        || (!loadedChunk.isUnsaved() && ghostHeapAtTrigger);
++                                    if (eligibleForGhost) {
++                                        final boolean hasOtherTickets = chunkHolderManager.hasOtherChunkTickets(chunkX, chunkZ, PLAYER_TICKET, this.idBoxed);
++                                        if (pager.shouldEvictOuter(
++                                            dx,
++                                            dz,
++                                            tickViewDistance,
++                                            ghostHeapRatio,
++                                            hasOtherTickets,
++                                            loadedChunk.isUnsaved(),
++                                            isFreshUntouchedOuterChunk,
++                                            ghostEvictionsThisTick
++                                        )) {
++                                            final var holder = chunkHolderManager.getChunkHolder(chunkX, chunkZ);
++                                            if (holder != null && holder.vanillaChunkHolder != null) {
++                                                if (this.sentChunks.remove(chunk)) {
++                                                    this.goldleaf$notifyNearbySentChunksChanged(chunk); // GoldLeaf - invalidate chunk isChunkTracked cache
++                                                }
++                                                final ChunkSystemChunkHolder ch = (ChunkSystemChunkHolder) holder.vanillaChunkHolder;
++                                                if (ch.moonrise$hasChunkBeenSent(this.player)) {
++                                                    ch.moonrise$removeReceivedChunk(this.player);
++                                                }
++                                                this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_GHOST);
++                                                this.pushDelayedTicketOp(
++                                                    ChunkHolderManager.TicketOperation.removeOp(
++                                                        chunk, PLAYER_TICKET, GENERATED_TICKET_LEVEL, this.idBoxed
++                                                    )
++                                                );
++                                                pager.onEvictOuterToGhost(chunk, loadedChunk);
++                                                ghostEvictionsThisTick++;
+                                             }
+-                                            this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_GHOST);
+-                                            this.pushDelayedTicketOp(
+-                                                ChunkHolderManager.TicketOperation.removeOp(
+-                                                    chunk, PLAYER_TICKET, GENERATED_TICKET_LEVEL, this.idBoxed
+-                                                )
+-                                            );
+-                                            pager.onEvictOuterToGhost(chunk, loadedChunk);
+-                                            ghostEvictionsThisTick++;
+                                         }
+                                     }
+                                 }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 97c52b9561591b92774d8097ae77303e5c1c70d6..08ae2b89c695fa2a8e5d046a3135261e8f055424 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -1523,6 +1523,38 @@ public final class NewChunkHolder {
+         }
+     }
+ 
++    /**
++     * Hydrates a previously deferred outer-ring {@code FULL} entity chunk on the owning region
++     * thread when a player walks within entity tracking range under healthy heap (zero blocking
++     * disk I/O: requires {@link #isEntityChunkNBTLoaded()}; {@code F-001}, {@code S-005}).
++     */
++    public boolean paper$tryHydrateDeferredEntityChunk() {
++        TickThread.ensureTickThread(this.world, this.chunkX, this.chunkZ, "Cannot hydrate deferred entity chunk off-main");
++        if (this.unloaded || this.processingFullStatus || this.entityChunk != null) {
++            return false;
++        }
++        if (!this.currentFullChunkStatus.isOrAfter(FullChunkStatus.FULL)) {
++            return false;
++        }
++        if (ca.spottedleaf.moonrise.spi.LazyEntityHydrationSpi.shouldDeferEntityHydration(this.world, this.chunkX, this.chunkZ)) {
++            return false;
++        }
++        if (!this.isEntityChunkNBTLoaded()) {
++            return false;
++        }
++        this.loadInEntityChunk(false);
++        if (this.entityChunk != null) {
++            ((ChunkSystemServerLevel) this.world).moonrise$getEntityLookup().chunkStatusChange(
++                this.chunkX, this.chunkZ, this.currentFullChunkStatus
++            );
++            org.bukkit.craftbukkit.event.CraftEventFactory.callEntitiesLoadEvent(
++                this.world, new ChunkPos(this.chunkX, this.chunkZ), this.entityChunk.getAllEntities()
++            );
++            return true;
++        }
++        return false;
++    }
++
+     /**
+      * Hysteresis entity re-freeze for downgraded outer-ring exploration chunks ({@code goldleaf-ADR-005} Stage 4).
+      * Persists dirty entity state asynchronously via {@link #saveEntities}, unloads eligible passive

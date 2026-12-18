@@ -125,7 +125,7 @@ public final class RegionLocal<T> {
 ```
 
 - **Split/Merge Policy Discipline:** Every `RegionLocal` must explicitly declare its `MergeHandler` and `SplitHandler` (no nullable default that silently drops state). Common policies are supplied as reusable factories (`MergeHandler.discardSource()`, `MergeHandler.mergeWith(...)`, `SplitHandler.resetTargets()`, `SplitHandler.partitionByChunkKey(...)`).
-- **Bootstrap Freeze:** `RegionLocalRegistry.freeze()` runs at the end of `PaperBootstrapSpi#onServerBootstrap` before any `ServerLevel` or `RegionizedWorldData` is constructed.
+- **Bootstrap Freeze:** `RegionLocalRegistry.freeze()` runs at the end of `PaperBootstrapSpi#bootstrap` before any `ServerLevel` or `RegionizedWorldData` is constructed.
 
 #### 3.2 `RegionTickPhaseSpi` (`io.papermc.paper.threadedregions.spi`)
 
@@ -136,7 +136,7 @@ public final class RegionLocal<T> {
 
 - **Ticket-Level Ground Truth (`ChunkLevel.java` / `RegionizedPlayerChunkLoader.java`):** `FULL_CHUNK_LEVEL` (`FULL_LOADED_TICKET_LEVEL` / `GENERATED_TICKET_LEVEL`) is **`33`** (visual-only `FULL` chunks carry a level-`33` ticket in Moonrise), `BLOCK_TICKING_LEVEL` is **`32`**, and `ENTITY_TICKING_LEVEL` (`TICK_TICKET_LEVEL`) is **`31`**.
 - **Admission Trigger:** `ChunkHolderManager` calls `regionizer.addChunk(chunkX, chunkZ)` exclusively when a chunk's ticket level crosses into `<= BLOCK_TICKING_TICKET_LEVEL` (`32`, covering both `BLOCK_TICKING` `32` and `ENTITY_TICKING` `31`), enters the mandatory `1`-chunk collision/fluid halo of an existing `<= 32` chunk, or is targeted by `RegionScheduler.execute(world, cx, cz)` / synchronous mutation.
-- **Clean Demotion & Unload Trigger:** When a chunk's ticket level rises to `>= 33` and it is no longer adjacent to any `<= 32` chunk, `ChunkHolderManager` flushes any dirty state while region-owned (or keeps it admitted if `isUnsaved` / active entities/POI / non-visual tickets remain), then invokes a distinct demotion removal from `ThreadedRegionizer` while leaving its clean, read-only `FULL_COLD` / `Sparse LcaNativeChunk` visual residency intact. Unowned `FULL_COLD` unload cleans up directly without relying on `HolderManagerRegionData#autoSaveQueue` (re-admitting transiently only if a plugin `ChunkUnloadEvent` listener or dirty write requires region-thread context).
+- **Clean Demotion & Unload Trigger:** When a chunk's ticket level rises to `>= 33` and it is no longer adjacent to any `<= 32` chunk, `ChunkHolderManager` flushes any dirty state while region-owned (or keeps it admitted if `isUnsaved` / active entities/POI / non-visual tickets remain), then invokes a distinct demotion removal from `ThreadedRegionizer` while leaving its clean, read-only `FULL_COLD` / `Sparse LcaNativeChunk` visual residency intact. Unowned `FULL_COLD` unload cleans up directly without relying on `ChunkHolderManager.HolderManagerRegionData#autoSaveQueue` (re-admitting transiently only if a plugin `ChunkUnloadEvent` listener or dirty write requires region-thread context).
 - **Cross-Region Read Safety (`F-001`):** Any chunk outside `ThreadedRegionizer` is strictly clean and read-only until promoted back to `<= 32`; any accidental write attempt on a non-admitted chunk fails closed via `TickThread#ensureTickThread` (`S-001`, `S-004`).
 
 ---
@@ -206,7 +206,7 @@ All modifications remain strictly inside `:GoldLeaf:folia-server`:
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/threading/GoldLeafContextualRegionSplitPolicy.java`
   - `GoldLeaf/folia-server/src/main/java/io/papermc/paper/threadedregions/spi/ContextualRegionSplitSpi.java`
 - Foundational OS & Systems Literature:
-  - J. Bonwick, *"The Slab Allocator: An Object-Caching Kernel Memory Allocator,"* *USENIX Summer '94*, and J. Bonwick & J. Adams, *"Magazines and Vmem: Extending the Slab Allocator to Many CPUs and Arbitrary Resources,"* *USENIX ATC '01* (constructed-object caching & `reset()` invariants).
-  - A. Baumann et al., *"The Multikernel: A New OS Architecture for Scalable Multicore Systems,"* *SOSP '09* (Barrelfish shared-nothing scheduling domains).
-  - S. Boyd-Wickizer et al., *"Corey: An Operating System for Many Cores,"* *OSDI '08* (separating address-space residency from per-core scheduling ownership).
+  - J. Bonwick, *"The Slab Allocator: An Object-Caching Kernel Memory Allocator,"* *USENIX Summer 1994 Technical Conference*, pp. 87–98, 1994 ([USENIX](https://www.usenix.org/conference/usenix-summer-1994-technical-conference/slab-allocator-object-caching-kernel)), and J. Bonwick & J. Adams, *"Magazines and Vmem: Extending the Slab Allocator to Many CPUs and Arbitrary Resources,"* *USENIX ATC '01*, pp. 15–34, 2001 ([USENIX PDF](https://www.usenix.org/legacy/event/usenix01/full_papers/bonwick/bonwick.pdf)) (constructed-object caching & `reset()` invariants).
+  - A. Baumann, P. Barham, P.-E. Dagand, T. Harris, R. Isaacs, S. Peter, T. Roscoe, A. Schüpbach, & A. Singhania, *"The Multikernel: A New OS Architecture for Scalable Multicore Systems,"* *22nd ACM SOSP ('09)*, pp. 29–44, 2009, [DOI: 10.1145/1629575.1629579](https://doi.org/10.1145/1629575.1629579) (Barrelfish shared-nothing scheduling domains).
+  - S. Boyd-Wickizer et al., *"Corey: An Operating System for Many Cores,"* *8th USENIX OSDI ('08)*, pp. 43–57, 2008 ([USENIX PDF](https://www.usenix.org/legacy/event/osdi08/tech/full_papers/boyd-wickizer/boyd_wickizer.pdf)) (separating address-space residency from per-core scheduling ownership).
   - Linux Kernel `DEFINE_PER_CPU` (`mm/percpu.c`) and Netfilter / LSM ordered phase hook registries.

@@ -107,3 +107,13 @@ To eliminate inter-shard network amplification on 1 Gbps links and remove any pl
 - **`S-004` (Fail-Closed Durability & Validation):** LRU eviction refuses to delete unuploaded, dirty, open, or locally-leased `.lca` files; malformed/oversized `0x15` frames are rejected with `WARNING` logs; invalid config bounds fail startup closed.
 - **`S-005` (Zero Tick-Thread Blocking I/O):** All cold-store uploads, evictions, and read-through hydrations execute strictly off-tick (dedicated background daemon or Moonrise I/O threads).
 - **Verified By:** `dev.leafcraft.goldleaf.storage.GoldLeafShardedStorageTest` (wired into `GoldLeafTestSuite`).
+
+
+---
+
+## References
+
+- Related ADRs: [`goldleaf-ADR-001`](goldleaf-ADR-001-folia-26x-thin-spi-fork-and-world-engine-plan.md), [`goldleaf-ADR-005`](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md), [`goldleaf-ADR-036`](goldleaf-ADR-036-spatial-load-balanced-placement-and-declustered-raid-redundancy.md)
+- External Literature & Standards:
+  - G. Castagnoli, S. Bräuer, & M. Herrmann, *"Optimization of Cyclic Redundancy-Check Codes with 24 and 32 Parity Bits,"* *IEEE Trans. Communications*, 41(6):883–892, 1993, [DOI: 10.1109/26.231911](https://doi.org/10.1109/26.231911) (CRC-32C framing, [RFC 3385](https://www.rfc-editor.org/info/rfc3385) / [RFC 3720](https://www.rfc-editor.org/info/rfc3720)).
+  - [`PaperMC/Folia`](https://github.com/PaperMC/Folia) (region threading and `TickRegionScheduler` ownership model).

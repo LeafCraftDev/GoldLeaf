@@ -1,0 +1,73 @@
+name: Public Parity & Verification Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Per-target libFuzzer time budget in seconds"
+        required: false
+        type: string
+        default: "10"
+  schedule:
+    - cron: '30 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-parity-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  public-verify:
+    name: Independent Non-GPU Parity & Fuzz Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: 25
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install Native Verification Toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libvulkan-dev
+
+      - name: Apply Patches
+        run: |
+          set -euo pipefail
+          git config --global user.email "no-reply@github.com"
+          git config --global user.name "GitHub Actions"
+          ./gradlew applyAllPatches --console=plain --stacktrace
+
+      - name: Run Portable Parity & Verification Suite
+        run: |
+          set -euo pipefail
+          python3 benchmarks/verify_goldleaf.py parity-suite \
+            --repo-root . \
+            --fuzz-seconds "${{ inputs.fuzz_seconds || '10' }}" \
+            --fuzz-runs 50000 \
+            --out-dir build/reports/public-verify
+
+      - name: Publish Step Summary
+        if: always() && hashFiles('build/reports/public-verify/parity-report.md') != ''
+        run: cat build/reports/public-verify/parity-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Public Verification Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: goldleaf-public-parity-report
+          path: build/reports/public-verify/
+          retention-days: 30

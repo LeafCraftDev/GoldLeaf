@@ -187,6 +187,10 @@ public final class DynamicSimulationDistanceController {
             this.pressureStreak = 0;
         }
 
+        final boolean allFinite = Double.isFinite(regionEwmaMspt)
+            && Double.isFinite(heapUsedRatio)
+            && Double.isFinite(slabUsedRatio);
+
         final boolean underPressure = isSignalPressured(regionEwmaMspt, cfg.pressureMsptMs())
             || isSignalPressured(heapUsedRatio, cfg.heapTriggerRatio())
             || isSignalPressured(slabUsedRatio, cfg.slabTriggerRatio());
@@ -209,7 +213,7 @@ public final class DynamicSimulationDistanceController {
                 this.pressureStreak = 0;
             }
         } else if (calm) {
-            this.pressureStreak = 0;
+            this.pressureStreak = Math.max(0, this.pressureStreak - 2);
             if (this.effectiveSimDistance < safeMaxSim) {
                 this.calmStreak++;
                 if (this.calmStreak >= cfg.stepUpCalmTicks()) {
@@ -221,8 +225,8 @@ public final class DynamicSimulationDistanceController {
                 this.calmStreak = 0;
             }
         } else {
-            this.pressureStreak = 0;
-            this.calmStreak = 0;
+            this.pressureStreak = Math.max(0, this.pressureStreak - 1);
+            this.calmStreak = allFinite ? Math.max(0, this.calmStreak - 1) : 0;
         }
 
         return this.effectiveSimDistance;

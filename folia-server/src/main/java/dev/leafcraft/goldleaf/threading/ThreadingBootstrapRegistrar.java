@@ -10,6 +10,7 @@ import dev.leafcraft.goldleaf.config.HardwareEnvelope;
 import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
 import dev.leafcraft.goldleaf.worldgen.WorldgenWorkerPacer;
 import io.papermc.paper.spi.EntitySleepSpi;
+import io.papermc.paper.spi.NaturalSpawnerSpi;
 import io.papermc.paper.spi.PaperThreadingSpi;
 import io.papermc.paper.spi.PaperVoxelArenaSpi;
 import io.papermc.paper.spi.ParallelMobEngineSpi;
@@ -35,6 +36,7 @@ public final class ThreadingBootstrapRegistrar {
     public static void register(final @Nullable GoldLeafConfig config) {
         GoldLeafRegionLocals.ensureRegistered();
         registerTickPhaseListeners();
+        NaturalSpawnerSpi.register(dev.leafcraft.goldleaf.spawner.GoldLeafParallelSpawner.global());
         TickThreadQuiescentSpi.register(QsbrReclaimer.tickThreadProvider());
         if (config != null && config.threading != null) {
             TickThreadScratchPool.setEnabled(config.threading.scratchPoolEnabled);

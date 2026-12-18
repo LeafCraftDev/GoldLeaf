@@ -7,6 +7,7 @@ import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot;
 import dev.leafcraft.goldleaf.scheduler.GoldLeafPredictPacer;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService;
+import dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals;
 import io.papermc.paper.compute.ComputeService;
 import io.papermc.paper.sharding.ShardStateService;
 import io.papermc.paper.spi.PaperTelemetrySpi;
@@ -82,10 +83,10 @@ public final class TelemetryAndServicesBootstrapRegistrar {
                     1L,
                     0L
                 );
+                final RegionizedWorldData worldData = TickRegionScheduler.getCurrentRegionizedWorldData();
                 // Live /goldleaf hud actionbar dispatch (ADR-011): zero allocations when no subscribers
                 final RegionHealthSnapshot hud = RegionHealthSnapshot.global();
                 if (hud.hasActiveHudSubscribers()) {
-                    final RegionizedWorldData worldData = TickRegionScheduler.getCurrentRegionizedWorldData();
                     if (worldData != null && !worldData.getLocalPlayers().isEmpty()) {
                         final long tickCount = worldData.world != null ? worldData.world.getGameTime() : 0L;
                         RegionHealthSnapshot.RegionMetrics metrics = null;
@@ -118,7 +119,10 @@ public final class TelemetryAndServicesBootstrapRegistrar {
                     }
                 }
                 final long nowNanos = System.nanoTime();
-                final GoldLeafPredictPacer pacer = GoldLeafPredictPacer.global();
+                final GoldLeafPredictPacer regionPacer = worldData != null
+                    ? GoldLeafRegionLocals.PREDICT_PACER.get(worldData)
+                    : null;
+                final GoldLeafPredictPacer pacer = regionPacer != null ? regionPacer : GoldLeafPredictPacer.global();
                 pacer.evaluateLaneBudgetNanos(GoldLeafPredictPacer.WorkLane.OFF_TICK_LCA_IO, msptMs, 40.0, 0L, false, nowNanos);
                 pacer.evaluateLaneBudgetNanos(GoldLeafPredictPacer.WorkLane.CHUNK_GEN_DISPATCH, msptMs, 40.0, 0L, false, nowNanos);
                 pacer.evaluateLaneBudgetNanos(GoldLeafPredictPacer.WorkLane.PACKET_FLUSH, msptMs, 40.0, 0L, false, nowNanos);

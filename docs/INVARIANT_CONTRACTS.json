@@ -93,6 +93,24 @@
       "expected": "false"
     },
     {
+      "id": "CFG-MEM-VRAM-TIER-OFF",
+      "req_id": "REQ-GL-MEM-009",
+      "adr_id": "goldleaf-ADR-053",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "vramChunkTierEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-MEM-TOTAL-RAM-LIMIT",
+      "req_id": "REQ-GL-MEM-009",
+      "adr_id": "goldleaf-ADR-053",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Storage",
+      "field": "totalRamLimitMb",
+      "expected": "0"
+    },
+    {
       "id": "CFG-SCHED-STUB-DEFER",
       "req_id": "REQ-GL-SCHED-006",
       "adr_id": "goldleaf-ADR-039",
@@ -316,6 +334,33 @@
       "nested_class": "Network",
       "field": "connectionPacketRingSize",
       "expected": "256"
+    },
+    {
+      "id": "CFG-NET-LOD-OFF",
+      "req_id": "REQ-GL-NET-010",
+      "adr_id": "goldleaf-ADR-052",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Lod",
+      "field": "enabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-NET-LOD-DISTANT-GEN-OFF",
+      "req_id": "REQ-GL-NET-010",
+      "adr_id": "goldleaf-ADR-052",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Lod",
+      "field": "distantGenEnabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-NET-LOD-ANTIXRAY-SURFACE-ON",
+      "req_id": "REQ-GL-NET-010",
+      "adr_id": "goldleaf-ADR-052",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Lod",
+      "field": "surfaceOnlyWhenAntixray",
+      "expected": "true"
     },
     {
       "id": "CFG-SHARD-OFF",
@@ -580,6 +625,46 @@
       "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/diagnostics/TickHazardMonitor.java",
       "regex": "MAX_BLAME_STACK_FRAMES\\s*=\\s*16\\b",
       "description": "TickHazardMonitor wrong-region stack capture bound must remain 16 frames"
+    },
+    {
+      "id": "NET-LOD-WIRE-CHANNEL",
+      "req_id": "REQ-GL-NET-010",
+      "adr_id": "goldleaf-ADR-052",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/lod/GoldLeafLodWireCodec.java",
+      "regex": "CHANNEL_ID\\s*=\\s*\"goldleaf:lod_v1\"",
+      "description": "GoldLeafLodWireCodec custom channel identifier must remain goldleaf:lod_v1"
+    },
+    {
+      "id": "MEM-CHUNK-LEASE-GROUP-SPI",
+      "req_id": "REQ-GL-MEM-009",
+      "adr_id": "goldleaf-ADR-053",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/storage/GoldLeafOffHeapBlockSectionBacking.java",
+      "regex": "\\badoptIntoChunkLeaseGroup\\s*\\(",
+      "description": "GoldLeafOffHeapBlockSectionBacking must support chunk-level lease-group consolidation (1 fallback Cleaner per chunk)"
+    },
+    {
+      "id": "MEM-QSBR-RETIRE-ACTION",
+      "req_id": "REQ-GL-MEM-009",
+      "adr_id": "goldleaf-ADR-053",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/nativeaccel/QsbrReclaimer.java",
+      "regex": "\\bstatic\\s+void\\s+retireAction\\s*\\(",
+      "description": "QsbrReclaimer must retain epoch-safe retireAction for deterministic manual ActiveSlab slice reclamation"
+    },
+    {
+      "id": "MEM-DYNAMIC-C-BUDGET",
+      "req_id": "REQ-GL-MEM-009",
+      "adr_id": "goldleaf-ADR-053",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/storage/GoldLeafActivePinnedArena.java",
+      "regex": "\\bresolveDynamicOffHeapBudgetBytes\\s*\\(",
+      "description": "GoldLeafActivePinnedArena must preserve unified total-RAM dynamic C off-heap budgeting"
+    },
+    {
+      "id": "MEM-COALESCED-ORE-RUNS",
+      "req_id": "REQ-GL-MEM-009",
+      "adr_id": "goldleaf-ADR-053",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/GpuOrePlacementEngine.java",
+      "regex": "\\bapplyCoalescedOreRuns\\s*\\(",
+      "description": "GpuOrePlacementEngine must coalesce multi-vein section ore runs into single-pass dirty-overlay writes"
     }
   ],
   "forbid_patterns": [
@@ -640,6 +725,17 @@
       "regex": "\\bnew\\s+ArrayList\\s*<[^>]*>\\s*\\(\\s*seenBy\\s*\\)",
       "strip_comments": true,
       "description": "Broadcast encoders must not allocate defensive ArrayList copies of seenBy"
+    },
+    {
+      "id": "PROHIBIT-PER-SLICE-SLAB-CLEANER",
+      "req_id": "REQ-GL-MEM-009",
+      "adr_id": "goldleaf-ADR-053",
+      "globs": [
+        "folia-server/src/main/java/dev/leafcraft/goldleaf/storage/GoldLeafOffHeapBlockSectionBacking.java"
+      ],
+      "regex": "\\bretainSlice\\s*\\(\\s*this\\s*,",
+      "strip_comments": true,
+      "description": "SlabSliceView must not reintroduce per-slice Cleaner PhantomReference registrations (use retainSliceManual + ChunkOffHeapLeaseGroupSpi + QsbrReclaimer.retireAction)"
     }
   ],
   "immutable_files": [

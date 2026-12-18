@@ -109,6 +109,10 @@ public final class NetworkBootstrapRegistrar {
             TechnicalProtocolRegistry.global(),
             config != null ? config.protocols : null
         );
+        BuiltInTechnicalProtocolHandlers.syncLodFromConfig(
+            TechnicalProtocolRegistry.global(),
+            config != null ? config.lod : null
+        );
         ChunkLoadBackpressureSpi.register(new ChunkLoadBackpressureSpi() {
             @Override
             public long evaluate(
@@ -324,7 +328,7 @@ public final class NetworkBootstrapRegistrar {
                 final DecodeTimePacketGuard.ValidationDecision decision = DecodeTimePacketGuard.global().validatePacketBurst(
                     playerId,
                     packetType,
-                    System.currentTimeMillis()
+                    System.nanoTime() / 1_000_000L
                 );
                 if (decision.accepted()) {
                     return 0;

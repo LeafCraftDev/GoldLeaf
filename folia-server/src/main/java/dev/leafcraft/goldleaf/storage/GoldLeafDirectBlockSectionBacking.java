@@ -6,6 +6,7 @@ import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -40,6 +41,26 @@ public final class GoldLeafDirectBlockSectionBacking implements ColdSectionBacki
     private static final int SECTION_VOXELS = LcaBlockSection.SECTION_VOXELS;
     private static final int STATE_ID_MASK = 0x7FFFF;
     private static final int INITIAL_DIRTY_TABLE_CAP = 16;
+    private static final int MAX_POOLED_WIRE_INT_SCRATCH = 64;
+    private static final ConcurrentLinkedQueue<int[]> WIRE_INT_SCRATCH_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger WIRE_INT_SCRATCH_POOL_SIZE = new AtomicInteger();
+
+    private static int[] acquireWireIntScratch() {
+        final int[] pooled = WIRE_INT_SCRATCH_POOL.poll();
+        if (pooled != null) {
+            WIRE_INT_SCRATCH_POOL_SIZE.decrementAndGet();
+            return pooled;
+        }
+        return new int[SECTION_VOXELS];
+    }
+
+    private static void releaseWireIntScratch(final int[] buf) {
+        if (WIRE_INT_SCRATCH_POOL_SIZE.incrementAndGet() <= MAX_POOLED_WIRE_INT_SCRATCH) {
+            WIRE_INT_SCRATCH_POOL.offer(buf);
+        } else {
+            WIRE_INT_SCRATCH_POOL_SIZE.decrementAndGet();
+        }
+    }
 
     private static volatile int cachedGlobalBits;
 
@@ -482,12 +503,16 @@ public final class GoldLeafDirectBlockSectionBacking implements ColdSectionBacki
     public void copyInto(final PalettedContainer<BlockState> destination) {
         final int[] table = this.dirtyTable;
         if (table == null || this.dirtyCount.get() == 0) {
-            final int[] ordinals = new int[SECTION_VOXELS];
-            this.base.materializeOrdinals(ordinals);
-            final int palLen = this.palette.length;
-            for (int i = 0; i < SECTION_VOXELS; i++) {
-                final int ord = ordinals[i];
-                destination.set(i, this.palette[ord < palLen ? ord : 0]);
+            final int[] ordinals = acquireWireIntScratch();
+            try {
+                this.base.materializeOrdinals(ordinals);
+                final int palLen = this.palette.length;
+                for (int i = 0; i < SECTION_VOXELS; i++) {
+                    final int ord = ordinals[i];
+                    destination.set(i, this.palette[ord < palLen ? ord : 0]);
+                }
+            } finally {
+                releaseWireIntScratch(ordinals);
             }
             return;
         }
@@ -576,43 +601,47 @@ public final class GoldLeafDirectBlockSectionBacking implements ColdSectionBacki
 
     private void writeCleanWire(final FriendlyByteBuf buffer, final int globalBits) {
         final int[] runtimeIds = this.base.paletteRuntimeIds();
-        final int[] ordinals = new int[SECTION_VOXELS];
-        this.base.materializeOrdinals(ordinals);
-        if (runtimeIds.length <= 256) {
-            final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(runtimeIds.length - 1));
-            buffer.writeByte(bits);
-            buffer.writeVarInt(runtimeIds.length);
-            for (final int id : runtimeIds) {
-                buffer.writeVarInt(id);
+        final int[] ordinals = acquireWireIntScratch();
+        try {
+            this.base.materializeOrdinals(ordinals);
+            if (runtimeIds.length <= 256) {
+                final int bits = Math.max(4, 32 - Integer.numberOfLeadingZeros(runtimeIds.length - 1));
+                buffer.writeByte(bits);
+                buffer.writeVarInt(runtimeIds.length);
+                for (final int id : runtimeIds) {
+                    buffer.writeVarInt(id);
+                }
+                final int entriesPerLong = 64 / bits;
+                final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
+                int idx = 0;
+                for (int w = 0; w < numLongs; w++) {
+                    long word = 0L;
+                    int shift = 0;
+                    for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
+                        word |= ((long) ordinals[idx]) << shift;
+                        shift += bits;
+                    }
+                    buffer.writeLong(word);
+                }
+                return;
             }
-            final int entriesPerLong = 64 / bits;
+            buffer.writeByte(globalBits);
+            final int entriesPerLong = 64 / globalBits;
             final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
             int idx = 0;
             for (int w = 0; w < numLongs; w++) {
                 long word = 0L;
                 int shift = 0;
                 for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
-                    word |= ((long) ordinals[idx]) << shift;
-                    shift += bits;
+                    final int ord = ordinals[idx];
+                    final int st = runtimeIds[ord < runtimeIds.length ? ord : 0];
+                    word |= ((long) (st & STATE_ID_MASK)) << shift;
+                    shift += globalBits;
                 }
                 buffer.writeLong(word);
             }
-            return;
-        }
-        buffer.writeByte(globalBits);
-        final int entriesPerLong = 64 / globalBits;
-        final int numLongs = (SECTION_VOXELS + entriesPerLong - 1) / entriesPerLong;
-        int idx = 0;
-        for (int w = 0; w < numLongs; w++) {
-            long word = 0L;
-            int shift = 0;
-            for (int e = 0; e < entriesPerLong && idx < SECTION_VOXELS; e++, idx++) {
-                final int ord = ordinals[idx];
-                final int st = runtimeIds[ord < runtimeIds.length ? ord : 0];
-                word |= ((long) (st & STATE_ID_MASK)) << shift;
-                shift += globalBits;
-            }
-            buffer.writeLong(word);
+        } finally {
+            releaseWireIntScratch(ordinals);
         }
     }
 

@@ -32,6 +32,13 @@ public final class ShardPlacementPolicy {
     private static final byte[] EHRW_DOMAIN_PREFIX = "GL-HRW-v1\0".getBytes(StandardCharsets.UTF_8);
     private static final double TWO_POW_53 = (double) (1L << 53);
     private static final double MAX_STRICT_UNIT = Math.nextDown(1.0D);
+    private static final ThreadLocal<MessageDigest> SHA256_LOCAL = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (final NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable in JVM", ex);
+        }
+    });
 
     public static final int MIN_CAPACITY_WEIGHT_MILLI = 250;
     public static final int MAX_CAPACITY_WEIGHT_MILLI = 16_000;
@@ -180,20 +187,17 @@ public final class ShardPlacementPolicy {
         input.putInt(rz);
         input.put((byte) 0);
         input.put(shardBytes);
-        try {
-            final MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            final byte[] hash = digest.digest(input.array());
-            return ((hash[0] & 0xFFL) << 56)
-                | ((hash[1] & 0xFFL) << 48)
-                | ((hash[2] & 0xFFL) << 40)
-                | ((hash[3] & 0xFFL) << 32)
-                | ((hash[4] & 0xFFL) << 24)
-                | ((hash[5] & 0xFFL) << 16)
-                | ((hash[6] & 0xFFL) << 8)
-                | (hash[7] & 0xFFL);
-        } catch (final NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("SHA-256 unavailable in JVM", ex);
-        }
+        final MessageDigest digest = SHA256_LOCAL.get();
+        digest.reset();
+        final byte[] hash = digest.digest(input.array());
+        return ((hash[0] & 0xFFL) << 56)
+            | ((hash[1] & 0xFFL) << 48)
+            | ((hash[2] & 0xFFL) << 40)
+            | ((hash[3] & 0xFFL) << 32)
+            | ((hash[4] & 0xFFL) << 24)
+            | ((hash[5] & 0xFFL) << 16)
+            | ((hash[6] & 0xFFL) << 8)
+            | (hash[7] & 0xFFL);
     }
 
     /**
@@ -273,12 +277,37 @@ public final class ShardPlacementPolicy {
         } else if (!globalUnsaturated.isEmpty()) {
             pool = globalUnsaturated;
         } else {
-            pool = allActive;
+            pool = buildOverloadWeightedPool(allActive, softPlayerCap, msptSoftCeiling);
         }
         final int superX = Math.floorDiv(regionX, SUPER_REGION_SIZE);
         final int superZ = Math.floorDiv(regionZ, SUPER_REGION_SIZE);
         final List<String> ranked = rankCandidatesByEhrw(worldId, superX, superZ, pool, 1);
         return ranked.isEmpty() ? null : ranked.get(0);
+    }
+
+    private static List<ShardCandidate> buildOverloadWeightedPool(
+        final List<ShardCandidate> allActive,
+        final int softPlayerCap,
+        final double msptSoftCeiling
+    ) {
+        final double safePlayerCap = Math.max(1, softPlayerCap);
+        final double safeMsptCeiling = Math.max(1.0D, Double.isFinite(msptSoftCeiling) ? msptSoftCeiling : 40.0D);
+        final List<ShardCandidate> adjusted = new ArrayList<>(allActive.size());
+        for (final ShardCandidate c : allActive) {
+            final double playerOverload = c.activePlayers() / safePlayerCap;
+            final double msptOverload = c.msptMean() / safeMsptCeiling;
+            final double overloadFactor = Math.max(1.0D, Math.max(playerOverload, msptOverload));
+            final int effectiveWeightMilli = clampWeightMilli((int) Math.round(c.capacityWeightMilli() / overloadFactor));
+            adjusted.add(new ShardCandidate(
+                c.shardId(),
+                c.localeGroup(),
+                effectiveWeightMilli,
+                c.activePlayers(),
+                c.msptMean(),
+                c.active()
+            ));
+        }
+        return adjusted;
     }
 
     /**

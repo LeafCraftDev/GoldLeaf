@@ -223,6 +223,15 @@ public interface ColdSectionBackingSpi<T> {
     }
 
     /**
+     * Notifies this cold backing that it has been detached from its owning {@code PalettedContainer}
+     * (e.g., hot-promoted to mutable or replaced by a compacted backing), allowing evacuation
+     * registries to drop tracking state immediately without prematurely invalidating in-flight
+     * concurrent readers ({@code goldleaf-ADR-053}, {@code S-002}).
+     */
+    default void onDetachedFromContainer() {
+    }
+
+    /**
      * Returns a 2-bit Starlight light-opacity hint for this clean cold section:
      * {@code 0} = mixed/unknown (or dirty), {@code 1} = all-opaque non-emitting,
      * {@code 2} = all-transparent non-emitting.

@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.diagnostics;
 
+import dev.leafcraft.goldleaf.compat.intake.CompatIntakeCache;
 import dev.leafcraft.goldleaf.diagnostics.PluginPreflightDiscoveryHook.ArchiveVerdict;
 import dev.leafcraft.goldleaf.diagnostics.PluginPreflightDiscoveryHook.FindingSeverity;
 import dev.leafcraft.goldleaf.diagnostics.PluginPreflightDiscoveryHook.PreflightFinding;
@@ -12,6 +13,8 @@ import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport;
 import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport.CompatDiagnostic;
 import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport.CompatTier;
 import io.github.dailystruggle.bytecode.CompatStaticAnalyzer;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshotCodec;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -59,16 +62,124 @@ public final class BytecodeFoliaPreflightProvider implements PluginPreflightDisc
     public static final String CODE_UNMANAGED_THREAD_SPAWN = "UNMANAGED_THREAD_SPAWN";
     public static final String CODE_UNCLOSED_RESOURCE_LEAK = "UNCLOSED_RESOURCE_LEAK";
     public static final String CODE_SHARED_STATE_RACE = "SHARED_STATE_RACE";
+    public static final String BUNDLED_OWNERSHIP_SNAPSHOT_RESOURCE = "META-INF/goldleaf/server-ownership-contracts.bin";
 
     private static final int MAX_CLASS_BYTES = 2 * 1024 * 1024;
     private static final int MAX_CAUSAL_FINDINGS_PER_JAR = 32;
     private static final int MAX_REPORT_CACHE_ENTRIES = 512;
     private static final ConcurrentHashMap<String, CompatStaticAnalysisReport> REPORT_CACHE_BY_SHA256 =
         new ConcurrentHashMap<>();
+    private static final Object SNAPSHOT_LOCK = new Object();
+    private static volatile boolean bundledSnapshotAttempted;
+    private static volatile ServerOwnershipSnapshot bundledSnapshot;
+    private static volatile ServerOwnershipSnapshot overrideSnapshot;
+    private static volatile CompatIntakeCache defaultDiskCache;
     private static final BytecodeFoliaPreflightProvider INSTANCE = new BytecodeFoliaPreflightProvider();
+
+    public record ArchiveClassification(
+        CompatStaticAnalysisReport report,
+        boolean cacheHit,
+        long elapsedNanos
+    ) {
+    }
 
     public static BytecodeFoliaPreflightProvider instance() {
         return INSTANCE;
+    }
+
+    /**
+     * Loads the bundled {@link #BUNDLED_OWNERSHIP_SNAPSHOT_RESOURCE} once off-tick ({@code S-005})
+     * or returns the active CLI/test override snapshot if configured.
+     *
+     * <p>Corrupt or checksum-failing bundled snapshots log a {@code WARN} and fail closed to
+     * {@code null} ({@code S-004}); absent resources in isolated unit test classpaths fall back
+     * cleanly to static rules.</p>
+     */
+    public static ServerOwnershipSnapshot activeOwnershipSnapshot() {
+        final ServerOwnershipSnapshot override = overrideSnapshot;
+        if (override != null) {
+            return override;
+        }
+        if (bundledSnapshotAttempted) {
+            return bundledSnapshot;
+        }
+        synchronized (SNAPSHOT_LOCK) {
+            if (bundledSnapshotAttempted) {
+                return bundledSnapshot;
+            }
+            bundledSnapshotAttempted = true;
+            final ClassLoader loader = BytecodeFoliaPreflightProvider.class.getClassLoader();
+            if (loader == null) {
+                return null;
+            }
+            try (InputStream in = loader.getResourceAsStream(BUNDLED_OWNERSHIP_SNAPSHOT_RESOURCE)) {
+                if (in == null) {
+                    LOGGER.debug(
+                        "Bundled server ownership snapshot '{}' not present on classpath; using static compatibility rules.",
+                        BUNDLED_OWNERSHIP_SNAPSHOT_RESOURCE
+                    );
+                    return null;
+                }
+                final ServerOwnershipSnapshot loaded = ServerOwnershipSnapshotCodec.readBinary(in);
+                bundledSnapshot = loaded;
+                LOGGER.info(
+                    "Loaded bundled server ownership snapshot '{}' ({} classes, {} methods).",
+                    BUNDLED_OWNERSHIP_SNAPSHOT_RESOURCE,
+                    loaded.classes().size(),
+                    loaded.methodsByKey().size()
+                );
+                return loaded;
+            } catch (final IOException | RuntimeException ex) {
+                LOGGER.warn(
+                    "Failed to load bundled server ownership snapshot '{}' (integrity/codec error per S-004); falling back to static rules.",
+                    BUNDLED_OWNERSHIP_SNAPSHOT_RESOURCE,
+                    ex
+                );
+                bundledSnapshot = null;
+                return null;
+            }
+        }
+    }
+
+    /**
+     * Loads an external server ownership snapshot override from disk (used by {@link OfflinePluginAuditCli}
+     * {@code --ownership-snapshot <path>}) and invalidates the preflight report cache.
+     */
+    public static ServerOwnershipSnapshot loadOwnershipSnapshotOverride(final Path snapshotPath) throws IOException {
+        Objects.requireNonNull(snapshotPath, "snapshotPath");
+        final ServerOwnershipSnapshot loaded = ServerOwnershipSnapshotCodec.readBinary(snapshotPath);
+        setOwnershipSnapshotOverride(loaded);
+        return loaded;
+    }
+
+    /**
+     * Installs or clears an explicit {@link ServerOwnershipSnapshot} override and invalidates
+     * cached archive classification reports so subsequent scans reflect the active contract table.
+     */
+    public static void setOwnershipSnapshotOverride(final ServerOwnershipSnapshot snapshot) {
+        overrideSnapshot = snapshot;
+        REPORT_CACHE_BY_SHA256.clear();
+    }
+
+    /**
+     * Clears any active external snapshot override and resets the archive report cache.
+     */
+    public static void clearOwnershipSnapshotOverride() {
+        setOwnershipSnapshotOverride(null);
+    }
+
+    /**
+     * Configures the optional disk cache used to persist first-load analysis reports across restarts.
+     */
+    public static void setDefaultDiskCache(final CompatIntakeCache cache) {
+        defaultDiskCache = cache;
+    }
+
+    /**
+     * Clears the in-memory archive report cache (used by tests to verify cold disk-cache reload).
+     */
+    public static void clearReportCacheForTest() {
+        REPORT_CACHE_BY_SHA256.clear();
     }
 
     @Override
@@ -170,26 +281,70 @@ public final class BytecodeFoliaPreflightProvider implements PluginPreflightDisc
      * corrupt archives fail closed ({@code S-004}) without polluting the cache.</p>
      */
     public static CompatStaticAnalysisReport classifyArchive(final Path archivePath) {
+        return classifyArchiveWithCache(archivePath, defaultDiskCache).report();
+    }
+
+    /**
+     * Classifies an archive using a two-level content-addressed cache: in-memory SHA-256 cache
+     * backed by an optional disk-persisted {@link CompatIntakeCache} keyed by
+     * {@code (jarSha256, snapshotKey, mcVersion, schemaVersion)} so each plugin JAR is analyzed
+     * once on first load and reloaded in sub-millisecond time on subsequent boots.
+     */
+    public static ArchiveClassification classifyArchiveWithCache(
+        final Path archivePath,
+        final CompatIntakeCache diskCache
+    ) {
         Objects.requireNonNull(archivePath, "archivePath");
+        final long startNanos = System.nanoTime();
+        final ServerOwnershipSnapshot serverContracts = activeOwnershipSnapshot();
+        final String snapshotKey = snapshotCacheKey(serverContracts);
         final String sha256;
         try {
             sha256 = computeSha256Hex(archivePath);
         } catch (final IOException | RuntimeException ex) {
             LOGGER.warn("Failed computing SHA-256 for plugin archive {} (failing closed per S-004)", archivePath, ex);
-            return CompatStaticAnalyzer.analyzeJar(archivePath);
+            final CompatStaticAnalysisReport fallback = CompatStaticAnalyzer.analyzeJar(archivePath, serverContracts);
+            return new ArchiveClassification(fallback, false, System.nanoTime() - startNanos);
         }
-        final CompatStaticAnalysisReport cached = REPORT_CACHE_BY_SHA256.get(sha256);
-        if (cached != null) {
-            return cached;
+        final String memKey = sha256 + "|" + snapshotKey;
+        final CompatStaticAnalysisReport memCached = REPORT_CACHE_BY_SHA256.get(memKey);
+        if (memCached != null) {
+            return new ArchiveClassification(memCached, true, System.nanoTime() - startNanos);
         }
-        final CompatStaticAnalysisReport computed = CompatStaticAnalyzer.analyzeJar(archivePath);
-        if (!computed.corruptArchive()) {
-            if (REPORT_CACHE_BY_SHA256.size() >= MAX_REPORT_CACHE_ENTRIES) {
-                REPORT_CACHE_BY_SHA256.clear();
+        if (diskCache != null) {
+            final CompatStaticAnalysisReport diskCached = diskCache.getCachedAnalysisReport(sha256, snapshotKey);
+            if (diskCached != null) {
+                putMemoryCache(memKey, diskCached);
+                return new ArchiveClassification(diskCached, true, System.nanoTime() - startNanos);
             }
-            REPORT_CACHE_BY_SHA256.put(sha256, computed);
         }
-        return computed;
+        final CompatStaticAnalysisReport computed = CompatStaticAnalyzer.analyzeJar(archivePath, serverContracts);
+        if (!computed.corruptArchive()) {
+            putMemoryCache(memKey, computed);
+            if (diskCache != null) {
+                diskCache.putCachedAnalysisReportOffTick(sha256, snapshotKey, computed);
+            }
+        }
+        return new ArchiveClassification(computed, false, System.nanoTime() - startNanos);
+    }
+
+    private static void putMemoryCache(final String memKey, final CompatStaticAnalysisReport report) {
+        if (REPORT_CACHE_BY_SHA256.size() >= MAX_REPORT_CACHE_ENTRIES) {
+            REPORT_CACHE_BY_SHA256.clear();
+        }
+        REPORT_CACHE_BY_SHA256.put(memKey, report);
+    }
+
+    static String snapshotCacheKey(final ServerOwnershipSnapshot snapshot) {
+        if (snapshot == null) {
+            return "static";
+        }
+        final String raw = snapshot.schemaVersion()
+            + "|" + snapshot.gitRev()
+            + "|" + snapshot.buildTimestampEpochMs()
+            + "|" + snapshot.classes().size()
+            + "|" + snapshot.methodsByKey().size();
+        return CompatIntakeCache.sha256Hex(raw.getBytes(StandardCharsets.UTF_8)).substring(0, 16);
     }
 
     private static String computeSha256Hex(final Path archivePath) throws IOException {
@@ -313,12 +468,18 @@ public final class BytecodeFoliaPreflightProvider implements PluginPreflightDisc
         final FindingKind kind = cf.kind();
         final String code;
         final FindingSeverity severity;
+        String suffix = "";
         switch (kind) {
             case CAUSAL_ASYNC_MAIN_THREAD_SINK -> {
                 code = CODE_ASYNC_MAIN_THREAD_SINK;
-                severity = cf.confidenceTier() == ConfidenceTier.CONFIRMED
-                    ? FindingSeverity.CRITICAL
-                    : FindingSeverity.WARNING;
+                if (isOnlyAdr044BridgedSchedulerSink(cf.causalDefect())) {
+                    severity = FindingSeverity.INFO;
+                    suffix = " [ADR-044 bridged via AffinitySchedulerBridge]";
+                } else {
+                    severity = cf.confidenceTier() == ConfidenceTier.CONFIRMED
+                        ? FindingSeverity.CRITICAL
+                        : FindingSeverity.WARNING;
+                }
             }
             case CAUSAL_SYNC_MAIN_THREAD_IO -> {
                 code = CODE_SYNC_MAIN_THREAD_IO;
@@ -345,8 +506,42 @@ public final class BytecodeFoliaPreflightProvider implements PluginPreflightDisc
             }
         }
         final String msg = "[" + cf.confidenceTier().badge() + "] "
-            + cf.entryPointSymbol() + " -> " + cf.causalDefect();
+            + cf.entryPointSymbol() + " -> " + cf.causalDefect() + suffix;
         return new PreflightFinding(archivePath, code, severity, msg);
+    }
+
+    /**
+     * Reconciles {@code BytecodeCausalGraphScanner} legacy Folia {@code BukkitScheduler} sinks
+     * against GoldLeaf's active {@code goldleaf-ADR-044} {@code AffinitySchedulerBridge} so
+     * bridged scheduler calls are reported as {@code INFO} while genuine unbridged async
+     * world/chunk/entity mutators remain {@code CRITICAL}.
+     */
+    private static boolean isOnlyAdr044BridgedSchedulerSink(final String causalDefect) {
+        if (causalDefect == null || causalDefect.isEmpty()) {
+            return false;
+        }
+        final int open = causalDefect.indexOf('[');
+        final int close = causalDefect.indexOf(']', open + 1);
+        if (open < 0 || close <= open + 1) {
+            return false;
+        }
+        final String[] sinks = causalDefect.substring(open + 1, close).split(",");
+        boolean sawSchedulerSink = false;
+        for (final String rawSink : sinks) {
+            final String sink = rawSink.trim();
+            if (sink.isEmpty()) {
+                continue;
+            }
+            if (sink.startsWith("BukkitScheduler#")
+                || sink.startsWith("BukkitRunnable#")
+                || "Bukkit#getScheduler".equals(sink)
+                || "Server#getScheduler".equals(sink)) {
+                sawSchedulerSink = true;
+            } else {
+                return false;
+            }
+        }
+        return sawSchedulerSink;
     }
 
     private static boolean descriptorDeclaresFoliaSupported(final ZipFile zip, final ZipEntry entry) throws IOException {

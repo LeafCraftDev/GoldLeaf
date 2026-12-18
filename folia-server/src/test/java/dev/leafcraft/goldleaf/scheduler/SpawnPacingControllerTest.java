@@ -140,6 +140,58 @@ class SpawnPacingControllerTest {
     }
 
     @Test
+    @DisplayName("Travel spawn damping stays inactive on healthy 20 TPS regions and engages only under MSPT or entity pressure")
+    void travelSpawnDampingPressureGateContract() {
+        // Healthy 20 TPS region (< 30 ms MSPT and < 400 entities) -> 0% vanilla deviation
+        assertFalse(
+            SpawnPacingController.isTravelDampingActive(true, 30.0D, 400, 12.5D, 120),
+            "Healthy region below both MSPT and entity thresholds must not damp travel spawns"
+        );
+        // Disabled config always returns false even under heavy pressure
+        assertFalse(
+            SpawnPacingController.isTravelDampingActive(false, 30.0D, 400, 55.0D, 1000),
+            "Disabled travel spawn damping must stay off under load"
+        );
+        // MSPT threshold engages damping even with low entity count
+        assertTrue(
+            SpawnPacingController.isTravelDampingActive(true, 30.0D, 400, 30.0D, 50),
+            "MSPT >= enterMspt must engage travel spawn damping"
+        );
+        // Entity-count threshold engages damping even with low MSPT
+        assertTrue(
+            SpawnPacingController.isTravelDampingActive(true, 30.0D, 400, 10.0D, 400),
+            "Region entity count >= enterEntities must engage travel spawn damping"
+        );
+        // Entity-count trigger = 0 disables entity trigger while keeping MSPT trigger
+        assertFalse(
+            SpawnPacingController.isTravelDampingActive(true, 30.0D, 0, 10.0D, 5000),
+            "enterEntities == 0 must disable entity-count trigger"
+        );
+        // enterMspt == 0.0 opts into always-active damping when enabled
+        assertTrue(
+            SpawnPacingController.isTravelDampingActive(true, 0.0D, 400, 5.0D, 10),
+            "enterMspt == 0.0 must engage immediately when enabled"
+        );
+        // Non-finite MSPT falls back safely to entity-count gate only
+        assertFalse(SpawnPacingController.isTravelDampingActive(true, 30.0D, 400, Double.NaN, 100));
+        assertTrue(SpawnPacingController.isTravelDampingActive(true, 30.0D, 400, Double.NaN, 400));
+
+        // Fail-closed validation bounds on new GoldLeafConfig fields
+        final GoldLeafConfig defaults = GoldLeafConfig.defaults();
+        assertTrue(defaults.entities.travelSpawnDampingEnabled);
+        assertEquals(30.0D, defaults.entities.travelSpawnDampingEnterMspt);
+        assertEquals(400, defaults.entities.travelSpawnDampingEnterEntities);
+
+        final GoldLeafConfig badMspt = new GoldLeafConfig();
+        badMspt.entities.travelSpawnDampingEnterMspt = -1.0D;
+        assertThrows(ConfigurateException.class, badMspt::validate);
+
+        final GoldLeafConfig badEntities = new GoldLeafConfig();
+        badEntities.entities.travelSpawnDampingEnterEntities = -5;
+        assertThrows(ConfigurateException.class, badEntities::validate);
+    }
+
+    @Test
     @DisplayName("GoldLeafConfig validates Track A & Track B parameter bounds fail-closed")
     void configValidationRejectsOutOfRangeTrackABFields() {
         final GoldLeafConfig cfg = new GoldLeafConfig();

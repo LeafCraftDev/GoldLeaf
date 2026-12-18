@@ -182,3 +182,10 @@ forbid:
   - `GoldLeaf/docs/adr/goldleaf-ADR-002-sub-tick-interrupt-scheduling-and-latency-tiered-routing.md`
   - `GoldLeaf/docs/adr/goldleaf-ADR-003-gradient-modeled-region-threading-and-small-machine-overhead-elimination.md`
   - `GoldLeaf/docs/adr/goldleaf-ADR-004-worldgen-patching-boundary-and-gpu-offload-spi.md`
+
+- External Literature & Standards:
+  - S. Chambi, D. Lemire, O. Kaser, & R. Godin, *"Better bitmap performance with Roaring bitmaps,"* *Software: Practice and Experience*, 46(5):709–719, 2016, [DOI: 10.1002/spe.2325](https://doi.org/10.1002/spe.2325) / [arXiv:1402.6407](https://arxiv.org/abs/1402.6407).
+  - J. Skilling, *"Programming the Hilbert curve,"* *AIP Conference Proceedings*, 707(1):381–387, 2004, [DOI: 10.1063/1.1751381](https://doi.org/10.1063/1.1751381).
+  - R. W. Hamming, *"Error Detecting and Error Correcting Codes,"* *Bell System Technical Journal*, 29(2):147–160, 1950, [DOI: 10.1002/j.1538-7305.1950.tb00463.x](https://doi.org/10.1002/j.1538-7305.1950.tb00463.x) (SEC-DED `(72,64)` lineage; see also M. Y. Hsiao, *IBM J. Res. Develop.*, 14(4):395–401, 1970).
+  - Y. Collet & M. Kucherawy (Ed.), [RFC 8878: Zstandard Compression and the `application/zstd` Media Type](https://www.rfc-editor.org/info/rfc8878), Feb. 2021; [`facebook/zstd`](https://github.com/facebook/zstd).
+  - [`PaperMC/Folia`](https://github.com/PaperMC/Folia) & [`Tuinity/Moonrise`](https://github.com/Tuinity/Moonrise) (`ChunkSystemRegionFileStorage`).

@@ -925,7 +925,7 @@ int32_t gl_lca_unpack_delta_roaring_avx512(
                     for (; w + 8 <= word_count; w += 8) {
                         uint64_t words8[8];
                         for (int32_t k = 0; k < 8; k++) {
-                            words8[k] = gl_avx512_read_u64_be(payload + pos + k * 8);
+                            words8[k] = gl_avx512_read_u64_be(payload + pos + (ptrdiff_t)k * 8);
                         }
                         pos += 64;
                         if (gl_avx512_vpopcntq_sum8(words8) == 0ULL) {

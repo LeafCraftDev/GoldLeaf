@@ -74,6 +74,9 @@ ALLOCATOR_LIB_CANDIDATES = {
 }
 ZGC_MIN_LOGICAL_CORES = 6
 ZGC_MIN_MAX_HEAP_BYTES = 4 * 1024 * 1024 * 1024
+STATIC_SHARD_ZGC_MIN_HEAP_BYTES = 1536 * 1024 * 1024
+STATIC_SHARD_PRETOUCH_HOST_RAM_BYTES = 8 * 1024 * 1024 * 1024
+GC_PROFILE_CHOICES = ("auto", "zgc", "g1", "static-shard", "static-shard-g1", "none")
 DISPOSABLE_SERVER_ARGS = ("--nogui", "--nojline")
 AOT_CONTROL_PREFIXES = (
     "-XX:AOTCache=",
@@ -338,22 +341,31 @@ def compute_ram_limit_budget(
     total_mb = total_bytes // (1024 * 1024)
     if total_mb < 1024:
         raise ValueError(f"--ram-limit must be >= 1024M (1G), got {ram_limit_spec!r}")
-    is_zgc = (gc_profile or "g1").strip().lower() == "zgc"
-    if total_mb <= 2048:
-        jvm_overhead_mb = 576 if is_zgc else 512
-        offheap_slab_mb = 64
-    elif total_mb <= 4096:
-        jvm_overhead_mb = 896 if is_zgc else 768
-        offheap_slab_mb = 256
-    elif total_mb <= 6144:
-        jvm_overhead_mb = 1088 if is_zgc else 960
-        offheap_slab_mb = 256
-    elif total_mb <= 8192:
-        jvm_overhead_mb = 1152 if is_zgc else 960
-        offheap_slab_mb = 384
+    gc_norm = (gc_profile or "g1").strip().lower()
+    is_static = gc_norm in ("static-shard", "static-shard-g1")
+    if gc_norm == "zgc":
+        is_zgc = True
+    elif gc_norm == "static-shard":
+        is_zgc = total_mb >= 4096
+    elif gc_norm == "auto":
+        is_zgc = total_mb >= 6144
     else:
-        jvm_overhead_mb = 1408 if is_zgc else 1152
-        offheap_slab_mb = 512
+        is_zgc = False
+    if total_mb <= 2048:
+        jvm_overhead_mb = 1216 if is_zgc else 640
+        offheap_slab_mb = 96
+    elif total_mb <= 4096:
+        jvm_overhead_mb = 1920 if is_zgc else 1280
+        offheap_slab_mb = 256 if is_zgc else 384
+    elif total_mb <= 6144:
+        jvm_overhead_mb = 2176 if is_zgc else 1408
+        offheap_slab_mb = 384 if is_zgc else 512
+    elif total_mb <= 8192:
+        jvm_overhead_mb = 2432 if is_zgc else 1600
+        offheap_slab_mb = 384 if is_zgc else 768
+    else:
+        jvm_overhead_mb = 2816 if is_zgc else 1920
+        offheap_slab_mb = 512 if is_zgc else 1024
     gpu_driver_mb = 384 if gpu_enabled else 0
     raw_xmx = total_mb - jvm_overhead_mb - gpu_driver_mb - offheap_slab_mb
     if raw_xmx < 512:
@@ -361,7 +373,9 @@ def compute_ram_limit_budget(
             f"--ram-limit {ram_limit_spec!r} ({total_mb} MiB) leaves only {raw_xmx} MiB for heap (< 512 MiB)"
         )
     xmx_mb = (raw_xmx // 64) * 64
-    if xmx_mb <= 1536:
+    if is_static:
+        xms_mb = xmx_mb
+    elif xmx_mb <= 1536:
         xms_mb = 256
     elif xmx_mb <= 4096:
         xms_mb = 512
@@ -394,7 +408,7 @@ def resolve_jvm_args(
     logical_cores: int | None = None,
     host_ram_bytes: int | None = None,
 ) -> tuple[list[str], str]:
-    if gc_profile not in ("auto", "zgc", "g1", "none"):
+    if gc_profile not in GC_PROFILE_CHOICES:
         raise ValueError(f"Unsupported --gc-profile value: {gc_profile!r}")
     if uncommit_delay < 0:
         raise ValueError(f"--uncommit-delay must be >= 0, got {uncommit_delay}")
@@ -411,6 +425,7 @@ def resolve_jvm_args(
     if soft_max_ram is not None:
         parse_ram_bytes(soft_max_ram)
 
+    detected_ram = detect_host_ram_bytes() if host_ram_bytes is None else max(0, host_ram_bytes)
     if user_xmx_spec is not None:
         try:
             resolved_max_heap_bytes = parse_ram_bytes(user_xmx_spec)
@@ -419,10 +434,10 @@ def resolve_jvm_args(
     elif parsed_max_ram is not None:
         resolved_max_heap_bytes = parsed_max_ram
     else:
-        detected_ram = detect_host_ram_bytes() if host_ram_bytes is None else max(0, host_ram_bytes)
         resolved_max_heap_bytes = detected_ram // 4
 
     cores = logical_cores if logical_cores is not None else (os.cpu_count() or 1)
+    is_static_profile = gc_profile in ("static-shard", "static-shard-g1")
 
     has_user_xms = any(
         (arg.startswith("-Xms") and len(arg) > 4) or arg.startswith("-XX:InitialHeapSize=") for arg in user_args
@@ -432,11 +447,29 @@ def resolve_jvm_args(
     has_user_soft_max = any(arg.startswith("-XX:SoftMaxHeapSize=") for arg in user_args)
     has_user_z_uncommit = any(arg in ("-XX:+ZUncommit", "-XX:-ZUncommit") for arg in user_args)
     has_user_z_uncommit_delay = any(arg.startswith("-XX:ZUncommitDelay=") for arg in user_args)
+    has_user_disable_explicit_gc = any(
+        arg in ("-XX:+DisableExplicitGC", "-XX:-DisableExplicitGC") for arg in user_args
+    )
+    has_user_perf_shared_mem = any(
+        arg in ("-XX:+PerfDisableSharedMem", "-XX:-PerfDisableSharedMem") for arg in user_args
+    )
+    has_user_pre_touch = any(
+        arg in ("-XX:+AlwaysPreTouch", "-XX:-AlwaysPreTouch") for arg in user_args
+    )
+    has_user_unlock_exp = any(arg == "-XX:+UnlockExperimentalVMOptions" for arg in user_args)
     has_user_parallel_ref = any(
         arg in ("-XX:+ParallelRefProcEnabled", "-XX:-ParallelRefProcEnabled") for arg in user_args
     )
     has_user_max_pause = any(arg.startswith("-XX:MaxGCPauseMillis=") for arg in user_args)
+    has_user_max_tenuring = any(arg.startswith("-XX:MaxTenuringThreshold=") for arg in user_args)
+    has_user_g1_region_size = any(arg.startswith("-XX:G1HeapRegionSize=") for arg in user_args)
+    has_user_g1_new_size = any(arg.startswith("-XX:G1NewSizePercent=") for arg in user_args)
+    has_user_g1_max_new_size = any(arg.startswith("-XX:G1MaxNewSizePercent=") for arg in user_args)
     has_user_g1_reserve = any(arg.startswith("-XX:G1ReservePercent=") for arg in user_args)
+    has_user_g1_waste = any(arg.startswith("-XX:G1HeapWastePercent=") for arg in user_args)
+    has_user_g1_mixed_count = any(arg.startswith("-XX:G1MixedGCCountTarget=") for arg in user_args)
+    has_user_g1_mixed_live = any(arg.startswith("-XX:G1MixedGCLiveThresholdPercent=") for arg in user_args)
+    has_user_g1_rset_pct = any(arg.startswith("-XX:G1RSetUpdatingPauseTimePercent=") for arg in user_args)
     has_user_ihop = any(arg.startswith("-XX:InitiatingHeapOccupancyPercent=") for arg in user_args)
     has_user_g1_periodic = any(arg.startswith("-XX:G1PeriodicGCInterval=") for arg in user_args)
     has_user_g1_periodic_load = any(
@@ -451,6 +484,7 @@ def resolve_jvm_args(
     has_user_ci_compiler = any(arg.startswith("-XX:CICompilerCount=") for arg in user_args)
     has_user_netty_arenas = any(arg.startswith("-Dio.netty.allocator.numDirectArenas=") for arg in user_args)
     has_user_netty_max_order = any(arg.startswith("-Dio.netty.allocator.maxOrder=") for arg in user_args)
+    has_user_trim_native_heap = any(arg.startswith("-XX:TrimNativeHeapInterval=") for arg in user_args)
 
     injected: list[str] = []
     if max_ram is not None and user_xmx_spec is None:
@@ -458,6 +492,13 @@ def resolve_jvm_args(
 
     if min_ram is not None and not has_user_xms:
         injected.append(f"-Xms{min_ram.strip()}")
+    elif is_static_profile and not has_user_xms:
+        if user_xmx_spec is not None:
+            injected.append(f"-Xms{user_xmx_spec.strip()}")
+        elif max_ram is not None:
+            injected.append(f"-Xms{max_ram.strip()}")
+        elif resolved_max_heap_bytes > 0:
+            injected.append(f"-Xms{format_ram_flag_value(resolved_max_heap_bytes)}")
     elif gc_profile != "none" and not has_user_xms:
         xms_bytes = (
             min(DEFAULT_MIN_HEAP_BYTES, resolved_max_heap_bytes)
@@ -487,6 +528,14 @@ def resolve_jvm_args(
             selected_profile = "zgc"
         elif gc_profile == "g1":
             selected_profile = "g1"
+        elif gc_profile == "static-shard-g1":
+            selected_profile = "static-shard-g1"
+        elif gc_profile == "static-shard":
+            selected_profile = (
+                "static-shard"
+                if (cores >= ZGC_MIN_LOGICAL_CORES and resolved_max_heap_bytes >= STATIC_SHARD_ZGC_MIN_HEAP_BYTES)
+                else "static-shard-g1"
+            )
         else:
             selected_profile = (
                 "zgc"
@@ -500,6 +549,59 @@ def resolve_jvm_args(
                 injected.append("-XX:+ZUncommit")
             if not has_user_z_uncommit_delay:
                 injected.append(f"-XX:ZUncommitDelay={uncommit_delay}")
+            if soft_max_ram is not None and not has_user_soft_max:
+                injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
+        elif selected_profile == "static-shard":
+            injected.append("-XX:+UseZGC")
+            if not has_user_z_uncommit:
+                if uncommit_delay >= 300:
+                    injected.append("-XX:+ZUncommit")
+                    if not has_user_z_uncommit_delay:
+                        injected.append(f"-XX:ZUncommitDelay={uncommit_delay}")
+                else:
+                    injected.append("-XX:-ZUncommit")
+            if not has_user_disable_explicit_gc:
+                injected.append("-XX:+DisableExplicitGC")
+            if not has_user_perf_shared_mem:
+                injected.append("-XX:+PerfDisableSharedMem")
+            if detected_ram > STATIC_SHARD_PRETOUCH_HOST_RAM_BYTES and not has_user_pre_touch:
+                injected.append("-XX:+AlwaysPreTouch")
+            if soft_max_ram is not None and not has_user_soft_max:
+                injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
+        elif selected_profile == "static-shard-g1":
+            injected.append("-XX:+UseG1GC")
+            if not has_user_parallel_ref:
+                injected.append("-XX:+ParallelRefProcEnabled")
+            if not has_user_disable_explicit_gc:
+                injected.append("-XX:+DisableExplicitGC")
+            if not has_user_perf_shared_mem:
+                injected.append("-XX:+PerfDisableSharedMem")
+            if not has_user_unlock_exp:
+                injected.append("-XX:+UnlockExperimentalVMOptions")
+            if not has_user_max_pause:
+                injected.append("-XX:MaxGCPauseMillis=25")
+            if not has_user_max_tenuring:
+                injected.append("-XX:MaxTenuringThreshold=12")
+            if not has_user_g1_region_size:
+                injected.append("-XX:G1HeapRegionSize=8M")
+            if not has_user_g1_new_size:
+                injected.append("-XX:G1NewSizePercent=30")
+            if not has_user_g1_max_new_size:
+                injected.append("-XX:G1MaxNewSizePercent=45")
+            if not has_user_g1_reserve:
+                injected.append("-XX:G1ReservePercent=20")
+            if not has_user_g1_waste:
+                injected.append("-XX:G1HeapWastePercent=5")
+            if not has_user_g1_mixed_count:
+                injected.append("-XX:G1MixedGCCountTarget=4")
+            if not has_user_ihop:
+                injected.append("-XX:InitiatingHeapOccupancyPercent=30")
+            if not has_user_g1_mixed_live:
+                injected.append("-XX:G1MixedGCLiveThresholdPercent=90")
+            if not has_user_g1_rset_pct:
+                injected.append("-XX:G1RSetUpdatingPauseTimePercent=5")
+            if detected_ram > STATIC_SHARD_PRETOUCH_HOST_RAM_BYTES and not has_user_pre_touch:
+                injected.append("-XX:+AlwaysPreTouch")
             if soft_max_ram is not None and not has_user_soft_max:
                 injected.append(f"-XX:SoftMaxHeapSize={soft_max_ram.strip()}")
         else:
@@ -535,12 +637,12 @@ def resolve_jvm_args(
             )
             injected.append(f"-XX:ReservedCodeCacheSize={code_cache}")
         if cores > HIGH_CORE_CAP_THRESHOLD:
-            if selected_profile in ("g1", "zgc"):
+            if selected_profile in ("g1", "zgc", "static-shard", "static-shard-g1"):
                 if not has_user_parallel_gc_threads:
                     injected.append(f"-XX:ParallelGCThreads={min(cores, 8)}")
                 if not has_user_conc_gc_threads:
                     injected.append(f"-XX:ConcGCThreads={min(max(1, cores // 4), 2)}")
-            if selected_profile == "g1" and not has_user_g1_refinement:
+            if selected_profile in ("g1", "static-shard-g1") and not has_user_g1_refinement:
                 injected.append(f"-XX:G1ConcRefinementThreads={min(cores, 4)}")
             if not has_user_ci_compiler:
                 injected.append(f"-XX:CICompilerCount={min(max(2, cores // 2), 4)}")
@@ -554,6 +656,8 @@ def resolve_jvm_args(
         if not has_user_netty_max_order:
             netty_max_order = TIGHT_2G_NETTY_MAX_ORDER if tight_2g else DEFAULT_NETTY_MAX_ORDER
             injected.append(f"-Dio.netty.allocator.maxOrder={netty_max_order}")
+        if sys.platform == "linux" and java_major >= MIN_LEYDEN_JAVA_MAJOR and not has_user_trim_native_heap:
+            injected.append("-XX:TrimNativeHeapInterval=30000")
 
     return [*injected, *user_args], selected_profile
 
@@ -1211,12 +1315,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--gc-profile",
-        choices=("auto", "zgc", "g1", "none"),
+        choices=GC_PROFILE_CHOICES,
         default="auto",
         help=(
-            "JDK 25 GC/memory profile (default: auto). auto enables -XX:+UseCompactObjectHeaders "
-            "on JDK 25+, selects Generational ZGC with -XX:+ZUncommit on >= 6 cores and >= 4 GiB "
-            "max heap, and tuned G1GC without AlwaysPreTouch otherwise; none injects no GC/header flags."
+            "JDK 25 GC/memory profile (default: auto). auto optimizes workstation idle RSS "
+            "(GenZGC + ZUncommit on >= 6 cores and >= 4 GiB heap, G1 otherwise); static-shard "
+            "uses zero-Full-GC Generational ZGC with -Xms == -Xmx, -XX:-ZUncommit, and PreTouch "
+            "on > 8 GiB hosts (goldleaf-ADR-053); static-shard-g1 uses G1 Tuned "
+            "(MaxGCPauseMillis=25, MaxTenuringThreshold=12, -Xms == -Xmx) for strict-RSS or "
+            "low-core shards; none injects no GC/header flags."
         ),
     )
     parser.add_argument(
@@ -1409,8 +1516,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"MALLOC_ARENA_MAX={ram_budget['malloc_arena_max']}",
                 file=sys.stderr,
             )
+        effective_jvm_args = list(args.jvm_arg)
+        if ram_budget is not None and not any(a.startswith("-Dgoldleaf.ramLimitMb=") for a in effective_jvm_args):
+            effective_jvm_args.append(f"-Dgoldleaf.ramLimitMb={ram_budget['total_mb']}")
         jvm_args, selected_gc_profile = resolve_jvm_args(
-            list(args.jvm_arg),
+            effective_jvm_args,
             java_major=java_major,
             gc_profile=args.gc_profile,
             max_ram=effective_max_ram,

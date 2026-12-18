@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.IntFunction;
@@ -684,6 +686,33 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         }
     }
 
+    private static final int MAX_POOLED_SERIALIZER_SCRATCH = 64;
+    private static final ConcurrentLinkedQueue<SerializerScratch> SERIALIZER_SCRATCH_POOL =
+        new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger SERIALIZER_SCRATCH_POOL_SIZE = new AtomicInteger();
+
+    private static final class SerializerScratch {
+        final int[] mergedVoxels = new int[GoldLeafOffHeapBlockSectionBacking.SECTION_VOXELS];
+        final LcaBlockSection.EncodeScratch encodeScratch = new LcaBlockSection.EncodeScratch();
+    }
+
+    private static SerializerScratch acquireSerializerScratch() {
+        final SerializerScratch pooled = SERIALIZER_SCRATCH_POOL.poll();
+        if (pooled != null) {
+            SERIALIZER_SCRATCH_POOL_SIZE.decrementAndGet();
+            return pooled;
+        }
+        return new SerializerScratch();
+    }
+
+    private static void releaseSerializerScratch(final SerializerScratch scratch) {
+        if (SERIALIZER_SCRATCH_POOL_SIZE.incrementAndGet() <= MAX_POOLED_SERIALIZER_SCRATCH) {
+            SERIALIZER_SCRATCH_POOL.offer(scratch);
+        } else {
+            SERIALIZER_SCRATCH_POOL_SIZE.decrementAndGet();
+        }
+    }
+
     private @Nullable CompoundTag tryBuildDirectFreshLcaEnvelope(
         final SerializableChunkData data,
         final String worldId,
@@ -726,6 +755,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         ListTag highBoundary = null;
         int lowBoundaryCompactFlags = -1;
         int highBoundaryCompactFlags = -1;
+        SerializerScratch dirtyScratch = null;
 
         try {
         for (final SerializableChunkData.SectionData section : data.sectionData()) {
@@ -783,34 +813,30 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                 preEncodedLca[idx] = mat;
                             }
                         } else {
-                            final GoldLeafOffHeapBlockSectionBacking.OffHeapCompactionResult compacted =
-                                offHeap.compactDirtyToOffHeapSlabOffThread(GoldLeafActivePinnedArena.global());
-                            if (compacted != null) {
-                                final GoldLeafOffHeapBlockSectionBacking compactedOffHeap = compacted.compactedBacking();
-                                if (compactedOffHeap == null) {
-                                    final BlockState uniformState = compacted.uniformFallback();
-                                    final int did = prioDict.getOrRegisterBlockDictId(Block.getId(uniformState), uniformState);
-                                    if (did >= 0) {
-                                        preResolvedDictIds[idx] = new int[] {did};
-                                    } else {
-                                        blockPalettes[idx] = new String[] {canonicalBlockStateString(uniformState)};
-                                    }
-                                } else if (compactedOffHeap.isDirectGatherWriteCompatible() && compactedOffHeap.tryPinForGatherWrite()) {
-                                    if (!compactedOffHeap.isDiskReadBacked()) {
+                            // Direct Delta-Roaring Encode for dirty off-heap sections: bypass throwaway
+                            // flat-bitpack ActiveSlab round-trip and encode once from pooled scratch (goldleaf-ADR-053).
+                            if (dirtyScratch == null) {
+                                dirtyScratch = acquireSerializerScratch();
+                            }
+                            final int[] mergedVoxels = dirtyScratch.mergedVoxels;
+                            if (!offHeap.materializeDirtyMergedVoxelsInto(mergedVoxels)) {
+                                // Overlay cleared concurrently before snapshot: fall back cleanly to clean gather-write (S-004).
+                                if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
+                                    if (!offHeap.isDiskReadBacked()) {
                                         if (pinnedOffHeapSlabs == null) {
                                             pinnedOffHeapSlabs = new ArrayList<>(8);
                                         }
-                                        pinnedOffHeapSlabs.add(compactedOffHeap);
+                                        pinnedOffHeapSlabs.add(offHeap);
                                     }
-                                    offHeapLca[idx] = compactedOffHeap.toDirectSectionRef();
-                                    final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(compactedOffHeap.paletteRuntimeIds());
+                                    offHeapLca[idx] = offHeap.toDirectSectionRef();
+                                    final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(offHeap.paletteRuntimeIds());
                                     if (fastDictIds != null) {
                                         preResolvedDictIds[idx] = fastDictIds;
                                     } else {
-                                        blockPalettes[idx] = canonicalPaletteStrings(compactedOffHeap.palette());
+                                        blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
                                     }
                                 } else {
-                                    final LcaBlockSection mat = compactedOffHeap.toMaterializedLcaSection();
+                                    final LcaBlockSection mat = offHeap.toMaterializedLcaSection();
                                     if (mat == null) {
                                         return null;
                                     }
@@ -828,77 +854,41 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                     preEncodedLca[idx] = mat;
                                 }
                             } else {
-                                // Off-heap arena over budget or overlay cleared concurrently: never drop dirty edits (S-004).
-                                final int[] mergedVoxels = offHeap.snapshotDirtyMergedVoxels();
-                                if (mergedVoxels == null) {
-                                    if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
-                                        if (!offHeap.isDiskReadBacked()) {
-                                            if (pinnedOffHeapSlabs == null) {
-                                                pinnedOffHeapSlabs = new ArrayList<>(8);
-                                            }
-                                            pinnedOffHeapSlabs.add(offHeap);
-                                        }
-                                        offHeapLca[idx] = offHeap.toDirectSectionRef();
-                                        final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(offHeap.paletteRuntimeIds());
-                                        if (fastDictIds != null) {
-                                            preResolvedDictIds[idx] = fastDictIds;
-                                        } else {
-                                            blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
-                                        }
+                                final int firstId = mergedVoxels[0];
+                                boolean allUniform = true;
+                                for (int v = 1; v < mergedVoxels.length; v++) {
+                                    if (mergedVoxels[v] != firstId) {
+                                        allUniform = false;
+                                        break;
+                                    }
+                                }
+                                if (allUniform) {
+                                    final BlockState uniformState = Block.stateById(firstId);
+                                    final BlockState resolved = uniformState != null ? uniformState : offHeap.palette()[0];
+                                    final int did = prioDict.getOrRegisterBlockDictId(Block.getId(resolved), resolved);
+                                    if (did >= 0) {
+                                        preResolvedDictIds[idx] = new int[] {did};
                                     } else {
-                                        final LcaBlockSection mat = offHeap.toMaterializedLcaSection();
-                                        if (mat == null) {
-                                            return null;
-                                        }
-                                        final int[] matPalIds = mat.paletteRuntimeIds();
-                                        final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(matPalIds);
-                                        if (fastDictIds != null) {
-                                            preResolvedDictIds[idx] = fastDictIds;
-                                        } else {
-                                            final String[] palStrings = canonicalPaletteStringsFromRuntimeIds(matPalIds);
-                                            if (palStrings == null) {
-                                                return null;
-                                            }
-                                            blockPalettes[idx] = palStrings;
-                                        }
-                                        preEncodedLca[idx] = mat;
+                                        blockPalettes[idx] = new String[] {canonicalBlockStateString(resolved)};
                                     }
                                 } else {
-                                    final int firstId = mergedVoxels[0];
-                                    boolean allUniform = true;
-                                    for (int v = 1; v < mergedVoxels.length; v++) {
-                                        if (mergedVoxels[v] != firstId) {
-                                            allUniform = false;
-                                            break;
-                                        }
+                                    final LcaBlockSection mat =
+                                        LcaBlockSection.encodeFromRuntimeVoxels(mergedVoxels, dirtyScratch.encodeScratch);
+                                    if (mat == null) {
+                                        return null;
                                     }
-                                    if (allUniform) {
-                                        final BlockState uniformState = Block.stateById(firstId);
-                                        final BlockState resolved = uniformState != null ? uniformState : offHeap.palette()[0];
-                                        final int did = prioDict.getOrRegisterBlockDictId(Block.getId(resolved), resolved);
-                                        if (did >= 0) {
-                                            preResolvedDictIds[idx] = new int[] {did};
-                                        } else {
-                                            blockPalettes[idx] = new String[] {canonicalBlockStateString(resolved)};
-                                        }
+                                    final int[] matPalIds = mat.paletteRuntimeIds();
+                                    final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(matPalIds);
+                                    if (fastDictIds != null) {
+                                        preResolvedDictIds[idx] = fastDictIds;
                                     } else {
-                                        final LcaBlockSection mat = LcaBlockSection.encodeFromRuntimeVoxels(mergedVoxels);
-                                        if (mat == null) {
+                                        final String[] palStrings = canonicalPaletteStringsFromRuntimeIds(matPalIds);
+                                        if (palStrings == null) {
                                             return null;
                                         }
-                                        final int[] matPalIds = mat.paletteRuntimeIds();
-                                        final int[] fastDictIds = prioDict.tryResolveBlockPaletteDictIds(matPalIds);
-                                        if (fastDictIds != null) {
-                                            preResolvedDictIds[idx] = fastDictIds;
-                                        } else {
-                                            final String[] palStrings = canonicalPaletteStringsFromRuntimeIds(matPalIds);
-                                            if (palStrings == null) {
-                                                return null;
-                                            }
-                                            blockPalettes[idx] = palStrings;
-                                        }
-                                        preEncodedLca[idx] = mat;
+                                        blockPalettes[idx] = palStrings;
                                     }
+                                    preEncodedLca[idx] = mat;
                                 }
                             }
                         }
@@ -1299,6 +1289,9 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             return null;
         }
         } finally {
+            if (dirtyScratch != null) {
+                releaseSerializerScratch(dirtyScratch);
+            }
             if (gpuPackInputs != null) {
                 for (int i = 0; i < gpuPackInputs.size(); i++) {
                     gpuPackInputs.get(i).releaseOffHeap();
@@ -2109,6 +2102,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
     ) {
         final String worldId = level.dimension().identifier().toString();
         final List<GoldLeafOffHeapBlockSectionBacking> acquiredBackings = new ArrayList<>();
+        final int[] acquiredSectionIndices = new int[level.getSectionsCount()];
         boolean committed = false;
         try {
             final long inhabitedTime = meta.inhabitedTimeTicks();
@@ -2191,7 +2185,11 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             if (offHeapBacking == null) {
                                 return null;
                             }
+                            final int acqIdx = acquiredBackings.size();
                             acquiredBackings.add(offHeapBacking);
+                            if (acqIdx < acquiredSectionIndices.length) {
+                                acquiredSectionIndices[acqIdx] = secIdx;
+                            }
                             attachedInChunk++;
                             final GoldLeafOffHeapBlockSectionBacking.SectionBlockCounts preCounts =
                                 offHeapBacking.computePrecomputedSectionBlockCounts();
@@ -2251,7 +2249,11 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             if (offHeapBacking == null) {
                                 return null;
                             }
+                            final int acqIdx = acquiredBackings.size();
                             acquiredBackings.add(offHeapBacking);
+                            if (acqIdx < acquiredSectionIndices.length) {
+                                acquiredSectionIndices[acqIdx] = secIdx;
+                            }
                             blocks.paper$attachColdBacking(offHeapBacking, airFallback);
                             attachedInChunk++;
                             final GoldLeafOffHeapBlockSectionBacking.SectionBlockCounts preCounts =
@@ -2394,6 +2396,17 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     sparseDescriptor.releaseOffHeapResources();
                 }
                 throw ex;
+            }
+
+            if (!acquiredBackings.isEmpty()) {
+                final GoldLeafChunkOffHeapLeaseGroup leaseGroup =
+                    GoldLeafChunkOffHeapLeaseGroup.getOrCreateForChunk(chunk);
+                if (leaseGroup != null) {
+                    final int limit = Math.min(acquiredBackings.size(), acquiredSectionIndices.length);
+                    for (int i = 0; i < limit; i++) {
+                        acquiredBackings.get(i).adoptIntoChunkLeaseGroup(leaseGroup, acquiredSectionIndices[i]);
+                    }
+                }
             }
 
             if (hasResidual) {

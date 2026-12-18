@@ -1,0 +1,69 @@
+name: Mutation Testing
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Run weekly on Sunday at 04:00 UTC
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  pitest:
+    name: PIT (${{ matrix.group.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - name: control
+            threshold: 60
+          - name: storage
+            threshold: 60
+          - name: sharding
+            threshold: 60
+          - name: compat
+            threshold: 60
+          - name: network-lod
+            threshold: 60
+
+    steps:
+      - name: Checkout Git Repository
+        uses: actions/checkout@v7
+
+      - name: JDK 25
+        uses: actions/setup-java@v5
+        with:
+          java-version: 25
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Apply Patches
+        run: |
+          git config --global user.email "no-reply@github.com"
+          git config --global user.name "GitHub Actions"
+          ./gradlew applyAllPatches --stacktrace
+
+      - name: Compile Server Tests
+        run: ./gradlew :folia-server:testClasses --no-daemon --stacktrace
+
+      - name: Run PIT Mutation Testing
+        env:
+          MUTATION_GROUP: ${{ matrix.group.name }}
+          MUTATION_THRESHOLD: ${{ matrix.group.threshold }}
+        run: |
+          ./gradlew :folia-server:pitest -Pmutation \
+            -PmutationGroup="$MUTATION_GROUP" \
+            -PmutationThreshold="$MUTATION_THRESHOLD" \
+            --no-daemon --stacktrace
+
+      - name: Archive PIT Report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: goldleaf-pitest-report-${{ matrix.group.name }}
+          path: folia-server/build/reports/pitest/
+          if-no-files-found: ignore

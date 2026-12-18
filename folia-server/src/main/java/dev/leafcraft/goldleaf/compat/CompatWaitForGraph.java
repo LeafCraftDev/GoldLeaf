@@ -5,6 +5,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -29,11 +31,14 @@ import org.jspecify.annotations.Nullable;
  */
 public final class CompatWaitForGraph {
 
-    /** Fixed engine node-visit bound preventing unbounded traversal; overflow wounds younger chain. */
+    /** Fixed engine node-visit bound preventing unbounded traversal; overflow wounds strictly youngest chain. */
     public static final int MAX_WFG_NODES = 64;
 
     /** Fixed engine retry cap after wound-wait rollback. */
     public static final int MAX_WOUND_RETRIES = 2;
+
+    /** Hard cap bounding abandoned chain ticket and retry metadata ({@code S-002}). */
+    public static final int MAX_TRACKED_CHAINS = 4_096;
 
     public record WoundDecision(
         long winnerChainId,
@@ -54,9 +59,9 @@ public final class CompatWaitForGraph {
     }
 
     private final ConcurrentLinkedQueue<GraphCommand> mpscInbox = new ConcurrentLinkedQueue<>();
-    private final Map<Long, CausalTicket> ticketsByChain = new HashMap<>();
+    private final Map<Long, CausalTicket> ticketsByChain = new LinkedHashMap<>();
     private final Map<Long, Set<Long>> outgoingWaitEdges = new HashMap<>();
-    private final Map<Long, Integer> retryCounts = new HashMap<>();
+    private final Map<Long, Integer> retryCounts = new LinkedHashMap<>();
     private final LongAdder woundsIssued = new LongAdder();
     private final LongAdder capOverflows = new LongAdder();
     private final Object singleWriterGuard = new Object();
@@ -87,6 +92,7 @@ public final class CompatWaitForGraph {
         Objects.requireNonNull(ticket, "ticket");
         synchronized (this.singleWriterGuard) {
             this.ticketsByChain.put(ticket.chainId(), ticket);
+            boundTrackedChainsLocked(ticket.chainId());
         }
     }
 
@@ -110,7 +116,7 @@ public final class CompatWaitForGraph {
                             decisions.add(d);
                         }
                     }
-                    case ClearChainCommand clear -> clearChainLocked(clear.chainId());
+                    case ClearChainCommand clear -> clearChainLocked(clear.chainId(), true);
                 }
             }
         }
@@ -135,7 +141,7 @@ public final class CompatWaitForGraph {
 
     public void clearChainSync(final long chainId) {
         synchronized (this.singleWriterGuard) {
-            clearChainLocked(chainId);
+            clearChainLocked(chainId, true);
         }
     }
 
@@ -146,6 +152,7 @@ public final class CompatWaitForGraph {
                 return false;
             }
             this.retryCounts.put(chainId, used + 1);
+            boundTrackedChainsLocked(chainId);
             return true;
         }
     }
@@ -157,6 +164,7 @@ public final class CompatWaitForGraph {
     ) {
         final long waiterChain = waiterTicket.chainId();
         this.ticketsByChain.put(waiterChain, waiterTicket);
+        boundTrackedChainsLocked(waiterChain);
 
         if (waiterChain == holderChainId) {
             return issueWoundLocked(waiterChain, waiterChain, resourceKey, false);
@@ -202,7 +210,9 @@ public final class CompatWaitForGraph {
 
         if (overflow) {
             this.capOverflows.increment();
-            return issueWoundLocked(holderChainId, waiterChain, resourceKey, true);
+            final long victim = selectStrictlyYoungestLocked(waiterChain, visited);
+            final long winner = selectStrictlyOldestOtherLocked(victim, waiterChain, visited);
+            return issueWoundLocked(winner, victim, resourceKey, true);
         }
 
         if (cycleFound) {
@@ -234,7 +244,7 @@ public final class CompatWaitForGraph {
         final String resourceKey,
         final boolean capOverflow
     ) {
-        clearChainLocked(woundedChainId);
+        clearChainLocked(woundedChainId, false);
         this.woundsIssued.increment();
         final WoundDecision decision = new WoundDecision(winnerChainId, woundedChainId, resourceKey, capOverflow);
         TickHazardMonitor.recordCompatDeadlockWound(
@@ -249,10 +259,119 @@ public final class CompatWaitForGraph {
         return decision;
     }
 
-    private void clearChainLocked(final long chainId) {
+    private long selectStrictlyYoungestLocked(final long waiterChain, final Set<Long> visited) {
+        long youngest = waiterChain;
+        for (final Long candidateObj : visited) {
+            final long candidate = candidateObj.longValue();
+            if (compareChainOrderLocked(candidate, youngest) > 0) {
+                youngest = candidate;
+            }
+        }
+        return youngest;
+    }
+
+    private long selectStrictlyOldestOtherLocked(final long excludedVictim, final long waiterChain, final Set<Long> visited) {
+        long oldest = Long.MIN_VALUE;
+        boolean found = false;
+        if (waiterChain != excludedVictim) {
+            oldest = waiterChain;
+            found = true;
+        }
+        for (final Long candidateObj : visited) {
+            final long candidate = candidateObj.longValue();
+            if (candidate == excludedVictim) {
+                continue;
+            }
+            if (!found || compareChainOrderLocked(candidate, oldest) < 0) {
+                oldest = candidate;
+                found = true;
+            }
+        }
+        return found ? oldest : excludedVictim;
+    }
+
+    private int compareChainOrderLocked(final long chainA, final long chainB) {
+        if (chainA == chainB) {
+            return 0;
+        }
+        final CausalTicket ticketA = this.ticketsByChain.get(chainA);
+        final CausalTicket ticketB = this.ticketsByChain.get(chainB);
+        if (ticketA != null && ticketB != null) {
+            return ticketA.compareTotalOrder(ticketB);
+        }
+        if (ticketA != null) {
+            return -1;
+        }
+        if (ticketB != null) {
+            return 1;
+        }
+        return Long.compare(chainA, chainB);
+    }
+
+    private void clearChainLocked(final long chainId, final boolean terminal) {
         this.outgoingWaitEdges.remove(chainId);
-        for (final Set<Long> targets : this.outgoingWaitEdges.values()) {
+        final Iterator<Map.Entry<Long, Set<Long>>> it = this.outgoingWaitEdges.entrySet().iterator();
+        while (it.hasNext()) {
+            final Set<Long> targets = it.next().getValue();
             targets.remove(chainId);
+            if (targets.isEmpty()) {
+                it.remove();
+            }
+        }
+        if (terminal) {
+            this.ticketsByChain.remove(chainId);
+            this.retryCounts.remove(chainId);
+        }
+    }
+
+    private void boundTrackedChainsLocked(final long protectedChainId) {
+        if (this.ticketsByChain.size() <= MAX_TRACKED_CHAINS && this.retryCounts.size() <= MAX_TRACKED_CHAINS) {
+            return;
+        }
+        final Set<Long> activeEdgeChains = new HashSet<>(this.outgoingWaitEdges.size() * 2);
+        for (final Map.Entry<Long, Set<Long>> entry : this.outgoingWaitEdges.entrySet()) {
+            activeEdgeChains.add(entry.getKey());
+            activeEdgeChains.addAll(entry.getValue());
+        }
+        evictExcessFromMapLocked(this.ticketsByChain, activeEdgeChains, protectedChainId);
+        evictExcessFromMapLocked(this.retryCounts, activeEdgeChains, protectedChainId);
+    }
+
+    private static <V> void evictExcessFromMapLocked(
+        final Map<Long, V> map,
+        final Set<Long> activeEdgeChains,
+        final long protectedChainId
+    ) {
+        if (map.size() <= MAX_TRACKED_CHAINS) {
+            return;
+        }
+        final Iterator<Map.Entry<Long, V>> it = map.entrySet().iterator();
+        while (it.hasNext() && map.size() > MAX_TRACKED_CHAINS) {
+            final long cid = it.next().getKey().longValue();
+            if (cid != protectedChainId && !activeEdgeChains.contains(cid)) {
+                it.remove();
+            }
+        }
+        if (map.size() > MAX_TRACKED_CHAINS) {
+            final Iterator<Map.Entry<Long, V>> fallback = map.entrySet().iterator();
+            while (fallback.hasNext() && map.size() > MAX_TRACKED_CHAINS) {
+                final long cid = fallback.next().getKey().longValue();
+                if (cid != protectedChainId) {
+                    fallback.remove();
+                }
+            }
+        }
+    }
+
+    public int trackedChainCount() {
+        synchronized (this.singleWriterGuard) {
+            return this.ticketsByChain.size();
+        }
+    }
+
+    public int trackedRetryCount() {
+        synchronized (this.singleWriterGuard) {
+            return this.retryCounts.size();
         }
     }
 

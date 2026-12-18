@@ -12,6 +12,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -38,11 +39,13 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final int MAX_HYSTERESIS_REGIONS = 4096;
     private static final int AUTO_SCALE_MAX_WORKERS_CAP = 16;
+    public static final long DEFAULT_DISPATCH_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(500L);
 
     private volatile boolean enabled;
     private volatile double enterMspt;
     private volatile double exitMspt;
     private volatile int maxWorkers;
+    private final long dispatchTimeoutNanos;
 
     /**
      * Resolves configured {@code maxWorkers} ({@code 0} = auto-scale to configured tick threads
@@ -66,6 +69,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
     private final Object poolLock = new Object();
     private volatile @Nullable ExecutorService workerPool;
     private volatile int poolSize;
+    private final AtomicInteger activeFanOutWorkers = new AtomicInteger();
 
     private final AtomicLong parallelDispatches = new AtomicLong();
     private final AtomicLong workerExceptionFallbacks = new AtomicLong();
@@ -83,7 +87,8 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
             maxWorkers,
             TickRegionScheduler::getAvailableIdleTickThreads,
             TickRegionScheduler::getCurrentRegionRollingMspt5s,
-            RegionReadOnlyFanOut::currentRegionId
+            RegionReadOnlyFanOut::currentRegionId,
+            DEFAULT_DISPATCH_TIMEOUT_NANOS
         );
     }
 
@@ -96,9 +101,32 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
         final DoubleSupplier regionMsptSupplier,
         final LongSupplier regionIdSupplier
     ) {
+        this(
+            enabled,
+            enterMspt,
+            exitMspt,
+            maxWorkers,
+            idleWorkersSupplier,
+            regionMsptSupplier,
+            regionIdSupplier,
+            DEFAULT_DISPATCH_TIMEOUT_NANOS
+        );
+    }
+
+    RegionReadOnlyFanOut(
+        final boolean enabled,
+        final double enterMspt,
+        final double exitMspt,
+        final int maxWorkers,
+        final IntUnaryOperator idleWorkersSupplier,
+        final DoubleSupplier regionMsptSupplier,
+        final LongSupplier regionIdSupplier,
+        final long dispatchTimeoutNanos
+    ) {
         this.idleWorkersSupplier = idleWorkersSupplier;
         this.regionMsptSupplier = regionMsptSupplier;
         this.regionIdSupplier = regionIdSupplier;
+        this.dispatchTimeoutNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(1L), dispatchTimeoutNanos);
         this.reconfigure(enabled, enterMspt, exitMspt, maxWorkers);
     }
 
@@ -180,6 +208,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
         if (idle < 1) {
             return false;
         }
+        final int effectiveMax = resolveEffectiveMaxWorkers(this.maxWorkers);
         final int effectiveMin = Math.max(1, minChunkPerWorker);
         final int maxSlicesByWork = totalItems / effectiveMin;
         final int totalSlices = Math.min(1 + idle, maxSlicesByWork);
@@ -187,57 +216,69 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
             return false;
         }
 
-        final ExecutorService pool = this.ensurePool(resolveEffectiveMaxWorkers(this.maxWorkers));
-        if (pool == null || pool.isShutdown()) {
+        final int workerSlices = this.tryAcquireWorkerPermits(totalSlices - 1, effectiveMax);
+        if (workerSlices <= 0) {
             return false;
         }
 
-        final int workerSlices = totalSlices - 1;
-        final int baseSlice = totalItems / totalSlices;
-        final int remainder = totalItems % totalSlices;
+        final ExecutorService pool = this.ensurePool(effectiveMax);
+        if (pool == null || pool.isShutdown()) {
+            this.activeFanOutWorkers.addAndGet(-workerSlices);
+            return false;
+        }
 
+        final int activeParticipants = workerSlices + 1;
+        final int chunkSize = Math.max(effectiveMin, Math.max(1, totalItems / Math.max(1, activeParticipants * 4)));
+        final AtomicInteger nextIndex = new AtomicInteger(0);
         final CountDownLatch latch = new CountDownLatch(workerSlices);
         final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
 
-        int offset = baseSlice + (0 < remainder ? 1 : 0);
-        final int ownerEnd = offset;
-
         int submitted = 0;
-        for (int s = 1; s < totalSlices; s++) {
-            final int sliceStart = offset;
-            final int sliceLen = baseSlice + (s < remainder ? 1 : 0);
-            final int sliceEnd = sliceStart + sliceLen;
-            offset = sliceEnd;
+        for (int s = 0; s < workerSlices; s++) {
             try {
                 pool.execute(() -> {
                     QsbrReclaimer.enterOnline();
                     try {
-                        if (firstFailure.get() == null) {
-                            rangeAction.accept(sliceStart, sliceEnd);
+                        while (firstFailure.get() == null) {
+                            final int start = nextIndex.getAndAdd(chunkSize);
+                            if (start >= totalItems) {
+                                break;
+                            }
+                            final int end = Math.min(totalItems, start + chunkSize);
+                            rangeAction.accept(start, end);
                         }
                     } catch (final Throwable t) {
                         firstFailure.compareAndSet(null, t);
                     } finally {
                         QsbrReclaimer.exitToQuiescent();
+                        this.activeFanOutWorkers.decrementAndGet();
                         latch.countDown();
                     }
                 });
                 submitted++;
             } catch (final RejectedExecutionException ex) {
                 firstFailure.compareAndSet(null, ex);
-                // Count down remaining unsubmitted slices
-                for (int rem = s; rem < totalSlices; rem++) {
+                final int unsubmitted = workerSlices - s;
+                this.activeFanOutWorkers.addAndGet(-unsubmitted);
+                for (int rem = s; rem < workerSlices; rem++) {
                     latch.countDown();
                 }
                 break;
             }
         }
 
-        // Owning TickThread executes slice 0 immediately so it never idles while workers run
+        // Owning TickThread participates in dynamic work-stealing so it never idles while workers run
         if (firstFailure.get() == null) {
             QsbrReclaimer.enterOnline();
             try {
-                rangeAction.accept(0, ownerEnd);
+                while (firstFailure.get() == null) {
+                    final int start = nextIndex.getAndAdd(chunkSize);
+                    if (start >= totalItems) {
+                        break;
+                    }
+                    final int end = Math.min(totalItems, start + chunkSize);
+                    rangeAction.accept(start, end);
+                }
             } catch (final Throwable t) {
                 firstFailure.compareAndSet(null, t);
             } finally {
@@ -245,14 +286,38 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
             }
         }
 
+        final long deadlineNanos = System.nanoTime() + this.dispatchTimeoutNanos;
         boolean interrupted = false;
+        boolean completed = false;
         while (true) {
-            try {
-                latch.await();
+            final long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0L) {
+                completed = latch.getCount() == 0L;
                 break;
-            } catch (final InterruptedException e) { // NOSONAR java:S2142 interrupt status restored immediately after latch drains
+            }
+            try {
+                if (latch.await(remaining, TimeUnit.NANOSECONDS)) {
+                    completed = true;
+                    break;
+                }
+            } catch (final InterruptedException e) { // NOSONAR java:S2142 interrupt status restored after bounded await
                 interrupted = true;
             }
+        }
+        if (!completed) {
+            firstFailure.compareAndSet(null, new TimeoutException(
+                "Read-only fan-out timed out after " + TimeUnit.NANOSECONDS.toMillis(this.dispatchTimeoutNanos) + " ms"
+            ));
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            this.workerExceptionFallbacks.incrementAndGet();
+            LOGGER.warn(
+                "[GoldLeaf-ReadFanOut S-004] Timed out awaiting read-only fan-out workers after {} ms (submitted={}); falling back to serial execution",
+                TimeUnit.NANOSECONDS.toMillis(this.dispatchTimeoutNanos),
+                submitted
+            );
+            return false;
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
@@ -271,6 +336,23 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
 
         this.parallelDispatches.incrementAndGet();
         return true;
+    }
+
+    private int tryAcquireWorkerPermits(final int requested, final int maxPermits) {
+        if (requested <= 0 || maxPermits <= 0) {
+            return 0;
+        }
+        while (true) {
+            final int current = this.activeFanOutWorkers.get();
+            final int available = maxPermits - current;
+            if (available <= 0) {
+                return 0;
+            }
+            final int grant = Math.min(requested, available);
+            if (this.activeFanOutWorkers.compareAndSet(current, current + grant)) {
+                return grant;
+            }
+        }
     }
 
     private @Nullable ExecutorService ensurePool(final int desiredWorkers) {

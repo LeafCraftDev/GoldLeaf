@@ -2,6 +2,13 @@ package dev.leafcraft.goldleaf.diagnostics;
 
 import dev.leafcraft.goldleaf.compat.intake.CompatIntakeCache;
 import dev.leafcraft.goldleaf.compat.intake.PaperCompatIntakeTransformer;
+import io.github.dailystruggle.bytecode.ownership.OwnershipLattice.BridgeStatus;
+import io.github.dailystruggle.bytecode.ownership.OwnershipLattice.ObjectOwnership;
+import io.github.dailystruggle.bytecode.ownership.OwnershipLattice.ThreadDomain;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot.ClassOwnershipEntry;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshot.MethodOwnershipSummary;
+import io.github.dailystruggle.bytecode.ownership.ServerOwnershipSnapshotCodec;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -39,6 +46,7 @@ class PluginPreflightAndHazardTest {
         TickHazardMonitor.resetCounters();
         TickHazardMonitor.setActive(false);
         TickHazardMonitor.setBlameObserverForTest(null);
+        TickHazardMonitor.setHazardLogObserverForTest(null);
     }
 
     @Test
@@ -330,6 +338,220 @@ class PluginPreflightAndHazardTest {
             TickHazardMonitor.setBlameObserverForTest(null);
             TickHazardMonitor.setClassOwnerResolver(prevResolver);
         }
+    }
+
+    @Test
+    void offlineAuditCliSupportsOwnershipSnapshotOverrideAndFailsClosedOnCorruptFile(@TempDir final Path tempDir)
+        throws Exception {
+        final Path pluginsDir = tempDir.resolve("plugins");
+        Files.createDirectories(pluginsDir);
+
+        // Build a minimal plugin JAR whose Runnable#run calls org/bukkit/World#setBlock
+        final Path pluginJar = pluginsDir.resolve("async-world-plugin.jar");
+        final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/AsyncWorldTask", null,
+            "java/lang/Object", new String[]{"java/lang/Runnable"});
+        final MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
+        run.visitCode();
+        run.visitInsn(Opcodes.ACONST_NULL);
+        run.visitInsn(Opcodes.ACONST_NULL);
+        run.visitMethodInsn(Opcodes.INVOKEINTERFACE, "org/bukkit/World", "setBlock", "(Ljava/lang/Object;)V", true);
+        run.visitInsn(Opcodes.RETURN);
+        run.visitMaxs(2, 1);
+        run.visitEnd();
+        cw.visitEnd();
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(pluginJar))) {
+            zos.putNextEntry(new ZipEntry("plugin.yml"));
+            zos.write("name: AsyncWorldPlugin\nversion: 1.0\nmain: com.example.AsyncWorldTask\n"
+                .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("com/example/AsyncWorldTask.class"));
+            zos.write(cw.toByteArray());
+            zos.closeEntry();
+        }
+
+        // Write a valid compact ServerOwnershipSnapshot requiring REGION_TICK for World#setBlock
+        final Path snapshotFile = tempDir.resolve("contracts.bin");
+        final MethodOwnershipSummary worldSetBlock = new MethodOwnershipSummary(
+            "org/bukkit/World", "setBlock", "(Ljava/lang/Object;)V",
+            ThreadDomain.REGION_TICK, List.of(ObjectOwnership.OWNED_CURRENT_REGION),
+            ObjectOwnership.UNKNOWN, BridgeStatus.NONE, java.util.Set.of(), false, true, "fp-world"
+        );
+        final ServerOwnershipSnapshot snap = new ServerOwnershipSnapshot(
+            ServerOwnershipSnapshot.SCHEMA_VERSION,
+            true,
+            1L,
+            "test-rev",
+            java.util.Map.of("org/bukkit/World", new ClassOwnershipEntry(
+                "org/bukkit/World", "sha", null, List.of(), List.of(worldSetBlock)
+            )),
+            List.of(),
+            java.util.Map.of()
+        );
+        ServerOwnershipSnapshotCodec.writeBinary(snapshotFile, snap);
+
+        final OfflinePluginAuditCli.Options parsed = OfflinePluginAuditCli.parseArgs(new String[]{
+            "--dir", pluginsDir.toString(),
+            "--ownership-snapshot", snapshotFile.toString(),
+            "--fail-on-warn"
+        });
+        assertEquals(snapshotFile, parsed.ownershipSnapshot());
+
+        final OfflinePluginAuditCli.AuditResult auditResult = OfflinePluginAuditCli.run(parsed);
+        assertEquals(1, auditResult.exitCode(),
+            "--fail-on-warn must return exit=1 when unbridged OWNERSHIP_OFF_THREAD_CALL is flagged");
+        assertTrue(auditResult.report().findings().stream()
+                .anyMatch(f -> "OWNERSHIP_OFF_THREAD_CALL".equals(f.code())),
+            "Expected OWNERSHIP_OFF_THREAD_CALL finding from --ownership-snapshot override, got: "
+                + auditResult.report().findings());
+
+        // Corrupt snapshot file must fail closed with exit code 2 and CRITICAL diagnostic (S-004)
+        final Path corruptFile = tempDir.resolve("corrupt.bin");
+        Files.write(corruptFile, new byte[]{'B', 'A', 'D', '!', 0, 1, 2, 3});
+        final OfflinePluginAuditCli.Options corruptOpts = OfflinePluginAuditCli.parseArgs(new String[]{
+            "--dir", pluginsDir.toString(),
+            "--ownership-snapshot", corruptFile.toString()
+        });
+        final OfflinePluginAuditCli.AuditResult corruptResult = OfflinePluginAuditCli.run(corruptOpts);
+        assertEquals(2, corruptResult.exitCode());
+        assertTrue(corruptResult.report().findings().stream()
+            .anyMatch(f -> "OWNERSHIP_SNAPSHOT_LOAD_ERROR".equals(f.code())));
+    }
+
+    @Test
+    void firstLoadDiskCachePersistsReloadsFailsClosedOnCorruptionAndPreservesLastReport(@TempDir final Path tempDir)
+        throws IOException {
+        final Path pluginJar = tempDir.resolve("sample-first-load.jar");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(pluginJar))) {
+            zos.putNextEntry(new ZipEntry("plugin.yml"));
+            zos.write("name: FirstLoadSample\nversion: 1.0\nfolia-supported: true\n".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("sample/SafeCmd.class"));
+            zos.write(buildWrongRegionTriggerClass("sample/SafeCmd"));
+            zos.closeEntry();
+        }
+
+        final CompatIntakeCache diskCache = new CompatIntakeCache(tempDir, "26.3");
+        BytecodeFoliaPreflightProvider.clearReportCacheForTest();
+
+        // 1. First load: cache miss -> persists atomic report to disk
+        final BytecodeFoliaPreflightProvider.ArchiveClassification first =
+            BytecodeFoliaPreflightProvider.classifyArchiveWithCache(pluginJar, diskCache);
+        assertFalse(first.cacheHit(), "First load must perform full analysis (cacheHit=false)");
+        assertNotNull(first.report());
+
+        final String jarSha = CompatIntakeCache.sha256Hex(pluginJar);
+        final String snapKey = BytecodeFoliaPreflightProvider.snapshotCacheKey(
+            BytecodeFoliaPreflightProvider.activeOwnershipSnapshot()
+        );
+        final Path cachedFile = diskCache.resolveAnalysisReportPath(jarSha, snapKey);
+        assertTrue(Files.isRegularFile(cachedFile), "First load must persist report to " + cachedFile);
+
+        // 2. Simulate restart by clearing RAM cache -> second load must hit disk cache!
+        BytecodeFoliaPreflightProvider.clearReportCacheForTest();
+        final BytecodeFoliaPreflightProvider.ArchiveClassification second =
+            BytecodeFoliaPreflightProvider.classifyArchiveWithCache(pluginJar, diskCache);
+        assertTrue(second.cacheHit(), "Second load after restart must reload from disk cache (cacheHit=true)");
+        assertEquals(first.report(), second.report(), "Disk-cached report must round-trip losslessly");
+
+        // 3. Corrupt cached report on disk -> fail closed (S-004) and recompute cleanly!
+        Files.write(cachedFile, new byte[]{'G', 'L', 'A', 'R', 0, 1, 9, 9, 9, 9});
+        BytecodeFoliaPreflightProvider.clearReportCacheForTest();
+        final BytecodeFoliaPreflightProvider.ArchiveClassification recovered =
+            BytecodeFoliaPreflightProvider.classifyArchiveWithCache(pluginJar, diskCache);
+        assertFalse(recovered.cacheHit(), "Corrupt disk cache must fail closed to fresh analysis");
+        assertEquals(first.report(), recovered.report());
+
+        // 4. PluginPreflightDiscoveryHook#runPreflight(List.of()) must not clobber a prior non-empty lastReport
+        PluginPreflightDiscoveryHook.registerProvider(archive -> List.of());
+        PluginPreflightDiscoveryHook.runPreflight(List.of(pluginJar), false);
+        assertEquals(1, PluginPreflightDiscoveryHook.lastReport().scannedArchives().size());
+        PluginPreflightDiscoveryHook.runPreflight(List.of(), false);
+        assertEquals(1, PluginPreflightDiscoveryHook.lastReport().scannedArchives().size(),
+            "Empty secondary directory scan must preserve prior non-empty preflight report");
+    }
+
+    @Test
+    void mapCausalFindingDowngradesAdr044BridgedSchedulerButKeepsUnbridgedWorldSinkCritical(@TempDir final Path tempDir) {
+        final Path jar = tempDir.resolve("bridge-check.jar");
+        final io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.CausalFinding bridged =
+            new io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.CausalFinding(
+                "F-1",
+                "bridge-check.jar",
+                2,
+                io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.FindingKind.CAUSAL_ASYNC_MAIN_THREAD_SINK,
+                io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.ConfidenceTier.CONFIRMED,
+                100,
+                "sample.Listener#onJoin",
+                "folia-supported: true",
+                "Active entrypoint Listener#onJoin causally reaches Folia runtime exception sink [Bukkit#getScheduler, BukkitScheduler#runTaskLater] without a Folia branch guard.",
+                "Use RegionScheduler",
+                List.of("sample.Listener#onJoin -> BukkitScheduler#runTaskLater"),
+                ""
+            );
+        final PluginPreflightDiscoveryHook.PreflightFinding mappedBridged =
+            BytecodeFoliaPreflightProvider.mapCausalFinding(jar, bridged);
+        assertEquals(PluginPreflightDiscoveryHook.FindingSeverity.INFO, mappedBridged.severity(),
+            "ADR-044 bridged BukkitScheduler sink must downgrade from CRITICAL to INFO");
+
+        final io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.CausalFinding unbridged =
+            new io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.CausalFinding(
+                "F-2",
+                "bridge-check.jar",
+                2,
+                io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.FindingKind.CAUSAL_ASYNC_MAIN_THREAD_SINK,
+                io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.ConfidenceTier.CONFIRMED,
+                100,
+                "sample.AsyncWorker#run",
+                "folia-supported: true",
+                "Async task reaches main-thread world mutator sink [World#setBlock] off region thread.",
+                "Dispatch to RegionScheduler",
+                List.of("sample.AsyncWorker#run -> World#setBlock"),
+                ""
+            );
+        final PluginPreflightDiscoveryHook.PreflightFinding mappedUnbridged =
+            BytecodeFoliaPreflightProvider.mapCausalFinding(jar, unbridged);
+        assertEquals(PluginPreflightDiscoveryHook.FindingSeverity.CRITICAL, mappedUnbridged.severity(),
+            "Unbridged async world mutator sink must remain CRITICAL");
+    }
+
+    @Test
+    void hazardMonitorEmitsOffTickHazardLogsAndSummaryWhenActive() throws Exception {
+        final String callerThread = Thread.currentThread().getName();
+        final java.util.List<String> logged = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(3);
+        final AtomicReference<String> workerThread = new AtomicReference<>();
+
+        TickHazardMonitor.setHazardLogObserverForTest(msg -> {
+            workerThread.set(Thread.currentThread().getName());
+            logged.add(msg);
+            latch.countDown();
+        });
+
+        // Inactive: nothing emitted and summary reflects zero counts
+        TickHazardMonitor.recordSyncChunkLoad("world", 1, 2, "TestCaller");
+        assertTrue(logged.isEmpty());
+        assertTrue(TickHazardMonitor.formatSummaryLine().contains("active=false"));
+        assertTrue(TickHazardMonitor.formatSummaryLine().contains("syncChunkLoads=0"));
+
+        // Active: emits structured off-tick [GoldLeaf-Hazard] lines and exact summary counters
+        TickHazardMonitor.setActive(true);
+        TickHazardMonitor.recordSyncChunkLoad("world", 3, 4, "TestPlugin#load");
+        TickHazardMonitor.recordTickIfStalled(7L, TimeUnit.MILLISECONDS.toNanos(180), "region_tick");
+        TickHazardMonitor.recordWrongRegionAccess("wrong region", "chunk=(3,4)");
+
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "expected 3 async hazard log events");
+        assertNotNull(workerThread.get());
+        assertNotEquals(callerThread, workerThread.get(), "hazard logging must execute off the calling tick thread");
+        assertTrue(logged.stream().anyMatch(m -> m.startsWith("[GoldLeaf-Hazard] SYNC_CHUNK_LOAD ") && m.contains("TestPlugin#load")));
+        assertTrue(logged.stream().anyMatch(m -> m.startsWith("[GoldLeaf-Hazard] TICK_STALL ") && m.contains("region=7")));
+        assertTrue(logged.stream().anyMatch(m -> m.startsWith("[GoldLeaf-Hazard] WRONG_REGION_ACCESS ") && m.contains("wrong region")));
+
+        final String summary = TickHazardMonitor.formatSummaryLine();
+        assertTrue(summary.startsWith("[GoldLeaf-Hazard-Summary] active=true"));
+        assertTrue(summary.contains("syncChunkLoads=1"));
+        assertTrue(summary.contains("tickStalls=1"));
+        assertTrue(summary.contains("wrongRegionAccesses=1"));
     }
 
     private static byte[] buildWrongRegionTriggerClass(final String internalName) {

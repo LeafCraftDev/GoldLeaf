@@ -238,6 +238,23 @@ final class EventLoopBroadcastWave implements Runnable {
         final int[] relStart = new int[this.groupPacketCount];
         final int[] relLen = new int[this.groupPacketCount];
 
+        // Single-pass O(groupCount + groupPacketCount) bucket links in ascending packet order (avoids O(G*P) scans).
+        final int[] groupHead;
+        final int[] groupNext;
+        if (this.groupCount > 1) {
+            groupHead = new int[this.groupCount];
+            java.util.Arrays.fill(groupHead, -1);
+            groupNext = new int[this.groupPacketCount];
+            for (int k = this.groupPacketCount - 1; k >= 0; k--) {
+                final int grp = this.groupPacketGroup[k];
+                groupNext[k] = groupHead[grp];
+                groupHead[grp] = k;
+            }
+        } else {
+            groupHead = null;
+            groupNext = null;
+        }
+
         for (int g = 0; g < this.groupCount; g++) {
             final int totalGroupBytes = this.groupTotalBytes[g];
             if (totalGroupBytes <= 0) {
@@ -253,22 +270,36 @@ final class EventLoopBroadcastWave implements Runnable {
             int expectedOff = -1;
             boolean contiguous = true;
             int gPktCount = 0;
-            for (int k = 0; k < this.groupPacketCount; k++) {
-                if (this.groupPacketGroup[k] != g) {
-                    continue;
-                }
-                final int off = this.groupPacketOffsets[k];
-                final int len = this.groupPacketLengths[k];
-                if (firstOff < 0) {
-                    firstOff = off;
-                    expectedOff = off + len;
-                } else {
-                    if (off != expectedOff) {
-                        contiguous = false;
+            if (this.groupCount == 1) {
+                for (int k = 0; k < this.groupPacketCount; k++) {
+                    final int off = this.groupPacketOffsets[k];
+                    final int len = this.groupPacketLengths[k];
+                    if (firstOff < 0) {
+                        firstOff = off;
+                        expectedOff = off + len;
+                    } else {
+                        if (off != expectedOff) {
+                            contiguous = false;
+                        }
+                        expectedOff = off + len;
                     }
-                    expectedOff = off + len;
+                    gPktCount++;
                 }
-                gPktCount++;
+            } else {
+                for (int k = groupHead[g]; k >= 0; k = groupNext[k]) {
+                    final int off = this.groupPacketOffsets[k];
+                    final int len = this.groupPacketLengths[k];
+                    if (firstOff < 0) {
+                        firstOff = off;
+                        expectedOff = off + len;
+                    } else {
+                        if (off != expectedOff) {
+                            contiguous = false;
+                        }
+                        expectedOff = off + len;
+                    }
+                    gPktCount++;
+                }
             }
             if (gPktCount == 0) {
                 continue;
@@ -313,12 +344,9 @@ final class EventLoopBroadcastWave implements Runnable {
                     }
                 }
             } else {
-                // Multi-group path: compact group g packets into dense local indices 0..gPktCount-1.
+                // Multi-group O(gPktCount) path via pre-built ascending bucket list.
                 final int[] localExcl = new int[gPktCount];
-                for (int k = 0; k < this.groupPacketCount; k++) {
-                    if (this.groupPacketGroup[k] != g) {
-                        continue;
-                    }
+                for (int k = groupHead[g]; k >= 0; k = groupNext[k]) {
                     final int off = this.groupPacketOffsets[k];
                     final int len = this.groupPacketLengths[k];
                     if (!contiguous) {
