@@ -1,6 +1,6 @@
-# goldleaf-ADR-041: Contextual Parallelism — Full Read-Only `NaturalSpawner` Proposals, Empty-Halo Region Breaking, and Hybrid C11 Slab Parallel Mob Engine
+# goldleaf-ADR-041: Contextual Parallelism, Full Read-Only `NaturalSpawner` Proposals, Empty-Halo Region Breaking, and Hybrid C11 Slab Parallel Mob Engine
 
-- **Status:** Accepted (Implemented — Track 1 Contextual Splitting & Track 2 Read-Only Fan-Out Default-On; Track 3 C11 Parallel Mob + Kinematic Engine Opt-In)
+- **Status:** Accepted (Implemented: Track 1 Contextual Splitting & Track 2 Read-Only Fan-Out Default-On; Track 3 C11 Parallel Mob + Kinematic Engine Opt-In)
 - **Date:** 2026-12-09
 - **Supersedes / Amends:** Extends `goldleaf-ADR-001` (Hybrid Engine Fork Charter), `goldleaf-ADR-008`, `goldleaf-ADR-028`, `goldleaf-ADR-035`, `goldleaf-ADR-037`, `goldleaf-ADR-039`, and `goldleaf-ADR-040`.
 
@@ -20,23 +20,23 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
 
 ## 2. Architectural Decisions
 
-### 2.1 Baseline Hygiene — G1 Uncommit Ratio Tuning (`goldleaf-launch.py`)
+### 2.1 Baseline Hygiene: G1 Uncommit Ratio Tuning (`goldleaf-launch.py`)
 - Raise the default G1 `-XX:MaxHeapFreeRatio` from `35` to `50` (`35` retained on tight `<= 2 GiB` heaps) while retaining `-XX:MinHeapFreeRatio=15` and `-XX:G1PeriodicGCInterval=15000`.
 - Explicit operator `--jvm-arg -XX:MaxHeapFreeRatio=...` always takes precedence and feeds into `compute_cache_key(...)`.
 
-### 2.2 Track 2 — Full Read-Only Parallel `NaturalSpawner` Proposal Engine (`100%` Vanilla & Bukkit Parity)
+### 2.2 Track 2: Full Read-Only Parallel `NaturalSpawner` Proposal Engine (`100%` Vanilla & Bukkit Parity)
 - Active whenever `threading.intra-region-read-fanout-enabled` is `true`, `RegionReadFanOutSpi.isFanOutActive(level, workCount)` is `true`, `captureTreeGeneration` is `false`, `EnvironmentAttributeSystem#paper$isNaturalMobSpawnsReadOnlySafe()` is `true`, and `ChunkGenerator#paper$hasCustomGetMobsAt()` is `false`.
 - **Phase 1 (Owning `TickThread`):** Handles inhabited time, thunder, `worldBorder`, `shardFence`, active `(chunk, category)` slot filtering (`canSpawn && maxSpawns > 0`), and captures immutable hoisted read-only state (`owningRegion`, `worldBorder`, respawn coordinates, `hasPreSpawnListeners`, `localPlayers`, `structureManager`, `generator`, and a single tick-start `baseSeed = level.random.nextLong()`).
 - **Phase 2 (Parallel Read-Only Workers via `RegionReadFanOutSpi.dispatchRange`):**
-  - Each slot uses a deterministic local `LegacyRandomSource` seeded via SplitMix64 mixing of `(baseSeed, slotIndex)` — zero live `level.random` reads off-tick.
-  - Workers verify neighbor chunk ownership via `level.getChunkIfLoadedImmediately(cx, cz)` + `level.regioniser.getRegionAtUnsynchronised(cx, cz) == owningRegion` + `FullChunkStatus.ENTITY_TICKING` — zero `TickThread.isTickThreadFor(...)`, zero `getCurrentWorldData()`, and zero blocking chunk loads (`S-005`).
+  - Each slot uses a deterministic local `LegacyRandomSource` seeded via SplitMix64 mixing of `(baseSeed, slotIndex)`, with zero live `level.random` reads off-tick.
+  - Workers verify neighbor chunk ownership via `level.getChunkIfLoadedImmediately(cx, cz)` + `level.regioniser.getRegionAtUnsynchronised(cx, cz) == owningRegion` + `FullChunkStatus.ENTITY_TICKING`, with zero `TickThread.isTickThreadFor(...)`, zero `getCurrentWorldData()`, and zero blocking chunk loads (`S-005`).
   - Structure overrides with unloaded reference chunks or Nether Fortress `NETHER_BRICKS` candidates set `deferredSlots[slot] = 1` for exact serial execution in Phase 3.
   - When `!hasPreSpawnListeners`, workers apply a strictly in-chunk `SpawnPlacementTypes` (`ON_GROUND`, `IN_WATER`, `IN_LAVA`) read-only pre-filter; when `hasPreSpawnListeners == true`, workers never pre-drop candidates before the owning `TickThread` fires `PreCreatureSpawnEvent`.
 - **Phase 3 (Owning `TickThread` Serial Commit):** Walks slots in deterministic order `0..workCount-1`, re-checks live per-player and global mobcaps, executes deferred slots serially, and commits surviving `SpawnProposal` records through exact vanilla `PreCreatureSpawnEvent`, `SpawnPlacements.isSpawnPositionOk`, `SpawnPlacements.checkSpawnRules`, `level.noCollision`, `getMobForSpawn`, `isValidPositionForMob`, `finalizeSpawn`, `addFreshEntityWithPassengers`, `afterSpawn`, `trackEntity`, and `updateFailurePlayerMobTypeMap`.
 - **Fail-Closed (`S-004`):** Any worker exception or `dispatchRange == false` falls back to exact serial `spawnCategoryForPositionInternal` for all eligible slots.
 - **Per-Player Mobcap Short-Circuit (2026-12-13 Amendment, `goldleaf-ADR-048` / `goldleaf-ADR-013`):** All four `perPlayerMobSpawns` loops across `ServerChunkCache` and `NaturalSpawner` shall short-circuit immediately on `limit - chunkMap.getMobCountNear(player, mobCategory) <= 0` (`maxSpawns = 0`), preserving mathematically identical mobcap semantics (`S-001`) while eliminating redundant `O(players × chunks × categories)` cap scans once any nearby player's category is saturated.
 
-### 2.3 Track 1 — Contextual Region-Breaking Heuristics (`Empty-Halo Seam Split`, Default-On)
+### 2.3 Track 1: Contextual Region-Breaking Heuristics (`Empty-Halo Seam Split`, Default-On)
 - Gated behind `threading.contextual-region-splitting-enabled` (default `true`), `threading.contextual-region-split-enter-mspt` (default `35.0`), and `threading.contextual-region-split-cooldown-seconds` (default `20`).
 - Implemented via Layer 1 `io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi` and Layer 2 `dev.leafcraft.goldleaf.threading.GoldLeafContextualRegionSplitPolicy` registered in `ThreadingBootstrapRegistrar`.
 - **Folia Regionizer Halo Invariant Proof:**
@@ -46,7 +46,7 @@ Live `bamboo` benchmarks (`JDK 25.0.4.1`, `64`-core Threadripper) after `goldlea
   - At `grid-exponent: 4`, two non-empty clusters separated by `2` empty sections (`32` chunks / `512` blocks, e.g. `x=0` and `x=3`) split cleanly into `{0, 1}` and `{2, 3}` while keeping every active section's `16`-chunk halo; clusters separated by `1` empty section (`x=0` and `x=2`, sharing `x=1`) never split; activating a chunk inside `x=1` or `x=2` merges the two regions automatically on `addChunk`.
   - Per-region cooldown timestamps are stored in a bounded `ConcurrentHashMap<Long, Long>` evicted via `recordRegionRemoved(regionId)` (`S-002`).
 
-### 2.4 Track 3 — Hybrid C11 Slab Parallel Mob & Kinematic Engine (Opt-In for `!isFarmExempt` Mobs)
+### 2.4 Track 3: Hybrid C11 Slab Parallel Mob & Kinematic Engine (Opt-In for `!isFarmExempt` Mobs)
 - Gated behind `entities.parallel-mob-engine-enabled` (default `false`), `entities.parallel-mob-engine-enter-mspt` (default `35.0`), `entities.parallel-mob-engine-exit-mspt` (default `25.0`), `entities.parallel-mob-engine-min-mobs` (default `128`), and `entities.parallel-mob-engine-max-workers` (default `0`, auto-scaling to idle tick threads up to `16`, valid range `[0, 32]`).
 - **Native C11 ABI (`goldleaf_native.h` / `goldleaf_native_core.c`):**
   - Open-addressed Fibonacci-hash `GlSparseVoxelGrid` mapping 64-bit packed `(secX, secY, secZ)` keys (`INT64_MIN` = empty) to `GlLiveSectionDesc` (`GL_TILE_MODE_LIVE_FLAT_BITPACK`, `GL_TILE_MODE_UNIFORM`, `GL_TILE_MODE_NIBBLE_2KIB`, `GL_TILE_MODE_LIVE_DELTA_ROARING`), supporting arbitrarily large merged regions at signed `±30,000,000` coordinates.

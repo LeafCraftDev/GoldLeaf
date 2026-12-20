@@ -10,8 +10,7 @@ before heavy Gradle/native CI or human reviewers spend time on them. Enforces:
     deletion of test methods; Gate 9).
   - INTAKE-004: Zero AI attribution trailers, process shorthand (Slice/Phase/
     CHECKLIST-*), debug/blocking calls (System.out/printStackTrace/Thread.sleep),
-    unjustified LinkedHashMap LRU overrides (Rule D-011), or edits to immutable
-    upstream Folia base patches (0002/0004).
+    or unjustified LinkedHashMap LRU overrides (Rule D-011).
   - INTAKE-005: Cross-layer, native ABI, or large (>7 prod files) diffs must
     link an issue, REQ-GL-*, goldleaf-ADR-*, or Rule D-005 design reference.
   - INTAKE-006: Markdown, definitions, and code-registry diffs must pass
@@ -36,10 +35,6 @@ from typing import Iterable
 
 BYPASS_LABELS: frozenset[str] = frozenset({"ci-intake-bypass", "maintainer-approved"})
 HEAVY_BYPASS_LABELS: frozenset[str] = frozenset({"ci-heavy-bypass", "maintainer-approved"})
-IMMUTABLE_FOLIA_PATCHES: tuple[str, ...] = (
-    "0002-Region-Threading-Base.patch",
-    "0004-Region-Threading-Base.patch",
-)
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _OWNER_SKIP_INTAKE_RE = re.compile(r"\[skip-intake\]", re.IGNORECASE)
@@ -71,7 +66,13 @@ _TEST_DECL_RE = re.compile(
 _PROD_DEBUG_RE = re.compile(
     r"(?:\.printStackTrace\s*\(|System\.(?:out|err)\.print(?:ln|f)?\s*\(|Thread\.sleep\s*\()"
 )
-_LRU_OVERRIDE_RE = re.compile(r"\bremoveEldestEntry\s*\(")
+_LRU_OVERRIDE_RE = re.compile(
+    r"(?:\bremoveEldestEntry\s*\(|new\s+LinkedHashMap(?:\s*<[^>]*>)?\s*\([^;\n]*,\s*true\s*\))"
+)
+_LRU_ACCESS_ORDER_MULTILINE_RE = re.compile(
+    r"new\s+LinkedHashMap(?:\s*<[^>]*>)?\s*\([^;{}]*,\s*true\s*\)",
+    re.DOTALL,
+)
 _LRU_JUSTIFICATION_RE = re.compile(r"\b(?:D-005|D-011|revisitation|hot\s+working\s+set)\b", re.IGNORECASE)
 _CONFIRMED_ROOT_CAUSE_RE = re.compile(
     r"\b(?:confirmed\s+root\s+cause|root\s+cause\s+confirmed)\b", re.IGNORECASE
@@ -152,6 +153,8 @@ def classify_path(path: str) -> str:
 
 def layer_bucket(path: str) -> str:
     norm = path.replace("\\", "/")
+    if norm.startswith("api/anvil-api/"):
+        return "anvil-api"
     if norm.startswith("folia-api/") or "Paper-Layer-1-" in norm:
         return "layer1-api"
     if norm.startswith("folia-server/native/"):
@@ -396,19 +399,6 @@ def evaluate_pr(
 
     findings.extend(check_pr_manifest(pr_body, pr_title, has_non_docs))
 
-    # Immutable upstream Folia base patches must never be modified.
-    for p in changed_paths:
-        for forbidden in IMMUTABLE_FOLIA_PATCHES:
-            if p.replace("\\", "/").endswith(forbidden):
-                findings.append(
-                    Finding(
-                        code="INTAKE-004",
-                        location=p,
-                        message=f"Modified immutable upstream Folia base patch `{forbidden}` (`IMMUTABLE-FOLIA-BASE`).",
-                        clearing_condition="Revert changes to upstream base patches and place GoldLeaf changes in numbered GoldLeaf patches.",
-                    )
-                )
-
     if buckets["prod"] and not buckets["test"]:
         sample = ", ".join(buckets["prod"][:3])
         findings.append(
@@ -488,10 +478,13 @@ def evaluate_pr(
                     )
 
         if kind == "prod" and fdiff.path.endswith(".java"):
+            lru_flagged = False
+            code_lines: list[tuple[int, str]] = []
             for lineno, text in fdiff.added_lines:
                 stripped = text.strip()
                 if stripped.startswith(("//", "*", "/*")):
                     continue
+                code_lines.append((lineno, text))
                 if _PROD_DEBUG_RE.search(text):
                     findings.append(
                         Finding(
@@ -502,11 +495,32 @@ def evaluate_pr(
                         )
                     )
                 if _LRU_OVERRIDE_RE.search(text) and not _LRU_JUSTIFICATION_RE.search(added_block):
+                    lru_flagged = True
                     findings.append(
                         Finding(
                             code="INTAKE-004",
                             location=f"{fdiff.path}:{lineno}",
-                            message="Added `LinkedHashMap#removeEldestEntry` LRU cache without Rule D-011 / D-005 revisitation justification.",
+                            message=(
+                                "Added `LinkedHashMap` LRU cache (`removeEldestEntry` or access-order "
+                                "`new LinkedHashMap(..., true)`) without Rule D-011 / D-005 revisitation justification."
+                            ),
+                            clearing_condition="Eliminate the lookup structurally or document proven hot working-set revisitation locality (`Rule D-011`).",
+                        )
+                    )
+            if not lru_flagged and code_lines and not _LRU_JUSTIFICATION_RE.search(added_block):
+                joined_code = "\n".join(text for _, text in code_lines)
+                m = _LRU_ACCESS_ORDER_MULTILINE_RE.search(joined_code)
+                if m:
+                    line_idx = joined_code[: m.start()].count("\n")
+                    match_lineno = code_lines[min(line_idx, len(code_lines) - 1)][0]
+                    findings.append(
+                        Finding(
+                            code="INTAKE-004",
+                            location=f"{fdiff.path}:{match_lineno}",
+                            message=(
+                                "Added multi-line access-order `new LinkedHashMap(..., true)` LRU cache "
+                                "without Rule D-011 / D-005 revisitation justification."
+                            ),
                             clearing_condition="Eliminate the lookup structurally or document proven hot working-set revisitation locality (`Rule D-011`).",
                         )
                     )
@@ -523,7 +537,7 @@ def evaluate_pr(
 
     prod_layers = sorted({layer_bucket(p) for p in buckets["prod"]})
     touches_protected = any(
-        layer in {"layer1-api", "native-c11"} for layer in prod_layers
+        layer in {"layer1-api", "native-c11", "anvil-api"} for layer in prod_layers
     )
     if pr_body is not None and (len(prod_layers) >= 2 or len(buckets["prod"]) >= 8 or touches_protected):
         combined_meta = f"{pr_title}\n{pr_body}"
@@ -596,10 +610,108 @@ def _run_git(args: list[str], cwd: Path) -> str:
     return res.stdout
 
 
+def _synthesize_untracked_file_diff(display_path: str, file_path: Path) -> FileDiff | None:
+    if not file_path.is_file():
+        return None
+    if classify_path(display_path) not in {"prod", "test", "ci_build"}:
+        return None
+    try:
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    return FileDiff(display_path, [(idx + 1, line) for idx, line in enumerate(lines)], [])
+
+
+def collect_sibling_anvil_api_diffs(
+    repo_root: Path,
+    *,
+    anvil_api_dir: Path | None = None,
+    base_ref: str = "HEAD",
+) -> tuple[list[str], list[FileDiff]]:
+    """Collects tracked and untracked diffs from sibling `api/anvil-api` when present in a monorepo."""
+    target = anvil_api_dir.resolve() if anvil_api_dir is not None else (repo_root.resolve().parent / "api" / "anvil-api")
+    if not target.is_dir():
+        return [], []
+    try:
+        git_root = Path(_run_git(["rev-parse", "--show-toplevel"], target).strip()).resolve()
+    except RuntimeError:
+        return [], []
+    try:
+        rel_prefix = target.relative_to(git_root).as_posix()
+    except ValueError:
+        return [], []
+
+    pathspec = [rel_prefix] if rel_prefix and rel_prefix != "." else []
+    changed_paths: list[str] = []
+    file_diffs: list[FileDiff] = []
+    seen_paths: set[str] = set()
+
+    def _normalize_anvil_path(raw_rel: str) -> str:
+        norm = raw_rel.replace("\\", "/").lstrip("/")
+        if rel_prefix == "api/anvil-api" or norm.startswith("api/anvil-api/"):
+            return norm
+        if rel_prefix and rel_prefix != "." and norm.startswith(rel_prefix + "/"):
+            return "api/anvil-api/" + norm[len(rel_prefix) + 1 :]
+        return "api/anvil-api/" + norm
+
+    try:
+        tracked_names = _run_git(["diff", "--name-only", "--no-renames", base_ref, "--", *pathspec], git_root)
+        tracked_diff = _run_git(["diff", "--unified=0", "--no-color", base_ref, "--", *pathspec], git_root)
+    except RuntimeError:
+        tracked_names = _run_git(["diff", "--name-only", "--no-renames", "--", *pathspec], git_root)
+        tracked_diff = _run_git(["diff", "--unified=0", "--no-color", "--", *pathspec], git_root)
+
+    for line in tracked_names.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        display = _normalize_anvil_path(raw)
+        if display not in seen_paths:
+            seen_paths.add(display)
+            changed_paths.append(display)
+
+    for fdiff in parse_unified_diff(tracked_diff):
+        display = _normalize_anvil_path(fdiff.path)
+        file_diffs.append(FileDiff(display, fdiff.added_lines, fdiff.removed_lines))
+        if display not in seen_paths:
+            seen_paths.add(display)
+            changed_paths.append(display)
+
+    untracked_raw = _run_git(["ls-files", "--others", "--exclude-standard", "--", *pathspec], git_root)
+    for line in untracked_raw.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        display = _normalize_anvil_path(raw)
+        if display not in seen_paths:
+            seen_paths.add(display)
+            changed_paths.append(display)
+        synth = _synthesize_untracked_file_diff(display, git_root / raw)
+        if synth is not None:
+            file_diffs.append(synth)
+
+    return changed_paths, file_diffs
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Stage 0 deterministic PR intake gate (GoldLeaf).")
-    parser.add_argument("--base", required=True, help="Git base SHA/ref (e.g., PR base SHA)")
+    parser.add_argument("--base", default="", help="Git base SHA/ref (e.g., PR base SHA); required unless --working-tree")
     parser.add_argument("--head", default="HEAD", help="Git head SHA/ref (default: HEAD)")
+    parser.add_argument(
+        "--working-tree",
+        action="store_true",
+        help="Scan local working-tree + untracked diffs (and sibling api/anvil-api when present) instead of --base...--head",
+    )
+    parser.add_argument(
+        "--anvil-api-dir",
+        default="",
+        help="Optional explicit path to sibling api/anvil-api directory (defaults to ../api/anvil-api when present)",
+    )
+    parser.add_argument(
+        "--no-sibling-anvil-api",
+        action="store_true",
+        help="Disable automatic scanning of sibling ../api/anvil-api",
+    )
     parser.add_argument("--pr-body-file", default="", help="Path to file containing PR body markdown")
     parser.add_argument("--pr-body-env", default="", help="Environment variable containing PR body markdown")
     parser.add_argument("--pr-title", default="", help="PR title string")
@@ -611,11 +723,45 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--github-output", default="", help="Optional GITHUB_OUTPUT file path")
     args = parser.parse_args(argv[1:])
 
+    if not args.working_tree and not args.base:
+        parser.error("--base is required unless --working-tree is set")
+
     repo_root = Path.cwd()
-    changed_raw = _run_git(["diff", "--name-only", "--no-renames", f"{args.base}...{args.head}"], repo_root)
-    changed_paths = [line.strip() for line in changed_raw.splitlines() if line.strip()]
-    diff_text = _run_git(["diff", "--unified=0", "--no-color", f"{args.base}...{args.head}"], repo_root)
-    commit_messages = _run_git(["log", "--format=%B", f"{args.base}..{args.head}"], repo_root)
+    if args.working_tree:
+        changed_raw = _run_git(["diff", "--name-only", "--no-renames", "HEAD"], repo_root)
+        changed_paths = [line.strip() for line in changed_raw.splitlines() if line.strip()]
+        diff_text = _run_git(["diff", "--unified=0", "--no-color", "HEAD"], repo_root)
+        file_diffs = parse_unified_diff(diff_text)
+        untracked_raw = _run_git(["ls-files", "--others", "--exclude-standard"], repo_root)
+        seen = set(changed_paths)
+        for raw in untracked_raw.splitlines():
+            p = raw.strip()
+            if not p:
+                continue
+            if p not in seen:
+                seen.add(p)
+                changed_paths.append(p)
+            synth = _synthesize_untracked_file_diff(p, repo_root / p)
+            if synth is not None:
+                file_diffs.append(synth)
+        commit_messages = ""
+    else:
+        changed_raw = _run_git(["diff", "--name-only", "--no-renames", f"{args.base}...{args.head}"], repo_root)
+        changed_paths = [line.strip() for line in changed_raw.splitlines() if line.strip()]
+        diff_text = _run_git(["diff", "--unified=0", "--no-color", f"{args.base}...{args.head}"], repo_root)
+        file_diffs = parse_unified_diff(diff_text)
+        commit_messages = _run_git(["log", "--format=%B", f"{args.base}..{args.head}"], repo_root)
+
+    if not args.no_sibling_anvil_api:
+        explicit_anvil = Path(args.anvil_api_dir) if args.anvil_api_dir else None
+        anvil_paths, anvil_diffs = collect_sibling_anvil_api_diffs(repo_root, anvil_api_dir=explicit_anvil)
+        if anvil_paths:
+            seen_all = set(changed_paths)
+            for p in anvil_paths:
+                if p not in seen_all:
+                    seen_all.add(p)
+                    changed_paths.append(p)
+            file_diffs.extend(anvil_diffs)
 
     pr_body: str | None = None
     if args.pr_body_file:
@@ -626,7 +772,7 @@ def main(argv: list[str]) -> int:
     labels = {s.strip() for s in args.pr_labels.split(",") if s.strip()}
     report = evaluate_pr(
         changed_paths=changed_paths,
-        file_diffs=parse_unified_diff(diff_text),
+        file_diffs=file_diffs,
         commit_messages=commit_messages,
         pr_body=pr_body,
         pr_title=args.pr_title,

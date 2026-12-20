@@ -253,10 +253,12 @@ public final class TickHazardMonitor {
         }
         SYNC_CHUNK_LOADS.increment();
         final String resolvedCaller = callerClass != null ? callerClass : resolveExternalCallerClass();
+        final String resolvedSite = callerClass == null ? resolveSyncChunkLoadSite() : null;
         enqueueHazardLog(
             "[GoldLeaf-Hazard] SYNC_CHUNK_LOAD world=" + worldName
                 + " chunk=(" + chunkX + "," + chunkZ + ")"
                 + " caller=" + (resolvedCaller != null ? resolvedCaller : "unknown")
+                + (resolvedSite != null ? " site=" + resolvedSite : "")
         );
         if (LISTENERS.isEmpty()) {
             return;
@@ -278,10 +280,30 @@ public final class TickHazardMonitor {
             .orElse(null));
     }
 
-    private static boolean isExternalCallerFrame(final String name) {
+    static @Nullable String resolveSyncChunkLoadSite() {
+        return CALLER_WALKER.walk(frames -> frames
+            .filter(frame -> isSyncChunkLoadSiteFrame(frame.getClassName()))
+            .findFirst()
+            .map(frame -> frame.getClassName() + "#" + frame.getMethodName() + ":" + frame.getLineNumber())
+            .orElse(null));
+    }
+
+    private static boolean isSyncChunkLoadSiteFrame(final String name) {
         return !name.startsWith("dev.leafcraft.goldleaf.diagnostics.TickHazardMonitor")
             && !name.startsWith("dev.leafcraft.goldleaf.diagnostics.DiagnosticsBootstrapRegistrar")
             && !name.startsWith("io.papermc.paper.spi.PaperDiagnosticsSpi")
+            && !name.equals("net.minecraft.server.level.ServerChunkCache")
+            && !name.equals("net.minecraft.server.level.ServerLevel")
+            && !name.equals("net.minecraft.world.level.Level")
+            && !name.startsWith("java.");
+    }
+
+    static boolean isExternalCallerFrame(final String name) {
+        return !name.startsWith("dev.leafcraft.goldleaf.diagnostics.TickHazardMonitor")
+            && !name.startsWith("dev.leafcraft.goldleaf.diagnostics.DiagnosticsBootstrapRegistrar")
+            && !name.startsWith("dev.leafcraft.goldleaf.compat.EngineManagedLocalityRouter")
+            && !name.startsWith("io.papermc.paper.spi.PaperDiagnosticsSpi")
+            && !name.startsWith("io.papermc.paper.spi.PaperCompatLocalitySpi")
             && !name.startsWith("net.minecraft.")
             && !name.startsWith("ca.spottedleaf.")
             && !name.startsWith("org.bukkit.craftbukkit.")

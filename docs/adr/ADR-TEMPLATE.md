@@ -1,11 +1,11 @@
-# goldleaf-ADR-NNN — Title
+# goldleaf-ADR-NNN: Title
 
 **Status:** Proposed | Accepted | Deprecated | Superseded by `goldleaf-ADR-NNN-title.md`
 **Date:** YYYY-MM-DD
 
 ## Context
 
-What is the problem or constraint that forced this decision? Include concrete **evidence of relevancy** (reproducing failing tests per TDD, profiler/benchmark data, or verified source/spec defects), relevant background, and prior art—not buzzwords or ungrounded claims.
+What is the problem or constraint that forced this decision? Include concrete **evidence of relevancy** (reproducing failing tests per TDD, profiler/benchmark data, or verified source/spec defects), relevant background, and prior art, rather than buzzwords or ungrounded claims.
 
 ## Decision
 

@@ -1,20 +1,22 @@
 # syntax=docker/dockerfile:1
-# Portable GoldLeaf Third-Party Verification & Benchmark Container
+# Portable GoldLeaf Third-Party Verification & Multi-Fork Benchmark Container
 #
 # Build from the GoldLeaf repository root:
 #   podman build -f benchmarks/Containerfile -t goldleaf-verify:26.3 .
 #
-# Run artifact + .lca zero-lock-in self-verification against a downloaded release JAR:
+# Run artifact + .lca self-verification against a downloaded release JAR:
 #   podman run --rm \
 #     -v ./jars:/jars:ro,Z \
 #     -v ./out:/out:Z \
-#     goldleaf-verify:26.3 lca-self-test --jar /jars/goldleaf-26.3.jar --synthetic --out-dir /out
+#     goldleaf-verify:26.3 lca-self-test --jar /jars/goldleaf-26.3-<build>.jar --synthetic --out-dir /out
 
 FROM fedora:42
 
 RUN dnf -y install --setopt=install_weak_deps=False \
         java-25-openjdk-headless \
         python3 \
+        gcc \
+        zlib-ng-compat-devel \
         gh \
         procps-ng \
         util-linux \
@@ -22,7 +24,14 @@ RUN dnf -y install --setopt=install_weak_deps=False \
 
 WORKDIR /opt/goldleaf-verify
 COPY benchmarks/verify_goldleaf.py /opt/goldleaf-verify/verify_goldleaf.py
-RUN chmod +x /opt/goldleaf-verify/verify_goldleaf.py \
+COPY benchmarks/bench_common.py /opt/goldleaf-verify/bench_common.py
+COPY benchmarks/bench_multi_fork.py /opt/goldleaf-verify/bench_multi_fork.py
+COPY benchmarks/goldleaf_ram_budget.py /opt/goldleaf-verify/goldleaf_ram_budget.py
+COPY benchmarks/goldleaf_gc_telemetry.py /opt/goldleaf-verify/goldleaf_gc_telemetry.py
+COPY benchmarks/mc_bot_swarm.c /opt/goldleaf-verify/mc_bot_swarm.c
+
+RUN gcc -O3 -Wall -Wextra -pthread /opt/goldleaf-verify/mc_bot_swarm.c -lz -lm -o /opt/goldleaf-verify/mc_bot_swarm \
+    && chmod +x /opt/goldleaf-verify/verify_goldleaf.py /opt/goldleaf-verify/bench_multi_fork.py \
     && mkdir -p /jars /worlds /out
 
 ENTRYPOINT ["python3", "/opt/goldleaf-verify/verify_goldleaf.py"]

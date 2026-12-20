@@ -1,4 +1,4 @@
-# goldleaf-ADR-007 — Off-Thread Plugin Safety Preflight and Opt-In Runtime Hazard SPI
+# goldleaf-ADR-007: Off-Thread Plugin Safety Preflight and Opt-In Runtime Hazard SPI
 
 **Status:** Accepted (Implemented)
 **Date:** 2026-12-13
@@ -9,7 +9,7 @@
 
 The primary operational barrier to adopting Folia (`26.3.x+`) is plugin incompatibility: server operators frequently install Bukkit/Paper plugins that silently perform synchronous chunk or disk I/O on region tick threads (`S-005`), spawn unmanaged raw `Thread` or `ExecutorService` workers outside Folia's `RegionScheduler` (`F-001`..`F-003`), leak per-player session references across disconnects (`S-002`), or trigger wrong-region state mutations. On stock Folia, operators discover these defects only after a production region thread crashes or stalls.
 
-At the same time, continuous verification of GoldLeaf's own Layer 1/Layer 2 innovations—`.lca` CoW storage (`goldleaf-ADR-005`), `RegionizedWorldData` shell reuse (`goldleaf-ADR-003`), and sub-tick interrupt scheduling (`goldleaf-ADR-002`)—requires an automated, deterministic regression and memory-retention gate.
+At the same time, continuous verification of GoldLeaf's own Layer 1/Layer 2 innovations (`.lca` CoW storage (`goldleaf-ADR-005`), `RegionizedWorldData` shell reuse (`goldleaf-ADR-003`), and sub-tick interrupt scheduling (`goldleaf-ADR-002`)) requires an automated, deterministic regression and memory-retention gate.
 
 ### 2. Proven Foundations from `LeafFuzz` and `:bytecode-api`
 
@@ -27,7 +27,7 @@ At the same time, continuous verification of GoldLeaf's own Layer 1/Layer 2 inno
 
 GoldLeaf introduces a **two-layer Plugin Safety Preflight & Runtime Hazard SPI** (`goldleaf-ADR-001` compliant): **Layer 1** adds a thin boot-time plugin-archive discovery hook and an opt-in $O(1)$ tick-thread hazard counter/callback SPI in dedicated post-Folia patches (without editing `0004-Region-Threading-Base.patch`), and **Layer 2** integrates `:bytecode-api` and `LeafFuzz` for startup reporting and automated CI gating.
 
-### 1. Layer 1 — Thin Folia Core SPIs (`folia-server`, zero external dependencies)
+### 1. Layer 1: Thin Folia Core SPIs (`folia-server`, zero external dependencies)
 
 All Layer 1 hooks reside in `dev.leafcraft.goldleaf.diagnostics.*` behind 1–3 line call sites and carry zero compile-time dependency on `:bytecode-api` or `LeafFuzz`.
 
@@ -44,7 +44,7 @@ All Layer 1 hooks reside in `dev.leafcraft.goldleaf.diagnostics.*` behind 1–3 
    - Listener callbacks execute non-blockingly and must never perform I/O (`S-005`); exceptions thrown by a listener are logged once at `WARNING` and automatically quarantine the faulty listener rather than crashing the tick thread (`S-004`).
    - **Off-Tick Async Wrong-Region Blame Worker & Compatibility Counters (Amendment 2026-12-13):** On wrong-region fault slow paths, `TickHazardMonitor` captures a strictly bounded stack snapshot (`MAX_BLAME_STACK_FRAMES = 16`) and offers it non-blockingly to a bounded `ArrayBlockingQueue` (`BLAME_QUEUE_CAPACITY = 64`) drained by a single daemon worker using a lock-free `ClassOwnerResolver` (`setClassOwnerResolver`) to emit `WrongRegionBlame` attribution off-tick (`S-005`). `TickHazardMonitor` additionally maintains zero-lock `LongAdder` counters for Paper-compat wound-wait deadlocks (`recordCompatDeadlockWound`), blocking calls (`recordCompatBlockingCall`), and strict-locality QA signals (`recordLocalityImplicitRead`, `recordLocalityAutoRoutedMutation`, `goldleaf-ADR-044`).
 
-### 2. Layer 2 — `:bytecode-api` Preflight Report & `LeafFuzz` CI Gate
+### 2. Layer 2: `:bytecode-api` Preflight Report & `LeafFuzz` CI Gate
 
 1. **Startup Folia-Safety Preflight Report (`:bytecode-api`):**
    - A lightweight Layer 2 preflight module attaches to `PluginPreflightDiscoveryHook` and runs `BytecodeCausalGraphScanner#scanJar`, `BytecodeParityAnalyzers`, `BytecodeCweAnalyzers`, and `JarClassOwnershipIndex` off-thread.
@@ -54,7 +54,7 @@ All Layer 1 hooks reside in `dev.leafcraft.goldleaf.diagnostics.*` behind 1–3 
    - When `LeafFuzz` (`PaperLeafFuzzPlugin` / `LeafFuzzRuntime`) runs on GoldLeaf with `diagnostics.runtime-hazard-hooks: true`, it subscribes to `TickHazardMonitor` instead of scraping logs or injecting brittle hooks.
    - Exact `SYNC_CHUNK_LOAD`, `TICK_STALL`, and `WRONG_REGION_ACCESS` signals feed directly into `LeafFuzzScorecardReport` and `FuzzDiagnosticSnapshotSource` (`diagnosticFuzzRuntimeHazards()`).
    - GoldLeaf CI runs `LeafFuzz` (`NmsEmbeddedPlayerSession`, `PersonaPolicyBotActor`, `chunk_border_thrash`, `quit_lt1s`, `ClassRetentionScreener`) against every release candidate to prove zero `.lca` CoW handle leaks (`S-002`), zero `RegionizedWorldData` reuse retention leaks (`goldleaf-ADR-003`), and zero tick-thread sync chunk loads (`S-005`).
-   - On stock Paper/Folia, `LeafFuzz` seamlessly retains its existing external-observation path (`leaffuzz-ADR-001`).
+   - On stock Paper/Folia, `LeafFuzz` retains its existing external-observation path (`leaffuzz-ADR-001`).
 
 ### 3. Minimal `goldleaf.yml` Configuration Surface
 

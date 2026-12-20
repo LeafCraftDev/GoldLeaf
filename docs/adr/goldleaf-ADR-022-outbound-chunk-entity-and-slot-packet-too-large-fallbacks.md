@@ -1,4 +1,4 @@
-# goldleaf-ADR-022 — Outbound Chunk, Block-Entity, Entity, and Container-Slot PacketTooLarge Fallbacks (Chunk-Ban Protection)
+# goldleaf-ADR-022: Outbound Chunk, Block-Entity, Entity, and Container-Slot PacketTooLarge Fallbacks (Chunk-Ban Protection)
 
 **Status:** Accepted
 **Date:** 2026-11-25

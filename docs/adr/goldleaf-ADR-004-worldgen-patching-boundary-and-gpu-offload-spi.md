@@ -1,4 +1,4 @@
-# goldleaf-ADR-004 — Worldgen Patching Boundary, Ecosystem Build-vs-Adopt Matrix, and Native 26.3+ GPU Offload SPI
+# goldleaf-ADR-004: Worldgen Patching Boundary, Ecosystem Build-vs-Adopt Matrix, and Native 26.3+ GPU Offload SPI
 
 **Status:** In Progress
 **Date:** 2026-11-21
@@ -7,7 +7,7 @@
 
 ### 1. Worldgen Bottlenecks & GPU Offloading Motivation
 
-Chunk generation bursts—initial pre-generation (`Chunky`), elytra exploration, and random teleportation (`LeafRTP`)—are one of the top reasons server operators adopt third-party performance mods or Paper/Folia forks. Across the Minecraft ecosystem, operators currently assemble worldgen acceleration from two largely separate worlds:
+Chunk generation bursts (initial pre-generation (`Chunky`), elytra exploration, and random teleportation (`LeafRTP`)) are one of the top reasons server operators adopt third-party performance mods or Paper/Folia forks. Across the Minecraft ecosystem, operators currently assemble worldgen acceleration from two largely separate worlds:
 
 1. **Fabric / NeoForge Modded Stack (`C2ME` + `c2me-ocl` + companions):**
    - **`C2ME` (`Concurrent Chunk Management Engine`):** Replaces Vanilla's chunk scheduler with `FlowSched` for high-core-count CPU worldgen scaling, adds allocation reductions (`c2me-opts-allocs`), aquifer micro-optimizations, an experimental GC-free chunk serializer, and `CheckedThreadLocalRandom` undefined-behavior sanitization.
@@ -23,7 +23,7 @@ Chunk generation bursts—initial pre-generation (`Chunky`), elytra exploration,
 Previous work in `resource/LeafGen` attempted to deliver GPU-accelerated worldgen as an external multi-loader plugin. That architecture suffered recurring progress-and-regression cycles from two compounding sources:
 
 1. **Host-interception fragility:** Reflectively hooking `ChunkStatusTasks` (`LeafGenChunkStatusInterceptor`) and scraping live Mojang `NoiseRouter`, `SurfaceRules`, `BiomeSource`, `WorldCarver`, `TagKey`, and `FeatureConfiguration` records (`RuntimeDimensionCapabilityLifter`) caused silent config-field drops, dual execution of replaced stages, missing fluid post-processing marks, and `ChunkStatus.NOISE` worker starvation (`1.3–2.4` chunks/batch on an RTX 3090).
-2. **Compiler & stamper over-scope:** Maintaining a general-purpose JVM bytecode lifter (`ClosedWorldGraphLifter` + `OpenClBackendEmitter`) plus hand-authored `FN_*` feature/carver stampers was effectively maintaining a custom JIT compiler and parallel vanilla worldgen re-implementation. On Folia/`GoldLeaf`, servers do **not** run Fabric/NeoForge Java worldgen mods—they run Vanilla + **datapacks** composed entirely of Mojang's typed `DensityFunction`, `SurfaceRules`, `BiomeSource`, and `PlacedFeature` trees.
+2. **Compiler & stamper over-scope:** Maintaining a general-purpose JVM bytecode lifter (`ClosedWorldGraphLifter` + `OpenClBackendEmitter`) plus hand-authored `FN_*` feature/carver stampers was effectively maintaining a custom JIT compiler and parallel vanilla worldgen re-implementation. On Folia/`GoldLeaf`, servers do **not** run Fabric/NeoForge Java worldgen mods; they run Vanilla + **datapacks** composed entirely of Mojang's typed `DensityFunction`, `SurfaceRules`, `BiomeSource`, and `PlacedFeature` trees.
 
 ### 3. Verified Materialized Folia `26.3` Worldgen Seams
 
@@ -31,7 +31,7 @@ Inspecting the materialized `ver/26.3.x` `folia-server` source reveals a major M
 
 1. **Collapsed, chunk-local `ChunkStatus.TERRAIN` (`ChunkPyramid.java:11-34`):**
    - Mojang's `26.3` `GENERATION_PYRAMID` is now `STRUCTURE_STARTS` -> `STRUCTURE_REFERENCES` -> `BIOMES` -> **`TERRAIN`** -> `FEATURES` -> `INITIALIZE_LIGHT` -> `LIGHT` -> `SPAWN` -> `FULL`.
-   - `NOISE`, `SURFACE`, and `CARVERS` have been consolidated into a single `ChunkStatus.TERRAIN` step (`ChunkStatusTasks::buildTerrain`) with **`blockStateWriteRadius(0)`**—100% chunk-local with zero cross-chunk block writes.
+   - `NOISE`, `SURFACE`, and `CARVERS` have been consolidated into a single `ChunkStatus.TERRAIN` step (`ChunkStatusTasks::buildTerrain`) with **`blockStateWriteRadius(0)`** (100% chunk-local with zero cross-chunk block writes).
 2. **Volume-oriented density evaluation (`NoiseBasedChunkGenerator.java:100-113, 360-477`):**
    - `NoiseBasedChunkGenerator#buildTerrain` creates one `NoiseChunk` covering a `DensityVolume(16, noiseSettings.height(), 16, minBlockX, minY, minBlockZ)` and runs `doFill` -> `buildSurface` -> `generateCarvers` within that single `NoiseChunk` lifecycle (sharing `cachingSamplers()` and `aquifer()`).
    - `doFill` (`NoiseBasedChunkGenerator.java:439-477`) already evaluates `finalDensity.sampleVolume(volume)` into a flat `ScopedDensityBuffer` (`float` values indexed by `volume.indexUnchecked(x, y, z)`).
@@ -51,12 +51,12 @@ Every major capability operators seek from C2ME/`c2me-ocl`, companion Fabric mod
 | Capability / Ecosystem Reference | Disposition | Rationale & Placement |
 |---|---|---|
 | **Multithreaded chunk scheduler & lighting** (`C2ME FlowSched`, `ScalableLux`) | **Inherited (Keep Moonrise + Starlight)** | Paper/Folia already ship Moonrise `ChunkSystem` and Starlight. Replacing Moonrise with `FlowSched` would break Folia regionizer integration and double maintenance. |
-| **Section-batched `doFill` palette & heightmap writes** (`Noisium` / `NoisiumForked` class) | **Implement Ourselves (Layer 1 — Upstream-Candidate)** | Directly fixes `NoiseBasedChunkGenerator#doFill`'s per-voxel `getSection()` + `setBlockState()` overhead. 100% vanilla-exact, zero external dependencies, benefits every CPU-only server (including 4–8 core floor hardware). |
-| **Typed `DensityVolume` & `BIOMES`/`TERRAIN` Batch-Dispatch SPI + Moonrise wave coalescer** | **Implement Ourselves (Layer 1 — Upstream-Candidate)** | Clean, generic SPI seam in `ChunkStatusTasks` / `NoiseBasedChunkGenerator` + optional bounded wave coalescer (`16–32` chunks/wave with `1–2 ms` flush deadline) so GPU/SIMD engines never starve at `1–2` chunks/batch and never use reflection. |
-| **Zero-NBT chunk persistence & cold-section RAM savings** (`Linear`, `FerriteCore`, `c2me gcFreeChunkSerializer`) | **Implement Ourselves (Native GoldLeaf — `LeafAnvil` `.lca`, `goldleaf-ADR-001` Stage 2, `goldleaf-ADR-005`)** | Eliminates `.mca` + `CompoundTag`/`NbtIo` + zlib backpressure during generation without `.linear`'s full-region RAM penalty, while adding `SEC-DED` integrity, lossless `.lca <-> .mca` conversion, and zero double-translation across storage/worldgen/network interop. |
-| **Typed Java AST -> `:bytecode-api` IR -> OpenCL GPU & Disk/JAR Kernel Cache** (`goldleaf-ADR-017`) | **Implement Ourselves (Native GoldLeaf — `IrOpenClTerrainAccelerator`)** | Retires `LeafGen` as a standalone plugin. Lowers Mojang's typed `26.3` `DensityFunction` / `NoiseRouter` / `BiomeSource` record trees directly into `:bytecode-api`'s pure Tier-1 `ConceptModule` IR (`OpenClBackendEmitter`, retaining ASM `BytecodeSsaLifter` only as optional/non-hot-path). Supports JAR-packed verified vanilla `.cl` kernels (`META-INF/goldleaf/kernels/`) plus single-flight atomic disk caching of `.cl` and `.clbin` binaries (`~0.61 ms` warm reload on RTX 3090), with explicit PoCL CPU-driver blacklist. |
-| **Jigsaw / structure bounding-box pruning** (`Structure Layout Optimizer` class) | **Adopt / Re-implement Selectively (Layer 1 — Profile-Gated)** | Implement as a small, MIT/upstream-clean Layer 1 patch *only* if profiling after `.lca` + `TERRAIN` acceleration shows `STRUCTURE_STARTS` or `FEATURES` is the dominant remaining bottleneck. |
-| **World-random concurrency guard** (`C2ME CheckedThreadLocalRandom` class) | **Adopt Pattern Selectively (Layer 1 — Opt-in Debug)** | Useful opt-in diagnostic for catching unsafe concurrent `RandomSource` access in plugins or custom generators without affecting production hot paths. |
+| **Section-batched `doFill` palette & heightmap writes** (`Noisium` / `NoisiumForked` class) | **Implement Ourselves (Layer 1, Upstream-Candidate)** | Directly fixes `NoiseBasedChunkGenerator#doFill`'s per-voxel `getSection()` + `setBlockState()` overhead. 100% vanilla-exact, zero external dependencies, benefits every CPU-only server (including 4–8 core floor hardware). |
+| **Typed `DensityVolume` & `BIOMES`/`TERRAIN` Batch-Dispatch SPI + Moonrise wave coalescer** | **Implement Ourselves (Layer 1, Upstream-Candidate)** | Clean, generic SPI seam in `ChunkStatusTasks` / `NoiseBasedChunkGenerator` + optional bounded wave coalescer (`16–32` chunks/wave with `1–2 ms` flush deadline) so GPU/SIMD engines never starve at `1–2` chunks/batch and never use reflection. |
+| **Direct-section chunk persistence & cold-section RAM savings** (`Linear`, `FerriteCore`, `c2me gcFreeChunkSerializer`) | **Implement Ourselves (Native GoldLeaf: `LeafAnvil` `.lca`, `goldleaf-ADR-001` Stage 2, `goldleaf-ADR-005`)** | Eliminates `.mca` + `CompoundTag`/`NbtIo` + zlib backpressure during generation without `.linear`'s full-region RAM penalty, while adding `SEC-DED` integrity, lossless `.lca <-> .mca` conversion, and zero double-translation across storage/worldgen/network interop. |
+| **Typed Java AST -> `:bytecode-api` IR -> OpenCL GPU & Disk/JAR Kernel Cache** (`goldleaf-ADR-017`) | **Implement Ourselves (Native GoldLeaf: `IrOpenClTerrainAccelerator`)** | Retires `LeafGen` as a standalone plugin. Lowers Mojang's typed `26.3` `DensityFunction` / `NoiseRouter` / `BiomeSource` record trees directly into `:bytecode-api`'s pure Tier-1 `ConceptModule` IR (`OpenClBackendEmitter`, retaining ASM `BytecodeSsaLifter` only as optional/non-hot-path). Supports JAR-packed verified vanilla `.cl` kernels (`META-INF/goldleaf/kernels/`) plus single-flight atomic disk caching of `.cl` and `.clbin` binaries (`~0.61 ms` warm reload on RTX 3090), with explicit PoCL CPU-driver blacklist. |
+| **Jigsaw / structure bounding-box pruning** (`Structure Layout Optimizer` class) | **Adopt / Re-implement Selectively (Layer 1, Profile-Gated)** | Implement as a small, MIT/upstream-clean Layer 1 patch *only* if profiling after `.lca` + `TERRAIN` acceleration shows `STRUCTURE_STARTS` or `FEATURES` is the dominant remaining bottleneck. |
+| **World-random concurrency guard** (`C2ME CheckedThreadLocalRandom` class) | **Adopt Pattern Selectively (Layer 1, Opt-in Debug)** | Useful opt-in diagnostic for catching unsafe concurrent `RandomSource` access in plugins or custom generators without affecting production hot paths. |
 | **Bundling `C2ME` / `c2me-ocl` directly** | **Do NOT Include** | Fabric/NeoForge Mixin architecture conflicts with Moonrise; `c2me-ocl` is separately licensed and targets `FlowSched`. Adopt its proven architectural scoping (`BIOMES` + `TERRAIN` focus, PoCL blacklist, honest parity disclosure), not its code. |
 | **External `LeafGen` reflection plugin (`LeafGenChunkStatusInterceptor`) & hand-authored `FN_*` carver/feature stampers** (`leafgen-ADR-009`) | **Do NOT Include (Retired)** | Reflective `ChunkStatusTasks` interception and hand-authored `FN_*` stampers were `LeafGen`'s primary regression source. Keeping `generateCarvers` (chunk-local inside `TERRAIN`) and `generateFeatures` (native `3×3` `WorldGenRegion`) on Mojang Java while running `:bytecode-api`'s pure IR lifter behind GoldLeaf's typed `TerrainGenerationAccelerator` SPI keeps GPU kernels directly testable and reliable. |
 | **`.linear` region format** (`Kaiiju`, `Luminol`) | **Do NOT Include** | Superseded by `.lca` (`goldleaf-ADR-001` Stage 2). |
@@ -64,7 +64,7 @@ Every major capability operators seek from C2ME/`c2me-ocl`, companion Fabric mod
 
 ### 2. Native `26.3+` Worldgen & GPU Offload Architecture
 
-#### Layer 1 — Thin Upstream-Candidate Patches (`folia-server`)
+#### Layer 1: Thin Upstream-Candidate Patches (`folia-server`)
 
 1. **Section-Batched `doFill` (`NoiseBasedChunkGenerator#doFill`):**
    - Hoist `LevelChunkSection` lookup out of the inner Y loop (iterate section-by-section, `16` Y levels per section) and write non-air states via direct section palette fast-path while preserving exact `OCEAN_FLOOR_WG` / `WORLD_SURFACE_WG` heightmap updates and `aquifer.shouldScheduleFluidUpdate()` fluid post-processing marks.
@@ -74,18 +74,18 @@ Every major capability operators seek from C2ME/`c2me-ocl`, companion Fabric mod
    - Exposes two clean, typed hooks matching `26.3`'s pyramid:
      - `accelerateBiomes(WorldGenContext, List<BiomeTask>)` for `ChunkStatus.BIOMES`.
      - `accelerateTerrain(WorldGenContext, List<TerrainTask>)` for `ChunkStatus.TERRAIN` (supplying `DensityVolume`, `NoiseRouter`, `NoiseGeneratorSettings`, `RandomState`, `Beardifier`, `Blender`, and target `ProtoChunk` sections).
-   - Default no-op implementation delegates directly to stock `NoiseBasedChunkGenerator` with zero overhead.
+   - Default no-op implementation delegates directly to stock `NoiseBasedChunkGenerator` with no runtime overhead.
 3. **Bounded Moonrise Wave Coalescer & Worker Pacing:**
    - Coalesce ready `BIOMES` and `TERRAIN` generation tasks sharing `(ServerLevel, RandomState)` into bounded waves (`16–32` chunks) with a strict low-latency flush deadline (`1–2 ms`) so single-player exploration never waits on a full batch while pre-gen (`Chunky`) and `LeafRTP` bursts saturate the GPU.
    - Coordinate Moonrise generation worker count with `goldleaf-ADR-003`'s `4–8` core hardware-envelope curve so background generation does not starve active region tick threads on small machines.
 
-#### Layer 2 — Native GoldLeaf Accelerator (`IrOpenClTerrainAccelerator` + `:bytecode-api` IR Backend) + Native `LeafAnvil` Interop
+#### Layer 2: Native GoldLeaf Accelerator (`IrOpenClTerrainAccelerator` + `:bytecode-api` IR Backend) + Native `LeafAnvil` Interop
 
 1. **Typed `26.3` Java AST -> `:bytecode-api` `ConceptModule` IR Compiler (No Mandatory Bytecode Scanning on Hot Path; see `goldleaf-ADR-017`):**
    - Lower Mojang's typed `NoiseRouter` / `DensityFunction` / `BiomeSource` (and optionally `SurfaceRules.MaterialRule` if profiled hot) directly into `:bytecode-api`'s `ConceptModule` SSA IR (`ConceptOptimizerPass` + `OpenClBackendEmitter#emitDensityVolumeBatchProgram`), retaining ASM `BytecodeSsaLifter` only as an optional non-hot-path capability:
      - **OpenCL C backend (`GoldLeafOpenClBridge` + `OpenClKernelCache`):** Discrete GPUs & capable iGPUs; supports JAR-packed verified vanilla `.cl` kernels (`META-INF/goldleaf/kernels/`) plus single-flight atomic disk caching of lifted `.cl` sources and compiled `.clbin` binaries (`clGetProgramInfo(CL_PROGRAM_BINARIES)` / `clCreateProgramWithBinary`, `~0.61 ms` warm reload on RTX 3090) keyed by `(vendor, deviceName, driverVersion, buildOpts, routerIrSha256)`, with explicit **PoCL CPU-driver blacklist**.
      - **Flat auto-vectorizable CPU backend (`DensityVectorKernels`):** Zero-allocation SIMD/scalar evaluation for surplus 4–8 core hosts and headless VPSes without OpenCL.
-   - **Unsupported / Custom Constructs Fail Closed Cleanly:** If a dimension uses a `CustomChunkGenerator`, an unrecognized `DensityFunction` type, or `Blender` old-chunk blending, route that chunk cleanly to stock Mojang Java *before* GPU dispatch—never half-execute on GPU and fall back mid-stage.
+   - **Unsupported / Custom Constructs Fail Closed:** If a dimension uses a `CustomChunkGenerator`, an unrecognized `DensityFunction` type, or `Blender` old-chunk blending, route that chunk to stock Mojang Java *before* GPU dispatch, never half-executing on GPU and falling back mid-stage.
 2. **Scoped Stage Boundary (`BIOMES` + `TERRAIN` Fill; Native `CARVERS` & `FEATURES`):**
    - Accelerate `BIOMES` and `TERRAIN`'s `DensityVolume` + `doFill` (plus `buildSurface` once `doFill` is proven and profiled).
    - Keep `generateCarvers` (already chunk-local inside `TERRAIN`) and `generateFeatures` (native `3×3` `WorldGenRegion` with native `markPosForPostProcessing`) on Mojang Java.

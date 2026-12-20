@@ -113,6 +113,7 @@ public final class RegionChunkPacer {
     private BudgetPacer chunkDrainPacer;
     private DynamicSimulationDistanceController dynamicSimController;
     private ChunkFarmPinEvaluator farmPinEvaluator;
+    private final RegionGracefulDegradationController degradationController = new RegionGracefulDegradationController();
     private double regionEwmaMsptMs = Double.NaN;
     private double regionSpikeEnvelopeMsptMs = Double.NaN;
     private long currentTickStartNanos = Long.MIN_VALUE;
@@ -246,6 +247,7 @@ public final class RegionChunkPacer {
                 : SPIKE_ENVELOPE_ALPHA_DOWN;
             this.regionSpikeEnvelopeMsptMs += envAlpha * (tickMs - this.regionSpikeEnvelopeMsptMs);
         }
+        this.degradationController.observeRegionMspt(this.regionEwmaMsptMs);
         final Config cfg = currentConfig();
         if (!cfg.enabled()) {
             return;
@@ -278,6 +280,10 @@ public final class RegionChunkPacer {
 
     public ChunkFarmPinEvaluator farmPinEvaluator() {
         return this.farmPinEvaluator;
+    }
+
+    public RegionGracefulDegradationController degradationController() {
+        return this.degradationController;
     }
 
     public int sampleEffectiveSimulationDistance(

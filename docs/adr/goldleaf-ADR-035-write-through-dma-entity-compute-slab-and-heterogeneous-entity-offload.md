@@ -1,6 +1,6 @@
-# goldleaf-ADR-035 — Write-Through DMA `EntityComputeSlab`, Exact `K1+K2+K3a` Offload, and Heterogeneous Entity Compute Boundary
+# goldleaf-ADR-035: Write-Through DMA `EntityComputeSlab`, Exact `K1+K2+K3a` Offload, and Heterogeneous Entity Compute Boundary
 
-**Status:** Accepted (Implemented Opt-In — `K1+K2+K3a`, `K4` CPU/AVX-512 `VNNI`/`SDOT`/OpenCL/Vulkan & `NpuInt8Executor` SPI Wired; Vendor NPU Runtimes Pending Silicon)
+**Status:** Accepted (Implemented Opt-In: `K1+K2+K3a`, `K4` CPU/AVX-512 `VNNI`/`SDOT`/OpenCL/Vulkan & `NpuInt8Executor` SPI Wired; Vendor NPU Runtimes Pending Silicon)
 **Date:** 2026-11-30
 **Related:** `goldleaf-ADR-008`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-027`, `goldleaf-ADR-028`, `goldleaf-ADR-029`, `ADR-131`, `F-001`..`F-003`, `S-001`, `S-002`, `S-004`, `S-005`
 
@@ -47,21 +47,21 @@ Instead, each Folia region (`RegionizedWorldData`, `F-001`) **shall** own a pers
 
 - **Alignment & Zero-Reallocation Contract:** Double-buffered (`ping`/`pong`) 4096-byte page-aligned, 64-byte cacheline-aligned off-heap slabs (`CL_MEM_ALLOC_HOST_PTR` pinned host memory on GPU, or `Arena.ofShared()` on CPU-only hosts), with idempotent `AutoCloseable` teardown on region close/merge/shutdown (`S-002`).
 - **Compact 32-Byte Half-Cacheline Records (`EntityIn32` / `EntityOut32`):** Entities acquire dense integer slots on `addEntityTickingEntity`, write updated bounds directly into `liveIn` on `Entity.setBoundingBox` (a single 32-byte write only when moved), and release in `O(1)` via swap-remove on `removeEntityTickingEntity` (with clean detach/resync on Folia region merge/split).
-- **Tick-Start Snapshot & In-VRAM Spatial Hash:** At region tick start, `EntitySlabTickCoordinator` performs one contiguous `MemorySegment.copy` (`~60 KB` at `N = 1,900`, `~2 µs`) into the idle pinned buffer and enqueues a 3-stage in-queue OpenCL pipeline (`clear_cells` → `build_cells` → `k1k2k3`) using device-only VRAM cell tables (`d_cells[2]`), eliminating CPU spatial hashing and cutting DMA traffic `10×–18×`.
+- **Tick-Start Snapshot & In-VRAM Spatial Hash:** At region tick start, `EntitySlabTickCoordinator` performs one contiguous `MemorySegment.copy` (`~60 KB` at `N = 1,900`, `~2 µs`) into the idle pinned buffer and enqueues a 3-stage in-queue OpenCL pipeline (`clear_cells` → `build_cells` → `k1k2k3`) using device-only VRAM cell tables (`d_cells[2]`). This avoids CPU spatial hashing and cuts DMA traffic `10×–18×`.
 - **Zero-`FP64` & Portable Kernel Register Hygiene:** Production kernels **shall** remain zero-`FP64` (`-cl-std=CL1.2`, `goldleaf-ADR-017`) and **shall** use 32-bit `int[]` scratch registers rather than private 8-bit `char[]` arrays (avoiding NVIDIA OpenCL PTX miscompiles observed during `K4` parity verification).
 
 ### 2.2 Exact Algebraic Offload Scope (`K1 + K2 + K3a`) & Mandatory Fallback Boundaries
 
 Only **stateless, mathematically exact** entity pre-filtering and broad-phase kernels **shall** execute on the slab; all stateful side effects, event dispatch, and RNG draws remain on the owning Folia region thread (`F-001`, `goldleaf-ADR-008`, `goldleaf-ADR-013`, `ADR-131`):
 
-1. **`K1` — `Brain<E>` 128-Bit Precondition Bitmask Gating (`BrainBitmaskCompiler`):**
+1. **`K1`: `Brain<E>` 128-Bit Precondition Bitmask Gating (`BrainBitmaskCompiler`):**
    - Compiles `Behavior<E>` `entryCondition` maps into 128-bit `present`/`absent`/`registered` masks per deduplicated `RuleSignature`; non-`Behavior` `BehaviorControl`s (`OneShot`, `GateBehavior`, custom plugin behaviors) **shall** always pass.
    - `Brain` maintains Region-Thread-local `presentMask` and `slabDirtyMask` updated in `O(1)` on `setMemoryInternal`/`eraseMemory`/`forgetOutdatedMemories`. If `slabDirtyMask != 0` mid-tick, the snapshot result is bypassed in favor of the live `O(1)` `presentMask` check (`100%` read-your-own-writes parity).
-2. **`K2` — Exact `LivingEntity.pushEntities` 3D AABB + Push Repulsion:**
+2. **`K2`: Exact `LivingEntity.pushEntities` 3D AABB + Push Repulsion:**
    - Computes exact vanilla `(push_dx, push_dz, cram_count)` on GPU / Tier 1 C11 (`gl_entity_slab_eval_k1k2k3`) while honoring Paper's `maxEntityCollisions` throttle and the caller's `isPushable()`/`team`.
    - **Mandatory Complex-Neighbor Fallback (`-1` sentinel):** Any overlap involving players, boats, minecarts, vehicles, passengers, teams, custom `doPush` subclasses, or oversized entities **shall** emit `-1` and fall back to exact vanilla `LivingEntity.pushEntities()`.
    - **Mandatory `maxEntityCramming` Boundary Fallback:** Whenever `maxCramming > 0 && cramCount >= maxCramming - 1`, `EntitySlabTickCoordinator#tryApplyGpuPush` **shall** fall back to exact vanilla `LivingEntity.pushEntities()`. Parallel snapshot cramming cannot observe sequential mid-tick deaths or 20-tick dying-corpse exclusion, which empirically caused a `1×1` cramming pit to over-kill `40 → 0` instead of vanilla `24`.
-3. **`K3a` — `Mob.checkDespawn` Nearest-Player Squared Distance:**
+3. **`K3a`: `Mob.checkDespawn` Nearest-Player Squared Distance:**
    - Exact `FP32` `E·Pᵀ` squared distance check when no player teleported mid-tick.
    - `ChunkMap.newTrackerTick()` (`K3b`) is explicitly **not** offloaded because Moonrise already maintains spatial tracking via `NearbyPlayers`.
 4. **Permanent Non-Goals (Unchanged from `goldleaf-ADR-027`):**
@@ -71,8 +71,8 @@ Only **stateless, mathematically exact** entity pre-filtering and broad-phase ke
 
 `EntitySlabTickCoordinator` **shall never block** a Folia region thread waiting for GPU/NPU completion (`S-005`):
 
-- At `pollBeforeEntityTick`, the region thread performs a non-blocking `clGetEventInfo(CL_COMPLETE)` check. If complete, results are consumed with `0 µs` wait; if still in flight, the tick skips the offloaded output cleanly and runs live CPU/vanilla execution, reclaiming the pinned buffer on the next tick.
-- **Overlap Window Trade-Off:** Normal settled SMP regions execute `~2–5 ms` of pre-entity work (block/fluid ticks, raids, `chunkSource.tick`, block events) before `tickEntities`, yielding `100.0%` zero-wait RTX 3090 overlap (`0 / 3,252` skips). Isolated low-block-tick regions (End void / Nether roof farms with `doMobSpawning=false`, `~20–50 µs` pre-entity work) can reach `pollBeforeEntityTick` before a `~55–60 µs` GPU roundtrip finishes (measured at `16.7%` skips when forced below default thresholds).
+- At `pollBeforeEntityTick`, the region thread performs a non-blocking `clGetEventInfo(CL_COMPLETE)` check. If complete, results are consumed with `0 µs` wait; if still in flight, the tick skips the offloaded output and runs live CPU/vanilla execution, reclaiming the pinned buffer on the next tick.
+- **Overlap Window Trade-Off:** Normal settled SMP regions execute `~2–5 ms` of pre-entity work (block/fluid ticks, raids, `chunkSource.tick`, block events) before `tickEntities`, yielding `100.0%` non-blocking RTX 3090 overlap (`0 / 3,252` skips). Isolated low-block-tick regions (End void / Nether roof farms with `doMobSpawning=false`, `~20–50 µs` pre-entity work) can reach `pollBeforeEntityTick` before a `~55–60 µs` GPU roundtrip finishes (measured at `16.7%` skips when forced below default thresholds).
 - **Routing Policy:**
   1. Preserve `entities.advanced.min-entities: 256` by default so small isolated farms (`20–150` mobs) remain on CPU or Tier 1 C11 (`0 µs` dispatch floor) without paying GPU enqueue overhead.
   2. Future optimization for massive (`1,000+` mob) low-block-tick void/roof farms or `XDNA 2/3` NPUs **shall** use either (a) adaptive per-region `evalCpu` fallback when rolling `gpuInFlightSkips` exceeds threshold at modest entity counts, or (b) end-of-previous-tick (`T-1`) async dispatch gated by write-through inter-tick dirty flags.
@@ -88,7 +88,7 @@ Offline trace distillation (`scripts/train_k4_path_mlp.py`, `scripts/verify_k4_o
 
 ### 2.5 Configuration (`config/goldleaf.yml`), Arbitration & Verification Gates
 
-All user-facing entity acceleration, fast pathfinding, and overload knobs live under a plain-English top-level `entities:` section (with power-user thresholds under `entities.advanced:`), default to vanilla-safe behavior, and validate bounds fail-closed at startup (`S-004`):
+All user-facing entity acceleration, fast pathfinding, and overload knobs live under a top-level `entities:` section (with power-user thresholds under `entities.advanced:`), default to vanilla-safe behavior, and validate bounds fail-closed at startup (`S-004`):
 
 ```yaml
 entities:
@@ -145,7 +145,7 @@ GoldLeaf therefore defines an opt-in, **per-region closed-loop 3-tier overflow l
 1. **Unit, Sanitizer & Cross-Tier Parity (`GoldLeafTestSuite`):**
    - `./gradlew :folia-server:testGoldLeafNativeSanitizers :folia-server:test --tests "dev.leafcraft.goldleaf.GoldLeafTestSuite"` passed (`4/4` `EntityComputeSlabParityTest` proving Java vs. Tier 1 C11 vs. RTX 3090 3-stage OpenCL parity, push symmetry, and complex-neighbor fallback; `0` ASan/UBSan findings).
 2. **Live 60s `1,900`-Mob Settled SMP Spark A/B (`devstack/logs/entity-slab-ab-v7-gpu-on/`, `v6-gpu-on` vs. `v6-control`):**
-   - **GPU overlap:** `gpuDispatches = 3,252`, `cpuDispatches = 0`, `gpuInFlightSkips = 0` (**`100.0%` zero-wait overlap**).
+   - **GPU overlap:** `gpuDispatches = 3,252`, `cpuDispatches = 0`, `gpuInFlightSkips = 0` (**`100.0%` non-blocking overlap**).
    - **Offload coverage:** `k2ZeroSkips = 2,210,487` + `k2GpuPushApplied = 1,115,930` (**`98.88%`** of `3,364,236` push checks); `k3aDespawnSkips = 2,044,688`.
    - **Measured CPU reductions:** `Tick Loop / Scheduler / Other` dropped `3,432 ms` (copy-loop `v5`) → `1,688–1,860 ms` (write-through `v6`/`v7`); `LivingEntity.pushEntities` dropped `3,560 ms` → `952–1,092 ms` (**`-69%` to `-73%`**); `AABB.intersects` dropped from `#1` (`1,756 ms`) → `#8` (`480–612 ms`, **`-65%` to `-73%`**); `Brain.startEachNonRunningBehavior` and `HashMap$Node.getKey` dropped out of the Top 20.
 3. **Live 45s Multi-Dimension Technical Mob Farm A/B (`scripts/bench_multidim_mob_farms_ab.py`, `devstack/logs/multidim-mob-farms-ab-20261130T110359Z/scorecard.md`):**
@@ -155,7 +155,7 @@ GoldLeaf therefore defines an opt-in, **per-region closed-loop 3-tier overflow l
    - **End:** Enderman Endermite-Lure XP Farm `58/60` vs. `58/60` dropped into the 35-block kill chamber, with Endermite `1/1` and Minecart `1/1` intact (confirming `K2` vehicle fallback).
 4. **Tier 3 `EntityOverflowGovernor` Verification (`EntityOverflowGovernorTest` + Live Spark & 3-Dim Farm A/B):**
    - `EntityOverflowGovernorTest` (`GoldLeafTestSuite`) verified EWMA hysteresis (`NORMAL` ↔ `HARD_OVERFLOW` ↔ `EMERGENCY`), `K3a` distance-to-cadence scaling, deterministic modulo cadence, and `S-004` fail-closed config bounds.
-   - **Live 60s `1,900`-Mob Spark Capture (`devstack/logs/entity-slab-ab-v8-gpu-overflow-dab/`):** `gpuDispatches = 3,272`, `gpuInFlightSkips = 0` (`100.0%` overlap), `overflowAiSkips = 1,847,851 / 3,375,675` (`54.7%` skipped, `overflowK3aHits = 1,797,710`), `overflowFarmExempts = 850,913` (`25.2%` — preserving panicking villagers and active-combat mobs), active tick CPU `36,516 ms` (vs. `38,064 ms` baseline), median MSPT `27.5–28.4 ms`. Confirms that Tier 3 safely sheds distant ambient/livestock CPU while leaving panicking-villager `Brain` (`32.9%`) and combat `PathFinder` (`24.8%`) protected (motivating Tier 2 `K4` / `ADR-131` for those regimes).
+   - **Live 60s `1,900`-Mob Spark Capture (`devstack/logs/entity-slab-ab-v8-gpu-overflow-dab/`):** `gpuDispatches = 3,272`, `gpuInFlightSkips = 0` (`100.0%` overlap), `overflowAiSkips = 1,847,851 / 3,375,675` (`54.7%` skipped, `overflowK3aHits = 1,797,710`), `overflowFarmExempts = 850,913` (`25.2%`: panicking villagers and active-combat mobs), active tick CPU `36,516 ms` (vs. `38,064 ms` baseline), median MSPT `27.5–28.4 ms`. Confirms that Tier 3 safely sheds distant ambient/livestock CPU while leaving panicking-villager `Brain` (`32.9%`) and combat `PathFinder` (`24.8%`) protected (motivating Tier 2 `K4` / `ADR-131` for those regimes).
    - **Live 45s 3-Dimension Farm A/B With Tier 3 Forced Active (`devstack/logs/multidim-mob-farms-ab-tier3-overflow/`, `enter-mspt: 1.0`, `start-distance: 0`):** `0` errors both runs; `161,419 / 202,510` (`79.7%`) `serverAiStep` ticks skipped with `17,812` farm-exempt ticks; full parity across Overworld (Iron Golem `1` vs. `1`, Villagers `3/3`, Cramming `24` vs. `24` & `15` vs. `15` loot, Despawn `0/20`), Nether (Gold Farm `59/60` vs. `55/60`, Piglin Bartering active, Hoglin Flee `24/24` vs. `24/24`), and End (Enderman XP `59/60` vs. `56/60`, Endermite `1/1`, Minecart `1/1`).
 5. **Expanded Unit, Sanitizer & Tracker Parity Suite (`GoldLeafTestSuite`, `399` tests, patches `0030`–`0032`):**
    - `./gradlew :folia-server:testGoldLeafNativeSanitizers :folia-server:test --tests "dev.leafcraft.goldleaf.GoldLeafTestSuite"` passed (`0` ASan/UBSan findings): includes `K4PathMlpTest` (`0` `int32` logit mismatches across Python, Java, C11 FFM, and RTX 3090 OpenCL on `1,900` reference samples), `EntityOverflowGovernorTest` (`entities:` YAML round-trip + YAML 1.1 unquoted `off` normalization, `mix32` phase-stagger uniformity & `GoalSelector` parity independence, jittered `AcquirePoi` TTL bounds), and `EntityComputeSlabParityTest` (`1,024`-entity bit-exact C11 `gl_entity_tracker_eval_batch` vs. Java parity + `S-002` `Arena` teardown).
@@ -194,7 +194,7 @@ GoldLeaf therefore defines an opt-in, **per-region closed-loop 3-tier overflow l
 ## 5. Consequences
 
 - **Positive:**
-  - Delivers verified `-69%` to `-73%` CPU reduction in `LivingEntity.pushEntities` and `-65%` to `-73%` in `AABB.intersects` with `100.0%` zero-wait GPU overlap on settled SMP regions and full 3-dimension technical farm parity.
+  - Delivers verified `-69%` to `-73%` CPU reduction in `LivingEntity.pushEntities` and `-65%` to `-73%` in `AABB.intersects` with `100.0%` non-blocking GPU overlap on settled SMP regions and full 3-dimension technical farm parity.
   - Locks in a single 4096B/64B persistent DMA ABI portable across Tier 1 C11 (`AVX2` / future `Zen 6 AVX-512 VNNI+BMM`), Tier 2 OpenCL GPUs, and future Tier 3 AMD `XDNA 2/3` NPUs.
   - Provides empirical evidence and clear safety boundaries before any future `K4` neural pathing or `T-1` void-farm pipelining work begins.
 - **Negative / Trade-offs:**

@@ -1,4 +1,4 @@
-# goldleaf-ADR-019 — Reproducible Multi-Fork Benchmark Harness and Automated Vanilla-Parity Verification Gate
+# goldleaf-ADR-019: Reproducible Multi-Fork Benchmark Harness and Automated Vanilla-Parity Verification Gate
 
 **Status:** In Progress
 **Date:** 2026-11-22
@@ -21,7 +21,7 @@ However, there is not yet a single architectural specification binding these pri
 
 GoldLeaf establishes a **Reproducible Multi-Fork Benchmark & Vanilla-Parity Harness** under `devstack/` (reusing `SyntheticPlayerService` and `TickHazardMonitor` where available) with two mandatory suites and strict provenance/fail-closed rules (`S-004`).
 
-### 1. Suite A — 4-Way Headless Comparison Matrix (`Paper` vs `LeafMC` vs Stock `Folia` vs `GoldLeaf`)
+### 1. Suite A: 4-Way Headless Comparison Matrix (`Paper` vs `LeafMC` vs Stock `Folia` vs `GoldLeaf`)
 
 A single parameterized runner script (e.g., `devstack/run-goldleaf-benchmark.sh`) shall execute identical worlds, seeds, JVM flags, and deterministic bot schedules across all four server JARs and emit structured JSON + Markdown scorecards covering four proof axes:
 
@@ -32,7 +32,7 @@ A single parameterized runner script (e.g., `devstack/run-goldleaf-benchmark.sh`
 | **3. Operational & Boot Polish** | Cold first boot vs. warm restart (stock bundler vs. direct-classpath Leyden AOT per `goldleaf-ADR-016`) + static patch-surface census | Wall-clock to `Done!`, server `Done (...)`, `/stop` drain, Layer 1 `.patch` file count and net NMS diff lines |
 | **4. Runtime Hazard & Leak Audit** | `goldleaf-ADR-007` `TickHazardMonitor` counters (`SYNC_CHUNK_LOAD`, `TICK_STALL`, `WRONG_REGION_ACCESS`) + chunk-ticket/file-handle delta across load/unload cycles | Zero `SYNC_CHUNK_LOAD`, zero `WRONG_REGION_ACCESS`, zero handle leaks (`S-002`, `S-005`) |
 
-### 2. Suite B — Automated Vanilla-Parity CI Gate (Default Configs)
+### 2. Suite B: Automated Vanilla-Parity CI Gate (Default Configs)
 
 Every GoldLeaf release candidate shall pass an automated behavioral-parity suite executed under **default out-of-the-box configs** (zero custom tuning) and compared against a stock Folia/Vanilla baseline:
 

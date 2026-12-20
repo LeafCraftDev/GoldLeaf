@@ -459,4 +459,71 @@ class TrackerChunkViewerCacheTest {
     void defaultSharedBroadcastThresholdIsTwoAfterWaveOptimization() {
         assertEquals(2, new GoldLeafConfig().network.entityTrackerSharedBroadcastThreshold);
     }
+
+    @Test
+    void spatialGridHelpersFailClosedAndClearCleanly() {
+        final TrackerChunkViewerCache cache = new TrackerChunkViewerCache();
+        assertFalse(cache.isSpatialGridActive());
+        assertTrue(cache.allSeenBitsInEligibleTable(null, 0));
+        assertFalse(cache.allSeenBitsInEligibleTable(null, 1));
+        assertFalse(cache.allSeenBitsInEligibleTable(new long[] {1L}, 1));
+
+        cache.recordSpatialScan();
+        assertEquals(1L, cache.totalSpatialScans());
+        final long[] scratch = cache.acquireZeroedScratchInRangeBits();
+        for (final long w : scratch) {
+            assertEquals(0L, w);
+        }
+        cache.clear();
+        assertFalse(cache.isSpatialGridActive());
+        cache.resetForPool();
+        assertFalse(cache.isSpatialGridActive());
+    }
+
+    @Test
+    void denseBroadcastTableFailsClosedWhenUnpopulatedOrMissingViewerSlot() {
+        final SharedBroadcastPacketEncoder encoder = SharedBroadcastPacketEncoder.createDefault();
+        final ChunkMap.VersionedSeenBySet seenBy = new ChunkMap.VersionedSeenBySet();
+        final ServerPlayer p1 = mock(ServerPlayer.class);
+        final ServerPlayerConnection conn1 = mock(ServerPlayerConnection.class);
+        Mockito.when(conn1.getPlayer()).thenReturn(p1);
+        Mockito.when(p1.goldleaf$getOrAssignTrackerDenseSlot()).thenReturn(3);
+        seenBy.add(conn1);
+
+        encoder.beginTrackerTickBatch();
+        try {
+            // Unpopulated dense table must fail closed (S-004).
+            SharedBroadcastPacketEncoder.refreshLocalPlayersForBatch(List.of());
+            assertFalse(SharedBroadcastPacketEncoder.canUseDenseBroadcastTableForCurrentBatch(seenBy, seenBy.size()));
+            SharedBroadcastPacketEncoder.setParallelDeferEnabled(true);
+            SharedBroadcastPacketEncoder.setParallelDeferEnabled(false);
+        } finally {
+            encoder.endTrackerTickBatch();
+        }
+    }
+
+    @Test
+    void trackerFanOutScratchRecordsAndResetsPerEntityVisibilityDeltas() {
+        final io.papermc.paper.threadedregions.spi.TrackerFanOutScratch scratch =
+            new io.papermc.paper.threadedregions.spi.TrackerFanOutScratch();
+        scratch.ensureDeltaCapacity(16);
+        scratch.clearEntityDelta(3);
+        for (int s = 0; s < 12; s++) {
+            scratch.recordAddSlot(3, s * 2);
+        }
+        scratch.recordRemoveSlot(3, 99);
+        assertEquals(12, scratch.addCount(3));
+        assertEquals(22, scratch.addSlotsRow(3)[11]);
+        assertEquals(1, scratch.removeCount(3));
+        assertEquals(99, scratch.removeSlotsRow(3)[0]);
+
+        scratch.clearEntityDelta(3);
+        assertEquals(0, scratch.addCount(3));
+        assertEquals(0, scratch.removeCount(3));
+
+        scratch.reset();
+        scratch.ensureDeltaCapacity(4);
+        assertEquals(0, scratch.addCount(0));
+        assertEquals(0, scratch.removeCount(0));
+    }
 }

@@ -191,8 +191,80 @@ public final class DiagnosticsBootstrapRegistrar {
             if (commandMap.getCommand("bot") == null) {
                 commandMap.register("goldleaf", GoldLeafCommands.createBotCommand());
             }
+            registerHistoryAliases(commandMap);
+            registerWorldHistoryBukkitService(bukkitServer);
         } catch (final RuntimeException ex) {
             LOGGER.warn("[GoldLeaf-Commands S-004] Failed to register built-in /goldleaf and /bot commands: {}", ex.getMessage(), ex);
+        }
+    }
+
+    private static void registerWorldHistoryBukkitService(final org.bukkit.Server bukkitServer) {
+        try {
+            final org.bukkit.plugin.ServicesManager services = bukkitServer.getServicesManager();
+            if (services == null || services.isProvidedFor(io.papermc.paper.history.WorldHistoryService.class)) {
+                return;
+            }
+            final org.bukkit.plugin.Plugin owner = (org.bukkit.plugin.Plugin) java.lang.reflect.Proxy.newProxyInstance(
+                org.bukkit.plugin.Plugin.class.getClassLoader(),
+                new Class<?>[]{org.bukkit.plugin.Plugin.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getName" -> "GoldLeaf";
+                    case "isEnabled" -> Boolean.TRUE;
+                    case "equals" -> args != null && args.length == 1 && proxy == args[0];
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "toString" -> "GoldLeafInternalPlugin";
+                    default -> null;
+                }
+            );
+            services.register(
+                io.papermc.paper.history.WorldHistoryService.class,
+                dev.leafcraft.goldleaf.audit.GoldLeafWorldHistoryService.global(),
+                owner,
+                org.bukkit.plugin.ServicePriority.Normal
+            );
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-History S-004] Failed registering WorldHistoryService in Bukkit ServicesManager", ex);
+        }
+    }
+
+    private static void registerHistoryAliases(final org.bukkit.command.CommandMap commandMap) {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.history == null || cfg.history.commands == null || cfg.history.commands.aliases == null) {
+            return;
+        }
+        for (final String rawAlias : cfg.history.commands.aliases) {
+            if (rawAlias == null) {
+                continue;
+            }
+            final String alias = rawAlias.trim().toLowerCase(java.util.Locale.ROOT);
+            if (alias.isEmpty() || commandMap.getCommand(alias) != null) {
+                continue;
+            }
+            commandMap.register("goldleaf", new org.bukkit.command.Command(
+                alias,
+                "GoldLeaf history shortcut (alias for /goldleaf history)",
+                "Usage: /" + alias + " <inspect|lookup|page|snapshots|checkpoint|verify|status|rewind|rollback|undo|confirm|cancel|purge|index> [...]",
+                java.util.List.of()
+            ) {
+                @Override
+                public boolean execute(
+                    final org.bukkit.command.CommandSender sender,
+                    final String commandLabel,
+                    final String[] args
+                ) {
+                    GoldLeafHistoryCommand.global().execute(sender, args);
+                    return true;
+                }
+
+                @Override
+                public java.util.List<String> tabComplete(
+                    final org.bukkit.command.CommandSender sender,
+                    final String label,
+                    final String[] args
+                ) {
+                    return GoldLeafHistoryCommand.global().tabComplete(sender, args);
+                }
+            });
         }
     }
 

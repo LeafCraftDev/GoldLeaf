@@ -1,13 +1,13 @@
-# goldleaf-ADR-010 — Region-Safe Technical Client Protocol SPI (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`, Map World-ID)
+# goldleaf-ADR-010: Region-Safe Technical Client Protocol SPI (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`, Map World-ID)
 
 **Status:** Accepted (v0.1 Scope Implemented)
 **Date:** 2026-11-21
 
 ## Context
 
-### 1. Why Technical SMPs Leave Stock Paper/Folia for `Leaves` / `LeafMC` / `Luminol`
+### 1. Technical SMP Protocol Requirements Compared to `Leaves` / `LeafMC` / `Luminol`
 
-Technical survival communities are GoldLeaf's core credibility audience (`goldleaf-ADR-001`, `goldleaf-ADR-008`). In practice, the single most common reason technical SMP administrators choose forks like `Leaves`, `LeafMC`, or `Luminol` over stock Paper/Folia is **out-of-the-box support for client-side technical utility protocols**:
+Technical survival communities are GoldLeaf's core credibility audience (`goldleaf-ADR-001`, `goldleaf-ADR-008`). In practice, the single most common reason technical SMP administrators choose forks like `Leaves`, `LeafMC`, or `Luminol` over stock Paper/Folia is **built-in support for client-side technical utility protocols**:
 
 - **Servux (`servux:*`):** Structure bounding boxes, entity/block-entity metadata, and HUD data for MiniHUD and Litematica.
 - **Syncmatica (`syncmatica:*`):** Shared schematic placement synchronization across technical build teams.
@@ -15,7 +15,7 @@ Technical survival communities are GoldLeaf's core credibility audience (`goldle
 - **AppleSkin (`appleskin:*`):** Saturation and exhaustion synchronization packets.
 - **XaeroMap / JourneyMap World-ID (`xaerominimap:*`, `xaeroworldmap:*`, `journeymap:*`):** Stable multi-world / multi-shard map disambiguation.
 
-Running 4–6 separate third-party NMS bridge plugins to provide these protocols across Mojang's `26.x` drop cadence is fragile—and on **Folia**, most existing Bukkit protocol plugins fail or throw `IllegalStateException` because they read cross-region chunks, structures, or block entities from the wrong tick thread (`F-001`..`F-003`).
+Running 4–6 separate third-party NMS bridge plugins to provide these protocols across Mojang's `26.x` drop cadence is fragile, and on **Folia**, most existing Bukkit protocol plugins fail or throw `IllegalStateException` because they read cross-region chunks, structures, or block entities from the wrong tick thread (`F-001`..`F-003`).
 
 ### 2. Verified Materialized Folia `26.3.x` Seam
 
@@ -25,19 +25,19 @@ However, Folia provides **no region-safe native protocol registry** for structur
 
 ## Decision
 
-GoldLeaf introduces a **thin, opt-in Layer 1 Technical Protocol SPI (`TechnicalProtocolRegistry`)** and **Layer 2 Protocol Adapters**—disabled by default per protocol in `goldleaf.yml`—so technical SMPs get maintainable, Folia-safe client mod integration without bloating `folia-server` patches or shipping fragile NMS plugins.
+GoldLeaf introduces a **thin, opt-in Layer 1 Technical Protocol SPI (`TechnicalProtocolRegistry`)** and **Layer 2 Protocol Adapters** (disabled by default per protocol in `goldleaf.yml`) so technical SMPs get maintainable, Folia-safe client mod integration without bloating `folia-server` patches or shipping fragile NMS plugins.
 
-### 1. Layer 1 — Thin Protocol Hook & Registry SPI (`folia-server`)
+### 1. Layer 1: Thin Protocol Hook & Registry SPI (`folia-server`)
 
 1. **`TechnicalProtocolRegistry` & `ClientProtocolHandler` SPI:**
    - Expose a zero-dependency Layer 1 SPI in `folia-server` allowing protocol handlers to register channel namespaces (`Identifier`), lifecycle hooks (`onPlayerJoin`, `onChannelRegister`, `onCustomPayload`, `onPlayerTick`, `onPlayerQuit`), and permission predicates.
-   - Hook cleanly into `ServerCommonPacketListenerImpl#handleCustomPayload` (`ServerCommonPacketListenerImpl.java:145-184`) and player join/world-change/quit lifecycle events without breaking standard Bukkit `PluginMessenger` channel delivery.
+   - Hook into `ServerCommonPacketListenerImpl#handleCustomPayload` (`ServerCommonPacketListenerImpl.java:145-184`) and player join/world-change/quit lifecycle events without breaking standard Bukkit `PluginMessenger` channel delivery.
 2. **Region-Safe Data Access Contract (`F-001`..`F-003`, `S-005`):**
-   - Every protocol handler callback executes on the **player's owning region thread** for player-local state (`AppleSkin` saturation/exhaustion, `XaeroMap` world-ID) or delegates cross-region/unloaded read-only queries (e.g., `Servux` structure bounding-box lookups) through `goldleaf-ADR-002`'s async-first read router / immutable chunk snapshots—**never** calling synchronous `Level#getChunk` across region boundaries (`S-005`).
+   - Every protocol handler callback executes on the **player's owning region thread** for player-local state (`AppleSkin` saturation/exhaustion, `XaeroMap` world-ID) or delegates cross-region/unloaded read-only queries (e.g., `Servux` structure bounding-box lookups) through `goldleaf-ADR-002`'s async-first read router / immutable chunk snapshots, **never** calling synchronous `Level#getChunk` across region boundaries (`S-005`).
 3. **Fail-Closed Decode & Rate-Limit Guard (`S-004`):**
-   - Enforce per-channel payload byte caps, per-player token-bucket rate limits, and strict `FriendlyByteBuf` bounds checks before dispatching to any handler. Malformed or oversized protocol payloads log a `WARNING` and drop/disconnect cleanly rather than throwing uncaught exceptions or exhausting heap.
+   - Enforce per-channel payload byte caps, per-player token-bucket rate limits, and `FriendlyByteBuf` bounds checks before dispatching to any handler. Malformed or oversized protocol payloads log a `WARNING` and drop/disconnect rather than throwing uncaught exceptions or exhausting heap.
 
-### 2. Layer 2 — First-Party Protocol Modules (`goldleaf.yml`, Opt-In)
+### 2. Layer 2: First-Party Protocol Modules (`goldleaf.yml`, Opt-In)
 
 Layer 2 implements protocol adapters cleanly outside core Folia patches, each individually toggleable and permission-gated in `goldleaf.yml`:
 
@@ -49,7 +49,7 @@ Layer 2 implements protocol adapters cleanly outside core Folia patches, each in
 | **AppleSkin** (Saturation / exhaustion) | `protocols.appleskin.enabled: false` | Dirty-checked delta packets on player tick; zero allocations when unchanged. |
 | **Map World-ID** (Xaero / JourneyMap) | `protocols.map-world-id.enabled: false` | Emits deterministic world/shard UUID on join and world/shard transfer (`LeafShard` compatible). |
 
-### 3. Explicit Non-Goals (Scope Discipline)
+### 3. Out of Scope
 
 - **No default-enabled protocols:** All protocol modules default to `false` so public survival/anarchy servers never expose structure bounding boxes, container contents, or schematic upload endpoints unintentionally.
 - **No Carpet-style gameplay-altering rules inside this SPI:** Fake-player / bot spawning (if added post-`v0.1`) shall use a separate explicit bot SPI aligned with `LeafFuzz` (`goldleaf-ADR-007`), not the passive client-protocol registry.
@@ -58,7 +58,7 @@ Layer 2 implements protocol adapters cleanly outside core Folia patches, each in
 
 1. **Protocol Round-Trip & Wire-Compatibility Tests:** Unit/headless tests verifying exact wire packet encoding/decoding for each enabled protocol (`Servux`, `Syncmatica`, `Jade`, `AppleSkin`, `Map World-ID`) against captured client frames.
 2. **Folia Cross-Region & Fuzzing Gate (`ADR-102`):** Verify zero cross-region thread-check violations when a player queries structures/blocks near a Folia region seam, and fuzz `handleCustomPayload` with truncated, oversized, and malformed buffers to prove fail-closed handling (`S-004`).
-3. **Default-Off Zero-Overhead Check:** Verify that when all `protocols.*.enabled` flags are `false`, `ServerCommonPacketListenerImpl#handleCustomPayload` incurs a single fast-path empty-registry check with zero allocations.
+3. **Default-Off Idle Check:** Verify that when all `protocols.*.enabled` flags are `false`, `ServerCommonPacketListenerImpl#handleCustomPayload` incurs a single fast-path empty-registry check with zero allocations.
 
 ## Alternatives Considered
 

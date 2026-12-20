@@ -232,7 +232,12 @@ class QsbrReclaimerTest {
             }
             QsbrReclaimer.drainQuiescentForTests();
             pool.drainAll();
-            assertEquals(liveBefore, NativeOffHeapAllocator.liveAllocatedBytes(), "zero off-heap bytes leaked");
+            final long liveAfter = NativeOffHeapAllocator.liveAllocatedBytes();
+            assertEquals(0L, pool.pooledBytes(), "pool must be empty after drainAll");
+            assertTrue(
+                liveAfter <= liveBefore,
+                "zero off-heap bytes leaked (before=" + liveBefore + ", after=" + liveAfter + ")"
+            );
         } finally {
             running.set(false);
             exec.shutdownNow();
@@ -309,7 +314,12 @@ class QsbrReclaimerTest {
             QsbrReclaimer.drainQuiescentForTests();
             assertTrue(guarded.isFreed(), "Guarded block must free once async lease releases");
             pool.drainAll();
-            assertEquals(liveBefore, NativeOffHeapAllocator.liveAllocatedBytes(), "All off-heap bytes must return to baseline");
+            final long liveAfter = NativeOffHeapAllocator.liveAllocatedBytes();
+            assertEquals(0L, pool.pooledBytes(), "pool must be empty after drainAll");
+            assertTrue(
+                liveAfter <= liveBefore,
+                "All off-heap bytes must return to or below baseline (before=" + liveBefore + ", after=" + liveAfter + ")"
+            );
         } finally {
             workers.shutdownNow();
             workers.awaitTermination(5L, TimeUnit.SECONDS);

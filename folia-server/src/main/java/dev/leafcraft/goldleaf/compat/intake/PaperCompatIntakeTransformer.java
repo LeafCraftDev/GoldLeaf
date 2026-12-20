@@ -1,7 +1,9 @@
 package dev.leafcraft.goldleaf.compat.intake;
 
+import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.diagnostics.BytecodeFoliaPreflightProvider;
 import dev.leafcraft.goldleaf.diagnostics.TickHazardMonitor;
+import io.github.dailystruggle.bytecode.BytecodeCausalGraphScanner.CausalFinding;
 import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport;
 import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport.CompatTier;
 import io.github.dailystruggle.bytecode.CompatStaticAnalysisReport.DeviationCode;
@@ -24,12 +26,15 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
@@ -77,6 +82,8 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
     private static final ClassDesc CD_INSERTION_ORDER_MAP =
         ClassDesc.ofInternalName("dev/leafcraft/goldleaf/compat/intake/InsertionOrderConcurrentMap");
 
+    private static volatile @Nullable Boolean mcaStorageFormatOverrideForTest;
+
     private static final PaperCompatIntakeTransformer GLOBAL =
         new PaperCompatIntakeTransformer(new CompatIntakeCache(Path.of("."), "26.3"));
 
@@ -103,6 +110,39 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Path> classToJarMap = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Path, CompatTier> jarTierMap = new ConcurrentHashMap<>();
+
+    static void setMcaStorageFormatOverrideForTest(final @Nullable Boolean mcaActive) {
+        mcaStorageFormatOverrideForTest = mcaActive;
+    }
+
+    static boolean isMcaStorageFormatActive() {
+        final Boolean override = mcaStorageFormatOverrideForTest;
+        if (override != null) {
+            return override;
+        }
+        try {
+            final GoldLeafConfig cfg = GoldLeafConfig.get();
+            return cfg != null && cfg.storage != null && "mca".equalsIgnoreCase(cfg.storage.format);
+        } catch (final RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf Storage Format] Failed querying GoldLeafConfig storage.format; defaulting to non-mca (S-004)", ex);
+            return false;
+        }
+    }
+
+    private static boolean isOnlyLcaDiskFormatHardReject(final CompatStaticAnalysisReport report) {
+        if (report.usesUnsafeOrJni() || report.corruptArchive() || report.deviationCodes().isEmpty()) {
+            return false;
+        }
+        boolean sawLcaDisk = false;
+        for (final DeviationCode code : report.deviationCodes()) {
+            if (code == DeviationCode.DEVIATION_LCA_DISK_FORMAT) {
+                sawLcaDisk = true;
+            } else if (code.isHardReject()) {
+                return false;
+            }
+        }
+        return sawLcaDisk;
+    }
 
     public PaperCompatIntakeTransformer(final CompatIntakeCache cache) {
         this.cache = Objects.requireNonNull(cache, "cache");
@@ -158,25 +198,94 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
             bridgedCount
         );
 
+        final boolean mcaStorageActive = isMcaStorageFormatActive();
         if (report.compatTier() == CompatTier.COMPAT_REJECTED_UNSAFE) {
-            String reason = "Rejected fail-closed by GoldLeaf compatibility intake (COMPAT-08)";
-            for (final var diag : report.diagnostics()) {
-                if ("CRITICAL".equalsIgnoreCase(diag.severity())) {
-                    reason = diag.message();
-                    break;
+            if (mcaStorageActive && isOnlyLcaDiskFormatHardReject(report)) {
+                LOGGER.info(
+                    "[GoldLeaf Storage Format] Allowing {} with DEVIATION_LCA_DISK_FORMAT because storage.format=mca is active.",
+                    report.artifactName()
+                );
+            } else {
+                String reason = "Rejected fail-closed by GoldLeaf compatibility intake (COMPAT-08)";
+                for (final var diag : report.diagnostics()) {
+                    if ("CRITICAL".equalsIgnoreCase(diag.severity())) {
+                        reason = diag.message();
+                        break;
+                    }
+                }
+                if ("Rejected fail-closed by GoldLeaf compatibility intake (COMPAT-08)".equals(reason)
+                    && !report.diagnostics().isEmpty()) {
+                    reason = report.diagnostics().get(0).message();
+                }
+                return PaperCompatIntakeSpi.IntakeDecision.rejected(reason, codes);
+            }
+        }
+
+        final GoldLeafConfig activeConfig = GoldLeafConfig.get();
+        if (activeConfig != null
+            && activeConfig.diagnostics != null
+            && activeConfig.diagnostics.pluginSecurityBlockBackdoors) {
+            final BytecodeFoliaPreflightProvider.SecurityScanSummary securitySummary;
+            try {
+                securitySummary = BytecodeFoliaPreflightProvider.evaluateSecurityScanWithCache(jarPath);
+            } catch (final Throwable t) {
+                LOGGER.warn(
+                    "[GoldLeaf Security Intake] Failed scanning {} for malicious backdoors (failing closed per S-004)",
+                    jarPath,
+                    t
+                );
+                return PaperCompatIntakeSpi.IntakeDecision.rejected(
+                    "Rejected fail-closed: security scan failed for " + report.artifactName()
+                        + " (" + t.getClass().getSimpleName() + ": " + t.getMessage() + ")",
+                    codes
+                );
+            }
+            if (securitySummary.hasConfirmedBackdoors()) {
+                if (BytecodeFoliaPreflightProvider.isSha256Allowlisted(securitySummary.archiveSha256())) {
+                    LOGGER.warn(
+                        "[GoldLeaf Security Intake] Allowing {} despite {} confirmed malicious backdoor/dropper finding(s) because sha256={} is listed in diagnostics.plugin-security-allowlist-sha256 (S-004).",
+                        report.artifactName(),
+                        securitySummary.confirmedBackdoors().size(),
+                        securitySummary.archiveSha256()
+                    );
+                } else {
+                    final List<String> rejectCodes = new ArrayList<>(codes);
+                    for (final CausalFinding backdoor : securitySummary.confirmedBackdoors()) {
+                        final String ruleCode = BytecodeFoliaPreflightProvider.extractSecurityRuleCode(
+                            backdoor,
+                            BytecodeFoliaPreflightProvider.CODE_SECURITY_MALICIOUS_BACKDOOR
+                        );
+                        if (!rejectCodes.contains(ruleCode)) {
+                            rejectCodes.add(ruleCode);
+                        }
+                    }
+                    final CausalFinding primary = securitySummary.confirmedBackdoors().get(0);
+                    final String primaryCode = BytecodeFoliaPreflightProvider.extractSecurityRuleCode(
+                        primary,
+                        BytecodeFoliaPreflightProvider.CODE_SECURITY_MALICIOUS_BACKDOOR
+                    );
+                    final String reason = "Rejected fail-closed by GoldLeaf security intake ["
+                        + primaryCode + "] at " + primary.entryPointSymbol() + ": " + primary.causalDefect()
+                        + " (sha256=" + securitySummary.archiveSha256()
+                        + "; pin in diagnostics.plugin-security-allowlist-sha256 only if verified safe)";
+                    LOGGER.error("[GoldLeaf Security Intake] {}", reason);
+                    return PaperCompatIntakeSpi.IntakeDecision.rejected(reason, rejectCodes);
                 }
             }
-            if ("Rejected fail-closed by GoldLeaf compatibility intake (COMPAT-08)".equals(reason)
-                && !report.diagnostics().isEmpty()) {
-                reason = report.diagnostics().get(0).message();
-            }
-            return PaperCompatIntakeSpi.IntakeDecision.rejected(reason, codes);
         }
+
         if (foliaSupported) {
-            indexLoadedArchiveOwnership(jarPath, CompatTier.NATIVE_FOLIA);
+            final boolean readOnlyMcaWarn = !mcaStorageActive
+                && report.deviationCodes().contains(DeviationCode.DEVIATION_LCA_READ_ONLY_MCA);
+            indexLoadedArchiveOwnership(jarPath, readOnlyMcaWarn ? report.compatTier() : CompatTier.NATIVE_FOLIA);
+            if (readOnlyMcaWarn) {
+                return new PaperCompatIntakeSpi.IntakeDecision(true, report.compatTier().name(), codes, null);
+            }
             return PaperCompatIntakeSpi.IntakeDecision.nativeFolia();
         }
-        if (report.compatTier() == CompatTier.COMPAT_ESCALATED_WARN && PaperCompatLocalitySpi.isStrictCompatMode()) {
+        if (report.compatTier() == CompatTier.COMPAT_ESCALATED_WARN
+            && !mcaStorageActive
+            && PaperCompatLocalitySpi.isStrictCompatMode()) {
             return PaperCompatIntakeSpi.IntakeDecision.rejected(
                 "Archive classified COMPAT_ESCALATED_WARN and rejected under -Dgoldleaf.compat.strict=true",
                 codes
@@ -277,8 +386,8 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
             }
         }
 
-        final ClassHierarchyResolver resolver = createArchiveAwareResolver(effectiveJarPath, Map.of());
-        final ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        final ResolverPair resolvers = createArchiveAwareResolvers(effectiveJarPath, Map.of());
+        final ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolvers.effective()));
         final ClassModel model = cf.parse(originalClassBytes);
         if (!isPaperLibEnvironmentClass(model)) {
             return originalClassBytes;
@@ -288,7 +397,9 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
             model,
             ClassTransform.transformingMethodBodies(buildPaperLibVersionOnlyTransform())
         );
-        verifyTransformedBytecode(cf, internalClassName, transformed);
+        verifyTransformedBytecodeWithSoftDependGuard(
+            cf, resolvers.knownOnly(), internalClassName, originalClassBytes, transformed
+        );
         if (sha != null) {
             try {
                 this.cache.putCachedClass(sha, internalClassName, transformed);
@@ -343,8 +454,8 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         final byte[] remapped = remapVersionedCraftBukkit(originalClassBytes, remappedFlag);
 
         // JDK 25 java.lang.classfile rewrite (reflection trampolines + interface-only collection hardening)
-        final ClassHierarchyResolver resolver = createArchiveAwareResolver(effectiveJarPath, siblingClassBytes);
-        final ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
+        final ResolverPair resolvers = createArchiveAwareResolvers(effectiveJarPath, siblingClassBytes);
+        final ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolvers.effective()));
         final ClassModel model = cf.parse(remapped);
 
         final boolean rewritePaperLibVersion = isPaperLibEnvironmentClass(model);
@@ -358,14 +469,18 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
                 buildCodeTransform(hardenSafeCollections, rewritePaperLibVersion)
             ));
             // Dual verification (JDK 25 ClassFile#verify + ASM structural scan) — fail closed (S-004).
-            verifyTransformedBytecode(cf, internalClassName, transformed);
+            verifyTransformedBytecodeWithSoftDependGuard(
+                cf, resolvers.knownOnly(), internalClassName, remapped, transformed
+            );
         }
 
         // Bounded straight-line void post-teleport continuation lifting (fail closed to verified bytes).
         final byte[] lifted = BoundedTailContinuationLifter.liftEligibleVoidTails(cf, transformed);
         if (lifted != null) {
             try {
-                verifyTransformedBytecode(cf, internalClassName, lifted);
+                verifyTransformedBytecodeWithSoftDependGuard(
+                    cf, resolvers.knownOnly(), internalClassName, remapped, lifted
+                );
                 transformed = lifted;
             } catch (final IllegalStateException ex) {
                 LOGGER.debug("Skipping bounded tail continuation lift for {} after verification guard: {}", internalClassName, ex.getMessage());
@@ -651,13 +766,25 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
         return remappedFlag[0] ? writer.toByteArray() : classBytes;
     }
 
-    private ClassHierarchyResolver createArchiveAwareResolver(
+    private record ResolverPair(
+        ClassHierarchyResolver effective,
+        ClassHierarchyResolver knownOnly
+    ) {
+    }
+
+    private static final Pattern ASSIGNABILITY_VERIFY_PATTERN = Pattern.compile(
+        "\\(([A-Za-z0-9_$/]+)\\s+is not assignable from\\s+([A-Za-z0-9_$/]+)\\)"
+    );
+
+    private ResolverPair createArchiveAwareResolvers(
         final @Nullable Path jarPath,
         final Map<String, byte[]> siblingClassBytes
     ) {
         final ClassHierarchyResolver base = createNonClassloadingResolver(siblingClassBytes);
+        final ClassHierarchyResolver softDependFallback =
+            cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(ConstantDescs.CD_Object);
         if (jarPath == null) {
-            return base;
+            return new ResolverPair(base.orElse(softDependFallback).cached(), base.cached());
         }
         final Path normalizedJar = jarPath.toAbsolutePath().normalize();
         final Map<ClassDesc, ClassHierarchyResolver.ClassHierarchyInfo> ownJarInfo =
@@ -685,15 +812,16 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
 
         final ClassHierarchyResolver jarResolver = ownJarInfo::get;
         final ClassHierarchyResolver dirResolver = dirInfo::get;
-        final ClassHierarchyResolver softDependFallback =
-            cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(ConstantDescs.CD_Object);
 
-        return siblingOnly
+        final ClassHierarchyResolver knownOnly = siblingOnly
             .orElse(jarResolver)
             .orElse(base)
             .orElse(dirResolver)
+            .cached();
+        final ClassHierarchyResolver effective = knownOnly
             .orElse(softDependFallback)
             .cached();
+        return new ResolverPair(effective, knownOnly);
     }
 
     private static String classDescToInternal(final ClassDesc classDesc) {
@@ -805,6 +933,95 @@ public final class PaperCompatIntakeTransformer implements PaperCompatIntakeSpi.
             final InputStream res = cl.getResourceAsStream(internal + ".class");
             return res != null ? res : ClassLoader.getSystemResourceAsStream(internal + ".class");
         }).cached();
+    }
+
+    private static void verifyTransformedBytecodeWithSoftDependGuard(
+        final ClassFile cf,
+        final ClassHierarchyResolver knownOnlyResolver,
+        final String internalClassName,
+        final byte[] originalBytes,
+        final byte[] transformedBytes
+    ) {
+        final List<VerifyError> jdkErrors = cf.verify(transformedBytes);
+        if (!jdkErrors.isEmpty()) {
+            if (isOnlyAbsentSoftDependAssignabilityDelta(
+                cf, knownOnlyResolver, originalBytes, jdkErrors
+            )) {
+                LOGGER.debug(
+                    "Allowing {} past pre-existing absent optional soft-dependency hierarchy check(s) (0 new errors; S-004 intact)",
+                    internalClassName
+                );
+                verifyAsmStructure(internalClassName, transformedBytes);
+                return;
+            }
+            final List<String> msgs = new ArrayList<>(jdkErrors.size());
+            for (final VerifyError err : jdkErrors) {
+                msgs.add(err.getMessage());
+            }
+            throw new IllegalStateException(
+                "JDK 25 ClassFile#verify failed for " + internalClassName + " (S-004): " + msgs,
+                jdkErrors.get(0)
+            );
+        }
+        verifyAsmStructure(internalClassName, transformedBytes);
+    }
+
+    private static boolean isOnlyAbsentSoftDependAssignabilityDelta(
+        final ClassFile cf,
+        final ClassHierarchyResolver knownOnlyResolver,
+        final byte[] originalBytes,
+        final List<VerifyError> transformedErrors
+    ) {
+        for (final VerifyError err : transformedErrors) {
+            final String msg = err.getMessage();
+            if (msg == null) {
+                return false;
+            }
+            final Matcher m = ASSIGNABILITY_VERIFY_PATTERN.matcher(msg);
+            if (!m.find()) {
+                return false;
+            }
+            final String targetInternal = m.group(1);
+            final String sourceInternal = m.group(2);
+            if (isKnownHierarchyType(knownOnlyResolver, targetInternal)
+                || isKnownHierarchyType(knownOnlyResolver, sourceInternal)) {
+                return false;
+            }
+        }
+        final List<VerifyError> origErrors = cf.verify(originalBytes);
+        if (origErrors.isEmpty()) {
+            return false;
+        }
+        final Set<String> origNormalized = new HashSet<>(origErrors.size());
+        for (final VerifyError err : origErrors) {
+            if (err.getMessage() != null) {
+                origNormalized.add(normalizeVerifyPc(err.getMessage()));
+            }
+        }
+        for (final VerifyError err : transformedErrors) {
+            if (!origNormalized.contains(normalizeVerifyPc(err.getMessage()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String normalizeVerifyPc(final String message) {
+        return message.replaceAll("@\\d+", "@<pc>");
+    }
+
+    private static boolean isKnownHierarchyType(
+        final ClassHierarchyResolver knownOnlyResolver,
+        final String internalName
+    ) {
+        if (internalName == null || internalName.isEmpty() || internalName.startsWith("[")) {
+            return true;
+        }
+        try {
+            return knownOnlyResolver.getClassInfo(ClassDesc.ofInternalName(internalName)) != null;
+        } catch (final RuntimeException ex) {
+            return true;
+        }
     }
 
     /**

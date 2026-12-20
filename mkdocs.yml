@@ -1,0 +1,72 @@
+site_name: GoldLeaf Documentation
+site_url: https://leafcraftdev.github.io/GoldLeaf/
+repo_url: https://github.com/LeafCraftDev/GoldLeaf
+repo_name: LeafCraftDev/GoldLeaf
+docs_dir: docs
+site_dir: site-build
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: amber
+      accent: green
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: amber
+      accent: green
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.superfences
+
+nav:
+  - Home:
+      - Overview: OVERVIEW.md
+      - Support Policy: SUPPORT_POLICY.md
+      - Roadmap: ROADMAP.md
+  - Operators:
+      - Operator Runbook: OPERATORS_GUIDE.md
+      - Plugin Compatibility: COMPATIBILITY.md
+      - Verified Plugin Matrix: COMPATIBILITY_MATRIX.md
+      - Security Catalog: PLUGIN_SECURITY_CATALOG.md
+  - Plugin Developers:
+      - Plugin API Router: plugins/README.md
+      - Non-Hydrating I/O & Scheduling: plugins/IO_AND_SCHEDULING.md
+      - Region Files & anvil-api: plugins/REGION_FILES_AND_ANVIL_API.md
+      - History & Block Logging: plugins/HISTORY_AND_BLOCK_LOGGING.md
+      - Telemetry, Compute & Sharding: plugins/TELEMETRY_COMPUTE_AND_SHARDING.md
+      - Compatibility & CI: plugins/COMPATIBILITY_AND_CI.md
+  - Benchmarks & Verification:
+      - Scorecard: testing/SCORECARD.md
+      - Independent Self-Verification: testing/SELF_VERIFICATION.md
+      - Testing Overview: testing/README.md
+      - Methodology: testing/METHODOLOGY.md
+      - Automated Suites: testing/AUTOMATED_SUITES.md
+      - Portability Audit: testing/BENCHMARK_PORTABILITY_AUDIT.md
+      - Public Beta Scope Rules: testing/PUBLIC_BETA_SCOPE_RULES.md
+  - Architecture & Contributing:
+      - Building & Patching: BUILDING.md
+      - Upstream PR Candidates: UPSTREAM_CANDIDATES.md
+      - Requirements: REQUIREMENTS.md
+      - Traceability: TRACEABILITY.md
+      - Definitions: DEFINITIONS.md
+      - References: REFERENCES.md
+      - ADR Index: adr/README.md

@@ -13,12 +13,15 @@ import io.papermc.paper.spi.PaperCompatStatusSpi;
 import io.papermc.paper.spi.PaperCompatStatusSpi.EntityStatusSnapshot;
 import io.papermc.paper.spi.PaperCompatStatusSpi.RegionStatusDelta;
 import io.papermc.paper.spi.PaperCompatStatusSpi.ServerMetricsSnapshot;
+import io.papermc.paper.spi.PaperCompatStatusSpi.TimestampedEntityStatus;
+import io.papermc.paper.spi.PaperCompatStatusSpi.TimestampedServerMetrics;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -142,5 +145,61 @@ final class GlobalStatusPlaneTest {
         assertEquals(0L, this.plane.deltasPublished());
         assertEquals(0, this.plane.trackedEntityCount());
         assertNull(this.plane.getEntityStatus(p1));
+    }
+
+    @Test
+    void boundedTemporalStatusAndMetricsRingsSupportLockFreeHistoryAndQuitCleanup() {
+        final AtomicLong clock = new AtomicLong(1_000L);
+        final GlobalStatusPlane timedPlane = new GlobalStatusPlane(clock::get);
+        final UUID playerId = UUID.randomUUID();
+
+        timedPlane.seedPlayerJoin(new EntityStatusSnapshot(
+            playerId, "Alex", "world", 1.0d, 64.0d, 1.0d, 0.0f, 0.0f,
+            20.0d, 20.0d, 20, 0, 0, true, true, false, null, 10L
+        ));
+        for (int i = 1; i <= 70; i++) {
+            clock.set(1_000L + i * 100L);
+            final long tick = 10L + i;
+            timedPlane.publishRegionStatusDelta(new RegionStatusDelta(
+                1L,
+                "world",
+                new EntityStatusSnapshot(
+                    playerId, "Alex", "world", 1.0d + i, 64.0d, 1.0d, 0.0f, 0.0f,
+                    20.0d, 20.0d, 20, 0, i, true, true, false, null, tick
+                ),
+                false
+            ));
+            timedPlane.drainPendingDeltas();
+        }
+
+        // Exact historical tick within 64-entry ring (latest tick is 80, oldest retained is 17).
+        final TimestampedEntityStatus atTick50 = timedPlane.getEntityStatusAtTick(playerId, 50L);
+        assertNotNull(atTick50);
+        assertEquals(50L, atTick50.snapshot().publishedTick());
+        assertEquals(41.0d, atTick50.snapshot().x());
+
+        // Tick older than bounded 64-slot ring returns null (zero unbounded RAM growth).
+        assertNull(timedPlane.getEntityStatusAtTick(playerId, 10L));
+
+        // Wall-time lookup resolves latest snapshot <= targetWallTimeMillis.
+        final TimestampedEntityStatus atWall5050 = timedPlane.getEntityStatusAtWallTime(playerId, 5_050L);
+        assertNotNull(atWall5050);
+        assertEquals(5_000L, atWall5050.publishedWallTimeMillis());
+        assertEquals(50L, atWall5050.snapshot().publishedTick());
+
+        // Metrics ring records wall-time samples lock-free.
+        clock.set(10_000L);
+        timedPlane.recordRegionTickMetrics(1L, "world", 10_000_000L, 1, 16);
+        clock.set(11_000L);
+        timedPlane.recordRegionTickMetrics(1L, "world", 80_000_000L, 1, 16);
+        final TimestampedServerMetrics earlyMetrics = timedPlane.getServerMetricsAtWallTime(10_500L);
+        assertNotNull(earlyMetrics);
+        assertEquals(10_000L, earlyMetrics.publishedWallTimeMillis());
+        assertEquals(20.0d, earlyMetrics.snapshot().tps1m(), 0.01d);
+
+        // Quit immediately reclaims entity history ring (S-002).
+        timedPlane.onPlayerQuit(playerId);
+        assertNull(timedPlane.getEntityStatusAtTick(playerId, 50L));
+        assertNull(timedPlane.getEntityStatusAtWallTime(playerId, 5_050L));
     }
 }

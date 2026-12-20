@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Standard GoldLeaf 26.3+ Server Image (OpenJDK 25, non-CRIU, no special Linux capabilities required)
+#
+# Build with a local release JAR:
+#   podman build -f packaging/Containerfile.server \
+#     --build-arg GOLDLEAF_JAR_SRC=dist/goldleaf-26.3.jar \
+#     -t ghcr.io/leafcraftdev/goldleaf:26.3 .
+
+FROM eclipse-temurin:25-jre-noble
+
+ARG GOLDLEAF_JAR_SRC=goldleaf-26.3.jar
+
+RUN groupadd --system --gid 1000 goldleaf \
+    && useradd --system --uid 1000 --gid goldleaf --home-dir /data --shell /usr/sbin/nologin goldleaf \
+    && mkdir -p /opt/goldleaf /data \
+    && chown -R goldleaf:goldleaf /opt/goldleaf /data
+
+COPY --chown=goldleaf:goldleaf ${GOLDLEAF_JAR_SRC} /opt/goldleaf/goldleaf.jar
+
+USER goldleaf
+WORKDIR /data
+
+ENV MEMORY=4G \
+    JVM_OPTS="" \
+    EULA=FALSE
+
+EXPOSE 25565/tcp
+
+ENTRYPOINT ["sh", "-c", "if [ \"$EULA\" = \"TRUE\" ] || [ \"$EULA\" = \"true\" ]; then echo 'eula=true' > /data/eula.txt; fi; exec java -Xms${MEMORY} -Xmx${MEMORY} --enable-native-access=ALL-UNNAMED ${JVM_OPTS} -jar /opt/goldleaf/goldleaf.jar --nogui \"$@\"", "--"]

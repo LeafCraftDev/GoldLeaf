@@ -285,6 +285,17 @@ public final class TickThreadScratchPool {
         this.chunkCacheDirty = true;
     }
 
+    public void invalidateCachedFullChunk(final ServerLevel world, final int chunkX, final int chunkZ) {
+        if (this.chunkCacheWorld != world) {
+            return;
+        }
+        final int slot = (chunkX & 3) | ((chunkZ & 3) << 2);
+        final long key = ((long) chunkX & 0xFFFFFFFFL) | (((long) chunkZ & 0xFFFFFFFFL) << 32);
+        if (this.chunkCacheValues[slot] != null && this.chunkCacheKeys[slot] == key) {
+            this.chunkCacheValues[slot] = null;
+        }
+    }
+
     public void clearChunkCache() {
         if (this.chunkCacheDirty) {
             Arrays.fill(this.chunkCacheValues, null);

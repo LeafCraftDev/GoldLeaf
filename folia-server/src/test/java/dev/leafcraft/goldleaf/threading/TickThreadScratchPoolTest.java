@@ -309,6 +309,32 @@ class TickThreadScratchPoolTest {
         assertThrows(IllegalArgumentException.class, () -> TickThreadScratchPool.setShrinkIntervalTicks(19));
     }
 
+    @Test
+    void invalidateCachedFullChunkEvictsSingleSlotWithoutDisturbingNeighbors() throws Exception {
+        runOnTickThread("scratch-chunk-invalidate-test", () -> {
+            final TickThreadScratchPool pool = TickThreadScratchPool.current();
+            assertNotNull(pool);
+            final net.minecraft.server.level.ServerLevel world =
+                org.mockito.Mockito.mock(net.minecraft.server.level.ServerLevel.class);
+            final net.minecraft.world.level.chunk.LevelChunk chunkA =
+                org.mockito.Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
+            final net.minecraft.world.level.chunk.LevelChunk chunkB =
+                org.mockito.Mockito.mock(net.minecraft.world.level.chunk.LevelChunk.class);
+            org.mockito.Mockito.when(chunkA.isLoaded()).thenReturn(true);
+            org.mockito.Mockito.when(chunkB.isLoaded()).thenReturn(true);
+
+            pool.putCachedFullChunk(world, 2, 3, chunkA);
+            pool.putCachedFullChunk(world, 3, 3, chunkB);
+            assertSame(chunkA, pool.getCachedFullChunk(world, 2, 3));
+            assertSame(chunkB, pool.getCachedFullChunk(world, 3, 3));
+
+            pool.invalidateCachedFullChunk(world, 2, 3);
+            assertNull(pool.getCachedFullChunk(world, 2, 3));
+            assertSame(chunkB, pool.getCachedFullChunk(world, 3, 3));
+            pool.clearChunkCache();
+        });
+    }
+
     private static List<BlockPos> extractCoords(final net.minecraft.world.level.pathfinder.Path path) {
         final List<BlockPos> coords = new ArrayList<>(path.getNodeCount());
         for (int i = 0; i < path.getNodeCount(); i++) {

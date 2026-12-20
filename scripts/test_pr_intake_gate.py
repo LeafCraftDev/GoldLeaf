@@ -63,14 +63,26 @@ class GoldLeafPrIntakeGateTest(unittest.TestCase):
             ["dev.leafcraft.goldleaf.sharding.*"],
         )
 
-    def test_immutable_folia_base_patch_fails_intake_004(self) -> None:
+    def test_owned_folia_base_patch_edit_with_test_passes(self) -> None:
         report = gate.evaluate_pr(
             changed_paths=[
-                "folia-server/minecraft-patches/features/0002-Region-Threading-Base.patch",
+                "folia-server/paper-patches/features/0001-Region-Threading-Base.patch",
                 "folia-server/src/test/java/dev/leafcraft/goldleaf/DummyTest.java",
             ],
             file_diffs=[],
-            commit_messages="Edit base patch",
+            commit_messages="Update directly-maintained Folia base patch",
+            pr_body=GOOD_BODY,
+        )
+        self.assertEqual(report["status"], "PASS", report["findings"])
+
+    def test_ai_trailer_fails_intake_004(self) -> None:
+        report = gate.evaluate_pr(
+            changed_paths=[
+                "folia-server/src/main/java/dev/leafcraft/goldleaf/Dummy.java",
+                "folia-server/src/test/java/dev/leafcraft/goldleaf/DummyTest.java",
+            ],
+            file_diffs=[],
+            commit_messages="Fix\n\nCo-authored-by: Claude <noreply@anthropic.com>",
             pr_body=GOOD_BODY,
         )
         self.assertEqual(report["status"], "FAIL")
@@ -150,6 +162,104 @@ Benchmark run shows 1.3x speedup with ASan clean.
             )
             self.assertEqual(report["status"], "FAIL")
             self.assertIn("INTAKE-006", {f["code"] for f in report["findings"]})
+
+    def test_access_order_linked_hashmap_lru_fails_intake_004_single_and_multiline_including_anvil_api(self) -> None:
+        # Single-line access-order LinkedHashMap(..., true) in api/anvil-api without D-011 justification -> FAIL
+        single_line_diff = """+++ b/api/anvil-api/src/main/java/io/github/dailystruggle/anvil/audit/LcauArchiveEngine.java
+@@ -100,0 +101,1 @@
++  private final Map<Long, FileChannel> channels = new LinkedHashMap<>(64, 0.75f, true);
+"""
+        report_single = gate.evaluate_pr(
+            changed_paths=[
+                "api/anvil-api/src/main/java/io/github/dailystruggle/anvil/audit/LcauArchiveEngine.java",
+                "api/anvil-api/src/test/java/io/github/dailystruggle/anvil/audit/LcauSplitPlaneSidecarTest.java",
+            ],
+            file_diffs=gate.parse_unified_diff(single_line_diff),
+            commit_messages="Cap channels",
+            pr_body=GOOD_BODY,
+        )
+        self.assertEqual(report_single["status"], "FAIL")
+        self.assertIn("INTAKE-004", {f["code"] for f in report_single["findings"]})
+        self.assertIn("anvil-api", report_single["stats"]["prod_layers"])
+
+        # Multi-line access-order LinkedHashMap(..., true) without D-011 justification -> FAIL
+        multiline_diff = """+++ b/api/anvil-api/src/main/java/io/github/dailystruggle/anvil/pitr/LcpSlabPool.java
+@@ -90,0 +91,2 @@
++  private final Map<Integer, FileChannel> readChannels =
++      new LinkedHashMap<>(64, 0.75f, true);
+"""
+        report_multi = gate.evaluate_pr(
+            changed_paths=[
+                "api/anvil-api/src/main/java/io/github/dailystruggle/anvil/pitr/LcpSlabPool.java",
+                "api/anvil-api/src/test/java/io/github/dailystruggle/anvil/pitr/LcpFormatAndFaultIsolationTest.java",
+            ],
+            file_diffs=gate.parse_unified_diff(multiline_diff),
+            commit_messages="Cap slab channels",
+            pr_body=GOOD_BODY,
+        )
+        self.assertEqual(report_multi["status"], "FAIL")
+        self.assertIn("INTAKE-004", {f["code"] for f in report_multi["findings"]})
+
+        # Same construct WITH explicit Rule D-011 / revisitation justification -> PASS
+        justified_diff = """+++ b/api/anvil-api/src/main/java/io/github/dailystruggle/anvil/pitr/LcpSlabPool.java
+@@ -90,0 +91,2 @@
++  // Rule D-011 justified hot working set revisitation
++  private final Map<Integer, FileChannel> readChannels = new LinkedHashMap<>(64, 0.75f, true);
+"""
+        report_ok = gate.evaluate_pr(
+            changed_paths=[
+                "api/anvil-api/src/main/java/io/github/dailystruggle/anvil/pitr/LcpSlabPool.java",
+                "api/anvil-api/src/test/java/io/github/dailystruggle/anvil/pitr/LcpFormatAndFaultIsolationTest.java",
+            ],
+            file_diffs=gate.parse_unified_diff(justified_diff),
+            commit_messages="Justified cache",
+            pr_body=GOOD_BODY,
+        )
+        self.assertEqual(report_ok["status"], "PASS", report_ok["findings"])
+
+    def test_collect_sibling_anvil_api_diffs_detects_unjustified_lru_in_sibling_monorepo(self) -> None:
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            mono = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=str(mono), check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(mono), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(mono), check=True)
+
+            goldleaf = mono / "GoldLeaf"
+            goldleaf.mkdir()
+            anvil_src = mono / "api" / "anvil-api" / "src" / "main" / "java" / "io" / "example"
+            anvil_src.mkdir(parents=True)
+            sample_java = anvil_src / "SamplePool.java"
+            sample_java.write_text("package io.example;\nclass SamplePool {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(mono), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(mono), check=True)
+
+            # Introduce an unjustified access-order LRU in sibling api/anvil-api
+            sample_java.write_text(
+                "package io.example;\n"
+                "import java.util.LinkedHashMap;\n"
+                "class SamplePool {\n"
+                "  final LinkedHashMap<Long, Object> c = new LinkedHashMap<>(64, 0.75f, true);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            anvil_paths, anvil_diffs = gate.collect_sibling_anvil_api_diffs(goldleaf)
+            self.assertEqual(
+                anvil_paths,
+                ["api/anvil-api/src/main/java/io/example/SamplePool.java"],
+            )
+            report = gate.evaluate_pr(
+                changed_paths=anvil_paths,
+                file_diffs=anvil_diffs,
+                commit_messages="Edit sibling anvil-api",
+                pr_body=GOOD_BODY,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            codes = {f["code"] for f in report["findings"]}
+            self.assertIn("INTAKE-002", codes)
+            self.assertIn("INTAKE-004", codes)
 
 
 if __name__ == "__main__":

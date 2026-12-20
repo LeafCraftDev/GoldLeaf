@@ -1,0 +1,366 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:02:18 -0600
+Subject: [PATCH] GoldLeaf: GLF-11 Tier 1 region-safe SMP commands and End
+ credits
+
+
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index 8db0bf6c5500fab0b278a9afdf8c2c161097a5d3..a52b63dc83dc93f100b921138b651fee891c18b6 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -206,7 +206,7 @@ public class Commands {
+         AdvancementCommands.register(this.dispatcher);
+         AttributeCommand.register(this.dispatcher, context);
+         ExecuteCommand.register(this.dispatcher, context);
+-        //BossBarCommands.register(this.dispatcher, context); // Folia - region threading - TODO
++        BossBarCommands.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+         ClearInventoryCommands.register(this.dispatcher, context);
+         //CloneCommands.register(this.dispatcher, context); // Folia - region threading - TODO
+         //ComputeCommand.register(this.dispatcher, context); // Folia - region threading - TODO
+@@ -250,20 +250,20 @@ public class Commands {
+         RotateCommand.register(this.dispatcher);
+         SayCommand.register(this.dispatcher);
+         //ScheduleCommand.register(this.dispatcher); // Folia - region threading
+-        //ScoreboardCommand.register(this.dispatcher, context); // Folia - region threading
++        ScoreboardCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+         SeedCommand.register(this.dispatcher, commandSelection != Commands.CommandSelection.INTEGRATED);
+         VersionCommand.register(this.dispatcher, commandSelection != Commands.CommandSelection.INTEGRATED);
+         SetBlockCommand.register(this.dispatcher, context);
+         SetSpawnCommand.register(this.dispatcher);
+         SetWorldSpawnCommand.register(this.dispatcher);
+-        //SpectateCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        SpectateCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+         //SpreadPlayersCommand.register(this.dispatcher); // Folia - region threading - TODO later
+         StopSoundCommand.register(this.dispatcher);
+         StopwatchCommand.register(this.dispatcher);
+         SummonCommand.register(this.dispatcher, context);
+-        //TagCommand.register(this.dispatcher); // Folia - region threading - TODO later
+-        //TeamCommand.register(this.dispatcher, context); // Folia - region threading - TODO later
+-        //TeamMsgCommand.register(this.dispatcher); // Folia - region threading - TODO later
++        TagCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
++        TeamCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
++        TeamMsgCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+         TeleportCommand.register(this.dispatcher);
+         TellRawCommand.register(this.dispatcher, context);
+         //TestCommand.register(this.dispatcher, context); // Folia - region threading
+@@ -303,7 +303,7 @@ public class Commands {
+             PardonCommand.register(this.dispatcher);
+             PardonIpCommand.register(this.dispatcher);
+             //PerfCommand.register(this.dispatcher); // Folia - region threading - TODO later
+-            //SaveAllCommand.register(this.dispatcher); // Folia - region threading - TODO later
++            SaveAllCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+             SaveOffCommand.register(this.dispatcher);
+             SaveOnCommand.register(this.dispatcher);
+             SetPlayerIdleTimeoutCommand.register(this.dispatcher);
+diff --git a/net/minecraft/server/bossevents/CustomBossEvents.java b/net/minecraft/server/bossevents/CustomBossEvents.java
+index fb55ed68a1f8470b551030a27ca2656555c93d9e..188791394a2284233fc01b2331a369d1baeb1d4a 100644
+--- a/net/minecraft/server/bossevents/CustomBossEvents.java
++++ b/net/minecraft/server/bossevents/CustomBossEvents.java
+@@ -26,7 +26,7 @@ public class CustomBossEvents extends SavedData {
+     public static final SavedDataType<CustomBossEvents> TYPE = new SavedDataType<>(
+         Identifier.withDefaultNamespace("custom_boss_events"), CustomBossEvents::new, CODEC, DataFixTypes.SAVED_DATA_CUSTOM_BOSS_EVENTS
+     );
+-    private final Map<Identifier, CustomBossEvent> events = Maps.newHashMap();
++    private final Map<Identifier, CustomBossEvent> events = new java.util.concurrent.ConcurrentHashMap<>(); // GoldLeaf - GLF-11 region-safe bossbar map
+ 
+     public @Nullable CustomBossEvent get(final Identifier id) {
+         return this.events.get(id);
+diff --git a/net/minecraft/server/commands/SaveAllCommand.java b/net/minecraft/server/commands/SaveAllCommand.java
+index 299991905c24a7018f8ac60d0c16e56fa43cd710..c2513453cefd139071f642dca97abb04918fe890 100644
+--- a/net/minecraft/server/commands/SaveAllCommand.java
++++ b/net/minecraft/server/commands/SaveAllCommand.java
+@@ -23,13 +23,78 @@ public class SaveAllCommand {
+ 
+     private static int saveAll(final CommandSourceStack source, final boolean flush) throws CommandSyntaxException {
+         source.sendSuccess(() -> Component.translatable("commands.save.saving"), false);
+-        MinecraftServer server = source.getServer();
+-        boolean success = server.saveEverything(true, flush, true);
+-        if (!success) {
+-            throw ERROR_FAILED.create();
++        final MinecraftServer server = source.getServer();
++        final java.util.List<java.util.concurrent.CompletableFuture<Void>> pending = new java.util.ArrayList<>();
++
++        // GoldLeaf - GLF-11 region-safe /save-all: save global data on global region, players on their owning region,
++        // and each active Folia region's chunks on its own region tick thread (zero cross-region lock / S-005).
++        final java.util.concurrent.CompletableFuture<Void> globalDone = new java.util.concurrent.CompletableFuture<>();
++        pending.add(globalDone);
++        final Runnable globalSave = () -> {
++            try {
++                server.saveGlobalData(flush);
++                for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
++                    level.saveLevelData(flush);
++                }
++                globalDone.complete(null);
++            } catch (final Throwable t) {
++                globalDone.completeExceptionally(t);
++            }
++        };
++        if (io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()) {
++            globalSave.run();
++        } else {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(globalSave);
++        }
++
++        for (final net.minecraft.server.level.ServerPlayer player : server.getPlayerList().getPlayers()) {
++            final java.util.concurrent.CompletableFuture<Void> playerDone = new java.util.concurrent.CompletableFuture<>();
++            pending.add(playerDone);
++            player.getBukkitEntity().taskScheduler.scheduleOrExecute((net.minecraft.server.level.ServerPlayer sp) -> {
++                try {
++                    sp.getBukkitEntity().saveData();
++                    playerDone.complete(null);
++                } catch (final Throwable t) {
++                    playerDone.completeExceptionally(t);
++                }
++            });
++        }
++
++        for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
++            level.regioniser.computeForAllRegions(region -> {
++                final net.minecraft.world.level.ChunkPos center = region.getCenterChunk();
++                if (center == null) {
++                    return;
++                }
++                final java.util.concurrent.CompletableFuture<Void> regionDone = new java.util.concurrent.CompletableFuture<>();
++                pending.add(regionDone);
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                    level,
++                    center.x(),
++                    center.z(),
++                    () -> {
++                        try {
++                            ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel) level)
++                                .moonrise$getChunkTaskScheduler()
++                                .chunkHolderManager
++                                .saveAllChunks(flush, false, false, false);
++                            regionDone.complete(null);
++                        } catch (final Throwable t) {
++                            regionDone.completeExceptionally(t);
++                        }
++                    }
++                );
++            });
+         }
+ 
+-        source.sendSuccess(() -> Component.translatable("commands.save.success"), true);
++        java.util.concurrent.CompletableFuture.allOf(pending.toArray(java.util.concurrent.CompletableFuture[]::new))
++            .whenComplete((ignored, err) -> {
++                if (err != null) {
++                    source.sendFailure(Component.translatable("commands.save.failed"));
++                } else {
++                    source.sendSuccess(() -> Component.translatable("commands.save.success"), true);
++                }
++            });
+         return Command.SINGLE_SUCCESS;
+     }
+ }
+diff --git a/net/minecraft/server/commands/SpectateCommand.java b/net/minecraft/server/commands/SpectateCommand.java
+index 3cb3b93851ccbbb8879fc871954da30a12dd54a4..855f647ef1619c99299a1a123dc218ceb532324c 100644
+--- a/net/minecraft/server/commands/SpectateCommand.java
++++ b/net/minecraft/server/commands/SpectateCommand.java
+@@ -51,12 +51,44 @@ public class SpectateCommand {
+             throw ERROR_CANNOT_SPECTATE.create(target.getDisplayName());
+         }
+ 
+-        player.setCamera(target);
+-        if (target != null) {
+-            source.sendSuccess(() -> Component.translatable("commands.spectate.success.started", target.getDisplayName()), false);
+-        } else {
++        // GoldLeaf - GLF-11 region-safe /spectate dispatch
++        if (target == null) {
++            player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) -> sp.setCamera(null));
+             source.sendSuccess(() -> Component.translatable("commands.spectate.success.stopped"), false);
++            return Command.SINGLE_SUCCESS;
++        }
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)
++            && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
++            player.setCamera(target);
++        } else {
++            final net.minecraft.server.level.ServerLevel targetLevel = (net.minecraft.server.level.ServerLevel) target.level();
++            final net.minecraft.world.phys.Vec3 targetPos = target.position();
++            final float targetYaw = target.getYRot();
++            final float targetPitch = target.getXRot();
++            player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) -> {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
++                    sp.setCamera(target);
++                } else {
++                    sp.teleportAsync(
++                        targetLevel,
++                        targetPos,
++                        Float.valueOf(targetYaw),
++                        Float.valueOf(targetPitch),
++                        net.minecraft.world.phys.Vec3.ZERO,
++                        org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.SPECTATE,
++                        Entity.TELEPORT_FLAG_LOAD_CHUNK,
++                        teleported -> {
++                            if (teleported instanceof ServerPlayer arrived
++                                && !target.isRemoved()
++                                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(target)) {
++                                arrived.setCamera(target);
++                            }
++                        }
++                    );
++                }
++            });
+         }
++        source.sendSuccess(() -> Component.translatable("commands.spectate.success.started", target.getDisplayName()), false);
+ 
+         return Command.SINGLE_SUCCESS;
+     }
+diff --git a/net/minecraft/server/commands/TagCommand.java b/net/minecraft/server/commands/TagCommand.java
+index 25825d09a219afd38ffd49d87aa4da6675b8bf4e..bc439c7bddb19a5625a68b4cd7b35ffdd8309fd4 100644
+--- a/net/minecraft/server/commands/TagCommand.java
++++ b/net/minecraft/server/commands/TagCommand.java
+@@ -81,7 +81,13 @@ public class TagCommand {
+         CommandResponseTracker<Entity> response = CommandResponseTracker.create();
+ 
+         for (Entity entity : targets) {
+-            response.track(entity, entity.addTag(name));
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                response.track(entity, entity.addTag(name));
++            } else {
++                // GoldLeaf - GLF-11 region-safe entity tag mutation
++                response.track(entity, true);
++                entity.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity nmsEntity) -> nmsEntity.addTag(name));
++            }
+         }
+ 
+         return response.sendFeedback(source, true, RESPONSE_ADD, name);
+@@ -91,7 +97,13 @@ public class TagCommand {
+         CommandResponseTracker<Entity> response = CommandResponseTracker.create();
+ 
+         for (Entity entity : targets) {
+-            response.track(entity, entity.removeTag(name));
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                response.track(entity, entity.removeTag(name));
++            } else {
++                // GoldLeaf - GLF-11 region-safe entity tag mutation
++                response.track(entity, true);
++                entity.getBukkitEntity().taskScheduler.scheduleOrExecute((Entity nmsEntity) -> nmsEntity.removeTag(name));
++            }
+         }
+ 
+         return response.sendFeedback(source, true, RESPONSE_REMOVE, name);
+diff --git a/net/minecraft/server/level/ServerBossEvent.java b/net/minecraft/server/level/ServerBossEvent.java
+index f1c8e45fdc4d7c70c4c5c6d4d6533364b74dba97..a4d29697dd0d79cc00d8df8955695440d5fc1882 100644
+--- a/net/minecraft/server/level/ServerBossEvent.java
++++ b/net/minecraft/server/level/ServerBossEvent.java
+@@ -13,9 +13,9 @@ import net.minecraft.network.protocol.game.ClientboundBossEventPacket;
+ import net.minecraft.world.BossEvent;
+ 
+ public class ServerBossEvent extends BossEvent {
+-    private final Set<ServerPlayer> players = Sets.newHashSet();
++    private final Set<ServerPlayer> players = java.util.concurrent.ConcurrentHashMap.newKeySet(); // GoldLeaf - GLF-11 region-safe bossbar players
+     private final Set<ServerPlayer> unmodifiablePlayers = Collections.unmodifiableSet(this.players);
+-    private boolean visible = true;
++    private volatile boolean visible = true;
+ 
+     public ServerBossEvent(final UUID id, final Component name, final BossEvent.BossBarColor color, final BossEvent.BossBarOverlay overlay) {
+         super(id, name, color, overlay);
+diff --git a/net/minecraft/world/level/block/EndPortalBlock.java b/net/minecraft/world/level/block/EndPortalBlock.java
+index a0aaacdb40ce2e9d305f9f234aa398ad8ecd1b65..af4997dd11a5912a5c9747bed4a65f44935f85c4 100644
+--- a/net/minecraft/world/level/block/EndPortalBlock.java
++++ b/net/minecraft/world/level/block/EndPortalBlock.java
+@@ -65,7 +65,7 @@ public class EndPortalBlock extends BaseEntityBlock implements Portal {
+             org.bukkit.event.entity.EntityPortalEnterEvent event = new org.bukkit.event.entity.EntityPortalEnterEvent(entity.getBukkitEntity(), org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level), org.bukkit.PortalType.ENDER); // Paper - add portal type
+             if (!event.callEvent()) return; // Paper - make cancellable
+             // CraftBukkit end
+-            if (false && !level.isClientSide() && level.dimension() == Level.END && entity instanceof ServerPlayer player && !player.seenCredits) { // Folia - region threading - do not show credits
++            if (!level.isClientSide() && level.dimension() == Level.END && entity instanceof ServerPlayer player && !player.seenCredits) { // GoldLeaf - GLF-11 restore region-safe end credits (exits via Folia exitEndCredits)
+                 if (level.paperConfig().misc.disableEndCredits) {player.seenCredits = true; return;} // Paper - Option to disable end credits
+                 player.showEndCredits();
+             } else {
+diff --git a/net/minecraft/world/scores/PlayerScores.java b/net/minecraft/world/scores/PlayerScores.java
+index 1261101fe5b3f82fdc931c01ad1bc5f2202f0c4e..16862b0eadd4f91551292a8b6cb25c9fa58a87c4 100644
+--- a/net/minecraft/world/scores/PlayerScores.java
++++ b/net/minecraft/world/scores/PlayerScores.java
+@@ -9,7 +9,7 @@ import java.util.function.Consumer;
+ import org.jspecify.annotations.Nullable;
+ 
+ class PlayerScores {
+-    private final Reference2ObjectOpenHashMap<Objective, Score> scores = new Reference2ObjectOpenHashMap<>(16, 0.5F);
++    private final Map<Objective, Score> scores = new java.util.concurrent.ConcurrentHashMap<>(); // GoldLeaf - GLF-11 region-safe scoreboard scores
+ 
+     public @Nullable Score get(final Objective objective) {
+         return this.scores.get(objective);
+diff --git a/net/minecraft/world/scores/PlayerTeam.java b/net/minecraft/world/scores/PlayerTeam.java
+index 2bdbb8451974f0b8d6e94d390ac735f4ccffd954..ab2bd6724890a727e7c3da207f35f4f1a499e725 100644
+--- a/net/minecraft/world/scores/PlayerTeam.java
++++ b/net/minecraft/world/scores/PlayerTeam.java
+@@ -25,7 +25,7 @@ public class PlayerTeam extends Team {
+     private static final byte BIT_SEE_INVISIBLES = 2;
+     private final Scoreboard scoreboard;
+     private final String name;
+-    private final Set<String> players = Sets.newHashSet();
++    private final Set<String> players = java.util.concurrent.ConcurrentHashMap.newKeySet(); // GoldLeaf - GLF-11 region-safe team members
+     private Component displayName;
+     private Component playerPrefix = CommonComponents.EMPTY;
+     private Component playerSuffix = CommonComponents.EMPTY;
+diff --git a/net/minecraft/world/scores/Scoreboard.java b/net/minecraft/world/scores/Scoreboard.java
+index ccff13ea50431fbde5b1e0238a8534fab06aa786..14c89ee80b5cbd19bf0c31f86c721f77069b9ebf 100644
+--- a/net/minecraft/world/scores/Scoreboard.java
++++ b/net/minecraft/world/scores/Scoreboard.java
+@@ -30,15 +30,15 @@ import org.slf4j.Logger;
+ public class Scoreboard {
+     public static final String HIDDEN_SCORE_PREFIX = "#";
+     private static final Logger LOGGER = LogUtils.getLogger();
+-    private final Object2ObjectMap<String, Objective> objectivesByName = new Object2ObjectOpenHashMap<>(16, 0.5F);
+-    private final Reference2ObjectMap<ObjectiveCriteria, List<Objective>> objectivesByCriteria = new Reference2ObjectOpenHashMap<>();
+-    private final Map<String, PlayerScores> playerScores = new Object2ObjectOpenHashMap<>(16, 0.5F);
+-    private final Map<DisplaySlot, Objective> displayObjectives = new EnumMap<>(DisplaySlot.class);
+-    private final Object2ObjectMap<String, PlayerTeam> teamsByName = new Object2ObjectOpenHashMap<>();
+-    private final Object2ObjectMap<String, PlayerTeam> teamsByPlayer = new Object2ObjectOpenHashMap<>();
++    private final Map<String, Objective> objectivesByName = new java.util.concurrent.ConcurrentHashMap<>(16); // GoldLeaf - GLF-11 region-safe scoreboard
++    private final Map<ObjectiveCriteria, List<Objective>> objectivesByCriteria = new java.util.concurrent.ConcurrentHashMap<>();
++    private final Map<String, PlayerScores> playerScores = new java.util.concurrent.ConcurrentHashMap<>(16);
++    private final Map<DisplaySlot, Objective> displayObjectives = new java.util.concurrent.ConcurrentHashMap<>();
++    private final Map<String, PlayerTeam> teamsByName = new java.util.concurrent.ConcurrentHashMap<>();
++    private final Map<String, PlayerTeam> teamsByPlayer = new java.util.concurrent.ConcurrentHashMap<>();
+ 
+     public @Nullable Objective getObjective(final @Nullable String name) {
+-        return this.objectivesByName.get(name);
++        return name == null ? null : this.objectivesByName.get(name);
+     }
+ 
+     public Objective addObjective(
+@@ -54,7 +54,7 @@ public class Scoreboard {
+         }
+ 
+         Objective objective = new Objective(this, name, criteria, displayName, renderType, displayAutoUpdate, numberFormat);
+-        this.objectivesByCriteria.computeIfAbsent(criteria, k -> Lists.newArrayList()).add(objective);
++        this.objectivesByCriteria.computeIfAbsent(criteria, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(objective);
+         this.objectivesByName.put(name, objective);
+         this.onObjectiveAdded(objective);
+         return objective;
+@@ -235,15 +235,19 @@ public class Scoreboard {
+     }
+ 
+     public void setDisplayObjective(final DisplaySlot slot, final @Nullable Objective objective) {
+-        this.displayObjectives.put(slot, objective);
++        if (objective == null) {
++            this.displayObjectives.remove(slot);
++        } else {
++            this.displayObjectives.put(slot, objective);
++        }
+     }
+ 
+     public @Nullable Objective getDisplayObjective(final DisplaySlot slot) {
+-        return this.displayObjectives.get(slot);
++        return slot == null ? null : this.displayObjectives.get(slot);
+     }
+ 
+     public @Nullable PlayerTeam getPlayerTeam(final String name) {
+-        return this.teamsByName.get(name);
++        return name == null ? null : this.teamsByName.get(name);
+     }
+ 
+     public PlayerTeam addPlayerTeam(final String name) {
+@@ -307,7 +311,7 @@ public class Scoreboard {
+     }
+ 
+     public @Nullable PlayerTeam getPlayersTeam(final String name) {
+-        return this.teamsByPlayer.get(name);
++        return name == null ? null : this.teamsByPlayer.get(name);
+     }
+ 
+     public void onObjectiveAdded(final Objective objective) {

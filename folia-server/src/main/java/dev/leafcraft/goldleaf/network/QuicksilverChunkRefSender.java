@@ -251,6 +251,9 @@ public final class QuicksilverChunkRefSender {
             || level == null || chunk == null || !connection.isAcceptingMessages()) {
             return false;
         }
+        if (SharedBroadcastPacketEncoder.defaultHasPerPlayerInterceptor(connection)) {
+            return false;
+        }
         final UUID playerId = connection.player.getUUID();
         if (!this.capablePlayers.contains(playerId)) {
             return false;

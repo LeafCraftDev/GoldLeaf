@@ -1,6 +1,6 @@
 # goldleaf-ADR-030: True Zero-Copy GPU DMA and Symmetric Disk-to-Active-Memory `.lca` Activation
 
-- **Status:** Accepted (Implemented — Strict Mode A & Direct C11 `DELTA_ROARING` Verified)
+- **Status:** Accepted (Implemented: Strict Mode A & Direct C11 `DELTA_ROARING` Verified)
 - **Date:** 2026-11-27
 - **Applies To:** GoldLeaf `:folia-server` (`dev.leafcraft.goldleaf.worldgen`, `dev.leafcraft.goldleaf.storage`, `dev.leafcraft.goldleaf.network`, `net.minecraft.world.level.chunk.LevelChunkSection`) + `:anvil-api` `1.0.1`+ (ICD `0x0003` / v3)
 - **Related ADRs:** [`goldleaf-ADR-005`](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md), [`goldleaf-ADR-017`](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md), [`goldleaf-ADR-019`](goldleaf-ADR-019-reproducible-multi-fork-benchmark-harness-and-vanilla-parity-gate.md), `anvil-api-ADR-007`
@@ -36,7 +36,7 @@ GoldLeaf adopts a **Symmetric Direct-to-Active-Memory Architecture** across GPU 
 
 ### 1. GPU Direct DMA to OpenCL-Pinned Active Slabs
 - **GPU Stage 8 Stream Compaction (`GpuVanillaSurfaceCompiler`):** `pack_sections_u8` (`PACK_U8_V6_COMPACT_STREAM_DR`) compacts non-uniform sections via `atomic_add` into a contiguous variable-length VRAM stream (`0 B` for air/uniform, `32 B + dr_len` for Delta-Roaring, `flat_bytes + 88 B` for Packed-4bit, `4096 B` for Raw-u8).
-- **Direct DMA into Active Memory (`goldleaf_opencl.c` + `GoldLeafActivePinnedArena`):** `nativeAllocPinnedSlab` allocates `16 MiB` OpenCL-pinned active slabs (`CL_MEM_ALLOC_HOST_PTR` + `clEnqueueMapBuffer` → `NewDirectByteBuffer`, bounded by `256 MiB` pinned budget with unpinned direct fallback). `nativeExecuteVramPipeline` reads `actual_stream_bytes` in a **single `clEnqueueReadBuffer` directly into the active slab offset** — zero staging buffer, zero host `memcpy`.
+- **Direct DMA into Active Memory (`goldleaf_opencl.c` + `GoldLeafActivePinnedArena`):** `nativeAllocPinnedSlab` allocates `16 MiB` OpenCL-pinned active slabs (`CL_MEM_ALLOC_HOST_PTR` + `clEnqueueMapBuffer` → `NewDirectByteBuffer`, bounded by `256 MiB` pinned budget with unpinned direct fallback). `nativeExecuteVramPipeline` reads `actual_stream_bytes` in a **single `clEnqueueReadBuffer` directly into the active slab offset** with zero staging buffer and zero host `memcpy`.
 - **Zero-Copy Activation (`CompactVanillaSurfaceWritebackApplier` + `GoldLeafOffHeapModeABlockSectionBacking`):** Sections activate directly over `(ActiveSlab, ByteBuffer, payloadOffset, payloadLength)` with **0 `byte[]` copy**. Slabs use `Cleaner`-backed SMR lease reclamation (`STATE_ACTIVE -> STATE_RETIRED -> STATE_RECLAIMING -> STATE_POOLED / STATE_FREED`), keeping zero thread-local full-section `byte[4096]` grids pinned against retired slabs (`S-002`).
 
 ### 2. Cold Backing for Ticking/Special Blocks & O(1) Uniform Reload
@@ -63,7 +63,7 @@ GoldLeaf adopts a **Symmetric Direct-to-Active-Memory Architecture** across GPU 
 ## Anti-Regression Contract (Mandatory Verification Gates)
 
 No refactor of GoldLeaf worldgen or `.lca` storage may break these mechanically tested invariants ([`ZeroCopyGpuDmaActivationTest`](../../folia-server/src/test/java/dev/leafcraft/goldleaf/worldgen/ZeroCopyGpuDmaActivationTest.java)):
-1. **PCIe Compaction Ratio:** Compacted GPU voxel stream DMA bytes shall remain `< 25%` of raw `4096 B/section` on standard terrain (measured `63.59x` / `1.57%` — `8.51 MiB` vs `541.00 MiB` raw, `41,855` zero-copy sections activated across `2` slabs on live RTX 3090).
+1. **PCIe Compaction Ratio:** Compacted GPU voxel stream DMA bytes shall remain `< 25%` of raw `4096 B/section` on standard terrain (measured `63.59x` / `1.57%`: `8.51 MiB` vs `541.00 MiB` raw, `41,855` zero-copy sections activated across `2` slabs on live RTX 3090).
 2. **Zero-Copy Activation & Zero `recalcBlockCounts()` on Reload:** Both GPU-produced and `.lca`-reloaded Mode A sections shall attach as `GoldLeafOffHeapModeABlockSectionBacking` directly over direct `ByteBuffer` slices with `DirectOffHeapChunkView.totalHeapChunkStagingCopies() == 0`, `LevelChunkSection.paper$recalcBlockCountsCalls()` delta `== 0` on direct `.lca` reload (`paper$createColdBacked`), inline L1-cache `CBIT T5/T6/T6b` verification, and `GRASS_BLOCK`/`LAVA`/`ICE` acceptance.
 3. **Zero-Copy Clean Write & Dirty Compaction:** Clean off-heap sections shall write via `LcaBlockSection.DirectSectionRef` without calling `toMaterializedModeASection()`; dirty overlays shall compact losslessly before write.
 4. **Zero Slab Lease Leaks (`S-002`):** Pinned slab `liveRefCount` and gather-write I/O pins shall return to `0` after GC / flush / I/O error.
@@ -78,7 +78,7 @@ No refactor of GoldLeaf worldgen or `.lca` storage may break these mechanically 
 
 | Fork | Sustained `EMPTY->FULL` (ch/s) | Wall (s) | Cold / Warm NVMe Reload (ch/s) | Reload Tick RTT Max (ms) | Region Disk (MiB) | Reload Telemetry (`4,624` chunks, final JAR) |
 |---|---:|---:|---:|---:|---:|---|
-| `goldleaf-cpu` | **505.7** | 8.10 | **1,580.2** (`2.59 s`) / — | **134.0** (cold) · **85.0** (AOT) | **28.48** (`-53.3%`) | `directProto=4,624/4,624`, `heapCopies=0`, `recalcCalls=0`, `fastNbtBypass=4,256/4,624` (`92.0%`), `lightSkip=4,356/4,624` |
+| `goldleaf-cpu` | **505.7** | 8.10 | **1,580.2** (`2.59 s`) / - | **134.0** (cold) · **85.0** (AOT) | **28.48** (`-53.3%`) | `directProto=4,624/4,624`, `heapCopies=0`, `recalcCalls=0`, `fastNbtBypass=4,256/4,624` (`92.0%`), `lightSkip=4,356/4,624` |
 | `goldleaf-gpu` | **862.4** (`+10.5%` vs `.mca`) | **4.75** | **1,707.4** (`2.40 s`) / **7,448.9** (`0.55 s`, peak **8,191.6**) | **141.0** (cold) · **50.0** (warm) | **28.36** (`-53.5%` vs `.mca`) | `directProto=4,624/4,624`, `heapCopies=0`, `recalcCalls=0`, `fastNbtBypass=4,256/4,624` (`92.0%`), `lightSkip=4,356/4,624` |
 | `goldleaf-gpu-mca` | **871.6** | **4.70** | **1,744.5** (`2.35 s`) / **5,854.8** (`0.70 s`) | 168.9 (cold) · 57.4–88.3 (warm) | 61.02 | `recalcCalls=110,976` (cold) / `443,904` (4-pass), `lightSkip=4,356/4,624` |
 

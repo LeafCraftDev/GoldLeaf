@@ -95,6 +95,10 @@ public final class GoldLeafShardPeerTransport implements AutoCloseable {
     public static final byte FRAME_WORLD_CLOCK_SYNC = 0x23;
     /** Frame {@code 0x24}: Authenticated {@code A.1.1} outer envelope wrapping {@code 0x0D}/{@code 0x0E}/{@code 0x10}..{@code 0x1C} peer frames ({@code goldleaf-ADR-036} A.1.1, {@code S-004}). */
     public static final byte FRAME_AUTHENTICATED_ENVELOPE = 0x24;
+    /** Frame {@code 0x27}: Authenticated read-only history scatter-gather query RPC ({@code goldleaf-ADR-054} §5.4, {@code goldleaf-ADR-055} §4.3). */
+    public static final byte FRAME_HISTORY_QUERY_RPC = 0x27;
+    /** Frame {@code 0x28}: Authenticated lease-fenced history apply and maintenance RPC ({@code goldleaf-ADR-054} §5.4, {@code goldleaf-ADR-055} §4.3). */
+    public static final byte FRAME_HISTORY_APPLY_RPC = 0x28;
 
     public static final int PLAYER_DATA_OP_PUT = 0x01;
     public static final int PLAYER_DATA_OP_GET = 0x02;

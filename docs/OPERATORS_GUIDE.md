@@ -1,6 +1,6 @@
 # GoldLeaf Operator Runbook (`v26.3-beta.1`)
 
-Production operations guide for GoldLeaf (`MC 26.3+`, OpenJDK `25`): `config/goldleaf.yml` key reference, offline plugin preflight (`--audit-plugins`), lossless `.mca <-> .lca` world migration and rollback (`--goldleaf-migrate`), fast boots, and multi-OS release verification.
+Production operations guide for GoldLeaf (`MC 26.3+`, OpenJDK `25`): `config/goldleaf.yml` key reference, offline plugin preflight (`--audit-plugins`), lossless `.mca <-> .lca` world migration and rollback (`--goldleaf-migrate`), native 4D snapshots and causal action audit (`/goldleaf history` and `--goldleaf-history`), fast boots, and multi-OS release verification.
 
 > **Command block rule:** Each code block below is an independent command unless a section numbers sequential steps.
 
@@ -8,15 +8,16 @@ Production operations guide for GoldLeaf (`MC 26.3+`, OpenJDK `25`): `config/gol
 
 ## 1. `config/goldleaf.yml` Reference
 
-GoldLeaf writes **25 operator-facing keys** to `config/goldleaf.yml` on first boot (`REQ-GL-PARITY-002`, `goldleaf-ADR-014`). Every key controls infrastructure, hardware scaling, storage, network offload, or opt-in integrations; vanilla gameplay mechanics remain in upstream Paper and Spigot configs.
+GoldLeaf writes **27 operator-facing keys** to `config/goldleaf.yml` on first boot (`REQ-GL-PARITY-002`, `goldleaf-ADR-014`). Every key controls infrastructure, hardware scaling, storage, network offload, or opt-in integrations; vanilla gameplay mechanics remain in upstream Paper and Spigot configs.
 
 - **Upstream configs untouched:** GoldLeaf does not mutate existing `paper-global.yml`, `paper-world-defaults.yml`, or `spigot.yml` files (`GlobalConfiguration.UnsupportedSettings` defaults remain `false`). Newly generated `paper-global.yml` files raise only `player-max-chunk-send-rate: 250.0` and `player-max-chunk-load-rate: 300.0` (existing configs with caps `< 150` receive a non-mutating `LOW_CHUNK_RATE_CAP` startup advisory).
 - **Paper plugin compatibility:** [`Engine-Managed Locality`](DEFINITIONS.md#engine-managed-locality) (`goldleaf-ADR-044`) is active by default and has no `goldleaf.yml` keys. Pass `-Dgoldleaf.locality.strict=true` on staging servers when auditing upstream stock-Folia plugin portability.
 - **Fail-closed validation ([`S-004`](DEFINITIONS.md#s-004)):** Invalid types, inverted bounds, or unknown enum values abort startup with `ConfigurateException`. Unrecognized YAML keys emit a `WARN` log.
 - **Advanced overrides preserved:** Internal engine knobs (for example `entities.travel-spawn-damping-enter-mspt: 30.0`, `entities.travel-spawn-damping-enter-entities: 400`, or `storage.lca-compact-heap-pressure-ratio: 0.70`) remain automatic in code and are honored, validated, and preserved on save only when written into `config/goldleaf.yml`.
 - **Multi-node sharding split:** Setting `sharding.enabled: true` generates sibling `config/goldleaf-sharding.yml` for cluster topology ([`LSHD`](DEFINITIONS.md#lshd-v1) v1 / `Quicksilver`) so single-host `config/goldleaf.yml` omits cluster topology keys.
+- **History and audit split:** Setting `history.snapshots.enabled: true` or `history.actions.enabled: true` generates sibling `config/goldleaf-history.yml` for retention tiers, disk caps, sidecar index policy, command aliases, and `CoreProtectAPI` compatibility (`goldleaf-ADR-054`, `goldleaf-ADR-055`).
 
-### Complete Key Table (`25` Keys)
+### Complete Key Table (`27` Keys)
 
 | YAML Path | Default | Purpose & Notes |
 | :--- | :--- | :--- |
@@ -45,6 +46,8 @@ GoldLeaf writes **25 operator-facing keys** to `config/goldleaf.yml` on first bo
 | `bots.enabled` | `false` | Opt-in region-safe `/bot` loopback fake-player SPI (`goldleaf-ADR-015`). |
 | `security.disable-chat-signing` | `false` | Opt-in chat-signing disable (`goldleaf-ADR-018`). |
 | `sharding.enabled` | `false` | Opt-in multi-node `LSHD` v1 + `Quicksilver` sharding (generates `config/goldleaf-sharding.yml`). |
+| `history.snapshots.enabled` | `false` | Opt-in lossless 4D spatiotemporal point-in-time snapshots (`.lcp`, generates `config/goldleaf-history.yml`; `goldleaf-ADR-054`). |
+| `history.actions.enabled` | `false` | Opt-in causal attributed action history and selective rollback (`LCAU-1.0` + `LCAX-1.0`, generates `config/goldleaf-history.yml`; `goldleaf-ADR-055`). |
 
 ### Default-On Parity Guardrails (`v26.3-beta.1`)
 
@@ -57,18 +60,18 @@ All default-on performance features preserve `100%` vanilla/Paper/Folia gameplay
 
 ## 2. Offline Plugin Audit Runbook (`--audit-plugins`)
 
-Scan a `plugins/` directory offline before upgrading or deploying, without booting the server, loading plugin classes, or writing world files (`goldleaf-ADR-018`, `goldleaf-ADR-044`). For the plugin compatibility guide, supported alternatives, and canonical `DEVIATION_*` code reference, see [`docs/COMPATIBILITY.md`](COMPATIBILITY.md).
+Scan a `plugins/` directory offline before upgrading or deploying, without booting the server, loading plugin classes, or writing world files (`goldleaf-ADR-018`, `goldleaf-ADR-044`). Compatibility checks run by default; static CWE and backdoor scanning is opt-in via `--security`. For the plugin compatibility guide, supported alternatives, and canonical `DEVIATION_*` code reference, see [`docs/COMPATIBILITY.md`](COMPATIBILITY.md).
 
 ### Standard Audit Command
 
 ```bash
-java -jar goldleaf-26.3-paperclip.jar --audit-plugins ./plugins
+java -jar goldleaf-26.3-<build>.jar --audit-plugins ./plugins
 ```
 
-### CI / Automation & Sharded Cluster Audit
+### CI / Automation, Security Scan & Sharded Cluster Audit
 
 ```bash
-java -jar goldleaf-26.3-paperclip.jar --audit-plugins \
+java -jar goldleaf-26.3-<build>.jar --audit-plugins \
   --dir ./plugins \
   --json ./audit-report.json \
   --markdown ./audit-report.md \
@@ -76,7 +79,7 @@ java -jar goldleaf-26.3-paperclip.jar --audit-plugins \
   --fail-on-warn
 ```
 
-Add `--sharded` when auditing a plugin stack for multi-node `GoldLeaf + Quicksilver` deployments ([`SHARD_READY`](DEFINITIONS.md#shard-compatibility-codes) / `SHARD_WARN_LOCAL_HEAP` / `SHARD_UNSUPPORTED_LOCAL_CLOSURE`).
+Add `--security` to include static CWE and backdoor rules (see [`PLUGIN_SECURITY_CATALOG.md`](PLUGIN_SECURITY_CATALOG.md)). Add `--sharded` when auditing a plugin stack for multi-node `GoldLeaf + Quicksilver` deployments ([`SHARD_READY`](DEFINITIONS.md#shard-compatibility-codes) / `SHARD_WARN_LOCAL_HEAP` / `SHARD_UNSUPPORTED_LOCAL_CLOSURE`).
 
 ### CLI Flags & Exit Codes
 
@@ -87,6 +90,8 @@ Add `--sharded` when auditing a plugin stack for multi-node `GoldLeaf + Quicksil
 | `--markdown <file>` / `--md <file>` | Write Markdown triage report. |
 | `--format <text\|json\|markdown>` | Console stdout format (default `text`). |
 | `--fail-on-warn` / `--strict` | Exit non-zero on `WARNING` findings as well as `CRITICAL` hazards. |
+| `--security` | Opt-in: include static CWE and backdoor bytecode checks (`SEC-*`). |
+| `--no-security` | Compatibility-only mode (default; accepted as an explicit no-op for scripts). |
 | `--sharded` | Include multi-node sharding compatibility classifications. |
 | `--ownership-snapshot <file>` | Optional custom `server-ownership-contracts.bin` snapshot path. |
 
@@ -99,7 +104,8 @@ Add `--sharded` when auditing a plugin stack for multi-node `GoldLeaf + Quicksil
 | Verdict / Finding | Meaning | Operator Action |
 | :--- | :--- | :--- |
 | `SAFE` (`NATIVE_FOLIA`) | Declares `folia-supported: true`; runs at `~0 ns` intake bypass. | Deploy directly. |
-| `SAFE` ([`COMPAT_AUTO_BRIDGED`](DEFINITIONS.md#compat-codes) / `COMPAT_INTAKE_REWRITTEN`) | Standard Bukkit/Paper plugin bridged lock-free by Engine-Managed Locality or deterministic load-time intake rewrite. | Deploy directly; verify on staging. |
+| `SAFE` ([`COMPAT_AUTO_BRIDGED`](DEFINITIONS.md#compat-codes)) | Standard Bukkit/Paper plugin bridged lock-free by Engine-Managed Locality without bytecode rewrites. | Deploy directly; verify on staging. |
+| `WARN` (`COMPAT_INTAKE_REWRITTEN`) | Standard Paper plugin rewritten deterministically at load time and cached in `.goldleaf/compat-cache/` (exits `0` by default; exits `1` with `--fail-on-warn`). | Verify on staging. |
 | `WARN` (`COMPAT_ESCALATED_WARN`, including advisory [`DEVIATION_ENTITY_AI_BITMASK`](DEFINITIONS.md#deviation-codes)) | Advisory threading/scheduler, collection, or `Brain#memories` reflection pattern (the latter auto-disables the AI bitmask gate for compatibility). | Test on staging; optionally run with `-Dgoldleaf.locality.strict=true` for strict Folia QA. |
 | `HAZARD` (`COMPAT_REJECTED_UNSAFE`: [`DEVIATION_SPARSE_LCA_RESIDENCY`](DEFINITIONS.md#deviation-codes), `DEVIATION_LCA_DISK_FORMAT`, `DEVIATION_ZERO_ALLOC_CONNECTION`, `DEVIATION_REGIONIZER_INTERNALS`, `DEVIATION_NATIVE_WORLDGEN_PIPELINE`) | Bypasses Bukkit/Paper contracts (direct `PalettedContainer`/`sections` surgery, raw `.mca` disk scraping, `ByteBuddy`/reflective `Connection#pendingActions` surgery, Moonrise/`ThreadedRegionizer` reflection, or NMS `NoiseChunk`/`ChunkStatus` reflection). Rejected fail-closed to prevent `.lca` or tick-state corruption. | Replace with a supported alternative (e.g., standard `WorldEdit` using `PaperBulkBlockEditSpi` instead of `FAWE`, Folia-native `PacketEvents` instead of NMS-reflecting `ProtocolLib`, datapack worldgen instead of NMS-hooking `Iris`, or `api/anvil-api` for offline region tooling). |
 | `UNREADABLE_ARCHIVE` | Corrupt or unreadable `.jar` file. | Re-download and verify plugin checksum. |
@@ -128,13 +134,13 @@ GoldLeaf's MIT-licensed `LcaMigrationCli` converts `region/`, `entities/`, and `
 1. **Stop the server** (`/stop`) and take a verified offline backup of `./world`.
 2. **Dry-run audit** (zero disk writes):
    ```bash
-   java -jar goldleaf-26.3-paperclip.jar --goldleaf-migrate \
+   java -jar goldleaf-26.3-<build>.jar --goldleaf-migrate \
      --from mca --to lca --world ./world --dry-run
    ```
    Confirm `exit=0` and `corrupt=0`.
 3. **Convert into a separate output directory with full chunk-by-chunk `--verify`:**
    ```bash
-   java -jar goldleaf-26.3-paperclip.jar --goldleaf-migrate \
+   java -jar goldleaf-26.3-<build>.jar --goldleaf-migrate \
      --from mca --to lca --world ./world --output ./world-lca --verify
    ```
    Confirm `exit=0`, `corrupt=0`, `mismatches=0`, and `verified == converted`.
@@ -148,7 +154,7 @@ Export a GoldLeaf `.lca` world back to vanilla `.mca`:
 1. **Stop GoldLeaf** (`/stop`).
 2. **Export with chunk-by-chunk `--verify`:**
    ```bash
-   java -jar goldleaf-26.3-paperclip.jar --goldleaf-migrate \
+   java -jar goldleaf-26.3-<build>.jar --goldleaf-migrate \
      --from lca --to mca --world ./world --output ./world-restored-mca --verify
    ```
    Confirm `exit=0`, `corrupt=0`, `mismatches=0`, and `verified == converted`.
@@ -156,19 +162,137 @@ Export a GoldLeaf `.lca` world back to vanilla `.mca`:
 
 ---
 
-## 4. Production Launch, Fast Boots & Release Bundle Verification
+## 4. Native Snapshots, Action Audit & Recovery (`ADR-054` / `ADR-055`)
+
+GoldLeaf provides two opt-in history planes under one command tree (`/goldleaf history`, built-in shorthand `/goldleaf h`) and one offline CLI (`--goldleaf-history`):
+- **4D Point-in-Time Snapshots (`goldleaf-ADR-054`, `.lcp`):** Captures chunk voxels, block entities, entities/POI, and `playerdata/<uuid>.dat` off-tick into content-addressed `4x4x4` Merkle octant archives (`history/snapshots/`) with tiered Hot/Warm/Cold retention and surgical live rewind.
+- **Causal Action Audit (`goldleaf-ADR-055`, `LCAU-1.0` / `LCAX-1.0`):** Captures block breaks, block placements, causal explosion chains, hopper transfers (while keeping Paper's `hopper.disable-move-event: true`), sign edits, and bulk edits into per-region primitive rings (`history/actions/`) with rebuildable external sidecar indexes and conflict-aware selective rollback.
+
+When both `history.snapshots.enabled` and `history.actions.enabled` are `false`, mutation seams execute a single volatile boolean check.
+
+### Enabling & Configuring (`config/goldleaf-history.yml`)
+
+1. Enable one or both planes in `config/goldleaf.yml` and restart the server:
+   ```yaml
+   history:
+     snapshots:
+       enabled: true
+     actions:
+       enabled: true
+   ```
+2. On boot, GoldLeaf generates `config/goldleaf-history.yml` with retention, disk cap, command alias, and policy settings:
+   - `commands.aliases`: opt-in top-level shortcuts (for example `["glh"]`); `/goldleaf h` is always registered and zero top-level aliases are claimed by default.
+   - `commands.require-preview-above-blocks`: default `4096`; edits above this size (or using `preview`, `r:global`, `conflicts:overwrite-with-audit`, `containers:force-with-audit`, or `purge`) return a preview summary and a 60-second sender-bound confirmation token.
+   - `snapshots.hot-retention-hours` (`24`), `warm-retention-days` (`14`), `cold-retention-days` (`30`), `max-archive-gb` (`32`).
+   - `actions.retention-days` (`30`), `sidecar-mode` (`bloom-full` default; `none`, `bloom-hot`, `exact-full`), `conflict-policy` (`preserve-newer` default), `default-container-policy` (`quarantine-diff` default), `coreprotect-api-compat` (`false` default; set `true` to expose `WorldHistoryService#coreProtectCompat()`).
+
+### Fine-Grained Permissions (`goldleaf.history.*`)
+
+Any sender holding at least one child `goldleaf.*` permission can invoke `/goldleaf`:
+
+| Permission | Verbs / Capabilities |
+| :--- | :--- |
+| `goldleaf.history.inspect` | `inspect` (wand toggle and coordinate inspect), `page` |
+| `goldleaf.history.lookup` | `lookup`, `snapshots`, `status`, `page` |
+| `goldleaf.history.rollback` | `rollback`, `undo`, `confirm`, `cancel` |
+| `goldleaf.history.rewind` | `rewind`, `undo`, `confirm`, `cancel` |
+| `goldleaf.history.override` | `r:global`, `containers:force-with-audit`, `conflicts:overwrite-with-audit` |
+| `goldleaf.history.admin` | `checkpoint`, `verify`, `purge`, `index` |
+
+### Common Operator Workflows (`/goldleaf history`)
+
+All archive reads, diff planning, and verification run off-tick ([`S-005`](DEFINITIONS.md#s-005)). Block mutations execute through `GoldLeafBulkBlockEditService` (using direct cold `.lca` section edits for unloaded chunks and owning-region dispatch for loaded chunks).
+
+```text
+# Toggle the in-game inspect wand (left-click or right-click any block without mutating it)
+/goldleaf history inspect
+
+# Inspect a specific coordinate from chat or console, then page results
+/goldleaf history inspect 120 64 -40 w:world
+/goldleaf history page 2
+
+# Filter action history by actor, radius, time window, action type, block spec, world, or causal root ID
+/goldleaf history lookup u:Griefer t:2h r:30 a:block_break b:diamond_ore w:world
+/goldleaf history lookup cause:42
+
+# Preview and execute a conflict-aware selective player rollback (preserves later edits by others)
+/goldleaf history rollback u:Griefer t:2h r:40 preview
+/goldleaf history confirm <token>
+
+# Undo a single explosion, piston burst, or bulk-edit chain by its causal root ID
+/goldleaf history rollback cause:42
+
+# Flush dirty loaded chunks into a manual snapshot checkpoint, then verify both archives
+/goldleaf history checkpoint
+/goldleaf history verify
+
+# List retained snapshots and surgically rewind a region, bounding box, or full archived world scope
+/goldleaf history snapshots
+/goldleaf history rewind t:30m r:50 containers:quarantine-diff preview
+/goldleaf history confirm <token>
+
+# Reverse a previous rollback or rewind using the printed undoId (persisted across restarts)
+/goldleaf history undo <undoId>
+
+# Check archive health (standalone or storage-daemon), rebuild .lcax sidecars, or purge old segments and compact snapshots
+/goldleaf history status
+/goldleaf history index rebuild
+/goldleaf history purge 30d
+```
+
+**Container anti-dupe policies (`containers:`):**
+- `quarantine-diff` (default): skips live containers that changed after target time and reports modified containers so items are not duplicated.
+- `skip-containers`: leaves all container block entities untouched during rewind/rollback.
+- `paired-playerdata`: pairs container restoration with `players:<name|uuid|in-scope>` inventory sync.
+- `force-with-audit`: forces container overwrite (requires `goldleaf.history.override` and logs a `WARNING` audit record).
+
+### Offline Disaster Recovery (`--goldleaf-history`) & Hot Filesystem Backups
+
+Inspect, verify, heal, query, export, or check out archives without booting the server:
+
+```bash
+# List retained snapshot epochs
+java -jar goldleaf-26.3-<build>.jar --goldleaf-history snapshots --archive ./history
+
+# Verify SEC-DED pointers, CRC-32C framing, and sidecar/meta integrity (exits non-zero on fault)
+java -jar goldleaf-26.3-<build>.jar --goldleaf-history verify --archive ./history --deep-decode
+
+# Recover damaged archives non-destructively into a separate directory
+java -jar goldleaf-26.3-<build>.jar --goldleaf-history heal --archive ./history --output ./history-healed
+
+# Check out a world or region snapshot at a specific timestamp into a separate output directory
+java -jar goldleaf-26.3-<build>.jar --goldleaf-history checkout \
+  --archive ./history --time 2026-12-18T10:00:00Z --scope world --output ./world-checkout
+
+# Query or export action history offline with named actors, action/block filters, and state-palette decoding (JSONL or CSV)
+java -jar goldleaf-26.3-<build>.jar --goldleaf-history query --archive ./history --actor Griefer a:block_break b:oak_planks
+java -jar goldleaf-26.3-<build>.jar --goldleaf-history export --archive ./history --output ./audit.jsonl --format jsonl
+
+# Deterministically rebuild .lcax sidecar indexes from immutable data segments
+java -jar goldleaf-26.3-<build>.jar --goldleaf-history rebuild-index --archive ./history --mode bloom4
+```
+
+For external offsite backups (`restic`, `borg`, `rsync`, or ZFS/Btrfs snapshots) on a running server, flush all regions first via GoldLeaf's restored region-safe `/save-off`, `/save-all flush`, copy `./world` and `./history`, then run `/save-on`.
+
+---
+
+## 5. Production Launch, Fast Boots & Release Bundle Verification
 
 ### Standard Launch (OpenJDK 25)
 
 ```bash
-java -Xms4G -Xmx4G --enable-native-access=ALL-UNNAMED -jar goldleaf-26.3-paperclip.jar --nogui
+java -Xms4G -Xmx4G --enable-native-access=ALL-UNNAMED -jar goldleaf-26.3-<build>.jar --nogui
 ```
+
+Pass `-Dgoldleaf.native.disable=true` to run on pure Java Tier-0 fallback without loading native C11 libraries.
 
 ### Leyden AOT Fast Warm Restarts (`~2.3 s` vs `~6.8 s`)
 
+Download `goldleaf-launch.py` from the same GitHub Release (or run `scripts/goldleaf-launch.py` from a source checkout):
+
 ```bash
-python3 GoldLeaf/scripts/goldleaf-launch.py \
-  --jar goldleaf-26.3-paperclip.jar \
+python3 ./goldleaf-launch.py \
+  --jar goldleaf-26.3-<build>.jar \
   --ram 4G \
   --gc-profile auto \
   --aot
@@ -183,16 +307,16 @@ GoldLeaf bundles a region-aware Spark profiler (`RegionizedSparkPlugin`) enabled
 
 ### Verify Official Release Bundles & Multi-OS Natives
 
-Official `v26.3-beta.1` bundles ship a unified Paperclip JAR containing precompiled native libraries for `linux-x86_64`, `linux-aarch64`, and `windows-x86_64`, paired with `.sha256`, CycloneDX 1.5 `.sbom.json`, and `native-provenance.json`:
+Official `v26.3-beta.1` bundles ship `goldleaf-26.3-<build>.jar` (containing precompiled native libraries for `linux-x86_64`, `linux-aarch64`, and `windows-x86_64`), paired with `.sha256`, CycloneDX 1.5 `.sbom.json`, `native-provenance.json`, `bluemap-lca-addon-26.3-<build>.jar`, `egg-goldleaf.json`, `goldleaf-launch.py`, and `verify_goldleaf.py`:
 
 ```bash
-sha256sum -c goldleaf-26.3-beta.1-paperclip.jar.sha256
+sha256sum -c goldleaf-26.3-<build>.jar.sha256
 ```
 
 ```bash
-python3 GoldLeaf/benchmarks/verify_goldleaf.py verify-artifact \
-  --jar ./goldleaf-26.3-beta.1-paperclip.jar \
-  --sha256 ./goldleaf-26.3-beta.1-paperclip.jar.sha256 \
+python3 ./verify_goldleaf.py verify-artifact \
+  --jar ./goldleaf-26.3-<build>.jar \
+  --sha256 ./goldleaf-26.3-<build>.jar.sha256 \
   --out-dir ./verify-out
 ```
 

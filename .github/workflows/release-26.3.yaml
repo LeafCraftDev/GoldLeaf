@@ -16,6 +16,7 @@ permissions:
   contents: write
   id-token: write
   attestations: write
+  packages: write
 
 concurrency:
   cancel-in-progress: false
@@ -56,6 +57,8 @@ jobs:
           LATEST_TAG="latest-${MC_VERSION}"
           ARTIFACT_NAME="goldleaf-${MC_VERSION}-${BUILD_NUMBER}.jar"
           LATEST_ARTIFACT_NAME="goldleaf-${MC_VERSION}.jar"
+          BLUEMAP_ADDON_NAME="bluemap-lca-addon-${MC_VERSION}-${BUILD_NUMBER}.jar"
+          LATEST_BLUEMAP_ADDON_NAME="bluemap-lca-addon-${MC_VERSION}.jar"
           {
             echo "MC_VERSION=$MC_VERSION"
             echo "BUILD_NUMBER=$BUILD_NUMBER"
@@ -64,6 +67,8 @@ jobs:
             echo "LATEST_TAG=$LATEST_TAG"
             echo "ARTIFACT_NAME=$ARTIFACT_NAME"
             echo "LATEST_ARTIFACT_NAME=$LATEST_ARTIFACT_NAME"
+            echo "BLUEMAP_ADDON_NAME=$BLUEMAP_ADDON_NAME"
+            echo "LATEST_BLUEMAP_ADDON_NAME=$LATEST_BLUEMAP_ADDON_NAME"
           } >> "$GITHUB_ENV"
 
       - name: Apply Patches
@@ -85,10 +90,10 @@ jobs:
             libc6-dev-arm64-cross \
             gcc-mingw-w64-x86-64
 
-      - name: Test and Build Paperclip JAR
+      - name: Test and Build Paperclip JAR and Companion Addons
         run: |
           set -euo pipefail
-          ./gradlew test :folia-server:createPaperclipJar --console=plain --stacktrace
+          ./gradlew test :folia-server:createPaperclipJar :bluemap-lca-addon:jar --console=plain --stacktrace
 
       - name: Native C11 Sanitizers (ASan + UBSan)
         run: |
@@ -185,10 +190,24 @@ jobs:
           cp "${JARS[0]}" "dist/${ARTIFACT_NAME}"
           cp "${JARS[0]}" "dist/${LATEST_ARTIFACT_NAME}"
 
+          ADDON_JARS=(bluemap-lca-addon/build/libs/bluemap-lca-addon-*.jar)
+          if [[ "${#ADDON_JARS[@]}" -ge 1 ]]; then
+            cp "${ADDON_JARS[0]}" "dist/${BLUEMAP_ADDON_NAME}"
+            cp "${ADDON_JARS[0]}" "dist/${LATEST_BLUEMAP_ADDON_NAME}"
+          fi
+
+          cp scripts/goldleaf-launch.py dist/goldleaf-launch.py
+          cp benchmarks/verify_goldleaf.py dist/verify_goldleaf.py
+          cp packaging/egg-goldleaf.json dist/egg-goldleaf.json
+
           (
             cd dist
             sha256sum "${ARTIFACT_NAME}" > "${ARTIFACT_NAME}.sha256"
             sha256sum "${LATEST_ARTIFACT_NAME}" > "${LATEST_ARTIFACT_NAME}.sha256"
+            if [[ -f "${BLUEMAP_ADDON_NAME}" ]]; then
+              sha256sum "${BLUEMAP_ADDON_NAME}" > "${BLUEMAP_ADDON_NAME}.sha256"
+              sha256sum "${LATEST_BLUEMAP_ADDON_NAME}" > "${LATEST_BLUEMAP_ADDON_NAME}.sha256"
+            fi
           )
 
           SHA256="$(awk '{print $1}' "dist/${ARTIFACT_NAME}.sha256")"
@@ -279,7 +298,12 @@ jobs:
 
           #### Quick Start
           \`\`\`bash
-          java -Xms4G -Xmx4G -jar ${ARTIFACT_NAME} --nogui
+          java -Xms4G -Xmx4G --enable-native-access=ALL-UNNAMED -jar ${ARTIFACT_NAME} --nogui
+          \`\`\`
+
+          #### Offline Plugin Compatibility Audit
+          \`\`\`bash
+          java -jar ${ARTIFACT_NAME} --audit-plugins ./plugins
           \`\`\`
 
           #### Third-Party Verification
@@ -291,12 +315,22 @@ jobs:
           \`\`\`
           EOF
 
+          RELEASE_FILES=(
+            "dist/${ARTIFACT_NAME}"
+            "dist/${ARTIFACT_NAME}.sha256"
+            "dist/${ARTIFACT_NAME}.sbom.json"
+            "dist/native-provenance.json"
+            "dist/build-metadata.json"
+            "dist/goldleaf-launch.py"
+            "dist/verify_goldleaf.py"
+            "dist/egg-goldleaf.json"
+          )
+          if [[ -f "dist/${BLUEMAP_ADDON_NAME}" ]]; then
+            RELEASE_FILES+=("dist/${BLUEMAP_ADDON_NAME}" "dist/${BLUEMAP_ADDON_NAME}.sha256")
+          fi
+
           gh release create "$RELEASE_TAG" \
-            "dist/${ARTIFACT_NAME}" \
-            "dist/${ARTIFACT_NAME}.sha256" \
-            "dist/${ARTIFACT_NAME}.sbom.json" \
-            "dist/native-provenance.json" \
-            "dist/build-metadata.json" \
+            "${RELEASE_FILES[@]}" \
             --target "$GITHUB_SHA" \
             --title "GoldLeaf ${MC_VERSION} (Build ${BUILD_NUMBER})" \
             --notes-file "$NOTES_FILE" \
@@ -311,7 +345,7 @@ jobs:
           set -euo pipefail
           LATEST_NOTES="dist/latest-notes.md"
           cat > "$LATEST_NOTES" <<EOF
-          Rolling latest build for **GoldLeaf ${MC_VERSION}** — currently tracks [${RELEASE_TAG}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}).
+          Rolling latest build for **GoldLeaf ${MC_VERSION}** - currently tracks [${RELEASE_TAG}](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}).
 
           - **Build:** \`${BUILD_NUMBER}\`
           - **Commit:** \`${GITHUB_SHA}\`
@@ -319,13 +353,27 @@ jobs:
 
           #### Direct Download
           \`\`\`bash
-          curl -fsSL -o goldleaf.jar "https://github.com/${GITHUB_REPOSITORY}/releases/download/${LATEST_TAG}/${LATEST_ARTIFACT_NAME}"
-          java -Xms4G -Xmx4G -jar goldleaf.jar --nogui
+          curl -fsSL -o ${LATEST_ARTIFACT_NAME} "https://github.com/${GITHUB_REPOSITORY}/releases/download/${LATEST_TAG}/${LATEST_ARTIFACT_NAME}"
+          java -Xms4G -Xmx4G --enable-native-access=ALL-UNNAMED -jar ${LATEST_ARTIFACT_NAME} --nogui
           \`\`\`
           EOF
 
           git tag -f "$LATEST_TAG" "$GITHUB_SHA"
           git push -f origin "refs/tags/${LATEST_TAG}"
+
+          LATEST_FILES=(
+            "dist/${LATEST_ARTIFACT_NAME}"
+            "dist/${LATEST_ARTIFACT_NAME}.sha256"
+            "dist/${LATEST_ARTIFACT_NAME}.sbom.json"
+            "dist/native-provenance.json"
+            "dist/build-metadata.json"
+            "dist/goldleaf-launch.py"
+            "dist/verify_goldleaf.py"
+            "dist/egg-goldleaf.json"
+          )
+          if [[ -f "dist/${LATEST_BLUEMAP_ADDON_NAME}" ]]; then
+            LATEST_FILES+=("dist/${LATEST_BLUEMAP_ADDON_NAME}" "dist/${LATEST_BLUEMAP_ADDON_NAME}.sha256")
+          fi
 
           if gh release view "$LATEST_TAG" >/dev/null 2>&1; then
             gh release edit "$LATEST_TAG" \
@@ -333,21 +381,42 @@ jobs:
               --notes-file "$LATEST_NOTES" \
               --latest
             gh release upload "$LATEST_TAG" \
-              "dist/${LATEST_ARTIFACT_NAME}" \
-              "dist/${LATEST_ARTIFACT_NAME}.sha256" \
-              "dist/${LATEST_ARTIFACT_NAME}.sbom.json" \
-              "dist/native-provenance.json" \
-              "dist/build-metadata.json" \
+              "${LATEST_FILES[@]}" \
               --clobber
           else
             gh release create "$LATEST_TAG" \
-              "dist/${LATEST_ARTIFACT_NAME}" \
-              "dist/${LATEST_ARTIFACT_NAME}.sha256" \
-              "dist/${LATEST_ARTIFACT_NAME}.sbom.json" \
-              "dist/native-provenance.json" \
-              "dist/build-metadata.json" \
+              "${LATEST_FILES[@]}" \
               --target "$GITHUB_SHA" \
               --title "GoldLeaf ${MC_VERSION} (Latest - Build ${BUILD_NUMBER})" \
               --notes-file "$LATEST_NOTES" \
               --latest
+          fi
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Standard Server OCI Image
+        env:
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          BUILD_TAG="${IMAGE_REPO}:${MC_VERSION}-${BUILD_NUMBER}"
+          LATEST_OCI_TAG="${IMAGE_REPO}:${MC_VERSION}"
+          docker build \
+            -f packaging/Containerfile.server \
+            --build-arg "GOLDLEAF_JAR_SRC=dist/${LATEST_ARTIFACT_NAME}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${MC_VERSION}-${BUILD_NUMBER}" \
+            -t "${BUILD_TAG}" \
+            .
+          docker push "${BUILD_TAG}"
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            docker tag "${BUILD_TAG}" "${LATEST_OCI_TAG}"
+            docker push "${LATEST_OCI_TAG}"
           fi

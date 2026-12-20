@@ -1,6 +1,6 @@
 # goldleaf-ADR-052: Zero-Copy `.lca` LOD Supply Pipeline (`goldleaf:lod_v1`) for Voxy & Distant Horizons
 
-- **Status:** Accepted (Implemented — Server Zero-Copy `.lca` LOD Pipeline, Bounded Distant Generation, Real-Time Invalidation & Thin Fabric `26.3` Companion Mod)
+- **Status:** Accepted (Implemented: Server Zero-Copy `.lca` LOD Pipeline, Bounded Distant Generation, Real-Time Invalidation & Thin Fabric `26.3` Companion Mod)
 - **Date:** 2026-12-15
 - **Deciders:** LeafCraft Engineering (`GoldLeaf`)
 - **Related ADRs:** `goldleaf-ADR-001`, `goldleaf-ADR-004`, `goldleaf-ADR-005`, `goldleaf-ADR-010`, `goldleaf-ADR-038`, `goldleaf-ADR-040`, `goldleaf-ADR-045`, `goldleaf-ADR-047`, `leafanvil-ADR-003`, `anvil-api-ADR-003`, `anvil-api-ADR-007`
@@ -16,7 +16,7 @@ GoldLeaf's transient ghost-chunk and outer visual-horizon infrastructure (`goldl
 - `GhostChunkInvalidationRegistry` / `GoldLeafWorkingSetPager#onChunkMutated` propagates cross-region chunk edits lock-free (`F-001..F-003`).
 - `TechnicalProtocolRegistry` (`goldleaf-ADR-010`) provides fail-closed, rate-limited, permission-gated custom payload dispatch hooked into `PaperNetworkSpi`.
 
-### Why a Unified Zero-Copy `.lca` Supply Pipeline Beats Server-Side Mod Transcoding
+### Unified Zero-Copy `.lca` Supply Pipeline vs. Server-Side Mod Transcoding
 
 A direct technical study of both **Voxy** (`MCRcortex/voxy`) and **Distant Horizons** (`distant-horizons-core`) revealed:
 
@@ -53,7 +53,7 @@ Implemented in `dev.leafcraft.goldleaf.lod.GoldLeafLodWireCodec` and dispatched 
   - **Hilbert Coordinate-Segmentation Study Note (Zero-Bloat Implicit Octree Guidance):** In `.lca` v3's 3D Hilbert curve (`H_3`, `12`-bit index `h ∈ [0, 4095]`), every contiguous power-of-8 interval `[k · 8^m, (k+1) · 8^m)` maps bijectively onto an aligned `2^m × 2^m × 2^m` octree cell (`h >>> 3` = `2×2×2` Detail 1, `h >>> 6` = `4×4×4` Detail 2, `h >>> 9` = `8×8×8` Detail 3, `m=4` = `16×16×16` Detail 4). Because `DELTA_ROARING` runs are already sorted in Hilbert order, future direct-sampling LOD decoders can jump across whole `8^m` runs and majority gaps in `O(1)` without adding a single byte of explicit octree metadata to `.lca` disk or wire frames (requires empirical profiling against `FLAT_BITPACK` and `YZX` sections to evaluate whether optional coarse skip-pointers save more decode CPU than any wire overhead).
 - **Persisted & VRAM chunks:** Reads `LcaRegionStorageProvider#readDirectOffHeapForVisualStream(cx, cz)` on bounded off-tick daemon workers (`GoldLeaf-LodStream-N`, cleanly shut down in `GoldLeafBootstrap#shutdown`, `S-002`).
   - Under `FORMAT_VANILLA_SECTIONS`, sections encode directly from `DirectOffHeapChunkView` / `RawChunkFrameSnapshot` via `GoldLeafOffHeapBlockSectionBacking#writeVanilla` with **zero `LevelChunk` hydration**.
-  - Unlit (`!isLightOn`) or non-`FULL` chunks fail closed cleanly (`STATUS_UNLIT_SKIPPED` / `STATUS_MISSING`).
+  - Unlit (`!isLightOn`) or non-`FULL` chunks fail closed (`STATUS_UNLIT_SKIPPED` / `STATUS_MISSING`).
 - **Anti-Xray surface guard (`lod.surface-only-when-antixray`):** When an active `ChunkPacketBlockController` (`!= NO_OPERATION_INSTANCE`) is present on the world, underground non-exposed sections below the surface heightmap are masked to stone/deepslate or omitted so LOD streaming cannot bypass Anti-Xray.
 - **Live / freshly generated chunks:** Encodes directly from `LevelChunk` / `LcaNativeChunkDescriptor` (`SparseLcaChunkDescriptorSpi`) on the chunk's owning Folia region thread (`F-001..F-003`) via `LcaBlockSection.encodeFlatBitpackFromSimpleBitStorage` (zero 4,096-voxel unpack) or vanilla section write, never holding a permanent `PLAYER_TICKET` (`S-002`).
 
@@ -99,9 +99,9 @@ Implemented in `dev.leafcraft.goldleaf.lod.GoldLeafLodWireCodec` and dispatched 
 
 ## 4. Invariants & Prohibitions
 
-- **GOAL-GL-052-1 (Zero-Hydration `.lca` LOD Supply):** `GoldLeafLodService` and `LcaLodChunkEncoder` serve persisted/VRAM chunks strictly off-tick without `LevelChunk` hydration or `PLAYER_TICKET` allocation (`S-002`, `S-005`).
+- **GOAL-GL-052-1 (Unhydrated `.lca` LOD Supply):** `GoldLeafLodService` and `LcaLodChunkEncoder` serve persisted/VRAM chunks strictly off-tick without `LevelChunk` hydration or `PLAYER_TICKET` allocation (`S-002`, `S-005`).
 - **GOAL-GL-052-2 (Fail-Closed Wire & Resource Bounds):** `GoldLeafLodWireCodec` and `GoldLeafLodProtocolHandler` reject malformed, oversized, out-of-radius, or rate-exceeded requests fail-closed (`S-004`), evict all per-player state on disconnect, and shut down `GoldLeaf-LodStream-N` workers cleanly in `GoldLeafBootstrap#shutdown()` (`S-002`).
-- **GOAL-GL-052-3 (Zero-Overhead Default-Off & Layer 1 Purity):** When `lod.enabled = false` or zero LOD clients are connected, `onChunkMutated` is a single `volatile` read with zero allocations, and zero `dev.leafcraft.goldleaf.*` imports enter Layer 1 SPIs (`GL-PATCH-001`).
+- **GOAL-GL-052-3 (No-Overhead Default-Off & Layer 1 Purity):** When `lod.enabled = false` or zero LOD clients are connected, `onChunkMutated` is a single `volatile` read with zero allocations, and zero `dev.leafcraft.goldleaf.*` imports enter Layer 1 SPIs (`GL-PATCH-001`).
 
 ```adr-contract
 contract_version: 1

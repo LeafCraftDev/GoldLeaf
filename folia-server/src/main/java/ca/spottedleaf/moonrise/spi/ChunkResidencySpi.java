@@ -13,6 +13,16 @@ import org.jspecify.annotations.Nullable;
  */
 public interface ChunkResidencySpi {
 
+    /**
+     * Direct per-chunk edit handle avoiding per-block world-map and boxed-key lookups on hot
+     * region-thread mutations while remaining strictly fenced by entry unload epochs ({@code S-002}).
+     */
+    interface ChunkEditHandle {
+        boolean isValid();
+
+        boolean recordBlockEdited(int sectionIndex, int localPos12, int runtimeStateId);
+    }
+
     void onChunkBlockEdited(
         String worldId,
         int chunkX,
@@ -21,6 +31,14 @@ public interface ChunkResidencySpi {
         int localPos12,
         int runtimeStateId
     );
+
+    default long installEpoch() {
+        return 0L;
+    }
+
+    default @Nullable ChunkEditHandle resolveChunkHandle(final String worldId, final int chunkX, final int chunkZ) {
+        return null;
+    }
 
     void onChunkUnloaded(String worldId, int chunkX, int chunkZ);
 

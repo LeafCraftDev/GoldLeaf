@@ -44,7 +44,7 @@ public final class CompatIntakeCache {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CompatIntakeCache.class);
     public static final String DEFAULT_CACHE_DIR_NAME = ".goldleaf/compat-cache";
-    public static final String COMPAT_SCHEMA_VERSION = "adr044-v4";
+    public static final String COMPAT_SCHEMA_VERSION = "adr044-v7";
     private static final byte[] REPORT_MAGIC = new byte[]{'G', 'L', 'A', 'R'};
     private static final short REPORT_CODEC_VERSION = 1;
     private static final ExecutorService OFF_TICK_IO_EXECUTOR = Executors.newSingleThreadExecutor(r -> {

@@ -3,15 +3,14 @@ package dev.leafcraft.goldleaf.telemetry;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Layer 1 zero-external-dependency per-chunk / per-region tick telemetry registry and accumulator
- * ({@code goldleaf-ADR-006} §1.1–§1.2).
+ * Layer 1 zero-external-dependency read-only region tick-phase telemetry registry and non-destructive
+ * chunk activity snapshot helper ({@code goldleaf-ADR-006} §1.1–§1.2).
  *
  * <p>When no listener is registered or {@code diagnostics.chunk-telemetry-spi} is {@code false},
  * {@link #isActive()} is {@code false} (a single predicted volatile read, {@code ~0 ns} idle cost
@@ -23,23 +22,8 @@ public final class ChunkTickTelemetry {
 
     private static final CopyOnWriteArrayList<RegionTickTelemetryListener> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile boolean telemetryActive = false;
-    private static final AtomicLong MASK_EPOCH = new AtomicLong(1L);
 
     private ChunkTickTelemetry() {
-    }
-
-    /**
-     * Monotonic execution-mask epoch ({@code goldleaf-ADR-006}, {@code [DSN-1]}).
-     * Bumped automatically whenever a telemetry consumer unregisters or is quarantined so stale
-     * {@link ChunkExecutionMask} bits immediately evaluate as vanilla {@code 0} with zero
-     * cross-region scheduling ({@code F-001}..{@code F-003}, {@code S-005}).
-     */
-    public static long currentMaskEpoch() {
-        return MASK_EPOCH.get();
-    }
-
-    public static long invalidateAllExecutionMasks() {
-        return MASK_EPOCH.incrementAndGet();
     }
 
     /**
@@ -87,28 +71,24 @@ public final class ChunkTickTelemetry {
         }
         final boolean removed = LISTENERS.remove(listener);
         telemetryActive = !LISTENERS.isEmpty();
-        if (removed) {
-            MASK_EPOCH.incrementAndGet();
-        }
         return removed;
     }
 
     public static synchronized void clearAllListeners() {
         LISTENERS.clear();
         telemetryActive = false;
-        MASK_EPOCH.incrementAndGet();
     }
 
     /**
-     * Dispatches a single phase sample to all registered listeners. Any listener that throws is
-     * logged once at {@code WARNING} and immediately quarantined (unregistered) so a faulty plugin
-     * never crashes a region tick thread ({@code S-004}).
+     * Dispatches a single region tick-phase sample to all registered listeners. Any listener that
+     * throws is logged once at {@code WARNING} and immediately quarantined (unregistered) so a
+     * faulty plugin never crashes a region tick thread ({@code S-004}).
      */
-    public static void dispatchPhaseSample(
+    public static void dispatchRegionPhaseSample(
         final long regionId,
         final String worldName,
-        final int chunkX,
-        final int chunkZ,
+        final int regionCenterChunkX,
+        final int regionCenterChunkZ,
         final ChunkTickPhase phase,
         final long durationNanos
     ) {
@@ -117,7 +97,7 @@ public final class ChunkTickTelemetry {
         }
         for (final RegionTickTelemetryListener listener : LISTENERS) {
             try {
-                listener.onChunkPhaseSample(regionId, worldName, chunkX, chunkZ, phase, durationNanos);
+                listener.onRegionPhaseSample(regionId, worldName, regionCenterChunkX, regionCenterChunkZ, phase, durationNanos);
             } catch (final Throwable t) {
                 LOGGER.warn(
                     "Quarantining faulty GoldLeaf RegionTickTelemetryListener {} after exception",
@@ -130,16 +110,17 @@ public final class ChunkTickTelemetry {
     }
 
     /**
-     * Drains and resets the lazily allocated {@link ChunkActivityCounters} on {@code chunk}, or
-     * returns {@code null} if the chunk had no recorded activity.
+     * Reads a non-destructive cumulative snapshot of the lazily allocated
+     * {@link ChunkActivityCounters} on {@code chunk}, or returns {@code null} if the chunk has no
+     * recorded activity since load.
      */
-    public static ChunkActivityCounters.@Nullable Snapshot drainChunkActivity(final LevelChunk chunk) {
+    public static ChunkActivityCounters.@Nullable Snapshot readChunkActivity(final LevelChunk chunk) {
         Objects.requireNonNull(chunk, "chunk");
         final io.papermc.paper.spi.ChunkActivityCounters counters = chunk.paper$getActivityCountersIfPresent();
         if (counters == null) {
             return null;
         }
-        final io.papermc.paper.spi.ChunkActivityCounters.Snapshot snap = counters.drainSnapshot();
+        final io.papermc.paper.spi.ChunkActivityCounters.Snapshot snap = counters.snapshot();
         return new ChunkActivityCounters.Snapshot(
             snap.redstoneUpdates(),
             snap.hopperTransfers(),

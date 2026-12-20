@@ -74,7 +74,7 @@ class PatchStaticAuditTest(unittest.TestCase):
                 )
                 + "\n",
             )
-            # Upstream Folia patch (0004 < 15) should be skipped by default
+            # Folia base patch (0004 < 11) should be skipped by default
             self._write_patch(
                 root,
                 "folia-server/minecraft-patches/features/0004-Region-Threading-Base.patch",

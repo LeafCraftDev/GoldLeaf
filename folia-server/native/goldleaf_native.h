@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define GOLDLEAF_NATIVE_ABI_VERSION 3u
+#define GOLDLEAF_NATIVE_ABI_VERSION 4u
 #define GOLDLEAF_SECTION_VOXELS 4096
 
 /* Structured error codes (goldleaf-ADR-028 §3.2, S-004). */
@@ -729,6 +729,11 @@ void gl_wire_bswap_clamp_flat4_avx2(const uint8_t* src2048, uint8_t* dst2048, in
 void gl_wire_bswap_clamp_flat8_avx2(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len);
 void gl_wire_spread_flat1to4_avx2(const uint8_t* src512, uint8_t* dst2048);
 void gl_wire_spread_flat2to4_avx2(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len);
+uint32_t gl_crc32c_avx2(const uint8_t* data, int32_t len);
+int32_t gl_lcp_pack_flat_octant_avx2(const uint8_t* indices64, int32_t bits, uint8_t* out_packed);
+int32_t gl_lcp_unpack_flat_octant_avx2(const uint8_t* slice, int32_t bits, const int32_t* palette, int32_t pal_len, int32_t* out_morton64);
+int32_t gl_lcp_secded_encode_batch_avx2(const int64_t* words, int32_t count, uint8_t* out_bytes);
+int32_t gl_lcp_secded_decode_batch_avx2(const uint8_t* in_bytes, int32_t count, int64_t* out_words, int32_t* out_corrected1);
 
 int32_t gl_antixray_octree_mask64_avx512(const int32_t* block_ids, int32_t len, int32_t air_id, uint64_t* out_mask);
 int32_t gl_antixray_obfuscate_mode1_avx512(
@@ -768,6 +773,11 @@ void gl_wire_bswap_clamp_flat4_avx512(const uint8_t* src2048, uint8_t* dst2048, 
 void gl_wire_bswap_clamp_flat8_avx512(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len);
 void gl_wire_spread_flat1to4_avx512(const uint8_t* src512, uint8_t* dst2048);
 void gl_wire_spread_flat2to4_avx512(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len);
+uint32_t gl_crc32c_avx512(const uint8_t* data, int32_t len);
+int32_t gl_lcp_pack_flat_octant_avx512(const uint8_t* indices64, int32_t bits, uint8_t* out_packed);
+int32_t gl_lcp_unpack_flat_octant_avx512(const uint8_t* slice, int32_t bits, const int32_t* palette, int32_t pal_len, int32_t* out_morton64);
+int32_t gl_lcp_secded_encode_batch_avx512(const int64_t* words, int32_t count, uint8_t* out_bytes);
+int32_t gl_lcp_secded_decode_batch_avx512(const uint8_t* in_bytes, int32_t count, int64_t* out_words, int32_t* out_corrected1);
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -805,7 +815,53 @@ void gl_wire_bswap_clamp_flat4_neon(const uint8_t* src2048, uint8_t* dst2048, in
 void gl_wire_bswap_clamp_flat8_neon(const uint8_t* src4096, uint8_t* dst4096, int32_t pal_len);
 void gl_wire_spread_flat1to4_neon(const uint8_t* src512, uint8_t* dst2048);
 void gl_wire_spread_flat2to4_neon(const uint8_t* src1024, uint8_t* dst2048, int32_t pal_len);
+int32_t gl_lcp_pack_flat_octant_neon(const uint8_t* indices64, int32_t bits, uint8_t* out_packed);
+int32_t gl_lcp_unpack_flat_octant_neon(const uint8_t* slice, int32_t bits, const int32_t* palette, int32_t pal_len, int32_t* out_morton64);
+int32_t gl_lcp_secded_encode_batch_neon(const int64_t* words, int32_t count, uint8_t* out_bytes);
+int32_t gl_lcp_secded_decode_batch_neon(const uint8_t* in_bytes, int32_t count, int64_t* out_words, int32_t* out_corrected1);
 #endif
+
+/* =========================================================================
+ * ABI 4u: Stateless zero-LZ LCAU-1.0 & LCP-ICD-1.0 codec kernels
+ * (goldleaf-ADR-028, goldleaf-ADR-054, goldleaf-ADR-055).
+ * ========================================================================= */
+
+/* Non-critical FFM: caller supplies scratch_buf (zero malloc inside C11). */
+GL_EXPORT int32_t gl_lcau_encode_chunk_soa(
+    int32_t chunk_x, int32_t chunk_z, int32_t event_count,
+    const int64_t* ticks, const int32_t* xs, const int32_t* ys, const int32_t* zs,
+    const int32_t* actors, const uint8_t* actions,
+    const int32_t* old_states, const int32_t* new_states,
+    const int32_t* amounts, const int32_t* meta_ids, const int64_t* cause_ids,
+    const uint8_t* elide_old, const uint8_t* elide_new,
+    int32_t state_linked, int64_t start_root_id, int64_t end_root_id, int32_t min_sec_y,
+    uint8_t* scratch_buf, int32_t scratch_cap,
+    uint8_t* out_buf, int32_t out_cap,
+    int32_t* out_meta2 /* [0]=written_bytes, [1]=lifted_count */
+);
+
+/* Critical(true) FFM leaves (<= 50 us p99, strictly stack/caller buffers). */
+GL_EXPORT int32_t gl_lcp_pack_octant64(
+    const int32_t* morton64, int32_t len,
+    uint8_t* out_buf, int32_t out_cap, int32_t* out_len1);
+GL_EXPORT int32_t gl_lcp_unpack_octant64(
+    const uint8_t* payload, int32_t payload_len,
+    int32_t* out_morton64, int32_t out_len);
+GL_EXPORT int32_t gl_lcp_pack_flat_section(
+    const int32_t* morton4096, int32_t len, int64_t merkle_hash,
+    uint8_t* out_buf, int32_t out_cap, int32_t* out_len1);
+GL_EXPORT int32_t gl_lcp_unpack_flat_octant(
+    const uint8_t* slice, int32_t slice_len, int32_t bits,
+    const int32_t* palette, int32_t pal_len,
+    int32_t* out_morton64, int32_t out_len);
+GL_EXPORT int32_t gl_lcp_pack_raw_section(
+    const int32_t* morton4096, int32_t len, int64_t merkle_hash,
+    uint8_t* out_buf, int32_t out_cap, int32_t* out_len1);
+GL_EXPORT int32_t gl_lcp_secded_encode_batch(
+    const int64_t* words, int32_t count, uint8_t* out_bytes, int32_t out_cap);
+GL_EXPORT int32_t gl_lcp_secded_decode_batch(
+    const uint8_t* in_bytes, int32_t in_len, int32_t count,
+    int64_t* out_words, int32_t out_cap, int32_t* out_corrected1);
 
 #ifdef __cplusplus
 }

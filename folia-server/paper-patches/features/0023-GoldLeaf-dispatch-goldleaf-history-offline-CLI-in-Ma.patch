@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 11:45:53 -0600
+Subject: [PATCH] GoldLeaf: dispatch --goldleaf-history offline CLI in Main
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/Main.java b/src/main/java/org/bukkit/craftbukkit/Main.java
+index 05a806f05365fdedfebc35072bcd84091efea973..ac7daa51cfefef11262a1cb62151c22c9cf09339 100644
+--- a/src/main/java/org/bukkit/craftbukkit/Main.java
++++ b/src/main/java/org/bukkit/craftbukkit/Main.java
+@@ -22,7 +22,7 @@ public class Main {
+     // Paper end - Reset loggers after shutdown
+ 
+     public static void main(String[] args) {
+-        // GoldLeaf start - ADR-014/ADR-018 zero-boot CLI entry points (--goldleaf-migrate, --audit-plugins)
++        // GoldLeaf start - ADR-014/ADR-018/ADR-054/ADR-055 zero-boot CLI entry points (--goldleaf-migrate, --audit-plugins, --goldleaf-history)
+         if (args != null && args.length > 0) {
+             if ("--goldleaf-migrate".equals(args[0])) {
+                 invokeGoldLeafCli("dev.leafcraft.goldleaf.storage.LcaMigrationCli", java.util.Arrays.copyOfRange(args, 1, args.length));
+@@ -32,8 +32,12 @@ public class Main {
+                 invokeGoldLeafCli("dev.leafcraft.goldleaf.diagnostics.OfflinePluginAuditCli", java.util.Arrays.copyOfRange(args, 1, args.length));
+                 return;
+             }
++            if ("--goldleaf-history".equals(args[0])) {
++                invokeGoldLeafCli("io.github.dailystruggle.anvil.audit.LcaHistoryCli", java.util.Arrays.copyOfRange(args, 1, args.length));
++                return;
++            }
+         }
+-        // GoldLeaf end - ADR-014/ADR-018 zero-boot CLI entry points
++        // GoldLeaf end - ADR-014/ADR-018/ADR-054/ADR-055 zero-boot CLI entry points
+         if (System.getProperty("jdk.nio.maxCachedBufferSize") == null) System.setProperty("jdk.nio.maxCachedBufferSize", "262144"); // Paper - cap per-thread NIO cache size; https://www.evanjones.ca/java-bytebuffer-leak.html
+ 
+         if (System.getProperty("joml.nounsafe") == null) {

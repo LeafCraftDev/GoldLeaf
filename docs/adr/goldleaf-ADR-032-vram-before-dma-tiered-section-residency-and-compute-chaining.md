@@ -1,4 +1,4 @@
-# goldleaf-ADR-032 — VRAM-Before-DMA Tiered Section Residency and Multi-Consumer Compute Chaining
+# goldleaf-ADR-032: VRAM-Before-DMA Tiered Section Residency and Multi-Consumer Compute Chaining
 
 **Status:** Partially Implemented (Stage 1 `hostApply` Heightmaps & Stage 2 Light Edge-Check Done; Worldgen Pre-DMA `PathType` Intentionally Skipped for `~16x` PCIe Inflation; Egress `PathType` + Wire + Anti-Xray Superseded by Fused Fire-and-Forget `GpuChunkWirePipeline`)
 **Date:** 2026-11-28
@@ -24,9 +24,9 @@ Even with `goldleaf-ADR-030` and `goldleaf-ADR-031`, GoldLeaf still treats the G
    - When `LcaModeAPackKernel` (`goldleaf-ADR-031` §2) packs dirty sections in VRAM during heavy edits or autosave bursts, immediately DMAing to host RAM and later re-uploading the same sections for GPU wire unpack / Anti-Xray (`goldleaf-ADR-031` §3.3) wastes PCIe bandwidth and CPU coordination.
 4. **Outer-Ring View-Only Chunks & Host-RAM Sizing Reality:**
    - On typical GPU hosts (`4–8 GiB` JVM heap, `12–24 GiB` VRAM) running `view-distance = 12..24` and `simulation-distance = 6..10`, `60%–85%` of loaded chunks sit outside `simulation-distance` and are not ticked.
-   - With `goldleaf-ADR-030` off-heap Mode A compaction (`~1–4 KiB/section`, `~24–64 KiB/chunk`), `2,400` outer-ring chunks at `VD=24` occupy `~60–150 MiB` of off-heap `ActiveSlab` RAM—far smaller than unpacked JVM `PalettedContainer` heaps. Consequently, `VramSectionTier` is designed primarily as a **bounded read-through compute cache** (retaining compact host `ActiveSlab` slices so synchronous `getBlockState()` never violates `S-005`), rather than assuming outer-ring chunks must drop host backing on day one.
+   - With `goldleaf-ADR-030` off-heap Mode A compaction (`~1–4 KiB/section`, `~24–64 KiB/chunk`), `2,400` outer-ring chunks at `VD=24` occupy `~60–150 MiB` of off-heap `ActiveSlab` RAM, far smaller than unpacked JVM `PalettedContainer` heaps. Consequently, `VramSectionTier` is designed primarily as a **bounded read-through compute cache** (retaining compact host `ActiveSlab` slices so synchronous `getBlockState()` never violates `S-005`), rather than assuming outer-ring chunks must drop host backing on day one.
 
-GoldLeaf therefore requires a companion **VRAM-Before-DMA** architecture that chains deterministic pre-DMA worldgen metadata, resolves the moving-frontier `lightEdgeCheck` burn, and introduces a **bounded, read-through `VramSectionTier`** for multi-consumer GPU chaining—while strictly preserving Folia tick-thread invariants (`S-005`, `F-001`..`F-003`) and vanilla parity (`S-001`).
+GoldLeaf therefore requires a companion **VRAM-Before-DMA** architecture that chains deterministic pre-DMA worldgen metadata, resolves the moving-frontier `lightEdgeCheck` burn, and introduces a **bounded, read-through `VramSectionTier`** for multi-consumer GPU chaining while preserving Folia tick-thread invariants (`S-005`, `F-001`..`F-003`) and vanilla parity (`S-001`).
 
 ---
 
@@ -52,7 +52,7 @@ graph LR
 
 - **`goldleaf-ADR-031` (Codec & Sink Layer):** Owns the symmetric `Hot/Dirty <-> Mode A <-> Vanilla Wire` transforms, `SectionPackSink` (`ATTACH_RAM`, `FLUSH_DISK`, `ATTACH_RAM_AND_FLUSH_DISK`) over host `ActiveSlab`, cross-chunk disk-save coalescing, deferred off-tick `ClientboundLevelChunkPacketData`, and `goldleaf:lca_mode_a_unpack_wire_batch`.
 - **`goldleaf-ADR-032` (Residency & Chaining Layer):** Owns *where* section buffers live before DMA and *which* multi-stage producers/consumers chain directly in VRAM (`VramSectionTier`) before or instead of host-RAM materialization, plugging directly into `goldleaf-ADR-031`'s Pack and Unpack seams.
-- **CPU-Only Hosts:** On hosts without an active OpenCL device, `goldleaf-ADR-032` is a zero-overhead compile/runtime no-op; all execution routes transparently through `goldleaf-ADR-031`'s Tier 1 C11 / Tier 0 Java paths over unpinned `ActiveSlab` buffers (`S-004`, `S-005`).
+- **CPU-Only Hosts:** On hosts without an active OpenCL device, `goldleaf-ADR-032` is a compile/runtime no-op; all execution routes through `goldleaf-ADR-031`'s Tier 1 C11 / Tier 0 Java paths over unpinned `ActiveSlab` buffers (`S-004`, `S-005`).
 
 ### 2. Bounded `VramSectionTier` Contract (`S-002`, `F-001`)
 
@@ -73,8 +73,8 @@ VRAM-before-DMA residency shall be governed by a single bounded, epoch-fenced de
 Before executing `PACK_SECTIONS_U8` and DMAing generated chunks to host RAM (`IrOpenClTerrainAccelerator` / `native/goldleaf_opencl.c`), the VRAM pipeline may chain deterministic, neighbor-independent single-chunk passes directly on the hot device-resident voxel buffer:
 
 1. **Pre-DMA Single-Chunk Metadata Chaining:**
-   - Deterministic, neighbor-independent single-chunk passes—exact heightmap / motion-blocking bitmask extraction and `512`-byte/section static `PathType` navigation masks (`goldleaf-ADR-027`)—shall execute directly in VRAM while the `4,096`-voxel section buffer is already hot, shipping the resulting Mode A stream plus compact auxiliary metadata in a single pinned DMA burst.
-   - Multi-chunk `3×3` `WorldGenRegion` features—including `FEAT_UG_ORES` (`GpuOrePlacementEngine`, which runs in `GenerationStep.Decoration.UNDERGROUND_ORES` *after* `LAKES`, `LOCAL_MODIFICATIONS`, and `STRUCTURES`), trees, Jigsaw structures, and cross-border caves/geodes—shall remain in the `FEATURES` stage to preserve 100% vanilla parity (`S-001`, `goldleaf-ADR-004`, `goldleaf-ADR-017`).
+   - Deterministic, neighbor-independent single-chunk passes (exact heightmap / motion-blocking bitmask extraction and `512`-byte/section static `PathType` navigation masks per `goldleaf-ADR-027`) shall execute directly in VRAM while the `4,096`-voxel section buffer is already hot, shipping the resulting Mode A stream plus compact auxiliary metadata in a single pinned DMA burst.
+   - Multi-chunk `3×3` `WorldGenRegion` features, including `FEAT_UG_ORES` (`GpuOrePlacementEngine`, which runs in `GenerationStep.Decoration.UNDERGROUND_ORES` *after* `LAKES`, `LOCAL_MODIFICATIONS`, and `STRUCTURES`), trees, Jigsaw structures, and cross-border caves/geodes, shall remain in the `FEATURES` stage to preserve 100% vanilla parity (`S-001`, `goldleaf-ADR-004`, `goldleaf-ADR-017`).
 2. **Post-`FULL` Read-Through Retention:**
    - Freshly generated terrain is not player-visible until CPU `FEATURES` and `LIGHT` complete `ChunkStatus.FULL` (`S-001`).
    - Once `ChunkStatus.FULL` completes (or during headless Chunky pregeneration), finalized Mode A sections packed on GPU may be retained in `VramSectionTier` for direct wire fan-out (`goldleaf-ADR-031` §3.3) or `.lca` gather-write (`goldleaf-ADR-031` §2) alongside their compact host `ActiveSlab` slice.
@@ -101,11 +101,11 @@ For pre-generated `.lca` worlds and steady-state SMP operation, `goldleaf-ADR-03
    - By default, outer-ring chunks (`simulation-distance < d <= view-distance`) retain their compact host `ActiveSlab` Mode A backing (`~24–64 KiB/chunk`) while optionally mirroring hot wire/Anti-Xray targets in `VramSectionTier` (read-through cache).
    - Dropping host `ActiveSlab` backing for outer-ring chunks (with `goldleaf-ADR-020` velocity-cone async promotion ahead of `simulation-distance + prefetch-margin`) is **deferred** until live high-`VD` (`VD=24..32`) profiling proves off-heap host RAM pressure *and* an `S-005`-safe contract is specified for synchronous out-of-band plugin `getBlockState()` queries (never blocking a tick thread on PCIe readback or `.lca` disk I/O).
 5. **OS-Style VRAM Kernel Loader & Appendable Plugin Programs (`ComputeService`, `P3_PACED_ECOSYSTEM`):**
-   - Rather than hardcoding third-party consumers inside the server core, `VramSectionTier` + `GoldLeafComputeServiceImpl` (`ComputeService`, `goldleaf-ADR-027`) expose a **VRAM kernel loader** that lets plugins and GoldLeaf addons dynamically compile, register, and append additional zero-FP64 OpenCL 1.2 programs at runtime—analogous to an OS loading user-space programs against kernel-managed read-only memory pages.
+   - Rather than hardcoding third-party consumers inside the server core, `VramSectionTier` + `GoldLeafComputeServiceImpl` (`ComputeService`, `goldleaf-ADR-027`) expose a **VRAM kernel loader** that lets plugins and GoldLeaf addons dynamically compile, register, and append additional zero-FP64 OpenCL 1.2 programs at runtime, analogous to an OS loading user-space programs against kernel-managed read-only memory pages.
    - **Read-Only Memory Isolation (`S-001`, `F-001`):** Appended programs bind strictly **read-only** views of resident `(worldId, chunkKey, sectionY, sectionEpoch)` Mode A slices in `VramSectionTier` (e.g., `LeafMap`/Bluemap/Dynmap/Squaremap tile shading, `.lca` CRC/histogram inspection, or custom analytics). Appended kernels shall never mutate authoritative world section buffers in VRAM; any world mutation remains confined to owning Folia region tick threads.
    - **Preemptive `P3` Scheduling & Clean Lifecycle Unload (`S-002`, `S-004`):** Appended plugin programs execute exclusively under `GoldLeafWorkloadArbiter` `PriorityLane.P3_PACED_ECOSYSTEM` (`PacedSession`, bounded `<= 2 ms` per dispatch, automatic Hz step-down and instant preemption on `P0`/`P1`/`P2` pressure), require a mandatory `ComputeService.CpuFallback` for CPU-only hosts or VRAM eviction misses, and deterministically release all `cl_program`, `cl_kernel`, and scratch `cl_mem` handles on plugin disable/reload or server shutdown (`S-002`).
 
-### 5. Unified-Memory iGPU / APU Collapse (`goldleaf-ADR-029` §3 — Follow-Up)
+### 5. Unified-Memory iGPU / APU Collapse (`goldleaf-ADR-029` §3 Follow-Up)
 
 On unified-memory GPUs (AMD/Intel APUs, Apple Silicon via future Vulkan/Metal backends, `goldleaf-ADR-029` §3), VRAM and host RAM share physical memory:
 
@@ -190,7 +190,7 @@ Every implementation stage of `goldleaf-ADR-032` shall satisfy these mechanical 
 3. **Zero Tick-Thread PCIe Stalls (`S-005`, `F-001`):**
    - Instrumentation shall verify `0` synchronous VRAM-to-host PCIe readbacks and `0` synchronous `.lca` disk reads on any Folia region tick thread during 8-bot elytra flights (`32 b/s`, `VD=16`) and random teleports.
 4. **Fail-Closed Fault & Circuit-Breaker Continuity (`S-004`):**
-   - Injected OpenCL errors, eviction misses, invalid appended plugin program builds, and open `OpenClFailureCircuitBreaker` states shall fall back cleanly to `goldleaf-ADR-031` host `ActiveSlab` / CPU paths (or `ComputeService.CpuFallback`) with `WARN` logging and `0` dropped or corrupt chunks.
+   - Injected OpenCL errors, eviction misses, invalid appended plugin program builds, and open `OpenClFailureCircuitBreaker` states shall fall back to `goldleaf-ADR-031` host `ActiveSlab` / CPU paths (or `ComputeService.CpuFallback`) with `WARN` logging and `0` dropped or corrupt chunks.
 5. **Live Hardware Benchmark Acceptance (`goldleaf-ADR-019`, `Gate 10`):**
    - **Stage 1:** `scripts/bench_goldleaf_chunky_10k.py` (`goldleaf-gpu`) shall demonstrate measurable `cps` gain and reduced `hostApply` time with `0` parity diffs.
    - **Stage 2:** `scripts/bench_goldleaf_bot_chunks.py` (`8` bots, `VD=10`) shall demonstrate a measurable drop in `lightEdgeExec` and Starlight CPU-s on moving frontiers with `0` lighting diffs.

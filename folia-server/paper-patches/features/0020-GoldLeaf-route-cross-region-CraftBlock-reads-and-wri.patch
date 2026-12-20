@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:02:18 -0600
+Subject: [PATCH] GoldLeaf: route cross-region CraftBlock reads and writes
+ through CrossRegionBlockEditPipe
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+index eb5192d18ab4ad28f1f6bfe09a1b7cbdf38be11a..c94d26ac1cf2afa15f853383ea4b886c3cc8f55a 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
+@@ -85,6 +85,13 @@ public class CraftBlock implements Block {
+         if (this.level instanceof ServerLevel serverWorld) {
+             if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverWorld, this.position)) {
+                 if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++                    final net.minecraft.world.level.block.state.BlockState pipedState =
++                        (net.minecraft.world.level.block.state.BlockState) io.papermc.paper.spi.PaperCompatLocalitySpi
++                            .readCrossRegionBlockState(serverWorld, this.position.getX(), this.position.getY(), this.position.getZ());
++                    if (pipedState != null) {
++                        io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitReadAudit("Block#getBlockState");
++                        return pipedState;
++                    }
+                     final net.minecraft.world.level.chunk.LevelChunk loadedChunk =
+                         serverWorld.getChunkIfLoaded(this.position.getX() >> 4, this.position.getZ() >> 4);
+                     if (loadedChunk != null) {
+@@ -105,6 +112,8 @@ public class CraftBlock implements Block {
+                             );
+                         return bootstrapChunk.getBlockState(this.position);
+                     }
++                    io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitReadAudit("Block#getBlockState(unloaded)");
++                    return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+                 }
+                 ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(serverWorld, this.position, "Cannot read world asynchronously");
+             }
+@@ -186,14 +195,9 @@ public class CraftBlock implements Block {
+             if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverWorld, this.position)) {
+                 if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+                     io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("Block#setTypeAndData");
+-                    final BlockPos immutablePos = this.position.immutable();
+                     final net.minecraft.world.level.block.state.BlockState targetState = CraftMagicNumbers.getBlock(this.getType(), data);
+-                    final int targetFlags = flags;
+-                    io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+-                        serverWorld,
+-                        immutablePos.getX() >> 4,
+-                        immutablePos.getZ() >> 4,
+-                        () -> serverWorld.setBlock(immutablePos, targetState, targetFlags)
++                    io.papermc.paper.spi.PaperCompatLocalitySpi.enqueueCrossRegionBlockEdit(
++                        serverWorld, this.position.getX(), this.position.getY(), this.position.getZ(), targetState, flags
+                     );
+                     return;
+                 }
+@@ -246,12 +250,14 @@ public class CraftBlock implements Block {
+             if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverWorld, pos)) {
+                 if (io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
+                     io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitMutationAudit("Block#setBlockState");
+-                    final BlockPos immutablePos = pos.immutable();
+-                    io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueTickTaskQueue(
+-                        serverWorld,
+-                        immutablePos.getX() >> 4,
+-                        immutablePos.getZ() >> 4,
+-                        () -> setBlockState(serverWorld, immutablePos, newState, applyPhysics)
++                    int pipeFlags = net.minecraft.world.level.block.Block.UPDATE_CLIENTS;
++                    if (applyPhysics) {
++                        pipeFlags |= net.minecraft.world.level.block.Block.UPDATE_NEIGHBORS;
++                    } else {
++                        pipeFlags |= net.minecraft.world.level.block.Block.UPDATE_KNOWN_SHAPE | net.minecraft.world.level.block.Block.UPDATE_SKIP_ON_PLACE;
++                    }
++                    io.papermc.paper.spi.PaperCompatLocalitySpi.enqueueCrossRegionBlockEdit(
++                        serverWorld, pos.getX(), pos.getY(), pos.getZ(), newState, pipeFlags
+                     );
+                     return true;
+                 }

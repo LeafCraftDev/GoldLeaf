@@ -20,11 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
-# Minimum numeric patch prefix considered GoldLeaf-authored (vs upstream Folia).
+# Minimum numeric patch prefix considered GoldLeaf-authored (vs Folia base patches).
 DEFAULT_GOLDLEAF_MIN_PATCH: dict[str, int] = {
     "folia-api/paper-patches/features": 5,
-    "folia-server/minecraft-patches/features": 15,
-    "folia-server/paper-patches/features": 8,
+    "folia-server/minecraft-patches/features": 11,
+    "folia-server/paper-patches/features": 7,
 }
 
 # Maps each patch directory to the applied source root inside the repository.

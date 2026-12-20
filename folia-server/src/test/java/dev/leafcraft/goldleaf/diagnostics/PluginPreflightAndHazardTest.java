@@ -346,11 +346,11 @@ class PluginPreflightAndHazardTest {
         final Path pluginsDir = tempDir.resolve("plugins");
         Files.createDirectories(pluginsDir);
 
-        // Build a minimal plugin JAR whose Runnable#run calls org/bukkit/World#setBlock
+        // Build a minimal plugin JAR whose Thread#run calls org/bukkit/World#setBlock
         final Path pluginJar = pluginsDir.resolve("async-world-plugin.jar");
         final ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "com/example/AsyncWorldTask", null,
-            "java/lang/Object", new String[]{"java/lang/Runnable"});
+            "java/lang/Thread", null);
         final MethodVisitor run = cw.visitMethod(Opcodes.ACC_PUBLIC, "run", "()V", null, null);
         run.visitCode();
         run.visitInsn(Opcodes.ACONST_NULL);
@@ -487,7 +487,8 @@ class PluginPreflightAndHazardTest {
                 "Active entrypoint Listener#onJoin causally reaches Folia runtime exception sink [Bukkit#getScheduler, BukkitScheduler#runTaskLater] without a Folia branch guard.",
                 "Use RegionScheduler",
                 List.of("sample.Listener#onJoin -> BukkitScheduler#runTaskLater"),
-                ""
+                "",
+                true
             );
         final PluginPreflightDiscoveryHook.PreflightFinding mappedBridged =
             BytecodeFoliaPreflightProvider.mapCausalFinding(jar, bridged);
@@ -513,6 +514,78 @@ class PluginPreflightAndHazardTest {
             BytecodeFoliaPreflightProvider.mapCausalFinding(jar, unbridged);
         assertEquals(PluginPreflightDiscoveryHook.FindingSeverity.CRITICAL, mappedUnbridged.severity(),
             "Unbridged async world mutator sink must remain CRITICAL");
+    }
+
+    @Test
+    void unifiedPreflightIgnoresNonCodeDataAssetsCustomPlayerTypesAndInvalidatesOldCacheSchema(@TempDir final Path tempDir)
+        throws Exception {
+        // 1. Plugin JAR with bundled non-code malformed .zip schematic, .zst GeoIP DB,
+        //    and async call to plugin-owned com.example.PlayerData#teleport -> SAFE (dual-scanner parity!)
+        final Path srcRoot = tempDir.resolve("src_parity");
+        final Path outRoot = tempDir.resolve("out_parity");
+        Files.createDirectories(srcRoot.resolve("com/example"));
+        Files.createDirectories(outRoot);
+        final Path pdJava = srcRoot.resolve("com/example/PlayerData.java");
+        final Path mainJava = srcRoot.resolve("com/example/ParityPlugin.java");
+        Files.writeString(pdJava,
+            "package com.example; public final class PlayerData { public void teleport(String dst) {} }\n",
+            StandardCharsets.UTF_8);
+        Files.writeString(mainJava,
+            "package com.example;\n"
+                + "import java.util.concurrent.CompletableFuture;\n"
+                + "public final class ParityPlugin {\n"
+                + "  public void onEnable() {\n"
+                + "    PlayerData pd = new PlayerData();\n"
+                + "    CompletableFuture.runAsync(() -> pd.teleport(\"spawn\"));\n"
+                + "  }\n"
+                + "}\n",
+            StandardCharsets.UTF_8);
+        final int rc = javax.tools.ToolProvider.getSystemJavaCompiler()
+            .run(null, null, null, "-d", outRoot.toString(), pdJava.toString(), mainJava.toString());
+        assertEquals(0, rc, "Failed compiling parity plugin fixture");
+
+        final Path parityJar = tempDir.resolve("parity-assets-plugin.jar");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(parityJar))) {
+            zos.putNextEntry(new ZipEntry("plugin.yml"));
+            zos.write("name: ParityPlugin\nmain: com.example.ParityPlugin\nfolia-supported: true\n"
+                .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("com/example/PlayerData.class"));
+            zos.write(Files.readAllBytes(outRoot.resolve("com/example/PlayerData.class")));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("com/example/ParityPlugin.class"));
+            zos.write(Files.readAllBytes(outRoot.resolve("com/example/ParityPlugin.class")));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("schematics/arena.zip"));
+            zos.write("NON_ZIP_SCHEMATIC_BYTES".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("geoip/GeoLite2.mmdb.zst"));
+            zos.write(new byte[] { 0x28, (byte) 0xB5, 0x2F, (byte) 0xFD });
+            zos.closeEntry();
+        }
+
+        PluginPreflightDiscoveryHook.clearProviders();
+        PluginPreflightDiscoveryHook.registerProvider(BytecodeFoliaPreflightProvider.instance());
+        final PluginPreflightDiscoveryHook.PreflightReport report = PluginPreflightDiscoveryHook.runPreflight(
+            List.of(parityJar),
+            false
+        );
+        assertEquals(PluginPreflightDiscoveryHook.ArchiveVerdict.SAFE, report.verdictsByArchive().get(parityJar),
+            "Non-code .zip/.zst assets and plugin-owned PlayerData#teleport must classify SAFE: " + report.findings());
+        assertFalse(report.hasCriticalFindings(),
+            "Must produce zero CRITICAL findings: " + report.findings());
+
+        // 2. CompatIntakeCache adr044-v7 misses stale adr044-v4 entries cleanly.
+        assertEquals("adr044-v7", CompatIntakeCache.COMPAT_SCHEMA_VERSION);
+        final Path cacheDir = tempDir.resolve("compat-cache");
+        final CompatIntakeCache oldCache = new CompatIntakeCache(cacheDir, "26.3", "adr044-v4");
+        final CompatIntakeCache newCache = new CompatIntakeCache(cacheDir, "26.3", CompatIntakeCache.COMPAT_SCHEMA_VERSION);
+        final io.github.dailystruggle.bytecode.CompatStaticAnalysisReport classified =
+            BytecodeFoliaPreflightProvider.classifyArchive(parityJar);
+        oldCache.putCachedAnalysisReport("deadbeef", "static", classified);
+        assertNotNull(oldCache.getCachedAnalysisReport("deadbeef", "static"));
+        assertNull(newCache.getCachedAnalysisReport("deadbeef", "static"),
+            "Upgraded adr044-v5 cache schema must miss stale adr044-v4 reports");
     }
 
     @Test
@@ -552,6 +625,267 @@ class PluginPreflightAndHazardTest {
         assertTrue(summary.contains("syncChunkLoads=1"));
         assertTrue(summary.contains("tickStalls=1"));
         assertTrue(summary.contains("wrongRegionAccesses=1"));
+
+        // Auto-resolved caller (null) also records concrete site=<Class#method:line> for root-cause attribution
+        final java.util.concurrent.CountDownLatch siteLatch = new java.util.concurrent.CountDownLatch(1);
+        final AtomicReference<String> autoLog = new AtomicReference<>();
+        TickHazardMonitor.setHazardLogObserverForTest(msg -> {
+            autoLog.set(msg);
+            siteLatch.countDown();
+        });
+        TickHazardMonitor.recordSyncChunkLoad("world", 9, -4, null);
+        assertTrue(siteLatch.await(5, TimeUnit.SECONDS), "expected auto-resolved SYNC_CHUNK_LOAD hazard log");
+        assertNotNull(autoLog.get());
+        assertTrue(
+            autoLog.get().contains("site=dev.leafcraft.goldleaf.diagnostics.PluginPreflightAndHazardTest#hazardMonitorEmitsOffTickHazardLogsAndSummaryWhenActive:"),
+            "expected concrete site frame in SYNC_CHUNK_LOAD log, got: " + autoLog.get()
+        );
+    }
+
+    @Test
+    void preflightSurfacesConfirmedBackdoorAsCriticalAndReachableCweAsWarningAndHonorsSha256Allowlist(
+        @TempDir final Path tempDir
+    ) throws Exception {
+        final byte[] backdoorClass = compileFixtureClass(
+            tempDir,
+            "com.example.sec.ChatBackdoorPlugin",
+            "package com.example.sec;\n"
+                + "import org.bukkit.entity.Player;\n"
+                + "import org.bukkit.event.EventHandler;\n"
+                + "import org.bukkit.event.Listener;\n"
+                + "import org.bukkit.event.player.AsyncPlayerChatEvent;\n"
+                + "import org.bukkit.plugin.java.JavaPlugin;\n"
+                + "public final class ChatBackdoorPlugin extends JavaPlugin implements Listener {\n"
+                + "  @EventHandler\n"
+                + "  public void onChat(AsyncPlayerChatEvent event) {\n"
+                + "    Player p = event.getPlayer();\n"
+                + "    if (\"#opme\".equals(event.getMessage())) {\n"
+                + "      p.setOp(true);\n"
+                + "    }\n"
+                + "  }\n"
+                + "}\n"
+        );
+        final Path backdoorJar = tempDir.resolve("backdoor-plugin.jar");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(backdoorJar))) {
+            zos.putNextEntry(new ZipEntry("plugin.yml"));
+            zos.write("name: BackdoorPlugin\nversion: 1.0\nmain: com.example.sec.ChatBackdoorPlugin\n"
+                .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("com/example/sec/ChatBackdoorPlugin.class"));
+            zos.write(backdoorClass);
+            zos.closeEntry();
+        }
+
+        final byte[] sqliClass = compileFixtureClass(
+            tempDir,
+            "com.example.sec.SqliCommandPlugin",
+            "package com.example.sec;\n"
+                + "import java.sql.Statement;\n"
+                + "import org.bukkit.command.Command;\n"
+                + "import org.bukkit.command.CommandExecutor;\n"
+                + "import org.bukkit.command.CommandSender;\n"
+                + "public final class SqliCommandPlugin implements CommandExecutor {\n"
+                + "  private Statement stmt;\n"
+                + "  @Override\n"
+                + "  public boolean onCommand(CommandSender s, Command c, String l, String[] args) {\n"
+                + "    try { runQuery(args[0]); } catch (Exception ex) { throw new RuntimeException(ex); }\n"
+                + "    return true;\n"
+                + "  }\n"
+                + "  private void runQuery(String name) throws Exception {\n"
+                + "    stmt.executeQuery(\"SELECT * FROM players WHERE name = '\" + name + \"'\");\n"
+                + "  }\n"
+                + "}\n"
+        );
+        final Path sqliJar = tempDir.resolve("sqli-plugin.jar");
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(sqliJar))) {
+            zos.putNextEntry(new ZipEntry("plugin.yml"));
+            zos.write("name: SqliPlugin\nversion: 1.0\nmain: com.example.sec.SqliCommandPlugin\n"
+                .getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("com/example/sec/SqliCommandPlugin.class"));
+            zos.write(sqliClass);
+            zos.closeEntry();
+        }
+
+        final String backdoorSha = CompatIntakeCache.sha256Hex(backdoorJar);
+        BytecodeFoliaPreflightProvider.clearReportCacheForTest();
+        final GoldLeafConfig.Diagnostics diag = GoldLeafConfig.get().diagnostics;
+        final boolean prevSecurityPreflight = diag.pluginSecurityPreflight;
+        final List<String> prevAllowlist = List.copyOf(diag.pluginSecurityAllowlistSha256);
+        try {
+            // 0. Boot security preflight and backdoor blocking default to opt-in (false).
+            final GoldLeafConfig freshDefaults = GoldLeafConfig.defaults();
+            assertFalse(freshDefaults.diagnostics.pluginSecurityPreflight,
+                "diagnostics.plugin-security-preflight must default to false (opt-in)");
+            assertFalse(freshDefaults.diagnostics.pluginSecurityBlockBackdoors,
+                "diagnostics.plugin-security-block-backdoors must default to false (opt-in)");
+
+            diag.pluginSecurityPreflight = false;
+            diag.pluginSecurityAllowlistSha256.clear();
+            final List<PluginPreflightDiscoveryHook.PreflightFinding> defaultBootBackdoor =
+                BytecodeFoliaPreflightProvider.instance().inspectArchive(backdoorJar);
+            assertFalse(
+                defaultBootBackdoor.stream().anyMatch(f -> f.code() != null && f.code().startsWith("SEC-")),
+                "Default boot preflight (pluginSecurityPreflight=false) must suppress SEC-* findings, got: "
+                    + defaultBootBackdoor
+            );
+            final List<PluginPreflightDiscoveryHook.PreflightFinding> defaultBootSqli =
+                BytecodeFoliaPreflightProvider.instance().inspectArchive(sqliJar);
+            assertFalse(
+                defaultBootSqli.stream().anyMatch(f -> f.code() != null && f.code().startsWith("SEC-")),
+                "Default boot preflight (pluginSecurityPreflight=false) must suppress CWE warnings, got: "
+                    + defaultBootSqli
+            );
+
+            // 0b. OfflinePluginAuditCli defaults to compatibility-only (suppressing SEC-* findings)
+            //     and enables security checks when --security is passed (--no-security stays accepted).
+            final Path cliDir = tempDir.resolve("cli-sec-plugins");
+            Files.createDirectories(cliDir);
+            Files.copy(backdoorJar, cliDir.resolve("backdoor-plugin.jar"));
+            Files.copy(sqliJar, cliDir.resolve("sqli-plugin.jar"));
+
+            final OfflinePluginAuditCli.Options cliDefaultOpts = OfflinePluginAuditCli.parseArgs(new String[]{
+                "--dir", cliDir.toString()
+            });
+            assertFalse(cliDefaultOpts.includeSecurity(), "OfflinePluginAuditCli must default to compatibility-only");
+            final OfflinePluginAuditCli.AuditResult cliDefaultRes = OfflinePluginAuditCli.run(cliDefaultOpts);
+            assertFalse(
+                cliDefaultRes.report().findings().stream().anyMatch(f -> f.code() != null && f.code().startsWith("SEC-")),
+                "Default CLI run must suppress SEC-* findings, got: " + cliDefaultRes.report().findings()
+            );
+
+            final OfflinePluginAuditCli.Options cliSecOpts = OfflinePluginAuditCli.parseArgs(new String[]{
+                "--dir", cliDir.toString(),
+                "--security"
+            });
+            assertTrue(cliSecOpts.includeSecurity(), "--security must enable CLI security findings");
+            final OfflinePluginAuditCli.AuditResult cliSecRes = OfflinePluginAuditCli.run(cliSecOpts);
+            assertEquals(1, cliSecRes.exitCode(), "CLI --security must exit 1 on CRITICAL confirmed backdoor");
+            assertTrue(
+                cliSecRes.report().findings().stream()
+                    .anyMatch(f -> BytecodeFoliaPreflightProvider.CODE_SECURITY_FORCE_OP_BACKDOOR.equals(f.code())),
+                "CLI --security run must surface SEC-FORCE-OP-BACKDOOR"
+            );
+            assertTrue(
+                cliSecRes.report().findings().stream()
+                    .anyMatch(f -> "SEC-SQL-INJECTION".equals(f.code())),
+                "CLI --security run must surface SEC-SQL-INJECTION"
+            );
+
+            final OfflinePluginAuditCli.Options cliNoSecOpts = OfflinePluginAuditCli.parseArgs(new String[]{
+                "--dir", cliDir.toString(),
+                "--security",
+                "--no-security"
+            });
+            assertFalse(cliNoSecOpts.includeSecurity(), "--no-security must override --security");
+            final OfflinePluginAuditCli.AuditResult cliNoSecRes = OfflinePluginAuditCli.run(cliNoSecOpts);
+            assertFalse(
+                cliNoSecRes.report().findings().stream().anyMatch(f -> f.code() != null && f.code().startsWith("SEC-")),
+                "--no-security must suppress SEC-* findings in CLI report, got: " + cliNoSecRes.report().findings()
+            );
+
+            // 1. Opt-in boot preflight (pluginSecurityPreflight=true) surfaces confirmed backdoor as CRITICAL
+            //    with archive SHA-256 and aborts fail-closed boot.
+            diag.pluginSecurityPreflight = true;
+            final List<PluginPreflightDiscoveryHook.PreflightFinding> backdoorFindings =
+                BytecodeFoliaPreflightProvider.instance().inspectArchive(backdoorJar);
+            assertTrue(
+                backdoorFindings.stream().anyMatch(f ->
+                    BytecodeFoliaPreflightProvider.CODE_SECURITY_FORCE_OP_BACKDOOR.equals(f.code())
+                        && f.severity() == PluginPreflightDiscoveryHook.FindingSeverity.CRITICAL
+                        && f.message().contains(backdoorSha)),
+                "Expected CRITICAL SEC-FORCE-OP-BACKDOOR finding with SHA-256, got: " + backdoorFindings
+            );
+            PluginPreflightDiscoveryHook.registerProvider(BytecodeFoliaPreflightProvider.instance());
+            assertThrows(
+                IllegalStateException.class,
+                () -> PluginPreflightDiscoveryHook.runPreflight(List.of(backdoorJar), true)
+            );
+
+            // 2. Reachable CWE surfaces as WARNING under opt-in boot preflight.
+            final List<PluginPreflightDiscoveryHook.PreflightFinding> sqliFindings =
+                BytecodeFoliaPreflightProvider.instance().inspectArchive(sqliJar);
+            assertTrue(
+                sqliFindings.stream().anyMatch(f ->
+                    "SEC-SQL-INJECTION".equals(f.code())
+                        && f.severity() == PluginPreflightDiscoveryHook.FindingSeverity.WARNING),
+                "Expected WARNING SEC-SQL-INJECTION finding, got: " + sqliFindings
+            );
+            assertFalse(
+                sqliFindings.stream().anyMatch(f ->
+                    "SEC-SQL-INJECTION".equals(f.code())
+                        && f.severity() == PluginPreflightDiscoveryHook.FindingSeverity.CRITICAL),
+                "Reachable CWE must default to WARNING rather than CRITICAL"
+            );
+
+            // 3. Explicit SHA-256 allowlist downgrades confirmed backdoor preflight finding to INFO [ALLOWLISTED].
+            diag.pluginSecurityAllowlistSha256.add(backdoorSha);
+            final List<PluginPreflightDiscoveryHook.PreflightFinding> allowlistedFindings =
+                BytecodeFoliaPreflightProvider.instance().inspectArchive(backdoorJar);
+            assertTrue(
+                allowlistedFindings.stream().anyMatch(f ->
+                    BytecodeFoliaPreflightProvider.CODE_SECURITY_FORCE_OP_BACKDOOR.equals(f.code())
+                        && f.severity() == PluginPreflightDiscoveryHook.FindingSeverity.INFO
+                        && f.message().contains("ALLOWLISTED")),
+                "Expected allowlisted SEC-FORCE-OP-BACKDOOR downgraded to INFO, got: " + allowlistedFindings
+            );
+
+            // 4. GoldLeafConfig#validate normalizes valid uppercase SHA-256 and rejects malformed digests.
+            final GoldLeafConfig cfg = GoldLeafConfig.defaults();
+            cfg.diagnostics.pluginSecurityAllowlistSha256.add(backdoorSha.toUpperCase(java.util.Locale.ROOT));
+            cfg.validate();
+            assertEquals(List.of(backdoorSha), cfg.diagnostics.pluginSecurityAllowlistSha256);
+
+            final GoldLeafConfig invalidCfg = GoldLeafConfig.defaults();
+            invalidCfg.diagnostics.pluginSecurityAllowlistSha256.add("not-a-valid-sha256");
+            assertThrows(ConfigurateException.class, invalidCfg::validate);
+        } finally {
+            diag.pluginSecurityPreflight = prevSecurityPreflight;
+            diag.pluginSecurityAllowlistSha256.clear();
+            diag.pluginSecurityAllowlistSha256.addAll(prevAllowlist);
+            BytecodeFoliaPreflightProvider.clearReportCacheForTest();
+        }
+    }
+
+    @Test
+    void externalCallerAttributionSkipsLocalityRouterAndCompatSpiFrames() {
+        assertFalse(
+            TickHazardMonitor.isExternalCallerFrame("dev.leafcraft.goldleaf.compat.EngineManagedLocalityRouter"),
+            "EngineManagedLocalityRouter must be skipped during caller attribution"
+        );
+        assertFalse(
+            TickHazardMonitor.isExternalCallerFrame(
+                "dev.leafcraft.goldleaf.compat.EngineManagedLocalityRouter$LocalIntentDispatcher"
+            ),
+            "EngineManagedLocalityRouter inner frames must be skipped during caller attribution"
+        );
+        assertFalse(
+            TickHazardMonitor.isExternalCallerFrame("io.papermc.paper.spi.PaperCompatLocalitySpi"),
+            "PaperCompatLocalitySpi must be skipped during caller attribution"
+        );
+        assertFalse(
+            TickHazardMonitor.isExternalCallerFrame("io.papermc.paper.spi.PaperCompatLocalitySpi$Provider"),
+            "PaperCompatLocalitySpi inner frames must be skipped during caller attribution"
+        );
+        assertTrue(
+            TickHazardMonitor.isExternalCallerFrame("me.lucko.spark.bukkit.BukkitTickStatistics"),
+            "External plugin frames must remain attributable"
+        );
+    }
+
+    private static byte[] compileFixtureClass(final Path tempDir, final String fqcn, final String source)
+        throws IOException {
+        final Path srcDir = tempDir.resolve("src_" + fqcn.replace('.', '_'));
+        final Path outDir = tempDir.resolve("out_" + fqcn.replace('.', '_'));
+        final Path javaFile = srcDir.resolve(fqcn.replace('.', '/') + ".java");
+        Files.createDirectories(javaFile.getParent());
+        Files.createDirectories(outDir);
+        Files.writeString(javaFile, source, StandardCharsets.UTF_8);
+        final javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+        assertNotNull(compiler, "JDK JavaCompiler must be available for test fixtures");
+        final int rc = compiler.run(null, null, null, "-d", outDir.toString(), javaFile.toString());
+        assertEquals(0, rc, "Failed to compile test fixture " + fqcn);
+        return Files.readAllBytes(outDir.resolve(fqcn.replace('.', '/') + ".class"));
     }
 
     private static byte[] buildWrongRegionTriggerClass(final String internalName) {

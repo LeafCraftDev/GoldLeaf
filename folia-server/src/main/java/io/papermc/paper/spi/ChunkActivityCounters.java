@@ -1,33 +1,35 @@
 package io.papermc.paper.spi;
 
 /**
- * Lazily allocated per-{@code LevelChunk} primitive activity counter sidecar
+ * Lazily allocated per-{@code LevelChunk} monotonic primitive activity counter sidecar
  * ({@code goldleaf-ADR-006} §1.2).
  *
  * <p>Incremented inline on the owning region thread with zero boxing and zero Bukkit event
- * allocation. Reset and cleared on chunk unload ({@code S-002}).</p>
+ * allocation. Counters are strictly cumulative and read non-destructively via {@link #snapshot()}
+ * so independent consumers never steal counts from one another. Cleared only on chunk unload
+ * ({@code S-002}).</p>
  */
 public final class ChunkActivityCounters {
 
-    private int redstoneUpdates;
-    private int hopperTransfers;
-    private int pistonMoves;
-    private int blockGrowths;
-    private int entityTicks;
+    private long redstoneUpdates;
+    private long hopperTransfers;
+    private long pistonMoves;
+    private long blockGrowths;
+    private long entityTicks;
 
     public record Snapshot(
-        int redstoneUpdates,
-        int hopperTransfers,
-        int pistonMoves,
-        int blockGrowths,
-        int entityTicks
+        long redstoneUpdates,
+        long hopperTransfers,
+        long pistonMoves,
+        long blockGrowths,
+        long entityTicks
     ) {
         public boolean isEmpty() {
-            return this.redstoneUpdates == 0
-                && this.hopperTransfers == 0
-                && this.pistonMoves == 0
-                && this.blockGrowths == 0
-                && this.entityTicks == 0;
+            return this.redstoneUpdates == 0L
+                && this.hopperTransfers == 0L
+                && this.pistonMoves == 0L
+                && this.blockGrowths == 0L
+                && this.entityTicks == 0L;
         }
     }
 
@@ -51,49 +53,47 @@ public final class ChunkActivityCounters {
         this.entityTicks++;
     }
 
-    public int redstoneUpdates() {
+    public long redstoneUpdates() {
         return this.redstoneUpdates;
     }
 
-    public int hopperTransfers() {
+    public long hopperTransfers() {
         return this.hopperTransfers;
     }
 
-    public int pistonMoves() {
+    public long pistonMoves() {
         return this.pistonMoves;
     }
 
-    public int blockGrowths() {
+    public long blockGrowths() {
         return this.blockGrowths;
     }
 
-    public int entityTicks() {
+    public long entityTicks() {
         return this.entityTicks;
     }
 
     /**
-     * Captures an immutable snapshot and zeroes all primitive counters in-place on the owning
-     * region thread.
+     * Captures a non-destructive immutable snapshot of the cumulative primitive counters without
+     * mutating or clearing any counter state.
      *
-     * @return immutable activity counter snapshot
+     * @return immutable cumulative activity counter snapshot
      */
-    public Snapshot drainSnapshot() {
-        final Snapshot snap = new Snapshot(
+    public Snapshot snapshot() {
+        return new Snapshot(
             this.redstoneUpdates,
             this.hopperTransfers,
             this.pistonMoves,
             this.blockGrowths,
             this.entityTicks
         );
-        this.reset();
-        return snap;
     }
 
     public void reset() {
-        this.redstoneUpdates = 0;
-        this.hopperTransfers = 0;
-        this.pistonMoves = 0;
-        this.blockGrowths = 0;
-        this.entityTicks = 0;
+        this.redstoneUpdates = 0L;
+        this.hopperTransfers = 0L;
+        this.pistonMoves = 0L;
+        this.blockGrowths = 0L;
+        this.entityTicks = 0L;
     }
 }

@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.storage;
 
+import ca.spottedleaf.moonrise.spi.ChunkResidencySpi;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
@@ -8,6 +9,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -226,6 +228,36 @@ public final class LcaChunkResidencyCache {
         }
         final int packed = packDirtyCell(localPos12, runtimeStateId);
         return entry.recordDirtyCell(sectionIndex, localPos12, packed);
+    }
+
+    ChunkResidencySpi.@Nullable ChunkEditHandle resolveEditHandle(
+        final long chunkKey,
+        final LongAdder totalDirtyCounter
+    ) {
+        final ChunkResidencyEntry entry = this.entries.get(chunkKey);
+        if (entry == null || entry.isUnloaded()) {
+            return null;
+        }
+        return new ChunkResidencySpi.ChunkEditHandle() {
+            @Override
+            public boolean isValid() {
+                return !entry.isUnloaded();
+            }
+
+            @Override
+            public boolean recordBlockEdited(
+                final int sectionIndex,
+                final int localPos12,
+                final int runtimeStateId
+            ) {
+                final int packed = packDirtyCell(localPos12, runtimeStateId);
+                if (entry.recordDirtyCell(sectionIndex, localPos12, packed)) {
+                    totalDirtyCounter.increment();
+                    return true;
+                }
+                return false;
+            }
+        };
     }
 
     /**
@@ -1016,15 +1048,18 @@ public final class LcaChunkResidencyCache {
 
     private static final class ChunkResidencyEntry {
 
+        private static final int DIRTY_INDEX_PROMOTE_THRESHOLD = 32;
+
         private final Object writeLock = new Object();
 
-        private long epoch = 1L;
+        private volatile long epoch = 1L;
         private RawChunkFrameSnapshot baseFrame;
         private volatile int trackedBytes;
         private int dirtySectionMask;
         private int dirtySectionCount;
         private int @Nullable [][] dirtyCellsBySection;
         private int[] dirtyCountsBySection;
+        private short @Nullable [][] dirtyIndexBySection;
 
         // Cache-line-isolated published reference for lock-free Tier 0 / Tier 1 readers (null once unloaded)
         private final PaddedSnapshotSlot publishedSlot;
@@ -1036,6 +1071,10 @@ public final class LcaChunkResidencyCache {
             this.dirtyCellsBySection = new int[sectionCount][];
             this.dirtyCountsBySection = new int[sectionCount];
             this.publishedSlot = new PaddedSnapshotSlot(new FrozenReadSnapshot(baseFrame, 0, null, 1L));
+        }
+
+        boolean isUnloaded() {
+            return (this.epoch & UNLOADED_BIT) != 0L;
         }
 
         int trackedBytes() {
@@ -1056,6 +1095,7 @@ public final class LcaChunkResidencyCache {
             synchronized (this.writeLock) {
                 this.epoch = (this.epoch + 1L) | UNLOADED_BIT;
                 this.publishedSlot.snapshot = null;
+                this.dirtyIndexBySection = null;
                 final int freed = this.trackedBytes;
                 this.trackedBytes = 0;
                 return freed;
@@ -1075,6 +1115,7 @@ public final class LcaChunkResidencyCache {
                 }
                 this.epoch = (this.epoch + 1L) | UNLOADED_BIT;
                 this.publishedSlot.snapshot = null;
+                this.dirtyIndexBySection = null;
                 final int freed = this.trackedBytes;
                 this.trackedBytes = 0;
                 return freed;
@@ -1114,6 +1155,7 @@ public final class LcaChunkResidencyCache {
                 final int sectionCount = Math.max(1, newBase.sectionCount());
                 this.dirtyCellsBySection = new int[sectionCount][];
                 this.dirtyCountsBySection = new int[sectionCount];
+                this.dirtyIndexBySection = null;
                 this.publishedSlot.snapshot = new FrozenReadSnapshot(newBase, 0, null, nextEpoch);
                 return true;
             }
@@ -1130,10 +1172,18 @@ public final class LcaChunkResidencyCache {
                 final int[] cells = this.dirtyCellsBySection[sectionIndex];
                 final int count = this.dirtyCountsBySection[sectionIndex];
                 if (cells != null && count > 0) {
-                    final int targetPrefix = (localPos12 + 1) << 19;
-                    for (int i = 0; i < count; i++) {
-                        if ((cells[i] & ~RUNTIME_STATE_MASK) == targetPrefix) {
-                            return cells[i] & RUNTIME_STATE_MASK;
+                    final short[] idxTable = this.dirtyIndexBySection != null ? this.dirtyIndexBySection[sectionIndex] : null;
+                    if (idxTable != null) {
+                        final int slotPlusOne = idxTable[localPos12 & 4095] & 0xFFFF;
+                        if (slotPlusOne > 0 && slotPlusOne <= count) {
+                            return cells[slotPlusOne - 1] & RUNTIME_STATE_MASK;
+                        }
+                    } else {
+                        final int targetPrefix = (localPos12 + 1) << 19;
+                        for (int i = 0; i < count; i++) {
+                            if ((cells[i] & ~RUNTIME_STATE_MASK) == targetPrefix) {
+                                return cells[i] & RUNTIME_STATE_MASK;
+                            }
                         }
                     }
                 }
@@ -1151,17 +1201,28 @@ public final class LcaChunkResidencyCache {
                 }
                 int[] cells = this.dirtyCellsBySection[sectionIndex];
                 final int count = this.dirtyCountsBySection[sectionIndex];
-                final int targetPrefix = (localPos12 + 1) << 19;
+                final int posKey = localPos12 & 4095;
+                short[] idxTable = this.dirtyIndexBySection != null ? this.dirtyIndexBySection[sectionIndex] : null;
                 if (cells != null) {
-                    for (int i = 0; i < count; i++) {
-                        if ((cells[i] & ~RUNTIME_STATE_MASK) == targetPrefix) {
-                            cells[i] = packedCell;
+                    if (idxTable != null) {
+                        final int slotPlusOne = idxTable[posKey] & 0xFFFF;
+                        if (slotPlusOne > 0 && slotPlusOne <= count) {
+                            cells[slotPlusOne - 1] = packedCell;
                             this.epoch = (this.epoch + 1L) & ~UNLOADED_BIT;
                             return true;
                         }
+                    } else {
+                        final int targetPrefix = (localPos12 + 1) << 19;
+                        for (int i = 0; i < count; i++) {
+                            if ((cells[i] & ~RUNTIME_STATE_MASK) == targetPrefix) {
+                                cells[i] = packedCell;
+                                this.epoch = (this.epoch + 1L) & ~UNLOADED_BIT;
+                                return true;
+                            }
+                        }
                     }
                     if (count == cells.length) {
-                        cells = Arrays.copyOf(cells, cells.length * 2);
+                        cells = Arrays.copyOf(cells, Math.min(4096, cells.length * 2));
                         this.dirtyCellsBySection[sectionIndex] = cells;
                     }
                 } else {
@@ -1169,7 +1230,23 @@ public final class LcaChunkResidencyCache {
                     this.dirtyCellsBySection[sectionIndex] = cells;
                 }
                 cells[count] = packedCell;
-                this.dirtyCountsBySection[sectionIndex] = count + 1;
+                final int newCount = count + 1;
+                this.dirtyCountsBySection[sectionIndex] = newCount;
+                if (idxTable != null) {
+                    idxTable[posKey] = (short) newCount;
+                } else if (newCount >= DIRTY_INDEX_PROMOTE_THRESHOLD) {
+                    if (this.dirtyIndexBySection == null) {
+                        this.dirtyIndexBySection = new short[this.dirtyCellsBySection.length][];
+                    }
+                    idxTable = new short[4096];
+                    for (int i = 0; i < newCount; i++) {
+                        final int p12 = unpackLocalPos12(cells[i]);
+                        if (p12 >= 0 && p12 < 4096) {
+                            idxTable[p12] = (short) (i + 1);
+                        }
+                    }
+                    this.dirtyIndexBySection[sectionIndex] = idxTable;
+                }
                 if (count == 0) {
                     this.dirtySectionCount++;
                 }
@@ -1229,6 +1306,7 @@ public final class LcaChunkResidencyCache {
                 final int sectionCount = Math.max(1, committedBaseFrame.sectionCount());
                 this.dirtyCellsBySection = new int[sectionCount][];
                 this.dirtyCountsBySection = new int[sectionCount];
+                this.dirtyIndexBySection = null;
                 this.publishedSlot.snapshot = new FrozenReadSnapshot(committedBaseFrame, 0, null, nextEpoch);
                 return true;
             }

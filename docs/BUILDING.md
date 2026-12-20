@@ -27,8 +27,8 @@ git diff folia-api/ folia-server/
 ```
 
 Patch constraints:
-- Never modify upstream Folia `0002-Region-Threading-Base.patch` or `0004-Region-Threading-Base.patch` (`IMMUTABLE-FOLIA-BASE-*`).
-- Keep [`Layer 1`](DEFINITIONS.md#layer-1-spi) patches (`Paper-Layer-1-*`, `folia-api`, `io.papermc.paper.*`, `ca.spottedleaf.moonrise.*`) free of `dev.leafcraft.goldleaf.*` imports and `goldleaf.yml` coupling (`REQ-GL-ARCH-002`, [`GL-PATCH-001`](DEFINITIONS.md#gl-patch-rules)).
+- GoldLeaf builds directly on `PaperMC/Paper` (`upstreams.paper` / `paperRef` in `gradle.properties`) and maintains its bundled Folia region-threading base patches (`0001-Region-Threading-Base.patch`) directly rather than double-patching overridden Folia rejections or branding (`goldleaf-ADR-001`, `REQ-GL-ARCH-001`). Rebase or cherry-pick relevant upstream `PaperMC/Folia` fixes into those base patches as needed.
+- Keep [`Layer 1`](DEFINITIONS.md#layer-1-spi) patches (`0001-Region-Threading-Base.patch`, `Paper-Layer-1-*`, `folia-api`, `io.papermc.paper.*`, `ca.spottedleaf.moonrise.*`) free of `dev.leafcraft.goldleaf.*` imports and `goldleaf.yml` coupling (`REQ-GL-ARCH-002`, [`GL-PATCH-001`](DEFINITIONS.md#gl-patch-rules)).
 - Keep `folia-server/build.gradle.kts.patch` in sync whenever adding or removing C11 translation units under `folia-server/native/`.
 
 ## Build & Package
@@ -96,7 +96,7 @@ Native rules: `Linker.Option.critical(true)` only on stateless leaf kernels `<= 
 1. `docs/adr/` <-> `docs/REQUIREMENTS.md` <-> `docs/TRACEABILITY.md` completeness (wrap exact class/test names in backticks).
 2. Implementing symbol and traced test existence.
 3. [`docs/INVARIANT_CONTRACTS.json`](INVARIANT_CONTRACTS.json) static predicates (locked defaults, bounds, ABI constants, structural prohibitions such as zero worldgen reflection, zero `new ArrayList<>(seenBy)` in `network/**`, and `<= 35 B` hot-path getters) coupled to governing ADR updates.
-4. Immutable Folia base patches (`0002`/`0004`) and protected SPI/ABI surfaces.
+4. Protected SPI/ABI surfaces (and any configured `immutable_files` locks in `INVARIANT_CONTRACTS.json`).
 5. Anti-test-weakening (no deleted/`@Disabled` traced tests or dropped assertions).
 6. Fresh content-hashed JUnit test receipts for affected `ACTIVE` requirements.
 7. Canonical [`docs/DEFINITIONS.md`](DEFINITIONS.md) symbol binding, Markdown link/anchor integrity, live code-registry non-drift (`DEF-001`..`DEF-005`), and normative deep-link coverage (`DEF-006`) via [`scripts/check_goldleaf_definitions.py`](../scripts/check_goldleaf_definitions.py).
@@ -110,7 +110,7 @@ Native rules: `Linker.Option.critical(true)` only on stateless leaf kernels `<= 
 
 Pull requests pass through a 3-stage automated funnel before reaching the human review queue (`label:ready-for-human-review`):
 
-1. **Stage 0 (`pr-intake`, `< 5 s`, before Minecraft build):** [`scripts/pr_intake_gate.py`](../scripts/pr_intake_gate.py) checks the `.github/PULL_REQUEST_TEMPLATE.md` manifest ([`INTAKE-001`](DEFINITIONS.md#intake-rules), including [`Rule D-012`](DEFINITIONS.md#rule-d-012) empirical runtime evidence and [`Gate 8`](DEFINITIONS.md#gate-8) receipts), requires a test delta for production/patch/native edits (`INTAKE-002`, [`Gate 1`](DEFINITIONS.md#gate-1)), rejects test weakening (`@Disabled`/`@Ignore`/net test deletion, `INTAKE-003`), blocks AI trailers, temporary process shorthand (numbered slice/phase labels or checklist filenames), debug/blocking calls, unjustified `removeEldestEntry` LRU caches ([`Rule D-011`](DEFINITIONS.md#rule-d-011)), and edits to immutable base patches `0002`/`0004` (`INTAKE-004`), requires issue/`REQ-GL`/`goldleaf-ADR`/`D-005` references on cross-layer/native/large diffs (`INTAKE-005`), and enforces `scripts/check_goldleaf_definitions.py` (`INTAKE-006`) whenever docs or code registries are modified.
+1. **Stage 0 (`pr-intake`, `< 5 s`, before Minecraft build):** [`scripts/pr_intake_gate.py`](../scripts/pr_intake_gate.py) checks the `.github/PULL_REQUEST_TEMPLATE.md` manifest ([`INTAKE-001`](DEFINITIONS.md#intake-rules), including [`Rule D-012`](DEFINITIONS.md#rule-d-012) empirical runtime evidence and [`Gate 8`](DEFINITIONS.md#gate-8) receipts), requires a test delta for production/patch/native edits (`INTAKE-002`, [`Gate 1`](DEFINITIONS.md#gate-1)), rejects test weakening (`@Disabled`/`@Ignore`/net test deletion, `INTAKE-003`), blocks AI trailers, temporary process shorthand (numbered slice/phase labels or checklist filenames), debug/blocking calls, and unjustified `removeEldestEntry` LRU caches ([`Rule D-011`](DEFINITIONS.md#rule-d-011), `INTAKE-004`), requires issue/`REQ-GL`/`goldleaf-ADR`/`D-005` references on cross-layer/native/large diffs (`INTAKE-005`), and enforces `scripts/check_goldleaf_definitions.py` (`INTAKE-006`) whenever docs or code registries are modified.
 2. **Stage 1 (Heavy CI in `.github/workflows/build.yml`):** Runs the full `build`, `canaryTest`, C11 `ASan+UBSan`, `libFuzzer` smoke, `clang-tidy`, `patchStaticAudit`, `verifyInvariantGate`, plus PR-scoped **`scripts/diff_coverage.py --min 0.80`** (`>= 80%` changed-line JaCoCo coverage across direct Java files and `.patch` hunks) and diff-scoped **`:folia-server:pitest -Pmutation`** on modified `dev.leafcraft.goldleaf.*` classes, rolling up into single required status check `ci-ok`.
 3. **Stage 2 (Fork-safe `workflow_run` router in `.github/workflows/pr-review-gate.yml`):** Consumes only JSON verdict artifacts (zero untrusted checkout) and applies `ready-for-human-review` only when `ci-ok` passes and no undisclosed honeypot marker fired:
    - Honest AI-assisted PRs passing all gates receive `ai-assisted` + `ready-for-human-review` (routed, not banned).

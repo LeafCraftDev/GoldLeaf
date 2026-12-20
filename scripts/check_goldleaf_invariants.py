@@ -246,12 +246,12 @@ def build_symbol_index(repo_root: Path) -> tuple[dict[str, list[Path]], dict[str
     """Indexes Java main classes and test classes by simple stem name."""
     main_idx: dict[str, list[Path]] = {}
     test_idx: dict[str, list[Path]] = {}
-    for sub in ("folia-api/src/main/java", "folia-server/src/main/java"):
+    for sub in ("folia-api/src/main/java", "folia-server/src/main/java", "storage-daemon/src/main/java"):
         base = repo_root / sub
         if base.is_dir():
             for jf in base.rglob("*.java"):
                 main_idx.setdefault(jf.stem, []).append(jf)
-    for sub in ("folia-api/src/test/java", "folia-server/src/test/java"):
+    for sub in ("folia-api/src/test/java", "folia-server/src/test/java", "storage-daemon/src/test/java"):
         base = repo_root / sub
         if base.is_dir():
             for jf in base.rglob("*.java"):

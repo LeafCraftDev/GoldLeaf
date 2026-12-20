@@ -60,16 +60,27 @@ final class DeviationBoundaryPreflightTest {
             "name: FaweSynth\n",
             Map.of("dev/test/FaweSynth.class", compile(tempDir, "dev.test.FaweSynth",
                 "package dev.test; public class FaweSynth { public Object x(Object c) throws Exception {"
-                    + " String s = \"PalettedContainer\"; return c.getClass().getDeclaredField(\"sections\").get(c); } }"))
+                    + " return Class.forName(\"net.minecraft.world.level.chunk.PalettedContainer\")"
+                    + ".getDeclaredField(\"data\").get(c); } }"))
         );
 
-        // 3. Raw .mca disk parser -> HAZARD / DEVIATION_LCA_DISK_FORMAT
+        // 3. Raw .mca write-mode disk mutator -> HAZARD / DEVIATION_LCA_DISK_FORMAT
         final Path mcaJar = writePluginJar(
             pluginsDir.resolve("mca-synth.jar"),
             "name: McaSynth\n",
             Map.of("dev/test/McaSynth.class", compile(tempDir, "dev.test.McaSynth",
                 "package dev.test; import java.io.RandomAccessFile; public class McaSynth { public void r() throws Exception {"
-                    + " try (RandomAccessFile f = new RandomAccessFile(\"region/r.0.0.mca\", \"r\")) { f.length(); } } }"))
+                    + " try (RandomAccessFile f = new RandomAccessFile(\"region/r.0.0.mca\", \"rw\")) { f.length(); } } }"))
+        );
+
+        // 3b. Read-only .mca reader (Chunky/BlueMap shape) -> WARN / COMPAT_ESCALATED_WARN / DEVIATION_LCA_READ_ONLY_MCA
+        final Path mcaReadOnlyJar = writePluginJar(
+            pluginsDir.resolve("mca-readonly-synth.jar"),
+            "name: McaReadOnlySynth\nfolia-supported: true\n",
+            Map.of("dev/test/McaReadOnlySynth.class", compile(tempDir, "dev.test.McaReadOnlySynth",
+                "package dev.test; import java.nio.channels.FileChannel; import java.nio.file.Path; import java.nio.file.StandardOpenOption;"
+                    + " public class McaReadOnlySynth { public long r(Path dir) throws Exception {"
+                    + " try (FileChannel ch = FileChannel.open(dir.resolve(\"region/r.0.0.mca\"), StandardOpenOption.READ)) { return ch.size(); } } }"))
         );
 
         // 4. Connection#pendingActions reflection -> HAZARD / DEVIATION_ZERO_ALLOC_CONNECTION
@@ -105,7 +116,8 @@ final class DeviationBoundaryPreflightTest {
             "name: AiSynth\n",
             Map.of("dev/test/AiSynth.class", compile(tempDir, "dev.test.AiSynth",
                 "package dev.test; public class AiSynth { public Object b(Object brain) throws Exception {"
-                    + " return brain.getClass().getDeclaredField(\"memories\").get(brain); } }"))
+                    + " return Class.forName(\"net.minecraft.world.entity.ai.Brain\")"
+                    + ".getDeclaredField(\"memories\").get(brain); } }"))
         );
 
         final Path jsonOut = tempDir.resolve("audit.json");
@@ -125,6 +137,7 @@ final class DeviationBoundaryPreflightTest {
         assertEquals(ArchiveVerdict.SAFE, verdicts.get(nativeJar));
         assertEquals(ArchiveVerdict.HAZARD, verdicts.get(faweJar));
         assertEquals(ArchiveVerdict.HAZARD, verdicts.get(mcaJar));
+        assertEquals(ArchiveVerdict.WARN, verdicts.get(mcaReadOnlyJar));
         assertEquals(ArchiveVerdict.HAZARD, verdicts.get(protoJar));
         assertEquals(ArchiveVerdict.HAZARD, verdicts.get(regionizerJar));
         assertEquals(ArchiveVerdict.HAZARD, verdicts.get(irisJar));
@@ -135,6 +148,18 @@ final class DeviationBoundaryPreflightTest {
         assertTrue(aiReport.autoDisableAiBitmaskGate());
         assertTrue(aiReport.deviationCodes().contains(DeviationCode.DEVIATION_ENTITY_AI_BITMASK));
         assertEquals(ArchiveVerdict.WARN, BytecodeFoliaPreflightProvider.toArchiveVerdict(aiReport.compatTier()));
+
+        final CompatStaticAnalysisReport mcaReport = BytecodeFoliaPreflightProvider.classifyArchive(mcaJar);
+        assertTrue(mcaReport.deviationCodes().contains(DeviationCode.DEVIATION_LCA_DISK_FORMAT));
+        assertTrue(mcaReport.diagnostics().stream().anyMatch(d ->
+            d.message().contains("PaperChunkDataReadSpi")
+                && d.message().contains("LeafMap")
+                && d.message().contains(".lca")
+        ), "DEVIATION_LCA_DISK_FORMAT diagnostic must guide operators to PaperChunkDataReadSpi / LeafMap / .lca adapters");
+
+        final CompatStaticAnalysisReport readOnlyReport = BytecodeFoliaPreflightProvider.classifyArchive(mcaReadOnlyJar);
+        assertEquals(CompatTier.COMPAT_ESCALATED_WARN, readOnlyReport.compatTier());
+        assertTrue(readOnlyReport.deviationCodes().contains(DeviationCode.DEVIATION_LCA_READ_ONLY_MCA));
 
         final String json = Files.readString(jsonOut, StandardCharsets.UTF_8);
         assertTrue(json.contains("\"compatTier\": \"NATIVE_FOLIA\""));
@@ -231,7 +256,8 @@ final class DeviationBoundaryPreflightTest {
                 "name: MutablePlugin\nversion: 1.1\nfolia-supported: true\n",
                 Map.of("dev/test/MutUnsafe.class", compile(tempDir, "dev.test.MutUnsafe",
                     "package dev.test; public class MutUnsafe { public Object x(Object c) throws Exception {"
-                        + " String s = \"PalettedContainer\"; return c.getClass().getDeclaredField(\"sections\").get(c); } }"))
+                        + " return Class.forName(\"net.minecraft.world.level.chunk.PalettedContainer\")"
+                        + ".getDeclaredField(\"data\").get(c); } }"))
             );
             Files.setLastModifiedTime(mutableJar, originalMtime);
             final CompatStaticAnalysisReport third = BytecodeFoliaPreflightProvider.classifyArchive(mutableJar);

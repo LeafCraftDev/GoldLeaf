@@ -2,7 +2,9 @@
 """Unit tests for GoldLeaf/scripts/goldleaf-wake.py (two-tier zero-idle Wake-on-Join & Hibernation)."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import socket
@@ -12,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from typing import Any
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -374,6 +377,419 @@ class GoldLeafWakeTests(unittest.TestCase):
             self.assertTrue(wake._is_rfc1918_ipv4(ip_ok), f"Expected RFC1918 true for {ip_ok}")
         for ip_no in ("172.15.255.255", "172.32.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "8.8.8.8", "::1", "not-an-ip"):
             self.assertFalse(wake._is_rfc1918_ipv4(ip_no), f"Expected RFC1918 false for {ip_no}")
+
+    def _start_mock_storage_daemon_ipc(
+        self,
+        sock_path: pathlib.Path,
+        *,
+        daemon_node_id: str = "shard-bamboo",
+        secret: str = "cluster-secret-42",
+        state_box: dict[str, Any] | None = None,
+    ) -> tuple[socket.socket, threading.Thread, threading.Event]:
+        state = state_box if state_box is not None else {
+            "storage_state": wake.STORAGE_STATE_ONLINE,
+            "wal_disk_bytes": 2_097_152,
+            "warm_region_count": 14,
+            "ec_fragment_count": 6,
+            "storage_port": 25586,
+            "status_code": wake.HISTORY_STATUS_OK,
+            "resp_secret": secret,
+        }
+        stop_ev = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(8)
+        srv.settimeout(0.2)
+        seq_counter = {"v": 100}
+
+        def _serve() -> None:
+            try:
+                while not stop_ev.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(2.0)
+                        try:
+                            req_len = struct.unpack(">I", wake.read_exact(conn, 4))[0]
+                            req_frame = wake.read_exact(conn, req_len)
+                            body = wake.unwrap_lshd_authenticated_envelope(
+                                req_frame, wake.FRAME_HISTORY_QUERY_RPC, secret
+                            )
+                            wire_ver, op = struct.unpack_from(">BB", body, 0)
+                            req_id = uuid.UUID(bytes=body[2:18])
+                            off = 18
+                            origin_id, off = wake._decode_java_utf(body, off)
+                            target_id, off = wake._decode_java_utf(body, off)
+                            if wire_ver != 1 or op != wake.HQ_OP_HEALTH or target_id != daemon_node_id:
+                                continue
+                            payload = (
+                                wake._encode_java_utf(daemon_node_id)
+                                + struct.pack(
+                                    ">Bqiii",
+                                    int(state["storage_state"]),
+                                    int(state["wal_disk_bytes"]),
+                                    int(state["warm_region_count"]),
+                                    int(state["ec_fragment_count"]),
+                                    int(state["storage_port"]),
+                                )
+                            )
+                            seq_counter["v"] += 1
+                            resp_body = b"".join(
+                                (
+                                    struct.pack(">BB", wake.HISTORY_RPC_WIRE_VERSION, wake.HQ_OP_HEALTH_RESP),
+                                    req_id.bytes,
+                                    wake._encode_java_utf(daemon_node_id),
+                                    wake._encode_java_utf(origin_id),
+                                    struct.pack(
+                                        ">qqHHBII",
+                                        seq_counter["v"],
+                                        int(time.time() * 1000),
+                                        0,
+                                        1,
+                                        int(state["status_code"]),
+                                        wake.crc32c(payload),
+                                        len(payload),
+                                    ),
+                                    payload,
+                                )
+                            )
+                            resp_frame = wake.wrap_lshd_authenticated_envelope(
+                                wake.FRAME_HISTORY_QUERY_RPC, resp_body, str(state["resp_secret"])
+                            )
+                            conn.sendall(struct.pack(">I", len(resp_frame)) + resp_frame)
+                        except Exception:
+                            pass
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=_serve, daemon=True)
+        th.start()
+        return srv, th, stop_ev
+
+    def test_crc32c_and_lshd_a11_envelope_roundtrip_and_fail_closed(self) -> None:
+        self.assertEqual(wake.crc32c(b""), 0)
+        self.assertEqual(wake.crc32c(b"123456789"), 0xE3069283)
+
+        frame = wake.wrap_lshd_authenticated_envelope(wake.FRAME_HISTORY_QUERY_RPC, b"hello-lshd", "secret-1")
+        self.assertEqual(
+            wake.unwrap_lshd_authenticated_envelope(frame, wake.FRAME_HISTORY_QUERY_RPC, "secret-1"),
+            b"hello-lshd",
+        )
+        with self.assertRaises(ValueError):
+            wake.unwrap_lshd_authenticated_envelope(frame, wake.FRAME_HISTORY_QUERY_RPC, "wrong-secret")
+        with self.assertRaises(ValueError):
+            wake.unwrap_lshd_authenticated_envelope(frame, wake.FRAME_SHARD_HEARTBEAT_LOAD, "secret-1")
+        tampered = bytearray(frame)
+        tampered[-1] ^= 0x01
+        with self.assertRaises(ValueError):
+            wake.unwrap_lshd_authenticated_envelope(bytes(tampered), wake.FRAME_HISTORY_QUERY_RPC, "secret-1")
+        with self.assertRaises(ValueError):
+            wake.unwrap_lshd_authenticated_envelope(frame[:20], wake.FRAME_HISTORY_QUERY_RPC, "secret-1")
+
+    def test_storage_daemon_loopback_probe_online_degraded_offline_and_fail_closed(self) -> None:
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("AF_UNIX not supported on this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = pathlib.Path(tmp) / ".goldleaf-storage.sock"
+            with self.assertRaises(ValueError):
+                wake.StorageDaemonLoopbackProber(
+                    socket_path=sock_path, target_node_id="shard-bamboo", cluster_secret=""
+                )
+
+            # Missing socket -> fail-closed STORAGE_OFFLINE
+            prober = wake.StorageDaemonLoopbackProber(
+                socket_path=sock_path,
+                target_node_id="shard-bamboo",
+                cluster_secret="cluster-secret-42",
+                timeout_s=1.0,
+            )
+            missing = prober.probe()
+            self.assertFalse(missing.reachable)
+            self.assertFalse(missing.is_online)
+            self.assertEqual(missing.storage_state, wake.STORAGE_STATE_OFFLINE)
+            self.assertIsNotNone(missing.error)
+            self.assertEqual(
+                wake.compute_standby_node_flags(storage_daemon_state=missing.storage_state)
+                & wake.NODE_FLAG_STORAGE_DAEMON_ONLINE,
+                0,
+            )
+
+            state_box: dict[str, Any] = {
+                "storage_state": wake.STORAGE_STATE_ONLINE,
+                "wal_disk_bytes": 4_194_304,
+                "warm_region_count": 22,
+                "ec_fragment_count": 9,
+                "storage_port": 25586,
+                "status_code": wake.HISTORY_STATUS_OK,
+                "resp_secret": "cluster-secret-42",
+            }
+            srv, th, stop_ev = self._start_mock_storage_daemon_ipc(
+                sock_path, daemon_node_id="shard-bamboo", secret="cluster-secret-42", state_box=state_box
+            )
+            try:
+                online = prober.probe_strict()
+                self.assertTrue(online.reachable)
+                self.assertTrue(online.is_online)
+                self.assertEqual(online.node_id, "shard-bamboo")
+                self.assertEqual(online.storage_state, wake.STORAGE_STATE_ONLINE)
+                self.assertEqual(online.wal_disk_bytes, 4_194_304)
+                self.assertEqual(online.warm_region_count, 22)
+                self.assertEqual(online.ec_fragment_count, 9)
+                self.assertEqual(online.storage_port, 25586)
+                flags_online = wake.compute_standby_node_flags(
+                    storage_daemon_state=online.storage_state, peer_only_storage=True
+                )
+                self.assertEqual(
+                    flags_online,
+                    wake.NODE_FLAG_HIBERNATED
+                    | wake.NODE_FLAG_PEER_ONLY_STORAGE
+                    | wake.NODE_FLAG_STORAGE_DAEMON_ONLINE,
+                )
+
+                # Degraded daemon must NOT advertise NODE_FLAG_STORAGE_DAEMON_ONLINE
+                state_box["storage_state"] = wake.STORAGE_STATE_DEGRADED
+                degraded = prober.probe()
+                self.assertTrue(degraded.reachable)
+                self.assertFalse(degraded.is_online)
+                self.assertEqual(degraded.storage_state, wake.STORAGE_STATE_DEGRADED)
+                flags_deg = wake.compute_standby_node_flags(storage_daemon_state=degraded.storage_state)
+                self.assertEqual(flags_deg, wake.NODE_FLAG_HIBERNATED)
+
+                # Bad response HMAC fails closed to STORAGE_OFFLINE
+                state_box["storage_state"] = wake.STORAGE_STATE_ONLINE
+                state_box["resp_secret"] = "tampered-secret"
+                with self.assertRaises(ValueError):
+                    prober.probe_strict()
+                tampered_snap = prober.probe()
+                self.assertFalse(tampered_snap.reachable)
+                self.assertEqual(tampered_snap.storage_state, wake.STORAGE_STATE_OFFLINE)
+            finally:
+                stop_ev.set()
+                srv.close()
+                th.join(timeout=2.0)
+
+    def test_standby_beacon_0x1d_tlv_and_legacy_roundtrip_and_fail_closed(self) -> None:
+        flags = wake.compute_standby_node_flags(
+            storage_daemon_state=wake.STORAGE_STATE_ONLINE, peer_only_storage=True
+        )
+        frame_tlv = wake.encode_shard_heartbeat_load(
+            node_id="shard-bamboo",
+            locale_group="US-East",
+            mc_host="192.168.4.2",
+            mc_port=25565,
+            lshd_host="192.168.4.2",
+            lshd_port=25585,
+            membership_epoch=3,
+            frame_seq=99,
+            node_flags=flags,
+            timestamp_ms=1_750_000_000_000,
+            cluster_secret="s3cr3t",
+            nvme_free_mb=120_000,
+            server_group="default",
+            include_telemetry_tlv=True,
+            storage_daemon_state=wake.STORAGE_STATE_ONLINE,
+        )
+        dec_tlv = wake.decode_shard_heartbeat_load(frame_tlv, "s3cr3t")
+        self.assertEqual(dec_tlv["node_id"], "shard-bamboo")
+        self.assertEqual(dec_tlv["locale_group"], "us-east")
+        self.assertEqual(dec_tlv["server_group"], "default")
+        self.assertEqual(dec_tlv["node_flags"], flags)
+        self.assertTrue(dec_tlv["has_tlv"])
+        self.assertEqual(dec_tlv["storage_daemon_state"], wake.STORAGE_STATE_ONLINE)
+
+        frame_legacy = wake.encode_shard_heartbeat_load(
+            node_id="shard-bamboo",
+            locale_group="us-east",
+            mc_host="192.168.4.2",
+            mc_port=25565,
+            lshd_host="192.168.4.2",
+            lshd_port=25585,
+            membership_epoch=3,
+            frame_seq=100,
+            node_flags=flags,
+            timestamp_ms=1_750_000_000_000,
+            cluster_secret="s3cr3t",
+            nvme_free_mb=120_000,
+            server_group="default",
+            include_telemetry_tlv=False,
+        )
+        dec_legacy = wake.decode_shard_heartbeat_load(frame_legacy, "s3cr3t")
+        self.assertFalse(dec_legacy["has_tlv"])
+        self.assertEqual(dec_legacy["storage_daemon_state"], wake.STORAGE_STATE_NONE)
+        self.assertEqual(dec_legacy["node_flags"], flags)
+
+        # Forward v2 TLV with 4 extra trailing bytes inside extLen must decode cleanly
+        body_v1 = wake.unwrap_lshd_authenticated_envelope(frame_tlv, wake.FRAME_SHARD_HEARTBEAT_LOAD, "s3cr3t")
+        tlv_pos = len(body_v1) - (4 + wake.HEARTBEAT_TLV_V1_PAYLOAD_LEN)
+        v2_body = (
+            body_v1[:tlv_pos]
+            + struct.pack(">BBH", wake.HEARTBEAT_TLV_MAGIC, 2, wake.HEARTBEAT_TLV_V1_PAYLOAD_LEN + 4)
+            + body_v1[tlv_pos + 4 :]
+            + b"\xDE\xAD\xBE\xEF"
+        )
+        v2_frame = wake.wrap_lshd_authenticated_envelope(wake.FRAME_SHARD_HEARTBEAT_LOAD, v2_body, "s3cr3t")
+        dec_v2 = wake.decode_shard_heartbeat_load(v2_frame, "s3cr3t")
+        self.assertTrue(dec_v2["has_tlv"])
+        self.assertEqual(dec_v2["storage_daemon_state"], wake.STORAGE_STATE_ONLINE)
+
+        # Trailing garbage outside TLV must fail closed (S-004)
+        bad_body = body_v1 + b"\x00"
+        bad_frame = wake.wrap_lshd_authenticated_envelope(wake.FRAME_SHARD_HEARTBEAT_LOAD, bad_body, "s3cr3t")
+        with self.assertRaises(ValueError):
+            wake.decode_shard_heartbeat_load(bad_frame, "s3cr3t")
+
+    def test_standby_beacon_emitter_ephemeral_udp_monotonic_seq_and_live_flag_toggle(self) -> None:
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("AF_UNIX not supported on this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = pathlib.Path(tmp)
+            sock_path = wd / ".goldleaf-storage.sock"
+            state_box: dict[str, Any] = {
+                "storage_state": wake.STORAGE_STATE_ONLINE,
+                "wal_disk_bytes": 1_048_576,
+                "warm_region_count": 7,
+                "ec_fragment_count": 3,
+                "storage_port": 25586,
+                "status_code": wake.HISTORY_STATUS_OK,
+                "resp_secret": "beacon-secret",
+            }
+            srv, th, stop_ev = self._start_mock_storage_daemon_ipc(
+                sock_path, daemon_node_id="shard-1", secret="beacon-secret", state_box=state_box
+            )
+            udp_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_rx.bind(("127.0.0.1", 0))
+            udp_rx.settimeout(2.0)
+            rx_port = udp_rx.getsockname()[1]
+
+            hibernated = {"flag": False}
+            prober = wake.StorageDaemonLoopbackProber(
+                socket_path=sock_path,
+                target_node_id="shard-1",
+                cluster_secret="beacon-secret",
+                timeout_s=1.0,
+            )
+            emitter = wake.StandbyBeaconEmitter(
+                workdir=wd,
+                node_id="shard-1",
+                locale_group="us-east",
+                server_group="survival",
+                mc_host="127.0.0.1",
+                mc_port=25565,
+                lshd_host="127.0.0.1",
+                lshd_port=25585,
+                cluster_secret="beacon-secret",
+                quicksilver_seeds=[("127.0.0.1", rx_port)],
+                is_hibernated_fn=lambda: hibernated["flag"],
+                prober=prober,
+                interval_ms=250,
+                peer_only_storage=True,
+                include_telemetry_tlv=True,
+            )
+            try:
+                base_ms = int(time.time() * 1000)
+                # Emit #1: daemon ONLINE
+                res1 = emitter.emit_once(now_ms=base_ms)
+                self.assertEqual(res1.sent_targets, 1)
+                self.assertNotEqual(emitter.ephemeral_local_port, 25585)
+                pkt1, src1 = udp_rx.recvfrom(4096)
+                self.assertEqual(src1[1], emitter.ephemeral_local_port)
+                dec1 = wake.decode_shard_heartbeat_load(pkt1, "beacon-secret")
+                self.assertTrue(bool(dec1["node_flags"] & wake.NODE_FLAG_HIBERNATED))
+                self.assertTrue(bool(dec1["node_flags"] & wake.NODE_FLAG_PEER_ONLY_STORAGE))
+                self.assertTrue(bool(dec1["node_flags"] & wake.NODE_FLAG_STORAGE_DAEMON_ONLINE))
+                self.assertEqual(dec1["storage_daemon_state"], wake.STORAGE_STATE_ONLINE)
+
+                # Emit #2: daemon DEGRADED + simulated 5s clock rewind still advances monotonic frame_seq
+                state_box["storage_state"] = wake.STORAGE_STATE_DEGRADED
+                res2 = emitter.emit_once(now_ms=base_ms - 5_000)
+                self.assertGreater(res2.frame_seq, res1.frame_seq)
+                pkt2, _ = udp_rx.recvfrom(4096)
+                dec2 = wake.decode_shard_heartbeat_load(pkt2, "beacon-secret")
+                self.assertFalse(bool(dec2["node_flags"] & wake.NODE_FLAG_STORAGE_DAEMON_ONLINE))
+                self.assertEqual(dec2["storage_daemon_state"], wake.STORAGE_STATE_DEGRADED)
+
+                # Emit #3: daemon stopped -> fail-closed OFFLINE
+                stop_ev.set()
+                srv.close()
+                th.join(timeout=2.0)
+                res3 = emitter.emit_once(now_ms=base_ms - 10_000)
+                self.assertGreater(res3.frame_seq, res2.frame_seq)
+                pkt3, _ = udp_rx.recvfrom(4096)
+                dec3 = wake.decode_shard_heartbeat_load(pkt3, "beacon-secret")
+                self.assertFalse(bool(dec3["node_flags"] & wake.NODE_FLAG_STORAGE_DAEMON_ONLINE))
+                self.assertEqual(dec3["storage_daemon_state"], wake.STORAGE_STATE_OFFLINE)
+
+                # Persisted .goldleaf-elastic-seq survives a fresh ElasticSeqStore instance
+                fresh_store = wake.ElasticSeqStore(wd)
+                self.assertGreater(fresh_store.next_seq(now_ms=1), res3.frame_seq)
+            finally:
+                emitter.stop()
+                udp_rx.close()
+                stop_ev.set()
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                th.join(timeout=2.0)
+
+    def test_probe_storage_daemon_cli_action_exit_codes_and_json(self) -> None:
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("AF_UNIX not supported on this platform")
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = pathlib.Path(tmp) / ".goldleaf-storage.sock"
+            srv, th, stop_ev = self._start_mock_storage_daemon_ipc(
+                sock_path, daemon_node_id="shard-cli", secret="cli-secret"
+            )
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = wake.main(
+                        [
+                            "--probe-storage-daemon",
+                            "--storage-daemon-socket",
+                            str(sock_path),
+                            "--storage-daemon-node-id",
+                            "shard-cli",
+                            "--cluster-secret",
+                            "cli-secret",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                data = json.loads(buf.getvalue())
+                self.assertTrue(data["online"])
+                self.assertTrue(data["node_flag_storage_daemon_online"])
+                self.assertEqual(data["storage_state"], wake.STORAGE_STATE_ONLINE)
+
+                # Wrong secret -> exit 2 fail-closed
+                buf_bad = io.StringIO()
+                with contextlib.redirect_stdout(buf_bad):
+                    rc_bad = wake.main(
+                        [
+                            "--probe-storage-daemon",
+                            "--storage-daemon-socket",
+                            str(sock_path),
+                            "--storage-daemon-node-id",
+                            "shard-cli",
+                            "--cluster-secret",
+                            "wrong-secret",
+                        ]
+                    )
+                self.assertEqual(rc_bad, 2)
+                bad_data = json.loads(buf_bad.getvalue())
+                self.assertFalse(bad_data["online"])
+                self.assertFalse(bad_data["node_flag_storage_daemon_online"])
+                self.assertEqual(bad_data["storage_state"], wake.STORAGE_STATE_OFFLINE)
+            finally:
+                stop_ev.set()
+                srv.close()
+                th.join(timeout=2.0)
 
 
 if __name__ == "__main__":

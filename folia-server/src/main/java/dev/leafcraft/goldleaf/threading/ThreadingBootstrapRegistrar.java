@@ -38,6 +38,66 @@ public final class ThreadingBootstrapRegistrar {
         registerTickPhaseListeners();
         NaturalSpawnerSpi.register(dev.leafcraft.goldleaf.spawner.GoldLeafParallelSpawner.global());
         TickThreadQuiescentSpi.register(QsbrReclaimer.tickThreadProvider());
+        io.papermc.paper.threadedregions.spi.RegionGracefulDegradationSpi.register(
+            new io.papermc.paper.threadedregions.spi.RegionGracefulDegradationSpi.Provider() {
+                private dev.leafcraft.goldleaf.scheduler.@Nullable RegionGracefulDegradationController current() {
+                    final var region = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+                    if (region == null) {
+                        return null;
+                    }
+                    final var pacer = region.getData().getRegionChunkPacer();
+                    return pacer != null ? pacer.degradationController() : null;
+                }
+
+                @Override
+                public int currentTier() {
+                    final var c = current();
+                    return c != null ? c.currentTier() : 0;
+                }
+
+                @Override
+                public int chunkLoaderStride() {
+                    final var c = current();
+                    return c != null ? c.chunkLoaderStride() : 1;
+                }
+
+                @Override
+                public int playerPushStride() {
+                    final var c = current();
+                    return c != null ? c.playerPushStride() : 1;
+                }
+
+                @Override
+                public int playerBlockEffectsStride() {
+                    final var c = current();
+                    return c != null ? c.playerBlockEffectsStride() : 1;
+                }
+
+                @Override
+                public int playerHousekeepingStride() {
+                    final var c = current();
+                    return c != null ? c.playerHousekeepingStride() : 1;
+                }
+
+                @Override
+                public int idleMobTargetStride() {
+                    final var c = current();
+                    return c != null ? c.idleMobTargetStride() : 1;
+                }
+
+                @Override
+                public int playerCrowdVisibilityCap() {
+                    final var c = current();
+                    return c != null ? c.playerCrowdVisibilityCap() : Integer.MAX_VALUE;
+                }
+
+                @Override
+                public int playerCrowdVisibilityKeepCap() {
+                    final var c = current();
+                    return c != null ? c.playerCrowdVisibilityKeepCap() : Integer.MAX_VALUE;
+                }
+            }
+        );
         if (config != null && config.threading != null) {
             TickThreadScratchPool.setEnabled(config.threading.scratchPoolEnabled);
             TickThreadScratchPool.setShrinkIntervalTicks(config.threading.scratchPoolShrinkIntervalTicks);

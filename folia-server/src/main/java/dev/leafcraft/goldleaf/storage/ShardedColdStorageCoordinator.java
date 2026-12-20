@@ -95,12 +95,15 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
     private double availableUploadTokensBytes;
     private long lastUploadBucketRefillNanos;
     private volatile @Nullable PeerRegionHydrator peerRegionHydrator;
+    private volatile @Nullable StorageDaemonHistoryIpcClient storageDaemonClient;
     private final ConcurrentHashMap<RegionBlobKey, TrackedLocalRegion> tracked = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final @Nullable ScheduledExecutorService scheduler;
 
     private final LongAdder coldHydrations = new LongAdder();
     private final LongAdder peerHydrations = new LongAdder();
+    private final LongAdder daemonPromotions = new LongAdder();
+    private final LongAdder daemonDemotions = new LongAdder();
     private final LongAdder coldUploads = new LongAdder();
     private final LongAdder coldUploadsThrottled = new LongAdder();
     private final LongAdder localEvictions = new LongAdder();
@@ -231,6 +234,22 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
     ) throws IOException {
         if (this.closed.get() || localPath == null || Files.isRegularFile(localPath)) {
             return false;
+        }
+        final StorageDaemonHistoryIpcClient daemon = this.storageDaemonClient;
+        if (daemon != null) {
+            final StorageDaemonHistoryIpcClient.RegionHandoffResult promoted = daemon.promoteRegion(
+                java.util.UUID.randomUUID(), worldId, storageCategory, regionX, regionZ, localPath
+            );
+            if (promoted.success() && Files.isRegularFile(localPath)) {
+                this.daemonPromotions.increment();
+                final long mtime = Files.getLastModifiedTime(localPath).toMillis();
+                final long size = Files.size(localPath);
+                final RegionBlobKey key = new RegionBlobKey(worldId, storageCategory, regionX, regionZ);
+                this.tracked.put(key, new TrackedLocalRegion(
+                    key, localPath, provider, System.currentTimeMillis(), false, mtime, size
+                ));
+                return true;
+            }
         }
         final PeerRegionHydrator peerHydrator = this.peerDeltaSyncEnabled ? this.peerRegionHydrator : null;
         if (peerHydrator != null && peerHydrator.tryHydrateFromPeer(worldId, storageCategory, regionX, regionZ, localPath)) {
@@ -564,6 +583,49 @@ public final class ShardedColdStorageCoordinator implements AutoCloseable {
         } catch (final java.util.concurrent.RejectedExecutionException ignored) {
             // Shutdown in progress; close() performs a final synchronous flush off-tick.
         }
+    }
+
+    /**
+     * Attaches the local {@code :GoldLeaf:storage-daemon} loopback IPC client for lock-fenced
+     * wake promotion and hibernate demotion ({@code goldleaf-ADR-043} {@code STORAGE-03}).
+     */
+    public void setStorageDaemonClient(final @Nullable StorageDaemonHistoryIpcClient daemonClient) {
+        this.storageDaemonClient = daemonClient;
+    }
+
+    /**
+     * Hands off a quiescent local {@code .lca} region file to the local {@code :GoldLeaf:storage-daemon}
+     * under {@code .goldleaf-storage.lock} during quiesce/hibernate ({@code goldleaf-ADR-043} §4.1,
+     * {@code STORAGE-03}, {@code S-005}).
+     */
+    public boolean demoteRegionToDaemon(
+        final String worldId,
+        final String storageCategory,
+        final int regionX,
+        final int regionZ,
+        final Path quiescentLocalPath
+    ) throws IOException {
+        final StorageDaemonHistoryIpcClient daemon = this.storageDaemonClient;
+        if (this.closed.get() || daemon == null || quiescentLocalPath == null || !Files.isRegularFile(quiescentLocalPath)) {
+            return false;
+        }
+        final StorageDaemonHistoryIpcClient.RegionHandoffResult result = daemon.demoteRegion(
+            java.util.UUID.randomUUID(), worldId, storageCategory, regionX, regionZ, quiescentLocalPath
+        );
+        if (result.success()) {
+            this.daemonDemotions.increment();
+            final RegionBlobKey key = new RegionBlobKey(worldId, storageCategory, regionX, regionZ);
+            this.tracked.remove(key);
+        }
+        return result.success();
+    }
+
+    public long daemonPromotions() {
+        return this.daemonPromotions.sum();
+    }
+
+    public long daemonDemotions() {
+        return this.daemonDemotions.sum();
     }
 
     public long coldHydrations() {

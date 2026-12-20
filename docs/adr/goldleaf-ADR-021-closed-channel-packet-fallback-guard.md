@@ -1,4 +1,4 @@
-# goldleaf-ADR-021 — Closed-Channel Guard in PacketSendListener Fallback Delivery
+# goldleaf-ADR-021: Closed-Channel Guard in PacketSendListener Fallback Delivery
 
 **Status:** Accepted
 **Date:** 2026-11-25

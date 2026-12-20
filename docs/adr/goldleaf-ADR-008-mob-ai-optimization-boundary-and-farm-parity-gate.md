@@ -1,4 +1,4 @@
-# goldleaf-ADR-008 — Deferred Mob AI Optimization Boundary and `P1..P4` Technical-Farm Parity Gate
+# goldleaf-ADR-008: Deferred Mob AI Optimization Boundary and `P1..P4` Technical-Farm Parity Gate
 
 **Status:** Proposed (Deferred Post-`v0.1`)
 **Date:** 2026-11-21
@@ -18,16 +18,16 @@ Popular Paper/Folia downstream forks (Purpur, LeafMC, Pufferfish DAB) routinely 
 ### 2. Recording the Boundary Before `v0.1`
 
 Recording this ADR now establishes two guardrails before GoldLeaf `v0.1` ships:
-1. **`v0.1` Scope Protection:** GoldLeaf `v0.1` shall ship **zero** modifications to vanilla `Brain<E>`, `GoalSelector`, `Sensor`, or `WalkNodeEvaluator` execution. The initial release remains strictly focused on provably vanilla-identical threading, `.lca` storage, worldgen batching, and telemetry/preflight SPIs.
+1. **`v0.1` Scope Protection:** GoldLeaf `v0.1` shall ship **zero** modifications to vanilla `Brain<E>`, `GoalSelector`, `Sensor`, or `WalkNodeEvaluator` execution. The initial release remains focused on provably vanilla-identical threading, `.lca` storage, worldgen batching, and telemetry/preflight SPIs.
 2. **Preventing Ad-Hoc AI Hacks:** Any future Mob AI work in GoldLeaf (`v0.2+`) shall target the exact three-regime architecture and four-tier proof contract already specified in `ADR-131`, rather than introducing heuristic YAML toggles.
 
 ## Decision
 
 GoldLeaf **defers all Mob AI optimizations past `v0.1`** and establishes a strict **Layer 1 SPI Seam + Layer 2 `ADR-131` Engine** boundary gated behind mandatory `P1..P4` technical-farm parity proofs.
 
-### 1. Layer 1 — Future Thin Folia Core Seam (Post-`v0.1`, Zero Edits in `v0.1`)
+### 1. Layer 1: Future Thin Folia Core Seam (Post-`v0.1`, Zero Edits in `v0.1`)
 
-When Mob AI work opens in a post-`v0.1` milestone, Layer 1 patches in `folia-server` shall remain zero-external-dependency, layered after Folia's patch stack (never touching `0004-Region-Threading-Base.patch`), and strictly owning-region-thread-only (`F-001`..`F-003`, `S-005`):
+When Mob AI work opens in a post-`v0.1` milestone, Layer 1 patches in `folia-server` shall remain zero-external-dependency, layered after Folia's patch stack (never touching `0004-Region-Threading-Base.patch`), and owning-region-thread-only (`F-001`..`F-003`, `S-005`):
 
 1. **`LevelChunkSection#sectionEpoch` Invalidation Counter:**
    - Exposes a primitive monotonic `int sectionEpoch` on `LevelChunkSection` incremented inline on block-state mutation (shared cleanly with `goldleaf-ADR-005` dirty-section tracking and `leafanvil-ADR-002`).
@@ -40,24 +40,24 @@ When Mob AI work opens in a post-`v0.1` milestone, Layer 1 patches in `folia-ser
    - Exposes a `0`-tick fail-open stimulus invalidation hook (section-epoch change, entity bounding-box entry, damage/velocity impulse, player trade/leash/ride interaction, or chunk unload) for taint-gated Regime 2 confined-mob folding (`ConfinedMobEpochFolder`).
    - All hooks fail closed (`S-004`): any guard classification fault or shadow-mode mismatch logs a `WARNING` and falls back immediately to unaccelerated vanilla execution (`REQ-MOBAI-004`).
 
-### 2. Layer 2 — External `ADR-131` Mob AI Engine (Opt-In Until `P1..P4` Pass)
+### 2. Layer 2: External `ADR-131` Mob AI Engine (Opt-In Until `P1..P4` Pass)
 
 Layer 2 implements the three regimes defined in `ADR-131` outside GoldLeaf's core patch stack:
-- **Regime 1 (Lossless Bitmask & `byte[16]` Pre-Filter):** `BrainBitmaskGate` + `ChunkEpochPathTypeCache` — `100%` lossless active-set order and `RandomSource` parity (`REQ-MOBAI-001`).
-- **Regime 2 (Taint-Gated Confined Folding):** `ConfinedMobEpochFolder` — folds stationary `1x1` confined mobs only after a quiet window with zero movement degree, zero `sectionEpoch` mutation, zero threat/redstone/player taint, and `:bytecode-api` (`BytecodeCausalGraphScanner`) confirmation of zero custom `Goal`/NMS hooks, with `0`-tick fail-open wakeup (`REQ-MOBAI-002`).
-- **Regime 3 (Opt-In `Int8[16x16]` Policy Genomes):** `Int8PolicyGenomeEngine` — strictly isolated to explicitly tagged custom NPCs / minigame crowds and structurally prohibited from natural survival or technical-farm species (`REQ-MOBAI-003`).
+- **Regime 1 (Lossless Bitmask & `byte[16]` Pre-Filter):** `BrainBitmaskGate` + `ChunkEpochPathTypeCache`: `100%` lossless active-set order and `RandomSource` parity (`REQ-MOBAI-001`).
+- **Regime 2 (Taint-Gated Confined Folding):** `ConfinedMobEpochFolder`: folds stationary `1x1` confined mobs only after a quiet window with zero movement degree, zero `sectionEpoch` mutation, zero threat/redstone/player taint, and `:bytecode-api` (`BytecodeCausalGraphScanner`) confirmation of zero custom `Goal`/NMS hooks, with `0`-tick fail-open wakeup (`REQ-MOBAI-002`).
+- **Regime 3 (Opt-In `Int8[16x16]` Policy Genomes):** `Int8PolicyGenomeEngine`: isolated to tagged custom NPCs / minigame crowds and structurally prohibited from natural survival or technical-farm species (`REQ-MOBAI-003`).
 
 ### 3. Mandatory `P1..P4` Proof Gates (Non-Negotiable Release Prerequisite)
 
 Per `ADR-131` (`REQ-MOBAI-005`) and `docs/dev/VERIFICATION_GATES.md` (Gates 1, 2, 5, 8, and 10), **no Mob AI optimization shall be merged as enabled-by-default in GoldLeaf** until all four automated proof tiers pass in CI:
 
-1. **Proof Tier `P1` — Lockstep Shadow-Tick & `RandomSource` Equivalence (`ShadowBrainEquivalenceTest`):**
+1. **Proof Tier `P1`: Lockstep Shadow-Tick & `RandomSource` Equivalence (`ShadowBrainEquivalenceTest`):**
    - Cloned deterministic worlds (`>= 10,000` ticks, `>= 3` seeds, all vanilla `Brain`-driven species) verifying `falseNegativeCount == 0`, identical ordered active `BehaviorControl`/`Goal` sets, identical `RandomSource` draw count/state, identical `BlockPos`/`Vec3`, and bit-exact `FNV-1a-64` memory-state digests.
-2. **Proof Tier `P2` — Golden Technical-Farm Contraption Suite (`TechnicalFarmParitySuite`):**
+2. **Proof Tier `P2`: Golden Technical-Farm Contraption Suite (`TechnicalFarmParitySuite`):**
    - Headless `>= 24,000`-tick simulations verifying zero yield or timing drift across `IronFarmPanicFixture`, `TradingHallFoldWakeupFixture`, `PathfindingTrapdoorGrinderFixture`, and `RaidAndMobSwitchBoundaryFixture`.
-3. **Proof Tier `P3` — `:bytecode-api` Purity & Mutation-Kill Gate (`Gate 2` & `Gate 5`):**
+3. **Proof Tier `P3`: `:bytecode-api` Purity & Mutation-Kill Gate (`Gate 2` & `Gate 5`):**
    - Deliberate 1-bit `requiredPresentMask`/`requiredAbsentMask` corruption and suppressed `sectionEpoch` increments shall deterministically fail `P1`/`P2`, and impure third-party `Goal#canUse()` subclasses shall be detected by `BytecodeCausalGraphScanner` and forced onto vanilla execution.
-4. **Proof Tier `P4` — Differential MSPT & Eden Allocation Evidence (`Gate 10`):**
+4. **Proof Tier `P4`: Differential MSPT & Eden Allocation Evidence (`Gate 10`):**
    - Same-machine, same-seed differential benchmark ($N \ge 1,000$ ticks after warmup) reporting `p50`/`p95`/`p99` tick time, `Brain` + `GoalSelector` + `PathNavigation` CPU share delta, Young-Gen allocation delta (`bytes/tick`), and `TechnicalFarmParitySuite` yield delta (`0` on deterministic seeds).
 
 ### 4. `goldleaf.yml` Surface (`v0.1` vs. Post-`v0.1`)
@@ -69,7 +69,7 @@ Per `ADR-131` (`REQ-MOBAI-005`) and `docs/dev/VERIFICATION_GATES.md` (Gates 1, 2
 
 | Alternative | Why Rejected |
 |-------------|--------------|
-| **Adopt Purpur / Pufferfish-style DAB (Dynamic Activation of Brain) or distance-based entity throttling** | Alters villager restock windows, breaks iron/raid farm timing when players stand at AFK spots, and violates GoldLeaf's vanilla-fidelity invariant (`goldleaf-ADR-001`). *Scoped Amendment (`goldleaf-ADR-035` §2.6):* an opt-in (`false` by default), per-region EWMA-MSPT-gated Tier 3 hard-overflow valve (`EntityOverflowGovernor`, fed by GPU `K3a` distances) with a mandatory technical-farm exemption mask (villagers with POIs/panic/sleep, bartering piglins, fleeing hoglins, vehicles/passengers, raiders, bosses, named/leashed/tamed/combat mobs) is permitted strictly as a last-resort TPS protector, never as an always-on heuristic. |
+| **Adopt Purpur / Pufferfish-style DAB (Dynamic Activation of Brain) or distance-based entity throttling** | Alters villager restock windows, breaks iron/raid farm timing when players stand at AFK spots, and violates GoldLeaf's vanilla-fidelity invariant (`goldleaf-ADR-001`). *Scoped Amendment (`goldleaf-ADR-035` §2.6):* an opt-in (`false` by default), per-region EWMA-MSPT-gated Tier 3 hard-overflow valve (`EntityOverflowGovernor`, fed by GPU `K3a` distances) with a mandatory technical-farm exemption mask (villagers with POIs/panic/sleep, bartering piglins, fleeing hoglins, vehicles/passengers, raiders, bosses, named/leashed/tamed/combat mobs) is permitted only as a last-resort TPS protector, never as an always-on heuristic. |
 | **Ship Regime 1 / Regime 2 Mob AI patches inside GoldLeaf `v0.1`** | Building and validating `ShadowBrainEquivalenceTest` and `TechnicalFarmParitySuite` (`P1..P4`) would delay `v0.1`'s storage, threading, and telemetry wins or tempt shipping unverified AI patches. |
 | **Run `Brain#tick` or `GoalSelector` off-thread asynchronously across live chunks** | Violates Folia region ownership (`F-001`..`F-003`) and races unsynchronized NMS `Level`, `EntityLookup`, and Bukkit plugin listeners (`S-001`, `S-005`). |
 | **Leave Mob AI undocumented until post-`v0.1`** | Leaves an architectural vacuum where ad-hoc entity-activation patches could creep into the fork without clear Layer 1/Layer 2 boundaries or proof gates. |

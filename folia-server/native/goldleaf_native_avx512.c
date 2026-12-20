@@ -353,19 +353,17 @@ int32_t gl_lca_encode_flat_bitpack_avx512(
     if (storage_raw == NULL || yzx_to_octant6 == NULL || out_buf == NULL || out_octree_mask64 == NULL) {
         return GL_ERR_NULL;
     }
-    if (storage_bits < 4 || storage_bits > 15 || flat_bits < 1 || flat_bits > 12 || pal_len < 1) {
+    if (storage_bits < 4 || storage_bits > 8 || flat_bits < 1 || flat_bits > 8
+        || pal_len < 2 || pal_len > 256 || yzx_lut_len < GOLDLEAF_SECTION_VOXELS) {
         return GL_ERR_INVALID_ARG;
     }
-    if (yzx_lut_len < GOLDLEAF_SECTION_VOXELS || out_offset < 0) {
-        return GL_ERR_INVALID_ARG;
-    }
-    const int32_t vpw = 64 / storage_bits;
-    const int32_t needed_words = (GOLDLEAF_SECTION_VOXELS + vpw - 1) / vpw;
-    if (storage_raw_len < needed_words) {
+    const int32_t entries_per_long = 64 / storage_bits;
+    const int32_t expected_longs = (GOLDLEAF_SECTION_VOXELS + entries_per_long - 1) / entries_per_long;
+    if (storage_raw_len < expected_longs) {
         return GL_ERR_BOUNDS;
     }
-    const int32_t needed_bytes = (GOLDLEAF_SECTION_VOXELS * flat_bits + 7) >> 3;
-    if (out_offset > out_buf_len || needed_bytes > (out_buf_len - out_offset)) {
+    const int32_t flat_byte_count = (GOLDLEAF_SECTION_VOXELS * flat_bits + 7) >> 3;
+    if (out_offset < 0 || out_buf_len < 0 || out_offset > out_buf_len || flat_byte_count > out_buf_len - out_offset) {
         return GL_ERR_OUTPUT_TOO_SMALL;
     }
 
@@ -1724,6 +1722,90 @@ void gl_wire_spread_flat2to4_avx512(const uint8_t* src1024, uint8_t* dst2048, in
         const __m512i interleaved = _mm512_unpacklo_epi8(lo_b, hi_b);
         _mm512_storeu_si512((void*)(dst2048 + (i << 1)), _mm512_shuffle_epi8(interleaved, v_bswap));
     }
+}
+
+/* =========================================================================
+ * ABI 4u: AVX-512F/BW/VL CRC-32C, LCP flat octant bitpack/unpack, SEC-DED
+ * ========================================================================= */
+
+uint32_t gl_crc32c_avx512(const uint8_t* data, int32_t len) {
+    uint64_t crc = 0xFFFFFFFFULL;
+    int32_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t v = 0ULL;
+        memcpy(&v, data + i, 8);
+        crc = _mm_crc32_u64(crc, v);
+        i += 8;
+    }
+    while (i < len) {
+        crc = _mm_crc32_u8((uint32_t)crc, data[i]);
+        i++;
+    }
+    return (uint32_t)(crc ^ 0xFFFFFFFFULL);
+}
+
+int32_t gl_lcp_pack_flat_octant_avx512(const uint8_t* indices64, int32_t bits, uint8_t* out_packed) {
+    if (bits == 8) {
+        _mm512_storeu_si512((void*)out_packed, _mm512_loadu_si512((const void*)indices64));
+        return GL_OK;
+    }
+    if (bits == 1) {
+        const __m512i v = _mm512_loadu_si512((const void*)indices64);
+        const __m512i v_one = _mm512_set1_epi8(1);
+        const uint64_t mask = (uint64_t)_mm512_cmpeq_epi8_mask(_mm512_and_si512(v, v_one), v_one);
+        memcpy(out_packed, &mask, 8);
+        return GL_OK;
+    }
+    return gl_lcp_pack_flat_octant_avx2(indices64, bits, out_packed);
+}
+
+int32_t gl_lcp_unpack_flat_octant_avx512(
+    const uint8_t* slice,
+    int32_t bits,
+    const int32_t* palette,
+    int32_t pal_len,
+    int32_t* out_morton64
+) {
+    if (bits == 8) {
+        const __m512i v_max = _mm512_set1_epi32(pal_len - 1);
+        for (int32_t i = 0; i < 64; i += 16) {
+            const __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(slice + i)));
+            if (GL_UNLIKELY(_mm512_cmpgt_epi32_mask(v, v_max) != 0u)) {
+                return GL_ERR_CORRUPT;
+            }
+            _mm512_storeu_si512((void*)(out_morton64 + i), _mm512_i32gather_epi32(v, palette, 4));
+        }
+        return GL_OK;
+    }
+    if (bits == 4) {
+        const __m512i v_max = _mm512_set1_epi32(pal_len - 1);
+        const __m128i v_nmask = _mm_set1_epi8(0x0F);
+        for (int32_t i = 0; i < 32; i += 8) {
+            const __m128i b8 = _mm_loadl_epi64((const __m128i*)(slice + i));
+            const __m128i lo = _mm_and_si128(b8, v_nmask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(b8, 4), v_nmask);
+            const __m512i v = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi));
+            if (GL_UNLIKELY(_mm512_cmpgt_epi32_mask(v, v_max) != 0u)) {
+                return GL_ERR_CORRUPT;
+            }
+            _mm512_storeu_si512((void*)(out_morton64 + (i << 1)), _mm512_i32gather_epi32(v, palette, 4));
+        }
+        return GL_OK;
+    }
+    return gl_lcp_unpack_flat_octant_avx2(slice, bits, palette, pal_len, out_morton64);
+}
+
+int32_t gl_lcp_secded_encode_batch_avx512(const int64_t* words, int32_t count, uint8_t* out_bytes) {
+    return gl_lcp_secded_encode_batch_avx2(words, count, out_bytes);
+}
+
+int32_t gl_lcp_secded_decode_batch_avx512(
+    const uint8_t* in_bytes,
+    int32_t count,
+    int64_t* out_words,
+    int32_t* out_corrected1
+) {
+    return gl_lcp_secded_decode_batch_avx2(in_bytes, count, out_words, out_corrected1);
 }
 
 #endif /* __x86_64__ || _M_X64 */

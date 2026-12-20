@@ -1,4 +1,4 @@
-# goldleaf-ADR-002 — Sub-Tick Interrupt Scheduling and Latency-Tiered Read/Dispatch Routing
+# goldleaf-ADR-002: Sub-Tick Interrupt Scheduling and Latency-Tiered Read/Dispatch Routing
 
 **Status:** Accepted (Implemented)
 **Date:** 2026-11-21
@@ -7,7 +7,7 @@
 
 ### 1. The Async-to-Sync Hop Latency Gap on Folia
 
-Plugins that rely on `sync -> async -> sync` pipelines—such as asynchronous teleportation (`LeafRTP`), cross-server handoffs, interactive menus, claim checks, and spatial scanners—experience noticeably higher round-trip latency on Folia than on Paper, even when the target region's tick thread is idle for 80%–95% of each 50 ms tick window.
+Plugins that rely on `sync -> async -> sync` pipelines (such as asynchronous teleportation (`LeafRTP`), cross-server handoffs, interactive menus, claim checks, and spatial scanners) experience noticeably higher round-trip latency on Folia than on Paper, even when the target region's tick thread is idle for 80%–95% of each 50 ms tick window.
 
 Inspection of Folia `26.3.x` (`0004-Region-Threading-Base.patch` and `0002-Region-Threading-Base.patch`) shows that Folia **already possesses an internal inter-tick wakeup mechanism**, but exposes it unevenly across its public scheduler and chunk-read APIs:
 
@@ -27,9 +27,9 @@ Inspection of Folia `26.3.x` (`0004-Region-Threading-Base.patch` and `0002-Regio
 
 ## Decision
 
-GoldLeaf adopts a **two-part latency architecture**—opt-in sub-tick interrupt scheduling paired with a cache-line-isolated, async-first latency-tiered router—strictly split into **Layer 1 (upstream-mergeable into `PaperMC/Folia` and `PaperMC/Paper`)** and **Layer 2 (GoldLeaf / `LeafAnvil` / `LeafShard` SPI wiring)** per `goldleaf-ADR-001`.
+GoldLeaf adopts a **two-part latency architecture** (opt-in sub-tick interrupt scheduling paired with a cache-line-isolated, async-first latency-tiered router) split into **Layer 1 (upstream-mergeable into `PaperMC/Folia` and `PaperMC/Paper`)** and **Layer 2 (GoldLeaf / `LeafAnvil` / `LeafShard` SPI wiring)** per `goldleaf-ADR-001`.
 
-### 1. Opt-In Interrupt-Driven Inter-Tick Activation (Layer 1 — Upstream-Candidate)
+### 1. Opt-In Interrupt-Driven Inter-Tick Activation (Layer 1, Upstream-Candidate)
 
 1. **Immediate inter-tick dispatch for `EntityScheduler` and `GlobalRegionScheduler`:**
    - Add opt-in immediate inter-tick execution methods (e.g., `EntityScheduler#executeImmediate(...)` / `GlobalRegionScheduler#executeImmediate(...)`) alongside existing `RegionScheduler#execute(...)`.
@@ -56,7 +56,7 @@ Introduce an **async-first read/dispatch router SPI** (`CompletableFuture` / con
 
 ### 3. Upstream-Mergeability Boundary
 
-- **Layer 1 (Upstream-candidate PRs):** `EntityScheduler` / `GlobalRegionScheduler` opt-in inter-tick interrupt dispatch, coalesced `notifyTasks()` wakeups, bounded `runTasks()` scheduling fairness, optional read-only mid-tick safe-point hook, and the generic async-first read/dispatch router SPI with stock Paper/Folia fallback. Zero GoldLeaf branding, zero `goldleaf.yml` dependency, zero `.lca` / `LeafShard` imports.
+- **Layer 1 (Upstream-candidate PRs):** `EntityScheduler` / `GlobalRegionScheduler` opt-in inter-tick interrupt dispatch, coalesced `notifyTasks()` wakeups, bounded `runTasks()` scheduling fairness, optional read-only mid-tick safe-point hook, and the generic async-first read/dispatch router SPI with stock Paper/Folia fallback. No GoldLeaf branding, no `goldleaf.yml` dependency, and no `.lca` / `LeafShard` imports.
 - **Layer 2 (GoldLeaf + Engines):** `goldleaf.yml` tuning knobs, `LeafAnvil` `.lca` `baseFrame` + `frozenOverlay` Tier 0/1/3 provider (`leafanvil-ADR-002`), and `LeafShard` `LCAS` halo + `LSHD` Tier 0/4 provider (`leafshard-ADR-004`).
 
 ## Alternatives Considered
@@ -73,7 +73,7 @@ Introduce an **async-first read/dispatch router SPI** (`CompletableFuture` / con
 - **Positive:**
   - Collapses typical `sync -> async -> sync` plugin round trips on idle regions from ~25–50 ms down to `< 1 ms` (Tier 2), and eliminates the sync hop altogether (`~10–500 ns`) for read-only voxel/biome queries (Tiers 0–1).
   - Eliminates cold-region `TASK_QUEUE_TICKET` churn for off-thread scanning workloads like `LeafRTP` (Tier 3).
-  - Preserves strict L1 cache isolation for ticking regions and seamless forward compatibility with multi-node `LeafShard` deployments (Tier 4).
+  - Preserves L1 cache isolation for ticking regions and direct forward compatibility with multi-node `LeafShard` deployments (Tier 4).
   - Layer 1 patches remain clean, standalone upstream PR candidates for `PaperMC/Folia` and `PaperMC/Paper`.
 - **Negative / Trade-offs:**
   - Tier 1 dirty-chunk reads observe tick-end-committed state by default (up to 1 tick stale during an active tick) unless the caller explicitly requests a mid-tick live read.

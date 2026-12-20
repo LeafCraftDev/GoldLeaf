@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -44,9 +46,15 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows Tier 1 fallback
+    fcntl = None  # type: ignore[assignment]
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 GOLDLEAF_DIR = SCRIPTS_DIR.parent
@@ -59,6 +67,38 @@ DEFAULT_PROBE_TIMEOUT_S = 3.0
 DEFAULT_CONNECT_TIMEOUT_S = 15.0
 DEFAULT_SPLICE_TIMEOUT_S = 300.0
 DEFAULT_SLP_PROTOCOL_VERSION = 777
+DEFAULT_STORAGE_DAEMON_TIMEOUT_S = 1.5
+DEFAULT_STANDBY_BEACON_INTERVAL_MS = 3000
+DEFAULT_LSHD_CLOCK_SKEW_MAX_MS = 30_000
+
+# LSHD v1 (0x4C534844) A.1.1 & Elastic/Storage-Daemon constants (goldleaf-ADR-036/042/043)
+LSHD_MAGIC = 0x4C534844
+LSHD_VERSION = 1
+LSHD_AUTH_HMAC_TAG_BYTES = 16
+LSHD_ENVELOPE_HEADER_BYTES = 30
+LSHD_MAX_UDP_DATAGRAM_BYTES = 65_507
+
+FRAME_SHARD_HEARTBEAT_LOAD = 0x1D
+FRAME_HISTORY_QUERY_RPC = 0x27
+HISTORY_RPC_WIRE_VERSION = 1
+HQ_OP_HEALTH = 0x07
+HQ_OP_HEALTH_RESP = 0x87
+HISTORY_STATUS_OK = 0x00
+
+NODE_FLAG_DRAINING = 1 << 0
+NODE_FLAG_EMPTY_DISK_BOOTSTRAP = 1 << 1
+NODE_FLAG_HIBERNATED = 1 << 2
+NODE_FLAG_PEER_ONLY_STORAGE = 1 << 3
+NODE_FLAG_STORAGE_DAEMON_ONLINE = 1 << 4
+
+STORAGE_STATE_NONE = 0
+STORAGE_STATE_ONLINE = 1
+STORAGE_STATE_DEGRADED = 2
+STORAGE_STATE_OFFLINE = 3
+
+HEARTBEAT_TLV_MAGIC = 0xE1
+HEARTBEAT_TLV_VERSION_V1 = 1
+HEARTBEAT_TLV_V1_PAYLOAD_LEN = 12
 
 DONE_RE = re.compile(r"Done \(([0-9.]+)s\)!")
 TPS_LOWEST_RE = re.compile(r"Lowest Region TPS:\s*([0-9.]+)")
@@ -1880,6 +1920,921 @@ class CriuHibernationController(BaseWakeController):
 
 
 # ---------------------------------------------------------------------------
+# LSHD v1 Loopback Storage-Daemon Probing & 0x1D Standby Beacons (ADR-042/043)
+# ---------------------------------------------------------------------------
+
+
+def _build_crc32c_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+        table.append(crc & 0xFFFFFFFF)
+    return tuple(table)
+
+
+_CRC32C_TABLE: tuple[int, ...] = _build_crc32c_table()
+
+
+def crc32c(data: bytes | bytearray | memoryview) -> int:
+    """Computes Castagnoli CRC-32C (0x82F63B78), matching java.util.zip.CRC32C."""
+    if not data:
+        return 0
+    crc = 0xFFFFFFFF
+    table = _CRC32C_TABLE
+    for b in data:
+        crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def _encode_java_utf(value: str) -> bytes:
+    if "\x00" in value:
+        raise ValueError("LSHD UTF string must not contain NUL bytes")
+    raw = value.encode("utf-8")
+    if len(raw) > 0xFFFF:
+        raise ValueError(f"LSHD UTF string exceeds 65535 bytes: {len(raw)}")
+    return struct.pack(">H", len(raw)) + raw
+
+
+def _decode_java_utf(buf: bytes, offset: int) -> tuple[str, int]:
+    if offset + 2 > len(buf):
+        raise ValueError("Truncated LSHD UTF length prefix")
+    length = struct.unpack_from(">H", buf, offset)[0]
+    offset += 2
+    end = offset + length
+    if end > len(buf):
+        raise ValueError(f"Truncated LSHD UTF payload: need {length} bytes, have {len(buf) - offset}")
+    try:
+        return buf[offset:end].decode("utf-8"), end
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in LSHD string: {exc}") from exc
+
+
+def _compute_lshd_hmac_tag(header: bytes, body_bytes: bytes, cluster_secret: str) -> bytes:
+    if not cluster_secret:
+        return b"\x00" * LSHD_AUTH_HMAC_TAG_BYTES
+    mac = hmac.new(cluster_secret.encode("utf-8"), digestmod=hashlib.sha256)
+    mac.update(header)
+    mac.update(body_bytes)
+    return mac.digest()[:LSHD_AUTH_HMAC_TAG_BYTES]
+
+
+def wrap_lshd_authenticated_envelope(
+    frame_type: int,
+    body_bytes: bytes,
+    cluster_secret: str,
+) -> bytes:
+    """Wraps body_bytes in the 30-byte LSHD v1 A.1.1 CRC-32C + HMAC-SHA256 envelope."""
+    if not (0 <= frame_type <= 0xFF):
+        raise ValueError(f"Invalid LSHD frame_type: {frame_type}")
+    max_body = LSHD_MAX_UDP_DATAGRAM_BYTES - LSHD_ENVELOPE_HEADER_BYTES
+    if not body_bytes or len(body_bytes) > max_body:
+        raise ValueError(f"Invalid LSHD A.1.1 body length: {len(body_bytes)}")
+    header = struct.pack(">IBB", LSHD_MAGIC, LSHD_VERSION, frame_type)
+    body_crc = crc32c(body_bytes)
+    tag = _compute_lshd_hmac_tag(header, body_bytes, cluster_secret)
+    return header + struct.pack(">I", body_crc) + tag + struct.pack(">I", len(body_bytes)) + body_bytes
+
+
+def unwrap_lshd_authenticated_envelope(
+    frame_bytes: bytes,
+    expected_frame_type: int,
+    cluster_secret: str,
+) -> bytes:
+    """Verifies LSHD v1 A.1.1 header, CRC-32C, and constant-time HMAC-SHA256 fail-closed (S-004)."""
+    if len(frame_bytes) < LSHD_ENVELOPE_HEADER_BYTES + 1:
+        raise ValueError(f"Truncated LSHD A.1.1 frame: {len(frame_bytes)} bytes")
+    magic, version, frame_type = struct.unpack_from(">IBB", frame_bytes, 0)
+    if magic != LSHD_MAGIC:
+        raise ValueError(f"Invalid LSHD magic: 0x{magic:08x}")
+    if version != LSHD_VERSION:
+        raise ValueError(f"Unsupported LSHD version: {version}")
+    if frame_type != expected_frame_type:
+        raise ValueError(
+            f"Unexpected LSHD frame type: expected 0x{expected_frame_type:02x}, got 0x{frame_type:02x}"
+        )
+    expected_crc = struct.unpack_from(">I", frame_bytes, 6)[0]
+    received_tag = frame_bytes[10 : 10 + LSHD_AUTH_HMAC_TAG_BYTES]
+    body_len = struct.unpack_from(">I", frame_bytes, 26)[0]
+    max_body = LSHD_MAX_UDP_DATAGRAM_BYTES - LSHD_ENVELOPE_HEADER_BYTES
+    if body_len <= 0 or body_len > max_body:
+        raise ValueError(f"Invalid LSHD A.1.1 body length: {body_len}")
+    if len(frame_bytes) != LSHD_ENVELOPE_HEADER_BYTES + body_len:
+        raise ValueError(
+            f"LSHD A.1.1 frame length mismatch: expected {LSHD_ENVELOPE_HEADER_BYTES + body_len}, got {len(frame_bytes)}"
+        )
+    body_bytes = frame_bytes[LSHD_ENVELOPE_HEADER_BYTES:]
+    actual_crc = crc32c(body_bytes)
+    if actual_crc != expected_crc:
+        raise ValueError(f"LSHD A.1.1 CRC-32C mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}")
+    expected_tag = _compute_lshd_hmac_tag(frame_bytes[:6], body_bytes, cluster_secret)
+    if not hmac.compare_digest(expected_tag, received_tag):
+        raise ValueError("LSHD A.1.1 HMAC-SHA256 authentication failed (S-004)")
+    return body_bytes
+
+
+def storage_state_name(state: int) -> str:
+    return {
+        STORAGE_STATE_NONE: "NONE",
+        STORAGE_STATE_ONLINE: "STORAGE_ONLINE",
+        STORAGE_STATE_DEGRADED: "STORAGE_DEGRADED",
+        STORAGE_STATE_OFFLINE: "STORAGE_OFFLINE",
+    }.get(state, f"UNKNOWN({state})")
+
+
+@dataclass(frozen=True)
+class StorageDaemonHealthSnapshot:
+    node_id: str
+    storage_state: int
+    wal_disk_bytes: int
+    warm_region_count: int
+    ec_fragment_count: int
+    storage_port: int
+    reachable: bool
+    error: str | None = None
+
+    @property
+    def is_online(self) -> bool:
+        return self.reachable and self.storage_state == STORAGE_STATE_ONLINE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "storage_state": self.storage_state,
+            "storage_state_name": storage_state_name(self.storage_state),
+            "online": self.is_online,
+            "reachable": self.reachable,
+            "wal_disk_bytes": self.wal_disk_bytes,
+            "warm_region_count": self.warm_region_count,
+            "ec_fragment_count": self.ec_fragment_count,
+            "storage_port": self.storage_port,
+            "error": self.error,
+        }
+
+
+def _validate_node_id(label: str, value: str, max_len: int = 64) -> str:
+    if not value or not value.strip() or len(value) > max_len:
+        raise ValueError(f"{label} must be 1..{max_len} non-blank chars")
+    return value
+
+
+def encode_history_health_request(
+    *,
+    origin_node_id: str,
+    target_node_id: str,
+    frame_seq: int,
+    timestamp_ms: int,
+    cluster_secret: str,
+    request_id: uuid.UUID | None = None,
+) -> tuple[uuid.UUID, bytes]:
+    """Encodes an authenticated 0x27 HQ_OP_HEALTH request matching DaemonHistoryWireCodec byte-for-byte."""
+    _validate_node_id("origin_node_id", origin_node_id)
+    _validate_node_id("target_node_id", target_node_id)
+    if frame_seq <= 0:
+        raise ValueError(f"frame_seq must be > 0, got {frame_seq}")
+    req_id = request_id if request_id is not None else uuid.uuid4()
+    body = b"".join(
+        (
+            struct.pack(">BB", HISTORY_RPC_WIRE_VERSION, HQ_OP_HEALTH),
+            req_id.bytes,
+            _encode_java_utf(origin_node_id),
+            _encode_java_utf(target_node_id),
+            struct.pack(
+                ">qqHHBII",
+                frame_seq,
+                timestamp_ms,
+                0,  # chunkIndex
+                1,  # chunkCount
+                HISTORY_STATUS_OK,
+                0,  # reassembledCrc32c of empty payload
+                0,  # payloadLen
+            ),
+        )
+    )
+    return req_id, wrap_lshd_authenticated_envelope(FRAME_HISTORY_QUERY_RPC, body, cluster_secret)
+
+
+def decode_history_health_response(
+    frame_bytes: bytes,
+    *,
+    expected_request_id: uuid.UUID,
+    expected_target_node_id: str,
+    cluster_secret: str,
+    clock_skew_max_ms: int = DEFAULT_LSHD_CLOCK_SKEW_MAX_MS,
+    now_ms: int | None = None,
+) -> StorageDaemonHealthSnapshot:
+    """Decodes and validates a 0x27 HQ_OP_HEALTH_RESP frame fail-closed (S-004)."""
+    body = unwrap_lshd_authenticated_envelope(frame_bytes, FRAME_HISTORY_QUERY_RPC, cluster_secret)
+    if len(body) < 18:
+        raise ValueError("Truncated 0x27 HQ_OP_HEALTH_RESP header")
+    wire_version, op = struct.unpack_from(">BB", body, 0)
+    if wire_version != HISTORY_RPC_WIRE_VERSION:
+        raise ValueError(f"Unsupported History RPC wireVersion: {wire_version}")
+    if op != HQ_OP_HEALTH_RESP:
+        raise ValueError(f"Unexpected History RPC op: expected 0x{HQ_OP_HEALTH_RESP:02x}, got 0x{op:02x}")
+    resp_req_id = uuid.UUID(bytes=body[2:18])
+    if resp_req_id != expected_request_id:
+        raise ValueError(f"HQ_OP_HEALTH_RESP requestId mismatch: {resp_req_id} != {expected_request_id}")
+    offset = 18
+    origin_node_id, offset = _decode_java_utf(body, offset)
+    target_node_id, offset = _decode_java_utf(body, offset)
+    _validate_node_id("origin_node_id", origin_node_id)
+    _validate_node_id("target_node_id", target_node_id)
+    if target_node_id != expected_target_node_id:
+        raise ValueError(f"HQ_OP_HEALTH_RESP targetNodeId mismatch: {target_node_id!r} != {expected_target_node_id!r}")
+    if offset + 29 > len(body):
+        raise ValueError("Truncated 0x27 HQ_OP_HEALTH_RESP metadata")
+    frame_seq, ts_ms, chunk_idx, chunk_cnt, status, reassembled_crc, payload_len = struct.unpack_from(
+        ">qqHHBII", body, offset
+    )
+    offset += 29
+    if frame_seq <= 0:
+        raise ValueError(f"Invalid HQ_OP_HEALTH_RESP frameSeq: {frame_seq}")
+    if clock_skew_max_ms > 0:
+        ref_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        if abs(ref_ms - ts_ms) > clock_skew_max_ms:
+            raise ValueError(f"HQ_OP_HEALTH_RESP clock skew exceeds {clock_skew_max_ms} ms")
+    if chunk_idx != 0 or chunk_cnt != 1:
+        raise ValueError(f"Unexpected HQ_OP_HEALTH_RESP fragmentation: {chunk_idx}/{chunk_cnt}")
+    if offset + payload_len != len(body):
+        raise ValueError(
+            f"HQ_OP_HEALTH_RESP payload length mismatch: declared {payload_len}, remaining {len(body) - offset}"
+        )
+    payload = body[offset : offset + payload_len]
+    if crc32c(payload) != reassembled_crc:
+        raise ValueError("HQ_OP_HEALTH_RESP reassembled CRC-32C mismatch (S-004)")
+    if status != HISTORY_STATUS_OK:
+        raise ValueError(f"HQ_OP_HEALTH failed with status=0x{status:02x}")
+
+    p_off = 0
+    daemon_node_id, p_off = _decode_java_utf(payload, p_off)
+    _validate_node_id("daemon_node_id", daemon_node_id)
+    if p_off + 21 != len(payload):
+        raise ValueError(
+            f"Invalid HQ_OP_HEALTH payload size: expected {p_off + 21}, got {len(payload)} (S-004)"
+        )
+    storage_state, wal_disk_bytes, warm_regions, ec_fragments, storage_port = struct.unpack_from(
+        ">Bqiii", payload, p_off
+    )
+    if storage_state < STORAGE_STATE_ONLINE or storage_state > STORAGE_STATE_OFFLINE:
+        raise ValueError(f"Invalid storage_state in HQ_OP_HEALTH_RESP: {storage_state}")
+    if wal_disk_bytes < 0 or warm_regions < 0 or ec_fragments < 0:
+        raise ValueError("Negative telemetry counters in HQ_OP_HEALTH_RESP (S-004)")
+    if not (1024 <= storage_port <= 65535):
+        raise ValueError(f"Invalid storage_port in HQ_OP_HEALTH_RESP: {storage_port}")
+    return StorageDaemonHealthSnapshot(
+        node_id=daemon_node_id,
+        storage_state=storage_state,
+        wal_disk_bytes=wal_disk_bytes,
+        warm_region_count=warm_regions,
+        ec_fragment_count=ec_fragments,
+        storage_port=storage_port,
+        reachable=True,
+        error=None,
+    )
+
+
+class StorageDaemonLoopbackProber:
+    """Authenticated loopback Unix-domain-socket health prober for :GoldLeaf:storage-daemon (ADR-043 §4.2)."""
+
+    def __init__(
+        self,
+        *,
+        socket_path: pathlib.Path,
+        target_node_id: str,
+        cluster_secret: str,
+        origin_node_id: str | None = None,
+        timeout_s: float = DEFAULT_STORAGE_DAEMON_TIMEOUT_S,
+        clock_skew_max_ms: int = DEFAULT_LSHD_CLOCK_SKEW_MAX_MS,
+    ) -> None:
+        self.socket_path = pathlib.Path(socket_path)
+        self.target_node_id = _validate_node_id("target_node_id", target_node_id)
+        if not cluster_secret:
+            raise ValueError("cluster_secret must not be blank for loopback storage-daemon probing (S-004)")
+        self.cluster_secret = cluster_secret
+        raw_origin = origin_node_id if origin_node_id else f"{self.target_node_id}-wake"
+        if len(raw_origin) > 64:
+            raw_origin = raw_origin[:64]
+        self.origin_node_id = _validate_node_id("origin_node_id", raw_origin)
+        if timeout_s <= 0.0:
+            raise ValueError(f"timeout_s must be > 0, got {timeout_s}")
+        if clock_skew_max_ms <= 0:
+            raise ValueError(f"clock_skew_max_ms must be > 0, got {clock_skew_max_ms}")
+        self.timeout_s = float(timeout_s)
+        self.clock_skew_max_ms = int(clock_skew_max_ms)
+        self._lock = threading.Lock()
+        self._frame_seq = 0
+        self._last_error_logged: str | None = None
+        self._last_snapshot: StorageDaemonHealthSnapshot | None = None
+
+    def _next_frame_seq(self, now_ms: int) -> int:
+        with self._lock:
+            self._frame_seq = max(self._frame_seq + 1, now_ms)
+            return self._frame_seq
+
+    @property
+    def last_snapshot(self) -> StorageDaemonHealthSnapshot | None:
+        with self._lock:
+            return self._last_snapshot
+
+    def probe_strict(self, *, now_ms: int | None = None) -> StorageDaemonHealthSnapshot:
+        """Executes a single authenticated HQ_OP_HEALTH roundtrip over AF_UNIX, raising on any fault."""
+        if not hasattr(socket, "AF_UNIX"):
+            raise OSError("AF_UNIX loopback sockets are unavailable on this platform")
+        ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        seq = self._next_frame_seq(ts_ms)
+        req_id, req_frame = encode_history_health_request(
+            origin_node_id=self.origin_node_id,
+            target_node_id=self.target_node_id,
+            frame_seq=seq,
+            timestamp_ms=ts_ms,
+            cluster_secret=self.cluster_secret,
+        )
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout_s)
+            sock.connect(str(self.socket_path))
+            sock.sendall(struct.pack(">I", len(req_frame)) + req_frame)
+            len_prefix = read_exact(sock, 4)
+            resp_len = struct.unpack(">I", len_prefix)[0]
+            if resp_len <= 0 or resp_len > LSHD_MAX_UDP_DATAGRAM_BYTES:
+                raise ValueError(f"Invalid IPC response length: {resp_len} (S-004)")
+            resp_frame = read_exact(sock, resp_len)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        snap = decode_history_health_response(
+            resp_frame,
+            expected_request_id=req_id,
+            expected_target_node_id=self.origin_node_id,
+            cluster_secret=self.cluster_secret,
+            clock_skew_max_ms=self.clock_skew_max_ms,
+            now_ms=int(time.time() * 1000) if now_ms is None else int(now_ms),
+        )
+        with self._lock:
+            self._last_error_logged = None
+            self._last_snapshot = snap
+        return snap
+
+    def probe(self, *, now_ms: int | None = None) -> StorageDaemonHealthSnapshot:
+        """Probes the local storage daemon fail-closed, returning STORAGE_OFFLINE on any error (S-004)."""
+        try:
+            return self.probe_strict(now_ms=now_ms)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                should_log = err_msg != self._last_error_logged
+                self._last_error_logged = err_msg
+                snap = StorageDaemonHealthSnapshot(
+                    node_id=self.target_node_id,
+                    storage_state=STORAGE_STATE_OFFLINE,
+                    wal_disk_bytes=0,
+                    warm_region_count=0,
+                    ec_fragment_count=0,
+                    storage_port=0,
+                    reachable=False,
+                    error=err_msg,
+                )
+                self._last_snapshot = snap
+            if should_log:
+                print(
+                    f"[goldleaf-wake] WARN (S-004): storage-daemon probe failed on {self.socket_path}: {err_msg}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return snap
+
+
+def compute_standby_node_flags(
+    *,
+    storage_daemon_state: int = STORAGE_STATE_NONE,
+    peer_only_storage: bool = False,
+    extra_flags: int = 0,
+) -> int:
+    """Computes 0x1D standby beacon nodeFlags per goldleaf-ADR-042 §3.1 & ADR-043 §4.2."""
+    if storage_daemon_state < STORAGE_STATE_NONE or storage_daemon_state > STORAGE_STATE_OFFLINE:
+        raise ValueError(f"storage_daemon_state out of range [0, 3]: {storage_daemon_state}")
+    flags = (extra_flags & 0xFF) | NODE_FLAG_HIBERNATED
+    if peer_only_storage:
+        flags |= NODE_FLAG_PEER_ONLY_STORAGE
+    if storage_daemon_state == STORAGE_STATE_ONLINE:
+        flags |= NODE_FLAG_STORAGE_DAEMON_ONLINE
+    else:
+        flags &= ~NODE_FLAG_STORAGE_DAEMON_ONLINE
+    return flags & 0xFF
+
+
+def encode_shard_heartbeat_load(
+    *,
+    node_id: str,
+    locale_group: str,
+    mc_host: str,
+    mc_port: int,
+    lshd_host: str,
+    lshd_port: int,
+    membership_epoch: int,
+    frame_seq: int,
+    node_flags: int,
+    timestamp_ms: int,
+    cluster_secret: str,
+    mspt_mean_micros: int = 0,
+    mspt_p95_micros: int = 0,
+    active_players: int = 0,
+    local_regions_owned: int = 0,
+    nvme_free_mb: int = 0,
+    capacity_weight_milli: int = 1000,
+    soft_player_cap: int = 100,
+    mspt_soft_ceiling_micros: int = 40_000,
+    server_group: str = "default",
+    include_telemetry_tlv: bool = True,
+    max_section_players: int = 0,
+    max_section_mspt_micros: int = 0,
+    active_section_count: int = 0,
+    heap_used_pct: int = 0,
+    storage_daemon_state: int = STORAGE_STATE_NONE,
+) -> bytes:
+    """Encodes an authenticated 0x1D ShardHeartbeatLoad frame matching QuicksilverLshdCodec + ADR-042 §3.2 TLV."""
+    _validate_node_id("node_id", node_id, 64)
+    _validate_node_id("locale_group", locale_group, 32)
+    if not (1 <= mc_port <= 65535) or not (1 <= lshd_port <= 65535):
+        raise ValueError("0x1D mc_port and lshd_port must be in [1, 65535]")
+    if membership_epoch < 0 or frame_seq <= 0:
+        raise ValueError("0x1D membership_epoch must be >= 0 and frame_seq must be > 0")
+    if (
+        mspt_mean_micros < 0
+        or mspt_p95_micros < 0
+        or active_players < 0
+        or local_regions_owned < 0
+        or nvme_free_mb < 0
+    ):
+        raise ValueError("0x1D load metrics must not be negative")
+    if not (250 <= capacity_weight_milli <= 16_000):
+        raise ValueError(f"0x1D capacity_weight_milli out of [250, 16000]: {capacity_weight_milli}")
+    if soft_player_cap <= 0 or mspt_soft_ceiling_micros <= 0:
+        raise ValueError("0x1D soft_player_cap and mspt_soft_ceiling_micros must be > 0")
+    if len(server_group) > 32:
+        raise ValueError("0x1D server_group exceeds 32 chars")
+    if not (0 <= node_flags <= 0xFF):
+        raise ValueError(f"0x1D node_flags out of [0, 255]: {node_flags}")
+
+    parts = [
+        _encode_java_utf(node_id),
+        _encode_java_utf(locale_group.lower()),
+        _encode_java_utf(mc_host),
+        struct.pack(">H", mc_port),
+        _encode_java_utf(lshd_host),
+        struct.pack(">H", lshd_port),
+        struct.pack(
+            ">qqiiiiqiiiBq",
+            membership_epoch,
+            frame_seq,
+            mspt_mean_micros,
+            mspt_p95_micros,
+            active_players,
+            local_regions_owned,
+            nvme_free_mb,
+            capacity_weight_milli,
+            soft_player_cap,
+            mspt_soft_ceiling_micros,
+            node_flags & 0xFF,
+            timestamp_ms,
+        ),
+    ]
+    if include_telemetry_tlv:
+        if max_section_players < 0 or max_section_mspt_micros < 0:
+            raise ValueError("0x1D TLV section metrics must be >= 0")
+        if not (0 <= active_section_count <= 0xFFFF):
+            raise ValueError("0x1D TLV active_section_count out of [0, 65535]")
+        if not (0 <= heap_used_pct <= 100):
+            raise ValueError("0x1D TLV heap_used_pct out of [0, 100]")
+        if not (STORAGE_STATE_NONE <= storage_daemon_state <= STORAGE_STATE_OFFLINE):
+            raise ValueError(f"0x1D TLV storage_daemon_state out of [0, 3]: {storage_daemon_state}")
+        # ADR-042 §3.2: always emit serverGroup before the 0xE1 TLV trailer.
+        parts.append(_encode_java_utf(server_group))
+        parts.append(
+            struct.pack(
+                ">BBHiiHBB",
+                HEARTBEAT_TLV_MAGIC,
+                HEARTBEAT_TLV_VERSION_V1,
+                HEARTBEAT_TLV_V1_PAYLOAD_LEN,
+                max_section_players,
+                max_section_mspt_micros,
+                active_section_count,
+                heap_used_pct,
+                storage_daemon_state,
+            )
+        )
+    elif server_group != "default":
+        parts.append(_encode_java_utf(server_group))
+
+    return wrap_lshd_authenticated_envelope(FRAME_SHARD_HEARTBEAT_LOAD, b"".join(parts), cluster_secret)
+
+
+def decode_shard_heartbeat_load(frame_bytes: bytes, cluster_secret: str) -> dict[str, Any]:
+    """Decodes an authenticated 0x1D ShardHeartbeatLoad frame (legacy or ADR-042 §3.2 v1 TLV) fail-closed."""
+    body = unwrap_lshd_authenticated_envelope(frame_bytes, FRAME_SHARD_HEARTBEAT_LOAD, cluster_secret)
+    off = 0
+    node_id, off = _decode_java_utf(body, off)
+    locale_group, off = _decode_java_utf(body, off)
+    mc_host, off = _decode_java_utf(body, off)
+    if off + 2 > len(body):
+        raise ValueError("Truncated 0x1D mc_port")
+    mc_port = struct.unpack_from(">H", body, off)[0]
+    off += 2
+    lshd_host, off = _decode_java_utf(body, off)
+    if off + 2 + 61 > len(body):
+        raise ValueError("Truncated 0x1D heartbeat body")
+    lshd_port = struct.unpack_from(">H", body, off)[0]
+    off += 2
+    (
+        membership_epoch,
+        frame_seq,
+        mspt_mean_micros,
+        mspt_p95_micros,
+        active_players,
+        local_regions_owned,
+        nvme_free_mb,
+        capacity_weight_milli,
+        soft_player_cap,
+        mspt_soft_ceiling_micros,
+        node_flags,
+        timestamp_ms,
+    ) = struct.unpack_from(">qqiiiiqiiiBq", body, off)
+    off += 61
+
+    _validate_node_id("node_id", node_id, 64)
+    _validate_node_id("locale_group", locale_group, 32)
+    if not (1 <= mc_port <= 65535) or not (1 <= lshd_port <= 65535):
+        raise ValueError("Invalid 0x1D port (S-004)")
+    if membership_epoch < 0 or frame_seq <= 0:
+        raise ValueError("Invalid 0x1D membership_epoch/frame_seq (S-004)")
+    if (
+        mspt_mean_micros < 0
+        or mspt_p95_micros < 0
+        or active_players < 0
+        or local_regions_owned < 0
+        or nvme_free_mb < 0
+    ):
+        raise ValueError("Negative 0x1D load metric (S-004)")
+    if not (250 <= capacity_weight_milli <= 16_000):
+        raise ValueError(f"Invalid 0x1D capacity_weight_milli: {capacity_weight_milli} (S-004)")
+    if soft_player_cap <= 0 or mspt_soft_ceiling_micros <= 0:
+        raise ValueError("Invalid 0x1D saturation caps (S-004)")
+
+    server_group = "default"
+    has_tlv = False
+    max_section_players = 0
+    max_section_mspt_micros = 0
+    active_section_count = 0
+    heap_used_pct = 0
+    storage_daemon_state = STORAGE_STATE_NONE
+    if off < len(body):
+        server_group, off = _decode_java_utf(body, off)
+        if len(server_group) > 32:
+            raise ValueError("Invalid 0x1D server_group > 32 chars (S-004)")
+    if off < len(body):
+        if off + 4 > len(body):
+            raise ValueError("Truncated 0x1D TLV header (S-004)")
+        tlv_magic, ext_ver, ext_len = struct.unpack_from(">BBH", body, off)
+        off += 4
+        if tlv_magic != HEARTBEAT_TLV_MAGIC:
+            raise ValueError(f"Unexpected trailing bytes / bad TLV magic 0x{tlv_magic:02x} (S-004)")
+        if ext_ver < HEARTBEAT_TLV_VERSION_V1 or ext_len < HEARTBEAT_TLV_V1_PAYLOAD_LEN:
+            raise ValueError(f"Invalid 0x1D TLV version/len: v{ext_ver} len={ext_len}")
+        if off + ext_len != len(body):
+            raise ValueError(
+                f"0x1D TLV length mismatch: declared {ext_len}, remaining {len(body) - off} (S-004)"
+            )
+        (
+            max_section_players,
+            max_section_mspt_micros,
+            active_section_count,
+            heap_used_pct,
+            storage_daemon_state,
+        ) = struct.unpack_from(">iiHBB", body, off)
+        if (
+            max_section_players < 0
+            or max_section_mspt_micros < 0
+            or storage_daemon_state > STORAGE_STATE_OFFLINE
+            or heap_used_pct > 100
+        ):
+            raise ValueError("Invalid 0x1D TLV field values (S-004)")
+        has_tlv = True
+
+    return {
+        "node_id": node_id,
+        "locale_group": locale_group,
+        "mc_host": mc_host,
+        "mc_port": mc_port,
+        "lshd_host": lshd_host,
+        "lshd_port": lshd_port,
+        "membership_epoch": membership_epoch,
+        "frame_seq": frame_seq,
+        "mspt_mean_micros": mspt_mean_micros,
+        "mspt_p95_micros": mspt_p95_micros,
+        "active_players": active_players,
+        "local_regions_owned": local_regions_owned,
+        "nvme_free_mb": nvme_free_mb,
+        "capacity_weight_milli": capacity_weight_milli,
+        "soft_player_cap": soft_player_cap,
+        "mspt_soft_ceiling_micros": mspt_soft_ceiling_micros,
+        "node_flags": node_flags,
+        "timestamp_ms": timestamp_ms,
+        "server_group": server_group,
+        "has_tlv": has_tlv,
+        "max_section_players": max_section_players,
+        "max_section_mspt_micros": max_section_mspt_micros,
+        "active_section_count": active_section_count,
+        "heap_used_pct": heap_used_pct,
+        "storage_daemon_state": storage_daemon_state,
+    }
+
+
+def parse_host_port(raw: str) -> tuple[str, int]:
+    """Parses 'host:port' or '[ipv6]:port' fail-closed (S-004)."""
+    spec = raw.strip()
+    if not spec:
+        raise ValueError("Seed endpoint must not be blank")
+    if spec.startswith("["):
+        close = spec.find("]")
+        if close <= 1 or close + 2 > len(spec) or spec[close + 1] != ":":
+            raise ValueError(f"Invalid IPv6 host:port endpoint: {raw!r}")
+        host = spec[1:close].strip()
+        port_s = spec[close + 2 :].strip()
+    else:
+        if ":" not in spec:
+            raise ValueError(f"Expected host:port endpoint, got {raw!r}")
+        host, port_s = spec.rsplit(":", 1)
+        host = host.strip()
+        port_s = port_s.strip()
+    if not host:
+        raise ValueError(f"Blank host in endpoint: {raw!r}")
+    port = int(port_s)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range [1, 65535]: {port}")
+    return host, port
+
+
+def resolve_cluster_secret(cli_secret: str | None) -> str:
+    if cli_secret is not None and cli_secret.strip():
+        return cli_secret.strip()
+    return os.environ.get("GOLDLEAF_CLUSTER_SECRET", "").strip()
+
+
+class ElasticSeqStore:
+    """Lock-serialized monotonic 0x1D frameSeq store (.goldleaf-elastic-seq under .goldleaf-elastic.lock, ELASTIC-07)."""
+
+    def __init__(self, workdir: pathlib.Path) -> None:
+        self.workdir = pathlib.Path(workdir)
+        self.lock_path = self.workdir / ".goldleaf-elastic.lock"
+        self.seq_path = self.workdir / ".goldleaf-elastic-seq"
+        self._thread_lock = threading.Lock()
+        self._last_seq = 0
+
+    def next_seq(self, *, now_ms: int | None = None) -> int:
+        ref_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        with self._thread_lock:
+            lock_fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                persisted = 0
+                if self.seq_path.is_file():
+                    raw = self.seq_path.read_text(encoding="utf-8").strip()
+                    if raw:
+                        persisted = int(raw)
+                next_val = max(persisted + 1, self._last_seq + 1, ref_ms, 1)
+                tmp_path = self.workdir / f".goldleaf-elastic-seq.tmp.{os.getpid()}.{threading.get_ident()}"
+                tmp_fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                try:
+                    os.write(tmp_fd, f"{next_val}\n".encode("ascii"))
+                    os.fsync(tmp_fd)
+                finally:
+                    os.close(tmp_fd)
+                os.replace(tmp_path, self.seq_path)
+                try:
+                    dir_fd = os.open(str(self.workdir), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+                self._last_seq = next_val
+                return next_val
+            finally:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+
+
+@dataclass(frozen=True)
+class StandbyBeaconResult:
+    frame_seq: int
+    node_flags: int
+    storage_daemon_state: int
+    health: StorageDaemonHealthSnapshot | None
+    frame_bytes: bytes
+    sent_targets: int
+
+
+class StandbyBeaconEmitter:
+    """Ephemeral-port 0x1D standby beacon sender with live storage-daemon loopback probing (ADR-042 §4.4, ADR-043 §4.2)."""
+
+    def __init__(
+        self,
+        *,
+        workdir: pathlib.Path,
+        node_id: str,
+        locale_group: str,
+        server_group: str,
+        mc_host: str,
+        mc_port: int,
+        lshd_host: str,
+        lshd_port: int,
+        cluster_secret: str,
+        quicksilver_seeds: list[tuple[str, int]],
+        is_hibernated_fn: Callable[[], bool],
+        prober: StorageDaemonLoopbackProber | None = None,
+        interval_ms: int = DEFAULT_STANDBY_BEACON_INTERVAL_MS,
+        peer_only_storage: bool = False,
+        include_telemetry_tlv: bool = True,
+        membership_epoch: int = 1,
+    ) -> None:
+        if not cluster_secret:
+            raise ValueError("cluster_secret must not be blank when standby beacons are enabled (S-004)")
+        if interval_ms < 250:
+            raise ValueError(f"standby_beacon_interval_ms must be >= 250, got {interval_ms}")
+        self.workdir = pathlib.Path(workdir)
+        self.node_id = _validate_node_id("node_id", node_id, 64)
+        self.locale_group = _validate_node_id("locale_group", locale_group, 32)
+        self.server_group = server_group
+        self.mc_host = mc_host
+        self.mc_port = int(mc_port)
+        self.lshd_host = lshd_host
+        self.lshd_port = int(lshd_port)
+        self.cluster_secret = cluster_secret
+        self.quicksilver_seeds = list(quicksilver_seeds)
+        self.is_hibernated_fn = is_hibernated_fn
+        self.prober = prober
+        self.interval_s = float(interval_ms) / 1000.0
+        self.peer_only_storage = bool(peer_only_storage)
+        self.include_telemetry_tlv = bool(include_telemetry_tlv)
+        self.membership_epoch = int(membership_epoch)
+        self.seq_store = ElasticSeqStore(self.workdir)
+
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._beacons_sent = 0
+        self._beacon_errors = 0
+        self._last_frame_seq = 0
+        self._last_node_flags = NODE_FLAG_HIBERNATED
+        self._last_storage_state = STORAGE_STATE_NONE
+        self._last_health: StorageDaemonHealthSnapshot | None = None
+
+    def _ensure_ephemeral_socket(self) -> socket.socket:
+        with self._lock:
+            if self._sock is None:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.bind(("0.0.0.0", 0))
+                self._sock = sock
+            return self._sock
+
+    @property
+    def ephemeral_local_port(self) -> int:
+        with self._lock:
+            return self._sock.getsockname()[1] if self._sock is not None else 0
+
+    def emit_once(self, *, now_ms: int | None = None) -> StandbyBeaconResult:
+        """Probes storage-daemon (if configured) and sends one 0x1D standby beacon via ephemeral UDP."""
+        ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        health: StorageDaemonHealthSnapshot | None = None
+        if self.prober is not None:
+            health = self.prober.probe(now_ms=ts_ms)
+            storage_state = health.storage_state if health.reachable else STORAGE_STATE_OFFLINE
+        else:
+            storage_state = STORAGE_STATE_NONE
+        node_flags = compute_standby_node_flags(
+            storage_daemon_state=storage_state,
+            peer_only_storage=self.peer_only_storage,
+        )
+        try:
+            nvme_free_mb = int(shutil.disk_usage(self.workdir).free // (1024 * 1024))
+        except OSError:
+            nvme_free_mb = 0
+        frame_seq = self.seq_store.next_seq(now_ms=ts_ms)
+        frame = encode_shard_heartbeat_load(
+            node_id=self.node_id,
+            locale_group=self.locale_group,
+            mc_host=self.mc_host,
+            mc_port=self.mc_port,
+            lshd_host=self.lshd_host,
+            lshd_port=self.lshd_port,
+            membership_epoch=self.membership_epoch,
+            frame_seq=frame_seq,
+            node_flags=node_flags,
+            timestamp_ms=ts_ms,
+            cluster_secret=self.cluster_secret,
+            nvme_free_mb=nvme_free_mb,
+            server_group=self.server_group,
+            include_telemetry_tlv=self.include_telemetry_tlv,
+            storage_daemon_state=storage_state,
+        )
+        sent = 0
+        if self.quicksilver_seeds:
+            sock = self._ensure_ephemeral_socket()
+            for host, port in self.quicksilver_seeds:
+                try:
+                    sock.sendto(frame, (host, port))
+                    sent += 1
+                except OSError as exc:
+                    with self._lock:
+                        self._beacon_errors += 1
+                    print(
+                        f"[goldleaf-wake] WARN (S-004): failed sending 0x1D standby beacon to {host}:{port}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        with self._lock:
+            self._beacons_sent += sent
+            self._last_frame_seq = frame_seq
+            self._last_node_flags = node_flags
+            self._last_storage_state = storage_state
+            self._last_health = health
+        return StandbyBeaconResult(
+            frame_seq=frame_seq,
+            node_flags=node_flags,
+            storage_daemon_state=storage_state,
+            health=health,
+            frame_bytes=frame,
+            sent_targets=sent,
+        )
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._ensure_ephemeral_socket()
+        self._thread = threading.Thread(target=self._loop, name="goldleaf-standby-beacon", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                if self.is_hibernated_fn():
+                    self.emit_once()
+            except Exception as exc:
+                with self._lock:
+                    self._beacon_errors += 1
+                print(
+                    f"[goldleaf-wake] WARN (S-004): standby beacon tick error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            self._stop.wait(self.interval_s)
+
+    def stop(self) -> None:
+        self._stop.set()
+        th = self._thread
+        if th is not None:
+            th.join(timeout=3.0)
+            self._thread = None
+        with self._lock:
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def status_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": True,
+                "node_id": self.node_id,
+                "beacons_sent": self._beacons_sent,
+                "beacon_errors": self._beacon_errors,
+                "last_frame_seq": self._last_frame_seq,
+                "last_node_flags": self._last_node_flags,
+                "storage_daemon_state": self._last_storage_state,
+                "storage_daemon_state_name": storage_state_name(self._last_storage_state),
+                "telemetry_tlv": self.include_telemetry_tlv,
+                "ephemeral_udp_port": self._sock.getsockname()[1] if self._sock is not None else 0,
+                "health": self._last_health.to_dict() if self._last_health is not None else None,
+            }
+
+
+# ---------------------------------------------------------------------------
 # Main Runner Loop (Both Tier 1 Host-Direct & Tier 2 Pasta-Bridged)
 # ---------------------------------------------------------------------------
 
@@ -1926,6 +2881,30 @@ def run_wake_server(args: argparse.Namespace, *, backend: str) -> int:
 
     proxy: ProtocolAwareWakeProxy | None = None
     controller: BaseWakeController | None = None
+    storage_prober: StorageDaemonLoopbackProber | None = None
+    beacon_emitter: StandbyBeaconEmitter | None = None
+    cluster_secret = resolve_cluster_secret(args.cluster_secret)
+    quicksilver_seeds = [parse_host_port(s) for s in args.quicksilver_seed]
+    shard_node_id = args.shard_node_id or socket.gethostname() or "shard-local"
+    storage_node_id = args.storage_daemon_node_id or shard_node_id
+    if args.storage_daemon_socket:
+        storage_prober = StorageDaemonLoopbackProber(
+            socket_path=pathlib.Path(args.storage_daemon_socket).expanduser().resolve(),
+            target_node_id=storage_node_id,
+            cluster_secret=cluster_secret,
+            timeout_s=args.storage_daemon_timeout_s,
+        )
+    if quicksilver_seeds:
+        if not cluster_secret:
+            raise ValueError("cluster-secret / GOLDLEAF_CLUSTER_SECRET is required with --quicksilver-seed (S-004)")
+        if int(args.standby_beacon_interval_ms) < 250:
+            raise ValueError(f"standby-beacon-interval-ms must be >= 250, got {args.standby_beacon_interval_ms}")
+        if not (1 <= int(args.lshd_port) <= 65535):
+            raise ValueError(f"lshd-port must be in [1, 65535], got {args.lshd_port}")
+        _validate_node_id("shard_node_id", shard_node_id, 64)
+        _validate_node_id("locale_group", args.locale_group, 32)
+        if len(args.server_group) > 32:
+            raise ValueError("server_group exceeds 32 chars (S-004)")
     try:
         ensure_server_properties(
             server_dir,
@@ -2031,11 +3010,46 @@ def run_wake_server(args: argparse.Namespace, *, backend: str) -> int:
         )
         proxy.start()
 
+        if quicksilver_seeds:
+            beacon_emitter = StandbyBeaconEmitter(
+                workdir=work_root,
+                node_id=shard_node_id,
+                locale_group=args.locale_group,
+                server_group=args.server_group,
+                mc_host=lan_ip,
+                mc_port=public_port,
+                lshd_host=lan_ip,
+                lshd_port=int(args.lshd_port),
+                cluster_secret=cluster_secret,
+                quicksilver_seeds=quicksilver_seeds,
+                is_hibernated_fn=lambda: controller is not None and controller.state == "hibernated",
+                prober=storage_prober,
+                interval_ms=int(args.standby_beacon_interval_ms),
+                peer_only_storage=bool(args.peer_only_storage),
+                include_telemetry_tlv=bool(args.telemetry_tlv),
+            )
+            beacon_emitter.start()
+
+        initial_storage_health = storage_prober.probe() if storage_prober is not None else None
+
         print("=" * 72, flush=True)
         print(f"GoldLeaf Wake-on-Join Server READY (backend={backend})", flush=True)
         print(f"  Connect address  : {lan_ip}:{public_port} (bind={args.bind_addr}:{public_port})", flush=True)
         if args.udp_port:
             print(f"  UDP ports        : {', '.join(args.udp_port)}", flush=True)
+        if initial_storage_health is not None:
+            print(
+                f"  Storage daemon   : {storage_state_name(initial_storage_health.storage_state)} "
+                f"(socket={args.storage_daemon_socket})",
+                flush=True,
+            )
+        if beacon_emitter is not None:
+            print(
+                f"  Standby beacons  : 0x1D every {args.standby_beacon_interval_ms}ms "
+                f"(ephemeral udp:{beacon_emitter.ephemeral_local_port}, seeds={len(quicksilver_seeds)}, "
+                f"tlv={args.telemetry_tlv})",
+                flush=True,
+            )
         print(f"  State            : {controller.state} (resting RAM = 0.0 MiB when hibernated)", flush=True)
         print(f"  SLP cache        : active (status pings & scanners do NOT wake the JVM)", flush=True)
         print(f"  Idle hibernate   : {args.idle_hibernate_s}s after 0 players & 0 connections", flush=True)
@@ -2052,6 +3066,8 @@ def run_wake_server(args: argparse.Namespace, *, backend: str) -> int:
                         "port": public_port,
                         "state": controller.state,
                         "boot_info": boot_info,
+                        "storage_daemon": initial_storage_health.to_dict() if initial_storage_health is not None else None,
+                        "standby_beacon": beacon_emitter.status_snapshot() if beacon_emitter is not None else None,
                     },
                     indent=2,
                 ),
@@ -2060,12 +3076,22 @@ def run_wake_server(args: argparse.Namespace, *, backend: str) -> int:
 
         last_stats_path = pathlib.Path(args.stats_file) if args.stats_file else None
         last_slp_refresh = time.monotonic()
+        last_storage_probe = time.monotonic()
+        storage_probe_interval_s = max(0.25, float(args.standby_beacon_interval_ms) / 1000.0)
 
         while not stop_requested.is_set():
             if shutdown_flag is not None and shutdown_flag.exists():
                 stop_requested.set()
                 break
             time.sleep(0.5)
+
+            if (
+                storage_prober is not None
+                and beacon_emitter is None
+                and (time.monotonic() - last_storage_probe) >= storage_probe_interval_s
+            ):
+                storage_prober.probe()
+                last_storage_probe = time.monotonic()
 
             if last_stats_path is not None:
                 try:
@@ -2082,6 +3108,14 @@ def run_wake_server(args: argparse.Namespace, *, backend: str) -> int:
                                 "wake_failures": proxy.stats.wake_failures,
                                 "forwarded_sessions": proxy.stats.forwarded_sessions,
                                 "last_wake_metrics": proxy.stats.last_wake_metrics,
+                                "storage_daemon": (
+                                    storage_prober.last_snapshot.to_dict()
+                                    if storage_prober is not None and storage_prober.last_snapshot is not None
+                                    else None
+                                ),
+                                "standby_beacon": (
+                                    beacon_emitter.status_snapshot() if beacon_emitter is not None else None
+                                ),
                             },
                             indent=2,
                         ),
@@ -2119,6 +3153,8 @@ def run_wake_server(args: argparse.Namespace, *, backend: str) -> int:
         print(f"[goldleaf-wake] Shutdown complete (clean_stop={clean}).", flush=True)
         return 0 if clean else 1
     finally:
+        if beacon_emitter is not None:
+            beacon_emitter.stop()
         if proxy is not None:
             proxy.stop()
         if cleanup_root and work_root.exists():
@@ -2172,6 +3208,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--pre-hibernate-cmd", default=None, help="Optional host/ns shell command before hibernate")
     p.add_argument("--post-wake-cmd", default=None, help="Optional host/ns shell command after wake")
     p.add_argument("--stats-file", default=None, help="Optional JSON path periodically updated with live wake/SLP stats")
+    p.add_argument("--storage-daemon-socket", default=None, help="Loopback AF_UNIX socket path for :GoldLeaf:storage-daemon (.goldleaf-storage.sock)")
+    p.add_argument("--storage-daemon-timeout-s", type=float, default=DEFAULT_STORAGE_DAEMON_TIMEOUT_S, help="Loopback storage-daemon health probe timeout (s)")
+    p.add_argument("--storage-daemon-node-id", default=None, help="Target storage-daemon node-id (defaults to --shard-node-id)")
+    p.add_argument("--shard-node-id", default=None, help="Shard nodeId advertised in 0x1D standby beacons")
+    p.add_argument("--locale-group", default="default", help="Geo-locale group advertised in 0x1D standby beacons")
+    p.add_argument("--server-group", default="default", help="Server group advertised in 0x1D standby beacons")
+    p.add_argument("--lshd-port", type=int, default=25585, help="Shard LSHD UDP port advertised in 0x1D (never bound by wake supervisor)")
+    p.add_argument("--quicksilver-seed", action="append", default=[], help="Repeatable Quicksilver LSHD UDP seed host:port for 0x1D standby beacons")
+    p.add_argument("--cluster-secret", default=None, help="Shared LSHD A.1.1 cluster secret (defaults to GOLDLEAF_CLUSTER_SECRET env var)")
+    p.add_argument("--standby-beacon-interval-ms", type=int, default=DEFAULT_STANDBY_BEACON_INTERVAL_MS, help="0x1D standby beacon interval in ms (default: 3000)")
+    p.add_argument("--peer-only-storage", action="store_true", help="Set NODE_FLAG_PEER_ONLY_STORAGE on 0x1D standby beacons")
+    p.add_argument(
+        "--telemetry-tlv",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include ADR-042 v1 0xE1 TLV trailer (storageDaemonState) on 0x1D standby beacons (default: enabled)",
+    )
+    p.add_argument("--probe-storage-daemon", action="store_true", help="Probe --storage-daemon-socket once, print JSON status, and exit")
     p.add_argument("--check-caps", action="store_true", help="Print host backend capabilities as JSON and exit")
     # Internal re-exec flags for Tier 2 pasta namespace wrapping
     p.add_argument("--inside-ns", action="store_true", help=argparse.SUPPRESS)
@@ -2183,6 +3237,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+
+    if args.probe_storage_daemon:
+        if not args.storage_daemon_socket:
+            print(
+                json.dumps(
+                    {
+                        "online": False,
+                        "storage_state": STORAGE_STATE_NONE,
+                        "storage_state_name": storage_state_name(STORAGE_STATE_NONE),
+                        "error": "--storage-daemon-socket is required with --probe-storage-daemon",
+                    },
+                    indent=2,
+                )
+            )
+            return 2
+        secret = resolve_cluster_secret(args.cluster_secret)
+        node_id = args.storage_daemon_node_id or args.shard_node_id or socket.gethostname() or "shard-local"
+        try:
+            prober = StorageDaemonLoopbackProber(
+                socket_path=pathlib.Path(args.storage_daemon_socket).expanduser().resolve(),
+                target_node_id=node_id,
+                cluster_secret=secret,
+                timeout_s=args.storage_daemon_timeout_s,
+            )
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {
+                        "online": False,
+                        "storage_state": STORAGE_STATE_OFFLINE,
+                        "storage_state_name": storage_state_name(STORAGE_STATE_OFFLINE),
+                        "error": str(exc),
+                    },
+                    indent=2,
+                )
+            )
+            return 2
+        snap = prober.probe()
+        flags = compute_standby_node_flags(
+            storage_daemon_state=snap.storage_state if snap.reachable else STORAGE_STATE_OFFLINE,
+            peer_only_storage=bool(args.peer_only_storage),
+        )
+        out = snap.to_dict()
+        out["standby_node_flags"] = flags
+        out["node_flag_storage_daemon_online"] = bool(flags & NODE_FLAG_STORAGE_DAEMON_ONLINE)
+        print(json.dumps(out, indent=2))
+        return 0 if snap.is_online else 2
 
     if args.check_caps:
         caps = probe_host_capabilities()

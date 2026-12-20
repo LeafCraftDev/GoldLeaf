@@ -1,0 +1,4554 @@
+{
+  "schema": "goldleaf-compat-gauntlet-report-v1",
+  "generated_at_utc": "2026-12-20T04:17:03Z",
+  "mc_version": "26.3",
+  "goldleaf_jar": "folia-bundler-26.3.local-SNAPSHOT.jar",
+  "goldleaf_jar_sha256": "49ac7ac59135ea6846b12c3f559cf3c23f148c55b3f1dc89a5395fd4da3d86b7",
+  "goldleaf_git_sha": "ea12996052fb",
+  "java_version": "openjdk version \"25.0.5.1\" 2026-11-17",
+  "all_profiles_passed": true,
+  "profiles_run": [
+    "core-smp",
+    "extended-smp-a",
+    "extended-smp-b",
+    "protocol-p2p",
+    "protocol-native",
+    "negative-expected-reject"
+  ],
+  "profiles": {
+    "core-smp": {
+      "profile": "core-smp",
+      "description": "Core 22-plugin multi-region SMP ecosystem stack + ADR-044 GauntletApiProbe",
+      "passed": true,
+      "failures": [],
+      "boot_ready": true,
+      "boot_sec": 242.07,
+      "tps": "\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lServer Health Report\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dOnline Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a732\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dTotal regions: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a732\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dUtilisation: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a777.4\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% / \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73600.0\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d%\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLoad rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.00, \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dGen rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLowest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dMedian Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dHighest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lHighest \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73\u00a7l3\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7l utilisation regions\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dRegion around block \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73[w:'world',39,80,39]\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d:\n    \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a743.5\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% util at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a741.77\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d MSPT at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d TPS\n    Chunks: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73225\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Entities: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a7382\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dRegion around block \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73[w:'world',4039,80,4039]\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d:\n    \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a753.4\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% util at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a751.72\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d MSPT at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d TPS\n    Chunks: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73225\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Entities: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a7394",
+      "probe_status": "GAUNTLET_PROBE_STATUS affinityEntity=2 affinityRegion=2 tailLift=2 blockState=4 sounds=4 entityMut=4 errors=0",
+      "probe_ok": true,
+      "plugins_enabled_green": [
+        "EconomyShopGUI",
+        "FancyHolograms",
+        "FancyNpcs",
+        "HuskHomes",
+        "ajLeaderboards",
+        "AuraSkills",
+        "AxTrade",
+        "BlueMap",
+        "Bolt",
+        "ChestSort",
+        "DeluxeMenus",
+        "Essentials",
+        "FreedomChat",
+        "GauntletApiProbe",
+        "GrimAC",
+        "GSit",
+        "MythicMobs",
+        "packetevents",
+        "Pl3xMap",
+        "PlaceholderAPI",
+        "Towny",
+        "Vault",
+        "ViaVersion"
+      ],
+      "plugins_disabled_red": [],
+      "bots": [
+        {
+          "name": "GauntletBotA",
+          "connected": true,
+          "ever_chunks": 426,
+          "play_packets": 16682,
+          "disconnect_reason": null
+        },
+        {
+          "name": "GauntletBotB",
+          "connected": true,
+          "ever_chunks": 510,
+          "play_packets": 18547,
+          "disconnect_reason": null
+        }
+      ],
+      "compat_cache_classes": 2080,
+      "tick_thread_errors": 0,
+      "uoe_errors": 0,
+      "verify_errors": 0,
+      "total_error_lines": 2,
+      "sample_tick_thread": [],
+      "sample_verify": [],
+      "sample_uoe": [],
+      "sample_errors": [
+        "\u001b[31;1m[21:34:40 ERROR]: No key layers in MapLike[{}]",
+        "\u001b[31;1m[21:35:39 ERROR]: [Essentials] \u001b[38;2;255;85;85mYou are running an unsupported server version!\u001b[0m"
+      ],
+      "cmd_results": {
+        "gauntlet affinity GauntletBotA": "GAUNTLET_AFFINITY_SCHEDULED",
+        "gauntlet affinity GauntletBotB": "GAUNTLET_AFFINITY_SCHEDULED",
+        "gauntlet crossapi GauntletBotA": "GAUNTLET_CROSSAPI_OK target=GauntletBotA",
+        "gauntlet crossapi GauntletBotB": "GAUNTLET_CROSSAPI_OK target=GauntletBotB",
+        "gauntlet taillift GauntletBotA": "GAUNTLET_TAILLIFT_INVOKED target=GauntletBotA",
+        "gauntlet taillift GauntletBotB": "GAUNTLET_TAILLIFT_INVOKED target=GauntletBotB",
+        "essentials": "\u00a76Command Help: \u00a7f/essentials\n\u00a76Description: \u00a7fReloads essentials.\n\u00a76Usage(s);\n/essentials reload \u00a76- Reloads Essentials' config\n/essentials version \u00a76- Gives information about the Essentials version\n/essentials commands",
+        "skills": "\u00a7c\u00a7cError: Console may not execute this command.",
+        "towny version": "[Towny] Towny Version: 0.103.3.0\n\u00a76[Towny] \u00a72Build Information: \u00a7a0dfcdb2\u00a72 on branch \u00a7amaster.",
+        "mm version": "\u00a7e\u00a7m-------------\u00a76\u00a7m========\u00a7e \u00a7x\u00a72\u00a70\u00a7d\u00a7a\u00a7e\u00a79\u00a7lM\u00a7x\u00a72\u00a72\u00a7b\u00a73\u00a7e\u00a7a\u00a7ly\u00a7x\u00a72\u00a73\u00a78\u00a7b\u00a7e\u00a7a\u00a7lt\u00a7x\u00a72\u00a75\u00a76\u00a74\u00a7e\u00a7b\u00a7lh\u00a7x\u00a72\u00a76\u00a73\u00a7c\u00a7e\u00a7b\u00a7li\u00a7x\u00a72\u00a78\u00a71\u00a75\u00a7e\u00a7c\u00a7lc\u00a7e \u00a76\u00a7m========\u00a7e\u00a7m-------------\n \n\u00a76Server Version\u00a7f: 26.3.0 v26_3\u00a77(Paper)\n\u00a76Plugin ",
+        "dm list": "\u00a76Page 1/1 - 3 menus:\n\u00a77**Hover menu name for more info**\u00a7r\n\n\u00a73- advanced_menu.yml\u00a77 - \u00a7aadvanced_menu\u00a7r\n\u00a73- basics_menu.yml\u00a77 - \u00a7abasics_menu\u00a7r\n\u00a73- requirements_menu.yml\u00a77 - \u00a7arequirements_menu\u00a7r",
+        "fancynpcs list": "Syntax: \u00a7x\u00a7f\u00a7f\u00a7c\u00a7c\u00a72\u00a74/fancynpcs \u00a77(version | reload | save | feature_flags)",
+        "fancyholograms list": "Incorrect argument for command\n...holograms list<--[HERE]",
+        "grim": "\u00a7cgrim alerts|brands|consoledebug|debug|dump|help|history|log|perf|profile|reload|sendalert|spectate|stopspectating|testwebhook|verbose|version",
+        "huskhomes about": "",
+        "bolt": "/bolt help <subcommand>\nDisplays command help.",
+        "viaver": "\u00a7aViaVersion \u00a7c5.13.1-SNAPSHOT\n\u00a76Commands:\n\u00a72/viaversion autoteam \u00a77- \u00a76Toggle automatically teaming to prevent colliding.\n\u00a72/viaversion pps \u00a77- \u00a76Shows the packets per second of online players.\n\u00a72/viaversion dontbugme \u00a7",
+        "ajlb list": "",
+        "pl3xmap": "",
+        "shop": "\u00a78[\u00a73EconomyShopGUI\u00a78]\u00a7r TextComponentImpl{content='', children=[TextComponentImpl{content='[', children=[], style=StyleImpl{font=null, color=dark_gray, shadowColor=null, decorations=DecorationMap{obfuscated=not_set, bol",
+        "chestsort": "Unknown or incomplete command. See below for error\nchestsort<--[HERE]"
+      },
+      "plugin_results": {
+        "packetevents": {
+          "id": "packetevents",
+          "name": "PacketEvents",
+          "plugin_name": "packetevents",
+          "version": "2.15.1",
+          "filename": "packetevents-spigot-2.15.1.jar",
+          "sha256": "7574f06ce5bbe2fc6c342c220465eeba4bae95b1aa9765d7ae2c636f370ddd53",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "provider-pe",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 57
+          }
+        },
+        "viaversion": {
+          "id": "viaversion",
+          "name": "ViaVersion",
+          "plugin_name": "ViaVersion",
+          "version": "5.13.1-SNAPSHOT",
+          "filename": "ViaVersion-5.13.1-SNAPSHOT.jar",
+          "sha256": "ec0993ca6a74b6ad5b946427a0a5ff77ac29c39e2c5c70f2b49e256599ddbc5c",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 82
+          }
+        },
+        "grimac": {
+          "id": "grimac",
+          "name": "GrimAC",
+          "plugin_name": "GrimAC",
+          "version": "2.3.75-62963a7",
+          "filename": "grimac-bukkit-2.3.75-62963a7.jar",
+          "sha256": "6ceb9745aa74bdbe687fc86798aecf436c565d0aacd830fcdd926cf6a35495cc",
+          "category": "Anti-Cheat & Security",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 172
+          }
+        },
+        "vaultunlocked": {
+          "id": "vaultunlocked",
+          "name": "VaultUnlocked",
+          "plugin_name": "Vault",
+          "version": "2.21.0",
+          "filename": "VaultUnlocked-2.21.0.jar",
+          "sha256": "4e9fcae67e4fc8253d8025fe82a31ae847b27fff680dcbb29c5af1f7ec9410d3",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 4
+          }
+        },
+        "essentialsx": {
+          "id": "essentialsx",
+          "name": "EssentialsX",
+          "plugin_name": "Essentials",
+          "version": "2.22.0",
+          "filename": "EssentialsX-2.22.0.jar",
+          "sha256": "bda4685105977fca2e209820a9f0ad24275bd103390a03236f38e59bfdac58e6",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 80
+          }
+        },
+        "placeholderapi": {
+          "id": "placeholderapi",
+          "name": "PlaceholderAPI",
+          "plugin_name": "PlaceholderAPI",
+          "version": "2.12.3",
+          "filename": "PlaceholderAPI-2.12.3.jar",
+          "sha256": "fde03259f5af6938f3c33eeb4d814000a1adabf1d2304ce14970be81f609a437",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 29
+          }
+        },
+        "deluxemenus": {
+          "id": "deluxemenus",
+          "name": "DeluxeMenus",
+          "plugin_name": "DeluxeMenus",
+          "version": "1.14.1-Release",
+          "filename": "DeluxeMenus-1.14.1-Release.jar",
+          "sha256": "ec10a1317152aa57d76eec8cb3e1e7dc7f52e45c7a5d742c0baa1e394496ec20",
+          "category": "Shops, Menus & Trading",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 84
+          }
+        },
+        "economyshopgui": {
+          "id": "economyshopgui",
+          "name": "EconomyShopGUI",
+          "plugin_name": "EconomyShopGUI",
+          "version": "7.4.0",
+          "filename": "EconomyShopGUI-7.4.0.jar",
+          "sha256": "122507128283364ce45e1ba7e67c2e495bee20584d84f193d7057db80235866d",
+          "category": "Shops, Menus & Trading",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 32
+          }
+        },
+        "axtrade": {
+          "id": "axtrade",
+          "name": "AxTrade",
+          "plugin_name": "AxTrade",
+          "version": "1.29.0",
+          "filename": "AxTrade-1.29.0.jar",
+          "sha256": "471be1c8caa55153a7abebe305a46127de5364b36eb434596594d89c2c5e4f58",
+          "category": "Shops, Menus & Trading",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 120
+          }
+        },
+        "towny": {
+          "id": "towny",
+          "name": "Towny",
+          "plugin_name": "Towny",
+          "version": "0.103.3.0",
+          "filename": "Towny-0.103.3.0.jar",
+          "sha256": "97d9e741ef8a967564125ad653f86740a4e67db69dc6575ef4c67d2e5b93c719",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 92
+          }
+        },
+        "bolt": {
+          "id": "bolt",
+          "name": "Bolt",
+          "plugin_name": "Bolt",
+          "version": "1.2.37",
+          "filename": "Bolt-1.2.37.jar",
+          "sha256": "a290973a093935df31626aff1841507ee488e90be52a51990f1ff3645aa495a6",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 36
+          }
+        },
+        "auraskills": {
+          "id": "auraskills",
+          "name": "AuraSkills",
+          "plugin_name": "AuraSkills",
+          "version": "2.4.0",
+          "filename": "AuraSkills-2.4.0.jar",
+          "sha256": "de54cbd2e33d65e8b1704751ae4121ed2f5b466ba89c63a1aadf3a3e629d6a40",
+          "category": "Custom Content, Mobs, NPCs & RPG",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 68
+          }
+        },
+        "mythicmobs": {
+          "id": "mythicmobs",
+          "name": "MythicMobs",
+          "plugin_name": "MythicMobs",
+          "version": "5.14.0",
+          "filename": "MythicMobs-5.14.0.jar",
+          "sha256": "664ae11591ed8d78638a711eeb95af18ecd776d032c8da6eb24888704f9efefc",
+          "category": "Custom Content, Mobs, NPCs & RPG",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 65
+          }
+        },
+        "fancynpcs": {
+          "id": "fancynpcs",
+          "name": "FancyNpcs",
+          "plugin_name": "FancyNpcs",
+          "version": "2.12.1+383",
+          "filename": "FancyNpcs-2.12.1+383.jar",
+          "sha256": "2e81e4509dd65f383005439dd3f429f5caeaaf4cfda96b0d5c841999f8282d51",
+          "category": "Custom Content, Mobs, NPCs & RPG",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 106
+          }
+        },
+        "fancyholograms": {
+          "id": "fancyholograms",
+          "name": "FancyHolograms",
+          "plugin_name": "FancyHolograms",
+          "version": "3.0.0-SNAPSHOT.95",
+          "filename": "FancyHolograms-3.0.0-SNAPSHOT.95.jar",
+          "sha256": "d04df3c99e45c326fbacedb276e309e9852f2ae95200e3e275af1e0fed03a5b1",
+          "category": "Holograms, HUD & Leaderboards",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_OPAQUE_UNSAFE",
+              "COMPAT_PACKET_DTO_UNSAFE"
+            ],
+            "info_codes": [],
+            "finding_count": 65
+          }
+        },
+        "huskhomes": {
+          "id": "huskhomes",
+          "name": "HuskHomes",
+          "plugin_name": "HuskHomes",
+          "version": "4.11.2",
+          "filename": "HuskHomes-Paper-4.11.2.jar",
+          "sha256": "61528149601e622b626e7e2b1b09b466df9450972617a53e37a003fc3814b7ca",
+          "category": "Gameplay, Utility & Scripting",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 88
+          }
+        },
+        "ajleaderboards": {
+          "id": "ajleaderboards",
+          "name": "ajLeaderboards",
+          "plugin_name": "ajLeaderboards",
+          "version": "2.11.0-b339",
+          "filename": "ajLeaderboards-2.11.0-b339.jar",
+          "sha256": "6e3ef50effab884992ed3408dc328a635620cc2b27c801f4664ec297ebcf463d",
+          "category": "Holograms, HUD & Leaderboards",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 68
+          }
+        },
+        "chestsort": {
+          "id": "chestsort",
+          "name": "ChestSort",
+          "plugin_name": "ChestSort",
+          "version": "1.3",
+          "filename": "ChestSort-1.3.jar",
+          "sha256": "3ec03860cd3e4605be11c718514a82c9eb0b86036211eefa7cc74e92ce506109",
+          "category": "Gameplay, Utility & Scripting",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_INTAKE_REWRITTEN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [],
+            "info_codes": [],
+            "finding_count": 2
+          }
+        },
+        "gsit": {
+          "id": "gsit",
+          "name": "GSit",
+          "plugin_name": "GSit",
+          "version": "3.9.0",
+          "filename": "GSit-3.9.0.jar",
+          "sha256": "6e27c8624c822fcb438757f6f7081161b650d823d4f227979287a9c1d2b16799",
+          "category": "Gameplay, Utility & Scripting",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 51
+          }
+        },
+        "pl3xmap": {
+          "id": "pl3xmap",
+          "name": "Pl3xMap",
+          "plugin_name": "Pl3xMap",
+          "version": "26.3-557",
+          "filename": "Pl3xMap-26.3-557.jar",
+          "sha256": "d40b44c5fd64fc316c72112f4efc2448164b00f41bf87c74120aaa283ec2d757",
+          "category": "Live Maps",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_SERVER_REFLECTION",
+              "COMPAT_OPAQUE_REFLECTION",
+              "DEVIATION_LCA_READ_ONLY_MCA"
+            ],
+            "info_codes": [
+              "COMPAT_SHADED_UTILITY_JNI"
+            ],
+            "finding_count": 171
+          }
+        },
+        "bluemap-spigot": {
+          "id": "bluemap-spigot",
+          "name": "BlueMap",
+          "plugin_name": "BlueMap",
+          "version": "5.31",
+          "filename": "bluemap-5.31-spigot.jar",
+          "sha256": "8a1b6b9a75a626d351f7b867b41575b8182c2d16e6676c91537c58c616bf4536",
+          "category": "Live Maps",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "DEVIATION_LCA_READ_ONLY_MCA"
+            ],
+            "info_codes": [],
+            "finding_count": 67
+          }
+        },
+        "freedomchat": {
+          "id": "freedomchat",
+          "name": "FreedomChat",
+          "plugin_name": "FreedomChat",
+          "version": "1.7.10",
+          "filename": "FreedomChat-Paper-1.7.10.jar",
+          "sha256": "2b23719fcf64ffa6947634cdf6fdc5f4d12e32bafec7e00efc7fdfa8a56a7be2",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "SAFE",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_READY",
+            "folia_supported": null,
+            "deviation_codes": [],
+            "info_codes": [],
+            "finding_count": 0
+          }
+        }
+      },
+      "log_path": "/var/tmp/goldleaf-ecosystem-gauntlet/profile-core-smp/gauntlet.log"
+    },
+    "extended-smp-a": {
+      "profile": "extended-smp-a",
+      "description": "Extended SMP stack A: protection, world editing, multi-world, logging, holograms, scripting, voice",
+      "passed": true,
+      "failures": [],
+      "boot_ready": true,
+      "boot_sec": 153.03,
+      "tps": "\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lServer Health Report\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dOnline Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a732\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dTotal regions: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a732\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dUtilisation: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a768.7\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% / \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73600.0\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d%\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLoad rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.00, \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dGen rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731.80\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLowest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dMedian Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dHighest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lHighest \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73\u00a7l3\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7l utilisation regions\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dRegion around block \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73[w:'world',4007,80,4007]\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d:\n    \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a734.9\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% util at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a732.43\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d MSPT at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d TPS\n    Chunks: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73210\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Entities: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a7387\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dRegion around block \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73[w:'world',39,80,23]\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d:\n    \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a743.7\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% util at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a741.84\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d MSPT at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d TPS\n    Chunks: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73119\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Entities: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a7381",
+      "probe_status": "",
+      "probe_ok": true,
+      "plugins_enabled_green": [
+        "Chunky",
+        "BentoBox",
+        "CoreProtect",
+        "DecentHolograms",
+        "Essentials",
+        "GriefPrevention",
+        "LuckPerms",
+        "Multiverse-Core",
+        "PlaceholderAPI",
+        "SimpleTpa",
+        "Skript",
+        "TAB",
+        "Vault",
+        "voicechat",
+        "WorldEdit",
+        "WorldGuard"
+      ],
+      "plugins_disabled_red": [],
+      "bots": [
+        {
+          "name": "GauntletBotA",
+          "connected": true,
+          "ever_chunks": 303,
+          "play_packets": 9600,
+          "disconnect_reason": null
+        },
+        {
+          "name": "GauntletBotB",
+          "connected": true,
+          "ever_chunks": 400,
+          "play_packets": 10729,
+          "disconnect_reason": null
+        }
+      ],
+      "compat_cache_classes": 3927,
+      "tick_thread_errors": 0,
+      "uoe_errors": 0,
+      "verify_errors": 0,
+      "total_error_lines": 2,
+      "sample_tick_thread": [],
+      "sample_verify": [],
+      "sample_uoe": [],
+      "sample_errors": [
+        "\u001b[31;1m[21:38:32 ERROR]: No key layers in MapLike[{}]",
+        "\u001b[31;1m[21:39:10 ERROR]: [Essentials] \u001b[38;2;255;85;85mYou are running an unsupported server version!\u001b[0m"
+      ],
+      "cmd_results": {
+        "lp info": "",
+        "co status": "",
+        "wg version": "\u00a7dWorldGuard 7.0.22\n\u00a7dhttp://www.enginehub.org\n\u00a77----------- Platforms -----------\n\u00a77* Bukkit-Official (7.0.22+2435-44efcc1)",
+        "dh version": "\u00a7fThis server is running \u00a73DecentHolograms v2.10.2\u00a7f by \u00a7bd0by\u00a7f: \n\u00a7f- \u00a77https://www.spigotmc.org/resources/96927/\n\u00a7f- \u00a77https://modrinth.com/plugin/decentholograms",
+        "chunky version": "Incorrect argument for command\nchunky version<--[HERE]",
+        "mv list": "\u00a7c\u00a76====[ Multiverse World List ]====\n\u00a7c\u00a77[Page 1 of 1]\n\u00a79world - \u00a7aNORMAL\n\u00a79world_nether - \u00a7cNETHER\n\u00a79world_the_end - \u00a7bTHE_END\n\u00a79\n\u00a79\n\u00a79\n\u00a79\n\u00a79",
+        "sk version": "Usage: \u00a76/skript \u00a7c...\n   \u00a7elist/show \u00a78- \u00a7fLists all enabled and disabled scripts\n   \u00a7ehelp \u00a78- \u00a7fPrints this help message. Use '/skript reload/enable/disable/update' to get more info\n   \u00a7erestore/dump \u00a78- \u00a7fStores load",
+        "bentobox version": "\u00a72Running \u00a73PAPER 26.3\u00a72.\n(26.3-DEV-ea12996 [Folia] (MC: 26.3))\n\u00a72BentoBox version: \u00a733.26.0\n\u00a72Database: \u00a73JSON\nLoaded Game Worlds:\nLoaded Addons:"
+      },
+      "plugin_results": {
+        "luckperms": {
+          "id": "luckperms",
+          "name": "LuckPerms",
+          "plugin_name": "LuckPerms",
+          "version": "5.5.95",
+          "filename": "LuckPerms-Bukkit-5.5.95.jar",
+          "sha256": "f559bad1effa0eaa00f44191d13512dcce962f271186043ed7ee1c10f39f36cf",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "SAFE",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [],
+            "info_codes": [],
+            "finding_count": 0
+          }
+        },
+        "vaultunlocked": {
+          "id": "vaultunlocked",
+          "name": "VaultUnlocked",
+          "plugin_name": "Vault",
+          "version": "2.21.0",
+          "filename": "VaultUnlocked-2.21.0.jar",
+          "sha256": "4e9fcae67e4fc8253d8025fe82a31ae847b27fff680dcbb29c5af1f7ec9410d3",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 4
+          }
+        },
+        "essentialsx": {
+          "id": "essentialsx",
+          "name": "EssentialsX",
+          "plugin_name": "Essentials",
+          "version": "2.22.0",
+          "filename": "EssentialsX-2.22.0.jar",
+          "sha256": "bda4685105977fca2e209820a9f0ad24275bd103390a03236f38e59bfdac58e6",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 80
+          }
+        },
+        "placeholderapi": {
+          "id": "placeholderapi",
+          "name": "PlaceholderAPI",
+          "plugin_name": "PlaceholderAPI",
+          "version": "2.12.3",
+          "filename": "PlaceholderAPI-2.12.3.jar",
+          "sha256": "fde03259f5af6938f3c33eeb4d814000a1adabf1d2304ce14970be81f609a437",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 29
+          }
+        },
+        "worldedit": {
+          "id": "worldedit",
+          "name": "WorldEdit",
+          "plugin_name": "WorldEdit",
+          "version": "7.4.7-beta-01",
+          "filename": "worldedit-bukkit-7.4.7-beta-01.jar",
+          "sha256": "2c93b35abf43251dc82f07cdf22fc1c9496498228359a31267b797970ad0883e",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 125
+          }
+        },
+        "worldguard": {
+          "id": "worldguard",
+          "name": "WorldGuard",
+          "plugin_name": "WorldGuard",
+          "version": "7.0.22",
+          "filename": "worldguard-bukkit-7.0.22.jar",
+          "sha256": "63cd44720f57312dc23bdeddab8996c4a9453f977ed7fece546fedb916e42291",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 12
+          }
+        },
+        "coreprotect": {
+          "id": "coreprotect",
+          "name": "CoreProtect CE",
+          "plugin_name": "CoreProtect",
+          "version": "25.0",
+          "filename": "CoreProtect-CE-25.0.jar",
+          "sha256": "830ae2ed497dd9859444bc7ac675b1c23f064bfdb5edeae19a5d319279c06fed",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 120
+          }
+        },
+        "griefprevention": {
+          "id": "griefprevention",
+          "name": "GriefPrevention",
+          "plugin_name": "GriefPrevention",
+          "version": "16.18.8",
+          "filename": "GriefPrevention-16.18.8.jar",
+          "sha256": "83d199575808ddbab49de36990b99ed1e5549a8c4e844a9906ac30e90fe51701",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION",
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 25
+          }
+        },
+        "simpletpa": {
+          "id": "simpletpa",
+          "name": "SimpleTpa",
+          "plugin_name": "SimpleTpa",
+          "version": "8.0",
+          "filename": "SimpleTpa-8.0.jar",
+          "sha256": "8ff234493dd3878441e3e61ada45b0bb2d693ee667b9040a94c3774407a47d3b",
+          "category": "Gameplay, Utility & Scripting",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 3
+          }
+        },
+        "multiverse-core": {
+          "id": "multiverse-core",
+          "name": "Multiverse-Core",
+          "plugin_name": "Multiverse-Core",
+          "version": "5.8.3-pre",
+          "filename": "multiverse-core-5.8.3-pre.jar",
+          "sha256": "bb00713ca9f91f624d14be3632af9c0f6ccc88845f94fc53d00353f3b59cd488",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 95
+          }
+        },
+        "chunky": {
+          "id": "chunky",
+          "name": "Chunky",
+          "plugin_name": "Chunky",
+          "version": "1.5.120",
+          "filename": "Chunky-Paper-1.5.120.jar",
+          "sha256": "9a389d6f33b6eb26c69dee6054e45877acca5a49aa26850c67ebdf43113d1b4a",
+          "category": "Protection, Claims & World Management",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "DEVIATION_LCA_READ_ONLY_MCA"
+            ],
+            "info_codes": [],
+            "finding_count": 7
+          }
+        },
+        "decentholograms": {
+          "id": "decentholograms",
+          "name": "DecentHolograms",
+          "plugin_name": "DecentHolograms",
+          "version": "2.10.2",
+          "filename": "DecentHolograms-2.10.2.jar",
+          "sha256": "99bc2b7b0af7846cc45d5800ea0acfae6846d479e048b8e5995c5afa53df27be",
+          "category": "Holograms, HUD & Leaderboards",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 99
+          }
+        },
+        "tab": {
+          "id": "tab",
+          "name": "TAB",
+          "plugin_name": "TAB",
+          "version": "6.2.1",
+          "filename": "TAB-6.2.1.jar",
+          "sha256": "0b6a21af6fd3b113c05821daaed00ff92234a84ca94b29b3aec0ef1bd313b8a9",
+          "category": "Holograms, HUD & Leaderboards",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 90
+          }
+        },
+        "bentobox": {
+          "id": "bentobox",
+          "name": "BentoBox",
+          "plugin_name": "BentoBox",
+          "version": "3.26.0",
+          "filename": "BentoBox-3.26.0.jar",
+          "sha256": "bfbdd91cfcde5a47b17ba1bd79a2672f4dc469187707a5040775acc2e7c202fa",
+          "category": "Gameplay, Utility & Scripting",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "DEVIATION_LCA_READ_ONLY_MCA",
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 52
+          }
+        },
+        "skript": {
+          "id": "skript",
+          "name": "Skript",
+          "plugin_name": "Skript",
+          "version": "2.17.2",
+          "filename": "Skript-2.17.2.jar",
+          "sha256": "046d28f809b1d8834dad34ea91d727e4b25e8a2b587cbb9c80bd98482659866a",
+          "category": "Gameplay, Utility & Scripting",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 48
+          }
+        },
+        "voicechat": {
+          "id": "voicechat",
+          "name": "Simple Voice Chat",
+          "plugin_name": "voicechat",
+          "version": "2.6.28",
+          "filename": "voicechat-bukkit-2.6.28.jar",
+          "sha256": "0765ea4edcd45e244fd2aa2f96d5ccaebb29494903e7186f39ea300d575718bc",
+          "category": "Gameplay, Utility & Scripting",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 20
+          }
+        }
+      },
+      "log_path": "/var/tmp/goldleaf-ecosystem-gauntlet/profile-extended-smp-a/gauntlet.log"
+    },
+    "extended-smp-b": {
+      "profile": "extended-smp-b",
+      "description": "Extended SMP stack B: custom content/models, chest shops, auth, analytics, skins, disguises, moderation, Discord",
+      "passed": true,
+      "failures": [],
+      "boot_ready": true,
+      "boot_sec": 250.06,
+      "tps": "\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lServer Health Report\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dOnline Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dTotal regions: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dUtilisation: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a775.4\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% / \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73600.0\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d%\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLoad rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.00, \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dGen rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731.13\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLowest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dMedian Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dHighest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lHighest \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73\u00a7l3\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7l utilisation regions\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dRegion around block \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73[w:'world',4007,80,4007]\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d:\n    \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a735.1\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% util at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a732.55\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d MSPT at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d TPS\n    Chunks: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73225\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Entities: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a7381",
+      "probe_status": "",
+      "probe_ok": true,
+      "plugins_enabled_green": [
+        "BetterModel",
+        "AuthMe",
+        "CraftEngine",
+        "Essentials",
+        "LibertyBans",
+        "LibsDisguises",
+        "LuckPerms",
+        "packetevents",
+        "PlaceholderAPI",
+        "Plan",
+        "QuickShop-Hikari",
+        "SkinsRestorer",
+        "Vault",
+        "ViaBackwards",
+        "ViaVersion"
+      ],
+      "plugins_disabled_red": [
+        "DiscordSRV"
+      ],
+      "bots": [
+        {
+          "name": "GauntletBotA",
+          "connected": true,
+          "ever_chunks": 243,
+          "play_packets": 2712,
+          "disconnect_reason": "\n\b\u0000\ttranslate\u0000\u001dmultiplayer.disconnect.flying\u0000"
+        },
+        {
+          "name": "GauntletBotB",
+          "connected": true,
+          "ever_chunks": 309,
+          "play_packets": 9914,
+          "disconnect_reason": null
+        }
+      ],
+      "compat_cache_classes": 669,
+      "tick_thread_errors": 0,
+      "uoe_errors": 0,
+      "verify_errors": 0,
+      "total_error_lines": 5,
+      "sample_tick_thread": [],
+      "sample_verify": [],
+      "sample_uoe": [],
+      "sample_errors": [
+        "\u001b[31;1m[22:15:29 ERROR]: No key layers in MapLike[{}]",
+        "\u001b[31;1m[22:16:18 ERROR]: [Essentials] \u001b[38;2;255;85;85mYou are running an unsupported server version!\u001b[0m",
+        "\u001b[31;1m[22:16:19 ERROR]: [DiscordSRV] No bot token has been set in the config; a bot token is required to connect to Discord.",
+        "\u001b[31;1m[22:16:19 ERROR]: [LibsDisguises] Check for BisectHosting failed! Connection error?",
+        "\u001b[31;1m[22:16:26 ERROR]: [Plan] Failed to enable geolocation."
+      ],
+      "cmd_results": {
+        "plan info": "",
+        "qs about": "\u00a7b\u00a7lQuickShop \u00a7e\u00a7lHikari\n\u00a7bVersion \u00a7e>>\u00a7b \u00a7a6.3.0.5\n\u00a7bRelease \u00a7e>>\u00a7b \u00a7a[Unstable]\n\u00a7bDevelopers \u00a7e>>\u00a7b \u00a7x\u00a72\u00a71\u00a78\u00a7b\u00a7f\u00a7f[View contributors on GitHub]\n\u00a7bLocalized members \u00a76(en_us)\u00a7b: \u00a7e>>\u00a7b \u00a7aGhost_chu, Andre_601\n  \u00a7e+ \u00a7x\u00a74\u00a7",
+        "bm version": "\u00a7a\u00a7l [!] \u00a7rSearching version, please wait...",
+        "ce version": "Incorrect argument for command\nce version<--[HERE]",
+        "authme version": "\u00a76==========[ AuthMeReloaded ABOUT ]==========\n\u00a76Version: \u00a7fAuthMeReloaded v6.0.1\u00a77 (build: 2770)\n\u00a76Authors:\n \u00a7fGabriele C.\u00a77 // \u00a7fsgdc3\u00a77\u00a7o (Project manager, Contributor)\n \u00a7fLucas J.\u00a77 // \u00a7fljacqu\u00a77\u00a7o (Main Developer)\n ",
+        "libertybans": "\u00a79----------------------------------------------------------\n\u00a7d\u00a7lLibertyBans \u00a7e\u00a7l1.2.0-M1 \u00a77on GoldLeaf (Bukkit) 26.3-DEV-ea12996 [Folia] (MC: 26.3)\u00a7f\n\u00a77The be-all, end-all of discipline.\nhttps://github.com/A248/LibertyB"
+      },
+      "plugin_results": {
+        "packetevents": {
+          "id": "packetevents",
+          "name": "PacketEvents",
+          "plugin_name": "packetevents",
+          "version": "2.15.1",
+          "filename": "packetevents-spigot-2.15.1.jar",
+          "sha256": "7574f06ce5bbe2fc6c342c220465eeba4bae95b1aa9765d7ae2c636f370ddd53",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "provider-pe",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 57
+          }
+        },
+        "luckperms": {
+          "id": "luckperms",
+          "name": "LuckPerms",
+          "plugin_name": "LuckPerms",
+          "version": "5.5.95",
+          "filename": "LuckPerms-Bukkit-5.5.95.jar",
+          "sha256": "f559bad1effa0eaa00f44191d13512dcce962f271186043ed7ee1c10f39f36cf",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "SAFE",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [],
+            "info_codes": [],
+            "finding_count": 0
+          }
+        },
+        "vaultunlocked": {
+          "id": "vaultunlocked",
+          "name": "VaultUnlocked",
+          "plugin_name": "Vault",
+          "version": "2.21.0",
+          "filename": "VaultUnlocked-2.21.0.jar",
+          "sha256": "4e9fcae67e4fc8253d8025fe82a31ae847b27fff680dcbb29c5af1f7ec9410d3",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 4
+          }
+        },
+        "essentialsx": {
+          "id": "essentialsx",
+          "name": "EssentialsX",
+          "plugin_name": "Essentials",
+          "version": "2.22.0",
+          "filename": "EssentialsX-2.22.0.jar",
+          "sha256": "bda4685105977fca2e209820a9f0ad24275bd103390a03236f38e59bfdac58e6",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 80
+          }
+        },
+        "placeholderapi": {
+          "id": "placeholderapi",
+          "name": "PlaceholderAPI",
+          "plugin_name": "PlaceholderAPI",
+          "version": "2.12.3",
+          "filename": "PlaceholderAPI-2.12.3.jar",
+          "sha256": "fde03259f5af6938f3c33eeb4d814000a1adabf1d2304ce14970be81f609a437",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 29
+          }
+        },
+        "viaversion": {
+          "id": "viaversion",
+          "name": "ViaVersion",
+          "plugin_name": "ViaVersion",
+          "version": "5.13.1-SNAPSHOT",
+          "filename": "ViaVersion-5.13.1-SNAPSHOT.jar",
+          "sha256": "ec0993ca6a74b6ad5b946427a0a5ff77ac29c39e2c5c70f2b49e256599ddbc5c",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 82
+          }
+        },
+        "viabackwards": {
+          "id": "viabackwards",
+          "name": "ViaBackwards",
+          "plugin_name": "ViaBackwards",
+          "version": "5.13.0",
+          "filename": "ViaBackwards-5.13.0.jar",
+          "sha256": "e4917afcbce7035c4fa8ae1e719ad1230f1827325f9fe2adc4aae1404092dc35",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "SAFE",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [],
+            "info_codes": [],
+            "finding_count": 0
+          }
+        },
+        "skinsrestorer": {
+          "id": "skinsrestorer",
+          "name": "SkinsRestorer",
+          "plugin_name": "SkinsRestorer",
+          "version": "15.12.7",
+          "filename": "SkinsRestorer.jar",
+          "sha256": "d0e39d8bb2032e53a23ef9c9fc19bc2b8d0c08a130e28a77a9754089b4a1ccc3",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION",
+              "COMPAT_PACKET_DTO_UNSAFE",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 189
+          }
+        },
+        "quickshop-hikari": {
+          "id": "quickshop-hikari",
+          "name": "QuickShop-Hikari",
+          "plugin_name": "QuickShop-Hikari",
+          "version": "6.3.0.5",
+          "filename": "QuickShop-Hikari-6.3.0.5.jar",
+          "sha256": "71426669cb38edd7dda09c2a969ae8288fc29790e859d972b4cb79b7f61e4294",
+          "category": "Shops, Menus & Trading",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 35
+          }
+        },
+        "plan": {
+          "id": "plan",
+          "name": "Plan (Player Analytics)",
+          "plugin_name": "Plan",
+          "version": "5.9-build-3979",
+          "filename": "Plan-5.9-dev-build-3979.jar",
+          "sha256": "a74bfdbc1e4d3849c1b1312db4eaf7e513604889b7a69c0ccfd035738eb132a9",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 147
+          }
+        },
+        "authme-folia": {
+          "id": "authme-folia",
+          "name": "AuthMeReloaded (Folia)",
+          "plugin_name": "AuthMe",
+          "version": "6.0.1",
+          "filename": "AuthMe-6.0.1-Folia.jar",
+          "sha256": "7c5f57fc0ae0f8a522a4d6695c6a54618761c94c859758b7375e5b2ea49eec65",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 9
+          }
+        },
+        "libertybans": {
+          "id": "libertybans",
+          "name": "LibertyBans",
+          "plugin_name": "LibertyBans",
+          "version": "1.2.0-M1",
+          "filename": "LibertyBans_Release-1.2.0-M1.jar",
+          "sha256": "0ffc1ebea7ef753a10a04a9f462c52c8815a43ae0eac716f474fe9655b389951",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 3
+          }
+        },
+        "libsdisguises": {
+          "id": "libsdisguises",
+          "name": "LibsDisguises",
+          "plugin_name": "LibsDisguises",
+          "version": "26.12.15",
+          "filename": "LibsDisguises-26.12.15-Github.jar",
+          "sha256": "3efcd58e71189191fa0d7e9aca5dd50e21f012b5597b89d4cd11494be2b45905",
+          "category": "Custom Content, Mobs, NPCs & RPG",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 76
+          }
+        },
+        "bettermodel": {
+          "id": "bettermodel",
+          "name": "BetterModel",
+          "plugin_name": "BetterModel",
+          "version": "3.9.0-SNAPSHOT-564",
+          "filename": "bettermodel-3.9.0-SNAPSHOT-564-paper.jar",
+          "sha256": "1db5ba4eef4128dff4a9a33ca52d261e59b59eceb4b646199445a5189b9f7c93",
+          "category": "Custom Content, Mobs, NPCs & RPG",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 98
+          }
+        },
+        "craftengine": {
+          "id": "craftengine",
+          "name": "CraftEngine",
+          "plugin_name": "CraftEngine",
+          "version": "26.11",
+          "filename": "craft-engine-bukkit-plugin-26.11.jar",
+          "sha256": "e742599c58e8ee65c54bcc4a3c55bee2b319af45a53173eb70cabf303051acb9",
+          "category": "Custom Content, Mobs, NPCs & RPG",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [
+              "COMPAT_SHADED_UTILITY_JNI",
+              "COMPAT_PLUGIN_SIDECAR_MCA"
+            ],
+            "finding_count": 69
+          }
+        },
+        "discordsrv": {
+          "id": "discordsrv",
+          "name": "DiscordSRV",
+          "plugin_name": "DiscordSRV",
+          "version": "1.30.5",
+          "filename": "DiscordSRV-Build-1.30.5.jar",
+          "sha256": "ef2fa1f2eb146c7c77412b7190a7dd33f1fc91282683fe45407739554c8aefef",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "none",
+          "expected_runtime": "CONFIG_REQUIRED",
+          "runtime_status": "DISABLED_SELF",
+          "runtime_detail": "Loaded and self-disabled (RED in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 216
+          }
+        }
+      },
+      "log_path": "/var/tmp/goldleaf-ecosystem-gauntlet/profile-extended-smp-b/gauntlet.log"
+    },
+    "protocol-p2p": {
+      "profile": "protocol-p2p",
+      "description": "ProtocolLib compatibility via PacketEvents + ProtocolLib2PacketEvents bridge under live bot traffic",
+      "passed": true,
+      "failures": [],
+      "boot_ready": true,
+      "boot_sec": 102.03,
+      "tps": "\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lServer Health Report\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dOnline Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dTotal regions: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dUtilisation: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a775.5\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% / \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73600.0\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d%\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLoad rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.00, \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dGen rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.73\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLowest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dMedian Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dHighest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lHighest \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73\u00a7l3\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7l utilisation regions\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dRegion around block \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73[w:'world',4119,80,4023]\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d:\n    \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a735.1\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% util at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a732.55\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d MSPT at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d TPS\n    Chunks: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73182\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Entities: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a7383",
+      "probe_status": "",
+      "probe_ok": true,
+      "plugins_enabled_green": [
+        "AuthMe",
+        "Essentials",
+        "FastLogin",
+        "InteractiveChat",
+        "LuckPerms",
+        "Orebfuscator",
+        "packetevents",
+        "PlaceholderAPI",
+        "ProtocolLib2PacketEvents",
+        "Vault"
+      ],
+      "plugins_disabled_red": [],
+      "bots": [
+        {
+          "name": "GauntletBotA",
+          "connected": true,
+          "ever_chunks": 228,
+          "play_packets": 2825,
+          "disconnect_reason": "\n\b\u0000\ttranslate\u0000\u001dmultiplayer.disconnect.flying\u0000"
+        },
+        {
+          "name": "GauntletBotB",
+          "connected": true,
+          "ever_chunks": 298,
+          "play_packets": 9035,
+          "disconnect_reason": null
+        }
+      ],
+      "compat_cache_classes": 1312,
+      "tick_thread_errors": 0,
+      "uoe_errors": 0,
+      "verify_errors": 0,
+      "total_error_lines": 1054,
+      "sample_tick_thread": [],
+      "sample_verify": [],
+      "sample_uoe": [],
+      "sample_errors": [
+        "\u001b[31;1m[22:07:47 ERROR]: No key layers in MapLike[{}]",
+        "\u001b[31;1m[22:08:28 ERROR]: [Essentials] \u001b[38;2;255;85;85mYou are running an unsupported server version!\u001b[0m",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationSyncListener] Error while handling sending of PLAY.SERVER.CHUNK_DATA",
+        "\u001b[31;1m[22:08:38 ERROR]: [ProtocolLib2PacketEvents] [ObfuscationAsyncListener] Error in asynchronous handling of PLAY.SERVER.CHUNK_DATA"
+      ],
+      "cmd_results": {
+        "ofc version": "/ofc [dump]",
+        "ic version": "Unknown command. Type \"/help\" for help.",
+        "protocol version": "ProtocolLib API 5.4.0 / P2P 5.4.0"
+      },
+      "plugin_results": {
+        "packetevents": {
+          "id": "packetevents",
+          "name": "PacketEvents",
+          "plugin_name": "packetevents",
+          "version": "2.15.1",
+          "filename": "packetevents-spigot-2.15.1.jar",
+          "sha256": "7574f06ce5bbe2fc6c342c220465eeba4bae95b1aa9765d7ae2c636f370ddd53",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "provider-pe",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 57
+          }
+        },
+        "p2p-bridge": {
+          "id": "p2p-bridge",
+          "name": "ProtocolLib2PacketEvents",
+          "plugin_name": "ProtocolLib2PacketEvents",
+          "version": "1.0.6",
+          "filename": "ProtocolLib2PacketEvents-1.0.6.jar",
+          "sha256": "f72586e4c495bf7c8ef3738a24dcc70226912e10376c186d8f7825ae2a55166e",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 77
+          }
+        },
+        "luckperms": {
+          "id": "luckperms",
+          "name": "LuckPerms",
+          "plugin_name": "LuckPerms",
+          "version": "5.5.95",
+          "filename": "LuckPerms-Bukkit-5.5.95.jar",
+          "sha256": "f559bad1effa0eaa00f44191d13512dcce962f271186043ed7ee1c10f39f36cf",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "SAFE",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [],
+            "info_codes": [],
+            "finding_count": 0
+          }
+        },
+        "vaultunlocked": {
+          "id": "vaultunlocked",
+          "name": "VaultUnlocked",
+          "plugin_name": "Vault",
+          "version": "2.21.0",
+          "filename": "VaultUnlocked-2.21.0.jar",
+          "sha256": "4e9fcae67e4fc8253d8025fe82a31ae847b27fff680dcbb29c5af1f7ec9410d3",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 4
+          }
+        },
+        "essentialsx": {
+          "id": "essentialsx",
+          "name": "EssentialsX",
+          "plugin_name": "Essentials",
+          "version": "2.22.0",
+          "filename": "EssentialsX-2.22.0.jar",
+          "sha256": "bda4685105977fca2e209820a9f0ad24275bd103390a03236f38e59bfdac58e6",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 80
+          }
+        },
+        "placeholderapi": {
+          "id": "placeholderapi",
+          "name": "PlaceholderAPI",
+          "plugin_name": "PlaceholderAPI",
+          "version": "2.12.3",
+          "filename": "PlaceholderAPI-2.12.3.jar",
+          "sha256": "fde03259f5af6938f3c33eeb4d814000a1adabf1d2304ce14970be81f609a437",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 29
+          }
+        },
+        "authme-folia": {
+          "id": "authme-folia",
+          "name": "AuthMeReloaded (Folia)",
+          "plugin_name": "AuthMe",
+          "version": "6.0.1",
+          "filename": "AuthMe-6.0.1-Folia.jar",
+          "sha256": "7c5f57fc0ae0f8a522a4d6695c6a54618761c94c859758b7375e5b2ea49eec65",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 9
+          }
+        },
+        "orebfuscator": {
+          "id": "orebfuscator",
+          "name": "Orebfuscator",
+          "plugin_name": "Orebfuscator",
+          "version": "5.6.2",
+          "filename": "orebfuscator-bukkit-5.6.2.jar",
+          "sha256": "a9c2979d93e188408dbe08c707596781fb8bef2b07f2b7a6f3e204527efd5411",
+          "category": "Anti-Cheat & Security",
+          "packet_library": "protocollib-hard",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 84
+          }
+        },
+        "interactivechat": {
+          "id": "interactivechat",
+          "name": "InteractiveChat",
+          "plugin_name": "InteractiveChat",
+          "version": "2026.1.4.0",
+          "filename": "InteractiveChat-2026.1.4.0.jar",
+          "sha256": "19e8778bb34676eb4e0fb80139c60b4042c67f4cafac08217ce1daca88e39190",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "protocollib-optional",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 202
+          }
+        },
+        "fastlogin": {
+          "id": "fastlogin",
+          "name": "FastLogin",
+          "plugin_name": "FastLogin",
+          "version": "1.12-SNAPSHOT",
+          "filename": "FastLoginBukkit.jar",
+          "sha256": "f758d0c3be28990860d334c9ce79b2f342c998f7d2fb4c423d41f1479a58671a",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "protocollib-optional",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 65
+          }
+        }
+      },
+      "log_path": "/var/tmp/goldleaf-ecosystem-gauntlet/profile-protocol-p2p/gauntlet.log"
+    },
+    "protocol-native": {
+      "profile": "protocol-native",
+      "description": "ProtocolLib 5.5.0-SNAPSHOT dev-build live bot packet-flow verification",
+      "passed": true,
+      "failures": [],
+      "boot_ready": true,
+      "boot_sec": 108.03,
+      "tps": "\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lServer Health Report\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dOnline Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dTotal regions: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dUtilisation: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a775.0\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% / \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73600.0\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d%\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLoad rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.00, \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dGen rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.73\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLowest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dMedian Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dHighest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lHighest \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73\u00a7l3\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7l utilisation regions\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dRegion around block \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73[w:'world',4007,80,4007]\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d:\n    \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a734.7\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% util at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a732.34\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d MSPT at \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d TPS\n    Chunks: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73225\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a731\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d Entities: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a7381",
+      "probe_status": "",
+      "probe_ok": true,
+      "plugins_enabled_green": [
+        "AuthMe",
+        "Essentials",
+        "FastLogin",
+        "InteractiveChat",
+        "LuckPerms",
+        "Orebfuscator",
+        "PlaceholderAPI",
+        "ProtocolLib",
+        "Vault"
+      ],
+      "plugins_disabled_red": [],
+      "bots": [
+        {
+          "name": "GauntletBotA",
+          "connected": true,
+          "ever_chunks": 243,
+          "play_packets": 2380,
+          "disconnect_reason": "\n\b\u0000\ttranslate\u0000\u001dmultiplayer.disconnect.flying\u0000"
+        },
+        {
+          "name": "GauntletBotB",
+          "connected": true,
+          "ever_chunks": 295,
+          "play_packets": 9035,
+          "disconnect_reason": null
+        }
+      ],
+      "compat_cache_classes": 1214,
+      "tick_thread_errors": 0,
+      "uoe_errors": 0,
+      "verify_errors": 0,
+      "total_error_lines": 37,
+      "sample_tick_thread": [],
+      "sample_verify": [],
+      "sample_uoe": [],
+      "sample_errors": [
+        "\u001b[31;1m[22:10:04 ERROR]: No key layers in MapLike[{}]",
+        "\u001b[31;1m[22:10:52 ERROR]: [PlaceholderAPI] Failed to download anti malware hash check list from https://check.placeholderapi.com",
+        "\u001b[31;1m[22:10:57 ERROR]: [Essentials] \u001b[38;2;255;85;85mYou are running an unsupported server version!\u001b[0m",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onPacketSending(PacketEvent) for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: Parameters: ",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onPacketSending(PacketEvent) for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: Parameters: ",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onPacketSending(PacketEvent) for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onAsyncPacket() for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: Parameters: ",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onAsyncPacket() for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onAsyncPacket() for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onPacketSending(PacketEvent) for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: Parameters: ",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onAsyncPacket() for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onPacketSending(PacketEvent) for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: Parameters: ",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onAsyncPacket() for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: [Orebfuscator] Unhandled exception occurred in onPacketSending(PacketEvent) for Orebfuscator",
+        "\u001b[31;1m[22:11:07 ERROR]: Parameters: "
+      ],
+      "cmd_results": {
+        "protocol version": "\u00a7aProtocolLib\u00a7f v\u00a7a5.5.0-SNAPSHOT\n\u00a7fAuthors: \u00a7admulloy2\u00a7f and \u00a7aComphenix\n\u00a7fIssues: \u00a7ahttps://github.com/dmulloy2/ProtocolLib/issues",
+        "ofc version": "/ofc [dump]",
+        "ic version": "Unknown command. Type \"/help\" for help."
+      },
+      "plugin_results": {
+        "protocollib-dev": {
+          "id": "protocollib-dev",
+          "name": "ProtocolLib (dev-build)",
+          "plugin_name": "ProtocolLib",
+          "version": "5.5.0-SNAPSHOT",
+          "filename": "ProtocolLib-dev-build.jar",
+          "sha256": "66dfd1a5a6be39f13a36318953e647dcf45d5baaf04c9e8b9c4d8fdcc039aab3",
+          "category": "Protocol & Cross-Version",
+          "packet_library": "provider-pl",
+          "expected_runtime": "PROBE",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 121
+          }
+        },
+        "luckperms": {
+          "id": "luckperms",
+          "name": "LuckPerms",
+          "plugin_name": "LuckPerms",
+          "version": "5.5.95",
+          "filename": "LuckPerms-Bukkit-5.5.95.jar",
+          "sha256": "f559bad1effa0eaa00f44191d13512dcce962f271186043ed7ee1c10f39f36cf",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "SAFE",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [],
+            "info_codes": [],
+            "finding_count": 0
+          }
+        },
+        "vaultunlocked": {
+          "id": "vaultunlocked",
+          "name": "VaultUnlocked",
+          "plugin_name": "Vault",
+          "version": "2.21.0",
+          "filename": "VaultUnlocked-2.21.0.jar",
+          "sha256": "4e9fcae67e4fc8253d8025fe82a31ae847b27fff680dcbb29c5af1f7ec9410d3",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 4
+          }
+        },
+        "essentialsx": {
+          "id": "essentialsx",
+          "name": "EssentialsX",
+          "plugin_name": "Essentials",
+          "version": "2.22.0",
+          "filename": "EssentialsX-2.22.0.jar",
+          "sha256": "bda4685105977fca2e209820a9f0ad24275bd103390a03236f38e59bfdac58e6",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+            ],
+            "info_codes": [],
+            "finding_count": 80
+          }
+        },
+        "placeholderapi": {
+          "id": "placeholderapi",
+          "name": "PlaceholderAPI",
+          "plugin_name": "PlaceholderAPI",
+          "version": "2.12.3",
+          "filename": "PlaceholderAPI-2.12.3.jar",
+          "sha256": "fde03259f5af6938f3c33eeb4d814000a1adabf1d2304ce14970be81f609a437",
+          "category": "Core, Permissions & Economy",
+          "packet_library": "none",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 29
+          }
+        },
+        "authme-folia": {
+          "id": "authme-folia",
+          "name": "AuthMeReloaded (Folia)",
+          "plugin_name": "AuthMe",
+          "version": "6.0.1",
+          "filename": "AuthMe-6.0.1-Folia.jar",
+          "sha256": "7c5f57fc0ae0f8a522a4d6695c6a54618761c94c859758b7375e5b2ea49eec65",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "packetevents",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 9
+          }
+        },
+        "orebfuscator": {
+          "id": "orebfuscator",
+          "name": "Orebfuscator",
+          "plugin_name": "Orebfuscator",
+          "version": "5.6.2",
+          "filename": "orebfuscator-bukkit-5.6.2.jar",
+          "sha256": "a9c2979d93e188408dbe08c707596781fb8bef2b07f2b7a6f3e204527efd5411",
+          "category": "Anti-Cheat & Security",
+          "packet_library": "protocollib-hard",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 84
+          }
+        },
+        "interactivechat": {
+          "id": "interactivechat",
+          "name": "InteractiveChat",
+          "plugin_name": "InteractiveChat",
+          "version": "2026.1.4.0",
+          "filename": "InteractiveChat-2026.1.4.0.jar",
+          "sha256": "19e8778bb34676eb4e0fb80139c60b4042c67f4cafac08217ce1daca88e39190",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "protocollib-optional",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "NATIVE_FOLIA",
+            "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 202
+          }
+        },
+        "fastlogin": {
+          "id": "fastlogin",
+          "name": "FastLogin",
+          "plugin_name": "FastLogin",
+          "version": "1.12-SNAPSHOT",
+          "filename": "FastLoginBukkit.jar",
+          "sha256": "f758d0c3be28990860d334c9ce79b2f342c998f7d2fb4c423d41f1479a58671a",
+          "category": "Auth, Skins, Chat & Analytics",
+          "packet_library": "protocollib-optional",
+          "expected_runtime": "PASS",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 65
+          }
+        }
+      },
+      "log_path": "/var/tmp/goldleaf-ecosystem-gauntlet/profile-protocol-native/gauntlet.log"
+    },
+    "negative-expected-reject": {
+      "profile": "negative-expected-reject",
+      "description": "Fail-closed rejection and known upstream MC 26.3 incompatibility verification",
+      "passed": true,
+      "failures": [],
+      "boot_ready": true,
+      "boot_sec": 69.02,
+      "tps": "\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lServer Health Report\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dOnline Players: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dTotal regions: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dUtilisation: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a780.2\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d% / \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73600.0\u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7d%\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLoad rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.00, \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dGen rate: \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a730.20\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dLowest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dMedian Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a72\u00a71\u00a76\u00a71\u00a7b\u00a7c\u00a7l - \u00a7x\u00a73\u00a70\u00a79\u00a71\u00a7e\u00a7dHighest Region TPS: \u00a7x\u00a71\u00a7e\u00a7c\u00a7c\u00a75\u00a7820.00\n\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7lHighest \u00a7x\u00a79\u00a71\u00a7c\u00a76\u00a7f\u00a73\u00a7l3\u00a7x\u00a74\u00a7f\u00a7a\u00a74\u00a7f\u00a70\u00a7l utilisation regions",
+      "probe_status": "",
+      "probe_ok": true,
+      "plugins_enabled_green": [],
+      "plugins_disabled_red": [
+        "dynmap"
+      ],
+      "bots": [],
+      "compat_cache_classes": 29,
+      "tick_thread_errors": 0,
+      "uoe_errors": 0,
+      "verify_errors": 0,
+      "total_error_lines": 10,
+      "sample_tick_thread": [],
+      "sample_verify": [],
+      "sample_uoe": [],
+      "sample_errors": [
+        "\u001b[31;1m[21:48:40 ERROR]: [DirectoryProviderSource] Error loading plugin: Could not load plugin 'FastAsyncWorldEdit v2.16.3+44adc13' (COMPAT_REJECTED_UNSAFE): DEVIATION_ZERO_ALLOC_CONNECTION detected in com.sk89q.worldedit.bukkit.adapter.impl.fawe.v1_21_R1.PaperweightMapChunkUtil#<init>. Use Folia-native PacketEvents (Netty pipeline handlers) instead of ByteBuddy/reflective Connection surgery.",
+        "\u001b[31;1m[21:48:40 ERROR]: [DirectoryProviderSource] Error loading plugin: Could not load plugin 'squaremap v1.3.13.6' (COMPAT_REJECTED_UNSAFE): DEVIATION_REGIONIZER_INTERNALS detected in xyz.jpenilla.squaremap.paper.chunksnapshot.PaperChunkSnapshotProvider#asyncSnapshot. Use public Bukkit World/Chunk async APIs instead of Moonrise/ThreadedRegionizer internal reflection.",
+        "\u001b[31;1m[21:48:44 ERROR]: No key layers in MapLike[{}]",
+        "\u001b[31;1m[21:48:46 ERROR]: [dynmap] Cannot find [Lnet.minecraft.server.BiomeBase;",
+        "\u001b[31;1m[21:48:46 ERROR]: [dynmap] Cannot find net.minecraft.server.BiomeStorage",
+        "\u001b[31;1m[21:48:46 ERROR]: [dynmap] Unable to find method getHandle for org.bukkit.craftbukkit.CraftChunk",
+        "\u001b[31;1m[21:48:46 ERROR]: [dynmap] Unable to find method getProperties for com.mojang.authlib.GameProfile",
+        "\u001b[31;1m[21:48:46 ERROR]: [dynmap] Unable to find method getValue for com.mojang.authlib.properties.Property",
+        "\u001b[31;1m[21:48:46 ERROR]: [dynmap] Error loading org.dynmap.bukkit.helper.BukkitVersionHelperCB",
+        "\u001b[31;1m[21:48:48 ERROR]: Error occurred while enabling dynmap v3.7-SNAPSHOT-968 (Is it up to date?)"
+      ],
+      "cmd_results": {},
+      "plugin_results": {
+        "fawe": {
+          "id": "fawe",
+          "name": "FastAsyncWorldEdit (FAWE)",
+          "plugin_name": "FastAsyncWorldEdit",
+          "version": "2.16.3",
+          "filename": "FastAsyncWorldEdit-Paper-2.16.3.jar",
+          "sha256": "ee8c30a18bfc0909cb708f45a6d33c64c3e47b48b5b10d98673987b2cbdc3bce",
+          "category": "Incompatible / Blocked",
+          "packet_library": "none",
+          "expected_runtime": "REJECTED_UNSAFE",
+          "runtime_status": "REJECTED_UNSAFE",
+          "runtime_detail": "Rejected at startup by GoldLeaf compatibility preflight.",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "HAZARD",
+            "compat_tier": "COMPAT_REJECTED_UNSAFE",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_UNLIFTABLE_SYNC_CONTINUATION",
+              "DEVIATION_ZERO_ALLOC_CONNECTION",
+              "COMPAT_PACKET_DTO_UNSAFE",
+              "DEVIATION_SPARSE_LCA_RESIDENCY",
+              "COMPAT_SERVER_REFLECTION",
+              "DEVIATION_NATIVE_WORLDGEN_PIPELINE"
+            ],
+            "info_codes": [
+              "COMPAT_SHADED_UTILITY_JNI"
+            ],
+            "finding_count": 500
+          }
+        },
+        "squaremap": {
+          "id": "squaremap",
+          "name": "squaremap",
+          "plugin_name": "squaremap",
+          "version": "1.3.13.6",
+          "filename": "squaremap-paper-mc26.1.2-1.3.13.6.jar",
+          "sha256": "afa95a1291f808d03ced2db9b3f9ab20da6d8d5e15a650d6054e8bb6663d56e6",
+          "category": "Incompatible / Blocked",
+          "packet_library": "none",
+          "expected_runtime": "REJECTED_UNSAFE",
+          "runtime_status": "REJECTED_UNSAFE",
+          "runtime_detail": "Rejected at startup by GoldLeaf compatibility preflight.",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "HAZARD",
+            "compat_tier": "COMPAT_REJECTED_UNSAFE",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION",
+              "DEVIATION_REGIONIZER_INTERNALS",
+              "DEVIATION_LCA_DISK_FORMAT"
+            ],
+            "info_codes": [],
+            "finding_count": 144
+          }
+        },
+        "dynmap": {
+          "id": "dynmap",
+          "name": "Dynmap",
+          "plugin_name": "dynmap",
+          "version": "3.7-beta-8",
+          "filename": "Dynmap-3.7-beta-8-spigot.jar",
+          "sha256": "87c6035c2cb73bf22fc34ca738cb21a2db89ab5f30bd1071cd8090802a1c78bc",
+          "category": "Incompatible / Blocked",
+          "packet_library": "none",
+          "expected_runtime": "UPSTREAM_FAIL",
+          "runtime_status": "ENABLE_ERROR",
+          "runtime_detail": "Exception during plugin enable (RED in /plugins).",
+          "matched_expectation": true,
+          "audit": {
+            "verdict": "WARN",
+            "compat_tier": "COMPAT_ESCALATED_WARN",
+            "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+            "folia_supported": null,
+            "deviation_codes": [
+              "COMPAT_OPAQUE_REFLECTION",
+              "COMPAT_SERVER_REFLECTION"
+            ],
+            "info_codes": [],
+            "finding_count": 174
+          }
+        }
+      },
+      "log_path": "/var/tmp/goldleaf-ecosystem-gauntlet/profile-negative-expected-reject/gauntlet.log"
+    }
+  },
+  "plugins": {
+    "packetevents": {
+      "id": "packetevents",
+      "name": "PacketEvents",
+      "plugin_name": "packetevents",
+      "version": "2.15.1",
+      "category": "Protocol & Cross-Version",
+      "filename": "packetevents-spigot-2.15.1.jar",
+      "sha256": "7574f06ce5bbe2fc6c342c220465eeba4bae95b1aa9765d7ae2c636f370ddd53",
+      "packet_library": "provider-pe",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 57
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "viaversion": {
+      "id": "viaversion",
+      "name": "ViaVersion",
+      "plugin_name": "ViaVersion",
+      "version": "5.13.1-SNAPSHOT",
+      "category": "Protocol & Cross-Version",
+      "filename": "ViaVersion-5.13.1-SNAPSHOT.jar",
+      "sha256": "ec0993ca6a74b6ad5b946427a0a5ff77ac29c39e2c5c70f2b49e256599ddbc5c",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 82
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "viabackwards": {
+      "id": "viabackwards",
+      "name": "ViaBackwards",
+      "plugin_name": "ViaBackwards",
+      "version": "5.13.0",
+      "category": "Protocol & Cross-Version",
+      "filename": "ViaBackwards-5.13.0.jar",
+      "sha256": "e4917afcbce7035c4fa8ae1e719ad1230f1827325f9fe2adc4aae1404092dc35",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "SAFE",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+        "folia_supported": null,
+        "deviation_codes": [],
+        "info_codes": [],
+        "finding_count": 0
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "grimac": {
+      "id": "grimac",
+      "name": "GrimAC",
+      "plugin_name": "GrimAC",
+      "version": "2.3.75-62963a7",
+      "category": "Anti-Cheat & Security",
+      "filename": "grimac-bukkit-2.3.75-62963a7.jar",
+      "sha256": "6ceb9745aa74bdbe687fc86798aecf436c565d0aacd830fcdd926cf6a35495cc",
+      "packet_library": "packetevents",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 172
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "luckperms": {
+      "id": "luckperms",
+      "name": "LuckPerms",
+      "plugin_name": "LuckPerms",
+      "version": "5.5.95",
+      "category": "Core, Permissions & Economy",
+      "filename": "LuckPerms-Bukkit-5.5.95.jar",
+      "sha256": "f559bad1effa0eaa00f44191d13512dcce962f271186043ed7ee1c10f39f36cf",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "SAFE",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+        "folia_supported": null,
+        "deviation_codes": [],
+        "info_codes": [],
+        "finding_count": 0
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "vaultunlocked": {
+      "id": "vaultunlocked",
+      "name": "VaultUnlocked",
+      "plugin_name": "Vault",
+      "version": "2.21.0",
+      "category": "Core, Permissions & Economy",
+      "filename": "VaultUnlocked-2.21.0.jar",
+      "sha256": "4e9fcae67e4fc8253d8025fe82a31ae847b27fff680dcbb29c5af1f7ec9410d3",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 4
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "essentialsx": {
+      "id": "essentialsx",
+      "name": "EssentialsX",
+      "plugin_name": "Essentials",
+      "version": "2.22.0",
+      "category": "Core, Permissions & Economy",
+      "filename": "EssentialsX-2.22.0.jar",
+      "sha256": "bda4685105977fca2e209820a9f0ad24275bd103390a03236f38e59bfdac58e6",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "Logs upstream 'unsupported server version' banner on MC 26.3; core commands and Vault economy operate normally.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 80
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "placeholderapi": {
+      "id": "placeholderapi",
+      "name": "PlaceholderAPI",
+      "plugin_name": "PlaceholderAPI",
+      "version": "2.12.3",
+      "category": "Core, Permissions & Economy",
+      "filename": "PlaceholderAPI-2.12.3.jar",
+      "sha256": "fde03259f5af6938f3c33eeb4d814000a1adabf1d2304ce14970be81f609a437",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 29
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "deluxemenus": {
+      "id": "deluxemenus",
+      "name": "DeluxeMenus",
+      "plugin_name": "DeluxeMenus",
+      "version": "1.14.1-Release",
+      "category": "Shops, Menus & Trading",
+      "filename": "DeluxeMenus-1.14.1-Release.jar",
+      "sha256": "ec10a1317152aa57d76eec8cb3e1e7dc7f52e45c7a5d742c0baa1e394496ec20",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 84
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "economyshopgui": {
+      "id": "economyshopgui",
+      "name": "EconomyShopGUI",
+      "plugin_name": "EconomyShopGUI",
+      "version": "7.4.0",
+      "category": "Shops, Menus & Trading",
+      "filename": "EconomyShopGUI-7.4.0.jar",
+      "sha256": "122507128283364ce45e1ba7e67c2e495bee20584d84f193d7057db80235866d",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 32
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "axtrade": {
+      "id": "axtrade",
+      "name": "AxTrade",
+      "plugin_name": "AxTrade",
+      "version": "1.29.0",
+      "category": "Shops, Menus & Trading",
+      "filename": "AxTrade-1.29.0.jar",
+      "sha256": "471be1c8caa55153a7abebe305a46127de5364b36eb434596594d89c2c5e4f58",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 120
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "quickshop-hikari": {
+      "id": "quickshop-hikari",
+      "name": "QuickShop-Hikari",
+      "plugin_name": "QuickShop-Hikari",
+      "version": "6.3.0.5",
+      "category": "Shops, Menus & Trading",
+      "filename": "QuickShop-Hikari-6.3.0.5.jar",
+      "sha256": "71426669cb38edd7dda09c2a969ae8288fc29790e859d972b4cb79b7f61e4294",
+      "packet_library": "packetevents",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 35
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "worldedit": {
+      "id": "worldedit",
+      "name": "WorldEdit",
+      "plugin_name": "WorldEdit",
+      "version": "7.4.7-beta-01",
+      "category": "Protection, Claims & World Management",
+      "filename": "worldedit-bukkit-7.4.7-beta-01.jar",
+      "sha256": "2c93b35abf43251dc82f07cdf22fc1c9496498228359a31267b797970ad0883e",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 125
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "worldguard": {
+      "id": "worldguard",
+      "name": "WorldGuard",
+      "plugin_name": "WorldGuard",
+      "version": "7.0.22",
+      "category": "Protection, Claims & World Management",
+      "filename": "worldguard-bukkit-7.0.22.jar",
+      "sha256": "63cd44720f57312dc23bdeddab8996c4a9453f977ed7fece546fedb916e42291",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 12
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "coreprotect": {
+      "id": "coreprotect",
+      "name": "CoreProtect CE",
+      "plugin_name": "CoreProtect",
+      "version": "25.0",
+      "category": "Protection, Claims & World Management",
+      "filename": "CoreProtect-CE-25.0.jar",
+      "sha256": "830ae2ed497dd9859444bc7ac675b1c23f064bfdb5edeae19a5d319279c06fed",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 120
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "towny": {
+      "id": "towny",
+      "name": "Towny",
+      "plugin_name": "Towny",
+      "version": "0.103.3.0",
+      "category": "Protection, Claims & World Management",
+      "filename": "Towny-0.103.3.0.jar",
+      "sha256": "97d9e741ef8a967564125ad653f86740a4e67db69dc6575ef4c67d2e5b93c719",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 92
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "griefprevention": {
+      "id": "griefprevention",
+      "name": "GriefPrevention",
+      "plugin_name": "GriefPrevention",
+      "version": "16.18.8",
+      "category": "Protection, Claims & World Management",
+      "filename": "GriefPrevention-16.18.8.jar",
+      "sha256": "83d199575808ddbab49de36990b99ed1e5549a8c4e844a9906ac30e90fe51701",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION",
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 25
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "bolt": {
+      "id": "bolt",
+      "name": "Bolt",
+      "plugin_name": "Bolt",
+      "version": "1.2.37",
+      "category": "Protection, Claims & World Management",
+      "filename": "Bolt-1.2.37.jar",
+      "sha256": "a290973a093935df31626aff1841507ee488e90be52a51990f1ff3645aa495a6",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 36
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "multiverse-core": {
+      "id": "multiverse-core",
+      "name": "Multiverse-Core",
+      "plugin_name": "Multiverse-Core",
+      "version": "5.8.3-pre",
+      "category": "Protection, Claims & World Management",
+      "filename": "multiverse-core-5.8.3-pre.jar",
+      "sha256": "bb00713ca9f91f624d14be3632af9c0f6ccc88845f94fc53d00353f3b59cd488",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 95
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "chunky": {
+      "id": "chunky",
+      "name": "Chunky",
+      "plugin_name": "Chunky",
+      "version": "1.5.120",
+      "category": "Protection, Claims & World Management",
+      "filename": "Chunky-Paper-1.5.120.jar",
+      "sha256": "9a389d6f33b6eb26c69dee6054e45877acca5a49aa26850c67ebdf43113d1b4a",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "Read-only .mca check warns on .lca worlds and falls back to World#isChunkGenerated.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "DEVIATION_LCA_READ_ONLY_MCA"
+        ],
+        "info_codes": [],
+        "finding_count": 7
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "auraskills": {
+      "id": "auraskills",
+      "name": "AuraSkills",
+      "plugin_name": "AuraSkills",
+      "version": "2.4.0",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "filename": "AuraSkills-2.4.0.jar",
+      "sha256": "de54cbd2e33d65e8b1704751ae4121ed2f5b466ba89c63a1aadf3a3e629d6a40",
+      "packet_library": "packetevents",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 68
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "mythicmobs": {
+      "id": "mythicmobs",
+      "name": "MythicMobs",
+      "plugin_name": "MythicMobs",
+      "version": "5.14.0",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "filename": "MythicMobs-5.14.0.jar",
+      "sha256": "664ae11591ed8d78638a711eeb95af18ecd776d032c8da6eb24888704f9efefc",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 65
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "craftengine": {
+      "id": "craftengine",
+      "name": "CraftEngine",
+      "plugin_name": "CraftEngine",
+      "version": "26.11",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "filename": "craft-engine-bukkit-plugin-26.11.jar",
+      "sha256": "e742599c58e8ee65c54bcc4a3c55bee2b319af45a53173eb70cabf303051acb9",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [
+          "COMPAT_SHADED_UTILITY_JNI",
+          "COMPAT_PLUGIN_SIDECAR_MCA"
+        ],
+        "finding_count": 69
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "bettermodel": {
+      "id": "bettermodel",
+      "name": "BetterModel",
+      "plugin_name": "BetterModel",
+      "version": "3.9.0-SNAPSHOT-564",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "filename": "bettermodel-3.9.0-SNAPSHOT-564-paper.jar",
+      "sha256": "1db5ba4eef4128dff4a9a33ca52d261e59b59eceb4b646199445a5189b9f7c93",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 98
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "fancynpcs": {
+      "id": "fancynpcs",
+      "name": "FancyNpcs",
+      "plugin_name": "FancyNpcs",
+      "version": "2.12.1+383",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "filename": "FancyNpcs-2.12.1+383.jar",
+      "sha256": "2e81e4509dd65f383005439dd3f429f5caeaaf4cfda96b0d5c841999f8282d51",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 106
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "libsdisguises": {
+      "id": "libsdisguises",
+      "name": "LibsDisguises",
+      "plugin_name": "LibsDisguises",
+      "version": "26.12.15",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "filename": "LibsDisguises-26.12.15-Github.jar",
+      "sha256": "3efcd58e71189191fa0d7e9aca5dd50e21f012b5597b89d4cd11494be2b45905",
+      "packet_library": "packetevents",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 76
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "fancyholograms": {
+      "id": "fancyholograms",
+      "name": "FancyHolograms",
+      "plugin_name": "FancyHolograms",
+      "version": "3.0.0-SNAPSHOT.95",
+      "category": "Holograms, HUD & Leaderboards",
+      "filename": "FancyHolograms-3.0.0-SNAPSHOT.95.jar",
+      "sha256": "d04df3c99e45c326fbacedb276e309e9852f2ae95200e3e275af1e0fed03a5b1",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_OPAQUE_UNSAFE",
+          "COMPAT_PACKET_DTO_UNSAFE"
+        ],
+        "info_codes": [],
+        "finding_count": 65
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "decentholograms": {
+      "id": "decentholograms",
+      "name": "DecentHolograms",
+      "plugin_name": "DecentHolograms",
+      "version": "2.10.2",
+      "category": "Holograms, HUD & Leaderboards",
+      "filename": "DecentHolograms-2.10.2.jar",
+      "sha256": "99bc2b7b0af7846cc45d5800ea0acfae6846d479e048b8e5995c5afa53df27be",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 99
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "tab": {
+      "id": "tab",
+      "name": "TAB",
+      "plugin_name": "TAB",
+      "version": "6.2.1",
+      "category": "Holograms, HUD & Leaderboards",
+      "filename": "TAB-6.2.1.jar",
+      "sha256": "0b6a21af6fd3b113c05821daaed00ff92234a84ca94b29b3aec0ef1bd313b8a9",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 90
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "ajleaderboards": {
+      "id": "ajleaderboards",
+      "name": "ajLeaderboards",
+      "plugin_name": "ajLeaderboards",
+      "version": "2.11.0-b339",
+      "category": "Holograms, HUD & Leaderboards",
+      "filename": "ajLeaderboards-2.11.0-b339.jar",
+      "sha256": "6e3ef50effab884992ed3408dc328a635620cc2b27c801f4664ec297ebcf463d",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 68
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "skinsrestorer": {
+      "id": "skinsrestorer",
+      "name": "SkinsRestorer",
+      "plugin_name": "SkinsRestorer",
+      "version": "15.12.7",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "SkinsRestorer.jar",
+      "sha256": "d0e39d8bb2032e53a23ef9c9fc19bc2b8d0c08a130e28a77a9754089b4a1ccc3",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION",
+          "COMPAT_PACKET_DTO_UNSAFE",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 189
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "authme-folia": {
+      "id": "authme-folia",
+      "name": "AuthMeReloaded (Folia)",
+      "plugin_name": "AuthMe",
+      "version": "6.0.1",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "AuthMe-6.0.1-Folia.jar",
+      "sha256": "7c5f57fc0ae0f8a522a4d6695c6a54618761c94c859758b7375e5b2ea49eec65",
+      "packet_library": "packetevents",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 9
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "fastlogin": {
+      "id": "fastlogin",
+      "name": "FastLogin",
+      "plugin_name": "FastLogin",
+      "version": "1.12-SNAPSHOT",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "FastLoginBukkit.jar",
+      "sha256": "f758d0c3be28990860d334c9ce79b2f342c998f7d2fb4c423d41f1479a58671a",
+      "packet_library": "protocollib-optional",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 65
+      },
+      "runs": [
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "discordsrv": {
+      "id": "discordsrv",
+      "name": "DiscordSRV",
+      "plugin_name": "DiscordSRV",
+      "version": "1.30.5",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "DiscordSRV-Build-1.30.5.jar",
+      "sha256": "ef2fa1f2eb146c7c77412b7190a7dd33f1fc91282683fe45407739554c8aefef",
+      "packet_library": "none",
+      "expected_runtime": "CONFIG_REQUIRED",
+      "notes": "Loads on GoldLeaf 26.3 and self-disables until a Discord bot token is configured.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 216
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "DISABLED_SELF",
+          "runtime_detail": "Loaded and self-disabled (RED in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "plan": {
+      "id": "plan",
+      "name": "Plan (Player Analytics)",
+      "plugin_name": "Plan",
+      "version": "5.9-build-3979",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "Plan-5.9-dev-build-3979.jar",
+      "sha256": "a74bfdbc1e4d3849c1b1312db4eaf7e513604889b7a69c0ccfd035738eb132a9",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 147
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "libertybans": {
+      "id": "libertybans",
+      "name": "LibertyBans",
+      "plugin_name": "LibertyBans",
+      "version": "1.2.0-M1",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "LibertyBans_Release-1.2.0-M1.jar",
+      "sha256": "0ffc1ebea7ef753a10a04a9f462c52c8815a43ae0eac716f474fe9655b389951",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 3
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-b",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "freedomchat": {
+      "id": "freedomchat",
+      "name": "FreedomChat",
+      "plugin_name": "FreedomChat",
+      "version": "1.7.10",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "FreedomChat-Paper-1.7.10.jar",
+      "sha256": "2b23719fcf64ffa6947634cdf6fdc5f4d12e32bafec7e00efc7fdfa8a56a7be2",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "SAFE",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_READY",
+        "folia_supported": null,
+        "deviation_codes": [],
+        "info_codes": [],
+        "finding_count": 0
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "interactivechat": {
+      "id": "interactivechat",
+      "name": "InteractiveChat",
+      "plugin_name": "InteractiveChat",
+      "version": "2026.1.4.0",
+      "category": "Auth, Skins, Chat & Analytics",
+      "filename": "InteractiveChat-2026.1.4.0.jar",
+      "sha256": "19e8778bb34676eb4e0fb80139c60b4042c67f4cafac08217ce1daca88e39190",
+      "packet_library": "protocollib-optional",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 202
+      },
+      "runs": [
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "huskhomes": {
+      "id": "huskhomes",
+      "name": "HuskHomes",
+      "plugin_name": "HuskHomes",
+      "version": "4.11.2",
+      "category": "Gameplay, Utility & Scripting",
+      "filename": "HuskHomes-Paper-4.11.2.jar",
+      "sha256": "61528149601e622b626e7e2b1b09b466df9450972617a53e37a003fc3814b7ca",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 88
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "simpletpa": {
+      "id": "simpletpa",
+      "name": "SimpleTpa",
+      "plugin_name": "SimpleTpa",
+      "version": "8.0",
+      "category": "Gameplay, Utility & Scripting",
+      "filename": "SimpleTpa-8.0.jar",
+      "sha256": "8ff234493dd3878441e3e61ada45b0bb2d693ee667b9040a94c3774407a47d3b",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 3
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "chestsort": {
+      "id": "chestsort",
+      "name": "ChestSort",
+      "plugin_name": "ChestSort",
+      "version": "1.3",
+      "category": "Gameplay, Utility & Scripting",
+      "filename": "ChestSort-1.3.jar",
+      "sha256": "3ec03860cd3e4605be11c718514a82c9eb0b86036211eefa7cc74e92ce506109",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_INTAKE_REWRITTEN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [],
+        "info_codes": [],
+        "finding_count": 2
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "gsit": {
+      "id": "gsit",
+      "name": "GSit",
+      "plugin_name": "GSit",
+      "version": "3.9.0",
+      "category": "Gameplay, Utility & Scripting",
+      "filename": "GSit-3.9.0.jar",
+      "sha256": "6e27c8624c822fcb438757f6f7081161b650d823d4f227979287a9c1d2b16799",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 51
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "bentobox": {
+      "id": "bentobox",
+      "name": "BentoBox",
+      "plugin_name": "BentoBox",
+      "version": "3.26.0",
+      "category": "Gameplay, Utility & Scripting",
+      "filename": "BentoBox-3.26.0.jar",
+      "sha256": "bfbdd91cfcde5a47b17ba1bd79a2672f4dc469187707a5040775acc2e7c202fa",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "DEVIATION_LCA_READ_ONLY_MCA",
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 52
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "skript": {
+      "id": "skript",
+      "name": "Skript",
+      "plugin_name": "Skript",
+      "version": "2.17.2",
+      "category": "Gameplay, Utility & Scripting",
+      "filename": "Skript-2.17.2.jar",
+      "sha256": "046d28f809b1d8834dad34ea91d727e4b25e8a2b587cbb9c80bd98482659866a",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION"
+        ],
+        "info_codes": [],
+        "finding_count": 48
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "voicechat": {
+      "id": "voicechat",
+      "name": "Simple Voice Chat",
+      "plugin_name": "voicechat",
+      "version": "2.6.28",
+      "category": "Gameplay, Utility & Scripting",
+      "filename": "voicechat-bukkit-2.6.28.jar",
+      "sha256": "0765ea4edcd45e244fd2aa2f96d5ccaebb29494903e7186f39ea300d575718bc",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 20
+      },
+      "runs": [
+        {
+          "profile": "extended-smp-a",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 303,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "pl3xmap": {
+      "id": "pl3xmap",
+      "name": "Pl3xMap",
+      "plugin_name": "Pl3xMap",
+      "version": "26.3-557",
+      "category": "Live Maps",
+      "filename": "Pl3xMap-26.3-557.jar",
+      "sha256": "d40b44c5fd64fc316c72112f4efc2448164b00f41bf87c74120aaa283ec2d757",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "Read-only .mca renderer (warns on .lca worlds); use LeafMap or storage.format: mca for disk renders.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_SERVER_REFLECTION",
+          "COMPAT_OPAQUE_REFLECTION",
+          "DEVIATION_LCA_READ_ONLY_MCA"
+        ],
+        "info_codes": [
+          "COMPAT_SHADED_UTILITY_JNI"
+        ],
+        "finding_count": 171
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "bluemap-spigot": {
+      "id": "bluemap-spigot",
+      "name": "BlueMap",
+      "plugin_name": "BlueMap",
+      "version": "5.31",
+      "category": "Live Maps",
+      "filename": "bluemap-5.31-spigot.jar",
+      "sha256": "8a1b6b9a75a626d351f7b867b41575b8182c2d16e6676c91537c58c616bf4536",
+      "packet_library": "none",
+      "expected_runtime": "PASS",
+      "notes": "Read-only .mca renderer (warns on .lca worlds); pair with BlueMap .lca RegionType addon or storage.format: mca.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "DEVIATION_LCA_READ_ONLY_MCA"
+        ],
+        "info_codes": [],
+        "finding_count": 67
+      },
+      "runs": [
+        {
+          "profile": "core-smp",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 426,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "p2p-bridge": {
+      "id": "p2p-bridge",
+      "name": "ProtocolLib2PacketEvents",
+      "plugin_name": "ProtocolLib2PacketEvents",
+      "version": "1.0.6",
+      "category": "Protocol & Cross-Version",
+      "filename": "ProtocolLib2PacketEvents-1.0.6.jar",
+      "sha256": "f72586e4c495bf7c8ef3738a24dcc70226912e10376c186d8f7825ae2a55166e",
+      "packet_library": "packetevents",
+      "expected_runtime": "PASS",
+      "notes": "Provides ProtocolLib v5.4.0 API surface over PacketEvents.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 77
+      },
+      "runs": [
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "protocollib-dev": {
+      "id": "protocollib-dev",
+      "name": "ProtocolLib (dev-build)",
+      "plugin_name": "ProtocolLib",
+      "version": "5.5.0-SNAPSHOT",
+      "category": "Protocol & Cross-Version",
+      "filename": "ProtocolLib-dev-build.jar",
+      "sha256": "66dfd1a5a6be39f13a36318953e647dcf45d5baaf04c9e8b9c4d8fdcc039aab3",
+      "packet_library": "provider-pl",
+      "expected_runtime": "PROBE",
+      "notes": "Live packet-flow tested in protocol-native profile; prefer PacketEvents where supported.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_WARN_LOCAL_HEAP",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 121
+      },
+      "runs": [
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "orebfuscator": {
+      "id": "orebfuscator",
+      "name": "Orebfuscator",
+      "plugin_name": "Orebfuscator",
+      "version": "5.6.2",
+      "category": "Anti-Cheat & Security",
+      "filename": "orebfuscator-bukkit-5.6.2.jar",
+      "sha256": "a9c2979d93e188408dbe08c707596781fb8bef2b07f2b7a6f3e204527efd5411",
+      "packet_library": "protocollib-hard",
+      "expected_runtime": "PASS",
+      "notes": "Hard-depends on ProtocolLib API; verified over both PacketEvents+P2P and ProtocolLib dev-build.",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "NATIVE_FOLIA",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 84
+      },
+      "runs": [
+        {
+          "profile": "protocol-p2p",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 228,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        },
+        {
+          "profile": "protocol-native",
+          "runtime_status": "ENABLED_GREEN",
+          "runtime_detail": "Enabled cleanly (GREEN in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 2,
+          "bots_chunks_min": 243,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "fawe": {
+      "id": "fawe",
+      "name": "FastAsyncWorldEdit (FAWE)",
+      "plugin_name": "FastAsyncWorldEdit",
+      "version": "2.16.3",
+      "category": "Incompatible / Blocked",
+      "filename": "FastAsyncWorldEdit-Paper-2.16.3.jar",
+      "sha256": "ee8c30a18bfc0909cb708f45a6d33c64c3e47b48b5b10d98673987b2cbdc3bce",
+      "packet_library": "none",
+      "expected_runtime": "REJECTED_UNSAFE",
+      "notes": "Blocked at preflight (DEVIATION_SPARSE_LCA_RESIDENCY, DEVIATION_NATIVE_WORLDGEN_PIPELINE, DEVIATION_ZERO_ALLOC_CONNECTION). Use WorldEdit.",
+      "audit": {
+        "verdict": "HAZARD",
+        "compat_tier": "COMPAT_REJECTED_UNSAFE",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_UNLIFTABLE_SYNC_CONTINUATION",
+          "DEVIATION_ZERO_ALLOC_CONNECTION",
+          "COMPAT_PACKET_DTO_UNSAFE",
+          "DEVIATION_SPARSE_LCA_RESIDENCY",
+          "COMPAT_SERVER_REFLECTION",
+          "DEVIATION_NATIVE_WORLDGEN_PIPELINE"
+        ],
+        "info_codes": [
+          "COMPAT_SHADED_UTILITY_JNI"
+        ],
+        "finding_count": 500
+      },
+      "runs": [
+        {
+          "profile": "negative-expected-reject",
+          "runtime_status": "REJECTED_UNSAFE",
+          "runtime_detail": "Rejected at startup by GoldLeaf compatibility preflight.",
+          "matched_expectation": true,
+          "bots_connected": 0,
+          "bots_chunks_min": 0,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "squaremap": {
+      "id": "squaremap",
+      "name": "squaremap",
+      "plugin_name": "squaremap",
+      "version": "1.3.13.6",
+      "category": "Incompatible / Blocked",
+      "filename": "squaremap-paper-mc26.1.2-1.3.13.6.jar",
+      "sha256": "afa95a1291f808d03ced2db9b3f9ab20da6d8d5e15a650d6054e8bb6663d56e6",
+      "packet_library": "none",
+      "expected_runtime": "REJECTED_UNSAFE",
+      "notes": "Blocked at preflight (DEVIATION_REGIONIZER_INTERNALS, DEVIATION_LCA_DISK_FORMAT). Use LeafMap, Pl3xMap, or BlueMap.",
+      "audit": {
+        "verdict": "HAZARD",
+        "compat_tier": "COMPAT_REJECTED_UNSAFE",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION",
+          "DEVIATION_REGIONIZER_INTERNALS",
+          "DEVIATION_LCA_DISK_FORMAT"
+        ],
+        "info_codes": [],
+        "finding_count": 144
+      },
+      "runs": [
+        {
+          "profile": "negative-expected-reject",
+          "runtime_status": "REJECTED_UNSAFE",
+          "runtime_detail": "Rejected at startup by GoldLeaf compatibility preflight.",
+          "matched_expectation": true,
+          "bots_connected": 0,
+          "bots_chunks_min": 0,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    },
+    "dynmap": {
+      "id": "dynmap",
+      "name": "Dynmap",
+      "plugin_name": "dynmap",
+      "version": "3.7-beta-8",
+      "category": "Incompatible / Blocked",
+      "filename": "Dynmap-3.7-beta-8-spigot.jar",
+      "sha256": "87c6035c2cb73bf22fc34ca738cb21a2db89ab5f30bd1071cd8090802a1c78bc",
+      "packet_library": "none",
+      "expected_runtime": "UPSTREAM_FAIL",
+      "notes": "Upstream MC 26.3 NMS helper incompatibility (missing BiomeBase / CraftChunk#getHandle in 3.7-beta-8).",
+      "audit": {
+        "verdict": "WARN",
+        "compat_tier": "COMPAT_ESCALATED_WARN",
+        "cluster_compatibility": "SHARD_UNSUPPORTED_LOCAL_CLOSURE",
+        "folia_supported": null,
+        "deviation_codes": [
+          "COMPAT_OPAQUE_REFLECTION",
+          "COMPAT_SERVER_REFLECTION"
+        ],
+        "info_codes": [],
+        "finding_count": 174
+      },
+      "runs": [
+        {
+          "profile": "negative-expected-reject",
+          "runtime_status": "ENABLE_ERROR",
+          "runtime_detail": "Exception during plugin enable (RED in /plugins).",
+          "matched_expectation": true,
+          "bots_connected": 0,
+          "bots_chunks_min": 0,
+          "tick_thread_errors": 0,
+          "verify_errors": 0
+        }
+      ]
+    }
+  },
+  "commercial_unverified": [
+    {
+      "name": "ItemsAdder",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "packet_library": "protocollib-legacy",
+      "status": "Commercial (not bundled; test locally via --commercial-dir)"
+    },
+    {
+      "name": "Oraxen",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "packet_library": "packetevents",
+      "status": "Commercial (not bundled; test locally via --commercial-dir)"
+    },
+    {
+      "name": "Nexo",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "packet_library": "packetevents",
+      "status": "Commercial (not bundled; test locally via --commercial-dir)"
+    },
+    {
+      "name": "Citizens",
+      "category": "Custom Content, Mobs, NPCs & RPG",
+      "packet_library": "none",
+      "status": "Commercial / CI unavailable (test locally via --commercial-dir; verified alternative: FancyNpcs)"
+    },
+    {
+      "name": "Lands",
+      "category": "Protection, Claims & World Management",
+      "packet_library": "none",
+      "status": "Commercial (test locally via --commercial-dir; verified alternatives: Towny, GriefPrevention, WorldGuard)"
+    },
+    {
+      "name": "nLogin",
+      "category": "Auth, Skins, Chat & Analytics",
+      "packet_library": "protocollib-or-pe",
+      "status": "Commercial / proprietary (test locally via --commercial-dir; verified alternative: AuthMeReloaded 6.0.1-Folia)"
+    }
+  ]
+}

@@ -4,109 +4,80 @@ import org.bukkit.Chunk;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Public plugin-facing service for native per-chunk tick telemetry, primitive activity counters,
- * and pre-tick {@code ChunkExecutionMask} gating ({@code goldleaf-ADR-006}).
+ * Public plugin-facing service for read-only region tick-phase timings and non-destructive
+ * cumulative per-chunk activity counters ({@code goldleaf-ADR-006}).
  *
- * <p>Plugins (such as {@code LeafSleuth} and {@code LeafShard}) may discover this service via
- * {@code Bukkit.getServicesManager().load(ChunkTelemetryService.class)}. When no listeners are
- * registered and all chunk masks remain {@code 0}, runtime overhead is a single volatile read per
- * tick ({@code ~0 ns}, {@code 0 B/tick}).</p>
+ * <p>Plugins may discover this service via {@link #get()} (which returns {@code null} when no
+ * provider is registered). This service is strictly observational and cannot mutate or suppress
+ * simulation execution. When no phase listeners are registered, runtime overhead is a single
+ * volatile read per tick ({@code ~0 ns}, {@code 0 B/tick}).</p>
  */
 public interface ChunkTelemetryService {
 
     /**
-     * Execution mask with no subsystems suppressed.
-     */
-    int MASK_NONE = 0;
-
-    /**
-     * Execution mask bit suppressing redstone updates in the chunk.
-     */
-    int SUPPRESS_REDSTONE = 1 << 0;
-
-    /**
-     * Execution mask bit suppressing hopper transfers in the chunk.
-     */
-    int SUPPRESS_HOPPERS = 1 << 1;
-
-    /**
-     * Execution mask bit suppressing piston actuation in the chunk.
-     */
-    int SUPPRESS_PISTONS = 1 << 2;
-
-    /**
-     * Execution mask bit dampening entity AI ticking in the chunk.
-     */
-    int DAMPEN_ENTITY_AI = 1 << 3;
-
-    /**
-     * Execution mask bit marking the chunk as a virtualized black-box simulation.
-     */
-    int VIRTUALIZED_BLACKBOX = 1 << 4;
-
-    /**
-     * Discrete server tick phases reported by per-chunk telemetry hooks.
+     * Discrete server tick phases reported by region-level telemetry hooks.
      */
     enum TickPhase {
         /**
-         * Entity ticking phase.
+         * Region entity ticking phase.
          */
         ENTITY,
         /**
-         * Block entity ticking phase.
+         * Region block-entity ticking phase.
          */
         BLOCK_ENTITY,
         /**
-         * Scheduled block and fluid tick phase.
+         * Region scheduled block and fluid tick phase.
          */
         SCHEDULED_TICK,
         /**
-         * Random block tick phase.
+         * Region random block tick / chunk-source tick phase.
          */
-        RANDOM_TICK,
-        /**
-         * Redstone signal propagation phase.
-         */
-        REDSTONE,
-        /**
-         * Hopper item transfer phase.
-         */
-        HOPPER
+        RANDOM_TICK
     }
 
     /**
-     * Callback receiving per-chunk tick phase duration samples.
+     * Callback receiving region-wide tick-phase duration samples.
      */
     @FunctionalInterface
     interface PhaseListener {
         /**
-         * Invoked when a chunk tick phase sample is recorded.
+         * Invoked when a region tick-phase duration sample is recorded.
          *
-         * @param regionId      owning region identifier
-         * @param worldName     name of the world containing the chunk
-         * @param chunkX        chunk X coordinate
-         * @param chunkZ        chunk Z coordinate
-         * @param phase         sampled tick phase
-         * @param durationNanos elapsed duration of the phase in nanoseconds
+         * <p>{@code durationNanos} measures the elapsed duration across the entire ticking region
+         * for {@code phase}; {@code (regionCenterChunkX, regionCenterChunkZ)} identifies the
+         * region's center anchor chunk rather than a single-chunk timing attribution. For
+         * per-chunk activity counts, query {@link #readChunkActivity(Chunk)}.</p>
+         *
+         * @param regionId           owning region identifier
+         * @param worldName          name or dimension key of the world containing the region
+         * @param regionCenterChunkX region center anchor chunk X coordinate
+         * @param regionCenterChunkZ region center anchor chunk Z coordinate
+         * @param phase              sampled region tick phase
+         * @param durationNanos      elapsed region-wide duration of the phase in nanoseconds
          */
-        void onChunkPhaseSample(
+        void onRegionPhaseSample(
             long regionId,
             String worldName,
-            int chunkX,
-            int chunkZ,
+            int regionCenterChunkX,
+            int regionCenterChunkZ,
             TickPhase phase,
             long durationNanos
         );
     }
 
     /**
-     * Immutable snapshot of drained primitive activity counters for a chunk.
+     * Immutable cumulative snapshot of monotonic primitive activity counters recorded for a loaded
+     * chunk since load.
      *
-     * @param redstoneUpdates count of redstone updates
-     * @param hopperTransfers count of hopper transfers
-     * @param pistonMoves     count of piston moves
-     * @param blockGrowths    count of block growth events
-     * @param entityTicks     count of entity ticks
+     * <p>Counters are strictly cumulative and never cleared by readers; independent consumers
+     * compute their own deltas between successive calls to {@link #readChunkActivity(Chunk)}.</p>
+     *
+     * @param redstoneUpdates cumulative count of redstone updates
+     * @param hopperTransfers cumulative count of hopper transfer ticks
+     * @param pistonMoves     cumulative count of piston extension checks
+     * @param blockGrowths    cumulative count of block growth events
+     * @param entityTicks     cumulative count of entity ticks
      */
     record ActivitySnapshot(
         long redstoneUpdates,
@@ -116,9 +87,9 @@ public interface ChunkTelemetryService {
         long entityTicks
     ) {
         /**
-         * Returns the sum of all recorded activity counters in this snapshot.
+         * Returns the sum of all recorded cumulative activity counters in this snapshot.
          *
-         * @return total activity count across all categories
+         * @return total cumulative activity count across all categories
          */
         public long total() {
             return this.redstoneUpdates + this.hopperTransfers + this.pistonMoves + this.blockGrowths + this.entityTicks;
@@ -140,7 +111,7 @@ public interface ChunkTelemetryService {
     boolean isTelemetryActive();
 
     /**
-     * Registers a per-chunk tick phase listener.
+     * Registers a region tick-phase listener.
      *
      * @param listener listener to register
      * @return {@code true} if the listener was added
@@ -148,7 +119,7 @@ public interface ChunkTelemetryService {
     boolean registerPhaseListener(PhaseListener listener);
 
     /**
-     * Unregisters a previously registered per-chunk tick phase listener.
+     * Unregisters a previously registered region tick-phase listener.
      *
      * @param listener listener to remove
      * @return {@code true} if the listener was present and removed
@@ -156,37 +127,17 @@ public interface ChunkTelemetryService {
     boolean unregisterPhaseListener(PhaseListener listener);
 
     /**
-     * Mutates the chunk's execution mask. Must be invoked on the chunk's owning Folia region thread.
+     * Reads a non-destructive cumulative snapshot of the lazily allocated primitive activity
+     * counters for {@code chunk}, or returns {@code null} if no activity has been recorded since
+     * the chunk loaded.
      *
-     * @param chunk target chunk
-     * @param mask  bitmask combining suppression flags or {@link #MASK_NONE}
-     * @return {@code true} if the execution mask was updated
-     */
-    boolean setChunkExecutionMask(Chunk chunk, int mask);
-
-    /**
-     * Resets the chunk's execution mask to {@link #MASK_NONE}. Must be invoked on the owning region thread.
+     * <p>Reading never resets or mutates the chunk's counters, allowing multiple independent
+     * diagnostic consumers to track their own deltas safely.</p>
      *
-     * @param chunk target chunk
+     * @param chunk target loaded chunk
+     * @return cumulative {@link ActivitySnapshot}, or {@code null} if no activity has been recorded
      */
-    void clearChunkExecutionMask(Chunk chunk);
-
-    /**
-     * Returns the current execution bitmask for the given chunk.
-     *
-     * @param chunk target chunk
-     * @return active execution bitmask, or {@link #MASK_NONE}
-     */
-    int getChunkExecutionMask(Chunk chunk);
-
-    /**
-     * Drains and resets the lazily allocated primitive activity counters for {@code chunk}, or
-     * returns {@code null} if no activity was recorded.
-     *
-     * @param chunk target chunk
-     * @return drained {@link ActivitySnapshot}, or {@code null} if no activity was recorded
-     */
-    @Nullable ActivitySnapshot drainChunkActivity(Chunk chunk);
+    @Nullable ActivitySnapshot readChunkActivity(Chunk chunk);
 
     /**
      * Global service holder populated by the server bootstrap at startup.

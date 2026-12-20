@@ -71,7 +71,9 @@ public final class BootShutdownTelemetry {
 
     private static final List<String> IGNORED_RUNTIME_THREAD_PREFIXES = List.of(
         "Craft Scheduler Thread - ",
-        "Dimension-Data-IO-Worker-"
+        "Dimension-Data-IO-Worker-",
+        "spark-heath-report-socket-worker-",
+        "spark-health-report-socket-worker-"
     );
 
     private static final int MAX_STACK_FRAMES = 3;

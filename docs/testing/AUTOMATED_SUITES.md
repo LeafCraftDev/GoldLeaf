@@ -2,13 +2,13 @@
 
 This document catalogs every automated test suite, static invariant gate, sanitizer harness, and CI workflow inside `LeafCraftDev/GoldLeaf`.
 
-> **Command block rule:** Each code block below is **one standalone command** unless explicitly labeled as an ordered sequence. Do not run all blocks together as one script.
+> **Command block rule:** Each code block below is **one standalone command** unless labeled as an ordered sequence. Do not run all blocks together as one script.
 
 ---
 
 ## 1. Static Patch Hygiene & ADR-to-Requirement Invariant Locks
 
-GoldLeaf enforces architectural and safety invariants mechanically in CI rather than relying on manual code review memory.
+CI enforces architectural and safety invariants mechanically on every push and pull request.
 
 ### 1.1 Checkstyle & Patch-Hunk Static Audit (`GL-PATCH-001..007`)
 Inspects every added `+` line in GoldLeaf's `.patch` files via [`scripts/patch_static_audit.py`](../../scripts/patch_static_audit.py):
@@ -20,14 +20,15 @@ Run checkstyle and patch static audit:
 ./gradlew :folia-api:checkstyleMain :folia-server:checkstyleMain patchStaticAudit --console=plain -q
 ```
 
-### 1.2 Six Fail-Closed Invariant Locks (`verifyInvariantGate`)
-[`scripts/check_goldleaf_invariants.py`](../../scripts/check_goldleaf_invariants.py) enforces six locks across all **`53` ADRs**, **`93` requirements** (`REQ-GL-*`), and [`../INVARIANT_CONTRACTS.json`](../INVARIANT_CONTRACTS.json):
+### 1.2 Seven Fail-Closed Invariant Locks (`verifyInvariantGate`)
+[`scripts/check_goldleaf_invariants.py`](../../scripts/check_goldleaf_invariants.py) enforces seven locks across all **`59` ADRs**, **`93+` requirements** (`REQ-GL-*`), and [`../INVARIANT_CONTRACTS.json`](../INVARIANT_CONTRACTS.json):
 1. **100% ADR <-> `REQUIREMENTS.md` <-> `TRACEABILITY.md` completeness** and status validation.
 2. **Implementing symbol and traced test-file existence** for every `ACTIVE` and `PARTIAL` requirement.
-3. **Declarative static contract predicates** (`INVARIANT_CONTRACTS.json`): locked config defaults (e.g., `opencl-gpu-enabled = false`, `sharding.enabled = false`, `auto-migrate-mca = false`, `protect-mob-farms = true`), ABI constants, structural prohibitions (zero reflection in worldgen, zero `new ArrayList<>(seenBy)` in `network/**`, `<= 35 B` hot-path getters), coupled to governing ADR updates if any predicate changes.
-4. **Immutable upstream Folia base patches** (`0002-Region-Threading-Base.patch`, `0004-Region-Threading-Base.patch`) and protected ABI/SPI signature change coupling.
-5. **Anti-test-weakening (`Gate 9`):** blocks new `@Disabled`, `@Ignore`, `@unittest.skip*`, or deleted `@Test` methods on traced test files without an explicit governing ADR update in the same diff.
-6. **Fresh content-hashed JUnit test receipts:** verifies traced tests actually ran against the current source tree.
+3. **Declarative static contract predicates** (`INVARIANT_CONTRACTS.json`): locked config defaults (e.g., `opencl-gpu-enabled = false`, `sharding.enabled = false`, `auto-migrate-mca = false`, `protect-mob-farms = true`), ABI constants, structural prohibitions (no reflection in worldgen, no `new ArrayList<>(seenBy)` in `network/**`, `<= 35 B` hot-path getters), coupled to governing ADR updates if any predicate changes.
+4. **Protected ABI/SPI signature change coupling** (and any configured `immutable_files` locks).
+5. **Anti-test-weakening (`Gate 9`):** blocks new `@Disabled`, `@Ignore`, `@unittest.skip*`, or deleted `@Test` methods on traced test files without a governing ADR update in the same diff.
+6. **Fresh content-hashed JUnit test receipts:** verifies traced tests ran against the current source tree.
+7. **Canonical `DEFINITIONS.md` symbol binding and link integrity (`DEF-001`..`DEF-006`):** verifies Markdown links/anchors, live code-registry completeness, and normative deep-links via [`scripts/check_goldleaf_definitions.py`](../../scripts/check_goldleaf_definitions.py).
 
 Run the invariant gate:
 ```bash
@@ -44,7 +45,7 @@ Covers every GoldLeaf subsystem under `folia-server/src/test/java/dev/leafcraft/
 | Subsystem Package(s) | Representative Verification Coverage |
 | :--- | :--- |
 | `compat/` | Engine-Managed Locality dispatch (`4` classes), `GlobalStatusPlane`, concurrent `CraftScoreboard`, `WorldLifecycleRegionSafetyTest`, `PaperCompatIntakeTransformerTest`, `CompatEscrowRollbackTest`, `CompatWaitForGraphWoundWaitTest`, `CausalTicketOrderingTest`, `DeviationBoundaryPreflightTest` |
-| `storage/` | `.lca` v3 direct section serialization, Hamming `(72,64)` SEC-DED bit-rot healing, `ActiveSlabUnifiedResidencyTest`, `ZeroCopyGpuDmaActivationTest`, `SparseLcaNativeChunkTest`, `AutosaveLcaPackTest`, `LcaMigrationAndAdvisorTest`, `StorageMemoryEnvelopeTest` |
+| `storage/` | `.lca` v3 direct section serialization, Hamming `(72,64)` SEC-DED 1-bit recovery, `ActiveSlabUnifiedResidencyTest`, `ZeroCopyGpuDmaActivationTest`, `SparseLcaNativeChunkTest`, `AutosaveLcaPackTest`, `LcaMigrationAndAdvisorTest`, `StorageMemoryEnvelopeTest` |
 | `worldgen/`, `light/`, `compute/` | Typed AST-to-IR lowering, datapack parity (`21/10/5`), `NativeCpuWorldgenTest`, `VulkanComputeParityTest`, `OpenClFailureCircuitBreakerTest`, `StarLightReloadVerifierTest`, `GoldLeafWorkloadArbiterTest`, `GpuTrackerBroadPhaseParityTest`, `GpuChunkWirePipelineTest` |
 | `entity/`, `spawning/`, `scheduler/`, `threading/` | `TicklessEntitySchedulerParityTest`, `ConfinedMobEpochFolderParityTest`, `CpuBrainAndGoalGateParityTest`, `EntityComputeSlabParityTest`, `K4PathMlpTest`, `ParallelMobEngineParityTest`, `NaturalSpawnerLookupParityTest`, `TickThreadAutoTunerTest`, `RegionChunkPacerTest`, `QsbrReclaimerTest` |
 | `network/`, `protocol/`, `lod/`, `security/` | `NativeChunkWireParityTest`, `DirectChunkWireLifecycleTest`, `ConnectionPacketRingTest`, `OffTickAntiXrayTest`, `CompressedWireSliceCacheTest`, `BroadcastPacketEncoderTest`, `TrackerChunkViewerCacheTest`, `ServerPacketHardeningAndRegionCacheTest`, `AntiExploitHardeningTest`, `GoldLeafLodWireCodecTest` |
@@ -103,16 +104,16 @@ Run both C11 sanitizer suites:
 
 ### 3.2 Coverage-Guided `libFuzzer` + `ASan + UBSan` (`3` Native Targets)
 Three `LLVMFuzzerTestOneInput` targets live under `folia-server/native/fuzz/` (with Google OSS-Fuzz build templates under `packaging/oss-fuzz/`):
-- `fuzz_lca_codec.c` — `.lca` section encoding, decoding, and malformed header/palette/roaring bounds.
-- `fuzz_wire_and_antixray.c` — direct chunk wire encoding and Anti-Xray section obfuscation bounds.
-- `fuzz_compute_ring.c` — `GlComputeRing` `64 B` SQE / `16 B` CQE off-heap submission/completion ring validation.
+- `fuzz_lca_codec.c`: `.lca` section encoding, decoding, and malformed header/palette/roaring bounds.
+- `fuzz_wire_and_antixray.c`: direct chunk wire encoding and Anti-Xray section obfuscation bounds.
+- `fuzz_compute_ring.c`: `GlComputeRing` `64 B` SQE / `16 B` CQE off-heap submission/completion ring validation.
 
 Run the CI smoke-fuzz target (configurable time and iteration budgets):
 ```bash
 ./gradlew fuzzGoldLeafNativeSmoke -PgoldleafFuzzMaxTimeSec=15 -PgoldleafFuzzRuns=100000 --console=plain
 ```
 
-### 3.3 `clang-tidy` Zero-Warning Static Analysis
+### 3.3 `clang-tidy` Static Analysis
 Generate the C11 compilation database first:
 ```bash
 ./gradlew generateGoldLeafNativeCompileCommands --console=plain
@@ -139,11 +140,11 @@ clang-tidy -p folia-server/build/native \
 
 ---
 
-## 4. Public GitHub Actions Workflows (Uneditable Public Evidence)
+## 4. Public GitHub Actions Workflows
 
-Anyone can inspect live, uneditable build, sanitizer, fuzzing, and security logs directly on GitHub Actions under `.github/workflows/`:
+Build, sanitizer, fuzzing, and supply-chain workflow definitions and logs are published under `.github/workflows/`:
 
-| Workflow | Trigger | What It Verifies Publicly |
+| Workflow | Trigger | Checks Run |
 | :--- | :--- | :--- |
 | **[`build.yml`](../../.github/workflows/build.yml)** | Every push & PR | Patch application, full Java build & tests, Checkstyle, `patchStaticAudit`, `verifyInvariantGate`, C11 `ASan`/`UBSan`, `clang-tidy`, and `fuzzGoldLeafNativeSmoke` |
 | **[`public-parity-benchmark.yml`](../../.github/workflows/public-parity-benchmark.yml)** | Weekly (`cron`) & manual `workflow_dispatch` | Independent non-GPU verification suite (`benchmarks/verify_goldleaf.py parity-suite`) on public `ubuntu-latest` runners publishing JSON/Markdown artifacts and Step Summaries |

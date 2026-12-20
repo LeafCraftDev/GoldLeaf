@@ -1,4 +1,4 @@
-# goldleaf-ADR-009 — Entity Tracker Scaling, Off-Tick Packet Encoding, and `.lca`-Aware Anti-Xray SPI
+# goldleaf-ADR-009: Entity Tracker Scaling, Off-Tick Packet Encoding, and `.lca`-Aware Anti-Xray SPI
 
 **Status:** Accepted (v0.1 Scope Implemented)
 **Date:** 2026-11-21
@@ -16,18 +16,18 @@ Once Folia parallelizes world simulation across independent regions and `goldlea
 2. **Chunk Packet Encoding & Anti-Xray (`PlayerChunkSender`):**
    - As documented in `goldleaf-ADR-005`, `PlayerChunkSender#sendChunk` invokes `level.chunkPacketBlockController.shouldModify(connection.player, chunk)` and builds `ClientboundLevelChunkWithLightPacket` on the region tick thread. Paper's Anti-Xray engine-mode `2` is a well-known CPU sink during high-speed elytra exploration and login bursts, yet survival SMPs rely on it to deter x-ray clients.
 
-### 2. Why This Belongs in GoldLeaf
+### 2. Scope Boundary: Observation and Network Work vs. Simulation
 
 Unlike mob AI throttling or entity activation hacks (`goldleaf-ADR-008`), **entity tracking, packet serialization, and Anti-Xray obfuscation are observation/network work, not simulation**. Optimizing them preserves `100%` vanilla redstone, mob, and technical-farm behavior while addressing one of the primary reasons large networks adopt forks such as Pufferfish, SparklyPaper, and LeafMC.
 
 ## Decision
 
-GoldLeaf introduces a **vanilla-faithful Layer 1 Network & Tracker SPI** paired with **Layer 2 off-tick packet encoding, shared-buffer broadcast, and `.lca`-aware Anti-Xray**—strictly observing Folia region ownership (`F-001`..`F-003`) and zero-blocking-I/O tick-thread invariants (`S-005`).
+GoldLeaf introduces a **vanilla-faithful Layer 1 Network & Tracker SPI** paired with **Layer 2 off-tick packet encoding, shared-buffer broadcast, and `.lca`-aware Anti-Xray**, observing Folia region ownership (`F-001`..`F-003`) and zero-blocking-I/O tick-thread invariants (`S-005`).
 
-### 1. Layer 1 — Thin Folia Core Seams (`folia-server`)
+### 1. Layer 1: Thin Folia Core Seams (`folia-server`)
 
 1. **Allocation-Free `TrackedEntity` Dirty-State & Snapshot Fast Path (`ChunkMap.TrackedEntity`):**
-   - Replace per-purge `new ArrayList<>(this.seenBy)` allocations in `moonrise$tick`, `moonrise$removeNonTickThreadPlayers`, and `moonrise$clearPlayers` with a reusable scratch array or in-place indexed pass when safe, eliminating hub Young-Gen churn.
+   - Replace per-purge `new ArrayList<>(this.seenBy)` allocations in `moonrise$tick`, `moonrise$removeNonTickThreadPlayers`, and `moonrise$clearPlayers` with a reusable scratch array or in-place indexed pass when safe, avoiding hub Young-Gen churn.
    - Add a lightweight per-entity spatial/visibility dirty epoch (`lastBroadcastPos` / `lastChunkUpdate`) so stationary entities whose chunk player-list `updateCount` has not changed skip redundant per-player `updatePlayer(player)` range checks while preserving immediate updates on entity movement, passenger/equipment/metadata mutation, or player visibility changes.
 2. **Pre-Encoded Broadcast SPI (`ChunkMap.TrackedEntity#sendToTrackingPlayers` & `ServerEntity`):**
    - Expose a thin `BroadcastPacketEncoder` SPI hook on `ChunkMap.TrackedEntity#sendToTrackingPlayers` so high-fan-out entity packets (`ClientboundMoveEntityPacket`, `ClientboundSetEntityDataPacket`, `ClientboundRotateHeadPacket`) with `seenBy.size() >= fanoutThreshold` can be serialized once into an immutable reference-counted `ByteBuf` (or shared compressed frame per protocol/compression bucket) and written zero-copy to Netty channels without mutating world state off-thread.
@@ -36,7 +36,7 @@ GoldLeaf introduces a **vanilla-faithful Layer 1 Network & Tracker SPI** paired 
    - Extend the `PlayerChunkSender` SPI (`goldleaf-ADR-005`) so chunk packet assembly and Anti-Xray section obfuscation can execute on a dedicated non-tick Netty/worker pool over an **immutable section snapshot** (`ChunkFrame` / `PalettedContainer` read-only copy or `sectionEpoch`-guarded slice) rather than blocking the owning region tick thread (`S-005`).
    - Preserve exact `ClientboundChunkBatchStartPacket` / `ClientboundChunkBatchFinishedPacket` pacing, `PlayerChunkLoadEvent` ordering, and immediate invalidation if a block mutation increments `sectionEpoch` before transmission.
 
-### 2. Layer 2 — GoldLeaf Network Engine (`goldleaf.yml`)
+### 2. Layer 2: GoldLeaf Network Engine (`goldleaf.yml`)
 
 1. **`.lca`-Aware Anti-Xray Fast Path:**
    - When `.lca` cold `ChunkFrame` residency (`goldleaf-ADR-005`) is active, run Anti-Xray engine-mode `1`/`2` palette masking directly against section palette tables and `octreeOccupancyMask64` / exposed-face bitmasks on worker threads, avoiding full `4,096`-block scalar scans on uniform or occluded sections.
@@ -86,7 +86,7 @@ require:
 
 - **Positive:**
   - Directly raises the practical player ceiling on crowded hubs, minigame lobbies, and high-population SMPs for 100% unmodified vanilla clients.
-  - Moves Anti-Xray engine-mode `2` and chunk packet serialization off region tick threads (`S-005`), eliminating exploration/login MSPT spikes.
+  - Moves Anti-Xray engine-mode `2` and chunk packet serialization off region tick threads (`S-005`) to remove exploration/login MSPT spikes.
   - Reuses `LevelChunkSection#sectionEpoch` and `.lca` immutable snapshots (`goldleaf-ADR-005`, `goldleaf-ADR-008`) without duplicating chunk memory structures.
 - **Negative / Trade-offs:**
   - Reference-counted shared `ByteBuf` broadcast requires disciplined lifecycle management and Netty leak-detection CI coverage (`S-002`).
@@ -106,7 +106,7 @@ require:
 
 ---
 
-## Amendment — Post-Wave Shared-Broadcast Threshold Default (`2`) (2026-12-13)
+## Amendment: Post-Wave Shared-Broadcast Threshold Default (`2`) (2026-12-13)
 
-- **Empirical Basis (`logs/bench-4way-bamboo/threshold_resweep_v6_bamboo.json`):** After landing pre-framed per-EventLoop coalesced wave dispatch (`EventLoopBroadcastWave`), `VersionedSeenBySet` `O(1)` verified-group dispatch, and chunk-cached `isChunkTracked` (`goldleaf-ADR-039`), re-sweeping `network.entity-tracker-shared-broadcast-threshold` (`0, 2, 4, 8, 16`) on `bamboo` proved `2` outperformed `4` at every 8-region step from `128p` to `1,200p` (`8.01 ms` / `1.85c` / `2,808 MiB` vs `8.98 ms` / `2.32c` / `2,935 MiB` — `-20.3%` CPU at `1,200p` by capturing 2–3 viewer outer-ring mob broadcasts) while matching within `0.45 ms` at `600p` single-region (`28.07` vs `27.62 ms`).
+- **Empirical Basis (`logs/bench-4way-bamboo/threshold_resweep_v6_bamboo.json`):** After landing pre-framed per-EventLoop coalesced wave dispatch (`EventLoopBroadcastWave`), `VersionedSeenBySet` `O(1)` verified-group dispatch, and chunk-cached `isChunkTracked` (`goldleaf-ADR-039`), re-sweeping `network.entity-tracker-shared-broadcast-threshold` (`0, 2, 4, 8, 16`) on `bamboo` proved `2` outperformed `4` at every 8-region step from `128p` to `1,200p` (`8.01 ms` / `1.85c` / `2,808 MiB` vs `8.98 ms` / `2.32c` / `2,935 MiB`, `-20.3%` CPU at `1,200p` by capturing 2–3 viewer outer-ring mob broadcasts) while matching within `0.45 ms` at `600p` single-region (`28.07` vs `27.62 ms`).
 - **Decision:** Lower `GoldLeafConfig.Network.entityTrackerSharedBroadcastThreshold` default from `4` to `2` (`0` disables, `>= 2` valid), verified by `BroadcastPacketEncoderTest` and `TrackerChunkViewerCacheTest`.

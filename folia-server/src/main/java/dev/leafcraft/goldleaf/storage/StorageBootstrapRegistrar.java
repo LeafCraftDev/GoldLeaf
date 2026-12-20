@@ -8,6 +8,8 @@ import ca.spottedleaf.moonrise.spi.OffHeapMemoryPressureSpi;
 import ca.spottedleaf.moonrise.spi.PlayerWorkingSetPagerSpi;
 import ca.spottedleaf.moonrise.spi.RegionStorageSpi;
 import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
+import dev.leafcraft.goldleaf.audit.GoldLeafAuditService;
+import dev.leafcraft.goldleaf.audit.GoldLeafWorldHistoryService;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.network.DirectLcaVisualStreamer;
@@ -31,6 +33,7 @@ public final class StorageBootstrapRegistrar {
     private static volatile LshdRemoteShardRpcClient.@Nullable RemoteShardLocator remoteShardLocator;
     private static volatile @Nullable BiConsumer<String, byte[]> remoteShardFrameSender;
     private static volatile @Nullable RegionStorageProvider coldStorageProvider;
+    private static volatile @Nullable StorageDaemonHistoryIpcClient storageDaemonHistoryIpcClient;
 
     private StorageBootstrapRegistrar() {
     }
@@ -81,6 +84,50 @@ public final class StorageBootstrapRegistrar {
         });
         PlayerWorkingSetPagerSpi.register(GoldLeafWorkingSetPager.global());
         OffHeapMemoryPressureSpi.registerOccupancySupplier(NativeOffHeapAllocator::globalBudgetOccupancyRatio);
+        configureHistoryServices(config);
+    }
+
+    private static void configureHistoryServices(final @Nullable GoldLeafConfig config) {
+        final java.nio.file.Path baseDir = java.nio.file.Path.of(".").toAbsolutePath().normalize();
+        final boolean daemonEnabled = config != null
+            && config.history != null
+            && config.history.storageDaemon != null
+            && config.history.storageDaemon.enabled;
+        try {
+            if (daemonEnabled) {
+                final GoldLeafConfig.History.StorageDaemon sd = config.history.storageDaemon;
+                final java.nio.file.Path sock = java.nio.file.Path.of(sd.ipcSocket);
+                final java.nio.file.Path resolvedSock = sock.isAbsolute() ? sock.normalize() : baseDir.resolve(sock).normalize();
+                final String localNode = (config.sharding != null && config.sharding.nodeId != null && !config.sharding.nodeId.isBlank())
+                    ? config.sharding.nodeId
+                    : "goldleaf-node-0";
+                final String secret = (sd.clusterSecret != null && !sd.clusterSecret.isBlank())
+                    ? sd.clusterSecret
+                    : (config.sharding != null ? config.sharding.clusterSecret : "");
+                storageDaemonHistoryIpcClient = new StorageDaemonHistoryIpcClient(
+                    resolvedSock,
+                    localNode,
+                    sd.targetNodeId,
+                    secret
+                );
+            } else {
+                storageDaemonHistoryIpcClient = null;
+            }
+            final ShardedColdStorageCoordinator activeCold = ShardedColdStorageCoordinator.getActive();
+            if (activeCold != null) {
+                activeCold.setStorageDaemonClient(storageDaemonHistoryIpcClient);
+            }
+            GoldLeafPitrService.global().configure(config, baseDir, daemonEnabled);
+            GoldLeafAuditService.global().configure(config, baseDir, GoldLeafPitrService.global(), daemonEnabled);
+            GoldLeafWorldHistoryService.global().reconfigure(config, storageDaemonHistoryIpcClient);
+        } catch (final java.io.IOException ex) {
+            org.slf4j.LoggerFactory.getLogger(StorageBootstrapRegistrar.class)
+                .warn("[GoldLeaf-History S-004] Failed initializing history services", ex);
+        }
+    }
+
+    public static @Nullable StorageDaemonHistoryIpcClient getStorageDaemonHistoryIpcClient() {
+        return storageDaemonHistoryIpcClient;
     }
 
     /**
