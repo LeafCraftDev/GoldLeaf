@@ -6,6 +6,7 @@ import io.github.dailystruggle.anvil.RawChunkFrameSnapshot;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -28,7 +29,8 @@ public final class LcaResidencyManager implements ChunkResidencySpi {
     private final ConcurrentHashMap<String, LcaRegionStorageProvider> storageProviders = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String[]> worldgenBlockDictionaries = new ConcurrentHashMap<>();
     private final AtomicLong totalBaseFramesInstalled = new AtomicLong();
-    private final AtomicLong totalDirtyVoxelsRecorded = new AtomicLong();
+    private final AtomicLong installEpoch = new AtomicLong(1L);
+    private final LongAdder totalDirtyVoxelsRecorded = new LongAdder();
     private final AtomicLong totalChunksEvicted = new AtomicLong();
 
     public LcaResidencyManager(final int maxResidentChunksPerWorld) {
@@ -62,6 +64,7 @@ public final class LcaResidencyManager implements ChunkResidencySpi {
         final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
         cacheForWorld(worldId).installBaseFrame(key, frame);
         this.totalBaseFramesInstalled.incrementAndGet();
+        this.installEpoch.incrementAndGet();
     }
 
     public boolean releaseBaseFrameIfClean(final String worldId, final int chunkX, final int chunkZ) {
@@ -87,8 +90,26 @@ public final class LcaResidencyManager implements ChunkResidencySpi {
         }
         final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
         if (cache.recordDirtyVoxel(key, sectionIndex, localPos12, runtimeStateId)) {
-            this.totalDirtyVoxelsRecorded.incrementAndGet();
+            this.totalDirtyVoxelsRecorded.increment();
         }
+    }
+
+    @Override
+    public long installEpoch() {
+        return this.installEpoch.get();
+    }
+
+    @Override
+    public @Nullable ChunkEditHandle resolveChunkHandle(
+        final String worldId,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        final LcaChunkResidencyCache cache = this.worldCaches.get(worldId);
+        if (cache == null) {
+            return null;
+        }
+        return cache.resolveEditHandle(CoordinateUtils.getChunkKey(chunkX, chunkZ), this.totalDirtyVoxelsRecorded);
     }
 
     @Override
@@ -153,6 +174,28 @@ public final class LcaResidencyManager implements ChunkResidencySpi {
     }
 
     /**
+     * Resolves the registered {@code worldId} whose active {@link LcaRegionStorageProvider} owns
+     * {@code regionFolder}, or {@code null} when no registered {@code .lca} provider matches.
+     */
+    public @Nullable String findWorldIdForRegionFolder(final java.nio.file.@Nullable Path regionFolder) {
+        if (regionFolder == null || this.storageProviders.isEmpty()) {
+            return null;
+        }
+        final java.nio.file.Path normalizedTarget = regionFolder.toAbsolutePath().normalize();
+        for (final var entry : this.storageProviders.entrySet()) {
+            final LcaRegionStorageProvider provider = entry.getValue();
+            if (provider == null || provider.isClosed()) {
+                continue;
+            }
+            final java.nio.file.Path folder = provider.folder();
+            if (folder != null && folder.toAbsolutePath().normalize().equals(normalizedTarget)) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    /**
      * Resolves the unique registered {@code worldId} holding a resident snapshot for
      * {@code (chunkX, chunkZ)} with an active {@link LcaRegionStorageProvider}, or {@code null}
      * if none or ambiguous across multiple dimensions.
@@ -189,7 +232,7 @@ public final class LcaResidencyManager implements ChunkResidencySpi {
     }
 
     public long totalDirtyVoxelsRecorded() {
-        return this.totalDirtyVoxelsRecorded.get();
+        return this.totalDirtyVoxelsRecorded.sum();
     }
 
     public long totalChunksEvicted() {

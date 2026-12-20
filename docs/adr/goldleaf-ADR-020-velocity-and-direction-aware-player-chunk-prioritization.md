@@ -1,4 +1,4 @@
-# goldleaf-ADR-020 — Velocity and Facing-Direction Player Chunk Prioritization
+# goldleaf-ADR-020: Velocity and Facing-Direction Player Chunk Prioritization
 
 **Status:** Accepted
 **Date:** 2026-11-23
@@ -30,7 +30,7 @@ Introduce a thin Layer 1 SPI (`ca.spottedleaf.moonrise.spi.PlayerChunkPrioritySp
 2. **EMA Position-Delta Velocity + Facing-Yaw Blending:**
    - Server-side `Entity#getDeltaMovement()` (on `ServerPlayer`) is frequently zeroed during creative flight and client-driven movement. `PlayerChunkLoaderData` therefore tracks horizontal displacement `(player.getX() - prevPosX, player.getZ() - prevPosZ)` per tick with an exponential moving average (`EMA`), which accurately reflects walking, sprinting, elytra, boats, and high-speed creative flight (`/flyspeed`).
    - Facing direction `(lookX, lookZ)` is derived from `player.getYRot()` (`-sin(yawRad), cos(yawRad)`).
-   - At low speed (`speed <= 0.15` blocks/tick), the heading uses the facing vector with eccentricity `lookBias` (default `0.45`). As speed rises toward `1.0` blocks/tick (~`20` blocks/sec), the heading smoothly blends toward the normalized velocity vector and eccentricity scales linearly from `lookBias` to `velocityBias` (default `0.75`), ensuring sideways or backward flight still prioritizes the actual travel trajectory.
+   - At low speed (`speed <= 0.15` blocks/tick), the heading uses the facing vector with eccentricity `lookBias` (default `0.45`). As speed rises toward `1.0` blocks/tick (~`20` blocks/sec), the heading blends toward the normalized velocity vector and eccentricity scales linearly from `lookBias` to `velocityBias` (default `0.75`), so sideways or backward flight prioritizes the actual travel trajectory.
 
 3. **Strict `LongHeapPriorityQueue` Invariant & Throttled Yaw Re-Sort (`S-005`):**
    - `PlayerChunkLoaderData` snapshots `(snapDirX, snapDirZ, snapBias, snapInnerRadiusSq)` **only** immediately before clearing and re-enqueueing all six heaps inside `update()`. `queueComparator` reads exclusively from these snapshot fields, preventing mid-heap ordering mutations.

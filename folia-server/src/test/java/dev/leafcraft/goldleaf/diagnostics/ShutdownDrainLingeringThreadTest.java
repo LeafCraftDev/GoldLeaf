@@ -160,6 +160,33 @@ final class ShutdownDrainLingeringThreadTest {
     }
 
     @Test
+    void auditIgnoresSparkCachedHealthReportSocketWorkerThreads() throws Exception {
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final Thread sparkWorker = new Thread(() -> {
+            started.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (final InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }, "spark-heath-report-socket-worker-3-thread-1");
+        sparkWorker.setDaemon(false);
+        sparkWorker.start();
+        try {
+            assertTrue(started.await(2, TimeUnit.SECONDS));
+            final List<BootShutdownTelemetry.LingeringThread> found = BootShutdownTelemetry.filterLingeringThreads(
+                Map.of(sparkWorker, new StackTraceElement[0]),
+                Thread.currentThread()
+            );
+            assertTrue(found.isEmpty(), () -> "Expected Spark cached socket worker to be ignored, got: " + found);
+        } finally {
+            release.countDown();
+            sparkWorker.join(1_000L);
+        }
+    }
+
+    @Test
     void queryThreadGs4IsDaemonAndStopNonBlockingClosesSocketImmediately() throws Exception {
         final ServerInterface serverInterface = Mockito.mock(ServerInterface.class);
         Mockito.when(serverInterface.getServerIp()).thenReturn("127.0.0.1");

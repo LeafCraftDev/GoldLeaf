@@ -14,8 +14,8 @@ import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Layer 2 implementation of the public {@link ChunkTelemetryService} API backed by
- * {@link ChunkTickTelemetry} and {@link ChunkExecutionMask} ({@code goldleaf-ADR-006}).
+ * Layer 2 read-only implementation of the public {@link ChunkTelemetryService} API backed by
+ * {@link ChunkTickTelemetry} ({@code goldleaf-ADR-006}).
  */
 @NullMarked
 public final class GoldLeafChunkTelemetryService implements ChunkTelemetryService {
@@ -45,8 +45,8 @@ public final class GoldLeafChunkTelemetryService implements ChunkTelemetryServic
     @Override
     public boolean registerPhaseListener(final PhaseListener listener) {
         Objects.requireNonNull(listener, "listener");
-        final RegionTickTelemetryListener bridge = (regionId, worldName, chunkX, chunkZ, phase, durationNanos) ->
-            listener.onChunkPhaseSample(regionId, worldName, chunkX, chunkZ, toApiPhase(phase), durationNanos);
+        final RegionTickTelemetryListener bridge = (regionId, worldName, centerChunkX, centerChunkZ, phase, durationNanos) ->
+            listener.onRegionPhaseSample(regionId, worldName, centerChunkX, centerChunkZ, toApiPhase(phase), durationNanos);
         if (this.listenerBridges.putIfAbsent(listener, bridge) != null) {
             return false;
         }
@@ -65,38 +65,12 @@ public final class GoldLeafChunkTelemetryService implements ChunkTelemetryServic
     }
 
     @Override
-    public boolean setChunkExecutionMask(final Chunk chunk, final int mask) {
-        final LevelChunk handle = toLevelChunk(chunk);
-        return handle != null && ChunkExecutionMask.setMask(handle, mask);
-    }
-
-    @Override
-    public void clearChunkExecutionMask(final Chunk chunk) {
-        final LevelChunk handle = toLevelChunk(chunk);
-        if (handle != null) {
-            ChunkExecutionMask.clearMask(handle);
-        }
-    }
-
-    @Override
-    public int getChunkExecutionMask(final Chunk chunk) {
-        final LevelChunk handle = toLevelChunk(chunk);
-        if (handle == null) {
-            return MASK_NONE;
-        }
-        if (handle.paper$getMaskEpoch() != ChunkTickTelemetry.currentMaskEpoch()) {
-            return MASK_NONE;
-        }
-        return handle.paper$getExecutionMask();
-    }
-
-    @Override
-    public @Nullable ActivitySnapshot drainChunkActivity(final Chunk chunk) {
+    public @Nullable ActivitySnapshot readChunkActivity(final Chunk chunk) {
         final LevelChunk handle = toLevelChunk(chunk);
         if (handle == null) {
             return null;
         }
-        final ChunkActivityCounters.Snapshot snap = ChunkTickTelemetry.drainChunkActivity(handle);
+        final ChunkActivityCounters.Snapshot snap = ChunkTickTelemetry.readChunkActivity(handle);
         if (snap == null) {
             return null;
         }
@@ -126,8 +100,6 @@ public final class GoldLeafChunkTelemetryService implements ChunkTelemetryServic
             case BLOCK_ENTITY -> TickPhase.BLOCK_ENTITY;
             case SCHEDULED_TICK -> TickPhase.SCHEDULED_TICK;
             case RANDOM_TICK -> TickPhase.RANDOM_TICK;
-            case REDSTONE -> TickPhase.REDSTONE;
-            case HOPPER -> TickPhase.HOPPER;
         };
     }
 }

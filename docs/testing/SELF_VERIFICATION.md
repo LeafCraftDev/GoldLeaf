@@ -1,8 +1,8 @@
 # Independent Third-Party Self-Verification Guide
 
-You do not need to trust any published GoldLeaf chart, binary, or claim. Every procedure below can be executed independently on your own machine against either a downloaded release JAR or a fresh source checkout.
+Each procedure below verifies a downloaded GoldLeaf release JAR or local source checkout without relying on published reports.
 
-> **Command block rule:** Each code block below is **one independent command** unless a section explicitly labels numbered steps to run in order. Pick only the check(s) you want to run.
+> **Command block rule:** Each code block below is **one independent command** unless a section labels numbered steps to run in order. Run only the checks needed.
 
 ---
 
@@ -10,25 +10,25 @@ You do not need to trust any published GoldLeaf chart, binary, or claim. Every p
 
 Official releases built by [`.github/workflows/release-26.3.yaml`](../../.github/workflows/release-26.3.yaml) compile bundled native libraries from C11 source on public GitHub Actions runners and publish Sigstore attestations, a CycloneDX 1.5 SBOM, a `native-provenance.json` hash manifest, and `.sha256` checksums.
 
-### Check 1A — Verify SLSA Build Provenance (Sigstore / GitHub CLI)
+### Check 1A: Verify SLSA Build Provenance (Sigstore / GitHub CLI)
 Proves the JAR was built unmodified from a specific Git commit on `LeafCraftDev/GoldLeaf`'s GitHub Actions runner:
 ```bash
-gh attestation verify goldleaf-26.3-paperclip.jar -R LeafCraftDev/GoldLeaf
+gh attestation verify goldleaf-26.3-<build>.jar -R LeafCraftDev/GoldLeaf
 ```
 
-### Check 1B — Verify CycloneDX 1.5 SBOM Attestation
+### Check 1B: Verify CycloneDX 1.5 SBOM Attestation
 Proves the published Software Bill of Materials matches the exact JAR digest:
 ```bash
-gh attestation verify goldleaf-26.3-paperclip.jar -R LeafCraftDev/GoldLeaf \
+gh attestation verify goldleaf-26.3-<build>.jar -R LeafCraftDev/GoldLeaf \
   --predicate-type https://cyclonedx.org/bom
 ```
 
-### Check 1C — Verify SHA-256 Checksum & Audit Every Bundled Native Library
-Verifies the `.sha256` file, optionally runs `gh attestation verify`, hashes every `.so`/`.dll` inside `META-INF/native/` (including nested Paperclip/Bundler JARs), and writes a JSON + Markdown report:
+### Check 1C: Verify SHA-256 Checksum & Audit Every Bundled Native Library
+Verifies the `.sha256` file, optionally runs `gh attestation verify`, hashes every `.so`/`.dll` inside `META-INF/native/` (including nested Paperclip/Bundler JARs), and writes a JSON + Markdown report (`verify_goldleaf.py` is attached to each GitHub Release and also lives at `benchmarks/verify_goldleaf.py`):
 ```bash
-python3 benchmarks/verify_goldleaf.py verify-artifact \
-  --jar ./goldleaf-26.3-paperclip.jar \
-  --sha256 ./goldleaf-26.3-paperclip.jar.sha256 \
+python3 ./verify_goldleaf.py verify-artifact \
+  --jar ./goldleaf-26.3-<build>.jar \
+  --sha256 ./goldleaf-26.3-<build>.jar.sha256 \
   --verify-attestation \
   --out-dir ./verify-out
 ```
@@ -37,43 +37,43 @@ python3 benchmarks/verify_goldleaf.py verify-artifact \
 
 ---
 
-## 2. Verify `.lca` Zero Lock-In & 1-Bit Bit-Rot Self-Healing
+## 2. Verify `.lca` Round-Trip and 1-Bit Hamming `(72,64)` `SEC-DED` Recovery
 
-Before ever pointing GoldLeaf at a live world, you can verify `.lca` round-trip fidelity and Hamming `(72,64)` `SEC-DED` bit-rot recovery on a **non-destructive copy** of your own `.mca` world backup (source files are never mutated or deleted).
+Verify `.lca` round-trip parity and Hamming `(72,64)` `SEC-DED` 1-bit recovery on a copy of an `.mca` world backup before migrating a live world (source files are not modified or deleted).
 
-### Option A — Automated 3-Step Self-Test (Recommended)
-Runs `.mca -> .lca --verify`, `.lca -> .mca --verify`, and live 1-bit pointer corruption + automatic Hamming `(72,64)` `SEC-DED` self-healing in one harness, writing `./verify-out/lca-self-test.json` and `./verify-out/lca-self-test.md`.
+### Option A: Automated 3-Step Self-Test
+Runs `.mca -> .lca --verify`, `.lca -> .mca --verify`, and live 1-bit pointer corruption + Hamming `(72,64)` `SEC-DED` recovery in one harness, writing `./verify-out/lca-self-test.json` and `./verify-out/lca-self-test.md`.
 
 Run against a non-destructive copy of your own world backup:
 ```bash
-python3 benchmarks/verify_goldleaf.py lca-self-test \
-  --jar ./goldleaf-26.3-paperclip.jar \
+python3 ./verify_goldleaf.py lca-self-test \
+  --jar ./goldleaf-26.3-<build>.jar \
   --world /path/to/world-backup \
   --out-dir ./verify-out
 ```
 
 Or run immediately with an auto-generated synthetic vanilla `.mca` world (no existing world backup required):
 ```bash
-python3 benchmarks/verify_goldleaf.py lca-self-test \
-  --jar ./goldleaf-26.3-paperclip.jar \
+python3 ./verify_goldleaf.py lca-self-test \
+  --jar ./goldleaf-26.3-<build>.jar \
   --synthetic \
   --out-dir ./verify-out
 ```
 
 *Expected pass condition:* Exit code `0`, `100%` chunk/NBT parity in both directions, measured disk savings reported, and `100%` recovery after flipping 1 bit in an `.lca` pointer entry.
 
-### Option B — Manual Step-by-Step CLI Verification (`LcaMigrationCli`)
+### Option B: Manual Step-by-Step CLI Verification (`LcaMigrationCli`)
 If you prefer to inspect every intermediate file yourself without using the Python helper, run these three steps **in order**:
 
 **Step 1:** Convert a copy of your `.mca` world to `.lca` and verify every chunk's NBT parity:
 ```bash
-java -jar goldleaf-26.3-paperclip.jar --goldleaf-migrate \
+java -jar goldleaf-26.3-<build>.jar --goldleaf-migrate \
   --from mca --to lca --world ./world-backup --output ./world-lca --verify
 ```
 
-**Step 2:** Convert that `.lca` output straight back to vanilla `.mca` and verify 100% lossless zero-lock-in round-trip:
+**Step 2:** Convert that `.lca` output back to vanilla `.mca` and verify lossless chunk-by-chunk round-trip parity:
 ```bash
-java -jar goldleaf-26.3-paperclip.jar --goldleaf-migrate \
+java -jar goldleaf-26.3-<build>.jar --goldleaf-migrate \
   --from lca --to mca --world ./world-lca --output ./world-restored-mca --verify
 ```
 
@@ -90,32 +90,32 @@ print(f"Flipped 1 bit in {p.name} slot {slot}")
 '
 ```
 
-Then run `.lca -> .mca --verify` again to confirm Hamming `(72,64)` `SEC-DED` heals the flipped bit automatically:
+Then run `.lca -> .mca --verify` again to confirm Hamming `(72,64)` `SEC-DED` corrects the flipped bit on read:
 ```bash
-java -jar goldleaf-26.3-paperclip.jar --goldleaf-migrate \
-  --from lca --to mca --world ./world-lca --output ./world-healed-mca --verify
+java -jar goldleaf-26.3-<build>.jar --goldleaf-migrate \
+  --from lca --to mca --world ./world-lca --output ./world-recovered-mca --verify
 ```
 
 ---
 
-## 3. Audit Your Plugin Stack Offline (Zero Server Boot, Zero World Writes)
+## 3. Offline Plugin Compatibility Audit
 
-Before migrating a Paper or Folia server, scan your `plugins/` directory offline:
+To scan a `plugins/` directory without booting the server or writing world files (compatibility-only by default; pass `--security` to include CWE/backdoor checks), run:
 ```bash
-java -jar goldleaf-26.3-paperclip.jar --audit-plugins ./plugins
+java -jar goldleaf-26.3-<build>.jar --audit-plugins ./plugins
 ```
 
-This runs `:bytecode-api` static reachability analysis over every plugin JAR and reports per-plugin verdicts (`SAFE`, `WARN`, `HAZARD`, `UNREADABLE_ARCHIVE`) plus explicit fail-closed `DEVIATION_*` diagnostics for plugins that bypass Bukkit/Paper APIs via `sun.misc.Unsafe`, `ByteBuddy` connection internals, private NMS reflection, or raw `.mca` disk scrapers.
+This runs `:bytecode-api` static reachability analysis over every plugin JAR and reports per-plugin verdicts (`SAFE`, `WARN`, `HAZARD`, `UNREADABLE_ARCHIVE`) plus fail-closed `DEVIATION_*` diagnostics for plugins that bypass Bukkit/Paper APIs via `sun.misc.Unsafe`, `ByteBuddy` connection internals, private NMS reflection, or raw `.mca` disk scrapers.
 
 ---
 
-## 4. Run Side-by-Side Local or Containerized Cross-Fork Benchmarks
+## 4. Local and Containerized Cross-Fork Benchmarks
 
-Compare GoldLeaf against official Paper and/or Stock Folia JARs on your own hardware using identical `-Xmx`, view distance, and soak parameters (`schema: "goldleaf-third-party-verify-v1"`):
+Compare GoldLeaf against official Paper, CanvasMC, and/or Stock Folia JARs on the same host using identical `-Xmx`, view distance, and soak parameters (`schema: "goldleaf-third-party-verify-v1"`):
 
 ```bash
-python3 benchmarks/verify_goldleaf.py bench-server \
-  --target goldleaf=./goldleaf-26.3-paperclip.jar \
+python3 ./verify_goldleaf.py bench-server \
+  --target goldleaf=./goldleaf-26.3-<build>.jar \
   --target folia=./folia-26.3.jar \
   --target paper=./paper-26.3.jar \
   --heap 4G \
@@ -125,11 +125,11 @@ python3 benchmarks/verify_goldleaf.py bench-server \
   --out-dir ./verify-out
 ```
 
-For clean containerized runs (`Podman` or `Docker`) and instructions for submitting unmodified JSON reports to the community hardware matrix (`GLF-12` — 4–8 core VPS, Hetzner CAX / Ampere ARM64, Raspberry Pi 5, Windows, macOS), see [`../../benchmarks/README.md`](../../benchmarks/README.md).
+For containerized runs (`Podman` or `Docker`) and instructions for submitting unmodified JSON reports to the community hardware matrix (`GLF-12`: 4-8 core VPS, Hetzner CAX / Ampere ARM64, Raspberry Pi 5, Windows, macOS), see [`../../benchmarks/README.md`](../../benchmarks/README.md).
 
 ---
 
-## 5. Reproduce Native C11 Sanitizers & Fuzzing Locally from Source
+## 5. Native C11 Sanitizers and Fuzzing from Source
 
 On a Linux host with OpenJDK 25, `clang`, and `libvulkan-dev` installed (after `./gradlew applyAllPatches`):
 

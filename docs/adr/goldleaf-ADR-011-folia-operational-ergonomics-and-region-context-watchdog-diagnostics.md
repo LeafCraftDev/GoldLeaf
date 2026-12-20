@@ -1,4 +1,4 @@
-# goldleaf-ADR-011 — Folia Operational Ergonomics, Region-Context Watchdog Diagnostics, and Region-Safe Admin Commands
+# goldleaf-ADR-011: Folia Operational Ergonomics, Region-Context Watchdog Diagnostics, and Region-Safe Admin Commands
 
 **Status:** Accepted (v0.1 Scope Implemented)
 **Date:** 2026-11-21
@@ -23,9 +23,9 @@ Stock Folia is deliberately minimal in day-to-day server administration tooling.
 
 ## Decision
 
-GoldLeaf adopts a **Region-Context Observability & Operational Ergonomics Layer** built directly on top of `goldleaf-ADR-003`, `005`, `006`, and `007`—keeping Layer 1 hooks minimal and read-only (`S-005`) while making GoldLeaf the clearest, easiest-to-diagnose Folia distribution to operate in production.
+GoldLeaf adopts a **Region-Context Observability & Operational Ergonomics Layer** built directly on top of `goldleaf-ADR-003`, `005`, `006`, and `007`, keeping Layer 1 hooks minimal and read-only (`S-005`) so operators can diagnose stalled regions and configuration mismatches directly from logs and commands.
 
-### 1. Layer 1 — Region-Context Watchdog & Health Snapshot SPI (`folia-server`)
+### 1. Layer 1: Region-Context Watchdog & Health Snapshot SPI (`folia-server`)
 
 1. **Enriched `FoliaWatchdogThread` Diagnostic Context (`FoliaWatchdogThread.java`):**
    - Add a non-blocking, read-only `WatchdogContextContributor` SPI invoked in `FoliaWatchdogThread#run` (lines 75–89) immediately before `WatchdogThread.dumpThread(...)`.
@@ -34,15 +34,15 @@ GoldLeaf adopts a **Region-Context Observability & Operational Ergonomics Layer*
      - **Region Identity:** World, center chunk, bounding chunk box, loaded chunk count, and tick-thread name.
      - **Nearby Players (Snapshot):** Up to $K$ (default `8`) players currently owned by that region (name + block coordinates), read from a lock-free snapshot without mutating region state.
      - **Hot Chunks (`goldleaf-ADR-006`):** Top-5 chunks in the stalled region ranked by primitive `ChunkActivityCounters` (entity count, block-entity ticks, redstone/fluid updates).
-     - **Plugin Attribution (`goldleaf-ADR-007`):** Matches stack frames against `PluginSafetyPreflight` metadata, highlighting any plugin previously flagged with `UNSAFE_SYNC_IO`, `CROSS_REGION_ACCESS`, or `GLOBAL_LOCK` hazards.
+     - **Plugin Attribution (`goldleaf-ADR-007`):** Matches stack frames against `PluginSafetyPreflight` metadata to flag any plugin previously reported with `UNSAFE_SYNC_IO`, `CROSS_REGION_ACCESS`, or `GLOBAL_LOCK` hazards.
 2. **Read-Only Per-Region Telemetry View (`CommandServerHealth` / `TickRegions`):**
    - Expose a clean Layer 1 read-only snapshot API for per-region `TPS`, `MSPT` (`p50`/`p95`/`p99`), region count, entity/chunk counts, and hardware thread-curve status (`goldleaf-ADR-003`), consumable by `/tps`, live admin HUDs, and external dashboards (`LeafConfig` / `LeafSleuth`) without polling NMS internals.
 
-### 2. Layer 2 — Admin UX, Live HUDs & Honest Startup Summary
+### 2. Layer 2: Admin UX, Live HUDs & Startup Summary
 
 1. **Opt-In Live Region HUD (`/goldleaf hud`):**
-   - Permission-gated (`goldleaf.command.hud`) toggle for administrators displaying their current region's `MSPT`, `TPS`, chunk-entity count, and region ID in the actionbar or bossbar, updated from the read-only telemetry snapshot on a configurable interval (default `20` ticks, zero overhead when no admin has HUD enabled).
-2. **Honest Startup Hardware, Storage & Plugin Summary:**
+   - Permission-gated (`goldleaf.command.hud`) toggle for administrators displaying their current region's `MSPT`, `TPS`, chunk-entity count, and region ID in the actionbar or bossbar, updated from the read-only telemetry snapshot on a configurable interval (default `20` ticks, incurring no work when no admin has HUD enabled).
+2. **Startup Hardware, Storage & Plugin Summary:**
    - On server startup completion, emit one concise, structured diagnostic block summarizing:
      - Detected physical cores / RAM and selected `goldleaf-ADR-003` region tick-thread count (with explicit warning if overridden beyond the hardware sweet spot).
      - Active storage format per world (`.lca v3` vs `.mca`, `SEC-DED` status, and reminder of the reversible MIT `.lca <-> .mca` CLI converter from `goldleaf-ADR-005`).
@@ -55,7 +55,7 @@ GoldLeaf adopts a **Region-Context Observability & Operational Ergonomics Layer*
 
 1. **Synthetic Region-Stall Watchdog Test:** Trigger a controlled `> 5s` stall in a test region and assert that `FoliaWatchdogThread` emits the world/center chunk, player snapshot, top `ChunkActivityCounters` chunk, and stack-frame plugin attribution without deadlocking or throwing.
 2. **Watchdog Fault-Isolation Test (`S-004`):** Inject a throwing `WatchdogContextContributor` and assert that the base `WatchdogThread.dumpThread(...)` output still prints cleanly.
-3. **Zero-Overhead Idle Telemetry Check:** Verify that when no admin HUD is active, region tick loops perform zero HUD formatting or packet allocations.
+3. **Idle Telemetry Check:** Verify that when no admin HUD is active, region tick loops perform zero HUD formatting or packet allocations.
 
 ## Alternatives Considered
 

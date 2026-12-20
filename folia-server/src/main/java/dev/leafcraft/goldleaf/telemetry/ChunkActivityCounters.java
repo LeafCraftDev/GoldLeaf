@@ -10,18 +10,18 @@ public final class ChunkActivityCounters {
         new io.papermc.paper.spi.ChunkActivityCounters();
 
     public record Snapshot(
-        int redstoneUpdates,
-        int hopperTransfers,
-        int pistonMoves,
-        int blockGrowths,
-        int entityTicks
+        long redstoneUpdates,
+        long hopperTransfers,
+        long pistonMoves,
+        long blockGrowths,
+        long entityTicks
     ) {
         public boolean isEmpty() {
-            return this.redstoneUpdates == 0
-                && this.hopperTransfers == 0
-                && this.pistonMoves == 0
-                && this.blockGrowths == 0
-                && this.entityTicks == 0;
+            return this.redstoneUpdates == 0L
+                && this.hopperTransfers == 0L
+                && this.pistonMoves == 0L
+                && this.blockGrowths == 0L
+                && this.entityTicks == 0L;
         }
     }
 
@@ -45,28 +45,28 @@ public final class ChunkActivityCounters {
         this.delegate.recordEntityTick();
     }
 
-    public int redstoneUpdates() {
+    public long redstoneUpdates() {
         return this.delegate.redstoneUpdates();
     }
 
-    public int hopperTransfers() {
+    public long hopperTransfers() {
         return this.delegate.hopperTransfers();
     }
 
-    public int pistonMoves() {
+    public long pistonMoves() {
         return this.delegate.pistonMoves();
     }
 
-    public int blockGrowths() {
+    public long blockGrowths() {
         return this.delegate.blockGrowths();
     }
 
-    public int entityTicks() {
+    public long entityTicks() {
         return this.delegate.entityTicks();
     }
 
-    public Snapshot drainSnapshot() {
-        final io.papermc.paper.spi.ChunkActivityCounters.Snapshot snap = this.delegate.drainSnapshot();
+    public Snapshot snapshot() {
+        final io.papermc.paper.spi.ChunkActivityCounters.Snapshot snap = this.delegate.snapshot();
         return new Snapshot(
             snap.redstoneUpdates(),
             snap.hopperTransfers(),

@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.network;
 import ca.spottedleaf.moonrise.common.list.ReferenceList;
 import ca.spottedleaf.moonrise.common.misc.NearbyPlayers;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
@@ -487,6 +488,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         int[] groupPacketLengths = new int[64];
         int[] groupPacketExclude = new int[64];
         int groupPacketCount;
+        long groupDeliveryCount;
+        long bucketTotalBytes;
 
         int registerViewer(final Channel channel, final ChannelHandlerContext prependerCtx) {
             final int id = this.viewerCount;
@@ -538,9 +541,25 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.groupPacketExclude[k] = excludeLocalViewerId;
             this.groupPacketCount = k + 1;
             this.groupTotalBytes[groupId] += framedLen;
+            final int[] members = this.groupMembers[groupId];
+            if (members != null) {
+                final int delivered = members.length - (excludeLocalViewerId >= 0 ? 1 : 0);
+                if (delivered > 0) {
+                    this.groupDeliveryCount += delivered;
+                    this.bucketTotalBytes += (long) framedLen * (long) delivered;
+                }
+            }
             if (excludeLocalViewerId >= 0) {
                 this.viewerExcludedBytes[excludeLocalViewerId] += framedLen;
             }
+        }
+
+        long totalDeliveries() {
+            return (long) this.deliveryCount + this.groupDeliveryCount;
+        }
+
+        long totalBytes() {
+            return this.bucketTotalBytes;
         }
 
         void appendDeliveryForPacket(final int localViewerId, final int slabOffset, final int framedLen) {
@@ -563,6 +582,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
             this.viewerIds[this.deliveryCount++] = localViewerId;
             this.viewerTotalBytes[localViewerId] += framedLen;
+            this.bucketTotalBytes += framedLen;
         }
 
         void finishCurrentPacket() {
@@ -613,6 +633,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.currentPacketOffset = -1;
             this.groupCount = 0;
             this.groupPacketCount = 0;
+            this.groupDeliveryCount = 0L;
+            this.bucketTotalBytes = 0L;
             if (this.viewerIds.length > MAX_RETAINED_DELIVERY_IDS) {
                 this.viewerIds = new int[256];
             }
@@ -632,12 +654,17 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         long refreshedPlayersEpoch = Long.MIN_VALUE;
         ChannelHandlerContext[] touchedContexts = new ChannelHandlerContext[64];
         int touchedCount;
+        long tickBroadcastDeliveries;
+        long tickBroadcastBytes;
         ServerPlayerConnection[] viewerScratch = new ServerPlayerConnection[64];
         Channel[] channelScratch = new Channel[64];
         ChannelBroadcastState[] stateScratch = new ChannelBroadcastState[64];
         ServerPlayerConnection[] ring2ViewerScratch = new ServerPlayerConnection[64];
         Channel[] ring2ChannelScratch = new Channel[64];
         ChannelBroadcastState[] ring2StateScratch = new ChannelBroadcastState[64];
+        int[] slotScratch = new int[64];
+        int[] ring2SlotScratch = new int[64];
+        int @Nullable [] activeSlotScratch;
         java.util.UUID[] fanOutUuidScratch = new java.util.UUID[64];
         final QuicksilverEntityFanOutSender.TickBatch entityFanOutBatch =
             new QuicksilverEntityFanOutSender.TickBatch(QuicksilverEntityFanOutSender.global());
@@ -664,6 +691,218 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         NearbyPlayers.@Nullable TrackedChunk[] fanOutChunkKeys = new NearbyPlayers.TrackedChunk[32];
         @Nullable ChunkProxyFanOutGroup[] fanOutChunkValues = new ChunkProxyFanOutGroup[32];
         int fanOutChunkCount;
+
+        // GoldLeaf - O(N) per-tick dense-slot broadcast SoA table (ADR-009, ADR-051)
+        private static final int MAX_DENSE_BROADCAST_SLOT = 65536;
+        int denseTableCount;
+        int denseTableMaxSlot = -1;
+        long denseTableGlobalEpoch = Long.MIN_VALUE;
+        ServerPlayerConnection[] denseViewers = new ServerPlayerConnection[64];
+        Channel[] denseEligibleChannels = new Channel[64];
+        ChannelBroadcastState[] denseEligibleStates = new ChannelBroadcastState[64];
+        double[] densePlayerX = new double[64];
+        double[] densePlayerZ = new double[64];
+        long[] densePresentBits = new long[2];
+
+        // GoldLeaf - Region-local parallel broadcast deferral & isolated worker slices (ADR-039, ADR-009, DSN-2)
+        private static final int MAX_PARALLEL_SLICES = 8;
+        private static final int MIN_DEFERRED_JOBS_FOR_PARALLEL = 32;
+        boolean parallelDeferEnabled;
+        boolean workerSliceMode;
+        int sliceStamp;
+        int[] sliceViewerStamp = new int[64];
+        int[] sliceEventLoopSlot = new int[64];
+        int[] sliceLocalViewerId = new int[64];
+        ServerPlayerConnection[] fallbackViewers = new ServerPlayerConnection[16];
+        @SuppressWarnings("unchecked")
+        Packet<? super ClientGamePacketListener>[] fallbackPackets = new Packet[16];
+        int fallbackCount;
+
+        int deferredJobCount;
+        Entity[] deferredEntities = new Entity[128];
+        ChunkMap.VersionedSeenBySet[] deferredSeenBys = new ChunkMap.VersionedSeenBySet[128];
+        int[] deferredViewerCounts = new int[128];
+        @SuppressWarnings("unchecked")
+        Packet<? super ClientGamePacketListener>[] deferredPackets = new Packet[128];
+        byte[] deferredPktKinds = new byte[128];
+        boolean[] deferredUseLod = new boolean[128];
+        TrackerBatchState @Nullable [] parallelSlices;
+
+        void ensureSliceViewerCapacity(final int maxSlot) {
+            if (maxSlot >= this.sliceViewerStamp.length) {
+                final int next = Math.min(
+                    MAX_DENSE_BROADCAST_SLOT,
+                    Math.max(maxSlot + 1, this.sliceViewerStamp.length << 1)
+                );
+                this.sliceViewerStamp = Arrays.copyOf(this.sliceViewerStamp, next);
+                this.sliceEventLoopSlot = Arrays.copyOf(this.sliceEventLoopSlot, next);
+                this.sliceLocalViewerId = Arrays.copyOf(this.sliceLocalViewerId, next);
+            }
+        }
+
+        void recordDeferredFallback(
+            final @Nullable ServerPlayerConnection viewer,
+            final @Nullable Packet<? super ClientGamePacketListener> packet
+        ) {
+            if (viewer == null || packet == null) {
+                return;
+            }
+            if (this.fallbackCount >= this.fallbackViewers.length) {
+                final int next = this.fallbackViewers.length << 1;
+                this.fallbackViewers = Arrays.copyOf(this.fallbackViewers, next);
+                this.fallbackPackets = Arrays.copyOf(this.fallbackPackets, next);
+            }
+            this.fallbackViewers[this.fallbackCount] = viewer;
+            this.fallbackPackets[this.fallbackCount] = packet;
+            this.fallbackCount++;
+        }
+
+        void clearDeferredFallbacks() {
+            if (this.fallbackCount > 0) {
+                Arrays.fill(this.fallbackViewers, 0, this.fallbackCount, null);
+                Arrays.fill(this.fallbackPackets, 0, this.fallbackCount, null);
+                this.fallbackCount = 0;
+            }
+        }
+
+        void enqueueDeferredJob(
+            final Entity entity,
+            final ChunkMap.VersionedSeenBySet seenBy,
+            final int viewerCount,
+            final Packet<? super ClientGamePacketListener> packet,
+            final byte pktKind,
+            final boolean useLod
+        ) {
+            final int idx = this.deferredJobCount;
+            if (idx >= this.deferredEntities.length) {
+                final int next = this.deferredEntities.length << 1;
+                this.deferredEntities = Arrays.copyOf(this.deferredEntities, next);
+                this.deferredSeenBys = Arrays.copyOf(this.deferredSeenBys, next);
+                this.deferredViewerCounts = Arrays.copyOf(this.deferredViewerCounts, next);
+                this.deferredPackets = Arrays.copyOf(this.deferredPackets, next);
+                this.deferredPktKinds = Arrays.copyOf(this.deferredPktKinds, next);
+                this.deferredUseLod = Arrays.copyOf(this.deferredUseLod, next);
+            }
+            this.deferredEntities[idx] = entity;
+            this.deferredSeenBys[idx] = seenBy;
+            this.deferredViewerCounts[idx] = viewerCount;
+            this.deferredPackets[idx] = packet;
+            this.deferredPktKinds[idx] = pktKind;
+            this.deferredUseLod[idx] = useLod;
+            this.deferredJobCount = idx + 1;
+        }
+
+        void clearDeferredJobs() {
+            final int count = this.deferredJobCount;
+            if (count > 0) {
+                Arrays.fill(this.deferredEntities, 0, count, null);
+                Arrays.fill(this.deferredSeenBys, 0, count, null);
+                Arrays.fill(this.deferredPackets, 0, count, null);
+                this.deferredJobCount = 0;
+            }
+        }
+
+        TrackerBatchState[] ensureParallelSlices(final int count) {
+            if (this.parallelSlices == null) {
+                this.parallelSlices = new TrackerBatchState[MAX_PARALLEL_SLICES];
+            }
+            for (int i = 0; i < count; i++) {
+                if (this.parallelSlices[i] == null) {
+                    final TrackerBatchState s = new TrackerBatchState();
+                    s.workerSliceMode = true;
+                    this.parallelSlices[i] = s;
+                }
+            }
+            return this.parallelSlices;
+        }
+
+        void bindReadOnlyDenseTableFrom(final TrackerBatchState parent) {
+            this.workerSliceMode = true;
+            this.depth = 1;
+            this.batchEpoch = parent.batchEpoch;
+            this.refreshedPlayersEpoch = parent.refreshedPlayersEpoch;
+            this.activeLod = parent.activeLod;
+            this.activeGameTime = parent.activeGameTime;
+            this.denseTableCount = parent.denseTableCount;
+            this.denseTableMaxSlot = parent.denseTableMaxSlot;
+            this.denseTableGlobalEpoch = parent.denseTableGlobalEpoch;
+            this.denseViewers = parent.denseViewers;
+            this.denseEligibleChannels = parent.denseEligibleChannels;
+            this.denseEligibleStates = parent.denseEligibleStates;
+            this.densePlayerX = parent.densePlayerX;
+            this.densePlayerZ = parent.densePlayerZ;
+            this.densePresentBits = parent.densePresentBits;
+            this.framedSlabLen = 0;
+            this.bucketCount = 0;
+            this.touchedCount = 0;
+            this.fallbackCount = 0;
+            if (parent.denseTableMaxSlot >= 0) {
+                this.ensureSliceViewerCapacity(parent.denseTableMaxSlot);
+            }
+            if (++this.sliceStamp == 0) {
+                Arrays.fill(this.sliceViewerStamp, 0);
+                this.sliceStamp = 1;
+            }
+        }
+
+        void unbindWorkerSlice() {
+            this.activeLod = null;
+            this.activeSlotScratch = null;
+            this.denseTableCount = 0;
+            this.denseTableMaxSlot = -1;
+            this.denseTableGlobalEpoch = Long.MIN_VALUE;
+            this.denseViewers = null;
+            this.denseEligibleChannels = null;
+            this.denseEligibleStates = null;
+            this.densePlayerX = null;
+            this.densePlayerZ = null;
+            this.densePresentBits = null;
+            this.clearDeferredFallbacks();
+            final int bCount = this.bucketCount;
+            for (int i = 0; i < bCount; i++) {
+                this.eventLoops[i] = null;
+                if (this.buckets[i] != null) {
+                    this.buckets[i].snapshotAndReset(null);
+                }
+            }
+            this.bucketCount = 0;
+            this.framedSlabLen = 0;
+            this.depth = 0;
+        }
+
+        void ensureDenseSlotCapacity(final int slot) {
+            if (slot >= this.denseViewers.length) {
+                final int next = Math.min(
+                    MAX_DENSE_BROADCAST_SLOT,
+                    Math.max(slot + 1, this.denseViewers.length << 1)
+                );
+                this.denseViewers = Arrays.copyOf(this.denseViewers, next);
+                this.denseEligibleChannels = Arrays.copyOf(this.denseEligibleChannels, next);
+                this.denseEligibleStates = Arrays.copyOf(this.denseEligibleStates, next);
+                this.densePlayerX = Arrays.copyOf(this.densePlayerX, next);
+                this.densePlayerZ = Arrays.copyOf(this.densePlayerZ, next);
+            }
+            final int word = slot >>> 6;
+            if (word >= this.densePresentBits.length) {
+                final int nextWords = Math.max(word + 1, this.densePresentBits.length << 1);
+                this.densePresentBits = Arrays.copyOf(this.densePresentBits, nextWords);
+            }
+        }
+
+        void clearDenseTable() {
+            final int maxSlot = this.denseTableMaxSlot;
+            if (maxSlot >= 0) {
+                final int limit = Math.min(maxSlot + 1, this.denseViewers.length);
+                Arrays.fill(this.denseViewers, 0, limit, null);
+                Arrays.fill(this.denseEligibleChannels, 0, limit, null);
+                Arrays.fill(this.denseEligibleStates, 0, limit, null);
+                final int words = Math.min((maxSlot >>> 6) + 1, this.densePresentBits.length);
+                Arrays.fill(this.densePresentBits, 0, words, 0L);
+            }
+            this.denseTableCount = 0;
+            this.denseTableMaxSlot = -1;
+            this.denseTableGlobalEpoch = Long.MIN_VALUE;
+        }
 
         NearbyPlayers.@Nullable TrackedChunk lastLodChunk;
         boolean lastLodCombatPinned;
@@ -821,6 +1060,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 this.fanOutChunkValues[i] = null;
             }
             this.fanOutChunkCount = 0;
+            this.clearDenseTable();
         }
 
         void recordTouched(final ChannelHandlerContext ctx) {
@@ -839,6 +1079,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 this.ring2ViewerScratch = new ServerPlayerConnection[next];
                 this.ring2ChannelScratch = new Channel[next];
                 this.ring2StateScratch = new ChannelBroadcastState[next];
+                this.slotScratch = new int[next];
+                this.ring2SlotScratch = new int[next];
                 this.fanOutUuidScratch = new java.util.UUID[next];
             }
         }
@@ -1317,36 +1559,81 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
 
             if (batch.depth > 0) {
-                for (int i = 0; i < count; i++) {
-                    final Channel ch = channels[i];
-                    final ChannelBroadcastState st = states[i];
-                    if (ch == null || st == null) {
-                        sendFallbackIfPresent(viewers, i, fallbackPacket);
-                        continue;
-                    }
-                    if (canUsePreFramed
-                        && st.canPreFrame
-                        && st.compressionThreshold == primaryThreshold
-                        && st.prependerCtx != null) {
-                        if (st.waveEpoch != currentEpoch) {
-                            final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
-                            final EventLoopBucket bucket = batch.buckets[slot];
-                            st.eventLoopSlot = slot;
-                            st.localViewerId = bucket.registerViewer(ch, st.prependerCtx);
-                            st.waveEpoch = currentEpoch;
+                if (batch.workerSliceMode) {
+                    final int[] activeSlots = batch.activeSlotScratch;
+                    final int[] vStamps = batch.sliceViewerStamp;
+                    final int[] vElSlots = batch.sliceEventLoopSlot;
+                    final int[] vLocalIds = batch.sliceLocalViewerId;
+                    final int sStamp = batch.sliceStamp;
+                    for (int i = 0; i < count; i++) {
+                        final Channel ch = channels[i];
+                        final ChannelBroadcastState st = states[i];
+                        if (ch == null || st == null) {
+                            if (viewers != null && i < viewers.length) {
+                                batch.recordDeferredFallback(viewers[i], fallbackPacket);
+                            }
+                            continue;
                         }
-                        batch.buckets[st.eventLoopSlot].appendDeliveryForPacket(
-                            st.localViewerId, slabOffset, framedLen
-                        );
-                    } else if (fallbackSharedBuf != null) {
-                        writeFallbackSlice(ch, st, fallbackSharedBuf, viewers, i, fallbackPacket);
-                    } else {
-                        sendFallbackIfPresent(viewers, i, fallbackPacket);
+                        if (canUsePreFramed
+                            && st.canPreFrame
+                            && st.compressionThreshold == primaryThreshold
+                            && st.prependerCtx != null
+                            && activeSlots != null) {
+                            final int dSlot = activeSlots[i];
+                            final int elSlot;
+                            final int localId;
+                            if (vStamps[dSlot] != sStamp) {
+                                elSlot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
+                                localId = batch.buckets[elSlot].registerViewer(ch, st.prependerCtx);
+                                vElSlots[dSlot] = elSlot;
+                                vLocalIds[dSlot] = localId;
+                                vStamps[dSlot] = sStamp;
+                            } else {
+                                elSlot = vElSlots[dSlot];
+                                localId = vLocalIds[dSlot];
+                            }
+                            batch.buckets[elSlot].appendDeliveryForPacket(localId, slabOffset, framedLen);
+                        } else if (viewers != null && i < viewers.length) {
+                            batch.recordDeferredFallback(viewers[i], fallbackPacket);
+                        }
                     }
-                }
-                if (canUsePreFramed) {
-                    for (int s = 0; s < batch.bucketCount; s++) {
-                        batch.buckets[s].finishCurrentPacket();
+                    if (canUsePreFramed) {
+                        for (int s = 0; s < batch.bucketCount; s++) {
+                            batch.buckets[s].finishCurrentPacket();
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < count; i++) {
+                        final Channel ch = channels[i];
+                        final ChannelBroadcastState st = states[i];
+                        if (ch == null || st == null) {
+                            sendFallbackIfPresent(viewers, i, fallbackPacket);
+                            continue;
+                        }
+                        if (canUsePreFramed
+                            && st.canPreFrame
+                            && st.compressionThreshold == primaryThreshold
+                            && st.prependerCtx != null) {
+                            if (st.waveEpoch != currentEpoch) {
+                                final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
+                                final EventLoopBucket bucket = batch.buckets[slot];
+                                st.eventLoopSlot = slot;
+                                st.localViewerId = bucket.registerViewer(ch, st.prependerCtx);
+                                st.waveEpoch = currentEpoch;
+                            }
+                            batch.buckets[st.eventLoopSlot].appendDeliveryForPacket(
+                                st.localViewerId, slabOffset, framedLen
+                            );
+                        } else if (fallbackSharedBuf != null) {
+                            writeFallbackSlice(ch, st, fallbackSharedBuf, viewers, i, fallbackPacket);
+                        } else {
+                            sendFallbackIfPresent(viewers, i, fallbackPacket);
+                        }
+                    }
+                    if (canUsePreFramed) {
+                        for (int s = 0; s < batch.bucketCount; s++) {
+                            batch.buckets[s].finishCurrentPacket();
+                        }
                     }
                 }
             } else {
@@ -1454,14 +1741,219 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
     }
 
+    public static void setParallelDeferEnabled(final boolean enabled) {
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        batch.parallelDeferEnabled = enabled && batch.depth > 0;
+    }
+
     @Override
     public void beginTrackerTickBatch() {
         final TrackerBatchState batch = TRACKER_BATCH.get();
         if (batch.depth++ == 0) {
             batch.batchEpoch = NEXT_BATCH_EPOCH.incrementAndGet();
             batch.touchedCount = 0;
+            batch.tickBroadcastDeliveries = 0L;
+            batch.tickBroadcastBytes = 0L;
             batch.framedSlabLen = 0;
             batch.bucketCount = 0;
+            batch.deferredJobCount = 0;
+            batch.parallelDeferEnabled = false;
+        }
+    }
+
+    private void executeDeferredJobOnBatch(
+        final TrackerBatchState targetBatch,
+        final TrackerBatchState parentBatch,
+        final int jobIdx
+    ) {
+        final Entity entity = parentBatch.deferredEntities[jobIdx];
+        final ChunkMap.VersionedSeenBySet seenBy = parentBatch.deferredSeenBys[jobIdx];
+        final int viewerCount = parentBatch.deferredViewerCounts[jobIdx];
+        final Packet<? super ClientGamePacketListener> packet = parentBatch.deferredPackets[jobIdx];
+        final byte pktKind = parentBatch.deferredPktKinds[jobIdx];
+        final boolean useLod = parentBatch.deferredUseLod[jobIdx];
+        final long currentEpoch = targetBatch.batchEpoch;
+        if (useLod && targetBatch.activeLod != null) {
+            this.tryBroadcastWithLod(entity, seenBy, viewerCount, packet, pktKind, targetBatch.activeLod, targetBatch, currentEpoch);
+        } else {
+            this.tryBroadcastDenseBatchDirect(seenBy, viewerCount, packet, targetBatch, currentEpoch);
+        }
+    }
+
+    private void flushDeferredBroadcastJobs(final TrackerBatchState batch) {
+        final int totalJobs = batch.deferredJobCount;
+        if (totalJobs <= 0) {
+            return;
+        }
+        batch.parallelDeferEnabled = false;
+        final int idle = RegionReadFanOutSpi.availableIdleWorkers();
+        final int slices = (totalJobs >= TrackerBatchState.MIN_DEFERRED_JOBS_FOR_PARALLEL && idle >= 1)
+            ? Math.min(TrackerBatchState.MAX_PARALLEL_SLICES, Math.min(1 + idle, totalJobs / 16))
+            : 1;
+        if (slices <= 1) {
+            for (int i = 0; i < totalJobs; i++) {
+                this.executeDeferredJobOnBatch(batch, batch, i);
+            }
+            return;
+        }
+
+        final TrackerBatchState[] slicePool = batch.ensureParallelSlices(slices);
+        for (int s = 0; s < slices; s++) {
+            slicePool[s].bindReadOnlyDenseTableFrom(batch);
+        }
+        final int jobsPerSlice = (totalJobs + slices - 1) / slices;
+        boolean dispatched = false;
+        try {
+            dispatched = RegionReadFanOutSpi.dispatchRange(slices, 1, (final int sStart, final int sEnd) -> {
+                for (int s = sStart; s < sEnd; s++) {
+                    final int jStart = s * jobsPerSlice;
+                    final int jEnd = Math.min(totalJobs, jStart + jobsPerSlice);
+                    final TrackerBatchState slice = slicePool[s];
+                    for (int j = jStart; j < jEnd; j++) {
+                        this.executeDeferredJobOnBatch(slice, batch, j);
+                    }
+                }
+            });
+            if (dispatched) {
+                for (int s = 0; s < slices; s++) {
+                    final TrackerBatchState slice = slicePool[s];
+                    final int fbCount = slice.fallbackCount;
+                    batch.tickBroadcastDeliveries += fbCount;
+                    for (int f = 0; f < fbCount; f++) {
+                        final ServerPlayerConnection viewer = slice.fallbackViewers[f];
+                        final Packet<? super ClientGamePacketListener> pkt = slice.fallbackPackets[f];
+                        if (viewer != null && pkt != null) {
+                            viewer.send(pkt);
+                        }
+                    }
+                    final int sSlabLen = slice.framedSlabLen;
+                    final int sBuckets = slice.bucketCount;
+                    if (sSlabLen > 0) {
+                        TOTAL_FRAMED_SLAB_BYTES.addAndGet(sSlabLen);
+                    }
+                    if (sBuckets > 0) {
+                        final byte[] immutableSlab = sSlabLen > 0 ? Arrays.copyOf(slice.framedSlab, sSlabLen) : null;
+                        for (int b = 0; b < sBuckets; b++) {
+                            final EventLoop loop = slice.eventLoops[b];
+                            slice.eventLoops[b] = null;
+                            batch.tickBroadcastDeliveries += slice.buckets[b].totalDeliveries();
+                            batch.tickBroadcastBytes += slice.buckets[b].totalBytes();
+                            final EventLoopBroadcastWave wave = slice.buckets[b].snapshotAndReset(immutableSlab);
+                            if (loop != null && wave != null) {
+                                submitWaveToEventLoop(loop, wave);
+                            }
+                        }
+                        slice.bucketCount = 0;
+                    }
+                }
+            }
+        } finally {
+            for (int s = 0; s < slices; s++) {
+                slicePool[s].unbindWorkerSlice();
+            }
+        }
+        if (!dispatched) {
+            // Fail-closed serial replay on owning TickThread if fan-out timed out or threw (S-004).
+            for (int i = 0; i < totalJobs; i++) {
+                this.executeDeferredJobOnBatch(batch, batch, i);
+            }
+        }
+    }
+
+    private void tryBroadcastDenseBatchDirect(
+        final ChunkMap.VersionedSeenBySet versionedSeenBy,
+        final int viewerCount,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        batch.ensureViewerCapacity(viewerCount);
+        final ServerPlayerConnection[] viewers = batch.viewerScratch;
+        final Channel[] channels = batch.channelScratch;
+        final ChannelBroadcastState[] states = batch.stateScratch;
+        final int[] slots = batch.slotScratch;
+        final long[] seenBits = versionedSeenBy.goldleaf$getDenseBitsRaw();
+        final ServerPlayerConnection[] dViewers = batch.denseViewers;
+        final Channel[] dChannels = batch.denseEligibleChannels;
+        final ChannelBroadcastState[] dStates = batch.denseEligibleStates;
+        int count = 0;
+        int eligibleCount = 0;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount = 0;
+        try {
+            if (seenBits != null) {
+                for (int w = 0, wLen = seenBits.length; w < wLen; w++) {
+                    long bits = seenBits[w];
+                    final int base = w << 6;
+                    while (bits != 0L) {
+                        final int slot = base + Long.numberOfTrailingZeros(bits);
+                        bits &= bits - 1L;
+                        final Channel ch = dChannels[slot];
+                        final ChannelBroadcastState st = dStates[slot];
+                        viewers[count] = dViewers[slot];
+                        channels[count] = ch;
+                        states[count] = st;
+                        slots[count] = slot;
+                        count++;
+                        if (st != null) {
+                            eligibleCount++;
+                            if (st.canPreFrame && st.prependerCtx != null) {
+                                if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    primaryThreshold = st.compressionThreshold;
+                                }
+                                if (st.compressionThreshold == primaryThreshold) {
+                                    preFrameCount++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (eligibleCount == 0 || this.cachedPlayProtocol == null
+                || !serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                for (int i = 0; i < count; i++) {
+                    if (batch.workerSliceMode) {
+                        batch.recordDeferredFallback(viewers[i], packet);
+                    } else {
+                        sendFallbackIfPresent(viewers, i, packet);
+                    }
+                }
+                return;
+            }
+            try {
+                final int slabOffset = batch.framedSlabLen;
+                final int framedLen = preFrameCount > 0
+                    ? frameWirePacketIntoBatch(batch.serializeScratch, primaryThreshold, batch)
+                    : -1;
+                final boolean canUsePreFramed = framedLen > 0;
+                final boolean needsEncoderFallback = !batch.workerSliceMode && eligibleCount > (canUsePreFramed ? preFrameCount : 0);
+                batch.activeSlotScratch = slots;
+                dispatchPreFramedOrFallback(
+                    batch.serializeScratch,
+                    channels,
+                    states,
+                    count,
+                    viewers,
+                    packet,
+                    batch,
+                    currentEpoch,
+                    primaryThreshold,
+                    slabOffset,
+                    framedLen,
+                    canUsePreFramed,
+                    needsEncoderFallback
+                );
+            } finally {
+                batch.activeSlotScratch = null;
+                batch.serializeScratch.clear();
+            }
+            this.sharedBroadcastCount.incrementAndGet();
+        } finally {
+            for (int i = 0; i < count; i++) {
+                viewers[i] = null;
+                channels[i] = null;
+                states[i] = null;
+            }
         }
     }
 
@@ -1472,6 +1964,13 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             batch.depth = 0;
             return;
         }
+        if (batch.depth == 1 && batch.deferredJobCount > 0) {
+            try {
+                this.flushDeferredBroadcastJobs(batch);
+            } finally {
+                batch.clearDeferredJobs();
+            }
+        }
         if (--batch.depth > 0) {
             return;
         }
@@ -1479,9 +1978,14 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final int bCount = batch.bucketCount;
         final int slabLen = batch.framedSlabLen;
         final int savedTouched = batch.touchedCount;
+        long tickDeliveries = batch.tickBroadcastDeliveries;
+        long tickBytes = batch.tickBroadcastBytes;
+        final int regionPlayers = batch.denseTableCount;
         batch.bucketCount = 0;
         batch.framedSlabLen = 0;
         batch.touchedCount = 0;
+        batch.tickBroadcastDeliveries = 0L;
+        batch.tickBroadcastBytes = 0L;
 
         try {
             batch.entityFanOutBatch.flushAndReset();
@@ -1496,6 +2000,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 for (int i = 0; i < bCount; i++) {
                     loops[i] = batch.eventLoops[i];
                     batch.eventLoops[i] = null;
+                    tickDeliveries += batch.buckets[i].totalDeliveries();
+                    tickBytes += batch.buckets[i].totalBytes();
                     waves[i] = batch.buckets[i].snapshotAndReset(immutableSlab);
                 }
                 for (int i = 0; i < bCount; i++) {
@@ -1503,6 +2009,15 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     final EventLoopBroadcastWave wave = waves[i];
                     if (loop != null && wave != null) {
                         submitWaveToEventLoop(loop, wave);
+                    }
+                }
+            }
+            if (regionPlayers > 0) {
+                final var currentRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+                if (currentRegion != null) {
+                    final var pacer = currentRegion.getData().getRegionChunkPacer();
+                    if (pacer != null) {
+                        pacer.degradationController().observeBroadcastDeliveries(tickDeliveries, tickBytes, regionPlayers);
                     }
                 }
             }
@@ -1524,6 +2039,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
         } finally {
             batch.activeLod = null;
+            batch.parallelDeferEnabled = false;
+            batch.clearDeferredJobs();
             batch.clearGroups();
             for (int i = 0; i < bCount; i++) {
                 batch.eventLoops[i] = null;
@@ -1631,6 +2148,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             || containsIgnoreCaseAscii(handlerName, "packetevents")
             || containsIgnoreCaseAscii(handlerName, "pe-")
             || containsIgnoreCaseAscii(handlerName, "via")
+            || containsIgnoreCaseAscii(handlerName, "floodgate")
+            || containsIgnoreCaseAscii(handlerName, "geyser")
             || containsIgnoreCaseAscii(handlerName, "interceptor")
             || containsIgnoreCaseAscii(handlerName, "denizen");
     }
@@ -1641,21 +2160,84 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             return;
         }
         final long currentEpoch = batch.batchEpoch;
+        batch.clearDenseTable();
+        int denseCount = 0;
+        int maxSlot = -1;
         for (int i = 0, len = localPlayers.size(); i < len; i++) {
             final ServerPlayer player = localPlayers.get(i);
             if (player == null || player.isShardReplica || player.connection == null) {
                 continue;
             }
             final Connection conn = player.connection.connection;
-            if (conn == null) {
-                continue;
+            Channel ch = null;
+            ChannelBroadcastState resolved = null;
+            if (conn != null) {
+                ch = conn.channel;
+                if (ch != null) {
+                    resolved = resolveConnectionState(conn, ch, currentEpoch);
+                }
             }
-            final Channel ch = conn.channel;
-            if (ch != null) {
-                resolveConnectionState(conn, ch, currentEpoch);
+            final int slot = player.goldleaf$getOrAssignTrackerDenseSlot();
+            if (slot >= 0 && slot < TrackerBatchState.MAX_DENSE_BROADCAST_SLOT) {
+                batch.ensureDenseSlotCapacity(slot);
+                batch.denseViewers[slot] = player.connection;
+                batch.densePlayerX[slot] = player.getX();
+                batch.densePlayerZ[slot] = player.getZ();
+                if (resolved != null && resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
+                    batch.denseEligibleChannels[slot] = ch;
+                    batch.denseEligibleStates[slot] = resolved;
+                } else {
+                    batch.denseEligibleChannels[slot] = null;
+                    batch.denseEligibleStates[slot] = null;
+                }
+                batch.densePresentBits[slot >>> 6] |= (1L << slot);
+                denseCount++;
+                if (slot > maxSlot) {
+                    maxSlot = slot;
+                }
             }
         }
+        batch.denseTableCount = denseCount;
+        batch.denseTableMaxSlot = maxSlot;
+        batch.denseTableGlobalEpoch = GLOBAL_STATE_CHANGE_EPOCH.get();
         batch.refreshedPlayersEpoch = currentEpoch;
+    }
+
+    static boolean canUseDenseBroadcastTableForCurrentBatch(
+        final ChunkMap.VersionedSeenBySet versionedSeenBy,
+        final int viewerCount
+    ) {
+        return canUseDenseBroadcastTable(versionedSeenBy, viewerCount, TRACKER_BATCH.get());
+    }
+
+    static boolean canUseDenseBroadcastTable(
+        final ChunkMap.VersionedSeenBySet versionedSeenBy,
+        final int viewerCount,
+        final TrackerBatchState batch
+    ) {
+        if (batch.denseTableCount <= 0
+            || batch.denseTableGlobalEpoch != GLOBAL_STATE_CHANGE_EPOCH.get()) {
+            return false;
+        }
+        final long[] seenBits = versionedSeenBy.goldleaf$getDenseBitsRaw();
+        if (seenBits == null) {
+            return false;
+        }
+        final long[] presentBits = batch.densePresentBits;
+        final int presentLen = presentBits.length;
+        int matchedBits = 0;
+        for (int w = 0, len = seenBits.length; w < len; w++) {
+            final long bits = seenBits[w];
+            if (bits == 0L) {
+                continue;
+            }
+            final long present = w < presentLen ? presentBits[w] : 0L;
+            if ((bits & ~present) != 0L) {
+                return false;
+            }
+            matchedBits += Long.bitCount(bits);
+        }
+        return matchedBits == viewerCount;
     }
 
     static long currentBatchEpoch() {
@@ -2118,6 +2700,19 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
 
         final BroadcastLodController lod = batch.activeLod;
+        if (batch.parallelDeferEnabled
+            && !batch.workerSliceMode
+            && batch.depth > 0
+            && this.cachedPlayProtocol != null
+            && seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy
+            && canUseDenseBroadcastTable(versionedSeenBy, viewerCount, batch)) {
+            final byte pktKind = BroadcastLodController.classifyPacket(packet);
+            final boolean useLod = lod != null
+                && lod.isLodActiveForViewerCount(viewerCount)
+                && pktKind != BroadcastLodController.PACKET_CRITICAL;
+            batch.enqueueDeferredJob(entity, versionedSeenBy, viewerCount, packet, pktKind, useLod);
+            return true;
+        }
         final byte pktKind = lod != null ? BroadcastLodController.classifyPacket(packet) : BroadcastLodController.PACKET_CRITICAL;
         final boolean lodActive = lod != null
             && pktKind != BroadcastLodController.PACKET_CRITICAL
@@ -2201,35 +2796,74 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
         }
 
-        // Tier B: Optimized single-pass general fast path with dense VersionedSeenBySet snapshot caching.
+        // Tier B: Optimized single-pass general fast path with O(N) tick dense-slot SoA table or VersionedSeenBySet cache.
         ServerPlayerConnection[] viewers;
         Channel[] channels;
         ChannelBroadcastState[] states;
         boolean usedScratch = false;
+        boolean populateFromIterable = false;
 
         int count = 0;
         int eligibleCount = 0;
         int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
         int preFrameCount = 0;
         if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
-            final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
-            cached.ensureStatesResolved(currentEpoch, batch.refreshedPlayersEpoch);
-            viewers = cached.viewers;
-            channels = cached.eligibleChannels;
-            states = cached.eligibleStates;
-            count = cached.count;
-            eligibleCount = cached.eligibleCount;
-            primaryThreshold = cached.primaryThreshold;
-            preFrameCount = cached.preFrameCount;
+            if (batch.depth > 0 && canUseDenseBroadcastTable(versionedSeenBy, viewerCount, batch)) {
+                batch.ensureViewerCapacity(viewerCount);
+                viewers = batch.viewerScratch;
+                channels = batch.channelScratch;
+                states = batch.stateScratch;
+                usedScratch = true;
+                final long[] seenBits = versionedSeenBy.goldleaf$getDenseBitsRaw();
+                final ServerPlayerConnection[] dViewers = batch.denseViewers;
+                final Channel[] dChannels = batch.denseEligibleChannels;
+                final ChannelBroadcastState[] dStates = batch.denseEligibleStates;
+                for (int w = 0, wLen = seenBits.length; w < wLen; w++) {
+                    long bits = seenBits[w];
+                    final int base = w << 6;
+                    while (bits != 0L) {
+                        final int slot = base + Long.numberOfTrailingZeros(bits);
+                        bits &= bits - 1L;
+                        final Channel ch = dChannels[slot];
+                        final ChannelBroadcastState st = dStates[slot];
+                        viewers[count] = dViewers[slot];
+                        channels[count] = ch;
+                        states[count] = st;
+                        count++;
+                        if (st != null) {
+                            eligibleCount++;
+                            if (st.canPreFrame && st.prependerCtx != null) {
+                                if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    primaryThreshold = st.compressionThreshold;
+                                }
+                                if (st.compressionThreshold == primaryThreshold) {
+                                    preFrameCount++;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
+                cached.ensureStatesResolved(currentEpoch, batch.refreshedPlayersEpoch);
+                viewers = cached.viewers;
+                channels = cached.eligibleChannels;
+                states = cached.eligibleStates;
+                count = cached.count;
+                eligibleCount = cached.eligibleCount;
+                primaryThreshold = cached.primaryThreshold;
+                preFrameCount = cached.preFrameCount;
+            }
         } else {
             batch.ensureViewerCapacity(viewerCount);
             viewers = batch.viewerScratch;
             channels = batch.channelScratch;
             states = batch.stateScratch;
             usedScratch = true;
+            populateFromIterable = true;
         }
         try {
-            if (usedScratch) {
+            if (populateFromIterable) {
                 for (final ServerPlayerConnection viewer : seenBy) {
                     if (count >= viewers.length) {
                         break;
@@ -2920,7 +3554,121 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         int dropped = 0;
 
         try {
-            if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+            if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy
+                && batch.depth > 0
+                && canUseDenseBroadcastTable(versionedSeenBy, viewerCount, batch)) {
+                final long[] seenBits = versionedSeenBy.goldleaf$getDenseBitsRaw();
+                final ServerPlayerConnection[] dViewers = batch.denseViewers;
+                final Channel[] dChannels = batch.denseEligibleChannels;
+                final ChannelBroadcastState[] dStates = batch.denseEligibleStates;
+                final double[] dPlayerX = batch.densePlayerX;
+                final double[] dPlayerZ = batch.densePlayerZ;
+                final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+                final boolean omitEligibleViewers = this.cachedPlayProtocol != null;
+                if (!ring2Due && !ring3Due) {
+                    for (int w = 0, wLen = seenBits.length; w < wLen; w++) {
+                        long bits = seenBits[w];
+                        final int base = w << 6;
+                        while (bits != 0L) {
+                            final int slot = base + Long.numberOfTrailingZeros(bits);
+                            bits &= bits - 1L;
+                            final Channel ch = dChannels[slot];
+                            final ChannelBroadcastState st = dStates[slot];
+                            if (ch != null) {
+                                final double dx = dPlayerX[slot] - ex;
+                                final double dz = dPlayerZ[slot] - ez;
+                                if (dx * dx + dz * dz > losslessRadiusSq) {
+                                    dropped++;
+                                    continue;
+                                }
+                            }
+                            if (!omitEligibleViewers || st == null) {
+                                r1Viewers[r1Count] = dViewers[slot];
+                                r1WroteViewers = true;
+                            }
+                            r1Channels[r1Count] = ch;
+                            r1States[r1Count] = st;
+                            batch.slotScratch[r1Count] = slot;
+                            r1Count++;
+                            if (st != null) {
+                                r1Eligible++;
+                                if (st.canPreFrame && st.prependerCtx != null) {
+                                    if (r1PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                        r1PrimaryThresh = st.compressionThreshold;
+                                    }
+                                    if (st.compressionThreshold == r1PrimaryThresh) {
+                                        r1PreFrame++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (int w = 0, wLen = seenBits.length; w < wLen; w++) {
+                        long bits = seenBits[w];
+                        final int base = w << 6;
+                        while (bits != 0L) {
+                            final int slot = base + Long.numberOfTrailingZeros(bits);
+                            bits &= bits - 1L;
+                            final Channel ch = dChannels[slot];
+                            final ChannelBroadcastState st = dStates[slot];
+                            int ring = BroadcastLodController.RING_1;
+                            // Never decimate channels with active packet interceptors (e.g. GrimAC / PacketEvents, ADR-009).
+                            if (ch != null) {
+                                final double dx = dPlayerX[slot] - ex;
+                                final double dz = dPlayerZ[slot] - ez;
+                                ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
+                                if ((ring == BroadcastLodController.RING_2 && !ring2Due)
+                                    || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
+                                    dropped++;
+                                    continue;
+                                }
+                            }
+                            if (splitPosSync && ring != BroadcastLodController.RING_1) {
+                                if (!omitEligibleViewers || st == null) {
+                                    r2Viewers[r2Count] = dViewers[slot];
+                                    r2WroteViewers = true;
+                                }
+                                r2Channels[r2Count] = ch;
+                                r2States[r2Count] = st;
+                                batch.ring2SlotScratch[r2Count] = slot;
+                                r2Count++;
+                                if (st != null) {
+                                    r2Eligible++;
+                                    if (st.canPreFrame && st.prependerCtx != null) {
+                                        if (r2PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                            r2PrimaryThresh = st.compressionThreshold;
+                                        }
+                                        if (st.compressionThreshold == r2PrimaryThresh) {
+                                            r2PreFrame++;
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (!omitEligibleViewers || st == null) {
+                                    r1Viewers[r1Count] = dViewers[slot];
+                                    r1WroteViewers = true;
+                                }
+                                r1Channels[r1Count] = ch;
+                                r1States[r1Count] = st;
+                                batch.slotScratch[r1Count] = slot;
+                                r1Count++;
+                                if (st != null) {
+                                    r1Eligible++;
+                                    if (st.canPreFrame && st.prependerCtx != null) {
+                                        if (r1PrimaryThresh == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                            r1PrimaryThresh = st.compressionThreshold;
+                                        }
+                                        if (st.compressionThreshold == r1PrimaryThresh) {
+                                            r1PreFrame++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
                 final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
                 cached.ensureStatesResolved(currentEpoch, batch.refreshedPlayersEpoch);
                 final int cachedCount = Math.min(cached.count, r1Viewers.length);
@@ -3100,20 +3848,42 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
 
             if (r1Count > 0) {
-                if (!this.dispatchLodSubset(packet, r1Viewers, r1Channels, r1States, r1Count, r1Eligible, r1PrimaryThresh, r1PreFrame, batch, currentEpoch, r1WroteViewers)) {
+                batch.activeSlotScratch = batch.slotScratch;
+                final boolean r1Ok;
+                try {
+                    r1Ok = this.dispatchLodSubset(packet, r1Viewers, r1Channels, r1States, r1Count, r1Eligible, r1PrimaryThresh, r1PreFrame, batch, currentEpoch, r1WroteViewers);
+                } finally {
+                    batch.activeSlotScratch = null;
+                }
+                if (!r1Ok) {
                     for (final ServerPlayerConnection viewer : seenBy) {
                         if (viewer != null) {
-                            viewer.send(packet);
+                            if (batch.workerSliceMode) {
+                                batch.recordDeferredFallback(viewer, packet);
+                            } else {
+                                viewer.send(packet);
+                            }
                         }
                     }
                 }
             }
             if (r2Count > 0) {
                 final Packet<? super ClientGamePacketListener> syncPkt = ClientboundEntityPositionSyncPacket.of(entity);
-                if (!this.dispatchLodSubset(syncPkt, r2Viewers, r2Channels, r2States, r2Count, r2Eligible, r2PrimaryThresh, r2PreFrame, batch, currentEpoch, r2WroteViewers)) {
+                batch.activeSlotScratch = batch.ring2SlotScratch;
+                final boolean r2Ok;
+                try {
+                    r2Ok = this.dispatchLodSubset(syncPkt, r2Viewers, r2Channels, r2States, r2Count, r2Eligible, r2PrimaryThresh, r2PreFrame, batch, currentEpoch, r2WroteViewers);
+                } finally {
+                    batch.activeSlotScratch = null;
+                }
+                if (!r2Ok) {
                     for (final ServerPlayerConnection viewer : seenBy) {
                         if (viewer != null) {
-                            viewer.send(syncPkt);
+                            if (batch.workerSliceMode) {
+                                batch.recordDeferredFallback(viewer, syncPkt);
+                            } else {
+                                viewer.send(syncPkt);
+                            }
                         }
                     }
                 }
@@ -3156,7 +3926,11 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 return false;
             }
             for (int i = 0; i < count; i++) {
-                sendFallbackIfPresent(viewers, i, packet);
+                if (batch.workerSliceMode) {
+                    batch.recordDeferredFallback(viewers[i], packet);
+                } else {
+                    sendFallbackIfPresent(viewers, i, packet);
+                }
             }
             return true;
         }
@@ -3166,7 +3940,11 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     return false;
                 }
                 for (int i = 0; i < count; i++) {
-                    sendFallbackIfPresent(viewers, i, packet);
+                    if (batch.workerSliceMode) {
+                        batch.recordDeferredFallback(viewers[i], packet);
+                    } else {
+                        sendFallbackIfPresent(viewers, i, packet);
+                    }
                 }
                 return true;
             }

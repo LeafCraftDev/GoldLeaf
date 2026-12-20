@@ -103,8 +103,13 @@ public final class GoldLeafShardEngine implements
 
     public record PlayerProxyBinding(
         @Nullable String proxyId,
-        String localeGroup
+        String localeGroup,
+        int clientProtocolVersion,
+        int clientFlags
     ) {
+        public PlayerProxyBinding(final @Nullable String proxyId, final String localeGroup) {
+            this(proxyId, localeGroup, GoldLeafProxyTagCodec.UNKNOWN_CLIENT_PROTOCOL, 0);
+        }
     }
 
     private record DominantLocaleWindow(
@@ -513,6 +518,8 @@ public final class GoldLeafShardEngine implements
     private volatile @Nullable Consumer<GoldLeafShardPeerTransport.QuantizedKinematicBatchV11> quantizedKinematicsListener;
     private volatile @Nullable Consumer<GoldLeafShardPeerTransport.CrowdOffloadSync> crowdOffloadListener;
     private volatile @Nullable Consumer<GoldLeafShardPeerTransport.EcBlobOp> ecBlobOpListener;
+    private volatile @Nullable BiConsumer<String, byte[]> historyQueryRpcListener;
+    private volatile @Nullable BiConsumer<String, byte[]> historyApplyRpcListener;
     private volatile @Nullable Executor offTickExecutor;
     private final CrowdOffloadCoordinator crowdOffloadCoordinator = new CrowdOffloadCoordinator();
     private final LongAdder crowdOffloadSyncsReceived = new LongAdder();
@@ -806,6 +813,28 @@ public final class GoldLeafShardEngine implements
      */
     public void setEcBlobOpListener(final @Nullable Consumer<GoldLeafShardPeerTransport.EcBlobOp> listener) {
         this.ecBlobOpListener = listener;
+    }
+
+    /** Registers the inbound {@code 0x27} ({@link GoldLeafShardPeerTransport#FRAME_HISTORY_QUERY_RPC}) handler. */
+    public void setHistoryQueryRpcListener(final @Nullable BiConsumer<String, byte[]> listener) {
+        this.historyQueryRpcListener = listener;
+    }
+
+    /** Registers the inbound {@code 0x28} ({@link GoldLeafShardPeerTransport#FRAME_HISTORY_APPLY_RPC}) handler. */
+    public void setHistoryApplyRpcListener(final @Nullable BiConsumer<String, byte[]> listener) {
+        this.historyApplyRpcListener = listener;
+    }
+
+    /** Transmits an authenticated {@code 0x27}/{@code 0x28} history RPC frame to {@code targetShardId}. */
+    public boolean sendHistoryRpcFrame(final String targetShardId, final byte[] frameBytes) throws IOException {
+        Objects.requireNonNull(targetShardId, "targetShardId");
+        Objects.requireNonNull(frameBytes, "frameBytes");
+        return this.transport.sendFrame(targetShardId, frameBytes);
+    }
+
+    /** Returns the configured cluster authentication secret for authenticated RPC codecs. */
+    public String clusterSecret() {
+        return this.config.clusterSecret != null ? this.config.clusterSecret : "";
     }
 
     public long currentTimeMillis() {
@@ -2402,6 +2431,30 @@ public final class GoldLeafShardEngine implements
                         listener.accept(clockSync);
                     }
                 }
+                case GoldLeafShardPeerTransport.FRAME_HISTORY_QUERY_RPC -> {
+                    final var listener = this.historyQueryRpcListener;
+                    if (listener != null) {
+                        final byte[] copy = frameBytes.clone();
+                        final Executor offTick = this.offTickExecutor;
+                        if (offTick != null) {
+                            offTick.execute(() -> listener.accept(fromShardId, copy));
+                        } else {
+                            listener.accept(fromShardId, copy);
+                        }
+                    }
+                }
+                case GoldLeafShardPeerTransport.FRAME_HISTORY_APPLY_RPC -> {
+                    final var listener = this.historyApplyRpcListener;
+                    if (listener != null) {
+                        final byte[] copy = frameBytes.clone();
+                        final Executor offTick = this.offTickExecutor;
+                        if (offTick != null) {
+                            offTick.execute(() -> listener.accept(fromShardId, copy));
+                        } else {
+                            listener.accept(fromShardId, copy);
+                        }
+                    }
+                }
                 default -> {
                     this.malformedFramesRejected.incrementAndGet();
                     LOGGER.warn(
@@ -3880,7 +3933,21 @@ public final class GoldLeafShardEngine implements
                 now,
                 this.config.clockSkewMaxMs
             );
-            bindPlayerProxy(playerId, tag.proxyId(), tag.localeGroup());
+            bindPlayerProxy(
+                playerId,
+                tag.proxyId(),
+                tag.localeGroup(),
+                tag.clientProtocolVersion(),
+                tag.clientFlags()
+            );
+            if (tag.clientProtocolVersion() > 0 || tag.clientFlags() != 0) {
+                final io.papermc.paper.telemetry.KinematicTelemetryService telemetry =
+                    io.papermc.paper.telemetry.KinematicTelemetryService.get();
+                if (telemetry instanceof dev.leafcraft.goldleaf.telemetry.GoldLeafKinematicTelemetryService glTelemetry
+                    && glTelemetry.isKinematicTelemetryEnabled()) {
+                    glTelemetry.enrollPlayer(playerId, tag.clientProtocolVersion(), tag.clientFlags());
+                }
+            }
             if (tag.originEntityId() > 0) {
                 if (this.pendingProxyTagEntityIds.size() >= 64) {
                     this.pendingProxyTagEntityIds.entrySet().removeIf(e -> now >= e.getValue().expiresAtMs());
@@ -3909,12 +3976,31 @@ public final class GoldLeafShardEngine implements
         final @Nullable String proxyId,
         final @Nullable String localeGroup
     ) {
+        bindPlayerProxy(
+            playerId,
+            proxyId,
+            localeGroup,
+            GoldLeafProxyTagCodec.UNKNOWN_CLIENT_PROTOCOL,
+            0
+        );
+    }
+
+    public void bindPlayerProxy(
+        final UUID playerId,
+        final @Nullable String proxyId,
+        final @Nullable String localeGroup,
+        final int clientProtocolVersion,
+        final int clientFlags
+    ) {
         Objects.requireNonNull(playerId, "playerId");
         final String normLocale = normalizeLocaleGroup(localeGroup);
         if (proxyId != null && !proxyId.isBlank()) {
             this.knownProxyIds.add(proxyId);
         }
-        this.playerProxyBindings.put(playerId, new PlayerProxyBinding(proxyId, normLocale));
+        this.playerProxyBindings.put(
+            playerId,
+            new PlayerProxyBinding(proxyId, normLocale, Math.max(0, clientProtocolVersion), clientFlags)
+        );
     }
 
     public void unbindPlayerProxy(final UUID playerId) {

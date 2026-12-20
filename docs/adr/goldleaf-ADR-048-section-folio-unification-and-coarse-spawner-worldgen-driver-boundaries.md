@@ -1,4 +1,4 @@
-# goldleaf-ADR-048 — `SectionFolio` Representation Unification and Coarse `NaturalSpawner` / `ChunkStatusTasks` Driver Boundaries
+# goldleaf-ADR-048: `SectionFolio` Representation Unification and Coarse `NaturalSpawner` / `ChunkStatusTasks` Driver Boundaries
 
 **Status:** Proposed
 **Date:** 2026-12-12
@@ -17,7 +17,7 @@ Two structural patch-stack bottlenecks dominate GoldLeaf's chunk-representation 
      - `PalettedContainer#paper$coldBacking` (`ColdSectionBackingSpi`).
    - On top of that duality, optional per-section and per-chunk sidecars (`goldleaf$pathTypeCache`, `goldleaf$lightOpacityHint`, `goldleaf$vramPrecomputedLight`, `goldleaf$waveSlotId`, `goldleaf$generatedFresh`, `goldleaf$postGenModified`, `goldleaf$gpuFeaturesApplied`) are stored inline in every `LevelChunkSection` / `ChunkAccess` object header even when unused (`90%+` of cold/underground sections never allocate a `ChunkEpochPathTypeCache` or `PrecomputedChunkLight`).
    - While `goldleaf-ADR-045` unifies the **off-heap binary layout** (`ActiveSlab` + 8-byte `OffHeapDirtyOverlay` + `QsbrReclaimer`), the Java-side wrapper triad and inline sidecar fields remain fragmented. Linux 5.16+ solved the identical multi-layer wrapper problem (`struct page` vs. compound head vs. tail pages) by introducing **`struct folio`** (Matthew Wilcox) as one canonical descriptor backed by an **`xarray` sidecar table** on `address_space` for sparse auxiliary metadata.
-2. **Fine-Grained Interception Inside `NaturalSpawner` and `45` Worldgen/Biome/Starlight Classes (`~3,800+` added lines — Largest `26.4+` Rebase Hazard):**
+2. **Fine-Grained Interception Inside `NaturalSpawner` and `45` Worldgen/Biome/Starlight Classes (`~3,800+` added lines; Largest `26.4+` Rebase Hazard):**
    - **`NaturalSpawner.java` (`5` GoldLeaf patches: `0031`, `0037`, `0042`, `0045`, `0046`; `+1,031 / -132` lines):** GoldLeaf's single largest patched Mojang class. The entire 3-phase BSP parallel proposal engine (`goldleaf-ADR-041`) and lookup-hint/biome-cache fast paths (`0037`, `0042`) are interleaved directly inside Mojang's `NaturalSpawner.java`.
    - **Worldgen (`0015`, `0022`, `0023`, `0025`, `0046`; `45` upstream files, `+2,764` added lines):** Fine-grained hooks are patched into `35+` individual Mojang internal classes (`PerlinNoise`, `SmearedPerlinNoise`, `GradientNoise`, `NoiseStack`, `Climate`, `MultiNoiseBiomeSource`, `Aquifer`, `Beardifier`, `MaterialSystem`, `MaterialRuleContext`, `BiomeCondition`, `NotCondition`, `YCondition`, `ConditionRule`, `SequenceRule`, `OreFeature`, `AbstractOreFeature`, `GeodeFeature`, `MonsterRoomFeature`, `SculkPatchFeature`, `TreeFeature`, `PlacementContext`, `FeaturePlacer`, `BiomeFilter`, `UniformHeight`, `Xoroshiro*`, `WorldgenRandom`).
    - When `Minecraft 26.4` shifts to per-block biomes (`goldleaf-ADR-025`) and refactors Mojang's noise/feature internals, maintaining fine-grained patches across `35+` internal Mojang classes creates an enormous rebase tax. Early graphics drivers hooked every fixed-function call; modern OS/GPU drivers (Vulkan command buffers, Linux `struct sched_class`) compile the declarative pipeline *once* at init and intercept strictly at **coarse submission boundaries**, leaving the stock implementation completely unmodified as the pure fallback driver.
@@ -30,8 +30,8 @@ GoldLeaf shall (1) unify Java-side chunk section representation on a Linux `stru
 
 ### 1. Normative Specifications & Invariants (`FOLIO-01..07`)
 
-1. **`FOLIO-01` (Single Canonical Per-Section Descriptor — `SectionFolio`):**
-   - `ChunkAccess` shall own one canonical per-section descriptor array (`SectionFolio[]` / slot view backed by `LcaNativeChunkDescriptor` + `GoldLeafOffHeapBlockSectionBacking` from `goldleaf-ADR-045`) that serves as the **sole source of truth** for:
+1. **`FOLIO-01` (Single Canonical Per-Section Descriptor: `SectionFolio`):**
+   - `ChunkAccess` shall own one canonical per-section descriptor array (`SectionFolio[]` / slot view backed by `LcaNativeChunkDescriptor` + `GoldLeafOffHeapBlockSectionBacking` from `goldleaf-ADR-045`), which is the **sole source of truth** for:
      - `ActiveSlab` slice & `OffHeapDirtyOverlay` (`ZCR-01..03`),
      - uniform-section `BlockState` (`uniformState`),
      - `sectionEpoch` (`int`),
@@ -43,12 +43,12 @@ GoldLeaf shall (1) unify Java-side chunk section representation on a Linux `stru
    - All hot engine reads (`getBlockState`, collision, fluid, lighting, wire encode, C11 `GlLiveSectionDesc`) shall read `SectionFolio` directly without synchronizing duplicated state across three wrapper layers.
 3. **`FOLIO-03` (Sparse `ChunkSidecarTable` (`xarray`-Style Out-of-Header Metadata)):**
    - Optional, sparsely populated per-chunk and per-section auxiliary structures (`ChunkEpochPathTypeCache`, `PrecomputedChunkLight`, `waveSlotId`, worldgen provenance flags `generatedFresh`/`postGenModified`/`gpuFeaturesApplied`) shall be removed from `LevelChunkSection` and `ChunkAccess` object headers and stored in a compact lazily allocated `ChunkSidecarTable` (single nullable reference on `ChunkAccess`, dense small array indexed by `(sectionIdx, sidecarKind)` allocated only when a section actually attaches auxiliary metadata).
-   - Cold chunks with zero auxiliary caches pay **1 reference (`4 B` compressed OOP)** per chunk instead of `~20–24 B`/section (`~480–576 B` per `24`-section chunk) for the 7 inline sidecar fields alone—and when combined with retiring duplicate backing/lazy fields in `FOLIO-01` (`~48–64 B`/section), reclaim **`~1.6–2.1 KiB`/chunk** of per-chunk header bloat (measured directly via JOL in `Gate 2A`).
+   - Cold chunks with zero auxiliary caches pay **1 reference (`4 B` compressed OOP)** per chunk instead of `~20–24 B`/section (`~480–576 B` per `24`-section chunk) for the 7 inline sidecar fields alone; when combined with retiring duplicate backing/lazy fields in `FOLIO-01` (`~48–64 B`/section), this reclaims **`~1.6–2.1 KiB`/chunk** of per-chunk header bloat (measured directly via JOL in `Gate 2A`).
 4. **`FOLIO-04` (Coarse `NaturalSpawnerSpi` Driver Boundary):**
    - `NaturalSpawner.java` and `ServerChunkCache.java` shall retain **only** a thin Layer 1 `NaturalSpawnerSpi` delegate (`~15–25` lines total at `ServerChunkCache#tickSpawningChunks` / `NaturalSpawner#spawnForChunk`), exposing immutable region-local snapshot inputs (`spawnState`, eligible chunk slice, `MobCategory` caps, `RegionReadFanOutSpi`).
    - All `~1,031` lines of Phase 1/2/3 BSP parallel spawn proposal logic, chunk-hint lookups, and biome caches (`0031`, `0037`, `0042`, `0045`, `0046`) shall live entirely in Layer 2 (`dev.leafcraft.goldleaf.spawner`), verified against unmodified vanilla `NaturalSpawner` by deterministic differential parity tests (`goldleaf-ADR-019`, `goldleaf-ADR-041`).
    - When disabled or on an unsupported custom `ChunkGenerator` / mixin hook, Layer 1 falls through directly to unmodified vanilla `NaturalSpawner` with zero behavior divergence (`S-001`, `S-004`).
-5. **`FOLIO-05` (Coarse 5-Stage `ChunkStatusTasks` + `StarLightInterface` Worldgen Driver Boundary — 6 Entrypoints):**
+5. **`FOLIO-05` (Coarse 5-Stage `ChunkStatusTasks` + `StarLightInterface` Worldgen Driver Boundary, 6 Entrypoints):**
    - Worldgen acceleration (`goldleaf-ADR-017`, `0024`, `0026`, `0029`) shall intercept Mojang's worldgen pipeline strictly at **six coarse submission boundaries** (the 5 `ChunkStatusTasks` terrain stages plus lighting handoff):
      1. `ChunkStatusTasks#generateBiomes` (`BIOMES`),
      2. `ChunkStatusTasks#generateNoise` (`NOISE`),
@@ -56,13 +56,13 @@ GoldLeaf shall (1) unify Java-side chunk section representation on a Linux `stru
      4. `ChunkStatusTasks#generateCarvers` (`CARVERS`),
      5. `ChunkStatusTasks#generateFeatures` (`FEATURES`), and
      6. `StarLightInterface` / `ChunkLightTask` (VRAM/native precomputed light handoff).
-   - At dimension initialization (`RandomState` / `NoiseBasedChunkGenerator` creation), GoldLeaf's Typed-AST-to-IR compiler (`DensityFunctionIrLowerer`, `ADR-017`/`024`/`029`) inspects the dimension's declarative `Holder` / `Codec` / `RegistryAccess` definitions (using public getters or minimal side-effect-free read-only accessor methods where Mojang fields are `private`) and compiles either a native C11/SIMD or OpenCL/Vulkan stage driver—or marks that stage `FALLBACK_VANILLA`.
+   - At dimension initialization (`RandomState` / `NoiseBasedChunkGenerator` creation), GoldLeaf's Typed-AST-to-IR compiler (`DensityFunctionIrLowerer`, `ADR-017`/`024`/`029`) inspects the dimension's declarative `Holder` / `Codec` / `RegistryAccess` definitions (using public getters or minimal side-effect-free read-only accessor methods where Mojang fields are `private`) and compiles either a native C11/SIMD or OpenCL/Vulkan stage driver, or marks that stage `FALLBACK_VANILLA`.
 6. **`FOLIO-06` (Zero Evaluation / Control-Flow Patches in Internal Mojang Noise/Material/Feature Classes):**
    - Fine-grained evaluation and control-flow hooks inside internal Mojang worldgen classes (`PerlinNoise`, `SmearedPerlinNoise`, `GradientNoise`, `NoiseStack`, `Climate`, `Aquifer`, `MaterialSystem`, `MaterialRuleContext`, `*Condition`, `*Rule`, `OreFeature`, `AbstractOreFeature`, `GeodeFeature`, `MonsterRoomFeature`, `SculkPatchFeature`, `TreeFeature`, `PlacementContext`, `FeaturePlacer`, `BiomeFilter`, `UniformHeight`) shall be systematically retired in favor of Layer 2 compiled stage drivers + unmodified vanilla fallback.
    - Where Mojang lacks public getters on `private` declarative fields (e.g., `PerlinNoise#noiseLevels`/`amplitudes`, `NormalNoise#first`/`second`, `XoroshiroRandomSource` seeds, `SurfaceRules` condition sources), Layer 1 may retain **strictly read-only, zero-logic getter/accessor methods** (avoiding fragile reflection on `26.4+`) while forbidding any execution-path interception or behavioral mutation inside those classes.
-   - Any datapack construct or custom feature not covered by the compiled IR falls back cleanly **per-feature** (inside Layer 2's `FEATURES` driver, iterating the biome's `PlacedFeature` list to run compiled C11/GPU fast paths for supported vanilla feature types while delegating unsupported custom features directly to unmodified `PlacedFeature#placeWithBiomeCheck`, avoiding an all-or-nothing whole-stage fallback cliff) or per-stage to unmodified vanilla Mojang code (`goldleaf-ADR-024`, `S-004`), guaranteeing `100%` parity with zero silent corruption.
+   - Any datapack construct or custom feature not covered by the compiled IR falls back **per-feature** (inside Layer 2's `FEATURES` driver, iterating the biome's `PlacedFeature` list to run compiled C11/GPU fast paths for supported vanilla feature types while delegating unsupported custom features directly to unmodified `PlacedFeature#placeWithBiomeCheck`, avoiding an all-or-nothing whole-stage fallback cliff) or per-stage to unmodified vanilla Mojang code (`goldleaf-ADR-024`, `S-004`), guaranteeing `100%` parity with zero silent corruption.
 7. **`FOLIO-07` (Forward-Port Isolation for `Minecraft 26.4+` Per-Block Biomes):**
-   - Both `SectionFolio` and the 6-entrypoint `ChunkStatusTasks` + `StarLightInterface` driver boundary shall abstract biome storage behind a version-neutral `SectionBiomeView` interface (`4x4x4` quart in `26.3`, `16x16x16` per-block in `26.4`, `goldleaf-ADR-025`), ensuring the `26.4` rebase touches only the thin Layer 1 adapter rather than `~45` scattered worldgen and section patches.
+   - Both `SectionFolio` and the 6-entrypoint `ChunkStatusTasks` + `StarLightInterface` driver boundary shall abstract biome storage behind a version-neutral `SectionBiomeView` interface (`4x4x4` quart in `26.3`, `16x16x16` per-block in `26.4`, `goldleaf-ADR-025`) so the `26.4` rebase touches only the thin Layer 1 adapter rather than `~45` scattered worldgen and section patches.
 
 ---
 
@@ -111,13 +111,13 @@ All modifications remain strictly inside `:GoldLeaf:folia-server`:
 
 ### 4. Staged Delivery & Mandatory Verification Gates
 
-1. **Milestone 1 — `NaturalSpawnerSpi` Extraction (`FOLIO-04`, Immediate Highest Rebase Win):**
+1. **Milestone 1: `NaturalSpawnerSpi` Extraction (`FOLIO-04`, Immediate Highest Rebase Win):**
    - Extract the `~1,031` lines of BSP proposal and chunk-hint logic from `NaturalSpawner.java` into Layer 2 `dev.leafcraft.goldleaf.spawner.GoldLeafParallelSpawner` behind `NaturalSpawnerSpi`.
    - **Gate 1A:** `NaturalSpawnerDifferentialParityTest` running identical seeded worlds and entity distributions through unmodified vanilla `NaturalSpawner` vs. `GoldLeafParallelSpawner`, asserting bit-exact spawn positions, mob-cap accounting, and zero `NaturalSpawner.java` regression (`goldleaf-ADR-019`, `goldleaf-ADR-041`).
-2. **Milestone 2 — `SectionFolio` & `ChunkSidecarTable` (`FOLIO-01`, `FOLIO-02`, `FOLIO-03`, `FOLIO-07`, Sequencing After `ADR-045` Milestone 1):**
+2. **Milestone 2: `SectionFolio` & `ChunkSidecarTable` (`FOLIO-01`, `FOLIO-02`, `FOLIO-03`, `FOLIO-07`, Sequencing After `ADR-045` Milestone 1):**
    - Introduce `SectionFolio` (backed by `ADR-045`'s `ActiveSlab` + `OffHeapDirtyOverlay` + `QsbrReclaimer`) and `ChunkSidecarTable`; collapse duplicate backing fields in `LevelChunkSection` and `PalettedContainer`.
    - **Gate 2A:** `SectionFolioViewParityTest` verifying legacy `getSection(i)` / `getStates()` / `setBlockState()` / `HOT_MUTABLE` promotion parity, `ChunkSidecarTable` lazy allocation (`0` sidecar allocations on cold chunks), and measurable per-chunk Java heap header reduction via JOL / `smaps_rollup` (`SCORECARD.md` Metric 4).
-3. **Milestone 3 — 5-Stage `ChunkStatusTasks` + `StarLightInterface` Driver Boundary & Worldgen Patch Retirement (`FOLIO-05`, `FOLIO-06`, `FOLIO-07`):**
+3. **Milestone 3: 5-Stage `ChunkStatusTasks` + `StarLightInterface` Driver Boundary & Worldgen Patch Retirement (`FOLIO-05`, `FOLIO-06`, `FOLIO-07`):**
    - Consolidate compiled C11/OpenCL/Vulkan worldgen interception onto `ChunkStatusTasks` (`BIOMES`, `NOISE`, `SURFACE`, `CARVERS`, `FEATURES`) + `StarLightInterface`, replacing internal Mojang field-access patches with clean metadata inspection (or minimal package-private read accessors) and removing fine-grained hooks from `PerlinNoise`, `Aquifer`, `MaterialSystem`, `OreFeature`, `GeodeFeature`, `TreeFeature`, etc.
    - **Gate 3A:** `WorldgenStageDriverParityTest` verifying bit-exact chunk generation across vanilla Overworld/Nether/End + custom datapack dimensions (`goldleaf-ADR-024`), automatic `FALLBACK_VANILLA` on unsupported custom features (`S-004`), and non-regression of `Chunky` 10k CPU/GPU throughput (`>=` current baseline).
 

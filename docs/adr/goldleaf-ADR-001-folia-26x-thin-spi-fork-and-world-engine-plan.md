@@ -1,4 +1,4 @@
-# goldleaf-ADR-001 — Folia `26.3.x` Thin-SPI Fork, Barbell Performance Model, and `.lca` / `LeafShard` World-Engine Plan
+# goldleaf-ADR-001: Folia `26.3.x` Thin-SPI Fork, Barbell Performance Model, and `.lca` / `LeafShard` World-Engine Plan
 
 **Status:** In Progress
 **Date:** 2026-11-20
@@ -9,21 +9,21 @@
 
 GoldLeaf is built first for **technical Minecraft players and server operators** running Folia, using regionized execution to isolate heavy contraptions without global gameplay throttling.
 
-Single-tick-loop Paper forks (Paper, Purpur, LeafMC) handle localized load spikes—large storage halls, perimeter farms, quarry districts—either by letting one contraption drag the entire server's TPS down, or by shipping static global degradation toggles (activation ranges, Dynamic Activation of Brain, async hacks on shared state) that silently break vanilla redstone timings and farm mechanics. Clean-room rewrites (Rust/C++ clones) lower idle RAM but lack Bukkit/Paper/Folia plugin ecosystems and years of vanilla technical parity.
+Single-tick-loop Paper forks (Paper, Purpur, LeafMC) handle localized load spikes (large storage halls, perimeter farms, quarry districts) either by letting one contraption drag the entire server's TPS down, or by shipping static global degradation toggles (activation ranges, Dynamic Activation of Brain, async hacks on shared state) that silently break vanilla redstone timings and farm mechanics. Clean-room rewrites (Rust/C++ clones) lower idle RAM but lack Bukkit/Paper/Folia plugin ecosystems and years of vanilla technical parity.
 
 GoldLeaf targets the **barbell ends of the hardware spectrum**, leaving the mid-range single-VPS Paper market to existing forks:
 
 - **Floor (surplus / secondhand hardware):** 4–8 core ex-office PCs and surplus engineering-school workstations (e.g., `i5-8500T` 6C/6T, `i7-9700` 8C/8T, Xeon/Precision/ThinkStation towers; 8–16 GB DDR4; NVMe/SATA or spinning HDD; iGPU-only or surplus workstation GPU). Weak single-core IPC makes single-threaded Paper choke while leaving 80%+ of CPU cores idle; Folia + multi-box sharding turns these machines into capable servers.
-- **Ceiling (mega-servers):** 500–2,000+ players on one seamless world across multiple physical nodes, competing directly with closed-source horizontal Folia sharding stacks (such as 6b6t's Fox).
+- **Ceiling (mega-servers):** 500–2,000+ players on one continuous world across multiple physical nodes, competing directly with closed-source horizontal Folia sharding stacks (such as 6b6t's Fox).
 
-Both ends of the barbell share the same four bottlenecks—storage/save stalls, heap density, multi-core/multi-node scaling, and worldgen bursts—parameterized only by hardware envelope rather than by gameplay-breaking YAML toggles.
+Both ends of the barbell share the same four bottlenecks (storage/save stalls, heap density, multi-core/multi-node scaling, and worldgen bursts), parameterized only by hardware envelope rather than by gameplay-breaking YAML toggles.
 
 ### 2. What Admins Actually Adopt Forks For
 
-To earn organic adoption as an open-source Folia fork (and establish `GoldLeaf` independently on technical merit), GoldLeaf must directly supply—or structurally outclass—the concrete capabilities admins seek from existing performance forks:
+To earn organic adoption as an open-source Folia fork (and establish `GoldLeaf` independently on technical merit), GoldLeaf must directly supply or structurally outperform the concrete capabilities admins seek from existing performance forks:
 
-1. **Lower MSPT under heavy mobs and farms:** Supplied structurally via Folia region blast-radius isolation, fixed 4–8 core auto-threading, and multi-node `LeafShard` scaling—with zero vanilla mechanics breakage.
-2. **Region storage compression and fast saves:** Supplied via native `.lca` (`LeafAnvil`) storage (~50% smaller disk, ~15.5× faster shutdown saves, 4-tier `SEC-DED` self-healing, cold-section RAM savings, and an open MIT `.lca <-> .mca` round-trip converter to eliminate lock-in fear).
+1. **Lower MSPT under heavy mobs and farms:** Supplied structurally via Folia region blast-radius isolation, fixed 4–8 core auto-threading, and multi-node `LeafShard` scaling, with no vanilla mechanics breakage.
+2. **Region storage compression and fast saves:** Supplied via native `.lca` (`LeafAnvil`) storage (~50% smaller disk, ~15.5× faster shutdown saves, 4-tier `SEC-DED` bit-rot recovery, cold-section RAM savings, and an open MIT `.lca <-> .mca` round-trip converter to eliminate lock-in fear).
 3. **Higher chunk generation throughput:** Supplied first by eliminating `.mca` save/load and `CompoundTag`/`NbtIo` stalls that starve generator threads during pre-gen and exploration, and second by `LeafGen` (developed separately) with an opt-in fast mode (>100% throughput with explicit minor vanilla deviation, disabled by default).
 4. **Fast updates across `26.x` drops:** Enabled by baselining at unobfuscated `26.3+` (JDK 25) and keeping the fork patch stack razor-thin (~4–5 SPI seams instead of 200+ Purpur/Gale/Leaf patches).
 5. **Technical client protocol support & wire efficiency:** Built-in or clean-SPI support for technical SMP protocols (Servux, Syncmatica, Jade, AppleSkin), native Netty transport (`io_uring`), and `LCAS` wire-delta compression (65%–78% bandwidth reduction for negotiated clients).
@@ -61,30 +61,30 @@ Cloning `LeafCraftDev/GoldLeaf` (forked from `PaperMC/Folia` on `ver/26.3.x`, HE
 - **Repository & Baseline:** `LeafCraftDev/GoldLeaf` is a direct open-source fork of `PaperMC/Folia` baselined at unobfuscated **`ver/26.3.x` (MC `26.3+`, JDK 25)**. Legacy obfuscated versions (`< 26.x`) are out of scope.
 - **Thin-Hook Patch Discipline:** Do not modify Folia's existing `0002-Region-Threading-Base.patch` or `0004-Region-Threading-Base.patch`. Layer all GoldLeaf changes as small, dedicated patches after Folia's patch set (~4–5 clean SPI seams + config/auto-tuner) so rebasing across `26.x` drops remains low-friction.
 - **Upstream-Mergeable Patch Layering (Folia & Paper):** Author every generic improvement (scheduler latency fixes, workstation thread auto-tuning, storage/regionizer SPIs, and Moonrise/vanilla hooks) so it can be submitted and merged cleanly upstream into `PaperMC/Folia` and `PaperMC/Paper`. Separate patches strictly into two layers:
-  1. **Layer 1 (Upstream-candidate patches):** Self-contained, single-purpose patches using standard `io.papermc.paper.*` / `ca.spottedleaf.moonrise.*` packages, idiomatic Paper/Folia conventions, zero GoldLeaf branding, zero `goldleaf.yml` coupling, zero external engine imports, and full vanilla technical fidelity—cherry-pickable directly into upstream PRs.
+  1. **Layer 1 (Upstream-candidate patches):** Self-contained, single-purpose patches using standard `io.papermc.paper.*` / `ca.spottedleaf.moonrise.*` packages, idiomatic Paper/Folia conventions, no GoldLeaf branding, no `goldleaf.yml` coupling, no external engine imports, and full vanilla technical fidelity, cherry-pickable directly into upstream PRs.
   2. **Layer 2 (GoldLeaf product & SPI wiring):** Branding, `goldleaf.yml` config wiring, and registrations connecting external engines (`LeafAnvil`, `LeafShard`, `LeafGen`, `bytecode-api`, `predict-api`) to the Layer 1 SPIs.
 - **Patcher Distribution & Module Separation:** Distribute GoldLeaf as an open-source GPLv3 patcher (`paperclip`-style binary diff; never redistributing Mojang's JAR). Keep the fork's patches strictly generic SPI hooks; keep `LeafAnvil`, `LeafShard`, and `LeafGen` engines in their own modules/artifacts and keep the `.lca` format specification (`api/anvil-api`) and `.lca <-> .mca` round-trip converter MIT-licensed.
 - **Vanilla Technical Fidelity Invariant:** GoldLeaf shall never ship default-on optimizations that alter redstone update order, hopper/piston timings, or vanilla farm mechanics. Any mechanics-relaxing option (such as opt-in fast chunk generation) must be explicitly documented and disabled by default in `goldleaf.yml`.
 
 ### 2. Staged Implementation Plan
 
-1. **Stage 1 — Identity, `goldleaf.yml` Scaffold & Workstation Auto-Tuner**
+1. **Stage 1: Identity, `goldleaf.yml` Scaffold & Workstation Auto-Tuner**
    - Add minimal GoldLeaf branding/version plumbing and a single `goldleaf.yml` config surface with hardware-envelope auto-detection.
-   - Fix `TickRegions.getTickThreads` so 4–8 core machines receive multi-region tick parallelism out of the box (e.g., reserving headroom for I/O, Netty, and GC instead of collapsing `totalCores <= 8` to `1` tick thread).
+   - Fix `TickRegions.getTickThreads` so 4–8 core machines receive multi-region tick parallelism by default (e.g., reserving headroom for I/O, Netty, and GC instead of collapsing `totalCores <= 8` to `1` tick thread).
 
-2. **Stage 2 — Native `.lca` Storage & Zero-NBT Section Seam (`LeafAnvil`)**
-   - **Tier 1 (Storage Backend SPI):** Introduce a pluggable storage provider seam behind `ChunkSystemRegionFileStorage` / `RegionFileStorage` and `MoonriseRegionFileIO` so `.lca` (`LcaRegionFileStorage`) operates natively with zero `Unsafe.allocateInstance` or runtime bytecode-bridge hacks. Eliminates `.mca` 4 KiB sector fragmentation, cuts disk footprint ~50%, accelerates saves ~15.5×, and preserves full `.lca <-> .mca` round-trip convertibility.
-   - **Tier 2 (Zero-NBT Section Bypass & Cold-Section Backing):** Add a fast-path seam between `SerializableChunkData` / `MoonriseRegionFileIO` and `LevelChunkSection` so block-state and biome palettes serialize directly to/from `.lca` slices (reserving NBT strictly for entities, block entities, structures, and PDC), and allow cold/unmodified `LevelChunkSection`s to stay `.lca`-backed in memory to reduce live heap and remove save/load backpressure during chunk generation.
+2. **Stage 2: Native `.lca` Storage & Direct Section Seam (`LeafAnvil`)**
+   - **Tier 1 (Storage Backend SPI):** Introduce a pluggable storage provider seam behind `ChunkSystemRegionFileStorage` / `RegionFileStorage` and `MoonriseRegionFileIO` so `.lca` (`LcaRegionFileStorage`) operates natively without `Unsafe.allocateInstance` or runtime bytecode-bridge hacks. Eliminates `.mca` 4 KiB sector fragmentation, cuts disk footprint ~50%, accelerates saves ~15.5×, and preserves full `.lca <-> .mca` round-trip convertibility.
+   - **Tier 2 (Direct Section Bypass & Cold-Section Backing):** Add a fast-path seam between `SerializableChunkData` / `MoonriseRegionFileIO` and `LevelChunkSection` so block-state and biome palettes serialize directly to/from `.lca` slices (reserving NBT for entities, block entities, structures, and PDC), and allow cold/unmodified `LevelChunkSection`s to stay `.lca`-backed in memory to reduce live heap and remove save/load backpressure during chunk generation.
 
-3. **Stage 3 — Two-Mode Chunk Generation Throughput**
-   - **Default (100% vanilla-exact):** Sustained generation throughput gains from Tier 1/2 `.lca` I/O + zero-NBT section saves, plus a clean `ChunkStatusTasks` (`NOISE`/`SURFACE`) batch-dispatch SPI for `LeafGen` (GPU OpenCL / C2 hidden-class CPU) once ready.
+3. **Stage 3: Two-Mode Chunk Generation Throughput**
+   - **Default (100% vanilla-exact):** Sustained generation throughput gains from Tier 1/2 `.lca` I/O + direct section saves, plus a `ChunkStatusTasks` (`NOISE`/`SURFACE`) batch-dispatch SPI for `LeafGen` (GPU OpenCL / C2 hidden-class CPU) once ready.
    - **Opt-in Fast Mode (`goldleaf.yml`, off by default):** Documented >100% generation acceleration accepting minor vanilla seed/noise deviations (`FP32` / relaxed density evaluation) for servers prioritizing raw exploration/pre-gen speed.
 
-4. **Stage 4 — First-Class Multi-Node Sharding Seams & Native Layer 2 Engine**
-   - **Layer 1 (Upstream-Clean SPIs):** Add thin, zero-overhead SPIs (`RegionShardFence`, `RegionMigrationHook`, `DirtyVoxelHaloSink`, `RegionShardArbitrator`) across `ThreadedRegionizer`, `TickRegions`, `RegionizedWorldData`, `LevelChunk`, `LevelTicks`, and `ServerPlayer` so local regions never merge across remote leases and cross-seam scheduled ticks, combat, containers, and player handoffs route cleanly.
+4. **Stage 4: First-Class Multi-Node Sharding Seams & Native Layer 2 Engine**
+   - **Layer 1 (Upstream-Clean SPIs):** Add thin, low-overhead SPIs (`RegionShardFence`, `RegionMigrationHook`, `DirtyVoxelHaloSink`, `RegionShardArbitrator`) across `ThreadedRegionizer`, `TickRegions`, `RegionizedWorldData`, `LevelChunk`, `LevelTicks`, and `ServerPlayer` so local regions never merge across remote leases and cross-seam scheduled ticks, combat, containers, and player handoffs route reliably.
    - **Layer 2 (Native GoldLeaf Sharding Engine):** Provide an opt-in (`goldleaf.yml` `sharding.enabled: false` by default) built-in sharding engine (`dev.leafcraft.goldleaf.sharding`: `GoldLeafShardLeaseTable`, `GoldLeafShardPeerTransport`, `GoldLeafShardEngine`, `ShardingBootstrapRegistrar`) wired to the Layer 1 SPIs and multi-world Tier 4 `LSHD` RPC so GoldLeaf clusters can shard Folia regions natively without requiring an external `LeafShard` plugin, while still allowing external plugins to register into Layer 1 SPIs when native sharding is disabled.
 
-5. **Stage 5 — Technical SMP Protocols, Adaptive Pacing & Diagnostics**
+5. **Stage 5: Technical SMP Protocols, Adaptive Pacing & Diagnostics**
    - Add clean protocol-hook support for technical SMP client mods (Servux, Syncmatica, Jade, AppleSkin), `io_uring` native Netty transport, and `LCAS` negotiated client wire streaming.
    - Wire `api/predict-api` closed-loop pacing strictly for mechanics-neutral work (chunk-gen dispatch, off-tick `.lca` I/O, packet flushes, shard-migration triggers), `api/metrics-api` per-region telemetry, native per-chunk telemetry and `ChunkExecutionMask` gating ([`goldleaf-ADR-006`](goldleaf-ADR-006-native-chunk-telemetry-and-execution-mask-spi.md)), and `api/bytecode-api` off-thread boot-time Folia plugin safety preflight with opt-in `LeafFuzz` runtime hazard hooks ([`goldleaf-ADR-007`](goldleaf-ADR-007-plugin-safety-preflight-and-runtime-hazard-spi.md)).
    - Defer Mob AI optimizations (`Brain<E>`, `WalkNodeEvaluator`, `ADR-131`) strictly past `v0.1` behind mandatory `P1..P4` technical-farm parity proofs ([`goldleaf-ADR-008`](goldleaf-ADR-008-mob-ai-optimization-boundary-and-farm-parity-gate.md)).
@@ -94,7 +94,7 @@ Cloning `LeafCraftDev/GoldLeaf` (forked from `PaperMC/Folia` on `ver/26.3.x`, HE
 All stages must be validated against two concrete hardware targets plus strict vanilla regression checks:
 
 - **Floor Target:** 4–8 core surplus workstation (`i5-8500T` / `i7-9700` class), 8–16 GB DDR4, NVMe and HDD storage test cases, running a live technical redstone district alongside normal exploration.
-- **Ceiling Target:** Multi-node `LeafShard` cluster (4+ nodes) scaling one seamless world with active border crossings and redstone districts.
+- **Ceiling Target:** Multi-node `LeafShard` cluster (4+ nodes) scaling one continuous world with active border crossings and redstone districts.
 - **Non-Regression Gates:** Bit-exact `.lca <-> .mca` round-trip verification; zero vanilla redstone/farm timing regressions in default mode; measurable reduction in save/load stalls and sustained chunks/sec improvement during pre-generation.
 
 ## Alternatives Considered
@@ -112,7 +112,7 @@ All stages must be validated against two concrete hardware targets plus strict v
 - **Positive:**
   - Single, razor-thin Folia `26.3.x` patch stack that stays fast to rebase across `26.x` releases.
   - Directly attacks the real chunk-generation bottleneck (`.mca` + `CompoundTag`/`NbtIo` save/load stalls) before even adding custom worldgen acceleration.
-  - Unlocks multi-core performance on cheap 4–8 core surplus hardware while scaling via the same architecture to multi-node mega-servers.
+  - Enables multi-core execution on 4–8 core surplus hardware while scaling via the same architecture to multi-node mega-servers.
   - Open-source GPLv3 fork + MIT `.lca` format/converter maximizes admin trust and eliminates lock-in concerns.
 - **Negative / Trade-offs:**
   - Non-Folia Paper plugins will not run on GoldLeaf (mitigated via boot-time `bytecode-api` compatibility diagnostics rather than unsafe single-thread emulation).
@@ -138,8 +138,8 @@ All stages must be validated against two concrete hardware targets plus strict v
 
 ## Implementation & Verification Status
 
-- **Decision §1 (Patch Discipline & Layer 1/2 Separation):** Complete — upstream Folia `0002` and `0004` patches are untouched; all generic SPI seams (`io.papermc.paper.spi.*`, `io.papermc.paper.threadedregions.spi.*`, `ca.spottedleaf.moonrise.spi.*`) in Layer 1 patches (`paper-patches/features/0008..0011-*`, `minecraft-patches/features/0015..0019-*`) contain zero `dev.leafcraft.goldleaf` imports and zero `goldleaf$`/`goldleaf*` code identifiers. Layer 2 bootstrap wiring lives in `PaperConfigurations.java` (`0010-*`) -> `dev.leafcraft.goldleaf.GoldLeafBootstrap` on both initial boot and config reload.
-- **Stages 1–5 (Code & Unit Verification):** Complete for local verification —
+- **Decision §1 (Patch Discipline & Layer 1/2 Separation):** Complete; upstream Folia `0002` and `0004` patches are untouched; all generic SPI seams (`io.papermc.paper.spi.*`, `io.papermc.paper.threadedregions.spi.*`, `ca.spottedleaf.moonrise.spi.*`) in Layer 1 patches (`paper-patches/features/0008..0011-*`, `minecraft-patches/features/0015..0019-*`) contain zero `dev.leafcraft.goldleaf` imports and zero `goldleaf$`/`goldleaf*` code identifiers. Layer 2 bootstrap wiring lives in `PaperConfigurations.java` (`0010-*`) -> `dev.leafcraft.goldleaf.GoldLeafBootstrap` on both initial boot and config reload.
+- **Stages 1–5 (Code & Unit Verification):** Complete for local verification:
   - Stage 1 workstation auto-tuner (`TickThreadAutoTuner`) and `goldleaf.yml` validation (`GoldLeafConfig`).
   - Stage 2 Tier 1 (`LcaRegionStorageProvider` with unified dimension `worldId`) & Tier 2 (`LcaDirectSectionSerializer` zero-NBT CoW section splicing via `commitAndGetSplicedChunkFrameCoW` + `DIRECT_COW_COMMITTED_TAG` write bypass, off-tick `installBaseFrame` residency population, `LevelChunk` unload eviction, and region tick-end `flushResidencyTickEnd`).
   - Stage 3 two-mode worldgen SPIs (`PaperWorldgenSpi`, `vanilla-exact` default, opt-in `fast` mode).
@@ -154,11 +154,22 @@ All stages must be validated against two concrete hardware targets plus strict v
 GoldLeaf is an **effortful, test-backed Hybrid Engine Fork**, not a "razor-thin" patchset constrained to ~4–5 SPI seams. The initial "thin fork" framing in §1–§2 is formally superseded by the following charter:
 
 - **Mission:** Retain full Bukkit/Paper/Folia Java plugin API compatibility and vanilla technical-gameplay parity while intentionally owning and replacing the Mojang/Paper internal subsystems that impose structural ceilings on memory residency, world storage, visual-horizon streaming, world generation, and native compute.
-- **Architectural Modularity (`Layer 1` / `Layer 2`):** Clean `Layer 1` (`ca.spottedleaf.moonrise.spi.*` / `io.papermc.paper.*`) vs. `Layer 2` (`dev.leafcraft.goldleaf.*`) SPI separation and `GL-PATCH-001` static audits remain enforced for testability, licensing clarity, and engineering discipline—not as a barrier against deep, test-verified engine replacement (such as `goldleaf-ADR-040` `Sparse LcaNativeChunk` residency and zero-hydration `.lca` streaming).
+- **Architectural Modularity (`Layer 1` / `Layer 2`):** Clean `Layer 1` (`ca.spottedleaf.moonrise.spi.*` / `io.papermc.paper.*`) vs. `Layer 2` (`dev.leafcraft.goldleaf.*`) SPI separation and `GL-PATCH-001` static audits remain enforced for testability, licensing clarity, and engineering discipline, not as a barrier against deep, test-verified engine replacement (such as `goldleaf-ADR-040` `Sparse LcaNativeChunk` residency and direct-stream `.lca` streaming).
 - **Evidence & Parity Bar:** Deeper engine ownership is earned and maintained through mechanical verification gates (JUnit 5 parity suites, JDK 25 `ClassFile` C2 inline checks, C11 ASan/UBSan sanitizer runs, `patch_static_audit.py`, and live `bamboo` benchmarks/JFR profiles).
 
 ---
 
 ## Amendment (2026-12-12): Lock-Free Paper Plugin Compatibility & Engine-Managed Locality (`goldleaf-ADR-044`)
 
-The "non-Folia Paper plugins will not run on GoldLeaf" trade-off in Consequences is superseded by [`goldleaf-ADR-044`](goldleaf-ADR-044-lock-free-paper-plugin-compatibility-engine.md): GoldLeaf now ships an always-on, zero-config, lock-free Paper plugin compatibility engine (`PaperCompatLocalitySpi`, `PaperCompatStatusSpi`, `PaperCompatIntakeSpi`, `PaperScoreboardSpi`, `PaperWorldLifecycleSpi`, `PaperBulkBlockEditSpi`) with a 4-class Engine-Managed Locality model, `GlobalStatusPlane`, non-blocking Configuration-Then-Completion + crash-safe in-place escrow + total-order WFG wound-wait, deterministic JDK 25 load-time intake correction, and fail-closed `DEVIATION_*` boundaries while preserving `~0 ns` native `folia-supported: true` plugin bypass and `-Dgoldleaf.locality.strict=true` developer QA strict mode.
+The "non-Folia Paper plugins will not run on GoldLeaf" trade-off in Consequences is superseded by [`goldleaf-ADR-044`](goldleaf-ADR-044-lock-free-paper-plugin-compatibility-engine.md): GoldLeaf now ships an always-on, default-active (no `goldleaf.yml` keys), lock-free Paper plugin compatibility engine (`PaperCompatLocalitySpi`, `PaperCompatStatusSpi`, `PaperCompatIntakeSpi`, `PaperScoreboardSpi`, `PaperWorldLifecycleSpi`, `PaperBulkBlockEditSpi`) with a 4-class Engine-Managed Locality model, `GlobalStatusPlane`, non-blocking Configuration-Then-Completion + crash-safe in-place escrow + total-order WFG wound-wait, deterministic JDK 25 load-time intake correction, and fail-closed `DEVIATION_*` boundaries while preserving `~0 ns` native `folia-supported: true` plugin bypass and `-Dgoldleaf.locality.strict=true` developer QA strict mode.
+
+---
+
+## Amendment (2026-12-17): Direct Paper Upstream & Directly-Patched Folia Region-Threading Base
+
+The initial `2026-11-20` Decision §1 rule ("Do not modify Folia's existing `0002-Region-Threading-Base.patch` or `0004-Region-Threading-Base.patch`") is formally retired and superseded by the following upstream and patch-maintenance topology:
+
+- **Direct Paperweight Upstream (`PaperMC/Paper`):** `build.gradle.kts` builds directly against `upstreams.paper` pinned by `paperRef` in `gradle.properties`. GoldLeaf tracks `PaperMC/Paper` directly for MC `26.3+` point fixes rather than waiting on `PaperMC/Folia` to mirror each `paperRef` bump.
+- **Directly-Patched Folia Region-Threading Base:** The bundled Folia region-threading patches (`folia-server/paper-patches/features/0001-Region-Threading-Base.patch`, `folia-server/minecraft-patches/features/0001-Region-Threading-Base.patch`, and companion Folia patches) are owned and patched directly by GoldLeaf instead of being treated as immutable upstream blobs. Upstream `PaperMC/Folia` remains a secondary reference upstream whose region-threading fixes and major MC version ports are rebased or cherry-picked selectively.
+- **Elimination of Double-Patching:** Direct overrides of Folia behavior (Paper plugin compatibility hooks from `goldleaf-ADR-044`, region-aware built-in Spark enablement in `SparksFly`, and GoldLeaf build/branding/config initialization in `0002-GoldLeaf-build-changes-branding-and-config-init.patch`) are folded directly into the base patches rather than adding Folia rejections/branding in `0001`/`0002` and removing them in later patches, and redundant `0011-Use-Folia-logo.patch` is dropped in favor of Paper's `logo.png`.
+- **Preserved Invariants:** `Layer 1` vs. `Layer 2` SPI separation (`REQ-GL-ARCH-002`, `GL-PATCH-001`, zero `dev.leafcraft.goldleaf` imports in `0001-Region-Threading-Base.patch` or `Paper-Layer-1-*` patches), `patch_static_audit.py` (`REQ-GL-ARCH-003`), and all `goldleaf-ADR-044` compatibility and vanilla-parity contracts remain strictly enforced. Stale `IMMUTABLE-FOLIA-BASE-0002` and `IMMUTABLE-FOLIA-BASE-0004` locks (which referenced pre-`26.3` filenames) are removed from `docs/INVARIANT_CONTRACTS.json` and `scripts/pr_intake_gate.py`.

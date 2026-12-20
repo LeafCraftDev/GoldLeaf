@@ -1,4 +1,4 @@
-# goldleaf-ADR-003 — Small-Machine Tick-Thread Scaling Curve & Ephemeral Region Allocation Reuse
+# goldleaf-ADR-003: Small-Machine Tick-Thread Scaling Curve & Ephemeral Region Allocation Reuse
 
 **Status:** Accepted
 **Date:** 2026-11-21
@@ -15,7 +15,7 @@ Before designing mitigations for regionizer or scheduler overhead, we ran contro
 
 | Scenario (4-core envelope) | Paper `26.2` (tick CPU / RSS) | Folia `26.2` default (`1` thr) | Folia `26.2` (`threads=2`) |
 |---|---|---|---|
-| **`idle`** (spawn only) | `1.60%` (`2.79%` proc) / `879 MiB` | `0.30%` (`0.70%` proc) / `854 MiB` | — |
+| **`idle`** (spawn only) | `1.60%` (`2.79%` proc) / `879 MiB` | `0.30%` (`0.70%` proc) / `854 MiB` | - |
 | **`single_region`** (64 chunks, 80 villagers) | `9.97%` / `909 MiB` | `8.88%` / `898 MiB` | `8.88%` / `896 MiB` |
 | **`spread_4reg`** (4 regions, 256 chunks, 4×20) | `9.58%` / `932 MiB` | `9.18%` / `924 MiB` | `9.08%` / `922 MiB` |
 | **`spread_8reg`** (8 regions, 512 chunks, 8×15) | `14.26%` / `985 MiB` | `14.07%` / `979 MiB` | `14.56%` / `1004 MiB` |
@@ -28,18 +28,18 @@ On the 2-core envelope, steady-state tick-thread CPU was identical on 4 regions 
 | Scenario (envelope) | Paper `26.2` (steps / CPU/step / GC/step / RSS) | Folia `26.2` default (`1` thr) | Folia `26.2` (`threads=2`) |
 |---|---|---|---|
 | **`region_thrash`** (4-core, 4-chunk `0 ↔ 1` churn across 24 isolated sections) | `52` / `598.3 ms` / `17.54 ms` / `1655 MiB` | `34` (**-35%**) / `1024.7 ms` (**+71%**) / `42.52 ms` (**2.42×**) / `1773 MiB` | `36` (**-31%**) / `908.1 ms` (**+52%**) / `26.88 ms` (**+53%**) / `1763 MiB` |
-| **`region_thrash`** (2-core) | `49` / `555.1 ms` / `20.59 ms` / `1210 MiB` | `36` (**-27%**) / `737.8 ms` (**+33%**) / `43.95 ms` (**2.13×**) / `1544 MiB` | — |
+| **`region_thrash`** (2-core) | `49` / `555.1 ms` / `20.59 ms` / `1210 MiB` | `36` (**-27%**) / `737.8 ms` (**+33%**) / `43.95 ms` (**2.13×**) / `1544 MiB` | - |
 | **`bridge_oscillation`** (4-core, 2-section merge/split between 2×40-entity regions) | `22` / `490.0 ms` / `4.20 ms` / `1462 MiB` | `22` / `474.1 ms` / `4.31 ms` / `1476 MiB` | `22` / `469.2 ms` / `3.90 ms` / `1470 MiB` |
-| **`bridge_oscillation`** (2-core) | `22` / `656.4 ms` / `4.70 ms` / `1214 MiB` | `22` / `620.0 ms` / `4.55 ms` / `1228 MiB` | — |
+| **`bridge_oscillation`** (2-core) | `22` / `656.4 ms` / `4.70 ms` / `1214 MiB` | `22` / `620.0 ms` / `4.55 ms` / `1228 MiB` | - |
 
 ### 2. What the Benchmark Disproved vs. What It Confirmed
 
 - **Disproved (not worth fixing):**
-  1. **Steady-state region overhead:** Stock Folia does **not** carry a meaningful steady-state CPU, memory, thread-count, or context-switch penalty compared to Paper on 2–4 core machines—even when fragmented into 8 separate regions. Adaptive `ThreadedRegionizer` coalescing/subdivision, a single-active-region scheduler fast-path, and small-heap `RegionizedWorldData` collection pre-sizing are therefore **out of scope**.
+  1. **Steady-state region overhead:** Stock Folia does **not** carry a meaningful steady-state CPU, memory, thread-count, or context-switch penalty compared to Paper on 2–4 core machines, even when fragmented into 8 separate regions. Adaptive `ThreadedRegionizer` coalescing/subdivision, a single-active-region scheduler fast-path, and small-heap `RegionizedWorldData` collection pre-sizing are therefore **out of scope**.
   2. **Moderate periodic bridge merge/split (`bridge_oscillation`):** Pulsing a 2-section bridge between two active 40-entity regions (~11 merge/split cycles in 15 s) matched Paper on both 2-core and 4-core envelopes.
 - **Confirmed real:**
-  1. **`TickRegions#getTickThreads` default cliff (`<= 8` cores):** When `GlobalConfiguration.ThreadedRegions.threads <= 0`, Folia (`0004-Region-Threading-Base.patch`) computes `tickThreads = OSNuma.getNativeInstance().getTotalCores() / 2` and clamps `tickThreads = 1` whenever `tickThreads <= 4` (every `<= 8` core host). In the 4-core benchmark, `folia_4c_default` initialized only `1` tick thread despite 8 active regions and a 300-villager spike, forfeiting blast-radius isolation—whereas `threads=2` doubled tick capacity (`200%`) and kept uninvolved regions at `~1.25 ms` MSPT for `< 1.2%` extra tick CPU and `+1 MiB` RSS.
-  2. **Ephemeral `0 ↔ 1` region allocation/teardown churn (`region_thrash`):** Rapid scattered single-chunk loads/unloads (triggered by elytra exploration, portals, `/tp`, preloaders, `LeafShard` handoffs, or scatter-probing plugins) repeatedly cross empty sections (`0 → 1`) and immediately hit `region.hasNoAliveSections()` (`1 → 0`), bypassing `ThreadedRegionizer`'s lock-free fast path and dead-section hysteresis. On every `0 → 1` creation, `TickRegions#onRegionCreate()` eagerly constructs `RegionizedWorldData` (including `LevelTicks` ×2, `CollectingNeighborUpdater`, `NearbyPlayers`, `PositionCountingAreaMap`, `WireHandler`, `RedstoneWireTurbo`, a 4,096-entry `PathTypeCache`, and `explosionDensityCache`), and `TickRegions#onRegionDestroy()` (`// nothing for now`) immediately discards them to GC—driving `+33%` to `+71%` CPU/step and `2.1×–2.4×` GC pause time.
+  1. **`TickRegions#getTickThreads` default cliff (`<= 8` cores):** When `GlobalConfiguration.ThreadedRegions.threads <= 0`, Folia (`0004-Region-Threading-Base.patch`) computes `tickThreads = OSNuma.getNativeInstance().getTotalCores() / 2` and clamps `tickThreads = 1` whenever `tickThreads <= 4` (every `<= 8` core host). In the 4-core benchmark, `folia_4c_default` initialized only `1` tick thread despite 8 active regions and a 300-villager spike, forfeiting blast-radius isolation; `threads=2` doubled tick capacity (`200%`) and kept uninvolved regions at `~1.25 ms` MSPT for `< 1.2%` extra tick CPU and `+1 MiB` RSS.
+  2. **Ephemeral `0 ↔ 1` region allocation/teardown churn (`region_thrash`):** Rapid scattered single-chunk loads/unloads (triggered by elytra exploration, portals, `/tp`, preloaders, `LeafShard` handoffs, or scatter-probing plugins) repeatedly cross empty sections (`0 → 1`) and immediately hit `region.hasNoAliveSections()` (`1 → 0`), bypassing `ThreadedRegionizer`'s lock-free fast path and dead-section hysteresis. On every `0 → 1` creation, `TickRegions#onRegionCreate()` eagerly constructs `RegionizedWorldData` (including `LevelTicks` ×2, `CollectingNeighborUpdater`, `NearbyPlayers`, `PositionCountingAreaMap`, `WireHandler`, `RedstoneWireTurbo`, a 4,096-entry `PathTypeCache`, and `explosionDensityCache`), and `TickRegions#onRegionDestroy()` (`// nothing for now`) immediately discards them to GC, driving `+33%` to `+71%` CPU/step and `2.1×–2.4×` GC pause time.
 
 Small-machine and dynamic Folia pain points thus decompose cleanly into four concrete, orthogonal issues:
 1. The `<= 8` core default tick-thread cliff (this ADR §1).
@@ -49,11 +49,11 @@ Small-machine and dynamic Folia pain points thus decompose cleanly into four con
 
 ## Decision
 
-GoldLeaf fixes only the empirically confirmed threading and lifecycle bottlenecks—Folia's `<= 8` core default tick-thread cliff and eager `0 ↔ 1` region-state allocation churn—without adding speculative `ThreadedRegionizer` coalescing or scheduler fast-path complexity.
+GoldLeaf fixes only the empirically confirmed threading and lifecycle bottlenecks (Folia's `<= 8` core default tick-thread cliff and eager `0 ↔ 1` region-state allocation churn) without adding speculative `ThreadedRegionizer` coalescing or scheduler fast-path complexity.
 
 ### 1. Smooth Hardware-Envelope Tick-Thread Default Curve (`TickRegions#getTickThreads`)
 
-When `threaded-regions.threads <= 0` (auto mode), replace the `tickThreads <= 4 -> 1` step cliff with a headroom-preserving default curve that reserves CPU budget for Netty, Moonrise chunk I/O, and GC while unlocking parallel blast-radius isolation on 4–8 core hosts:
+When `threaded-regions.threads <= 0` (auto mode), replace the `tickThreads <= 4 -> 1` step cliff with a headroom-preserving default curve that reserves CPU budget for Netty, Moonrise chunk I/O, and GC while enabling parallel blast-radius isolation on 4–8 core hosts:
 
 | Available Cores (`ActiveProcessorCount` / `OSNuma`) | Default Tick Threads | Rationale |
 |---|---|---|
@@ -88,7 +88,7 @@ Folia already provides `TickRegionScheduler#setThreads(int)` and parks idle `Tic
 - **Layer 1 (Upstream-candidate Folia PRs):**
   1. Smooth default core-scaling curve in `TickRegions#getTickThreads` with unit tests covering `1..64` core counts and explicit override precedence.
   2. Lazy `RegionizedWorldData` subsystem initialization and bounded per-`ServerLevel` shell pooling (`TickRegions#onRegionCreate` / `onRegionDestroy` / `onRegionInactive`), verified against `scripts/bench_paper_vs_folia.py --suite thrash`.
-  - Both patches live cleanly in standard Folia packages with zero GoldLeaf branding or external engine dependencies.
+  - Both patches live in standard Folia packages with no GoldLeaf branding or external engine dependencies.
 - **Layer 2 (GoldLeaf):** Optional `goldleaf.yml` auto-profile and region-pool telemetry; zero modifications to `ThreadedRegionizer` merge/split constants or `TickRegionScheduler` single-region arbitration.
 
 ## Invariants & Prohibitions
@@ -123,7 +123,7 @@ require:
 
 - **Positive:**
   - Keeps GoldLeaf's Folia patch stack minimal, clean, and directly upstreamable to `PaperMC/Folia` (localized changes in `TickRegions` and `RegionizedWorldData`).
-  - Unlocks multi-region spike isolation out of the box on 4–8 core hosts where stock Folia silently collapsed to `1` tick thread.
+  - Enables multi-region spike isolation by default on 4–8 core hosts where stock Folia silently collapsed to `1` tick thread.
   - Targets the empirically confirmed `2.1×–2.4×` GC pause penalty under `0 ↔ 1` ephemeral region churn without destabilizing `ThreadedRegionizer`.
   - Eliminates maintenance and correctness risk from unneeded steady-state region coalescing or scheduler fast-path forks.
 - **Negative / Trade-offs:**

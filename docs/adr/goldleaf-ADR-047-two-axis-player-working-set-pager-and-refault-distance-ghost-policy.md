@@ -1,4 +1,4 @@
-# goldleaf-ADR-047 — Two-Axis Player Working-Set Pager (`PlayerWorkingSetPagerSpi`) and Refault-Distance Ghost Eviction
+# goldleaf-ADR-047: Two-Axis Player Working-Set Pager (`PlayerWorkingSetPagerSpi`) and Refault-Distance Ghost Eviction
 
 **Status:** Proposed
 **Date:** 2026-12-12
@@ -14,8 +14,8 @@ Inspecting why `0048`, `0049`, and `0050` were needed reveals two fundamental OS
 
 1. **Overloaded 1-Dimensional Stage Byte (`CHUNK_TICKET_STAGE_* = 0..7`):**
    - Upstream Moonrise encodes both *server chunk residency* and *client packet mirror state* into a single linear byte (`0..5`).
-   - To add Tier-2 ghost view rings (`goldleaf-ADR-038`, patch `0040`) and zero-hydration direct `.lca` visual streaming (`goldleaf-ADR-040`, patch `0044`), GoldLeaf had to append `CHUNK_TICKET_STAGE_GHOST = 6` and `CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING = 7` plus ad-hoc side fields on `PlayerChunkLoaderData`: `preservedClientChunks` (`0032`), `pendingCrossRegionSends` (`0032`), `goldleaf$ghostViewRingTracker` (`0040`), `goldleaf$recalledGhostDigests` (`0040`), `paper$directVisualStreamQueue` (`0044`), and `paper$directStreamSessionGen` (`0044`).
-   - Because server residency and client mirror state are orthogonal axes, cramming them into one linear enum creates a combinatorial tangle of edge-case races—stationary viewer invalidation (`0048`), direct-stream session races (`0049`), and halo-crossing `preservedClientChunks` forget leaks (`0032`, `S-002`).
+   - To add Tier-2 ghost view rings (`goldleaf-ADR-038`, patch `0040`) and unhydrated direct `.lca` visual streaming (`goldleaf-ADR-040`, patch `0044`), GoldLeaf had to append `CHUNK_TICKET_STAGE_GHOST = 6` and `CHUNK_TICKET_STAGE_DIRECT_LCA_PENDING = 7` plus ad-hoc side fields on `PlayerChunkLoaderData`: `preservedClientChunks` (`0032`), `pendingCrossRegionSends` (`0032`), `goldleaf$ghostViewRingTracker` (`0040`), `goldleaf$recalledGhostDigests` (`0040`), `paper$directVisualStreamQueue` (`0044`), and `paper$directStreamSessionGen` (`0044`).
+   - Because server residency and client mirror state are orthogonal axes, cramming them into one linear enum creates a combinatorial tangle of edge-case races: stationary viewer invalidation (`0048`), direct-stream session races (`0049`), and halo-crossing `preservedClientChunks` forget leaks (`0032`, `S-002`).
    - In virtual memory systems (Linux `mm/`, Mach External Pager), a page's **backing residency** (on disk, I/O in flight, shadow/ghost metadata, cold RAM, hot active) is strictly orthogonal to a process's **PTE / TLB mirror state** (unmapped, fault in flight, mapped clean at epoch `E`, dirty/needs shootdown).
 2. **Static Thresholds in `GhostViewRingTracker` (`goldleaf-ADR-038`):**
    - `GhostViewRingTracker` (`dev.leafcraft.goldleaf.storage.GhostViewRingTracker`) currently stores `chunkKey -> sectionEpochDigest` in `Long2LongOpenHashMap ghostDigests` and decides eviction using static radius/margin/heap thresholds (`DEFAULT_EVICT_MARGIN_BEYOND_SIM = 2`, `DEFAULT_RECALL_HYSTERESIS = 1`, `heapUsedRatio`).
@@ -33,7 +33,7 @@ GoldLeaf shall decouple player chunk working-set policy from Moonrise's `Regioni
 
 1. **`PAGER-01` (Orthogonal 2-Axis PTE State Representation):**
    - Each player-tracked chunk coordinate `(chunkX, chunkZ)` shall be represented by two explicit, orthogonal state fields packed into a single `byte` (or compact per-chunk descriptor) rather than a linear `0..7` stage:
-     - **`ServerResidencyState` (low nibble, 3 bits — per-player ticket/view residency):**
+     - **`ServerResidencyState` (low nibble, 3 bits; per-player ticket/view residency):**
        - `UNLOADED_DISK` (`0`): absent from this player's resident set (on `.lca` disk or ungenerated).
        - `DIRECT_IO_INFLIGHT` (`1`): async direct `.lca` visual stream read in flight (`DirectLcaVisualStreamer`, `goldleaf-ADR-040`).
        - `GHOST_DIGEST` (`2`): server payload released by this player; only `(sectionEpochDigest, evictSeq)` shadow entry retained (`goldleaf-ADR-038`).
@@ -52,7 +52,7 @@ GoldLeaf shall decouple player chunk working-set policy from Moonrise's `Regioni
      - **Clean Ghost-Recall Skip Invariant:** Transitioning `(GHOST_DIGEST, CLIENT_CLEAN(D)) -> (LOAD_OR_GEN_INFLIGHT, CLIENT_CLEAN(D)) -> (FULL_COLD | SIM_TICKING, CLIENT_CLEAN(D))` skips chunk packet resend **if and only if** `D != GhostViewRingTracker.INVALIDATED_OR_ABSENT` (`Long.MIN_VALUE`), `D != GhostViewRingTracker.INVALIDATED_SENTINEL` (`Long.MIN_VALUE + 1L`), and `currentSectionEpochDigest == D` (`0L` is a valid SplitMix64 digest and shall not be treated as absent/invalid); if invalidated (`CLIENT_DIRTY` or `currentDigest != D`), the state machine unconditionally schedules a fresh send (`SEND_INFLIGHT`) and clears the stale digest.
      - **Live-Chunk Precedence Before Direct `.lca` Stream (`S-001`):** Before transitioning `(UNLOADED_DISK, NOT_SENT)` into `DIRECT_IO_INFLIGHT` (reading `.lca` from disk), the pager shall check global `ChunkHolderManager`: if a live `LevelChunk` is already resident in server memory (e.g., held in `SIM_TICKING` by another player with unsaved edits), the pager shall capture a live wire lease (`goldleaf-ADR-045`) and register in the dimension's `GhostChunkInvalidationRegistry` rather than streaming stale bytes from `.lca` disk.
      - **Session-Generation Fence (`0049`):** Any async `DIRECT_IO_INFLIGHT`, `LOAD_OR_GEN_INFLIGHT`, or `SEND_INFLIGHT` completion whose `sessionGen != loader.sessionGen` (e.g., player teleported, switched dimensions, crossed shard halo, or disconnected) shall be discarded idempotently with deterministic `ByteBuf` / `ActiveSlab` release and ticket cleanup (`S-002`).
-3. **`PAGER-03` (Mach External Pager Boundary — `PlayerWorkingSetPagerSpi`):**
+3. **`PAGER-03` (Mach External Pager Boundary: `PlayerWorkingSetPagerSpi`):**
    - `RegionizedPlayerChunkLoader` (Layer 1) shall be reduced to **mechanism only**: computing the player's target spatial rings (`simRadius`, `visualRadius`, velocity/facing priority cone from `goldleaf-ADR-020`, `RegionChunkPacer` AIMD/water-filling budgets from `goldleaf-ADR-033`) and invoking `PlayerWorkingSetPagerSpi` (`ca.spottedleaf.moonrise.spi.PlayerWorkingSetPagerSpi`):
      - `faultVisual(player, chunkKey, priority, budget)`
      - `promoteSim(player, chunkKey)`
@@ -75,7 +75,7 @@ GoldLeaf shall decouple player chunk working-set policy from Moonrise's `Regioni
    - `GhostChunkInvalidationRegistry` shall be instantiated **strictly per `ServerLevel`** (never sharing a process-wide global `(chunkX, chunkZ)` table across Overworld, Nether, End, or custom dimensions) so chunk coordinates cannot collide across dimensions.
    - Block or light mutations on any chunk shall publish an invalidation signal to that dimension's registry (`levelRegistry.onChunkMutated(chunkKey)` / `invalidate(chunkKey, newDigest)`) that transitions any watching player in that `ServerLevel` whose state is `(GHOST_DIGEST | FULL_COLD, CLIENT_CLEAN)` to `CLIENT_DIRTY` (never requiring a full-player scan on every block edit; indexed via a bounded chunk-key -> watching-player or epoch-stamp table).
    - Stationary viewers observing a chunk mutated by another player or redstone machine shall always receive updated visuals without waiting for a chunk-border crossing (`0048`/`0049` invariant).
-6. **`PAGER-06` (Seamless Region-Transfer & Multi-Shard Halo Preservation):**
+6. **`PAGER-06` (Lossless Region-Transfer & Multi-Shard Halo Preservation):**
    - Region transfers (`0032`) and cross-shard halo handoffs (`goldleaf-ADR-036`) shall pass the player's `(ServerResidencyState, ClientMirrorState)` table cleanly through `onRegionTransfer`, preserving `CLIENT_CLEAN` chunks in the overlap zone with zero redundant resends and zero phantom `ForgetLevelChunkPacket` glitches.
 7. **`PAGER-07` (Backpressure & Non-Blocking I/O Guarantees (`S-005`)):**
    - All `faultVisual` disk reads and `genQueue` admissions shall enforce `AdaptiveChunkGenBackpressure` (`0050`) and `RegionChunkPacer` AIMD limits (`goldleaf-ADR-033`) asynchronously off tick threads (`S-005`); no state transition inside `PlayerWorkingSetPagerSpi` may perform synchronous chunk or disk I/O.
@@ -129,10 +129,10 @@ All modifications remain strictly inside `:GoldLeaf:folia-server`:
 
 ### 4. Staged Delivery & Mandatory Verification Gates
 
-1. **Milestone 1 — Pure 2-Axis State Machine & Refault-Distance Policy (`PAGER-01`, `PAGER-02`, `PAGER-04`):**
+1. **Milestone 1: Pure 2-Axis State Machine & Refault-Distance Policy (`PAGER-01`, `PAGER-02`, `PAGER-04`):**
    - Implement `PlayerWorkingSetStateMachine` (pure Java, zero NMS dependency) and extend `GhostViewRingTracker` with `evictSeq` refault-distance tracking + adaptive `effectiveEvictMargin`.
    - **Gate 1A:** Exhaustive state-transition property test (`PlayerWorkingSetStateMachineTest`) asserting every `(ServerResidencyState x ClientMirrorState x Event)` cell preserves the Client-Forget Invariant, Clean Ghost-Recall Skip Invariant, and Session-Generation Fence (`0` leaked client chunks, `0` duplicate forgets, `0` stale sends), plus `GhostRefaultDistancePolicyTest` simulating (a) straight-line elytra scan (proving `effectiveEvictMargin` contracts to `1`) and (b) base-orbiting loop (proving `effectiveEvictMargin` backs off and cuts disk recalls by `> 80%`).
-2. **Milestone 2 — `PlayerWorkingSetPagerSpi` & Layer 1 Patch Consolidation (`PAGER-03`, `PAGER-05`, `PAGER-06`, `PAGER-07`):**
+2. **Milestone 2: `PlayerWorkingSetPagerSpi` & Layer 1 Patch Consolidation (`PAGER-03`, `PAGER-05`, `PAGER-06`, `PAGER-07`):**
    - Wire `RegionizedPlayerChunkLoader` to `PlayerWorkingSetPagerSpi` and collapse patches `0040`, `0044`, `0048`, `0049`, `0050` into the unified Layer 2 pager.
    - **Gate 2A:** Integration & `LeafFuzz` regression suite (`WorkingSetPagerIntegrationTest`) covering stationary-viewer block edits (`0048`), mid-stream teleport/disconnect (`0049`, `S-002`), halo-crossing `preservedClientChunks` (`0032`), high-speed elytra flight under tight heap (`0050`), and `directBufferLeakCount == 0`.
 

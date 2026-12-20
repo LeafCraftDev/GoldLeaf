@@ -448,21 +448,21 @@ final class SchedulerNetworkStorageCoverageTest {
         c2.recordPistonMove();
         for (int i = 0; i < 6; i++) {
             final long ck = CoordinateUtils.getChunkKey(i, 0);
-            evalA.shouldPinChunk(ck, 10L, 4, 4, 4, 0, 15.0D);
-            evalA.shouldPinChunk(ck, 11L, 4, 4, 4, 0, 15.0D);
+            evalA.shouldPinChunk(ck, 10L, 4, 4, 4, 15.0D);
+            evalA.shouldPinChunk(ck, 11L, 4, 4, 4, 15.0D);
             evalA.computeMechanicalOpsDelta(ck, 10L, c1);
             evalA.computeMechanicalOpsDelta(ck, 11L, c2);
         }
         for (int i = 3; i < 9; i++) {
             final long ck = CoordinateUtils.getChunkKey(i, 0);
-            evalB.shouldPinChunk(ck, 12L, 4, 4, 4, 0, 15.0D);
-            evalB.shouldPinChunk(ck, 13L, 4, 4, 4, 0, 15.0D);
+            evalB.shouldPinChunk(ck, 12L, 4, 4, 4, 15.0D);
+            evalB.shouldPinChunk(ck, 13L, 4, 4, 4, 15.0D);
             evalB.computeMechanicalOpsDelta(ck, 12L, c1);
             evalB.computeMechanicalOpsDelta(ck, 13L, c2);
         }
         // Candidate-only entry in evalB & evalA + baseline pruning
-        evalB.shouldPinChunk(CoordinateUtils.getChunkKey(50, 50), 13L, 4, 4, 4, 0, 15.0D);
-        evalA.shouldPinChunk(CoordinateUtils.getChunkKey(50, 50), 11L, 4, 4, 4, 0, 15.0D);
+        evalB.shouldPinChunk(CoordinateUtils.getChunkKey(50, 50), 13L, 4, 4, 4, 15.0D);
+        evalA.shouldPinChunk(CoordinateUtils.getChunkKey(50, 50), 11L, 4, 4, 4, 15.0D);
         evalA.computeMechanicalOpsDelta(CoordinateUtils.getChunkKey(50, 50), 11L, null);
         evalA.mergeFrom(evalB);
         final ChunkFarmPinEvaluator copy = evalA.copyForSplit();

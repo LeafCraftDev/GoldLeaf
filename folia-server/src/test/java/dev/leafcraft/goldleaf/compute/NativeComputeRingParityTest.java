@@ -45,8 +45,8 @@ public final class NativeComputeRingParityTest {
     @Test
     void singleDoorbellMultiOpcodeWaveMatchesDirectReferenceBitExactly() throws IOException {
         assumeTrue(GoldLeafNativeBridge.isAvailable(), "libgoldleaf_native must be available for Gate 2A parity");
-        assertEquals(3, GoldLeafNativeBridge.EXPECTED_ABI_VERSION);
-        assertEquals(3, GoldLeafNativeBridge.abiVersion());
+        assertEquals(4, GoldLeafNativeBridge.EXPECTED_ABI_VERSION);
+        assertEquals(GoldLeafNativeBridge.EXPECTED_ABI_VERSION, GoldLeafNativeBridge.abiVersion());
 
         try (Arena arena = Arena.ofConfined();
              NativeComputeRing ring = new NativeComputeRing(32, 32);

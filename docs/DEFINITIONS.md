@@ -574,7 +574,7 @@ Several short numbered or lettered labels are reused across unrelated GoldLeaf s
 - **Kind:** `concept` | **Domain:** `architecture`
 - **Aliases:** `Paperclip`
 - **Governed by:** `goldleaf-ADR-001`, `REQ-GL-ARCH-001`
-- **Definition:** PaperMC's Gradle binary-diff patching toolchain used by GoldLeaf to maintain clean `.patch` sets over upstream Paper/Folia without redistributing Mojang server JARs (`./patch.sh` applies patches into gitignored trees; `./rb.sh` rebuilds patches). **Paperclip** is the runnable self-patching server bundler JAR (`createPaperclipJar`).
+- **Definition:** PaperMC's Gradle binary-diff patching toolchain used by GoldLeaf to maintain `.patch` sets directly over upstream `PaperMC/Paper` (`paperRef`, including GoldLeaf's directly-maintained Folia region-threading base) without redistributing Mojang server JARs (`./patch.sh` applies patches into gitignored trees; `./rb.sh` rebuilds patches). **Paperclip** is the runnable self-patching server bundler JAR (`createPaperclipJar`).
 
 #### RegionLocal
 
@@ -937,7 +937,7 @@ Every identifier in this section is mechanically verified against live code by `
   - `INTAKE-001`: Structured PR manifest, [`Gate 8`](#gate-8) verification receipts, and [`Rule D-012`](#rule-d-012) empirical runtime evidence for bug/perf/root-cause claims.
   - `INTAKE-002`: Production/patch/native diffs require a test delta ([`Gate 1`](#gate-1)).
   - `INTAKE-003`: Zero test weakening (`@Disabled`/`@Ignore`/net test deletion/CI test skips, [`Gate 9`](#gate-9)).
-  - `INTAKE-004`: Zero AI attribution trailers, process shorthand (`Slice`/`Phase`/`CHECKLIST-*`), debug/blocking calls, unjustified `removeEldestEntry` LRU overrides ([`Rule D-011`](#rule-d-011)), or edits to immutable upstream Folia base patches (`0002`/`0004`).
+  - `INTAKE-004`: Zero AI attribution trailers, process shorthand (`Slice`/`Phase`/`CHECKLIST-*`), debug/blocking calls, or unjustified `removeEldestEntry` LRU overrides ([`Rule D-011`](#rule-d-011)).
   - `INTAKE-005`: Cross-layer, native ABI, or large (`>= 8` prod files) diffs must link an issue, `REQ-GL-*`, `goldleaf-ADR-*`, or [`Rule D-005`](#rule-d-005) reference.
   - `INTAKE-006`: Markdown, definitions, and code-registry diffs must pass `scripts/check_goldleaf_definitions.py` (`DEF-001`–`DEF-006`, zero link/symbol/registry drift).
 
@@ -947,7 +947,7 @@ Every identifier in this section is mechanically verified against live code by `
 - **Aliases:** `GOLDLEAF_NATIVE_ABI_VERSION`, `GL_OK`, `GL_ERR_NULL`, `GL_ERR_INVALID_ARG`, `GL_ERR_BOUNDS`, `GL_ERR_OUTPUT_TOO_SMALL`, `GL_ERR_UNAVAILABLE`, `GL_ERR_CORRUPT`
 - **Governed by:** `goldleaf-ADR-028`, `goldleaf-ADR-049`, `REQ-GL-COMP-004`
 - **Verified symbols:** `folia-server/native/goldleaf_native.h#GOLDLEAF_NATIVE_ABI_VERSION`, `folia-server/native/goldleaf_native.h#GL_OK`, `folia-server/native/goldleaf_native.h#GL_ERR_NULL`, `folia-server/native/goldleaf_native.h#GL_ERR_INVALID_ARG`, `folia-server/native/goldleaf_native.h#GL_ERR_BOUNDS`, `folia-server/native/goldleaf_native.h#GL_ERR_OUTPUT_TOO_SMALL`, `folia-server/native/goldleaf_native.h#GL_ERR_UNAVAILABLE`, `folia-server/native/goldleaf_native.h#GL_ERR_CORRUPT`
-- **Definition:** Frozen C11 FFM ABI contract in [`folia-server/native/goldleaf_native.h`](../folia-server/native/goldleaf_native.h) (`GOLDLEAF_NATIVE_ABI_VERSION = 3u`):
+- **Definition:** Frozen C11 FFM ABI contract in [`folia-server/native/goldleaf_native.h`](../folia-server/native/goldleaf_native.h) (`GOLDLEAF_NATIVE_ABI_VERSION = 4u`):
   - `GL_OK` (`0`): Success.
   - `GL_ERR_NULL` (`-1`): Null pointer argument.
   - `GL_ERR_INVALID_ARG` (`-2`): Invalid parameter, ABI mismatch, or unsupported mode/opcode.
@@ -959,12 +959,13 @@ Every identifier in this section is mechanically verified against live code by `
 #### DEVIATION Codes
 
 - **Kind:** `registry` | **Domain:** `compat`
-- **Aliases:** `DEVIATION_SPARSE_LCA_RESIDENCY`, `DEVIATION_LCA_DISK_FORMAT`, `DEVIATION_ZERO_ALLOC_CONNECTION`, `DEVIATION_REGIONIZER_INTERNALS`, `DEVIATION_ENTITY_AI_BITMASK`, `DEVIATION_NATIVE_WORLDGEN_PIPELINE`
+- **Aliases:** `DEVIATION_SPARSE_LCA_RESIDENCY`, `DEVIATION_LCA_DISK_FORMAT`, `DEVIATION_LCA_READ_ONLY_MCA`, `DEVIATION_ZERO_ALLOC_CONNECTION`, `DEVIATION_REGIONIZER_INTERNALS`, `DEVIATION_ENTITY_AI_BITMASK`, `DEVIATION_NATIVE_WORLDGEN_PIPELINE`
 - **Governed by:** `goldleaf-ADR-044`, `REQ-GL-COMPAT-007`
-- **Verified symbols:** `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_SPARSE_LCA_RESIDENCY`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_LCA_DISK_FORMAT`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_ZERO_ALLOC_CONNECTION`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_REGIONIZER_INTERNALS`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_ENTITY_AI_BITMASK`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_NATIVE_WORLDGEN_PIPELINE`
+- **Verified symbols:** `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_SPARSE_LCA_RESIDENCY`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_LCA_DISK_FORMAT`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_LCA_READ_ONLY_MCA`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_ZERO_ALLOC_CONNECTION`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_REGIONIZER_INTERNALS`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_ENTITY_AI_BITMASK`, `folia-server/src/test/java/dev/leafcraft/goldleaf/diagnostics/DeviationBoundaryPreflightTest.java#DEVIATION_NATIVE_WORLDGEN_PIPELINE`
 - **Definition:** Deterministic `CompatStaticAnalysisReport.DeviationCode` identifiers emitted by `--audit-plugins` and load-time preflight when a plugin bypasses public Bukkit/Paper contracts:
   - `DEVIATION_SPARSE_LCA_RESIDENCY` (`HAZARD` / hard reject): Direct `PalettedContainer`/`sections` array surgery (e.g., `FAWE`). Use standard `WorldEdit` + `PaperBulkBlockEditSpi`.
-  - `DEVIATION_LCA_DISK_FORMAT` (`HAZARD` / hard reject): Raw `.mca` disk scraping. Use Bukkit/Paper async chunk APIs, `TieredChunkReadRouter`, or `api/anvil-api`.
+  - `DEVIATION_LCA_DISK_FORMAT` (`HAZARD` / hard reject): Raw `.mca` disk writing or NMS `RegionFileStorage` access. Use Bukkit/Paper async chunk APIs, `PaperChunkDataReadSpi`, or `api/anvil-api`.
+  - `DEVIATION_LCA_READ_ONLY_MCA` (`WARN` / non-fatal): Read-only `region/*.mca` disk access on `.lca` worlds (e.g., Chunky, BlueMap, Pl3xMap). Use `PaperChunkDataReadSpi`, `bluemap-lca-addon`, or `storage.format: mca`.
   - `DEVIATION_ZERO_ALLOC_CONNECTION` (`HAZARD` / hard reject): `ByteBuddy`/reflective `Connection#pendingActions` surgery. Use Folia-native `PacketEvents`.
   - `DEVIATION_REGIONIZER_INTERNALS` (`HAZARD` / hard reject): Moonrise / `ThreadedRegionizer` internal reflection. Use public Bukkit async world/chunk APIs.
   - `DEVIATION_NATIVE_WORLDGEN_PIPELINE` (`HAZARD` / hard reject): NMS `NoiseChunk`/`ChunkStatus` worldgen reflection (e.g., `Iris`). Use Bukkit `ChunkGenerator`/`BiomeProvider` or datapacks.

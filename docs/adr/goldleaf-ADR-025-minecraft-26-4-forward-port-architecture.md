@@ -1,4 +1,4 @@
-# goldleaf-ADR-025 — Minecraft 26.4 Forward-Port Architecture (Per-Block Biomes, Worldgen GPU Pipeline, and Lifecycle Patches)
+# goldleaf-ADR-025: Minecraft 26.4 Forward-Port Architecture (Per-Block Biomes, Worldgen GPU Pipeline, and Lifecycle Patches)
 
 **Status:** Accepted (Storage SDK Implemented; Server Rebase Pending Upstream Paper/Folia `26.4`)
 **Date:** 2026-11-26
@@ -12,7 +12,7 @@ Minecraft `26.4` (`26.4-pre-1`, `DataVersion = 5131`, Data Pack `128.1`, Resourc
    - Root chunk NBT renames `"Status"` to lowercase `"status"` and replaces `"below_zero_retrogen"` / `BelowZeroRetrogen` with `"retrogen"` / `RetroGen`.
    - Biome generation splits into two stages: `NOISE_BIOMES` populates a transient `4×4×4` `NoiseBiomeChunk` (`"noise_biomes"`), and `BIOMES` upscales a `3×3` `NoiseBiomeChunk` neighborhood to `16×16×16` per-block biomes (`ChunkStatusTasks.upscaleBiomes`) before calling `dropNoiseBiomes()`.
 2. **Worldgen AST & Fused Terrain Builder (`UpscaleFunction`, `DomainWarpFunction`, `ChunkTerrainBuilder`, `SurfaceExtensions`, `AbstractOreFeature`):**
-   - `InterpolatedFunction` is replaced by `UpscaleFunction` with five separable FP32 filter modes (`NEAREST_NEIGHBOR`, `INTERPOLATE_LINEAR`, `INTERPOLATE_COSINE`, `INTERPOLATE_CUBIC`, `B_SPLINE_CUBIC`) evaluated strictly in `X -> Z -> Y` order via `PolymorphicUpscaler` / `Upscaler$Coefficients`.
+   - `InterpolatedFunction` is replaced by `UpscaleFunction` with five separable FP32 filter modes (`NEAREST_NEIGHBOR`, `INTERPOLATE_LINEAR`, `INTERPOLATE_COSINE`, `INTERPOLATE_CUBIC`, `B_SPLINE_CUBIC`) evaluated in `X -> Z -> Y` order via `PolymorphicUpscaler` / `Upscaler$Coefficients`.
    - `DomainWarpFunction(input, offsetX, offsetY, offsetZ)` adds dynamic integer-truncated (`f2i`) coordinate warping to the density function AST.
    - `NoiseBasedChunkGenerator.doFill`, `MaterialSystem.buildSurface`, and `applyCarvingMask` fuse into `ChunkTerrainBuilder.fillChunk` + `SurfaceExtensions`. `NoiseGeneratorSettings.defaultBlock()` is removed; solid voxels resolve their `BlockState` purely through `MaterialRule` (falling back to `AIR` when a rule yields `null`). `WorldGenerationContext` is replaced by `RandomState.verticalAnchors()` (`VerticalAnchor.Context`), and `RandomState.surfaceSystem()` becomes `RandomState.materialSystem()`.
    - `AbstractOreFeature` makes `canPlaceOre` / `isAdjacentToAir` `private` in favor of `checkAirExposure`, and discards air-exposed positions immediately rather than falling through to subsequent `BlockReplacement` rules. `OreFeature.doPlace` drops two trailing `int` parameters, `JigsawPlacement.addPieces` accepts `HolderGetter<StructureTemplatePool>` with `StructurePoolElement.getCornerConstraint()`, and `PoiTypes.*` uses `Holder<PoiType>`.
@@ -22,20 +22,20 @@ Minecraft `26.4` (`26.4-pre-1`, `DataVersion = 5131`, Data Pack `128.1`, Resourc
 
 ## Decision
 
-### 1. Storage & `:anvil-api` — Native `4,096`-Biome & Lowercase `status` Support Inside `LCA_FORMAT_VERSION_V3` (`0x0003`)
+### 1. Storage & `:anvil-api`: Native `4,096`-Biome & Lowercase `status` Support Inside `LCA_FORMAT_VERSION_V3` (`0x0003`)
 
 Because `LCA_FORMAT_VERSION_V3` (`0x0003`) had not been released externally, `:anvil-api` extends `V3` directly instead of introducing a `V4` superblock version (`anvil-api-ADR-003` Section 7.3):
 
 - **Dual-Resolution `BiomePaletteSection` (Zero Signature Break):**
   - Retains the 3-component record `(int sectionY, List<String> palette, long[] data)`.
   - Single-entry palettes (`palette.size() == 1`, `data == null`) remain resolution-invariant (`0`-byte default elision or 1-entry dict ID).
-  - For `palette.size() >= 2`, packed `long[]` lengths for `4×4×4` (`1..7` longs) and `16×16×16` (`64..820` longs) are strictly disjoint; `BiomePaletteSection.isPerBlockGrid(paletteSize, data)` dispatches automatically, and lengths strictly between the two requirements fail closed (`hasMalformedData() == true`, `biomeIdAt(...) == null`, `S-004`).
+  - For `palette.size() >= 2`, packed `long[]` lengths for `4×4×4` (`1..7` longs) and `16×16×16` (`64..820` longs) are disjoint; `BiomePaletteSection.isPerBlockGrid(paletteSize, data)` dispatches automatically, and lengths between the two ranges fail closed (`hasMalformedData() == true`, `biomeIdAt(...) == null`, `S-004`).
 - **Inline `BIOME_4096_MARKER = 65` Wire Framing:**
   - `65` (`0x41`) lies above legacy `bLen ∈ [0..64]` and below biome template references (`0x80..0xBF`), avoiding wire collisions and failing closed (`CBIT T7`) on legacy decoders.
   - Layout: `varInt(65)` + `varInt(actualBLen)` (`2..4096`) + `actualBLen × varInt(dictId)` + `modeByte`:
     - `0x00` (`BIOME_4096_MODE_RLE`): `CURVE_XZY` extended RLE (`varInt(runCount)`; compact 1-byte `(pIdx << 5) | lenCode` with `lenCode == 31 -> 32 + varInt(ext)` when `actualBLen <= 8`, else `varInt(pIdx) + varInt(len - 1)`).
-    - `0x01` (`BIOME_4096_MODE_RAW_PACKED`): raw big-endian Mojang-packed `long[requiredLongs(actualBLen, 4096)]`, chosen whenever `rleTotalBytes >= rawTotalBytes` to bound adversarial high-entropy biome patterns strictly at the vanilla packed ceiling.
-  - Vertical `BiomeTemplate` deduplication (`0x80 | tmplIdx`) caches `4,096`-cell layouts transparently.
+    - `0x01` (`BIOME_4096_MODE_RAW_PACKED`): raw big-endian Mojang-packed `long[requiredLongs(actualBLen, 4096)]`, chosen whenever `rleTotalBytes >= rawTotalBytes` to bound adversarial high-entropy biome patterns at the vanilla packed ceiling.
+  - Vertical `BiomeTemplate` deduplication (`0x80 | tmplIdx`) caches `4,096`-cell layouts.
   - `ScratchArena` allocates `biomeCells4096` lazily (`ensureBiome4096Cells()`) so `64`-biome worlds retain zero added heap cost.
 - **Lossless `"Status"` vs. `"status"` Preservation:**
   - `AnvilReader`, `RegionFileReader`, `LcaRegionReader`, `LcaRegionWriter`, and `LcaStreamingNbtEncoder` recognize both `"Status"` and lowercase `"status"`.
@@ -48,7 +48,7 @@ Because `LCA_FORMAT_VERSION_V3` (`0x0003`) had not been released externally, `:a
 ### 2. Worldgen & OpenCL GPU Pipeline (`0018`, `goldleaf-ADR-017`, `goldleaf-ADR-024`)
 
 - **5-Mode `UpscaleFunction` Lowering (`DensityFunctionIrLowerer` + `goldleaf_opencl.c`):**
-  - Replace `InterpolatedFunction` lowering with all five MC `26.4` `UpscaleFunction` `Mode` filters (`NEAREST_NEIGHBOR`, `INTERPOLATE_LINEAR`, `INTERPOLATE_COSINE`, `INTERPOLATE_CUBIC`, `B_SPLINE_CUBIC`), evaluated strictly in `X -> Z -> Y` separable 1D passes in OpenCL `__local float` memory (`12` FMAs/voxel for 4-tap cubic vs. `64` corner fetches) using precomputed FP32 coefficient LUTs matching `Upscaler$Coefficients` (zero `FP64`).
+  - Replace `InterpolatedFunction` lowering with all five MC `26.4` `UpscaleFunction` `Mode` filters (`NEAREST_NEIGHBOR`, `INTERPOLATE_LINEAR`, `INTERPOLATE_COSINE`, `INTERPOLATE_CUBIC`, `B_SPLINE_CUBIC`), evaluated in `X -> Z -> Y` separable 1D passes in OpenCL `__local float` memory (`12` FMAs/voxel for 4-tap cubic vs. `64` corner fetches) using precomputed FP32 coefficient LUTs matching `Upscaler$Coefficients` (zero `FP64`).
   - Expand coarse-grid dispatch bounds by each filter's `(before, after)` halo (`(0,0)`, `(0,1)`, or `(1,2)`).
   - Fail closed cleanly to CPU `DensitySampler` (`S-004`) when coarse cell sizes are non-divisors, exceed `__local` budget (`cellSize > 16`), or mix incompatible multi-rate coarse lattices.
 - **`DomainWarpFunction` Lowering:**
@@ -56,7 +56,7 @@ Because `LCA_FORMAT_VERSION_V3` (`0x0003`) had not been released externally, `:a
   - Dynamic offsets over point-evaluable subtrees (no nested `UpscaleFunction` or chunk-scoped `CacheFunction`) lower to inline coordinate transforms with Java `f2i` / OpenCL `(int)(float)` truncation toward zero.
   - All other shapes fail closed cleanly to CPU (`UnsupportedNodeException`).
 - **Fused `ChunkTerrainBuilder` + `SurfaceExtensions` Integration:**
-  - Hook `NoiseBasedChunkGenerator.buildTerrain` / `ChunkTerrainBuilder.fillChunk` directly and remove all `defaultBlock()` references from `GpuVanillaSurfaceCompiler` and `apply_vanilla_surface_u8` (resolving solid voxels strictly via `MaterialRule`, defaulting to `AIR` on `null`).
+  - Hook `NoiseBasedChunkGenerator.buildTerrain` / `ChunkTerrainBuilder.fillChunk` directly and remove all `defaultBlock()` references from `GpuVanillaSurfaceCompiler` and `apply_vanilla_surface_u8` (resolving solid voxels via `MaterialRule`, defaulting to `AIR` on `null`).
   - Migrate `WorldGenerationContext` -> `RandomState.verticalAnchors()` and `RandomState.surfaceSystem()` -> `RandomState.materialSystem()`.
   - Compute `SteepCondition` gradients from `NoiseColumn.topBlockY()` before `SurfaceExtensions.extendErodedBadlands`.
   - When datapacks exceed the `u8` `255`-block / `254`-biome surface cap, keep GPU density + aquifer execution and hand off compact density/top-Y buffers to CPU `ChunkTerrainBuilder.fillColumn`.
@@ -91,7 +91,7 @@ Because `LCA_FORMAT_VERSION_V3` (`0x0003`) had not been released externally, `:a
 
 ## References
 
-- `anvil-api-ADR-003` ([`External Monorepo Provenance`](../DEFINITIONS.md#external-monorepo-provenance) — `api/anvil-api` Hilbert-Roaring-Gray Chunk Archive `.lca` `V3` `BIOME_4096_MARKER = 65` specification)
-- [goldleaf-ADR-005](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md) — Native `.lca` Format Adoption
-- [goldleaf-ADR-017](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md) — Native Typed-AST-to-IR OpenCL Worldgen Pipeline
-- [goldleaf-ADR-024](goldleaf-ADR-024-datapack-worldgen-ast-coverage-and-parity-contract.md) — Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract
+- `anvil-api-ADR-003` ([`External Monorepo Provenance`](../DEFINITIONS.md#external-monorepo-provenance): `api/anvil-api` Hilbert-Roaring-Gray Chunk Archive `.lca` `V3` `BIOME_4096_MARKER = 65` specification)
+- [goldleaf-ADR-005](goldleaf-ADR-005-lca-format-adoption-across-disk-memory-and-network.md): Native `.lca` Format Adoption
+- [goldleaf-ADR-017](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md): Native Typed-AST-to-IR OpenCL Worldgen Pipeline
+- [goldleaf-ADR-024](goldleaf-ADR-024-datapack-worldgen-ast-coverage-and-parity-contract.md): Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract

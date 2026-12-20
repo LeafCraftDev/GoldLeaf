@@ -12,16 +12,16 @@ import io.papermc.paper.compute.ComputeService;
 import io.papermc.paper.sharding.ShardStateService;
 import io.papermc.paper.spi.PaperTelemetrySpi;
 import io.papermc.paper.telemetry.ChunkTelemetryService;
+import io.papermc.paper.telemetry.KinematicTelemetryService;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.TickRegionScheduler;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.chunk.LevelChunk;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Layer 2 bootstrap registrar for chunk tick telemetry, execution masks, region HUD actionbar
+ * Layer 2 bootstrap registrar for read-only region/chunk tick telemetry, region HUD actionbar
  * dispatch, {@link ComputeService}, synthetic player Folia bridging, and pacer/metrics singletons
  * ({@code goldleaf-ADR-011}, {@code goldleaf-ADR-015}).
  */
@@ -38,28 +38,25 @@ public final class TelemetryAndServicesBootstrapRegistrar {
             }
 
             @Override
-            public boolean isExecutionSuppressed(final @Nullable LevelChunk chunk, final int maskBit) {
-                return chunk != null && ChunkExecutionMask.isSuppressed(chunk, maskBit);
-            }
-
-            @Override
-            public void dispatchPhaseSample(
+            public void dispatchRegionPhaseSample(
                 final long regionId,
                 final String worldName,
-                final int chunkX,
-                final int chunkZ,
+                final int regionCenterChunkX,
+                final int regionCenterChunkZ,
                 final int phaseOrdinal,
                 final long durationNanos
             ) {
                 final ChunkTickPhase[] phases = ChunkTickPhase.values();
                 if (phaseOrdinal >= 0 && phaseOrdinal < phases.length) {
-                    ChunkTickTelemetry.dispatchPhaseSample(regionId, worldName, chunkX, chunkZ, phases[phaseOrdinal], durationNanos);
+                    ChunkTickTelemetry.dispatchRegionPhaseSample(
+                        regionId,
+                        worldName,
+                        regionCenterChunkX,
+                        regionCenterChunkZ,
+                        phases[phaseOrdinal],
+                        durationNanos
+                    );
                 }
-            }
-
-            @Override
-            public long currentMaskEpoch() {
-                return ChunkTickTelemetry.currentMaskEpoch();
             }
 
             @Override
@@ -130,6 +127,16 @@ public final class TelemetryAndServicesBootstrapRegistrar {
             }
         });
         ChunkTelemetryService.register(GoldLeafChunkTelemetryService.instance());
+        final GoldLeafConfig effectiveConfig = config != null ? config : GoldLeafConfig.get();
+        final GoldLeafConfig.Telemetry.Kinematics kinematicsCfg =
+            effectiveConfig != null && effectiveConfig.telemetry != null && effectiveConfig.telemetry.kinematics != null
+                ? effectiveConfig.telemetry.kinematics
+                : new GoldLeafConfig.Telemetry.Kinematics();
+        final KinematicTelemetryService previousKinematics = KinematicTelemetryService.get();
+        if (previousKinematics instanceof GoldLeafKinematicTelemetryService previousImpl) {
+            previousImpl.close();
+        }
+        KinematicTelemetryService.register(new GoldLeafKinematicTelemetryService(kinematicsCfg));
         ComputeService.register(GoldLeafComputeServiceImpl.global());
         ShardStateService.register(GoldLeafShardStateService.global());
 

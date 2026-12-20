@@ -27,6 +27,10 @@ import org.jspecify.annotations.Nullable;
  *   <li>v2: {@code [uint8 version=2] [UTF proxyId] [UTF localeGroup] [int64 timestampMillis]
  *       [int32 originEntityId] [byte[16] hmacTag]} (carries the client's active {@code entityId}
  *       across abrupt {@code SIGKILL} crash failover when no {@code 0x15} snapshot arrived).</li>
+ *   <li>v3: {@code [uint8 version=3] [UTF proxyId] [UTF localeGroup] [int64 timestampMillis]
+ *       [int32 originEntityId] [int32 clientProtocolVersion] [int32 clientFlags]
+ *       [byte[16] hmacTag]} (additionally carries authenticated client protocol version and
+ *       cross-play flags for {@code KinematicTelemetryService} {@code KTELEM-09}).</li>
  * </ul>
  * </p>
  */
@@ -35,7 +39,9 @@ public final class GoldLeafProxyTagCodec {
     public static final String CHANNEL = "goldleaf:proxy_tag";
     public static final int VERSION = 1;
     public static final int VERSION_2 = 2;
+    public static final int VERSION_3 = 3;
     public static final int NO_ORIGIN_ENTITY_ID = -1;
+    public static final int UNKNOWN_CLIENT_PROTOCOL = 0;
     public static final int MAX_PROXY_ID_LENGTH = 64;
     public static final int MAX_LOCALE_GROUP_LENGTH = 32;
     public static final int HMAC_TAG_LENGTH = 16;
@@ -44,15 +50,18 @@ public final class GoldLeafProxyTagCodec {
     }
 
     /**
-     * Decoded owner-proxy tag payload binding a logging-in player to their ingress proxy, PoP, and
-     * optional preserved client {@code entityId} ({@link #NO_ORIGIN_ENTITY_ID} on v1 initial joins).
+     * Decoded owner-proxy tag payload binding a logging-in player to their ingress proxy, PoP,
+     * optional preserved client {@code entityId} ({@link #NO_ORIGIN_ENTITY_ID} on v1 initial joins),
+     * and optional v3 client protocol version + cross-play flags.
      */
     public record ProxyTag(
         int version,
         String proxyId,
         String localeGroup,
         long timestampMillis,
-        int originEntityId
+        int originEntityId,
+        int clientProtocolVersion,
+        int clientFlags
     ) {
         public ProxyTag(
             final int version,
@@ -60,7 +69,19 @@ public final class GoldLeafProxyTagCodec {
             final String localeGroup,
             final long timestampMillis
         ) {
-            this(version, proxyId, localeGroup, timestampMillis, NO_ORIGIN_ENTITY_ID);
+            this(version, proxyId, localeGroup, timestampMillis, NO_ORIGIN_ENTITY_ID,
+                UNKNOWN_CLIENT_PROTOCOL, 0);
+        }
+
+        public ProxyTag(
+            final int version,
+            final String proxyId,
+            final String localeGroup,
+            final long timestampMillis,
+            final int originEntityId
+        ) {
+            this(version, proxyId, localeGroup, timestampMillis, originEntityId,
+                UNKNOWN_CLIENT_PROTOCOL, 0);
         }
     }
 
@@ -96,11 +117,40 @@ public final class GoldLeafProxyTagCodec {
         final int originEntityId,
         final @Nullable String clusterSecret
     ) throws IOException {
+        return encode(
+            proxyId,
+            localeGroup,
+            playerId,
+            timestampMillis,
+            originEntityId,
+            UNKNOWN_CLIENT_PROTOCOL,
+            0,
+            clusterSecret
+        );
+    }
+
+    /**
+     * Encodes a signed {@code goldleaf:proxy_tag} payload for {@code playerId}, emitting v3 when
+     * {@code clientProtocolVersion > 0 || clientFlags != 0}, v2 when {@code originEntityId > 0},
+     * and backward-compatible v1 otherwise.
+     */
+    public static byte[] encode(
+        final String proxyId,
+        final @Nullable String localeGroup,
+        final UUID playerId,
+        final long timestampMillis,
+        final int originEntityId,
+        final int clientProtocolVersion,
+        final int clientFlags,
+        final @Nullable String clusterSecret
+    ) throws IOException {
         Objects.requireNonNull(playerId, "playerId");
         final String normalizedProxyId = validateProxyId(proxyId);
         final String normalizedLocale = normalizeLocaleGroup(localeGroup);
-        final int version = originEntityId > 0 ? VERSION_2 : VERSION;
-        final int normalizedOriginId = version == VERSION_2 ? originEntityId : NO_ORIGIN_ENTITY_ID;
+        final boolean useV3 = clientProtocolVersion > 0 || clientFlags != 0;
+        final int version = useV3 ? VERSION_3 : (originEntityId > 0 ? VERSION_2 : VERSION);
+        final int normalizedOriginId = originEntityId > 0 ? originEntityId : NO_ORIGIN_ENTITY_ID;
+        final int normalizedProto = Math.max(0, clientProtocolVersion);
         final byte[] hmac = computeHmac(
             version,
             normalizedProxyId,
@@ -108,9 +158,11 @@ public final class GoldLeafProxyTagCodec {
             playerId,
             timestampMillis,
             normalizedOriginId,
+            normalizedProto,
+            clientFlags,
             clusterSecret
         );
-        final ByteArrayOutputStream out = new ByteArrayOutputStream(104);
+        final ByteArrayOutputStream out = new ByteArrayOutputStream(112);
         try (DataOutputStream dos = new DataOutputStream(out)) {
             dos.writeByte(version);
             dos.writeUTF(normalizedProxyId);
@@ -118,6 +170,10 @@ public final class GoldLeafProxyTagCodec {
             dos.writeLong(timestampMillis);
             if (version == VERSION_2) {
                 dos.writeInt(normalizedOriginId);
+            } else if (version == VERSION_3) {
+                dos.writeInt(normalizedOriginId);
+                dos.writeInt(normalizedProto);
+                dos.writeInt(clientFlags);
             }
             dos.write(hmac);
         }
@@ -125,7 +181,7 @@ public final class GoldLeafProxyTagCodec {
     }
 
     /**
-     * Decodes and verifies a v1 or v2 {@code goldleaf:proxy_tag} payload fail-closed ({@code S-004}).
+     * Decodes and verifies a v1, v2, or v3 {@code goldleaf:proxy_tag} payload fail-closed ({@code S-004}).
      */
     public static ProxyTag decodeAndVerify(
         final byte[] payload,
@@ -141,21 +197,36 @@ public final class GoldLeafProxyTagCodec {
         }
         try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(payload))) {
             final int version = dis.readUnsignedByte();
-            if (version != VERSION && version != VERSION_2) {
+            if (version != VERSION && version != VERSION_2 && version != VERSION_3) {
                 throw new IOException("Unsupported goldleaf:proxy_tag version: " + version);
             }
             final String proxyId = validateProxyId(dis.readUTF());
             final String localeGroup = normalizeLocaleGroup(dis.readUTF());
             final long timestampMillis = dis.readLong();
             final int originEntityId;
+            final int clientProtocolVersion;
+            final int clientFlags;
             if (version == VERSION_2) {
                 originEntityId = dis.readInt();
                 if (originEntityId <= 0) {
                     throw new IOException(
                         "goldleaf:proxy_tag v2 originEntityId must be > 0: " + originEntityId);
                 }
+                clientProtocolVersion = UNKNOWN_CLIENT_PROTOCOL;
+                clientFlags = 0;
+            } else if (version == VERSION_3) {
+                final int rawOriginId = dis.readInt();
+                originEntityId = rawOriginId > 0 ? rawOriginId : NO_ORIGIN_ENTITY_ID;
+                clientProtocolVersion = dis.readInt();
+                if (clientProtocolVersion < 0) {
+                    throw new IOException(
+                        "goldleaf:proxy_tag v3 clientProtocolVersion must be >= 0: " + clientProtocolVersion);
+                }
+                clientFlags = dis.readInt();
             } else {
                 originEntityId = NO_ORIGIN_ENTITY_ID;
+                clientProtocolVersion = UNKNOWN_CLIENT_PROTOCOL;
+                clientFlags = 0;
             }
             final byte[] incomingTag = new byte[HMAC_TAG_LENGTH];
             dis.readFully(incomingTag);
@@ -169,6 +240,8 @@ public final class GoldLeafProxyTagCodec {
                 playerId,
                 timestampMillis,
                 originEntityId,
+                clientProtocolVersion,
+                clientFlags,
                 clusterSecret
             );
             if (!MessageDigest.isEqual(expectedTag, incomingTag)) {
@@ -181,7 +254,15 @@ public final class GoldLeafProxyTagCodec {
                         + skew + "ms > " + clockSkewMaxMs + "ms"
                 );
             }
-            return new ProxyTag(version, proxyId, localeGroup, timestampMillis, originEntityId);
+            return new ProxyTag(
+                version,
+                proxyId,
+                localeGroup,
+                timestampMillis,
+                originEntityId,
+                clientProtocolVersion,
+                clientFlags
+            );
         }
     }
 
@@ -215,12 +296,14 @@ public final class GoldLeafProxyTagCodec {
         final UUID playerId,
         final long timestampMillis,
         final int originEntityId,
+        final int clientProtocolVersion,
+        final int clientFlags,
         final @Nullable String clusterSecret
     ) throws IOException {
         if (clusterSecret == null || clusterSecret.isEmpty()) {
             return new byte[HMAC_TAG_LENGTH];
         }
-        final ByteArrayOutputStream macInput = new ByteArrayOutputStream(104);
+        final ByteArrayOutputStream macInput = new ByteArrayOutputStream(112);
         try (DataOutputStream dos = new DataOutputStream(macInput)) {
             dos.writeByte(version);
             dos.writeUTF(proxyId);
@@ -230,6 +313,10 @@ public final class GoldLeafProxyTagCodec {
             dos.writeLong(timestampMillis);
             if (version == VERSION_2) {
                 dos.writeInt(originEntityId);
+            } else if (version == VERSION_3) {
+                dos.writeInt(originEntityId);
+                dos.writeInt(clientProtocolVersion);
+                dos.writeInt(clientFlags);
             }
         }
         try {

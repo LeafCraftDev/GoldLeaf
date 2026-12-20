@@ -6,6 +6,8 @@ import io.papermc.paper.spi.PaperBulkBlockEditSpi;
 import io.papermc.paper.spi.PaperBulkBlockEditSpi.BlockEditOp;
 import io.papermc.paper.spi.PaperBulkBlockEditSpi.BulkEditBatch;
 import io.papermc.paper.spi.PaperBulkBlockEditSpi.BulkEditResult;
+import io.papermc.paper.spi.PaperBulkBlockEditSpi.ClaimVerifier;
+import io.papermc.paper.spi.PaperBulkBlockEditSpi.CuboidFillRequest;
 import io.papermc.paper.threadedregions.spi.RegionShardFence;
 import java.util.List;
 import java.util.UUID;
@@ -80,5 +82,61 @@ final class PaperBulkBlockEditSpiTest {
         assertEquals(2, result.regionsTouched());
         assertEquals(2, result.sectionsEpochIncremented());
         assertEquals(2, result.relightSectionsQueued());
+    }
+
+    @Test
+    void cuboidFillPartitionsAcrossRegionsEnforcesClaimsAndRemoteFencesZeroAlloc() {
+        RegionShardFence.register(new RegionShardFence() {
+            @Override
+            public boolean isMergeFenced(
+                final net.minecraft.server.level.ServerLevel world,
+                final int sx,
+                final int sz,
+                final int nx,
+                final int nz
+            ) {
+                return false;
+            }
+
+            @Override
+            public boolean isRemoteLeasedSection(
+                final net.minecraft.server.level.ServerLevel world,
+                final int sx,
+                final int sz
+            ) {
+                return sx == 1 && sz == 0;
+            }
+        });
+
+        // Crosses region (0,0) [x=254..255] and fenced region (1,0) [x=256..257]; 4x2x2 = 16 blocks
+        // 8 blocks in region (1,0) fenced; in region (0,0) 8 blocks total with x==254 denied (4 denied, 4 applied)
+        final CuboidFillRequest request = new CuboidFillRequest(
+            "world",
+            UUID.randomUUID(),
+            257, 65, 1,
+            254, 64, 0,
+            "minecraft:stone",
+            true,
+            true
+        );
+        final BulkEditResult result = PaperBulkBlockEditSpi.submitCuboidFill(
+            request,
+            (actorId, worldName, x, y, z) -> x != 254
+        ).join();
+
+        assertEquals(4, result.appliedBlocks());
+        assertEquals(4, result.claimDeniedBlocks());
+        assertEquals(8, result.remoteFencedBlocks());
+        assertEquals(1, result.regionsTouched());
+        assertEquals(1, result.sectionsEpochIncremented());
+        assertEquals(1, result.relightSectionsQueued());
+
+        final BulkEditResult allowAll = PaperBulkBlockEditSpi.submitCuboidFill(
+            new CuboidFillRequest("world", null, 0, 10, 0, 31, 25, 31, "minecraft:sandstone", true, false),
+            ClaimVerifier.ALLOW_ALL
+        ).join();
+        assertEquals(32 * 16 * 32, allowAll.appliedBlocks());
+        assertEquals(0, allowAll.claimDeniedBlocks());
+        assertEquals(1, allowAll.regionsTouched());
     }
 }

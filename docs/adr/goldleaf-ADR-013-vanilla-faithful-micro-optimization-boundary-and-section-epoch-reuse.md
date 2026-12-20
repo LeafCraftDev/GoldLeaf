@@ -1,11 +1,11 @@
-# goldleaf-ADR-013 — Vanilla-Faithful Micro-Optimization Boundary, `sectionEpoch` Reuse, and Non-Goal Guardrails
+# goldleaf-ADR-013: Vanilla-Faithful Micro-Optimization Boundary, `sectionEpoch` Reuse, and Scope Guardrails
 
 **Status:** Accepted (v0.1 Scope Implemented)
 **Date:** 2026-11-21
 
 ## Context
 
-### 1. Why Admins Look to `Gale` / `Lithium` / `SparklyPaper` — and Where Forks Go Wrong
+### 1. Micro-Optimization Failure Modes Across `Gale` / `Lithium` / `SparklyPaper` Forks
 
 Administrators evaluating Paper and Folia forks routinely want "free" MSPT reductions that carry **zero gameplay side effects** (`Lithium` / `Gale` / `SparklyPaper` class optimizations). At the same time, the Paper fork ecosystem suffers from two recurring failure modes that erode technical-community trust and bloat rebase cost across Mojang's `26.x` drop cadence:
 
@@ -13,7 +13,7 @@ Administrators evaluating Paper and Folia forks routinely want "free" MSPT reduc
    - Inspecting `GoldLeaf/folia-server/src/minecraft/java/net/minecraft/world/phys/shapes/VoxelShape.java` (lines 21–111) confirms that Paper/Moonrise `26.3.x` **already ships** `CollisionVoxelShape` (`singleAABBRepresentation`, `cachedShapeData`, `mergedORCache`, raw `double[]` coordinate arrays). Porting older `Lithium`/`Gale` collision patches blindly into `folia-server` creates merge conflicts with zero net win.
    - Similarly, `HopperBlockEntity.java` (lines 155–208) already includes Paper's `getFullState` (`HOPPER_EMPTY` / `HOPPER_HAS_ITEMS` / `HOPPER_IS_FULL`) fast path, whereas remaining hopper CPU overhead lies in repeated neighbor container/block-state lookups and unchanged-container scans when neither source nor destination inventory mutated.
 2. **Scope Creep into Gameplay-Altering Knobs & Unsafe Async Hacks:**
-   - Forks such as Purpur bundle hundreds of custom gameplay novelty toggles into `paper-server`, while other forks enable heuristic AI/activation throttling or unsafe async simulation over live shared world state—breaking iron/raid/trading farms, causing subtle redstone timing drift, and violating Folia region ownership (`F-001`..`F-003`).
+   - Forks such as Purpur bundle hundreds of custom gameplay novelty toggles into `paper-server`, while other forks enable heuristic AI/activation throttling or unsafe async simulation over live shared world state; these break iron/raid/trading farms, cause subtle redstone timing drift, and violate Folia region ownership (`F-001`..`F-003`).
 
 ### 2. Cross-Subsystem Reuse Opportunity (`LevelChunkSection#sectionEpoch`)
 
@@ -37,11 +37,11 @@ Every micro-optimization patch accepted into `folia-server` shall satisfy **all 
 1. **Unified `LevelChunkSection#paper$sectionEpoch` Primitives:**
    - Maintain a single monotonic `int sectionEpoch` incremented on `LevelChunkSection#setBlockState` (shared by `goldleaf-ADR-005` `.lca` persistence, `goldleaf-ADR-008` pathfinding caches, and `goldleaf-ADR-009` off-tick chunk/Anti-Xray snapshot validation).
 2. **Exact-Order Hopper & Container Notification Caching (`HopperBlockEntity`):**
-   - Extend Paper's existing `getFullState` check (`HopperBlockEntity.java:155-208`) with an exact-invalidation container mutation epoch (`containerChangeCount`) and cached neighbor `BlockState` / `Container` lookup invalidated immediately on `setChanged()`, block updates, or neighbor chunk unload—eliminating redundant slot scans on idle storage arrays without ever altering vanilla transfer order, comparator updates, or `hopperTransfer` timing.
+   - Extend Paper's existing `getFullState` check (`HopperBlockEntity.java:155-208`) with an exact-invalidation container mutation epoch (`containerChangeCount`) and cached neighbor `BlockState` / `Container` lookup invalidated immediately on `setChanged()`, block updates, or neighbor chunk unload. This avoids redundant slot scans on idle storage arrays without altering vanilla transfer order, comparator updates, or `hopperTransfer` timing.
 3. **Hot-Loop Allocation Elimination:**
-   - Eliminate avoidable per-tick temporary `List`/`ArrayList`/`BlockPos` allocations in verified hot loops (such as `ChunkMap.TrackedEntity` purge passes in `goldleaf-ADR-009` and fluid/entity collection loops) where reuse is strictly single-region-thread confined (`F-001`..`F-003`).
+   - Eliminate avoidable per-tick temporary `List`/`ArrayList`/`BlockPos` allocations in verified hot loops (such as `ChunkMap.TrackedEntity` purge passes in `goldleaf-ADR-009` and fluid/entity collection loops) where reuse is single-region-thread confined (`F-001`..`F-003`).
 
-### 3. Explicit Rejection Boundary (Permanent Non-Goals)
+### 3. Out of Scope
 
 To protect rebase velocity and technical-community trust, GoldLeaf explicitly **rejects**:
 

@@ -16,8 +16,8 @@ Thin context router and blanket rules for **GoldLeaf** (`LeafCraftDev/GoldLeaf`,
    - **No speculative fixes (`D-005.3`):** On test, sanitizer, or benchmark failure, inspect the test fixture and verbatim source first. Never edit unrequested production code/bounds or weaken/delete/`@Disabled` tests to force a pass.
    - **Artifact provenance (`D-005.4`):** Before diagnosing any log, profile, or benchmark result, confirm its timestamp is newer than the `.jar`/`.so` and latest source edits.
 2. **Fork Charter & Boundaries (`REQ-GL-ARCH-001..002`, `REQ-GL-PARITY-001..002`):**
-   - Target unobfuscated MC `26.3+` on JDK 25 only. Never modify upstream Folia `0002-Region-Threading-Base.patch` or `0004-Region-Threading-Base.patch`.
-   - Keep Layer 1 (`folia-api`, `io.papermc.paper.*`, `ca.spottedleaf.moonrise.*`, `Paper-Layer-1-*` patches) free of `dev.leafcraft.goldleaf.*` imports and `goldleaf.yml` coupling.
+   - Target unobfuscated MC `26.3+` on JDK 25 only. Build directly on `PaperMC/Paper` (`upstreams.paper` / `paperRef`) while maintaining the bundled Folia region-threading base patches (`0001-Region-Threading-Base.patch`) directly instead of double-patching overridden Folia rejections or branding.
+   - Keep Layer 1 (`folia-api`, `io.papermc.paper.*`, `ca.spottedleaf.moonrise.*`, `0001-Region-Threading-Base.patch`, `Paper-Layer-1-*` patches) free of `dev.leafcraft.goldleaf.*` imports and `goldleaf.yml` coupling.
    - Add zero gameplay-breaking defaults and never silently mutate existing `paper-global.yml`, `paper-world-defaults.yml`, or `spigot.yml`.
 3. **Safety & Folia Threading ([`S-001`](docs/DEFINITIONS.md#s-001)..[`S-007`](docs/DEFINITIONS.md#s-007), [`F-001`](docs/DEFINITIONS.md#f-001)..[`F-003`](docs/DEFINITIONS.md#f-003)):**
    - Zero blocking I/O on tick/region threads (sync chunk loads, `Files.*`, `Thread.sleep`, DB/network/GPU waits, [`S-005`](docs/DEFINITIONS.md#s-005)). Verify region ownership (`TickThread` / `isOwnedByCurrentRegion`, `F-001`) before mutating world/entity state; bound regional loops ([`F-002`](docs/DEFINITIONS.md#f-002)) and isolate non-region-safe hooks (`F-003`).

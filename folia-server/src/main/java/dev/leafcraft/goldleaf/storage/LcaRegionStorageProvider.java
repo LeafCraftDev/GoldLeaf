@@ -36,9 +36,11 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.StreamTagVisitor;
+import net.minecraft.nbt.Tag;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,6 +75,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     private final Object prioritizedDictSyncLock = new Object();
     private final AtomicInteger lastBoundPrioritizedDictVersion = new AtomicInteger(-1);
     private final Set<Long> subscribedRemoteRegions = ConcurrentHashMap.newKeySet();
+    private final Set<Long> pendingAuditFlushRegions = ConcurrentHashMap.newKeySet();
     private final Set<Path> pendingPageCacheEvictions = ConcurrentHashMap.newKeySet();
     private final LinuxPageCacheAdvisor pageCacheAdvisor = new LinuxPageCacheAdvisor(LcaRegionStorageProvider::pageCacheAdvisorConfig);
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -240,6 +243,20 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     }
 
     private void notifyDirtyRegionForColdSync(final int chunkX, final int chunkZ) {
+        final GoldLeafPitrService pitr = GoldLeafPitrService.global();
+        if (pitr.isActive()) {
+            stageChunkForPitrOffTick(pitr, chunkX, chunkZ);
+        }
+        final dev.leafcraft.goldleaf.audit.GoldLeafAuditService audit =
+            dev.leafcraft.goldleaf.audit.GoldLeafAuditService.global();
+        if (audit.isActive()) {
+            final int rx = chunkX >> 5;
+            final int rz = chunkZ >> 5;
+            audit.notifyChunkSavedOffTick(this.worldId, rx, rz);
+            if (this.pendingAuditFlushRegions.size() < 1024) {
+                this.pendingAuditFlushRegions.add((((long) rx) << 32) | (rz & 0xFFFF_FFFFL));
+            }
+        }
         final ShardedColdStorageCoordinator coordinator = ShardedColdStorageCoordinator.getActive();
         if (coordinator == null) {
             return;
@@ -252,6 +269,119 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             regionFilePath(chunkX, chunkZ),
             this
         );
+    }
+
+    private void stageChunkForPitrOffTick(
+        final GoldLeafPitrService pitr,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        if (this.closed.get()) {
+            return;
+        }
+        try {
+            if (this.isRegionVoxelStorage) {
+                final LcaRegionReader.DirectOffHeapChunkView view = this.storage.readDirectOffHeapChunkView(
+                    chunkX,
+                    chunkZ,
+                    LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+                );
+                if (view == null) {
+                    return;
+                }
+                final int sectionCount = view.sectionCount();
+                if (sectionCount <= 0) {
+                    return;
+                }
+                final int[][] sections = new int[sectionCount][4096];
+                for (int s = 0; s < sectionCount; s++) {
+                    final int uniform = view.resolveUniformRuntimeStateId(s);
+                    if (uniform >= 0) {
+                        if (uniform != 0) {
+                            java.util.Arrays.fill(sections[s], uniform);
+                        }
+                        continue;
+                    }
+                    final io.github.dailystruggle.anvil.LcaBlockSection.OffHeapSectionSlice slice =
+                        view.trySliceOffHeapSection(s);
+                    if (slice != null) {
+                        io.github.dailystruggle.anvil.LcaSectionBacking.fromOffHeapSectionSlice(
+                            slice, id -> id != 0, id -> false, id -> false
+                        ).materializeEphemeralStateIds(sections[s], null);
+                    }
+                }
+                pitr.stageChunkVoxelsOffTick(this.worldId, chunkX, chunkZ, sections);
+                // Layer 1 (block entities / containers) PITR staging when chunk has block entities (ADR-054)
+                final LcaRegionReader.DirectOffHeapChunkView bound = view.bind();
+                final LcaDecodedChunkMeta meta = bound != null ? bound.directMeta() : null;
+                if (meta != null && (meta.hasColumnarBlockEntities() || meta.hasResidualNbt())) {
+                    final byte[] rawChunkNbt = readChunkNbtPayload(chunkX, chunkZ);
+                    if (rawChunkNbt != null && rawChunkNbt.length > 0) {
+                        final Map<String, byte[]> blockEntities = extractBlockEntitiesForPitr(rawChunkNbt);
+                        if (!blockEntities.isEmpty()) {
+                            final int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
+                            pitr.stageLayerNbtOffTick(
+                                io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK,
+                                this.worldId,
+                                chunkX >> 5,
+                                chunkZ >> 5,
+                                localIdx,
+                                blockEntities
+                            );
+                        }
+                    }
+                }
+            } else {
+                final byte[] raw = readChunkNbtPayload(chunkX, chunkZ);
+                if (raw != null && raw.length > 0) {
+                    final int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
+                    pitr.stageLayerNbtOffTick(
+                        io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.LAYER_ENTITY_POI,
+                        this.worldId,
+                        chunkX >> 5,
+                        chunkZ >> 5,
+                        localIdx,
+                        Map.of(storageCategory(), raw)
+                    );
+                }
+            }
+        } catch (final IOException ex) {
+            LOGGER.warn(
+                "[GoldLeaf-PITR S-004] Off-tick snapshot staging failed for {} ({}, {})",
+                this.worldId, chunkX, chunkZ, ex
+            );
+        }
+    }
+
+    /** Extracts serialized per-block-entity NBT compounds keyed by {@code "x,y,z"} from uncompressed chunk NBT. */
+    public static Map<String, byte[]> extractBlockEntitiesForPitr(final byte[] uncompressedChunkNbt) throws IOException {
+        final CompoundTag root = NbtIo.read(
+            new DataInputStream(new ByteArrayInputStream(uncompressedChunkNbt)),
+            NbtAccounter.unlimitedHeap()
+        );
+        if (root == null || !root.contains("block_entities")) {
+            return Map.of();
+        }
+        final ListTag list = root.getListOrEmpty("block_entities");
+        if (list.isEmpty()) {
+            return Map.of();
+        }
+        final Map<String, byte[]> out = new java.util.LinkedHashMap<>(list.size());
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+        for (final Tag entry : list) {
+            if (!(entry instanceof CompoundTag be)) {
+                continue;
+            }
+            final int bx = be.getIntOr("x", 0);
+            final int by = be.getIntOr("y", 0);
+            final int bz = be.getIntOr("z", 0);
+            baos.reset();
+            try (DataOutputStream dos = new DataOutputStream(baos)) {
+                NbtIo.write(be, dos);
+            }
+            out.put(bx + "," + by + "," + bz, baos.toByteArray());
+        }
+        return out;
     }
 
     private void hydrateFromColdStoreIfMissing(final int chunkX, final int chunkZ) throws IOException {
@@ -1188,6 +1318,18 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
     @Override
     public void flush() throws IOException {
         this.storage.flush();
+        if (!this.pendingAuditFlushRegions.isEmpty()) {
+            final dev.leafcraft.goldleaf.audit.GoldLeafAuditService audit =
+                dev.leafcraft.goldleaf.audit.GoldLeafAuditService.global();
+            final java.util.Iterator<Long> rit = this.pendingAuditFlushRegions.iterator();
+            while (rit.hasNext()) {
+                final long packed = rit.next();
+                rit.remove();
+                if (audit.isActive()) {
+                    audit.notifyRegionSavedOffTick(this.worldId, (int) (packed >> 32), (int) packed);
+                }
+            }
+        }
         if (!this.pendingPageCacheEvictions.isEmpty() && !TickThread.isTickThread() && this.pageCacheAdvisor.isActive()) {
             final java.util.Iterator<Path> it = this.pendingPageCacheEvictions.iterator();
             while (it.hasNext()) {
@@ -1333,6 +1475,24 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         } catch (final Throwable t) {
             vram.abortWrite(writeToken, this.worldId, chunkX, chunkZ, !ssdTouched);
             throw t;
+        }
+    }
+
+    /**
+     * Reads a single chunk as raw uncompressed Mojang binary NBT bytes directly from {@code .lca}
+     * storage without regionizer hydration ({@code goldleaf-ADR-005}, {@code S-005}). Must be
+     * called strictly off tick threads.
+     */
+    public byte @Nullable [] readChunkNbtPayload(final int chunkX, final int chunkZ) throws IOException {
+        if (this.closed.get() || !this.storage.doesChunkExist(chunkX, chunkZ)) {
+            return null;
+        }
+        try (DataInputStream in = this.storage.getChunkDataInputStream(chunkX, chunkZ)) {
+            if (in == null) {
+                return null;
+            }
+            final byte[] bytes = in.readAllBytes();
+            return bytes.length > 0 ? bytes : null;
         }
     }
 

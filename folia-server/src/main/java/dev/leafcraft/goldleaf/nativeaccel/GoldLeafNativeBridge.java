@@ -14,8 +14,12 @@ import java.lang.invoke.MethodHandle;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 
@@ -31,7 +35,7 @@ import org.slf4j.Logger;
  */
 public final class GoldLeafNativeBridge {
 
-    public static final int EXPECTED_ABI_VERSION = 3;
+    public static final int EXPECTED_ABI_VERSION = 4;
     public static final int GL_OK = 0;
     public static final int GL_ERR_NULL = -1;
     public static final int GL_ERR_INVALID_ARG = -2;
@@ -116,7 +120,12 @@ public final class GoldLeafNativeBridge {
 
     private static final ThreadLocal<MaskScratch> MASK_SCRATCH = ThreadLocal.withInitial(MaskScratch::new);
     private static final ThreadLocal<DeflateScratch> DEFLATE_SCRATCH = ThreadLocal.withInitial(DeflateScratch::new);
+    private static final ThreadLocal<LcauScratch> LCAU_SCRATCH = new ThreadLocal<>();
+    private static final Set<LcauScratch> ACTIVE_LCAU_SCRATCHES =
+        Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private static final AtomicLong LCAU_SCRATCH_LIVE_BYTES = new AtomicLong(0L);
     private static final int DEFLATE_SCRATCH_MAX_BYTES = 4 * 1024 * 1024;
+    private static final int LCAU_SCRATCH_PER_THREAD_MAX_BYTES = 4 * 1024 * 1024;
 
     private GoldLeafNativeBridge() {
     }
@@ -150,8 +159,90 @@ public final class GoldLeafNativeBridge {
         MethodHandle deflateDecompress,
         MethodHandle int8AccelProbe,
         MethodHandle lcaEncodeChunkSectionsDirect,
-        MethodHandle computeRingSubmit
+        MethodHandle computeRingSubmit,
+        MethodHandle lcauEncodeChunkSoa,
+        MethodHandle lcpPackOctant64,
+        MethodHandle lcpUnpackOctant64,
+        MethodHandle lcpPackFlatSection,
+        MethodHandle lcpUnpackFlatOctant,
+        MethodHandle lcpPackRawSection,
+        MethodHandle lcpSecDedEncodeBatch,
+        MethodHandle lcpSecDedDecodeBatch
     ) {
+    }
+
+    /**
+     * Thread-confined bounded off-heap scratch arena for non-critical {@code gl_lcau_encode_chunk_soa}
+     * FFM downcalls ({@code DSN-1}, {@code S-002}). Tracked in {@link #ACTIVE_LCAU_SCRATCHES} so both
+     * {@link #clearThreadLocalScratch()} and {@link #shutdownLcauScratch()} release all native memory
+     * deterministically with zero leaks.
+     */
+    private static final class LcauScratch {
+        private Arena arena;
+        private MemorySegment slab;
+        private long allocatedBytes;
+        private boolean closed;
+
+        synchronized MemorySegment ensureSlab(final int requiredBytes, final int perThreadCap, final long globalCap) {
+            if (this.closed) {
+                return null;
+            }
+            if (this.slab != null && this.slab.byteSize() >= requiredBytes) {
+                return this.slab;
+            }
+            if (requiredBytes > perThreadCap) {
+                return null;
+            }
+            int target = Math.max(64 * 1024, Integer.highestOneBit(Math.max(1, requiredBytes - 1)) << 1);
+            if (target > perThreadCap) {
+                target = perThreadCap;
+            }
+            final long delta = target - this.allocatedBytes;
+            if (delta > 0L) {
+                while (true) {
+                    final long cur = LCAU_SCRATCH_LIVE_BYTES.get();
+                    if (cur + delta > globalCap) {
+                        return null;
+                    }
+                    if (LCAU_SCRATCH_LIVE_BYTES.compareAndSet(cur, cur + delta)) {
+                        break;
+                    }
+                }
+            }
+            final Arena prevArena = this.arena;
+            final Arena nextArena = Arena.ofShared();
+            try {
+                this.slab = nextArena.allocate(target, 8L);
+                this.arena = nextArena;
+                this.allocatedBytes = target;
+            } catch (final Throwable t) {
+                nextArena.close();
+                if (delta > 0L) {
+                    LCAU_SCRATCH_LIVE_BYTES.addAndGet(-delta);
+                }
+                throw t;
+            }
+            if (prevArena != null) {
+                prevArena.close();
+            }
+            return this.slab;
+        }
+
+        synchronized void release() {
+            if (this.closed) {
+                return;
+            }
+            this.closed = true;
+            if (this.arena != null) {
+                this.arena.close();
+                this.arena = null;
+            }
+            this.slab = null;
+            if (this.allocatedBytes > 0L) {
+                LCAU_SCRATCH_LIVE_BYTES.addAndGet(-this.allocatedBytes);
+                this.allocatedBytes = 0L;
+            }
+        }
     }
 
     private static final class DeflateScratch {
@@ -237,6 +328,442 @@ public final class GoldLeafNativeBridge {
         }
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         return cfg == null || cfg.nativeAccel == null || cfg.nativeAccel.lcaCodec;
+    }
+
+    public static boolean isPitrCodecEnabled() {
+        if (!isAvailable()) {
+            return false;
+        }
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        return cfg == null || cfg.nativeAccel == null || cfg.nativeAccel.pitrCodec;
+    }
+
+    public static boolean isAuditCodecEnabled() {
+        if (!isAvailable()) {
+            return false;
+        }
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        return cfg == null || cfg.nativeAccel == null || cfg.nativeAccel.auditCodec;
+    }
+
+    /** Returns live off-heap bytes currently held by thread-confined {@code LCAU} scratch slabs ({@code S-002}). */
+    public static long lcauOffHeapScratchBytes() {
+        return LCAU_SCRATCH_LIVE_BYTES.get();
+    }
+
+    /** Deterministically releases all tracked {@code LCAU} off-heap scratch arenas across threads ({@code S-002}). */
+    public static void shutdownLcauScratch() {
+        final LcauScratch[] snapshot;
+        synchronized (ACTIVE_LCAU_SCRATCHES) {
+            snapshot = ACTIVE_LCAU_SCRATCHES.toArray(new LcauScratch[0]);
+            ACTIVE_LCAU_SCRATCHES.clear();
+        }
+        for (final LcauScratch sc : snapshot) {
+            sc.release();
+        }
+        LCAU_SCRATCH.remove();
+    }
+
+    /* =========================================================================
+     * ABI 4u: Zero-LZ LCAU-1.0 & LCP-ICD-1.0 FFM Entry Points
+     * ========================================================================= */
+
+    private static int align8(final int v) {
+        return (v + 7) & ~7;
+    }
+
+    /**
+     * Non-critical FFM downcall encoding a chunk's sorted primitive SoA audit events into a
+     * {@code CRC-32C}-framed zero-LZ {@code LCAU-1.0} block using a bounded thread-confined off-heap
+     * scratch slab ({@code DSN-1}, {@code S-002}, {@code goldleaf-ADR-028}).
+     */
+    public static int lcauEncodeChunkSoa(
+        final int chunkX, final int chunkZ, final int eventCount,
+        final long[] ticks, final int[] xs, final int[] ys, final int[] zs,
+        final int[] actors, final byte[] actions, final int[] oldStates, final int[] newStates,
+        final int[] amounts, final int[] metaIds, final long[] causeIds,
+        final byte[] elideOldFlags, final byte[] elideNewFlags,
+        final boolean stateLinked, final long startRootId, final long endRootId, final int minSectionY,
+        final byte[] outBuf, final int[] outMeta2
+    ) {
+        if (!isAuditCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (eventCount <= 0 || ticks == null || xs == null || ys == null || zs == null
+            || actors == null || actions == null || oldStates == null || newStates == null
+            || amounts == null || metaIds == null || causeIds == null
+            || elideOldFlags == null || elideNewFlags == null
+            || outBuf == null || outMeta2 == null || outMeta2.length < 2) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (ticks.length < eventCount || xs.length < eventCount || ys.length < eventCount
+            || zs.length < eventCount || actors.length < eventCount || actions.length < eventCount
+            || oldStates.length < eventCount || newStates.length < eventCount
+            || amounts.length < eventCount || metaIds.length < eventCount
+            || causeIds.length < eventCount || elideOldFlags.length < eventCount
+            || elideNewFlags.length < eventCount) {
+            return GL_ERR_BOUNDS;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+
+        final int n = eventCount;
+        final int ticksOff = 0;
+        final int causeOff = align8(ticksOff + n * 8);
+        final int xsOff = align8(causeOff + n * 8);
+        final int ysOff = align8(xsOff + n * 4);
+        final int zsOff = align8(ysOff + n * 4);
+        final int actorsOff = align8(zsOff + n * 4);
+        final int oldOff = align8(actorsOff + n * 4);
+        final int newOff = align8(oldOff + n * 4);
+        final int amtOff = align8(newOff + n * 4);
+        final int metaOff = align8(amtOff + n * 4);
+        final int actOff = align8(metaOff + n * 4);
+        final int eoOff = align8(actOff + n);
+        final int enOff = align8(eoOff + n);
+        final int meta2Off = align8(enOff + n);
+        final int scratchOff = align8(meta2Off + 8);
+        final int actorHtCap = Math.max(16, Integer.highestOneBit(Math.max(1, n * 2 - 1)) << 1);
+        final int stateHtCap = Math.max(16, Integer.highestOneBit(Math.max(1, n * 4 - 1)) << 1);
+        final int bodyCap = Math.max(1024, n * 48 + 512);
+        final int scratchCap = actorHtCap * 16 + stateHtCap * 8 + n * 64 + 1024 + bodyCap * 2;
+        final int outOff = align8(scratchOff + scratchCap);
+        final int outCap = outBuf.length;
+        final long totalNeededL = (long) outOff + (long) outCap;
+        if (totalNeededL > Integer.MAX_VALUE - 64) {
+            return GL_ERR_OUTPUT_TOO_SMALL;
+        }
+        final int totalNeeded = (int) totalNeededL;
+
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        final long globalCap = (cfg != null && cfg.nativeAccel != null)
+            ? ((long) Math.max(4, cfg.nativeAccel.offheapSlabMaxMb) * 1024L * 1024L)
+            : (64L * 1024L * 1024L);
+        final int perThreadCap = (int) Math.min(LCAU_SCRATCH_PER_THREAD_MAX_BYTES, Math.max(256 * 1024L, globalCap / 4L));
+
+        LcauScratch sc = LCAU_SCRATCH.get();
+        if (sc == null || sc.closed) {
+            sc = new LcauScratch();
+            LCAU_SCRATCH.set(sc);
+            ACTIVE_LCAU_SCRATCHES.add(sc);
+        }
+
+        synchronized (sc) {
+            final MemorySegment pooled = sc.ensureSlab(totalNeeded, perThreadCap, globalCap);
+            if (pooled != null) {
+                return invokeLcauEncodeOnSlab(
+                    h.lcauEncodeChunkSoa(), pooled,
+                    chunkX, chunkZ, n,
+                    ticks, xs, ys, zs, actors, actions, oldStates, newStates, amounts, metaIds, causeIds,
+                    elideOldFlags, elideNewFlags,
+                    stateLinked, startRootId, endRootId, minSectionY,
+                    ticksOff, causeOff, xsOff, ysOff, zsOff, actorsOff, oldOff, newOff, amtOff, metaOff,
+                    actOff, eoOff, enOff, meta2Off, scratchOff, scratchCap, outOff, outCap,
+                    outBuf, outMeta2
+                );
+            }
+        }
+
+        // Oversized chunk exceeding thread-local slab cap: execute via short-lived Arena.ofConfined (0 leaks).
+        try (final Arena tmp = Arena.ofConfined()) {
+            final MemorySegment seg = tmp.allocate(totalNeeded, 8L);
+            return invokeLcauEncodeOnSlab(
+                h.lcauEncodeChunkSoa(), seg,
+                chunkX, chunkZ, n,
+                ticks, xs, ys, zs, actors, actions, oldStates, newStates, amounts, metaIds, causeIds,
+                elideOldFlags, elideNewFlags,
+                stateLinked, startRootId, endRootId, minSectionY,
+                ticksOff, causeOff, xsOff, ysOff, zsOff, actorsOff, oldOff, newOff, amtOff, metaOff,
+                actOff, eoOff, enOff, meta2Off, scratchOff, scratchCap, outOff, outCap,
+                outBuf, outMeta2
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcau_encode_chunk_soa Arena.ofConfined fallback failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    private static int invokeLcauEncodeOnSlab(
+        final MethodHandle fn,
+        final MemorySegment slab,
+        final int chunkX, final int chunkZ, final int n,
+        final long[] ticks, final int[] xs, final int[] ys, final int[] zs,
+        final int[] actors, final byte[] actions, final int[] oldStates, final int[] newStates,
+        final int[] amounts, final int[] metaIds, final long[] causeIds,
+        final byte[] elideOldFlags, final byte[] elideNewFlags,
+        final boolean stateLinked, final long startRootId, final long endRootId, final int minSectionY,
+        final int ticksOff, final int causeOff, final int xsOff, final int ysOff, final int zsOff,
+        final int actorsOff, final int oldOff, final int newOff, final int amtOff, final int metaOff,
+        final int actOff, final int eoOff, final int enOff, final int meta2Off,
+        final int scratchOff, final int scratchCap, final int outOff, final int outCap,
+        final byte[] outBuf, final int[] outMeta2
+    ) {
+        MemorySegment.copy(ticks, 0, slab, ValueLayout.JAVA_LONG, ticksOff, n);
+        MemorySegment.copy(causeIds, 0, slab, ValueLayout.JAVA_LONG, causeOff, n);
+        MemorySegment.copy(xs, 0, slab, ValueLayout.JAVA_INT, xsOff, n);
+        MemorySegment.copy(ys, 0, slab, ValueLayout.JAVA_INT, ysOff, n);
+        MemorySegment.copy(zs, 0, slab, ValueLayout.JAVA_INT, zsOff, n);
+        MemorySegment.copy(actors, 0, slab, ValueLayout.JAVA_INT, actorsOff, n);
+        MemorySegment.copy(oldStates, 0, slab, ValueLayout.JAVA_INT, oldOff, n);
+        MemorySegment.copy(newStates, 0, slab, ValueLayout.JAVA_INT, newOff, n);
+        MemorySegment.copy(amounts, 0, slab, ValueLayout.JAVA_INT, amtOff, n);
+        MemorySegment.copy(metaIds, 0, slab, ValueLayout.JAVA_INT, metaOff, n);
+        MemorySegment.copy(actions, 0, slab, ValueLayout.JAVA_BYTE, actOff, n);
+        MemorySegment.copy(elideOldFlags, 0, slab, ValueLayout.JAVA_BYTE, eoOff, n);
+        MemorySegment.copy(elideNewFlags, 0, slab, ValueLayout.JAVA_BYTE, enOff, n);
+
+        try {
+            final int rc = (int) fn.invokeExact(
+                chunkX, chunkZ, n,
+                slab.asSlice(ticksOff, (long) n * 8L),
+                slab.asSlice(xsOff, (long) n * 4L),
+                slab.asSlice(ysOff, (long) n * 4L),
+                slab.asSlice(zsOff, (long) n * 4L),
+                slab.asSlice(actorsOff, (long) n * 4L),
+                slab.asSlice(actOff, n),
+                slab.asSlice(oldOff, (long) n * 4L),
+                slab.asSlice(newOff, (long) n * 4L),
+                slab.asSlice(amtOff, (long) n * 4L),
+                slab.asSlice(metaOff, (long) n * 4L),
+                slab.asSlice(causeOff, (long) n * 8L),
+                slab.asSlice(eoOff, n),
+                slab.asSlice(enOff, n),
+                stateLinked ? 1 : 0,
+                startRootId,
+                endRootId,
+                minSectionY,
+                slab.asSlice(scratchOff, scratchCap),
+                scratchCap,
+                slab.asSlice(outOff, outCap),
+                outCap,
+                slab.asSlice(meta2Off, 8L)
+            );
+            if (rc == GL_OK) {
+                final int written = slab.get(ValueLayout.JAVA_INT, meta2Off);
+                final int lifted = slab.get(ValueLayout.JAVA_INT, meta2Off + 4L);
+                if (written < 0 || written > outCap) {
+                    return GL_ERR_CORRUPT;
+                }
+                MemorySegment.copy(slab, ValueLayout.JAVA_BYTE, outOff, outBuf, 0, written);
+                outMeta2[0] = written;
+                outMeta2[1] = lifted;
+            }
+            return rc;
+        } catch (final Throwable t) {
+            warnOnce("gl_lcau_encode_chunk_soa FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Critical(true) leaf FFM downcall packing a non-uniform 64-voxel Morton octant (<= 50 us). */
+    public static int lcpPackOctant64(final int[] morton64, final byte[] outBuf, final int[] outLen1) {
+        if (!isPitrCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (morton64 == null || outBuf == null || outLen1 == null || morton64.length < 64 || outLen1.length < 1) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.lcpPackOctant64().invokeExact(
+                MemorySegment.ofArray(morton64),
+                64,
+                MemorySegment.ofArray(outBuf),
+                outBuf.length,
+                MemorySegment.ofArray(outLen1)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcp_pack_octant64 FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Critical(true) leaf FFM downcall unpacking a 64-voxel Morton octant payload (<= 50 us). */
+    public static int lcpUnpackOctant64(
+        final byte[] payload, final int offset, final int length, final int[] outMorton64
+    ) {
+        if (!isPitrCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (payload == null || outMorton64 == null || offset < 0 || length < 0
+            || offset > payload.length - length || outMorton64.length < 64) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.lcpUnpackOctant64().invokeExact(
+                MemorySegment.ofArray(payload).asSlice(offset, length),
+                length,
+                MemorySegment.ofArray(outMorton64),
+                64
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcp_unpack_octant64 FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Critical(true) leaf FFM downcall packing a 4,096-voxel SEC_MODE_FLAT_PALETTE section (<= 50 us). */
+    public static int lcpPackFlatSection(
+        final int[] morton4096, final long merkleHash, final byte[] outBuf, final int[] outLen1
+    ) {
+        if (!isPitrCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (morton4096 == null || outBuf == null || outLen1 == null || morton4096.length < 4096 || outLen1.length < 1) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.lcpPackFlatSection().invokeExact(
+                MemorySegment.ofArray(morton4096),
+                4096,
+                merkleHash,
+                MemorySegment.ofArray(outBuf),
+                outBuf.length,
+                MemorySegment.ofArray(outLen1)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcp_pack_flat_section FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Critical(true) leaf FFM downcall unpacking one 64-voxel FLAT_PALETTE octant slice (<= 50 us). */
+    public static int lcpUnpackFlatOctant(
+        final byte[] slice, final int offset, final int bits,
+        final int[] palette, final int palLen, final int[] outMorton64
+    ) {
+        if (!isPitrCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (slice == null || palette == null || outMorton64 == null
+            || offset < 0 || offset > slice.length || bits < 1 || bits > 8
+            || palLen < 1 || palLen > palette.length || outMorton64.length < 64) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final int sliceLen = slice.length - offset;
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.lcpUnpackFlatOctant().invokeExact(
+                MemorySegment.ofArray(slice).asSlice(offset, sliceLen),
+                sliceLen,
+                bits,
+                MemorySegment.ofArray(palette),
+                palLen,
+                MemorySegment.ofArray(outMorton64),
+                64
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcp_unpack_flat_octant FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Critical(true) leaf FFM downcall packing a 4,096-voxel SEC_MODE_RAW_PACKED section (<= 50 us). */
+    public static int lcpPackRawSection(
+        final int[] morton4096, final long merkleHash, final byte[] outBuf, final int[] outLen1
+    ) {
+        if (!isPitrCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (morton4096 == null || outBuf == null || outLen1 == null || morton4096.length < 4096 || outLen1.length < 1) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.lcpPackRawSection().invokeExact(
+                MemorySegment.ofArray(morton4096),
+                4096,
+                merkleHash,
+                MemorySegment.ofArray(outBuf),
+                outBuf.length,
+                MemorySegment.ofArray(outLen1)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcp_pack_raw_section FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Critical(true) leaf FFM downcall batch-encoding <= 512 SEC-DED (72, 64) words (<= 50 us). */
+    public static int lcpSecDedEncodeBatch(final long[] words, final int count, final byte[] outBytes) {
+        if (!isPitrCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (count < 0 || count > 512 || words == null || outBytes == null
+            || words.length < count || outBytes.length < count * 9) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (count == 0) {
+            return GL_OK;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.lcpSecDedEncodeBatch().invokeExact(
+                MemorySegment.ofArray(words),
+                count,
+                MemorySegment.ofArray(outBytes),
+                outBytes.length
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcp_secded_encode_batch FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Critical(true) leaf FFM downcall batch-decoding/healing <= 512 SEC-DED (72, 64) words (<= 50 us). */
+    public static int lcpSecDedDecodeBatch(
+        final byte[] inBytes, final int count, final long[] outWords, final int[] outCorrected1
+    ) {
+        if (!isPitrCodecEnabled()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (count < 0 || count > 512 || inBytes == null || outWords == null || outCorrected1 == null
+            || inBytes.length < count * 9 || outWords.length < count || outCorrected1.length < 1) {
+            return GL_ERR_INVALID_ARG;
+        }
+        if (count == 0) {
+            outCorrected1[0] = 0;
+            return GL_OK;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.lcpSecDedDecodeBatch().invokeExact(
+                MemorySegment.ofArray(inBytes),
+                inBytes.length,
+                count,
+                MemorySegment.ofArray(outWords),
+                outWords.length,
+                MemorySegment.ofArray(outCorrected1)
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_lcp_secded_decode_batch FFM invocation failed; falling back to Java", t);
+            return GL_ERR_UNAVAILABLE;
+        }
     }
 
     /**
@@ -1744,6 +2271,92 @@ public final class GoldLeafNativeBridge {
                 ),
                 false
             );
+            // ABI 4u: Non-critical FFM downcall for variable-length zero-LZ LCAU-1.0 SoA chunk encoding.
+            final MethodHandle lcauEncodeChunkSoaFn = bindRequired(
+                linker, lookup, "gl_lcau_encode_chunk_soa",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
+                ),
+                false
+            );
+            // ABI 4u: Critical(true) leaf FFM downcalls for bounded <= 50 us LCP-ICD-1.0 & SEC-DED kernels.
+            final MethodHandle lcpPackOctant64Fn = bindRequired(
+                linker, lookup, "gl_lcp_pack_octant64",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcpUnpackOctant64Fn = bindRequired(
+                linker, lookup, "gl_lcp_unpack_octant64",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcpPackFlatSectionFn = bindRequired(
+                linker, lookup, "gl_lcp_pack_flat_section",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcpUnpackFlatOctantFn = bindRequired(
+                linker, lookup, "gl_lcp_unpack_flat_octant",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcpPackRawSectionFn = bindRequired(
+                linker, lookup, "gl_lcp_pack_raw_section",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcpSecDedEncodeBatchFn = bindRequired(
+                linker, lookup, "gl_lcp_secded_encode_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                true, criticalHeap
+            );
+            final MethodHandle lcpSecDedDecodeBatchFn = bindRequired(
+                linker, lookup, "gl_lcp_secded_decode_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS
+                ),
+                true, criticalHeap
+            );
 
             final int detectedIsa = (int) activeIsaFn.invokeExact();
             LOGGER.info(
@@ -1757,7 +2370,9 @@ public final class GoldLeafNativeBridge {
                 voxelAStarWalkFn, entityK4MlpFn, entityTrackerEvalFn, parallelMobStepRangeFn,
                 parallelKinematicStepRangeFn, sparseVoxelAStarWalkRangeFn, sampleLiveDescBatchFn,
                 deflateAvailableFn, deflateCompressBoundFn, deflateCompressFn, deflateDecompressFn,
-                int8AccelProbeFn, lcaEncodeChunkSectionsDirectFn, computeRingSubmitFn
+                int8AccelProbeFn, lcaEncodeChunkSectionsDirectFn, computeRingSubmitFn,
+                lcauEncodeChunkSoaFn, lcpPackOctant64Fn, lcpUnpackOctant64Fn, lcpPackFlatSectionFn,
+                lcpUnpackFlatOctantFn, lcpPackRawSectionFn, lcpSecDedEncodeBatchFn, lcpSecDedDecodeBatchFn
             );
         } catch (final Throwable t) {
             warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);
@@ -1841,5 +2456,11 @@ public final class GoldLeafNativeBridge {
     public static void clearThreadLocalScratch() {
         MASK_SCRATCH.remove();
         DEFLATE_SCRATCH.remove();
+        final LcauScratch sc = LCAU_SCRATCH.get();
+        if (sc != null) {
+            LCAU_SCRATCH.remove();
+            ACTIVE_LCAU_SCRATCHES.remove(sc);
+            sc.release();
+        }
     }
 }

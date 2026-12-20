@@ -1,4 +1,4 @@
-# goldleaf-ADR-043 — Always-On Host Storage Daemon, Single-Segment Chunk-Delta WAL, and Decoupled LAN RAID Plane
+# goldleaf-ADR-043: Always-On Host Storage Daemon, Single-Segment Chunk-Delta WAL, and Decoupled LAN RAID Plane
 
 **Status:** Proposed
 **Date:** 2026-12-11
@@ -16,7 +16,7 @@
 When paired with `goldleaf-ADR-042`'s elastic `0 <-> 1 <-> N` hibernation (where idle Folia compute JVMs sleep at `0.0 MiB` RAM), coupling the storage/RAID plane to the Folia compute JVM creates **three severe structural problems**:
 
 1. **RAM vs. SSD Write-Endurance Dilemma:** If sleeping a Folia JVM removes that host from RAID-1 / RAID-5/6 membership, every diurnal sleep/wake cycle triggers cluster-wide replica remapping (`260–334 GB/day` of RAID rebuild traffic in `E4`), rapidly exhausting consumer NVMe write endurance (`TBW`). Conversely, keeping idle Folia JVMs awake to preserve `RF >= 2` wastes **`600–793 MiB` PSS** per sleeping shard (`E2`) and prevents true `N -> 1` and `0 -> 1` elasticity on 2–4 machine NAS-less clusters.
-2. **Full-Region Mirror Write Amplification:** Syncing full `4.89 MiB` `.lca` files across `100` active survival regions every `30 s` writes **`609.13 GB/day`** (`1,085.6 TB` over 5 years — **`361.9%`** of a `300 TBW` QLC SSD and **`180.9%`** of a `600 TBW` TLC SSD in `E3-C`).
+2. **Full-Region Mirror Write Amplification:** Syncing full `4.89 MiB` `.lca` files across `100` active survival regions every `30 s` writes **`609.13 GB/day`** (`1,085.6 TB` over 5 years: **`361.9%`** of a `300 TBW` QLC SSD and **`180.9%`** of a `600 TBW` TLC SSD in `E3-C`).
 3. **Runtime & Filesystem Pitfalls Verified by Hardware Benchmarks (`E1` & `E3`):**
    - **Codec & `.lca` Engine Constraint (`E1`):** `GoldLeafShardPeerTransport` authenticates every `LSHD` v1 envelope with `CRC-32C` + `HMAC-SHA256`, and `LcaRegionFileStorage` (`:anvil-api`, `anvil-api-ADR-007`) is a deep off-heap Mode A/B + prioritized dictionary + LCD2 CoW writer. Python 3.14 stdlib lacks hardware `CRC-32C`, collapsing a pure-Python daemon to **`6.1 MB/s`** (`99%` CPU, `28.5 ms` p99 on `0x21` GET), whereas a minimal JDK 25 daemon (`JDK25-Serial-32m`) achieves **`391.9 MB/s`** (`116 us` p99) on real NVMe at **`33.9–47.6 MiB` PSS** (`51.8–65.8 MiB` RSS) with zero native C dependencies, zero `LSHD` wire drift, and direct access to `ReedSolomonCodec` and `LcaRegionFileStorage`.
    - **Per-Region `fsync` Cliff on `btrfs`/NVMe (`E1` & `E3-A`):** Calling `fsync()` across `64` separate per-region `.wal` files every `256 KiB` collapsed **both** Python and Java identically to **`7.4 MB/s`** with **`33.5–35.6 ms` p99 spikes**. Moving to a **single host-level sequential WAL segment** with coalesced `1 MiB` `fdatasync` jumped throughput **`28.5x`** to **`211.0 MB/s`**, cut `fsync` p99 **`8.9x`** to **`3.99 ms`**, and achieved **`1.07x` OS-layer Write Amplification** (`write_bytes / logical_bytes`).
@@ -27,7 +27,7 @@ When paired with `goldleaf-ADR-042`'s elastic `0 <-> 1 <-> N` hibernation (where
 
 All runtime, WAL layout, flush batching, and compaction thresholds in this ADR are locked to direct hardware measurements executed on **AMD Ryzen 9 3900X (12C/24T)**, **Samsung SSD 9100 PRO 2TB NVMe (`btrfs`)**, **OpenJDK 25.0.5.1**, **Python 3.14.10**, and **`api/anvil-api/build/libs/anvil-api-1.0.4.jar`** using real Minecraft region fixture `overworld_mountain_r.0.0.mca` (`1,024` populated chunks -> `4,892.3 KiB` `.lca`, `6.29 KiB` mean Deflate wire delta).
 
-### `E1` — Host Storage Daemon Runtime Bake-Off (`LSHD` v1 `0x1A` `20 KiB` Deltas + `0x21` `48 KiB` EC)
+### `E1`: Host Storage Daemon Runtime Bake-Off (`LSHD` v1 `0x1A` `20 KiB` Deltas + `0x21` `48 KiB` EC)
 
 | Variant | Medium | Idle RSS / PSS | Active RSS / PSS | `0x1A` Throughput | `0x1A` RTT p50 / p99 | `0x21` GET p99 | Verdict |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -37,7 +37,7 @@ All runtime, WAL layout, flush batching, and compaction thresholds in this ADR a
 | `Py3.14-HwCRC32C` (`fsync`/256K, 64 files) | NVMe | `20.8 / 10.3 MiB` | `21.2 / 10.5 MiB` | **`7.4 MB/s`** (`380/s`) | `93.2 / 33,543 us` | `195.0 us` | Proves multi-file `fsync` cliff |
 | `JDK25-Serial-32m` (`fsync`/256K, 64 files) | NVMe | `51.6 / 33.8 MiB` | `54.3 / 36.2 MiB` | **`7.4 MB/s`** (`380/s`) | `102.4 / 35,576 us` | `582.6 us` | Proves multi-file `fsync` cliff |
 
-### `E3-A` — Single-Segment Host WAL Flush Policy Sweep (Real NVMe `btrfs`, `/proc/self/io`)
+### `E3-A`: Single-Segment Host WAL Flush Policy Sweep (Real NVMe `btrfs`, `/proc/self/io`)
 
 | WAL Flush Policy | Throughput | Chunks/s (`16 KiB`) | `fsync` p50 / p99 | OS Block WAF (`write_bytes / logical`) | Speedup vs 64-File `fsync` |
 |---|---:|---:|---:|---:|---:|
@@ -48,7 +48,7 @@ All runtime, WAL layout, flush batching, and compaction thresholds in this ADR a
 | `single_fdatasync_4M` | `372.0 MB/s` | `23,754/s` | `4.57 / 5.16 ms` | `1.02x` | `50.3x` |
 | `single_prealloc_fdatasync_1M` (`64M` prealloc) | `287.2 MB/s` | `18,338/s` | `2.90 / 3.41 ms` | **`1.32x`** | `38.8x` |
 
-### `E3-B` & `E3-C` — Real `LcaRegionFileStorage` Wake Replay & 24-Hour Survival TBW Simulation
+### `E3-B` & `E3-C`: Real `LcaRegionFileStorage` Wake Replay & 24-Hour Survival TBW Simulation
 
 - **Real `LcaLiveArchive` CoW Ratio (`E3-B`):** Incremental saves (`5 / 20 / 50` chunks) grew `.lca` by **`0.55x`** of Deflate wire size (`14.51 ms` per `20`-chunk flush) thanks to Mode A dictionary + LCD2 slab packing (`anvil-api-ADR-007`).
 - **Wake-Time Deduplicated WAL-to-`.lca` Replay (`E3-B`, `80/20` Zipf hot chunks):** Deduplicating by `(regionKey, chunkIndex)` (keeping latest `walSeq`) reduced `1,024` WAL entries to `224` unique chunks, cutting replay time **`3.91x`** from `500.25 ms` down to **`128.10 ms`** (`64` entries -> `36.43 ms`; `256` entries -> `56.52 ms`; `512` entries -> `65.84 ms`).
@@ -73,12 +73,12 @@ Each cluster host shall run a dedicated, lightweight, always-on **Host Storage D
 
 ### 1. Normative Specifications & Invariants (`STORAGE-01..07`)
 
-1. **`STORAGE-01` (Consolidated Always-On Storage Ownership):** `:GoldLeaf:storage-daemon` shall be the **sole persistent owner** of LAN storage replication, `0x19`/`0x1A` mirror ingestion/serving, `0x21` erasure-coded fragment storage/healing, and `0x22` playerdata backup storage on a host — whether the local Folia compute JVM is `ACTIVE`, `DRAINING`, or `HIBERNATED`. Replication logic shall not be duplicated across Java and Python or mode-switched on wake/sleep.
-2. **`STORAGE-02` (Independent `S_storage` Membership Plane):** Host storage membership (`STORAGE_ONLINE | STORAGE_DEGRADED | STORAGE_OFFLINE`) shall be tracked independently from `S_compute`. `ShardPlacementPolicy#selectBackupShards` and `ErasureCodedPeerBlobStore` `(k, m)` stripe placement shall hash strictly over `S_storage` members, guaranteeing **`0 B`** of RAID-1 or erasure-code remapping on compute hibernation or wake (`ELASTIC-01`, `ELASTIC-02`).
-3. **`STORAGE-03` (Single-Writer Local Disk Fencing):** No `.lca` file shall ever be mutated concurrently by the local Folia JVM and the local `storage-daemon` (`S-004`). The daemon owns its fenced storage root (`wal/`, `replicas/`, `ec-shards/`, `playerdata-mirror/`), while an awake Folia JVM writes active leased regions strictly inside its active world directory. Ownership transfers across lease acquisition/wake and quiesce/hibernate exclusively via atomic lock-fenced handoff (`<workdir>/.goldleaf-storage.lock`, hardlink or atomic `Files#move` with `ATOMIC_MOVE` + parent-dir `fsync`).
+1. **`STORAGE-01` (Consolidated Always-On Storage Ownership):** `:GoldLeaf:storage-daemon` shall be the **sole persistent owner** of LAN storage replication, `0x19`/`0x1A` mirror ingestion/serving, `0x21` erasure-coded fragment storage/healing, and `0x22` playerdata backup storage on a host, whether the local Folia compute JVM is `ACTIVE`, `DRAINING`, or `HIBERNATED`. Replication logic shall not be duplicated across Java and Python or mode-switched on wake/sleep.
+2. **`STORAGE-02` (Independent `S_storage` Membership Plane):** Host storage membership (`STORAGE_ONLINE | STORAGE_DEGRADED | STORAGE_OFFLINE`) shall be tracked independently from `S_compute`. `ShardPlacementPolicy#selectBackupShards` and `ErasureCodedPeerBlobStore` `(k, m)` stripe placement shall hash only over `S_storage` members, guaranteeing **`0 B`** of RAID-1 or erasure-code remapping on compute hibernation or wake (`ELASTIC-01`, `ELASTIC-02`).
+3. **`STORAGE-03` (Single-Writer Local Disk Fencing):** No `.lca` file shall ever be mutated concurrently by the local Folia JVM and the local `storage-daemon` (`S-004`). The daemon owns its fenced storage root (`wal/`, `replicas/`, `ec-shards/`, `playerdata-mirror/`), while an awake Folia JVM writes active leased regions only inside its active world directory. Ownership transfers across lease acquisition/wake and quiesce/hibernate exclusively via atomic lock-fenced handoff (`<workdir>/.goldleaf-storage.lock`, hardlink or atomic `Files#move` with `ATOMIC_MOVE` + parent-dir `fsync`).
 4. **`STORAGE-04` (Single-Segment Append-Only Host WAL & Coalesced `fdatasync`):** Incoming `0x1A` chunk deltas shall append to a **single host-level sequential WAL segment** (`wal/seg-<id>.wal`, rotated at `64 MiB`, **never preallocated** so CoW filesystems such as `btrfs` retain `~1.07x` OS WAF). `FileChannel#force(false)` (`fdatasync`) shall fire only when pending WAL bytes reach **`>= 1 MiB`** (`wal-flush-batch-kb = 1024`) or the **`30 s`** sync timer (`replica-sync-interval-sec = 30`) expires. Per-chunk and per-region `fsync()` are prohibited.
-5. **`STORAGE-05` (Size-Triggered & Wake-Triggered Deduplicated `.lca` Compaction):** Compacting WAL deltas into `replicas/<world>/<cat>/r.<rx>.<rz>.lca` via `LcaRegionFileStorage` (`:anvil-api`) shall trigger **strictly on per-region WAL size (`wal-compact-region-mb = 4.0`) or immediately prior to local JVM promotion on wake/lease-acquire** — never on periodic wall-clock timers (`E3-C` proved 30-min timer compaction triples SSD wear). Compaction shall deduplicate records by `(worldId, storageCategory, rx, rz, chunkIndex)` keeping only the highest monotonic `walSeq` before invoking `LcaRegionFileStorage#writeChunkNbtBytes` (`<= 100.2 ms` worst-case wake promotion).
-6. **`STORAGE-06` (TBW Pacing Ceiling & Grace-Gated RAID Healing):** Disk mirror and EC writes shall be bounded by a configurable token-bucket ceiling (`replica-write-max-mbps`, default `16 MiB/s`). Missing `S_storage` peers shall not trigger `ErasureCodedPeerBlobStore#healDegradedBlobs` or RAID-1 re-replication until `storage-heal-grace-sec` (default `600 s`, strictly `>> shardEvictTimeoutMs`) has elapsed continuously, preventing transient host reboots or network blips from writing unnecessary rebuild bytes.
+5. **`STORAGE-05` (Size-Triggered & Wake-Triggered Deduplicated `.lca` Compaction):** Compacting WAL deltas into `replicas/<world>/<cat>/r.<rx>.<rz>.lca` via `LcaRegionFileStorage` (`:anvil-api`) shall trigger **only on per-region WAL size (`wal-compact-region-mb = 4.0`) or immediately prior to local JVM promotion on wake/lease-acquire**, never on periodic wall-clock timers (`E3-C` proved 30-min timer compaction triples SSD wear). Compaction shall deduplicate records by `(worldId, storageCategory, rx, rz, chunkIndex)` keeping only the highest monotonic `walSeq` before invoking `LcaRegionFileStorage#writeChunkNbtBytes` (`<= 100.2 ms` worst-case wake promotion).
+6. **`STORAGE-06` (TBW Pacing Ceiling & Grace-Gated RAID Healing):** Disk mirror and EC writes shall be bounded by a configurable token-bucket ceiling (`replica-write-max-mbps`, default `16 MiB/s`). Missing `S_storage` peers shall not trigger `ErasureCodedPeerBlobStore#healDegradedBlobs` or RAID-1 re-replication until `storage-heal-grace-sec` (default `600 s`, `>> shardEvictTimeoutMs`) has elapsed continuously, preventing transient host reboots or network blips from writing unnecessary rebuild bytes.
 7. **`STORAGE-07` (Isolated Storage Port, Authentication & Crash-Safe WAL Tail Recovery):** `:GoldLeaf:storage-daemon` shall bind its own dedicated `LSHD` v1 authenticated storage port (`storagePort`, distinct from the Folia JVM's CRIU-preserved `lshdPort` and `goldleaf-wake.py`'s HTTP `--control-port`), verify `HMAC-SHA256` + hardware `CRC-32C` + `clockSkewMaxMs` on every peer frame (`S-004`), and on startup sequentially validate the active WAL segment, atomically truncating any torn trailing record whose `CRC-32C` fails before serving requests (`S-004`).
 
 ---
@@ -136,7 +136,7 @@ java -XX:+UseSerialGC -Xms8m -Xmx32m -XX:+UseCompactObjectHeaders \
 | Offset | Size | Field | Semantics |
 |---|---:|---|---|
 | `0` | `4 B` | `recordMagic` | Fixed `0x4757414C` (`"GWAL"`) |
-| `4` | `8 B` | `walSeq` | Strictly monotonic host-local WAL sequence (`> 0`) |
+| `4` | `8 B` | `walSeq` | Monotonic host-local WAL sequence (`> 0`) |
 | `12` | `8 B` | `regionKeyHash` | `64`-bit hash + indexed `(worldIdIdx, categoryIdx, rx, rz)` |
 | `20` | `4 B` | `regionX` | Region coordinate `X` |
 | `24` | `4 B` | `regionZ` | Region coordinate `Z` |
@@ -219,9 +219,9 @@ Fail-closed validation bounds (`S-004`):
 
 ### 6. Rule D-005 4-Part Implementation Blueprint
 
-This ADR serves as the formal `Rule D-005` cross-module design proposal for review prior to implementation.
+This ADR is the formal `Rule D-005` cross-module design proposal for review prior to implementation.
 
-#### Part 1 — Affected Modules and Classes
+#### Part 1: Affected Modules and Classes
 
 | Module | Target Class / File | Classification | Responsibility |
 |---|---|---|---|
@@ -235,18 +235,18 @@ This ADR serves as the formal `Rule D-005` cross-module design proposal for revi
 | `Quicksilver/proxy` | `QuicksilverLshdCodec`, `QuicksilverShardRouter` | Existing Targets | Decode `0x26` `FRAME_STORAGE_HEARTBEAT` (`S_storage` state + warm-region summary) to feed `ELASTIC-02` durability checks and `ELASTIC-05` locality-aware wake selection. |
 | `GoldLeaf/scripts` | `GoldLeaf/scripts/goldleaf-wake.py` | Existing Target | Probe local `storage-daemon` status over loopback socket to populate `NODE_FLAG_STORAGE_DAEMON_ONLINE` and `0x1D` TLV `storageDaemonState` on standby beacons. |
 
-#### Part 2 — Before / After Architecture Summary
+#### Part 2: Before / After Architecture Summary
 - **Before:** RAID-1 (`0x19`/`0x1A`), RAID-5/6 (`0x21`), and playerdata mirroring (`0x22`) live inside the Folia compute JVM; sleeping a shard drops it from RAID membership, forcing either `RF >= 2` always-on compute (`>= 2` awake JVMs) or `260–334 GB/day` of rebuild churn; naive `.lca` mirror writes risk `609 GB/day` SSD wear.
 - **After:** A dedicated `34–48 MiB` PSS Java 25 host daemon (`:GoldLeaf:storage-daemon`) owns `S_storage` continuously across compute hibernation, appends `0x1A` deltas to a single unpreallocated sequential WAL (`1.07x` OS WAF, `211 MB/s`), compacts deduplicated chunks via `LcaRegionFileStorage` at `4.0 MiB` or wake (`2.69 GB/day`, `227x` wear reduction, `<= 100.2 ms` wake promotion), and hands off `.lca` files atomically under `.goldleaf-storage.lock`.
 
-#### Part 3 — Governing ADRs & Safety Invariants
+#### Part 3: Governing ADRs & Safety Invariants
 - **Governing ADRs:** `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-042`, `anvil-api-ADR-007`.
 - **Safety Invariants:**
   - `S-002`: Every `FileChannel`, `LcaRegionFileStorage` handle, `UnixDomainSocketAddress` channel, and advisory file lock shall close cleanly on all exit and error paths.
   - `S-004`: Fail-closed verification on `HMAC-SHA256`, hardware `CRC-32C`, WAL record CRC tail recovery, single-writer lock fencing, and config bounds (`flush-batch-kb >= 256`).
   - `S-005`: Zero synchronous disk, WAL, IPC, or LAN storage calls on Folia region tick threads.
 
-#### Part 4 — Risks, Trade-Offs, and Mitigations
+#### Part 4: Risks, Trade-Offs, and Mitigations
 
 | Risk / Failure Mode | Severity | Concrete Mitigation |
 |---|---|---|
@@ -266,7 +266,7 @@ This ADR serves as the formal `Rule D-005` cross-module design proposal for revi
 | **Pure-Python Storage Daemon Inside `goldleaf-wake.py`** | `E1` proved Python 3.14 stdlib lacks hardware `CRC-32C`, collapsing throughput **`81x`** to `6.1 MB/s` (`99%` CPU, `28.5 ms` p99 on `0x21` GET), and cannot run `LcaRegionFileStorage` compaction or `ReedSolomonCodec` healing offline. |
 | **Python + Custom Native C/SSE4.2 `crc32c` Extension** | Adds cross-platform native build/ABI packaging burden, duplicates `LSHD` binary codecs across Python and Java (drift hazard), and still defers `0x21` EC healing and `.lca` compaction until a Folia JVM wakes. |
 | **Mode-Switched Ownership (JVM Replicates When Awake, Daemon When Asleep)** | Duplicates the entire replication stack across two processes and creates race-prone ownership handoffs on every sleep/wake transition. |
-| **Go / Rust Standalone Daemon** | Introduces a non-JVM toolchain to the repository and would still require re-implementing `LcaRegionFileStorage` (Mode A/B + prioritized dictionary + LCD2 CoW, `anvil-api-ADR-007`) — a high-risk corruption trap. |
+| **Go / Rust Standalone Daemon** | Introduces a non-JVM toolchain to the repository and would still require re-implementing `LcaRegionFileStorage` (Mode A/B + prioritized dictionary + LCD2 CoW, `anvil-api-ADR-007`), a high-risk corruption trap. |
 | **Per-Region `.wal` Files with `fsync()`** | `E1` proved `64` per-region WAL files collapse NVMe (`btrfs`) throughput to `7.4 MB/s` (`35.6 ms` p99) in both Python and Java. |
 | **Periodic Wall-Clock Compaction (`30 min`)** | `E3-C` proved timer-driven compaction triples 24-hour disk wear (`2.69 -> 8.10 GB/day`) and `fsync` count (`2,302 -> 6,615`) with negligible wake-latency benefit. |
 | **Preallocated Ring-Buffer WAL Segments** | `E3-A` proved `64 MiB` preallocation worsens OS-layer WAF on `btrfs` (`1.32x` vs `1.07x` append-only). |
@@ -292,7 +292,7 @@ Implementation of `goldleaf-ADR-043` shall satisfy all four verification gates (
 1. **`Gate 1` Deterministic Unit & Property Tests (1-to-1 Invariant Traceability):**
    - **`:GoldLeaf:storage-daemon` (`SingleSegmentChunkWalTest`, `RegionWalCompactorTest`, `LanStorageReplicationServiceTest`, proposed additions):**
      - `STORAGE-03`: Concurrent promotion/demotion lock fencing prevents dual-writer access and atomically hands off `.lca` files across `replicas/` <-> `active/`.
-     - `STORAGE-04` / `STORAGE-07`: Coalesced `fdatasync` triggers strictly on `>= 1 MiB` or `30 s`; segment rotation at `64 MiB` with `preallocate = false`; crash-recovery fuzz test truncates torn trailing records failing `CRC-32C` without losing prior committed records.
+     - `STORAGE-04` / `STORAGE-07`: Coalesced `fdatasync` triggers only on `>= 1 MiB` or `30 s`; segment rotation at `64 MiB` with `preallocate = false`; crash-recovery fuzz test truncates torn trailing records failing `CRC-32C` without losing prior committed records.
      - `STORAGE-05`: Size-triggered (`4.0 MiB`) and wake-triggered compaction deduplicates hot chunks by latest `walSeq`, produces byte-valid `LcaRegionFileStorage` archives passing `LcaRegionFileStorage#readChunkNbtBytes` roundtrip, and reclaims old segments under `max-retained-segments = 4`.
      - `STORAGE-02` / `STORAGE-06`: Compute `HIBERNATED` transitions emit `0` RAID remap operations; `STORAGE_DEGRADED` suppresses `healDegradedBlobs` until `storage-heal-grace-sec` elapses; token bucket caps sustained writes at `replica-write-max-mbps`.
    - **`:GoldLeaf:folia-server` (`ShardedColdStorageCoordinatorDaemonTest`, proposed addition):**
@@ -310,10 +310,10 @@ Implementation of `goldleaf-ADR-043` shall satisfy all four verification gates (
 
 ## References
 
-- [`goldleaf-ADR-034`](goldleaf-ADR-034-disaggregated-sharded-storage-and-player-state-handoff.md) — Disaggregated Sharded World Storage & Authoritative Player-State Handoff
-- [`goldleaf-ADR-036`](goldleaf-ADR-036-spatial-load-balanced-placement-and-declustered-raid-redundancy.md) — Spatially-Aware Load-Balanced Placement, Live Lease Transfers, Crowd Offload & Declustered RAID Redundancy
-- [`goldleaf-ADR-042`](goldleaf-ADR-042-elastic-sharding-hibernation-and-demand-redistribution.md) — Elastic Sharding, Zero-Idle Hibernation, Proxy-Automated Wake, and 3-Axis Demand Redistribution
-- `anvil-api-ADR-007` (`api/anvil-api/docs/adr/anvil-api-ADR-007-zero-copy-offheap-mode-a-io-gather-write-and-prioritized-dictionaries.md`) — Zero-Copy Off-Heap Mode A I/O, Vectored Gather Writes & Prioritized Dynamic Dictionaries
+- [`goldleaf-ADR-034`](goldleaf-ADR-034-disaggregated-sharded-storage-and-player-state-handoff.md): Disaggregated Sharded World Storage & Authoritative Player-State Handoff
+- [`goldleaf-ADR-036`](goldleaf-ADR-036-spatial-load-balanced-placement-and-declustered-raid-redundancy.md): Spatially-Aware Load-Balanced Placement, Live Lease Transfers, Crowd Offload & Declustered RAID Redundancy
+- [`goldleaf-ADR-042`](goldleaf-ADR-042-elastic-sharding-hibernation-and-demand-redistribution.md): Elastic Sharding, Zero-Idle Hibernation, Proxy-Automated Wake, and 3-Axis Demand Redistribution
+- `anvil-api-ADR-007` (`api/anvil-api/docs/adr/anvil-api-ADR-007-zero-copy-offheap-mode-a-io-gather-write-and-prioritized-dictionaries.md`): Zero-Copy Off-Heap Mode A I/O, Vectored Gather Writes & Prioritized Dynamic Dictionaries
 - Verified Source Files:
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/GoldLeafShardPeerTransport.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/ShardPlacementPolicy.java`

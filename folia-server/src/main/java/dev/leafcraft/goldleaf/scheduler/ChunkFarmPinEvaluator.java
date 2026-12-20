@@ -1,6 +1,5 @@
 package dev.leafcraft.goldleaf.scheduler;
 
-import dev.leafcraft.goldleaf.telemetry.ChunkExecutionMask;
 import io.papermc.paper.spi.ChunkActivityCounters;
 import it.unimi.dsi.fastutil.longs.Long2LongMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
@@ -236,7 +235,6 @@ public final class ChunkFarmPinEvaluator {
         final int pendingBlockTicks,
         final int activeMechanicalBlockEntities,
         final int mechanicalOpsDelta,
-        final int executionMask,
         final double regionEwmaMspt
     ) {
         final Config cfg = currentConfig();
@@ -252,8 +250,7 @@ public final class ChunkFarmPinEvaluator {
 
         // Rule 3a: Immediate per-chunk lag-source disqualification
         if (pendingBlockTicks > cfg.maxScheduledTicksBeforeUnpin()
-            || mechanicalOpsDelta > cfg.maxMechanicalOpsPerTick()
-            || executionMask != ChunkExecutionMask.NONE) {
+            || mechanicalOpsDelta > cfg.maxMechanicalOpsPerTick()) {
             this.pinnedChunks.remove(chunkKey);
             this.candidates.remove(chunkKey);
             return false;
@@ -346,7 +343,6 @@ public final class ChunkFarmPinEvaluator {
         final TickContainerAccess<Block> blockTicks = chunk.getBlockTicks();
         final int pendingBlockTicks = blockTicks.count();
         final int activeMechanicalBlockEntities = countActiveMechanicalBlockEntities(chunk);
-        final int executionMask = chunk.paper$getExecutionMask();
         final int mechanicalOpsDelta = computeMechanicalOpsDelta(
             chunkKey,
             currentTick,
@@ -360,7 +356,6 @@ public final class ChunkFarmPinEvaluator {
             pendingBlockTicks,
             activeMechanicalBlockEntities,
             mechanicalOpsDelta,
-            executionMask,
             regionEwmaMspt
         );
     }

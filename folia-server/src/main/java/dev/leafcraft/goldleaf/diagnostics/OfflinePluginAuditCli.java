@@ -14,9 +14,10 @@ import org.jspecify.annotations.Nullable;
 /**
  * Zero-boot offline plugin Folia-safety audit CLI ({@code goldleaf-ADR-018} §1).
  *
- * <p>Invoked via {@code java -jar goldleaf.jar --audit-plugins [dir] [--json <file>]
- * [--markdown <file>] [--fail-on-warn]} before Minecraft server bootstrap. Scans plugin
+ * <p>Invoked via {@code java -jar goldleaf-26.3-<build>.jar --audit-plugins [dir] [--json <file>]
+ * [--markdown <file>] [--fail-on-warn] [--security]} before Minecraft server bootstrap. Scans plugin
  * {@code .jar} archives using {@link BytecodeFoliaPreflightProvider} with zero classloading
+ * (compatibility-only by default; pass {@code --security} to include CWE and backdoor checks)
  * and exits non-zero if any {@code CRITICAL} hazard is detected (or {@code WARNING} when
  * {@code --fail-on-warn} is set).</p>
  */
@@ -47,7 +48,8 @@ public final class OfflinePluginAuditCli {
         boolean failOnWarn,
         OutputFormat format,
         boolean sharded,
-        @Nullable Path ownershipSnapshot
+        @Nullable Path ownershipSnapshot,
+        boolean includeSecurity
     ) {
         public Options {
             Objects.requireNonNull(pluginsDir, "pluginsDir");
@@ -60,7 +62,7 @@ public final class OfflinePluginAuditCli {
             final @Nullable Path markdownOut,
             final boolean failOnWarn
         ) {
-            this(pluginsDir, jsonOut, markdownOut, failOnWarn, OutputFormat.TEXT, false, null);
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, OutputFormat.TEXT, false, null, false);
         }
 
         public Options(
@@ -70,7 +72,7 @@ public final class OfflinePluginAuditCli {
             final boolean failOnWarn,
             final OutputFormat format
         ) {
-            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, false, null);
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, false, null, false);
         }
 
         public Options(
@@ -81,7 +83,19 @@ public final class OfflinePluginAuditCli {
             final OutputFormat format,
             final boolean sharded
         ) {
-            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded, null);
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded, null, false);
+        }
+
+        public Options(
+            final Path pluginsDir,
+            final @Nullable Path jsonOut,
+            final @Nullable Path markdownOut,
+            final boolean failOnWarn,
+            final OutputFormat format,
+            final boolean sharded,
+            final @Nullable Path ownershipSnapshot
+        ) {
+            this(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded, ownershipSnapshot, false);
         }
     }
 
@@ -134,6 +148,7 @@ public final class OfflinePluginAuditCli {
         Path ownershipSnapshot = null;
         boolean failOnWarn = false;
         boolean sharded = false;
+        boolean includeSecurity = false;
         OutputFormat format = OutputFormat.TEXT;
 
         for (int i = 0; i < args.length; i++) {
@@ -145,6 +160,8 @@ public final class OfflinePluginAuditCli {
                 case "--format" -> format = OutputFormat.parse(requireArg(args, ++i, arg));
                 case "--fail-on-warn", "--strict" -> failOnWarn = true;
                 case "--sharded" -> sharded = true;
+                case "--security" -> includeSecurity = true;
+                case "--no-security" -> includeSecurity = false;
                 case "--ownership-snapshot" -> ownershipSnapshot = Path.of(requireArg(args, ++i, arg));
                 default -> {
                     if (arg.startsWith("-")) {
@@ -154,12 +171,11 @@ public final class OfflinePluginAuditCli {
                 }
             }
         }
-        return new Options(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded, ownershipSnapshot);
+        return new Options(pluginsDir, jsonOut, markdownOut, failOnWarn, format, sharded, ownershipSnapshot, includeSecurity);
     }
 
     public static AuditResult run(final Options options) {
         Objects.requireNonNull(options, "options");
-        PluginPreflightDiscoveryHook.registerProvider(BytecodeFoliaPreflightProvider.instance());
         final Path dir = options.pluginsDir();
         if (!Files.isDirectory(dir) || !Files.isReadable(dir)) {
             final PluginPreflightDiscoveryHook.PreflightFinding dirError =
@@ -217,7 +233,9 @@ public final class OfflinePluginAuditCli {
 
         final PluginPreflightDiscoveryHook.PreflightReport report;
         try {
-            report = PluginPreflightDiscoveryHook.runPreflight(jars);
+            final BytecodeFoliaPreflightProvider cliProvider =
+                BytecodeFoliaPreflightProvider.withSecurityPreflight(options.includeSecurity());
+            report = PluginPreflightDiscoveryHook.runPreflight(jars, false, false, List.of(cliProvider));
         } finally {
             if (installedOverride) {
                 BytecodeFoliaPreflightProvider.clearOwnershipSnapshotOverride();

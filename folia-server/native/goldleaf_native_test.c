@@ -2501,6 +2501,180 @@ static int test_compute_ring_submit_and_bounds(void) {
     return 0;
 }
 
+static int test_pitr_audit_codecs_and_secded_bounds(void) {
+    /* 1. SEC-DED (72, 64) exhaustive 72/72 1-bit repair + 2-bit DED across ISA tiers. */
+    const int64_t words[4] = {
+        0LL,
+        0x0123456789ABCDEFLL,
+        -1LL,
+        (int64_t)0xDEADBEEFCAFEBABEULL
+    };
+    uint8_t enc_scalar[36];
+    uint8_t enc_active[36];
+    int64_t dec[4];
+    int32_t corrected = 0;
+
+    ASSERT_EQ_I32(GL_ERR_NULL, gl_lcp_secded_encode_batch(NULL, 4, enc_scalar, 36), "secded_null_words");
+    ASSERT_EQ_I32(GL_ERR_OUTPUT_TOO_SMALL, gl_lcp_secded_encode_batch(words, 4, enc_scalar, 35), "secded_small_out");
+    ASSERT_EQ_I32(GL_ERR_BOUNDS, gl_lcp_secded_decode_batch(enc_scalar, 35, 4, dec, 4, &corrected), "secded_short_in");
+    ASSERT_EQ_I32(GL_ERR_NULL, gl_lcp_secded_decode_batch(enc_scalar, 36, 4, dec, 4, NULL), "secded_null_corr");
+
+    const int32_t hw_isa = goldleaf_native_active_isa();
+    goldleaf_native_set_isa_override(GL_ISA_SCALAR);
+    ASSERT_EQ_I32(GL_OK, gl_lcp_secded_encode_batch(words, 4, enc_scalar, 36), "secded_enc_scalar");
+    goldleaf_native_set_isa_override(GL_ISA_AUTO);
+    ASSERT_EQ_I32(GL_OK, gl_lcp_secded_encode_batch(words, 4, enc_active, 36), "secded_enc_active");
+    if (memcmp(enc_scalar, enc_active, 36) != 0) {
+        fprintf(stderr, "FAIL: SEC-DED encode scalar vs active ISA mismatch\n");
+        return 1;
+    }
+
+    /* Flip every single one of 72 bits in word 1 and verify exact repair. */
+    for (int32_t bit = 0; bit < 72; bit++) {
+        uint8_t corrupt[36];
+        memcpy(corrupt, enc_active, 36);
+        corrupt[9 + (bit >> 3)] ^= (uint8_t)(1u << (uint32_t)(bit & 7));
+        ASSERT_EQ_I32(GL_OK, gl_lcp_secded_decode_batch(corrupt, 36, 4, dec, 4, &corrected), "secded_1bit_heal");
+        ASSERT_EQ_I32(1, corrected, "secded_1bit_count");
+        if (memcmp(dec, words, sizeof(words)) != 0) {
+            fprintf(stderr, "FAIL: SEC-DED failed to heal bit %d\n", bit);
+            return 1;
+        }
+    }
+    /* Flip 2 bits -> must fail closed with GL_ERR_CORRUPT. */
+    uint8_t ded[36];
+    memcpy(ded, enc_active, 36);
+    ded[0] ^= 0x03u;
+    ASSERT_EQ_I32(GL_ERR_CORRUPT, gl_lcp_secded_decode_batch(ded, 36, 4, dec, 4, &corrected), "secded_2bit_ded");
+
+    /* 2. LCP 4x4x4 octant pack/unpack (both RLE and RAW_BITPACK) + cross-ISA parity. */
+    int32_t oct_rle[64], oct_raw[64], oct_out[64];
+    uint32_t rng = 0x9E3779B9u;
+    for (int32_t i = 0; i < 64; i++) {
+        oct_rle[i] = (i < 32) ? 10 : 20;
+        oct_raw[i] = (int32_t)(next_u32(&rng) % 19u) * 3;
+    }
+    uint8_t oct_buf_s[512], oct_buf_a[512];
+    int32_t len_s = 0, len_a = 0;
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_lcp_pack_octant64(oct_rle, 63, oct_buf_s, 512, &len_s), "oct_bad_len");
+    ASSERT_EQ_I32(GL_ERR_OUTPUT_TOO_SMALL, gl_lcp_pack_octant64(oct_raw, 64, oct_buf_s, 4, &len_s), "oct_small_out");
+
+    for (int32_t k = 0; k < 2; k++) {
+        const int32_t* src = (k == 0) ? oct_rle : oct_raw;
+        goldleaf_native_set_isa_override(GL_ISA_SCALAR);
+        ASSERT_EQ_I32(GL_OK, gl_lcp_pack_octant64(src, 64, oct_buf_s, 512, &len_s), "oct_pack_scalar");
+        goldleaf_native_set_isa_override(GL_ISA_AUTO);
+        ASSERT_EQ_I32(GL_OK, gl_lcp_pack_octant64(src, 64, oct_buf_a, 512, &len_a), "oct_pack_active");
+        ASSERT_EQ_I32(len_s, len_a, "oct_pack_len_parity");
+        if (memcmp(oct_buf_s, oct_buf_a, (size_t)len_s) != 0) {
+            fprintf(stderr, "FAIL: octant pack scalar vs active mismatch\n");
+            return 1;
+        }
+        ASSERT_EQ_I32(GL_OK, gl_lcp_unpack_octant64(oct_buf_a, len_a, oct_out, 64), "oct_unpack");
+        if (memcmp(src, oct_out, sizeof(oct_out)) != 0) {
+            fprintf(stderr, "FAIL: octant roundtrip mismatch\n");
+            return 1;
+        }
+    }
+    ASSERT_EQ_I32(GL_ERR_CORRUPT, gl_lcp_unpack_octant64(oct_buf_a, 2, oct_out, 64), "oct_trunc_corrupt");
+
+    /* 3. LCP FLAT_PALETTE (1..8 bits) & RAW_PACKED 4096-voxel section parity. */
+    int32_t* sec_flat = (int32_t*)calloc(4096, sizeof(int32_t));
+    int32_t* sec_raw  = (int32_t*)calloc(4096, sizeof(int32_t));
+    uint8_t* s_out_s  = (uint8_t*)calloc(18432, 1);
+    uint8_t* s_out_a  = (uint8_t*)calloc(18432, 1);
+    if (!sec_flat || !sec_raw || !s_out_s || !s_out_a) {
+        free(sec_flat); free(sec_raw); free(s_out_s); free(s_out_a);
+        return 1;
+    }
+    for (int32_t i = 0; i < 4096; i++) {
+        sec_flat[i] = (int32_t)(next_u32(&rng) % 24u) * 100;
+        sec_raw[i]  = (int32_t)(next_u32(&rng) % 2000u) - 500;
+    }
+    goldleaf_native_set_isa_override(GL_ISA_SCALAR);
+    ASSERT_EQ_I32(GL_OK, gl_lcp_pack_flat_section(sec_flat, 4096, 0x1122334455667788LL, s_out_s, 18432, &len_s), "flat_s");
+    goldleaf_native_set_isa_override(GL_ISA_AUTO);
+    ASSERT_EQ_I32(GL_OK, gl_lcp_pack_flat_section(sec_flat, 4096, 0x1122334455667788LL, s_out_a, 18432, &len_a), "flat_a");
+    ASSERT_EQ_I32(len_s, len_a, "flat_len_parity");
+    if (len_s <= 0 || memcmp(s_out_s, s_out_a, (size_t)len_s) != 0) {
+        fprintf(stderr, "FAIL: flat section scalar vs active mismatch\n");
+        free(sec_flat); free(sec_raw); free(s_out_s); free(s_out_a);
+        return 1;
+    }
+    /* > 256 unique states returns GL_OK with len = 0. */
+    ASSERT_EQ_I32(GL_OK, gl_lcp_pack_flat_section(sec_raw, 4096, 0x1122334455667788LL, s_out_a, 18432, &len_a), "flat_inelig");
+    ASSERT_EQ_I32(0, len_a, "flat_inelig_zero_len");
+
+    goldleaf_native_set_isa_override(GL_ISA_SCALAR);
+    ASSERT_EQ_I32(GL_OK, gl_lcp_pack_raw_section(sec_raw, 4096, 0xCAFEBABE12345678LL, s_out_s, 18432, &len_s), "raw_s");
+    goldleaf_native_set_isa_override(GL_ISA_AUTO);
+    ASSERT_EQ_I32(GL_OK, gl_lcp_pack_raw_section(sec_raw, 4096, 0xCAFEBABE12345678LL, s_out_a, 18432, &len_a), "raw_a");
+    ASSERT_EQ_I32(len_s, len_a, "raw_len_parity");
+    if (len_s <= 0 || memcmp(s_out_s, s_out_a, (size_t)len_s) != 0) {
+        fprintf(stderr, "FAIL: raw section scalar vs active mismatch\n");
+        free(sec_flat); free(sec_raw); free(s_out_s); free(s_out_a);
+        return 1;
+    }
+    free(sec_flat); free(sec_raw); free(s_out_s); free(s_out_a);
+
+    /* 4. LCAU SoA chunk encoder across all AST modes + adversarial bounds + cross-ISA parity. */
+    const int32_t ev_n = 128;
+    int64_t ticks[128], cause_ids[128];
+    int32_t xs[128], ys[128], zs[128], actors[128], old_st[128], new_st[128], amounts[128], meta_ids[128];
+    uint8_t actions[128], eo[128], en[128];
+    memset(eo, 0, sizeof(eo));
+    memset(en, 0, sizeof(en));
+    for (int32_t i = 0; i < ev_n; i++) {
+        ticks[i] = 10000LL + i;
+        xs[i] = (i < 64) ? (i & 3) : ((i * 5) & 15);
+        ys[i] = (i < 64) ? (64 + ((i >> 4) & 3)) : (64 + (i % 7));
+        zs[i] = (i < 64) ? ((i >> 2) & 3) : ((i * 3) & 15);
+        actors[i] = (i < 64) ? 1 : (1 + (i % 5));
+        actions[i] = (uint8_t)(i < 64 ? 1u : (i % 6));
+        old_st[i] = (i < 64) ? 0 : (i % 9);
+        new_st[i] = (i < 64) ? 4 : ((i + 3) % 11);
+        amounts[i] = (i >= 96) ? (i % 16) : 0;
+        meta_ids[i] = (i % 11 == 0) ? (1 + (i % 3)) : 0;
+        cause_ids[i] = (i < 64) ? 777LL : 0LL;
+    }
+    uint8_t* lcau_sc = (uint8_t*)calloc(131072, 1);
+    uint8_t* lcau_out_s = (uint8_t*)calloc(16384, 1);
+    uint8_t* lcau_out_a = (uint8_t*)calloc(16384, 1);
+    int32_t meta_s[2] = {0, 0}, meta_a[2] = {0, 0};
+    if (!lcau_sc || !lcau_out_s || !lcau_out_a) {
+        free(lcau_sc); free(lcau_out_s); free(lcau_out_a);
+        return 1;
+    }
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_lcau_encode_chunk_soa(
+        0, 0, 0, ticks, xs, ys, zs, actors, actions, old_st, new_st, amounts, meta_ids, cause_ids,
+        eo, en, 0, 0, 0, -4, lcau_sc, 131072, lcau_out_s, 16384, meta_s), "lcau_zero_events");
+    ASSERT_EQ_I32(GL_ERR_OUTPUT_TOO_SMALL, gl_lcau_encode_chunk_soa(
+        0, 0, ev_n, ticks, xs, ys, zs, actors, actions, old_st, new_st, amounts, meta_ids, cause_ids,
+        eo, en, 0, 0, 0, -4, lcau_sc, 256, lcau_out_s, 16384, meta_s), "lcau_tiny_scratch");
+    ASSERT_EQ_I32(GL_ERR_OUTPUT_TOO_SMALL, gl_lcau_encode_chunk_soa(
+        0, 0, ev_n, ticks, xs, ys, zs, actors, actions, old_st, new_st, amounts, meta_ids, cause_ids,
+        eo, en, 0, 0, 0, -4, lcau_sc, 131072, lcau_out_s, 16, meta_s), "lcau_tiny_out");
+
+    goldleaf_native_set_isa_override(GL_ISA_SCALAR);
+    ASSERT_EQ_I32(GL_OK, gl_lcau_encode_chunk_soa(
+        -3, 5, ev_n, ticks, xs, ys, zs, actors, actions, old_st, new_st, amounts, meta_ids, cause_ids,
+        eo, en, 0, 0, 0, -4, lcau_sc, 131072, lcau_out_s, 16384, meta_s), "lcau_enc_scalar");
+    goldleaf_native_set_isa_override(GL_ISA_AUTO);
+    ASSERT_EQ_I32(GL_OK, gl_lcau_encode_chunk_soa(
+        -3, 5, ev_n, ticks, xs, ys, zs, actors, actions, old_st, new_st, amounts, meta_ids, cause_ids,
+        eo, en, 0, 0, 0, -4, lcau_sc, 131072, lcau_out_a, 16384, meta_a), "lcau_enc_active");
+    ASSERT_EQ_I32(meta_s[0], meta_a[0], "lcau_len_parity");
+    ASSERT_EQ_I32(meta_s[1], meta_a[1], "lcau_lifted_parity");
+    if (meta_s[0] < 16 || memcmp(lcau_out_s, lcau_out_a, (size_t)meta_s[0]) != 0) {
+        fprintf(stderr, "FAIL: lcau encode scalar vs active mismatch\n");
+        free(lcau_sc); free(lcau_out_s); free(lcau_out_a);
+        return 1;
+    }
+    free(lcau_sc); free(lcau_out_s); free(lcau_out_a);
+    (void)hw_isa;
+    return 0;
+}
+
 int main(void) {
     if (test_abi_and_bounds() != 0) return 1;
     if (test_octree_and_unpack_parity() != 0) return 1;
@@ -2520,6 +2694,7 @@ int main(void) {
     if (test_libdeflate_roundtrip_and_bounds() != 0) return 1;
     if (test_wire_encode_direct_and_simd_parity() != 0) return 1;
     if (test_compute_ring_submit_and_bounds() != 0) return 1;
+    if (test_pitr_audit_codecs_and_secded_bounds() != 0) return 1;
     uint64_t cross_arch_digest = 0ULL;
     if (test_simd_parity_and_cross_arch_digest(&cross_arch_digest) != 0) return 1;
 

@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:02:18 -0600
+Subject: [PATCH] GoldLeaf: SeqLock-validated TickThread owned-section cache
+ and world-mismatch fast path
+
+
+diff --git a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+index a1e93fcb0d4b3a6783a65c96c1e4d1a5b0e9ba36..9037b997b01f1cc438697222179c83e61f358d0f 100644
+--- a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
++++ b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
+@@ -134,6 +134,58 @@ public class TickThread extends Thread {
+         return this.scratchPool;
+     }
+     // Paper end - TickThread-scoped hot-loop scratch pool
++    // GoldLeaf start - 4-slot SeqLock-validated owned-section cache per TickThread
++    private ThreadedRegionizer.ThreadedRegion<?, ?> goldleaf$cachedRegion;
++    private ThreadedRegionizer<?, ?> goldleaf$cachedRegioniser;
++    private long goldleaf$cachedTopologyEpoch = Long.MIN_VALUE;
++    private final long[] goldleaf$ownedSectionKeys = new long[4];
++    private final byte[] goldleaf$ownedSectionStates = new byte[4]; // 0 = empty, 1 = not owned, 2 = owned
++
++    public void goldleaf$clearRegionOwnershipCache() {
++        this.goldleaf$cachedRegion = null;
++        this.goldleaf$cachedRegioniser = null;
++        this.goldleaf$cachedTopologyEpoch = Long.MIN_VALUE;
++    }
++
++    private boolean goldleaf$isSectionOwnedCached(
++        final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region,
++        final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> regioniser,
++        final int sectionX,
++        final int sectionZ
++    ) {
++        final long epoch = regioniser.goldleaf$getTopologyEpoch();
++        if ((epoch & 1L) != 0L) {
++            return regioniser.getRegionAtUnsynchronised(sectionX << regioniser.sectionChunkShift, sectionZ << regioniser.sectionChunkShift) == region;
++        }
++        final int slot = (sectionX & 1) | ((sectionZ & 1) << 1);
++        final long secKey = CoordinateUtils.getChunkKey(sectionX, sectionZ);
++        if (this.goldleaf$cachedRegion == region
++            && this.goldleaf$cachedRegioniser == regioniser
++            && this.goldleaf$cachedTopologyEpoch == epoch) {
++            final byte state = this.goldleaf$ownedSectionStates[slot];
++            if (state != 0 && this.goldleaf$ownedSectionKeys[slot] == secKey) {
++                return state == 2;
++            }
++        } else {
++            this.goldleaf$cachedRegion = region;
++            this.goldleaf$cachedRegioniser = regioniser;
++            this.goldleaf$cachedTopologyEpoch = epoch;
++            this.goldleaf$ownedSectionStates[0] = 0;
++            this.goldleaf$ownedSectionStates[1] = 0;
++            this.goldleaf$ownedSectionStates[2] = 0;
++            this.goldleaf$ownedSectionStates[3] = 0;
++        }
++        final boolean owned = regioniser.getRegionAtUnsynchronised(
++            sectionX << regioniser.sectionChunkShift,
++            sectionZ << regioniser.sectionChunkShift
++        ) == region;
++        if (regioniser.goldleaf$getTopologyEpoch() == epoch) {
++            this.goldleaf$ownedSectionKeys[slot] = secKey;
++            this.goldleaf$ownedSectionStates[slot] = owned ? (byte) 2 : (byte) 1;
++        }
++        return owned;
++    }
++    // GoldLeaf end - 4-slot SeqLock-validated owned-section cache per TickThread
+ 
+     private static final AtomicInteger ID_GENERATOR = new AtomicInteger();
+ 
+@@ -192,7 +244,17 @@ public class TickThread extends Thread {
+         if (region == null) {
+             return isShutdownThread();
+         }
+-        return ((net.minecraft.server.level.ServerLevel)world).regioniser.getRegionAtUnsynchronised(chunkX, chunkZ) == region;
++        if (region.regioniser.world != world) {
++            return false;
++        }
++        final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> regioniser =
++            ((net.minecraft.server.level.ServerLevel)world).regioniser;
++        final Thread curr = Thread.currentThread();
++        if (curr instanceof TickThread tickThread) {
++            final int shift = regioniser.sectionChunkShift;
++            return tickThread.goldleaf$isSectionOwnedCached(region, regioniser, chunkX >> shift, chunkZ >> shift);
++        }
++        return regioniser.getRegionAtUnsynchronised(chunkX, chunkZ) == region;
+     }
+ 
+     public static boolean isTickThreadFor(final Level world, final AABB aabb) {
+@@ -230,19 +292,39 @@ public class TickThread extends Thread {
+         if (region == null) {
+             return isShutdownThread();
+         }
++        if (region.regioniser.world != world) {
++            return false;
++        }
+ 
+-        final int shift = ((net.minecraft.server.level.ServerLevel)world).regioniser.sectionChunkShift;
++        final ThreadedRegionizer<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> regioniser =
++            ((net.minecraft.server.level.ServerLevel)world).regioniser;
++        final int shift = regioniser.sectionChunkShift;
+ 
+         final int minSectionX = fromChunkX >> shift;
+         final int maxSectionX = toChunkX >> shift;
+         final int minSectionZ = fromChunkZ >> shift;
+         final int maxSectionZ = toChunkZ >> shift;
+ 
++        final Thread curr = Thread.currentThread();
++        if (curr instanceof TickThread tickThread) {
++            if (minSectionX == maxSectionX && minSectionZ == maxSectionZ) {
++                return tickThread.goldleaf$isSectionOwnedCached(region, regioniser, minSectionX, minSectionZ);
++            }
++            for (int secZ = minSectionZ; secZ <= maxSectionZ; ++secZ) {
++                for (int secX = minSectionX; secX <= maxSectionX; ++secX) {
++                    if (!tickThread.goldleaf$isSectionOwnedCached(region, regioniser, secX, secZ)) {
++                        return false;
++                    }
++                }
++            }
++            return true;
++        }
++
+         for (int secZ = minSectionZ; secZ <= maxSectionZ; ++secZ) {
+             for (int secX = minSectionX; secX <= maxSectionX; ++secX) {
+                 final int lowerLeftCX = secX << shift;
+                 final int lowerLeftCZ = secZ << shift;
+-                if (((net.minecraft.server.level.ServerLevel)world).regioniser.getRegionAtUnsynchronised(lowerLeftCX, lowerLeftCZ) != region) {
++                if (regioniser.getRegionAtUnsynchronised(lowerLeftCX, lowerLeftCZ) != region) {
+                     return false;
+                 }
+             }

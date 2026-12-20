@@ -933,4 +933,234 @@ void gl_wire_spread_flat2to4_avx2(const uint8_t* src1024, uint8_t* dst2048, int3
     }
 }
 
+/* =========================================================================
+ * ABI 4u: AVX2/SSE4.2 CRC-32C, LCP flat octant bitpack/unpack, SEC-DED (72,64)
+ * ========================================================================= */
+
+static const uint64_t kAvx2HammingMasks[7] = {
+    0xAB55555556AAAD5BULL,
+    0xCD9999999B33366DULL,
+    0xF1E1E1E1E3C3C78EULL,
+    0x01FE01FE03FC07F0ULL,
+    0x01FFFE0003FFF800ULL,
+    0x01FFFFFFFC000000ULL,
+    0xFE00000000000000ULL
+};
+
+static const int8_t kAvx2SyndromeToBit[128] = {
+     -1,  -1,  -1,   0,  -1,   1,   2,   3,  -1,   4,   5,   6,   7,   8,   9,  10,
+     -1,  11,  12,  13,  14,  15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25,
+     -1,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
+     41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51,  52,  53,  54,  55,  56,
+     -1,  57,  58,  59,  60,  61,  62,  63,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1
+};
+
+uint32_t gl_crc32c_avx2(const uint8_t* data, int32_t len) {
+    uint64_t crc = 0xFFFFFFFFULL;
+    int32_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t v = 0ULL;
+        memcpy(&v, data + i, 8);
+        crc = _mm_crc32_u64(crc, v);
+        i += 8;
+    }
+    while (i < len) {
+        crc = _mm_crc32_u8((uint32_t)crc, data[i]);
+        i++;
+    }
+    return (uint32_t)(crc ^ 0xFFFFFFFFULL);
+}
+
+int32_t gl_lcp_pack_flat_octant_avx2(const uint8_t* indices64, int32_t bits, uint8_t* out_packed) {
+    if (bits == 8) {
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(indices64 + 0));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(indices64 + 32));
+        _mm256_storeu_si256((__m256i*)(out_packed + 0), v0);
+        _mm256_storeu_si256((__m256i*)(out_packed + 32), v1);
+        return GL_OK;
+    }
+    if (bits == 4) {
+        for (int32_t i = 0; i < 64; i += 32) {
+            const __m256i v = _mm256_loadu_si256((const __m256i*)(indices64 + i));
+            const __m256i lo = _mm256_and_si256(v, _mm256_set1_epi16(0x000F));
+            const __m256i hi = _mm256_srli_epi16(_mm256_and_si256(v, _mm256_set1_epi16(0x0F00)), 4);
+            const __m256i packed16 = _mm256_or_si256(lo, hi);
+            const __m128i p_lo = _mm256_castsi256_si128(packed16);
+            const __m128i p_hi = _mm256_extracti128_si256(packed16, 1);
+            const __m128i bytes16 = _mm_packus_epi16(p_lo, p_hi);
+            _mm_storeu_si128((__m128i*)(out_packed + (i >> 1)), bytes16);
+        }
+        return GL_OK;
+    }
+    if (bits == 2) {
+        for (int32_t i = 0; i < 16; i++) {
+            const int32_t b = i << 2;
+            out_packed[i] = (uint8_t)((indices64[b] & 3u)
+                | ((indices64[b + 1] & 3u) << 2)
+                | ((indices64[b + 2] & 3u) << 4)
+                | ((indices64[b + 3] & 3u) << 6));
+        }
+        return GL_OK;
+    }
+    if (bits == 1) {
+        const __m256i v_one = _mm256_set1_epi8(1);
+        const __m256i lo = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)indices64), v_one), v_one);
+        const __m256i hi = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(indices64 + 32)), v_one), v_one);
+        const uint32_t m0 = (uint32_t)_mm256_movemask_epi8(lo);
+        const uint32_t m1 = (uint32_t)_mm256_movemask_epi8(hi);
+        memcpy(out_packed, &m0, 4);
+        memcpy(out_packed + 4, &m1, 4);
+        return GL_OK;
+    }
+    const int32_t slice_bytes = (64 * bits + 7) >> 3;
+    memset(out_packed, 0, (size_t)slice_bytes);
+    uint64_t acc = 0ULL;
+    int32_t acc_bits = 0;
+    int32_t out_pos = 0;
+    for (int32_t m = 0; m < 64; m++) {
+        acc |= ((uint64_t)indices64[m]) << acc_bits;
+        acc_bits += bits;
+        while (acc_bits >= 8) {
+            out_packed[out_pos++] = (uint8_t)(acc & 0xFFu);
+            acc >>= 8;
+            acc_bits -= 8;
+        }
+    }
+    if (acc_bits > 0) {
+        out_packed[out_pos] = (uint8_t)(acc & 0xFFu);
+    }
+    return GL_OK;
+}
+
+int32_t gl_lcp_unpack_flat_octant_avx2(
+    const uint8_t* slice,
+    int32_t bits,
+    const int32_t* palette,
+    int32_t pal_len,
+    int32_t* out_morton64
+) {
+    uint32_t idx64[64];
+    if (bits == 8) {
+        for (int32_t i = 0; i < 64; i += 8) {
+            const __m128i b8 = _mm_loadl_epi64((const __m128i*)(slice + i));
+            const __m256i v = _mm256_cvtepu8_epi32(b8);
+            const __m256i oob = _mm256_cmpgt_epi32(v, _mm256_set1_epi32(pal_len - 1));
+            if (GL_UNLIKELY(_mm256_movemask_epi8(oob) != 0)) {
+                return GL_ERR_CORRUPT;
+            }
+            const __m256i gathered = _mm256_i32gather_epi32(palette, v, 4);
+            _mm256_storeu_si256((__m256i*)(out_morton64 + i), gathered);
+        }
+        return GL_OK;
+    }
+    if (bits == 4) {
+        const __m256i v_max = _mm256_set1_epi32(pal_len - 1);
+        const __m128i v_nmask = _mm_set1_epi8(0x0F);
+        for (int32_t i = 0; i < 32; i += 8) {
+            const __m128i b8 = _mm_loadl_epi64((const __m128i*)(slice + i));
+            const __m128i lo = _mm_and_si128(b8, v_nmask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(b8, 4), v_nmask);
+            const __m128i interleaved = _mm_unpacklo_epi8(lo, hi);
+            const __m256i v0 = _mm256_cvtepu8_epi32(interleaved);
+            const __m256i v1 = _mm256_cvtepu8_epi32(_mm_srli_si128(interleaved, 8));
+            if (GL_UNLIKELY(_mm256_movemask_epi8(_mm256_or_si256(
+                    _mm256_cmpgt_epi32(v0, v_max), _mm256_cmpgt_epi32(v1, v_max))) != 0)) {
+                return GL_ERR_CORRUPT;
+            }
+            _mm256_storeu_si256((__m256i*)(out_morton64 + (i << 1)), _mm256_i32gather_epi32(palette, v0, 4));
+            _mm256_storeu_si256((__m256i*)(out_morton64 + (i << 1) + 8), _mm256_i32gather_epi32(palette, v1, 4));
+        }
+        return GL_OK;
+    }
+    const uint32_t mask = (1u << (uint32_t)bits) - 1u;
+    int32_t bit_pos = 0;
+    for (int32_t m = 0; m < 64; m++) {
+        const int32_t byte_idx = bit_pos >> 3;
+        const int32_t shift = bit_pos & 7;
+        uint32_t raw = (uint32_t)slice[byte_idx];
+        if (shift + bits > 8) {
+            raw |= ((uint32_t)slice[byte_idx + 1]) << 8;
+        }
+        const uint32_t idx = (raw >> (uint32_t)shift) & mask;
+        if (GL_UNLIKELY((int32_t)idx >= pal_len)) {
+            return GL_ERR_CORRUPT;
+        }
+        idx64[m] = idx;
+        bit_pos += bits;
+    }
+    for (int32_t i = 0; i < 64; i += 8) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)(idx64 + i));
+        _mm256_storeu_si256((__m256i*)(out_morton64 + i), _mm256_i32gather_epi32(palette, v, 4));
+    }
+    return GL_OK;
+}
+
+int32_t gl_lcp_secded_encode_batch_avx2(const int64_t* words, int32_t count, uint8_t* out_bytes) {
+    for (int32_t i = 0; i < count; i++) {
+        const uint64_t w = (uint64_t)words[i];
+        uint32_t pbits = 0u;
+        pbits |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[0]) & 1u) << 0;
+        pbits |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[1]) & 1u) << 1;
+        pbits |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[2]) & 1u) << 2;
+        pbits |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[3]) & 1u) << 3;
+        pbits |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[4]) & 1u) << 4;
+        pbits |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[5]) & 1u) << 5;
+        pbits |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[6]) & 1u) << 6;
+        const uint32_t overall = ((uint32_t)_mm_popcnt_u64(w) + (uint32_t)_mm_popcnt_u32(pbits)) & 1u;
+        uint8_t* dst = out_bytes + (size_t)i * 9u;
+        memcpy(dst, &w, 8);
+        dst[8] = (uint8_t)(pbits | (overall << 7));
+    }
+    return GL_OK;
+}
+
+int32_t gl_lcp_secded_decode_batch_avx2(
+    const uint8_t* in_bytes,
+    int32_t count,
+    int64_t* out_words,
+    int32_t* out_corrected1
+) {
+    int32_t corrected = 0;
+    for (int32_t i = 0; i < count; i++) {
+        const uint8_t* src = in_bytes + (size_t)i * 9u;
+        uint64_t w = 0ULL;
+        memcpy(&w, src, 8);
+        const uint32_t stored = (uint32_t)src[8];
+        const uint32_t stored_h = stored & 0x7Fu;
+        const uint32_t stored_ov = (stored >> 7) & 1u;
+        uint32_t comp_h = 0u;
+        comp_h |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[0]) & 1u) << 0;
+        comp_h |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[1]) & 1u) << 1;
+        comp_h |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[2]) & 1u) << 2;
+        comp_h |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[3]) & 1u) << 3;
+        comp_h |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[4]) & 1u) << 4;
+        comp_h |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[5]) & 1u) << 5;
+        comp_h |= ((uint32_t)_mm_popcnt_u64(w & kAvx2HammingMasks[6]) & 1u) << 6;
+        const uint32_t syn = stored_h ^ comp_h;
+        const uint32_t total_ones = ((uint32_t)_mm_popcnt_u64(w) + (uint32_t)_mm_popcnt_u32(stored_h) + stored_ov) & 1u;
+        if (syn == 0u && total_ones == 0u) {
+            out_words[i] = (int64_t)w;
+        } else if (total_ones == 1u) {
+            if (syn == 0u || (syn & (syn - 1u)) == 0u) {
+                out_words[i] = (int64_t)w;
+                corrected++;
+            } else {
+                const int32_t bit = (syn < 128u) ? (int32_t)kAvx2SyndromeToBit[syn] : -1;
+                if (bit < 0) {
+                    return GL_ERR_CORRUPT;
+                }
+                out_words[i] = (int64_t)(w ^ (1ULL << (uint32_t)bit));
+                corrected++;
+            }
+        } else {
+            return GL_ERR_CORRUPT;
+        }
+    }
+    *out_corrected1 = corrected;
+    return GL_OK;
+}
+
 #endif /* __x86_64__ || _M_X64 */

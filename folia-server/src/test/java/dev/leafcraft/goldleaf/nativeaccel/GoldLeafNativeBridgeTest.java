@@ -4,6 +4,8 @@ import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.network.LcaAntiXrayFastPath;
 import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaNativeCodecSpi;
+import io.github.dailystruggle.anvil.audit.LcauNativeCodecSpi;
+import io.github.dailystruggle.anvil.pitr.LcpNativeCodecSpi;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
@@ -34,7 +36,10 @@ class GoldLeafNativeBridgeTest {
             cfg.nativeAccel.enabled = true;
             cfg.nativeAccel.antiXray = true;
             cfg.nativeAccel.lcaCodec = true;
+            cfg.nativeAccel.pitrCodec = true;
+            cfg.nativeAccel.auditCodec = true;
         }
+        GoldLeafNativeBridge.clearThreadLocalScratch();
         if (GoldLeafNativeBridge.isAvailable()) {
             GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_AUTO);
         }
@@ -73,6 +78,8 @@ class GoldLeafNativeBridgeTest {
             assertEquals(GoldLeafNativeBridge.GL_ERR_INVALID_ARG, GoldLeafNativeBridge.setIsaOverride(GoldLeafNativeBridge.ISA_AVX512_VNNI));
         }
         assertNotNull(LcaNativeCodecSpi.active(), "GoldLeafLcaNativeCodecProvider must be discovered via ServiceLoader");
+        assertNotNull(LcauNativeCodecSpi.active(), "GoldLeafLcauNativeCodecProvider must be discovered via ServiceLoader");
+        assertNotNull(LcpNativeCodecSpi.active(), "GoldLeafLcpNativeCodecProvider must be discovered via ServiceLoader");
     }
 
     @Test
@@ -81,7 +88,11 @@ class GoldLeafNativeBridgeTest {
         assertFalse(GoldLeafNativeBridge.isAvailable());
         assertFalse(GoldLeafNativeBridge.isAntiXrayEnabled());
         assertFalse(GoldLeafNativeBridge.isLcaCodecEnabled());
+        assertFalse(GoldLeafNativeBridge.isPitrCodecEnabled());
+        assertFalse(GoldLeafNativeBridge.isAuditCodecEnabled());
         assertNull(LcaNativeCodecSpi.active());
+        assertNull(LcauNativeCodecSpi.active());
+        assertNull(LcpNativeCodecSpi.active());
 
         System.clearProperty("goldleaf.native.disable");
         assertTrue(GoldLeafNativeBridge.isAvailable());
@@ -89,6 +100,17 @@ class GoldLeafNativeBridgeTest {
         GoldLeafConfig.get().nativeAccel.antiXray = false;
         assertFalse(GoldLeafNativeBridge.isAntiXrayEnabled());
         assertTrue(GoldLeafNativeBridge.isLcaCodecEnabled());
+        assertTrue(GoldLeafNativeBridge.isPitrCodecEnabled());
+        assertTrue(GoldLeafNativeBridge.isAuditCodecEnabled());
+
+        GoldLeafConfig.get().nativeAccel.pitrCodec = false;
+        assertFalse(GoldLeafNativeBridge.isPitrCodecEnabled());
+        assertNull(LcpNativeCodecSpi.active());
+        assertNotNull(LcauNativeCodecSpi.active());
+
+        GoldLeafConfig.get().nativeAccel.auditCodec = false;
+        assertFalse(GoldLeafNativeBridge.isAuditCodecEnabled());
+        assertNull(LcauNativeCodecSpi.active());
     }
 
     @Test

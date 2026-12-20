@@ -67,6 +67,38 @@ public final class PaperCompatStatusSpi {
         }
     }
 
+    /**
+     * Timestamped immutable entity status entry stored in the bounded Global Status Plane time-series ring
+     * ({@code goldleaf-ADR-044}, {@code S-005}).
+     *
+     * @param snapshot                immutable entity status snapshot
+     * @param publishedWallTimeMillis wall-clock publish timestamp in milliseconds
+     */
+    public record TimestampedEntityStatus(
+        EntityStatusSnapshot snapshot,
+        long publishedWallTimeMillis
+    ) {
+        public TimestampedEntityStatus {
+            Objects.requireNonNull(snapshot, "snapshot");
+        }
+    }
+
+    /**
+     * Timestamped immutable server metrics entry stored in the bounded Global Status Plane metrics ring
+     * ({@code goldleaf-ADR-044}, {@code S-005}).
+     *
+     * @param snapshot                immutable server metrics snapshot
+     * @param publishedWallTimeMillis wall-clock publish timestamp in milliseconds
+     */
+    public record TimestampedServerMetrics(
+        ServerMetricsSnapshot snapshot,
+        long publishedWallTimeMillis
+    ) {
+        public TimestampedServerMetrics {
+            Objects.requireNonNull(snapshot, "snapshot");
+        }
+    }
+
     public interface Provider {
         default boolean isStatusPlaneActive() {
             return !PaperCompatLocalitySpi.isStrictLocalityMode();
@@ -82,9 +114,24 @@ public final class PaperCompatStatusSpi {
 
         @Nullable EntityStatusSnapshot getEntityStatus(UUID entityId);
 
+        default @Nullable TimestampedEntityStatus getEntityStatusAtTick(final UUID entityId, final long targetTick) {
+            return null;
+        }
+
+        default @Nullable TimestampedEntityStatus getEntityStatusAtWallTime(
+            final UUID entityId,
+            final long targetWallTimeMillis
+        ) {
+            return null;
+        }
+
         List<UUID> getOnlinePlayerIds();
 
         ServerMetricsSnapshot getServerMetrics();
+
+        default @Nullable TimestampedServerMetrics getServerMetricsAtWallTime(final long targetWallTimeMillis) {
+            return null;
+        }
 
         void recordRegionTickMetrics(long regionId, String worldId, long durationNanos, int playerCount, int chunkCount);
 
@@ -152,6 +199,23 @@ public final class PaperCompatStatusSpi {
         return (p != null && entityId != null) ? p.getEntityStatus(entityId) : null;
     }
 
+    public static @Nullable TimestampedEntityStatus getEntityStatusAtTick(final UUID entityId, final long targetTick) {
+        final Provider p = provider;
+        return (p != null && entityId != null && p.isStatusPlaneActive())
+            ? p.getEntityStatusAtTick(entityId, targetTick)
+            : null;
+    }
+
+    public static @Nullable TimestampedEntityStatus getEntityStatusAtWallTime(
+        final UUID entityId,
+        final long targetWallTimeMillis
+    ) {
+        final Provider p = provider;
+        return (p != null && entityId != null && p.isStatusPlaneActive())
+            ? p.getEntityStatusAtWallTime(entityId, targetWallTimeMillis)
+            : null;
+    }
+
     public static List<UUID> getOnlinePlayerIds() {
         final Provider p = provider;
         return p != null ? p.getOnlinePlayerIds() : List.of();
@@ -160,6 +224,13 @@ public final class PaperCompatStatusSpi {
     public static ServerMetricsSnapshot getServerMetrics() {
         final Provider p = provider;
         return p != null ? p.getServerMetrics() : ServerMetricsSnapshot.INITIAL;
+    }
+
+    public static @Nullable TimestampedServerMetrics getServerMetricsAtWallTime(final long targetWallTimeMillis) {
+        final Provider p = provider;
+        return (p != null && p.isStatusPlaneActive())
+            ? p.getServerMetricsAtWallTime(targetWallTimeMillis)
+            : null;
     }
 
     public static void recordRegionTickMetrics(

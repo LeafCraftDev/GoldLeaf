@@ -5,7 +5,6 @@ import dev.leafcraft.goldleaf.scheduler.ChunkFarmPinEvaluator;
 import dev.leafcraft.goldleaf.scheduler.RegionChunkPacer;
 import dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure;
 import dev.leafcraft.goldleaf.sharding.ShardPlacementPolicy;
-import dev.leafcraft.goldleaf.telemetry.ChunkExecutionMask;
 import dev.leafcraft.goldleaf.threading.GoldLeafContextualRegionSplitPolicy;
 import dev.leafcraft.goldleaf.threading.RegionReadOnlyFanOut;
 import io.papermc.paper.spi.ChunkActivityCounters;
@@ -103,21 +102,21 @@ final class AnarchyCrowdAndBackpressureCanaryTest {
         for (int i = 0; i < 64; i++) {
             final long k = packChunkKey(i, 0);
             for (int t = 0; t < 3; t++) {
-                assertFalse(evaluator.shouldPinChunk(k, 100L + t, 0, 2, 0, ChunkExecutionMask.NONE, 18.0D));
+                assertFalse(evaluator.shouldPinChunk(k, 100L + t, 0, 2, 0, 18.0D));
             }
         }
         assertEquals(0, evaluator.pinnedCount(), "64 idle-hopper chunks must pin 0 slots");
 
         final long farmKey = packChunkKey(500, 500);
-        assertFalse(evaluator.shouldPinChunk(farmKey, 120L, 0, 2, 1, ChunkExecutionMask.NONE, 18.0D));
-        assertFalse(evaluator.shouldPinChunk(farmKey, 121L, 0, 2, 1, ChunkExecutionMask.NONE, 18.0D));
-        assertTrue(evaluator.shouldPinChunk(farmKey, 122L, 0, 2, 1, ChunkExecutionMask.NONE, 18.0D));
+        assertFalse(evaluator.shouldPinChunk(farmKey, 120L, 0, 2, 1, 18.0D));
+        assertFalse(evaluator.shouldPinChunk(farmKey, 121L, 0, 2, 1, 18.0D));
+        assertTrue(evaluator.shouldPinChunk(farmKey, 122L, 0, 2, 1, 18.0D));
         assertTrue(evaluator.isPinned(farmKey, 122L));
 
         // 49 ms emergency MSPT immediately suppresses both shouldPinChunk and isPinned
-        assertFalse(evaluator.shouldPinChunk(farmKey, 123L, 0, 2, 1, ChunkExecutionMask.NONE, 49.0D));
+        assertFalse(evaluator.shouldPinChunk(farmKey, 123L, 0, 2, 1, 49.0D));
         assertFalse(evaluator.isPinned(farmKey, 123L));
-        assertTrue(evaluator.shouldPinChunk(farmKey, 124L, 0, 2, 1, ChunkExecutionMask.NONE, 30.0D));
+        assertTrue(evaluator.shouldPinChunk(farmKey, 124L, 0, 2, 1, 30.0D));
         assertTrue(evaluator.isPinned(farmKey, 124L));
 
         // 520-chunk baseline sweep never evicts pinned farm baseline or causes false >256 disqualification

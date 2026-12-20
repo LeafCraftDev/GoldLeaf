@@ -431,4 +431,43 @@ class LcaChunkResidencyCacheTest {
         assertEquals(2, byteBound.residentCount());
         assertEquals(1L, byteBound.cleanBudgetEvictions());
     }
+
+    @Test
+    void dirtyIndexPromotionOverwritesAndDirectHandleUnloadFence() {
+        final LcaResidencyManager mgr = new LcaResidencyManager(64);
+        final long epochBefore = mgr.installEpoch();
+        assertNull(mgr.resolveChunkHandle("minecraft:overworld", 5, -2));
+
+        mgr.installBaseFrame("minecraft:overworld", 5, -2, dummyFrame(4189, 24));
+        assertTrue(mgr.installEpoch() > epochBefore);
+
+        final ca.spottedleaf.moonrise.spi.ChunkResidencySpi.ChunkEditHandle handle =
+            mgr.resolveChunkHandle("minecraft:overworld", 5, -2);
+        assertNotNull(handle);
+        assertTrue(handle.isValid());
+
+        // Write 512 distinct voxels (> 32 threshold) to promote to O(1) short[4096] index, then overwrite all 512
+        for (int pos12 = 0; pos12 < 512; pos12++) {
+            assertTrue(handle.recordBlockEdited(2, pos12, 100 + pos12));
+        }
+        for (int pos12 = 0; pos12 < 512; pos12++) {
+            assertTrue(handle.recordBlockEdited(2, pos12, 1000 + pos12));
+        }
+        assertEquals(1024L, mgr.totalDirtyVoxelsRecorded());
+
+        final LcaChunkResidencyCache cache = mgr.getCacheIfPresent("minecraft:overworld");
+        assertNotNull(cache);
+        final long key = ChunkPos.pack(5, -2);
+        for (int pos12 = 0; pos12 < 512; pos12++) {
+            assertEquals(
+                1000 + pos12,
+                cache.readLiveRuntimeStateId(key, 2, pos12 & 15, (pos12 >>> 8) & 15, (pos12 >>> 4) & 15)
+            );
+        }
+
+        // Unload fences the cached handle immediately (S-002)
+        mgr.onChunkUnloaded("minecraft:overworld", 5, -2);
+        assertFalse(handle.isValid());
+        assertFalse(handle.recordBlockEdited(2, 0, 42));
+    }
 }

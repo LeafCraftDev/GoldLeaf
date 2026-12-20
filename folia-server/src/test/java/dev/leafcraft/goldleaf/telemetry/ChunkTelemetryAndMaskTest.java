@@ -53,8 +53,8 @@ class ChunkTelemetryAndMaskTest {
         assertTrue(ChunkTickTelemetry.registerListener(faulty));
         assertTrue(ChunkTickTelemetry.registerListener(healthy));
 
-        ChunkTickTelemetry.dispatchPhaseSample(1L, "world", 3, -4, ChunkTickPhase.REDSTONE, 1_500L);
-        ChunkTickTelemetry.dispatchPhaseSample(1L, "world", 3, -4, ChunkTickPhase.HOPPER, 2_500L);
+        ChunkTickTelemetry.dispatchRegionPhaseSample(1L, "world", 3, -4, ChunkTickPhase.SCHEDULED_TICK, 1_500L);
+        ChunkTickTelemetry.dispatchRegionPhaseSample(1L, "world", 3, -4, ChunkTickPhase.BLOCK_ENTITY, 2_500L);
 
         assertEquals(1, faultyCalls.get(), "faulty listener must be quarantined after first throw");
         assertEquals(4_000L, healthyTotalNanos.get(), "healthy listener must continue receiving samples");
@@ -62,7 +62,7 @@ class ChunkTelemetryAndMaskTest {
     }
 
     @Test
-    void activityCountersDrainAndResetCleanly() {
+    void activityCountersSnapshotIsNonDestructiveAcrossMultipleConsumers() {
         final ChunkActivityCounters counters = new ChunkActivityCounters();
         counters.recordRedstoneUpdate();
         counters.recordRedstoneUpdate();
@@ -71,46 +71,33 @@ class ChunkTelemetryAndMaskTest {
         counters.recordBlockGrowth();
         counters.recordEntityTick();
 
-        final ChunkActivityCounters.Snapshot snap = counters.drainSnapshot();
-        assertFalse(snap.isEmpty());
-        assertEquals(2, snap.redstoneUpdates());
-        assertEquals(1, snap.hopperTransfers());
-        assertEquals(1, snap.pistonMoves());
-        assertEquals(1, snap.blockGrowths());
-        assertEquals(1, snap.entityTicks());
+        final ChunkActivityCounters.Snapshot firstRead = counters.snapshot();
+        final ChunkActivityCounters.Snapshot secondRead = counters.snapshot();
+        assertFalse(firstRead.isEmpty());
+        assertEquals(firstRead, secondRead, "non-destructive snapshot must not steal counts from other readers");
+        assertEquals(2L, firstRead.redstoneUpdates());
+        assertEquals(1L, firstRead.hopperTransfers());
+        assertEquals(1L, firstRead.pistonMoves());
+        assertEquals(1L, firstRead.blockGrowths());
+        assertEquals(1L, firstRead.entityTicks());
 
-        assertTrue(counters.drainSnapshot().isEmpty());
+        counters.recordHopperTransfer();
+        final ChunkActivityCounters.Snapshot afterIncrement = counters.snapshot();
+        assertEquals(2L, afterIncrement.hopperTransfers());
+        assertEquals(1L, afterIncrement.hopperTransfers() - secondRead.hopperTransfers());
+
+        counters.reset();
+        assertTrue(counters.snapshot().isEmpty());
     }
 
     @Test
-    void executionMaskRespectsVanillaDefaultAndSpecialistOrPistonExemptions() {
-        // Vanilla default (0) never suppresses
-        assertFalse(ChunkExecutionMask.isSuppressed(ChunkExecutionMask.NONE, (byte) 0, ChunkExecutionMask.SUPPRESS_REDSTONE));
-        assertFalse(ChunkExecutionMask.isSuppressed(ChunkExecutionMask.NONE, (byte) 0, ChunkExecutionMask.SUPPRESS_HOPPERS));
-        assertFalse(ChunkExecutionMask.isSuppressed(ChunkExecutionMask.NONE, (byte) 0, ChunkExecutionMask.SUPPRESS_PISTONS));
-
-        // Direct suppression without exemptions
-        assertTrue(ChunkExecutionMask.isSuppressed(ChunkExecutionMask.SUPPRESS_HOPPERS, (byte) 0, ChunkExecutionMask.SUPPRESS_HOPPERS));
-        assertTrue(ChunkExecutionMask.isSuppressed(ChunkExecutionMask.SUPPRESS_PISTONS, (byte) 0, ChunkExecutionMask.SUPPRESS_PISTONS));
-
-        // Specialist hopper & piston contraption exemptions bypass suppression
-        assertFalse(ChunkExecutionMask.isSuppressed(
-            ChunkExecutionMask.SUPPRESS_HOPPERS | ChunkExecutionMask.VIRTUALIZED_BLACKBOX,
-            ChunkExecutionMask.EXEMPT_SPECIALIST,
-            ChunkExecutionMask.SUPPRESS_HOPPERS
-        ));
-        assertFalse(ChunkExecutionMask.isSuppressed(
-            ChunkExecutionMask.SUPPRESS_PISTONS | ChunkExecutionMask.VIRTUALIZED_BLACKBOX,
-            ChunkExecutionMask.EXEMPT_PISTON,
-            ChunkExecutionMask.SUPPRESS_PISTONS
-        ));
-
-        // Virtualized blackbox suppresses non-exempt redstone
-        assertTrue(ChunkExecutionMask.isSuppressed(
-            ChunkExecutionMask.VIRTUALIZED_BLACKBOX,
-            ChunkExecutionMask.EXEMPT_SPECIALIST,
-            ChunkExecutionMask.SUPPRESS_REDSTONE
-        ));
+    void telemetryPhaseEnumOnlyExposesMeasuredRegionPhases() {
+        assertEquals(4, ChunkTickPhase.values().length);
+        assertEquals(4, io.papermc.paper.telemetry.ChunkTelemetryService.TickPhase.values().length);
+        assertEquals(ChunkTickPhase.ENTITY.ordinal(), io.papermc.paper.spi.PaperTelemetrySpi.PHASE_ENTITY);
+        assertEquals(ChunkTickPhase.BLOCK_ENTITY.ordinal(), io.papermc.paper.spi.PaperTelemetrySpi.PHASE_BLOCK_ENTITY);
+        assertEquals(ChunkTickPhase.SCHEDULED_TICK.ordinal(), io.papermc.paper.spi.PaperTelemetrySpi.PHASE_SCHEDULED_TICK);
+        assertEquals(ChunkTickPhase.RANDOM_TICK.ordinal(), io.papermc.paper.spi.PaperTelemetrySpi.PHASE_RANDOM_TICK);
     }
 
     @Test
@@ -137,24 +124,21 @@ class ChunkTelemetryAndMaskTest {
     }
 
     @Test
-    void unregisteringOrQuarantiningListenerBumpsMaskEpochToInvalidateStaleMasks() {
-        final long initialEpoch = ChunkTickTelemetry.currentMaskEpoch();
+    void unregisteringOrQuarantiningLastListenerReturnsTelemetryToIdleState() {
         final RegionTickTelemetryListener listener = (r, w, x, z, p, ns) -> {};
         assertTrue(ChunkTickTelemetry.registerListener(listener));
-        assertEquals(initialEpoch, ChunkTickTelemetry.currentMaskEpoch());
+        assertTrue(ChunkTickTelemetry.isActive());
 
-        // Unregistering must monotonically bump the mask epoch (DSN-1)
         assertTrue(ChunkTickTelemetry.unregisterListener(listener));
-        final long afterUnregister = ChunkTickTelemetry.currentMaskEpoch();
-        assertTrue(afterUnregister > initialEpoch, "unregisterListener must bump maskEpoch");
+        assertFalse(ChunkTickTelemetry.isActive(), "telemetryActive must return to false when last listener unregisters");
 
-        // Quarantine on throwing listener must also bump the mask epoch
         final RegionTickTelemetryListener faulty = (r, w, x, z, p, ns) -> {
             throw new RuntimeException("boom");
         };
         assertTrue(ChunkTickTelemetry.registerListener(faulty));
-        ChunkTickTelemetry.dispatchPhaseSample(1L, "world", 0, 0, ChunkTickPhase.ENTITY, 100L);
-        assertTrue(ChunkTickTelemetry.currentMaskEpoch() > afterUnregister, "quarantine must bump maskEpoch");
+        assertTrue(ChunkTickTelemetry.isActive());
+        ChunkTickTelemetry.dispatchRegionPhaseSample(1L, "world", 0, 0, ChunkTickPhase.ENTITY, 100L);
+        assertFalse(ChunkTickTelemetry.isActive(), "quarantining last listener must return telemetryActive to false");
     }
 
     @Test
@@ -162,7 +146,7 @@ class ChunkTelemetryAndMaskTest {
         final GoldLeafChunkTelemetryService service = GoldLeafChunkTelemetryService.instance();
         final AtomicLong receivedNanos = new AtomicLong();
         final io.papermc.paper.telemetry.ChunkTelemetryService.PhaseListener apiListener =
-            (regionId, world, cx, cz, phase, nanos) -> {
+            (regionId, world, centerX, centerZ, phase, nanos) -> {
                 if (phase == io.papermc.paper.telemetry.ChunkTelemetryService.TickPhase.ENTITY) {
                     receivedNanos.addAndGet(nanos);
                 }
@@ -173,7 +157,7 @@ class ChunkTelemetryAndMaskTest {
         assertTrue(service.isTelemetryActive());
         assertFalse(service.registerPhaseListener(apiListener)); // duplicate rejected
 
-        ChunkTickTelemetry.dispatchPhaseSample(7L, "minecraft:overworld", 2, -3, ChunkTickPhase.ENTITY, 4_200L);
+        ChunkTickTelemetry.dispatchRegionPhaseSample(7L, "minecraft:overworld", 2, -3, ChunkTickPhase.ENTITY, 4_200L);
         assertEquals(4_200L, receivedNanos.get());
 
         assertTrue(service.unregisterPhaseListener(apiListener));

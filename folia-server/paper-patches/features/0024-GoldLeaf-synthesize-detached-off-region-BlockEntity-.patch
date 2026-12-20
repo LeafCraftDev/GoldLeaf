@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:14:28 -0600
+Subject: [PATCH] GoldLeaf: synthesize detached off-region BlockEntity snapshot
+ and defer CraftBlockEntityState#update
+
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java
+index ff4ba78611dfccfbc6f2a461e81ea8845c86d984..b68ba73654524333ba875a6765668b352274270c 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockEntityState.java
+@@ -185,6 +185,14 @@ public abstract class CraftBlockEntityState<T extends BlockEntity> extends Craft
+ 
+     @Override
+     public boolean update(boolean force, boolean applyPhysics) {
++        if (this.isPlaced()
++            && this.getWorldHandle() instanceof ServerLevel serverWorld
++            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverWorld, this.getPosition())
++            && io.papermc.paper.spi.PaperCompatLocalitySpi.isEngineManagedLocalityActive()) {
++            // super.update queues () -> this.update(force, applyPhysics) onto the owning region; avoid off-region getBlockEntity access.
++            return super.update(force, applyPhysics);
++        }
++
+         boolean result = super.update(force, applyPhysics);
+ 
+         if (result && this.isPlaced()) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java
+index 244d36eff407dfdef63a2b30156dca67f5d96901..1f2f1597db816d923a3379dac6dc641875120541 100644
+--- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java
++++ b/src/main/java/org/bukkit/craftbukkit/block/CraftBlockStates.java
+@@ -211,6 +211,11 @@ public final class CraftBlockStates {
+             io.papermc.paper.spi.PaperCompatLocalitySpi.recordImplicitReadAudit("Block#getState");
+             final net.minecraft.world.level.chunk.LevelChunk loadedChunk = serverLevel.getChunkIfLoaded(pos.getX() >> 4, pos.getZ() >> 4);
+             blockEntity = loadedChunk != null ? loadedChunk.getBlockEntity(pos, net.minecraft.world.level.chunk.LevelChunk.EntityCreationType.CHECK) : null;
++            final BlockEntityType<?> expectedType = CraftBlockStates.getBlockEntityType(CraftBlockType.minecraftToBukkit(state.getBlock()));
++            if (expectedType != null && (blockEntity == null || blockEntity.getType() != expectedType)) {
++                // Pending off-region RYOW setType may not have drained to the owning region yet; synthesize a detached BlockEntity snapshot.
++                blockEntity = expectedType.create(pos, state);
++            }
+         } else {
+             blockEntity = craftBlock.getLevel().getBlockEntity(pos);
+         }

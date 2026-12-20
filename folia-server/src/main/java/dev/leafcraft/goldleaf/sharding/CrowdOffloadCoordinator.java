@@ -1,5 +1,8 @@
 package dev.leafcraft.goldleaf.sharding;
 
+import io.github.dailystruggle.anvil.kinematics.ActorHitboxRing;
+import io.github.dailystruggle.anvil.kinematics.RewoundAabbCursor;
+
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -116,38 +119,52 @@ public final class CrowdOffloadCoordinator {
     }
 
     private static final class HitboxRingBuffer {
-        final HitboxSample[] samples = new HitboxSample[HITBOX_RING_CAPACITY];
-        int head = 0;
-        int size = 0;
+        final ActorHitboxRing ring = new ActorHitboxRing(ActorHitboxRing.HARD_MAX_REWIND_MS);
+        String worldId = null;
         long lastUpdatedMs = 0L;
 
-        synchronized void record(final HitboxSample sample) {
-            this.samples[this.head] = sample;
-            this.head = (this.head + 1) % HITBOX_RING_CAPACITY;
-            if (this.size < HITBOX_RING_CAPACITY) {
-                this.size++;
+        synchronized void record(final String sampleWorldId, final double x, final double y, final double z, final long timestampMs) {
+            if (this.worldId != null && !this.worldId.equals(sampleWorldId)) {
+                this.ring.purge();
             }
-            this.lastUpdatedMs = sample.timestampMs();
+            this.worldId = sampleWorldId;
+            this.ring.record(
+                timestampMs * 1_000_000L,
+                x - DEFAULT_PLAYER_HITBOX_RADIUS,
+                y,
+                z - DEFAULT_PLAYER_HITBOX_RADIUS,
+                x + DEFAULT_PLAYER_HITBOX_RADIUS,
+                y + 1.8D,
+                z + DEFAULT_PLAYER_HITBOX_RADIUS
+            );
+            this.lastUpdatedMs = timestampMs;
         }
 
         synchronized void clear() {
-            for (int i = 0; i < HITBOX_RING_CAPACITY; i++) {
-                this.samples[i] = null;
-            }
-            this.head = 0;
-            this.size = 0;
+            this.ring.purge();
+            this.worldId = null;
         }
 
-        synchronized List<HitboxSample> snapshotOrdered() {
-            final List<HitboxSample> out = new ArrayList<>(this.size);
-            final int start = (this.head - this.size + HITBOX_RING_CAPACITY) % HITBOX_RING_CAPACITY;
-            for (int i = 0; i < this.size; i++) {
-                final HitboxSample s = this.samples[(start + i) % HITBOX_RING_CAPACITY];
-                if (s != null) {
-                    out.add(s);
-                }
+        synchronized int size() {
+            return this.ring.sampleCount();
+        }
+
+        synchronized boolean query(
+            final String expectedWorldId,
+            final long nowMs,
+            final long targetTsMs,
+            final int clampedRewindMs,
+            final int maxWindowMs,
+            final RewoundAabbCursor out
+        ) {
+            if (this.worldId == null || !this.worldId.equals(expectedWorldId)) {
+                return false;
             }
-            return out;
+            if (!this.ring.queryRewound(nowMs * 1_000_000L, targetTsMs * 1_000_000L, clampedRewindMs, out)) {
+                return false;
+            }
+            final long sampleMs = out.sampleNanoTime / 1_000_000L;
+            return (nowMs - sampleMs) <= Math.max(maxWindowMs, clampedRewindMs);
         }
     }
 
@@ -453,7 +470,7 @@ public final class CrowdOffloadCoordinator {
             evictOldestHitboxPlayer();
         }
         this.hitboxHistory.computeIfAbsent(playerId, ignored -> new HitboxRingBuffer())
-            .record(new HitboxSample(worldId, x, y, z, timestampMs));
+            .record(worldId, x, y, z, timestampMs);
     }
 
     /**
@@ -475,9 +492,7 @@ public final class CrowdOffloadCoordinator {
         if (buf == null) {
             return 0;
         }
-        synchronized (buf) {
-            return buf.size;
-        }
+        return buf.size();
     }
 
     /**
@@ -505,40 +520,14 @@ public final class CrowdOffloadCoordinator {
         final int rawRewind = Math.max(0, Math.max(0, rttMs) / 2 + Math.max(0, interpDelayMs));
         final int clampedRewindMs = Math.min(rawRewind, Math.max(0, combatRewindMaxMs));
         final long targetTs = nowMs - clampedRewindMs;
-        final long minAllowedTs = nowMs - Math.max(combatHistoryWindowMs, clampedRewindMs);
 
-        final List<HitboxSample> ordered = buf.snapshotOrdered();
-        HitboxSample before = null;
-        HitboxSample after = null;
-        for (final HitboxSample sample : ordered) {
-            if (!worldId.equals(sample.worldId()) || sample.timestampMs() < minAllowedTs) {
-                continue;
-            }
-            if (sample.timestampMs() <= targetTs) {
-                before = sample;
-            } else {
-                after = sample;
-                break;
-            }
-        }
-        if (before == null && after == null) {
+        final RewoundAabbCursor cursor = new RewoundAabbCursor();
+        if (!buf.query(worldId, nowMs, targetTs, clampedRewindMs, combatHistoryWindowMs, cursor)) {
             return new RewindPreFilterResult(false, 0.0D, 0.0D, 0.0D, clampedRewindMs, "expired_or_wrong_world");
         }
-        final double rx;
-        final double ry;
-        final double rz;
-        if (before != null && after != null && after.timestampMs() > before.timestampMs()) {
-            final double alpha = (double) (targetTs - before.timestampMs())
-                / (double) (after.timestampMs() - before.timestampMs());
-            rx = before.x() + (after.x() - before.x()) * alpha;
-            ry = before.y() + (after.y() - before.y()) * alpha;
-            rz = before.z() + (after.z() - before.z()) * alpha;
-        } else {
-            final HitboxSample anchor = before != null ? before : after;
-            rx = anchor.x();
-            ry = anchor.y();
-            rz = anchor.z();
-        }
+        final double rx = cursor.centerX();
+        final double ry = cursor.minY;
+        final double rz = cursor.centerZ();
         final double dx = attackerEyeX - rx;
         final double dy = attackerEyeY - ry;
         final double dz = attackerEyeZ - rz;

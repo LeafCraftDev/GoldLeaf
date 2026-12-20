@@ -1236,4 +1236,177 @@ void gl_wire_spread_flat2to4_neon(const uint8_t* src1024, uint8_t* dst2048, int3
     }
 }
 
+/* =========================================================================
+ * ABI 4u: ARM64 NEON LCP flat octant bitpack/unpack & SEC-DED (72,64)
+ * ========================================================================= */
+
+static const uint64_t kNeonHammingMasks[7] = {
+    0xAB55555556AAAD5BULL,
+    0xCD9999999B33366DULL,
+    0xF1E1E1E1E3C3C78EULL,
+    0x01FE01FE03FC07F0ULL,
+    0x01FFFE0003FFF800ULL,
+    0x01FFFFFFFC000000ULL,
+    0xFE00000000000000ULL
+};
+
+static const int8_t kNeonSyndromeToBit[128] = {
+     -1,  -1,  -1,   0,  -1,   1,   2,   3,  -1,   4,   5,   6,   7,   8,   9,  10,
+     -1,  11,  12,  13,  14,  15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25,
+     -1,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
+     41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51,  52,  53,  54,  55,  56,
+     -1,  57,  58,  59,  60,  61,  62,  63,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1
+};
+
+static inline uint32_t gl_neon_popcnt64(uint64_t x) {
+    const uint8x8_t v = vcnt_u8(vreinterpret_u8_u64(vdup_n_u64(x)));
+    return (uint32_t)vaddv_u8(v);
+}
+
+int32_t gl_lcp_pack_flat_octant_neon(const uint8_t* indices64, int32_t bits, uint8_t* out_packed) {
+    if (bits == 8) {
+        for (int32_t i = 0; i < 64; i += 16) {
+            vst1q_u8(out_packed + i, vld1q_u8(indices64 + i));
+        }
+        return GL_OK;
+    }
+    if (bits == 4) {
+        const uint8x16_t v_nmask = vdupq_n_u8(0x0Fu);
+        for (int32_t i = 0; i < 64; i += 32) {
+            const uint8x16x2_t d = vld2q_u8(indices64 + i);
+            const uint8x16_t lo = vandq_u8(d.val[0], v_nmask);
+            const uint8x16_t hi = vshlq_n_u8(vandq_u8(d.val[1], v_nmask), 4);
+            vst1q_u8(out_packed + (i >> 1), vorrq_u8(lo, hi));
+        }
+        return GL_OK;
+    }
+    const int32_t slice_bytes = (64 * bits + 7) >> 3;
+    memset(out_packed, 0, (size_t)slice_bytes);
+    uint64_t acc = 0ULL;
+    int32_t acc_bits = 0;
+    int32_t out_pos = 0;
+    for (int32_t m = 0; m < 64; m++) {
+        acc |= ((uint64_t)indices64[m]) << acc_bits;
+        acc_bits += bits;
+        while (acc_bits >= 8) {
+            out_packed[out_pos++] = (uint8_t)(acc & 0xFFu);
+            acc >>= 8;
+            acc_bits -= 8;
+        }
+    }
+    if (acc_bits > 0) {
+        out_packed[out_pos] = (uint8_t)(acc & 0xFFu);
+    }
+    return GL_OK;
+}
+
+int32_t gl_lcp_unpack_flat_octant_neon(
+    const uint8_t* slice,
+    int32_t bits,
+    const int32_t* palette,
+    int32_t pal_len,
+    int32_t* out_morton64
+) {
+    if (bits == 8) {
+        for (int32_t i = 0; i < 64; i++) {
+            const int32_t idx = (int32_t)slice[i];
+            if (GL_UNLIKELY(idx >= pal_len)) return GL_ERR_CORRUPT;
+            out_morton64[i] = palette[idx];
+        }
+        return GL_OK;
+    }
+    if (bits == 4) {
+        const uint8x16_t v_nmask = vdupq_n_u8(0x0Fu);
+        for (int32_t i = 0; i < 32; i += 16) {
+            const uint8x16_t v = vld1q_u8(slice + i);
+            uint8_t lo[16], hi[16];
+            vst1q_u8(lo, vandq_u8(v, v_nmask));
+            vst1q_u8(hi, vshrq_n_u8(v, 4));
+            for (int32_t k = 0; k < 16; k++) {
+                if (GL_UNLIKELY((int32_t)lo[k] >= pal_len || (int32_t)hi[k] >= pal_len)) {
+                    return GL_ERR_CORRUPT;
+                }
+                out_morton64[(i + k) * 2] = palette[lo[k]];
+                out_morton64[(i + k) * 2 + 1] = palette[hi[k]];
+            }
+        }
+        return GL_OK;
+    }
+    const uint32_t mask = (1u << (uint32_t)bits) - 1u;
+    int32_t bit_pos = 0;
+    for (int32_t m = 0; m < 64; m++) {
+        const int32_t byte_idx = bit_pos >> 3;
+        const int32_t shift = bit_pos & 7;
+        uint32_t raw = (uint32_t)slice[byte_idx];
+        if (shift + bits > 8) {
+            raw |= ((uint32_t)slice[byte_idx + 1]) << 8;
+        }
+        const uint32_t idx = (raw >> (uint32_t)shift) & mask;
+        if (GL_UNLIKELY((int32_t)idx >= pal_len)) {
+            return GL_ERR_CORRUPT;
+        }
+        out_morton64[m] = palette[idx];
+        bit_pos += bits;
+    }
+    return GL_OK;
+}
+
+int32_t gl_lcp_secded_encode_batch_neon(const int64_t* words, int32_t count, uint8_t* out_bytes) {
+    for (int32_t i = 0; i < count; i++) {
+        const uint64_t w = (uint64_t)words[i];
+        uint32_t pbits = 0u;
+        for (int32_t p = 0; p < 7; p++) {
+            pbits |= (gl_neon_popcnt64(w & kNeonHammingMasks[p]) & 1u) << (uint32_t)p;
+        }
+        const uint32_t overall = (gl_neon_popcnt64(w) + (uint32_t)gl_popcount32(pbits)) & 1u;
+        uint8_t* dst = out_bytes + (size_t)i * 9u;
+        memcpy(dst, &w, 8);
+        dst[8] = (uint8_t)(pbits | (overall << 7));
+    }
+    return GL_OK;
+}
+
+int32_t gl_lcp_secded_decode_batch_neon(
+    const uint8_t* in_bytes,
+    int32_t count,
+    int64_t* out_words,
+    int32_t* out_corrected1
+) {
+    int32_t corrected = 0;
+    for (int32_t i = 0; i < count; i++) {
+        const uint8_t* src = in_bytes + (size_t)i * 9u;
+        uint64_t w = 0ULL;
+        memcpy(&w, src, 8);
+        const uint32_t stored = (uint32_t)src[8];
+        const uint32_t stored_h = stored & 0x7Fu;
+        const uint32_t stored_ov = (stored >> 7) & 1u;
+        uint32_t comp_h = 0u;
+        for (int32_t p = 0; p < 7; p++) {
+            comp_h |= (gl_neon_popcnt64(w & kNeonHammingMasks[p]) & 1u) << (uint32_t)p;
+        }
+        const uint32_t syn = stored_h ^ comp_h;
+        const uint32_t total_ones = (gl_neon_popcnt64(w) + (uint32_t)gl_popcount32(stored_h) + stored_ov) & 1u;
+        if (syn == 0u && total_ones == 0u) {
+            out_words[i] = (int64_t)w;
+        } else if (total_ones == 1u) {
+            if (syn == 0u || (syn & (syn - 1u)) == 0u) {
+                out_words[i] = (int64_t)w;
+                corrected++;
+            } else {
+                const int32_t bit = (syn < 128u) ? (int32_t)kNeonSyndromeToBit[syn] : -1;
+                if (bit < 0) return GL_ERR_CORRUPT;
+                out_words[i] = (int64_t)(w ^ (1ULL << (uint32_t)bit));
+                corrected++;
+            }
+        } else {
+            return GL_ERR_CORRUPT;
+        }
+    }
+    *out_corrected1 = corrected;
+    return GL_OK;
+}
+
 #endif /* __aarch64__ || _M_ARM64 */

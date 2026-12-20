@@ -5,6 +5,8 @@ import io.papermc.paper.spi.PaperCompatStatusSpi;
 import io.papermc.paper.spi.PaperCompatStatusSpi.EntityStatusSnapshot;
 import io.papermc.paper.spi.PaperCompatStatusSpi.RegionStatusDelta;
 import io.papermc.paper.spi.PaperCompatStatusSpi.ServerMetricsSnapshot;
+import io.papermc.paper.spi.PaperCompatStatusSpi.TimestampedEntityStatus;
+import io.papermc.paper.spi.PaperCompatStatusSpi.TimestampedServerMetrics;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
@@ -15,7 +17,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongSupplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -40,6 +45,8 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
 
     private static final double NANOS_PER_MS = 1_000_000.0D;
     private static final double TARGET_TICK_MS = 50.0D;
+    public static final int ENTITY_HISTORY_RING_CAPACITY = 64;
+    public static final int METRICS_HISTORY_RING_CAPACITY = 128;
     private static final VarHandle METRICS_HANDLE;
     private static final VarHandle ROSTER_HANDLE;
 
@@ -56,9 +63,12 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
     private static final GlobalStatusPlane GLOBAL = new GlobalStatusPlane();
 
     private final ConcurrentHashMap<UUID, EntityStatusSnapshot> entityTable = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, EntityHistoryRing> entityHistory = new ConcurrentHashMap<>();
+    private final MetricsHistoryRing metricsHistory = new MetricsHistoryRing(METRICS_HISTORY_RING_CAPACITY);
     private final ConcurrentLinkedQueue<RegionStatusDelta> deltaQueue = new ConcurrentLinkedQueue<>();
     private final Set<UUID> mutableRosterIds = new LinkedHashSet<>();
     private final Object rosterSwapMonitor = new Object();
+    private final LongSupplier wallClockMillis;
 
     @SuppressWarnings("unused") // accessed via ROSTER_HANDLE
     private List<UUID> onlineRoster = List.of();
@@ -77,6 +87,11 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
     private volatile boolean explicitConsumerSubscribed = false;
 
     public GlobalStatusPlane() {
+        this(System::currentTimeMillis);
+    }
+
+    public GlobalStatusPlane(final LongSupplier wallClockMillis) {
+        this.wallClockMillis = Objects.requireNonNull(wallClockMillis, "wallClockMillis");
     }
 
     public static GlobalStatusPlane global() {
@@ -100,6 +115,7 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
         }
         // Seed per-UUID record BEFORE swapping roster so no off-region reader ever sees a cold-miss null.
         this.entityTable.put(initialSnapshot.entityId(), initialSnapshot);
+        recordEntityHistory(initialSnapshot, this.wallClockMillis.getAsLong());
         synchronized (this.rosterSwapMonitor) {
             if (this.mutableRosterIds.add(initialSnapshot.entityId())) {
                 ROSTER_HANDLE.setRelease(this, List.copyOf(this.mutableRosterIds));
@@ -128,6 +144,7 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
             }
         }
         this.entityTable.remove(playerId);
+        this.entityHistory.remove(playerId);
     }
 
     /**
@@ -145,8 +162,10 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
             final UUID id = delta.snapshot().entityId();
             if (delta.removed()) {
                 this.entityTable.remove(id);
+                this.entityHistory.remove(id);
             } else {
                 this.entityTable.put(id, delta.snapshot());
+                recordEntityHistory(delta.snapshot(), this.wallClockMillis.getAsLong());
             }
             drained++;
         }
@@ -165,6 +184,27 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
     }
 
     @Override
+    public @Nullable TimestampedEntityStatus getEntityStatusAtTick(final UUID entityId, final long targetTick) {
+        if (entityId == null || !isStatusPlaneActive()) {
+            return null;
+        }
+        final EntityHistoryRing ring = this.entityHistory.get(entityId);
+        return ring != null ? ring.findAtOrBeforeTick(targetTick) : null;
+    }
+
+    @Override
+    public @Nullable TimestampedEntityStatus getEntityStatusAtWallTime(
+        final UUID entityId,
+        final long targetWallTimeMillis
+    ) {
+        if (entityId == null || !isStatusPlaneActive()) {
+            return null;
+        }
+        final EntityHistoryRing ring = this.entityHistory.get(entityId);
+        return ring != null ? ring.findAtOrBeforeWallTime(targetWallTimeMillis) : null;
+    }
+
+    @Override
     @SuppressWarnings("unchecked")
     public List<UUID> getOnlinePlayerIds() {
         if (!isStatusPlaneActive()) {
@@ -176,6 +216,14 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
     @Override
     public ServerMetricsSnapshot getServerMetrics() {
         return (ServerMetricsSnapshot) METRICS_HANDLE.getAcquire(this);
+    }
+
+    @Override
+    public @Nullable TimestampedServerMetrics getServerMetricsAtWallTime(final long targetWallTimeMillis) {
+        if (!isStatusPlaneActive()) {
+            return null;
+        }
+        return this.metricsHistory.findAtOrBeforeWallTime(targetWallTimeMillis);
     }
 
     @Override
@@ -223,6 +271,7 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
                 System.nanoTime()
             );
             METRICS_HANDLE.setRelease(this, next);
+            this.metricsHistory.record(new TimestampedServerMetrics(next, this.wallClockMillis.getAsLong()));
         }
     }
 
@@ -315,6 +364,8 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
 
     public void resetForTest() {
         this.entityTable.clear();
+        this.entityHistory.clear();
+        this.metricsHistory.clear();
         this.deltaQueue.clear();
         synchronized (this.rosterSwapMonitor) {
             this.mutableRosterIds.clear();
@@ -327,5 +378,124 @@ public final class GlobalStatusPlane implements PaperCompatStatusSpi.Provider {
         this.deltasPublished.reset();
         this.deltasDrained.reset();
         this.explicitConsumerSubscribed = false;
+    }
+
+    private void recordEntityHistory(final EntityStatusSnapshot snapshot, final long wallTimeMillis) {
+        final EntityHistoryRing ring = this.entityHistory.computeIfAbsent(
+            snapshot.entityId(),
+            ignored -> new EntityHistoryRing(ENTITY_HISTORY_RING_CAPACITY)
+        );
+        ring.record(new TimestampedEntityStatus(snapshot, wallTimeMillis));
+    }
+
+    /**
+     * Bounded lock-free-reader time-series ring for per-entity {@link TimestampedEntityStatus} snapshots.
+     */
+    private static final class EntityHistoryRing {
+        private final int capacity;
+        private final int mask;
+        private final AtomicReferenceArray<TimestampedEntityStatus> slots;
+        private final AtomicLong writeSeq = new AtomicLong(0L);
+
+        EntityHistoryRing(final int capacity) {
+            this.capacity = capacity;
+            this.mask = capacity - 1;
+            this.slots = new AtomicReferenceArray<>(capacity);
+        }
+
+        synchronized void record(final TimestampedEntityStatus entry) {
+            final long w = this.writeSeq.getPlain();
+            this.slots.setRelease((int) (w & this.mask), entry);
+            this.writeSeq.setRelease(w + 1L);
+        }
+
+        @Nullable TimestampedEntityStatus findAtOrBeforeTick(final long targetTick) {
+            final long w = this.writeSeq.getAcquire();
+            if (w <= 0L) {
+                return null;
+            }
+            final long oldest = Math.max(0L, w - this.capacity);
+            TimestampedEntityStatus best = null;
+            for (long idx = w - 1L; idx >= oldest; idx--) {
+                final TimestampedEntityStatus candidate = this.slots.getAcquire((int) (idx & this.mask));
+                if (candidate == null) {
+                    continue;
+                }
+                final long tick = candidate.snapshot().publishedTick();
+                if (tick <= targetTick && (best == null || tick > best.snapshot().publishedTick())) {
+                    best = candidate;
+                }
+            }
+            return best;
+        }
+
+        @Nullable TimestampedEntityStatus findAtOrBeforeWallTime(final long targetWallTimeMillis) {
+            final long w = this.writeSeq.getAcquire();
+            if (w <= 0L) {
+                return null;
+            }
+            final long oldest = Math.max(0L, w - this.capacity);
+            TimestampedEntityStatus best = null;
+            for (long idx = w - 1L; idx >= oldest; idx--) {
+                final TimestampedEntityStatus candidate = this.slots.getAcquire((int) (idx & this.mask));
+                if (candidate == null) {
+                    continue;
+                }
+                final long wt = candidate.publishedWallTimeMillis();
+                if (wt <= targetWallTimeMillis && (best == null || wt >= best.publishedWallTimeMillis())) {
+                    best = candidate;
+                }
+            }
+            return best;
+        }
+    }
+
+    /**
+     * Bounded lock-free-reader time-series ring for {@link TimestampedServerMetrics} snapshots.
+     */
+    private static final class MetricsHistoryRing {
+        private final int capacity;
+        private final int mask;
+        private final AtomicReferenceArray<TimestampedServerMetrics> slots;
+        private final AtomicLong writeSeq = new AtomicLong(0L);
+
+        MetricsHistoryRing(final int capacity) {
+            this.capacity = capacity;
+            this.mask = capacity - 1;
+            this.slots = new AtomicReferenceArray<>(capacity);
+        }
+
+        synchronized void record(final TimestampedServerMetrics entry) {
+            final long w = this.writeSeq.getPlain();
+            this.slots.setRelease((int) (w & this.mask), entry);
+            this.writeSeq.setRelease(w + 1L);
+        }
+
+        synchronized void clear() {
+            this.writeSeq.setRelease(0L);
+            for (int i = 0; i < this.capacity; i++) {
+                this.slots.setRelease(i, null);
+            }
+        }
+
+        @Nullable TimestampedServerMetrics findAtOrBeforeWallTime(final long targetWallTimeMillis) {
+            final long w = this.writeSeq.getAcquire();
+            if (w <= 0L) {
+                return null;
+            }
+            final long oldest = Math.max(0L, w - this.capacity);
+            TimestampedServerMetrics best = null;
+            for (long idx = w - 1L; idx >= oldest; idx--) {
+                final TimestampedServerMetrics candidate = this.slots.getAcquire((int) (idx & this.mask));
+                if (candidate == null) {
+                    continue;
+                }
+                final long wt = candidate.publishedWallTimeMillis();
+                if (wt <= targetWallTimeMillis && (best == null || wt >= best.publishedWallTimeMillis())) {
+                    best = candidate;
+                }
+            }
+            return best;
+        }
     }
 }

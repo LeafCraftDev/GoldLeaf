@@ -133,7 +133,29 @@ public final class PaperCompatLocalitySpi {
         }
     }
 
+    public interface CrossRegionBlockPipe {
+        @Nullable Object enqueueBlockEdit(
+            Object serverLevel,
+            int x,
+            int y,
+            int z,
+            Object blockState,
+            int flags
+        );
+
+        @Nullable Object readBlockState(Object serverLevel, int x, int y, int z);
+
+        @Nullable Object getOrCreateDeferredChunk(Object serverLevel, int chunkX, int chunkZ);
+
+        boolean hasActiveBatch(Object serverLevel, int chunkX, int chunkZ);
+
+        void onChunkBlockChangedOffRegion(Object serverLevel, int x, int y, int z);
+
+        void flushAllForShutdown();
+    }
+
     private static volatile @Nullable Provider provider;
+    private static volatile @Nullable CrossRegionBlockPipe crossRegionBlockPipe;
 
     private PaperCompatLocalitySpi() {
     }
@@ -142,12 +164,21 @@ public final class PaperCompatLocalitySpi {
         provider = p;
     }
 
+    public static void registerCrossRegionBlockPipe(final @Nullable CrossRegionBlockPipe pipe) {
+        crossRegionBlockPipe = pipe;
+    }
+
+    public static @Nullable CrossRegionBlockPipe getCrossRegionBlockPipe() {
+        return crossRegionBlockPipe;
+    }
+
     public static @Nullable Provider get() {
         return provider;
     }
 
     public static void resetDefault() {
         provider = null;
+        crossRegionBlockPipe = null;
     }
 
     public static boolean isStrictLocalityMode() {
@@ -304,6 +335,86 @@ public final class PaperCompatLocalitySpi {
         final Provider p = provider;
         if (p != null) {
             p.recordAutoRoutedMutation(apiName, null);
+        }
+    }
+
+    public static @Nullable Object enqueueCrossRegionBlockEdit(
+        final Object serverLevel,
+        final int x,
+        final int y,
+        final int z,
+        final Object blockState,
+        final int flags
+    ) {
+        if (!isEngineManagedLocalityActive()) {
+            return null;
+        }
+        final CrossRegionBlockPipe pipe = crossRegionBlockPipe;
+        if (pipe == null) {
+            return null;
+        }
+        return pipe.enqueueBlockEdit(serverLevel, x, y, z, blockState, flags);
+    }
+
+    public static @Nullable Object readCrossRegionBlockState(
+        final Object serverLevel,
+        final int x,
+        final int y,
+        final int z
+    ) {
+        if (!isEngineManagedLocalityActive()) {
+            return null;
+        }
+        final CrossRegionBlockPipe pipe = crossRegionBlockPipe;
+        if (pipe == null) {
+            return null;
+        }
+        return pipe.readBlockState(serverLevel, x, y, z);
+    }
+
+    public static @Nullable Object getOrCreateDeferredChunk(
+        final Object serverLevel,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        if (!isEngineManagedLocalityActive()) {
+            return null;
+        }
+        final CrossRegionBlockPipe pipe = crossRegionBlockPipe;
+        if (pipe == null) {
+            return null;
+        }
+        return pipe.getOrCreateDeferredChunk(serverLevel, chunkX, chunkZ);
+    }
+
+    public static boolean hasActiveCrossRegionBatch(
+        final Object serverLevel,
+        final int chunkX,
+        final int chunkZ
+    ) {
+        final CrossRegionBlockPipe pipe = crossRegionBlockPipe;
+        return pipe != null && pipe.hasActiveBatch(serverLevel, chunkX, chunkZ);
+    }
+
+    public static void onCrossRegionBlockChanged(
+        final Object serverLevel,
+        final int x,
+        final int y,
+        final int z
+    ) {
+        if (!isEngineManagedLocalityActive()) {
+            return;
+        }
+        final CrossRegionBlockPipe pipe = crossRegionBlockPipe;
+        if (pipe != null) {
+            pipe.onChunkBlockChangedOffRegion(serverLevel, x, y, z);
+        }
+    }
+
+    public static void flushCrossRegionBlockPipeForShutdown() {
+        final CrossRegionBlockPipe pipe = crossRegionBlockPipe;
+        if (pipe != null) {
+            pipe.flushAllForShutdown();
         }
     }
 }

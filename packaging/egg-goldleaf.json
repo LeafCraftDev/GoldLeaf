@@ -1,0 +1,77 @@
+{
+    "_comment": "Pterodactyl / Pelican Egg for GoldLeaf (LeafCraftDev/GoldLeaf, Minecraft 26.3+, OpenJDK 25).",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": "https://raw.githubusercontent.com/LeafCraftDev/GoldLeaf/ver/26.3.x/packaging/egg-goldleaf.json"
+    },
+    "exported_at": "2026-12-19T00:00:00+00:00",
+    "name": "GoldLeaf",
+    "author": "LeafCraftDev",
+    "description": "Multithreaded Minecraft 26.3+ (Java 25) server built on Paper with a region-threaded Folia core, Paper and Folia plugin compatibility, native .lca storage (existing .mca worlds left unmodified), and precompiled C11 SIMD worldgen.",
+    "features": [
+        "eula",
+        "java_version",
+        "pid_limit"
+    ],
+    "docker_images": {
+        "Java 25 (Pterodactyl Yolks)": "ghcr.io/pterodactyl/yolks:java_25",
+        "Java 25 (Pelican Yolks)": "ghcr.io/pelican-eggs/yolks:java_25"
+    },
+    "file_denylist": [],
+    "startup": "java -Xms128M -XX:MaxRAMPercentage=95.0 --enable-native-access=ALL-UNNAMED -Dterminal.jline=false -Dterminal.ansi=true -jar {{SERVER_JARFILE}} --nogui",
+    "config": {
+        "files": "{\r\n    \"server.properties\": {\r\n        \"parser\": \"properties\",\r\n        \"find\": {\r\n            \"server-ip\": \"0.0.0.0\",\r\n            \"server-port\": \"{{server.build.default.port}}\",\r\n            \"query.port\": \"{{server.build.default.port}}\"\r\n        }\r\n    }\r\n}",
+        "startup": "{\r\n    \"done\": \")! For help, type \"\r\n}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\nset -euo pipefail\n\nmkdir -p /mnt/server\ncd /mnt/server\n\nREPO=\"LeafCraftDev/GoldLeaf\"\nMC_VER=\"${MC_VERSION:-26.3}\"\nBUILD=\"${BUILD_NUMBER:-latest}\"\nJAR_TARGET=\"${SERVER_JARFILE:-goldleaf-${MC_VER}.jar}\"\n\nif [[ \"${BUILD}\" == \"latest\" ]]; then\n    META_URL=\"https://github.com/${REPO}/releases/download/latest-${MC_VER}/build-metadata.json\"\nelse\n    META_URL=\"https://github.com/${REPO}/releases/download/v${MC_VER}-b${BUILD}/build-metadata.json\"\nfi\n\necho \"Fetching GoldLeaf release metadata from ${META_URL}\"\nMETADATA=$(curl -fsSL \"${META_URL}\")\n\nif [[ \"${BUILD}\" == \"latest\" ]]; then\n    DOWNLOAD_URL=$(echo \"${METADATA}\" | jq -r '.latest_url')\nelse\n    DOWNLOAD_URL=$(echo \"${METADATA}\" | jq -r '.url')\nfi\nEXPECTED_SHA256=$(echo \"${METADATA}\" | jq -r '.sha256')\n\nif [[ -z \"${DOWNLOAD_URL}\" || \"${DOWNLOAD_URL}\" == \"null\" ]]; then\n    echo \"ERROR: Could not resolve download URL from ${META_URL}\" >&2\n    exit 1\nfi\n\necho \"Downloading ${DOWNLOAD_URL} -> ${JAR_TARGET}\"\ncurl -fsSL -o \"${JAR_TARGET}\" \"${DOWNLOAD_URL}\"\n\nif [[ -n \"${EXPECTED_SHA256}\" && \"${EXPECTED_SHA256}\" != \"null\" ]]; then\n    ACTUAL_SHA256=$(sha256sum \"${JAR_TARGET}\" | awk '{print $1}')\n    if [[ \"${ACTUAL_SHA256}\" != \"${EXPECTED_SHA256}\" ]]; then\n        echo \"ERROR: SHA-256 mismatch for ${JAR_TARGET} (expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256})\" >&2\n        rm -f \"${JAR_TARGET}\"\n        exit 1\n    fi\n    echo \"Verified SHA-256: ${ACTUAL_SHA256}\"\nfi\n\nif [[ ! -f server.properties ]]; then\n    echo \"Creating default server.properties\"\n    printf 'server-port=25565\\n' > server.properties\nfi\n\nif [[ -n \"${STORAGE_FORMAT:-}\" && ! -f config/goldleaf.yml ]]; then\n    mkdir -p config\n    printf 'config-version: 1\\nstorage:\\n  format: %s\\n  auto-migrate-mca: false\\n' \"${STORAGE_FORMAT}\" > config/goldleaf.yml\nfi\n\necho \"GoldLeaf installation complete.\"\n",
+            "container": "ghcr.io/pterodactyl/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Minecraft Version",
+            "description": "GoldLeaf Minecraft version branch (e.g. 26.3).",
+            "env_variable": "MC_VERSION",
+            "default_value": "26.3",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:16",
+            "field_type": "text"
+        },
+        {
+            "name": "Build Number",
+            "description": "Specific GitHub Release build number (for goldleaf-26.3-<build>.jar) or 'latest' for the rolling 26.3 build.",
+            "env_variable": "BUILD_NUMBER",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:16",
+            "field_type": "text"
+        },
+        {
+            "name": "Server Jar File",
+            "description": "Filename for the downloaded GoldLeaf server JAR.",
+            "env_variable": "SERVER_JARFILE",
+            "default_value": "goldleaf-26.3.jar",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|regex:/^([\\w\\d._-]+)(\\.jar)$/",
+            "field_type": "text"
+        },
+        {
+            "name": "New World Storage Format",
+            "description": "Disk format for newly generated worlds: 'lca' (default) or 'mca' (legacy Anvil). Existing .mca worlds are always left unmodified.",
+            "env_variable": "STORAGE_FORMAT",
+            "default_value": "lca",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:lca,mca",
+            "field_type": "text"
+        }
+    ]
+}

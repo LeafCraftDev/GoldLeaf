@@ -1,0 +1,2446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:10:00 -0600
+Subject: [PATCH] GoldLeaf: GLF-11 Tier 3 region-safe command blocks and
+ datapack continuations
+
+
+diff --git a/io/papermc/paper/threadedregions/RegionizedServer.java b/io/papermc/paper/threadedregions/RegionizedServer.java
+index 13c9399df8d9c8010294d3c135356f0bbd44e917..24a9247ad771675034c0b181e80e8fad7314afdc 100644
+--- a/io/papermc/paper/threadedregions/RegionizedServer.java
++++ b/io/papermc/paper/threadedregions/RegionizedServer.java
+@@ -271,6 +271,14 @@ public final class RegionizedServer {
+         // commands
+         ((DedicatedServer)MinecraftServer.getServer()).handleConsoleInputs();
+ 
++        // GoldLeaf start - GLF-11 bounded causal continuation drain & datapack #load/#tick execution (REQ-GL-COMPAT-011..012)
++        io.papermc.paper.spi.PaperCommandContinuationSpi.drainContinuations(
++            io.papermc.paper.spi.PaperCommandContinuationSpi.CONTINUATION_DRAIN_BUDGET_NANOS
++        );
++        io.papermc.paper.spi.PaperCommandContinuationSpi.sweepExpiredContinuations();
++        MinecraftServer.getServer().getFunctions().tick();
++        // GoldLeaf end
++
+         // needs
+         // player ping sample
+         // world global tick
+@@ -397,6 +405,12 @@ public final class RegionizedServer {
+         // time ticking (TODO API synchronisation?)
+         this.tickTime(world, tickCount);
+ 
++        // GoldLeaf start - GLF-11 per-world /schedule TimerQueue ticking on Global Region Thread (REQ-GL-COMPAT-012)
++        if (!world.scheduledEvents.isEmpty() && MinecraftServer.getServer().tickRateManager().runsNormally()) {
++            world.scheduledEvents.tick(MinecraftServer.getServer(), world.getGameTime());
++        }
++        // GoldLeaf end
++
+         world.updateTickData();
+ 
+         world.moonrise$getChunkTaskScheduler().chunkHolderManager.processTicketUpdates(); // required to eventually process ticket updates
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index 353617c49f5f26d688c1fb9ecd585a63d41a51bf..cc8eae2d20b96cafc57bf5acca9472802db648a2 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -212,8 +212,8 @@ public class Commands {
+         ComputeCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 technical command
+         DamageCommand.register(this.dispatcher, context);
+         DataCommands.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 technical command
+-        //DataPackCommand.register(this.dispatcher, context); // Folia - region threading - TODO
+-        //DebugCommand.register(this.dispatcher); // Folia - region threading - TODO
++        DataPackCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 3 datapack command
++        DebugCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 3 async trace & profiler command
+         DefaultGameModeCommands.register(this.dispatcher);
+         DialogCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 SMP command
+         DifficultyCommand.register(this.dispatcher);
+@@ -224,7 +224,7 @@ public class Commands {
+         FillCommand.register(this.dispatcher, context);
+         FillBiomeCommand.register(this.dispatcher, context);
+         ForceLoadCommand.register(this.dispatcher);
+-        //FunctionCommand.register(this.dispatcher); // Folia - region threading - TODO
++        FunctionCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 3 datapack function command
+         GameModeCommand.register(this.dispatcher);
+         GameRuleCommand.register(this.dispatcher, context);
+         GiveCommand.register(this.dispatcher, context);
+@@ -242,14 +242,14 @@ public class Commands {
+         PlaySoundCommand.register(this.dispatcher);
+         PostEffectCommand.register(this.dispatcher);
+         RandomCommand.register(this.dispatcher);
+-        //ReloadCommand.register(this.dispatcher); // Folia - region threading
++        ReloadCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 3 async datapack reload command
+         RecipeCommand.register(this.dispatcher);
+         FetchProfileCommand.register(this.dispatcher);
+-        //ReturnCommand.register(this.dispatcher); // Folia - region threading
++        ReturnCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 3 function return command
+         RideCommand.register(this.dispatcher);
+         RotateCommand.register(this.dispatcher);
+         SayCommand.register(this.dispatcher);
+-        //ScheduleCommand.register(this.dispatcher); // Folia - region threading
++        ScheduleCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 3 scheduled function command
+         ScoreboardCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+         SeedCommand.register(this.dispatcher, commandSelection != Commands.CommandSelection.INTEGRATED);
+         VersionCommand.register(this.dispatcher, commandSelection != Commands.CommandSelection.INTEGRATED);
+@@ -257,7 +257,7 @@ public class Commands {
+         SetSpawnCommand.register(this.dispatcher);
+         SetWorldSpawnCommand.register(this.dispatcher);
+         SpectateCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+-        SpreadPlayersCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 2 async command
++        SpreadPlayersCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 2 async spreadplayers command
+         StopSoundCommand.register(this.dispatcher);
+         StopwatchCommand.register(this.dispatcher);
+         SummonCommand.register(this.dispatcher, context);
+@@ -266,12 +266,12 @@ public class Commands {
+         TeamMsgCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 1 SMP command
+         TeleportCommand.register(this.dispatcher);
+         TellRawCommand.register(this.dispatcher, context);
+-        //TestCommand.register(this.dispatcher, context); // Folia - region threading
+-        TickCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 2 multi-region tick command
++        //TestCommand.register(this.dispatcher, context); // Folia - region threading (out-of-scope GameTest harness)
++        TickCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 2 multi-region tick control command
+         TimeCommand.register(this.dispatcher, context);
+         TitleCommand.register(this.dispatcher, context);
+-        //TriggerCommand.register(this.dispatcher); // Folia - region threading - TODO later
+-        WaypointCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 SMP command later
++        TriggerCommand.register(this.dispatcher); // GoldLeaf - GLF-11 region-safe Tier 3 player trigger command
++        WaypointCommand.register(this.dispatcher, context); // GoldLeaf - GLF-11 region-safe Tier 2 waypoint command
+         WeatherCommand.register(this.dispatcher);
+         WorldBorderCommand.register(this.dispatcher);
+         if (JvmProfiler.INSTANCE.isAvailable()) {
+@@ -474,18 +474,50 @@ public class Commands {
+             int chainLimit = Math.max(1, gameRules.get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH));
+             int forkLimit = gameRules.get(GameRules.MAX_COMMAND_FORKS);
+ 
+-            try (ExecutionContext<CommandSourceStack> executionContext = new ExecutionContext<>(chainLimit, forkLimit, Profiler.get())) {
++            ExecutionContext<CommandSourceStack> executionContext = new ExecutionContext<>(chainLimit, forkLimit, Profiler.get());
++            try {
+                 CURRENT_EXECUTION_CONTEXT.set(executionContext);
+                 config.accept(executionContext);
+                 executionContext.runCommandQueue();
+             } finally {
+                 CURRENT_EXECUTION_CONTEXT.set(null);
++                if (!executionContext.goldleaf$isSuspended()) {
++                    try {
++                        executionContext.close();
++                    } finally {
++                        executionContext.goldleaf$fireCompletionListeners();
++                    }
++                }
+             }
+         } else {
+             config.accept(currentContext);
+         }
+     }
+ 
++    // GoldLeaf start - GLF-11 current context accessor & suspended cross-region ExecutionContext resume (REQ-GL-COMPAT-011)
++    public static @Nullable ExecutionContext<CommandSourceStack> currentExecutionContext() {
++        return CURRENT_EXECUTION_CONTEXT.get();
++    }
++
++    public static void resumeSuspendedExecutionContext(final ExecutionContext<CommandSourceStack> executionContext) {
++        final ExecutionContext<CommandSourceStack> previous = CURRENT_EXECUTION_CONTEXT.get();
++        try {
++            CURRENT_EXECUTION_CONTEXT.set(executionContext);
++            executionContext.goldleaf$clearSuspended();
++            executionContext.runCommandQueue();
++        } finally {
++            CURRENT_EXECUTION_CONTEXT.set(previous);
++            if (!executionContext.goldleaf$isSuspended()) {
++                try {
++                    executionContext.close();
++                } finally {
++                    executionContext.goldleaf$fireCompletionListeners();
++                }
++            }
++        }
++    }
++    // GoldLeaf end
++
+     public void sendCommands(final ServerPlayer player) {
+         // Paper start - Send empty commands if tab completion is disabled
+         if (org.spigotmc.SpigotConfig.tabComplete < 0) {
+diff --git a/net/minecraft/commands/arguments/selector/EntitySelector.java b/net/minecraft/commands/arguments/selector/EntitySelector.java
+index 6c05b9276bdc267a36376f6c64592a50e4b2b36e..9a03da5da24441297623b78073711082b22c45ff 100644
+--- a/net/minecraft/commands/arguments/selector/EntitySelector.java
++++ b/net/minecraft/commands/arguments/selector/EntitySelector.java
+@@ -185,7 +185,22 @@ public class EntitySelector {
+         int limit = this.getResultLimit();
+         if (result.size() < limit) {
+             if (absoluteAABB != null) {
+-                level.getEntities(this.type, absoluteAABB, predicate, result, limit);
++                // GoldLeaf start - GLF-11 bypass Level#getEntities TickThread check for cross-seam / Global-Thread selectors (REQ-GL-COMPAT-011)
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, absoluteAABB)) {
++                    level.getEntities(this.type, absoluteAABB, predicate, result, limit);
++                } else {
++                    final List<Entity> candidates = new ObjectArrayList<>();
++                    level.moonrise$getEntityLookup().getEntities((Entity) null, absoluteAABB, candidates, null);
++                    for (final Entity candidate : candidates) {
++                        if (this.type.tryCast(candidate) != null && !candidate.isRemoved() && predicate.test(candidate)) {
++                            result.add(candidate);
++                            if (result.size() >= limit) {
++                                break;
++                            }
++                        }
++                    }
++                }
++                // GoldLeaf end
+             } else {
+                 level.getEntities(this.type, predicate, result, limit);
+             }
+diff --git a/net/minecraft/commands/execution/ExecutionContext.java b/net/minecraft/commands/execution/ExecutionContext.java
+index d78935546eb15a1788ed12bfa37e652333c4a556..776255fe1929e077cf71e9a9468e2650dbdfb341 100644
+--- a/net/minecraft/commands/execution/ExecutionContext.java
++++ b/net/minecraft/commands/execution/ExecutionContext.java
+@@ -27,6 +27,59 @@ public class ExecutionContext<T> implements AutoCloseable {
+     private final Deque<CommandQueueEntry<T>> commandQueue = Queues.newArrayDeque();
+     private final List<CommandQueueEntry<T>> newTopCommands = new ObjectArrayList<>();
+     private int currentFrameDepth;
++    // GoldLeaf start - GLF-11 non-blocking continuation suspension & completion listener state (REQ-GL-COMPAT-011)
++    private final long goldleaf$chainId = io.papermc.paper.spi.PaperCommandContinuationSpi.nextChainId();
++    private int goldleaf$hopCount;
++    private boolean goldleaf$suspended;
++    private boolean goldleaf$finished;
++    private @Nullable List<Runnable> goldleaf$completionListeners;
++
++    public long goldleaf$chainId() {
++        return this.goldleaf$chainId;
++    }
++
++    public int goldleaf$incrementAndGetHopCount() {
++        return ++this.goldleaf$hopCount;
++    }
++
++    public void goldleaf$suspend() {
++        this.goldleaf$suspended = true;
++    }
++
++    public void goldleaf$clearSuspended() {
++        this.goldleaf$suspended = false;
++    }
++
++    public boolean goldleaf$isSuspended() {
++        return this.goldleaf$suspended;
++    }
++
++    public void goldleaf$addCompletionListener(final Runnable listener) {
++        if (this.goldleaf$finished) {
++            listener.run();
++            return;
++        }
++        if (this.goldleaf$completionListeners == null) {
++            this.goldleaf$completionListeners = new ObjectArrayList<>(2);
++        }
++        this.goldleaf$completionListeners.add(listener);
++    }
++
++    public void goldleaf$fireCompletionListeners() {
++        if (this.goldleaf$finished) {
++            return;
++        }
++        this.goldleaf$finished = true;
++        io.papermc.paper.spi.PaperCommandContinuationSpi.clearChainHopCounter(this.goldleaf$chainId);
++        if (this.goldleaf$completionListeners != null) {
++            final List<Runnable> listeners = this.goldleaf$completionListeners;
++            this.goldleaf$completionListeners = null;
++            for (final Runnable listener : listeners) {
++                listener.run();
++            }
++        }
++    }
++    // GoldLeaf end
+ 
+     public ExecutionContext(final int commandLimit, final int forkLimit, final ProfilerFiller profiler) {
+         this.commandLimit = commandLimit;
+@@ -102,6 +155,10 @@ public class ExecutionContext<T> implements AutoCloseable {
+ 
+             this.currentFrameDepth = command.frame().depth();
+             command.execute(this);
++            if (this.goldleaf$suspended) { // GoldLeaf - GLF-11 yield tick thread without blocking while remote region completes
++                this.pushNewCommands();
++                return;
++            }
+             if (this.queueOverflow) {
+                 LOGGER.error("Command execution stopped due to command queue overflow (max {})", 10000000);
+                 break;
+diff --git a/net/minecraft/commands/execution/tasks/BuildContexts.java b/net/minecraft/commands/execution/tasks/BuildContexts.java
+index 6d4024d74766fed8c50d68462532394651b84fde..4fd6c6ba0f9baa9f197216a1fe7684659ab8503b 100644
+--- a/net/minecraft/commands/execution/tasks/BuildContexts.java
++++ b/net/minecraft/commands/execution/tasks/BuildContexts.java
+@@ -87,6 +87,13 @@ public class BuildContexts<T extends ExecutionCommandSource<T>> {
+                     }
+ 
+                     currentStage = currentStage.nextStage();
++                    // GoldLeaf start - GLF-11 hand off mid-chain modifier stages (e.g. positioned/as/at -> if block/predicate) onto owning regions before evaluating next modifier (F-001, S-005)
++                    if (!currentSources.isEmpty()
++                        && currentStage.getStage() != Stage.EXECUTE
++                        && this.tryDispatchCrossRegionContinuation(originalSource, currentSources, currentStage, null, modifiers, context, frame)) {
++                        return;
++                    }
++                    // GoldLeaf end
+                 }
+             } finally {
+                 context.profiler().pop();
+@@ -99,6 +106,11 @@ public class BuildContexts<T extends ExecutionCommandSource<T>> {
+             }
+         } else {
+             CommandContext<T> executeContext = currentStage.getTopContext();
++            // GoldLeaf start - GLF-11 non-blocking cross-region continuation trampoline for foreign-region targets (REQ-GL-COMPAT-011, F-001, S-005)
++            if (this.tryDispatchCrossRegionContinuation(originalSource, currentSources, currentStage, executeContext, modifiers, context, frame)) {
++                return;
++            }
++            // GoldLeaf end
+             if (executeContext.getCommand() instanceof CustomCommandExecutor.CommandAdapter<T> customCommandExecutor) {
+                 ExecutionControl<T> executionControl = ExecutionControl.create(context, frame);
+ 
+@@ -118,6 +130,175 @@ public class BuildContexts<T extends ExecutionCommandSource<T>> {
+         }
+     }
+ 
++    // GoldLeaf start - GLF-11 suspend ExecutionContext and run foreign-region sources strictly on owning region threads (F-001, S-005, COMPAT-06)
++    @SuppressWarnings("unchecked")
++    private boolean tryDispatchCrossRegionContinuation(
++        final T originalSource,
++        final List<T> currentSources,
++        final ContextChain<T> currentStage,
++        final CommandContext<T> executeContext,
++        final ChainModifiers modifiers,
++        final ExecutionContext<T> context,
++        final Frame frame
++    ) {
++        if (!(originalSource instanceof net.minecraft.commands.CommandSourceStack originCss)) {
++            return false;
++        }
++        boolean anyOffRegion = false;
++        for (final T src : currentSources) {
++            if (src instanceof net.minecraft.commands.CommandSourceStack css) {
++                final net.minecraft.world.entity.Entity e = css.getEntity();
++                if (e != null) {
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(e)) {
++                        anyOffRegion = true;
++                        break;
++                    }
++                } else if (css.getLevel() != originCss.getLevel() || !css.getPosition().equals(originCss.getPosition())) {
++                    if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(
++                        css.getLevel(),
++                        net.minecraft.core.BlockPos.containing(css.getPosition())
++                    )) {
++                        anyOffRegion = true;
++                        break;
++                    }
++                }
++            }
++        }
++        if (!anyOffRegion) {
++            return false;
++        }
++
++        if (!io.papermc.paper.spi.PaperCommandContinuationSpi.recordCrossRegionHop(
++            context.goldleaf$chainId(),
++            context.goldleaf$incrementAndGetHopCount()
++        )) {
++            return true;
++        }
++
++        final List<T> targetsSnapshot;
++        if (executeContext != null && modifiers.isReturn() && !(executeContext.getCommand() instanceof CustomCommandExecutor.CommandAdapter<?>)) {
++            T returningSource = currentSources.get(0);
++            returningSource = returningSource.withCallback(CommandResultCallback.chain(returningSource.callback(), frame.returnValueConsumer()));
++            targetsSnapshot = List.of(returningSource);
++        } else {
++            targetsSnapshot = List.copyOf(currentSources);
++        }
++
++        final boolean originGlobal = io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread();
++        final net.minecraft.server.level.ServerLevel originLevel = originCss.getLevel();
++        final net.minecraft.core.BlockPos originPos = net.minecraft.core.BlockPos.containing(originCss.getPosition());
++        final ExecutionContext<net.minecraft.commands.CommandSourceStack> typedContext =
++            (ExecutionContext<net.minecraft.commands.CommandSourceStack>) context;
++
++        context.goldleaf$suspend();
++
++        final Runnable resumeParent = () -> {
++            final Runnable resume = () -> net.minecraft.commands.Commands.resumeSuspendedExecutionContext(typedContext);
++            if (originGlobal) {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(resume);
++            } else {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                    originLevel,
++                    originPos.getX() >> 4,
++                    originPos.getZ() >> 4,
++                    resume
++                );
++            }
++        };
++
++        this.dispatchSourceStep(targetsSnapshot, 0, currentStage, executeContext, modifiers, frame, resumeParent);
++        return true;
++    }
++
++    @SuppressWarnings("unchecked")
++    private void dispatchSourceStep(
++        final List<T> targets,
++        final int index,
++        final ContextChain<T> currentStage,
++        final CommandContext<T> executeContext,
++        final ChainModifiers modifiers,
++        final Frame parentFrame,
++        final Runnable onAllComplete
++    ) {
++        if (index >= targets.size()) {
++            onAllComplete.run();
++            return;
++        }
++        final T target = targets.get(index);
++        final Runnable next = () -> this.dispatchSourceStep(targets, index + 1, currentStage, executeContext, modifiers, parentFrame, onAllComplete);
++        if (!(target instanceof net.minecraft.commands.CommandSourceStack css)) {
++            next.run();
++            return;
++        }
++
++        final Runnable runOnOwner = () -> {
++            final net.minecraft.world.entity.Entity e = css.getEntity();
++            if (e != null && e.isRemoved()) {
++                next.run();
++                return;
++            }
++            net.minecraft.commands.Commands.executeCommandInContext(css, childCtx -> {
++                childCtx.goldleaf$addCompletionListener(next);
++                final Frame childFrame = new Frame(parentFrame.depth(), parentFrame.returnValueConsumer(), childCtx.frameControlForDepth(parentFrame.depth()));
++                if (executeContext == null || currentStage.getStage() != Stage.EXECUTE) {
++                    final BuildContexts.Continuation<net.minecraft.commands.CommandSourceStack> cont =
++                        new BuildContexts.Continuation<>(
++                            this.commandInput,
++                            (ContextChain<net.minecraft.commands.CommandSourceStack>) currentStage,
++                            modifiers,
++                            css,
++                            List.of(css)
++                        );
++                    childCtx.queueNext(new CommandQueueEntry<>(childFrame, cont));
++                } else if (executeContext.getCommand() instanceof CustomCommandExecutor.CommandAdapter<?> rawAdapter) {
++                    final CustomCommandExecutor.CommandAdapter<net.minecraft.commands.CommandSourceStack> adapter =
++                        (CustomCommandExecutor.CommandAdapter<net.minecraft.commands.CommandSourceStack>) rawAdapter;
++                    adapter.run(
++                        css,
++                        (ContextChain<net.minecraft.commands.CommandSourceStack>) currentStage,
++                        modifiers,
++                        ExecutionControl.create(childCtx, childFrame)
++                    );
++                } else {
++                    final ExecuteCommand<net.minecraft.commands.CommandSourceStack> action =
++                        new ExecuteCommand<>(this.commandInput, modifiers, (CommandContext<net.minecraft.commands.CommandSourceStack>) executeContext);
++                    childCtx.queueNext(new CommandQueueEntry<>(childFrame, action.bind(css)));
++                }
++            });
++        };
++
++        final net.minecraft.world.entity.Entity entity = css.getEntity();
++        if (entity != null) {
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(entity)) {
++                runOnOwner.run();
++            } else {
++                final boolean scheduled = entity.getBukkitEntity().taskScheduler.schedule(
++                    (net.minecraft.world.entity.Entity ignored) -> runOnOwner.run(),
++                    (net.minecraft.world.entity.Entity ignored) -> next.run(),
++                    1L
++                );
++                if (!scheduled) {
++                    next.run();
++                }
++            }
++            return;
++        }
++
++        final net.minecraft.server.level.ServerLevel targetLevel = css.getLevel();
++        final net.minecraft.core.BlockPos targetPos = net.minecraft.core.BlockPos.containing(css.getPosition());
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(targetLevel, targetPos)) {
++            runOnOwner.run();
++        } else {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                targetLevel,
++                targetPos.getX() >> 4,
++                targetPos.getZ() >> 4,
++                runOnOwner
++            );
++        }
++    }
++    // GoldLeaf end
++
+     protected void traceCommandStart(final ExecutionContext<T> context, final Frame frame) {
+         TraceCallbacks tracer = context.tracer();
+         if (tracer != null) {
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index a4ce5d28d0d5c22a4ebfeeaed63c01b5350c5926..a2f8c2c72f71d558df41efe5dda1a58b3ff4dbdb 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -2475,13 +2475,25 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         final Collection<String> packsToEnable, final io.papermc.paper.event.server.ServerResourcesReloadedEvent.Cause cause
+     ) {
+         // Paper end - Add ServerResourcesReloadedEvent
++        // GoldLeaf start - GLF-11 region-safe 3-stage off-tick parse -> Global-Thread atomic swap -> per-player owning-region sync (S-005, F-001)
++        final java.util.concurrent.Executor globalRegionExecutor = run -> {
++            if (io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread()) {
++                run.run();
++            } else {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(run);
++            }
++        };
+         CompletableFuture<Void> result = CompletableFuture.<ImmutableList>supplyAsync(
+-                () -> packsToEnable.stream()
+-                    .map(this.packRepository::getPack)
+-                    .filter(Objects::nonNull)
+-                    .flatMap(Pack::open)
+-                    .collect(ImmutableList.toImmutableList()),
+-                this
++                () -> {
++                    synchronized (this.packRepository) {
++                        return packsToEnable.stream()
++                            .map(this.packRepository::getPack)
++                            .filter(Objects::nonNull)
++                            .flatMap(Pack::open)
++                            .collect(ImmutableList.toImmutableList());
++                    }
++                },
++                Util.ioPool()
+             )
+             .thenCompose(
+                 packsToLoad -> {
+@@ -2494,8 +2506,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                             this.worldData.enabledFeatures(),
+                             this.isDedicatedServer() ? Commands.CommandSelection.DEDICATED : Commands.CommandSelection.INTEGRATED,
+                             this.getFunctionCompilationPermissions(),
+-                            this.executor,
+-                            this
++                            Util.backgroundExecutor(),
++                            globalRegionExecutor
+                             , io.papermc.paper.plugin.lifecycle.event.registrar.ReloadableRegistrarEvent.Cause.RELOAD // Paper - add registrar event cause
+                         )
+                         .whenComplete((unit, throwable) -> {
+@@ -2508,20 +2520,22 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             )
+             .thenAcceptAsync(newResources -> {
+                 io.papermc.paper.command.brigadier.PaperBrigadier.moveBukkitCommands(this.resources.managers().getCommands(), newResources.managers().getCommands()); // Paper
+-                this.resources.close();
++                final MinecraftServer.ReloadableResources oldResources = this.resources;
+                 this.resources = newResources;
+-                this.packRepository.setSelected(packsToEnable, false); // Paper - add pendingReload flag to determine required pack loading - false as this is *after* a reload (see above)
+-                WorldDataConfiguration newConfig = new WorldDataConfiguration(getSelectedPacks(this.packRepository, true), this.worldData.enabledFeatures());
+-                this.worldData.setDataConfiguration(newConfig);
++                oldResources.close();
++                synchronized (this.packRepository) {
++                    this.packRepository.setSelected(packsToEnable, false); // Paper - add pendingReload flag to determine required pack loading - false as this is *after* a reload (see above)
++                    WorldDataConfiguration newConfig = new WorldDataConfiguration(getSelectedPacks(this.packRepository, true), this.worldData.enabledFeatures());
++                    this.worldData.setDataConfiguration(newConfig);
++                }
+                 this.resources.managers.updateComponentsAndStaticRegistryTags();
+                 this.resources.managers.getRecipeManager().finalizeRecipeLoading(this.worldData.enabledFeatures());
+-                if (Thread.currentThread() != this.serverThread) return; // Paper
+-                // Paper start - we don't need to save everything, just advancements
+-                // this.getPlayerList().saveAll();
++                // Save player advancements off-tick on each player's owning region (S-005, F-001)
+                 for (final ServerPlayer player : this.getPlayerList().getPlayers()) {
+-                    player.getAdvancements().save();
++                    player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) ->
++                        Util.ioPool().execute(() -> sp.getAdvancements().save())
++                    );
+                 }
+-                // Paper end - we don't need to save everything, just advancements
+                 this.getPlayerList().reloadResources();
+                 this.functionManager.replaceLibrary(this.resources.managers.getFunctionLibrary());
+                 this.structureTemplateManager.onResourceManagerReload(this.resources.resourceManager);
+@@ -2536,10 +2550,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 this.server.syncCommands(); // Refresh commands after event
+                 // Paper end
+                 new io.papermc.paper.event.server.ServerResourcesReloadedEvent(cause).callEvent(); // Paper - Add ServerResourcesReloadedEvent; fire after everything has been reloaded
+-            }, this);
+-        if (this.isSameThread()) {
+-            this.managedBlock(result::isDone);
+-        }
++            }, globalRegionExecutor);
++        // Never call managedBlock() on Folia tick threads (S-005 + UOE).
++        // GoldLeaf end
+ 
+         return result;
+     }
+diff --git a/net/minecraft/server/ServerFunctionManager.java b/net/minecraft/server/ServerFunctionManager.java
+index d4d2947a57ec8ae12b796da9b2ef7f73ec92534f..0b5d3d294e461d4176663eb12d67f71f04bb5d74 100644
+--- a/net/minecraft/server/ServerFunctionManager.java
++++ b/net/minecraft/server/ServerFunctionManager.java
+@@ -24,9 +24,9 @@ public class ServerFunctionManager {
+     private static final Identifier TICK_FUNCTION_TAG = Identifier.withDefaultNamespace("tick");
+     private static final Identifier LOAD_FUNCTION_TAG = Identifier.withDefaultNamespace("load");
+     private final MinecraftServer server;
+-    private List<CommandFunction<CommandSourceStack>> ticking = ImmutableList.of();
+-    private boolean postReload;
+-    private ServerFunctionLibrary library;
++    private volatile List<CommandFunction<CommandSourceStack>> ticking = ImmutableList.of(); // GoldLeaf - GLF-11 volatile atomic reload swap
++    private volatile boolean postReload; // GoldLeaf - GLF-11 volatile atomic reload arm
++    private volatile ServerFunctionLibrary library; // GoldLeaf - GLF-11 volatile atomic reload swap
+ 
+     public ServerFunctionManager(final MinecraftServer server, final ServerFunctionLibrary library) {
+         this.server = server;
+@@ -39,39 +39,81 @@ public class ServerFunctionManager {
+     }
+ 
+     public void tick() {
++        // GoldLeaf start - GLF-11 ~0 ns idle fast path on non-datapack worlds (REQ-GL-COMPAT-012)
++        if (!this.postReload && this.ticking.isEmpty()) {
++            return;
++        }
++        // GoldLeaf end
+         if (this.server.tickRateManager().runsNormally()) {
+             if (this.postReload) {
+                 this.postReload = false;
+                 Collection<CommandFunction<CommandSourceStack>> functions = this.library.getTag(LOAD_FUNCTION_TAG);
+-                this.executeTagFunctions(functions, LOAD_FUNCTION_TAG);
++                this.executeTagFunctions(functions, LOAD_FUNCTION_TAG, false);
+             }
+ 
+-            this.executeTagFunctions(this.ticking, TICK_FUNCTION_TAG);
++            this.executeTagFunctions(this.ticking, TICK_FUNCTION_TAG, true);
+         }
+     }
+ 
+-    private void executeTagFunctions(final Collection<CommandFunction<CommandSourceStack>> functions, final Identifier loadFunctionTag) {
++    private void executeTagFunctions(
++        final Collection<CommandFunction<CommandSourceStack>> functions,
++        final Identifier loadFunctionTag,
++        final boolean coalesceInFlight
++    ) {
++        if (functions.isEmpty()) {
++            return;
++        }
+         Profiler.get().push(loadFunctionTag::toString);
+ 
+         for (CommandFunction<CommandSourceStack> function : functions) {
+-            this.execute(function, this.getGameLoopSender());
++            if (coalesceInFlight) {
++                final String key = function.id().toString();
++                if (!io.papermc.paper.spi.PaperCommandContinuationSpi.tryAcquireTickFunctionRoot(key)) {
++                    continue;
++                }
++                this.executeWithCompletion(function, this.getGameLoopSender(), () -> io.papermc.paper.spi.PaperCommandContinuationSpi.releaseTickFunctionRoot(key));
++            } else {
++                this.execute(function, this.getGameLoopSender());
++            }
+         }
+ 
+         Profiler.get().pop();
+     }
+ 
+     public void execute(final CommandFunction<CommandSourceStack> functionIn, final CommandSourceStack sender) {
++        this.executeWithCompletion(functionIn, sender, null);
++    }
++
++    public void executeWithCompletion(
++        final CommandFunction<CommandSourceStack> functionIn,
++        final CommandSourceStack sender,
++        final @org.jspecify.annotations.Nullable Runnable onCompleted
++    ) {
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push(() -> "function " + functionIn.id());
+ 
++        boolean handedOffToContext = false;
+         try {
+             InstantiatedFunction<CommandSourceStack> function = functionIn.instantiate(null, this.getDispatcher());
++            handedOffToContext = true;
+             Commands.executeCommandInContext(
+-                sender, context -> ExecutionContext.queueInitialFunctionCall(context, function, sender, CommandResultCallback.EMPTY)
++                sender,
++                context -> {
++                    if (onCompleted != null) {
++                        context.goldleaf$addCompletionListener(onCompleted);
++                    }
++                    ExecutionContext.queueInitialFunctionCall(context, function, sender, CommandResultCallback.EMPTY);
++                }
+             );
+         } catch (FunctionInstantiationException var9) {
++            if (!handedOffToContext && onCompleted != null) {
++                onCompleted.run();
++            }
+         } catch (Exception e) {
+             LOGGER.warn("Failed to execute function {}", functionIn.id(), e);
++            if (!handedOffToContext && onCompleted != null) {
++                onCompleted.run();
++            }
+         } finally {
+             profiler.pop();
+         }
+diff --git a/net/minecraft/server/commands/DataPackCommand.java b/net/minecraft/server/commands/DataPackCommand.java
+index 0da1e4ada8616af825ddd4678e61246c672f9c4f..f45180dcc24622c28bb7ffae052c0a3038b192bd 100644
+--- a/net/minecraft/server/commands/DataPackCommand.java
++++ b/net/minecraft/server/commands/DataPackCommand.java
+@@ -182,10 +182,6 @@ public class DataPackCommand {
+         }
+ 
+         Path packDir = datapackDir.resolve(id);
+-        if (Files.exists(packDir)) {
+-            throw ERROR_PACK_ALREADY_EXISTS.create(id);
+-        }
+-
+         PackMetadataSection packMetadataSection = new PackMetadataSection(
+             description, SharedConstants.getCurrentVersion().packVersion(PackType.SERVER_DATA).minorRange()
+         );
+@@ -198,24 +194,40 @@ public class DataPackCommand {
+         JsonObject topMcmeta = new JsonObject();
+         topMcmeta.add(PackMetadataSection.SERVER_TYPE.name(), encodedMeta.getOrThrow());
+ 
+-        try {
+-            Files.createDirectory(packDir);
+-            Files.createDirectory(packDir.resolve(PackType.SERVER_DATA.getDirectory()));
+-
+-            try (
+-                BufferedWriter mcmetaFile = Files.newBufferedWriter(packDir.resolve("pack.mcmeta"), StandardCharsets.UTF_8);
+-                JsonWriter jsonWriter = new JsonWriter(mcmetaFile);
+-            ) {
+-                jsonWriter.setSerializeNulls(false);
+-                jsonWriter.setIndent("  ");
+-                GsonHelper.writeValue(jsonWriter, topMcmeta, null);
++        // GoldLeaf start - GLF-11 offload /datapack create filesystem I/O onto Util.ioPool() (S-005)
++        net.minecraft.util.Util.ioPool().execute(() -> {
++            if (Files.exists(packDir)) {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
++                    source.sendFailure((Component) ERROR_PACK_ALREADY_EXISTS.create(id).getRawMessage());
++                    source.callback().onFailure();
++                });
++                return;
+             }
+-        } catch (IOException e) {
+-            LOGGER.warn("Failed to create pack at {}", datapackDir.toAbsolutePath(), e);
+-            throw ERROR_PACK_IO_FAILURE.create(id);
+-        }
++            try {
++                Files.createDirectory(packDir);
++                Files.createDirectory(packDir.resolve(PackType.SERVER_DATA.getDirectory()));
+ 
+-        source.sendSuccess(() -> Component.translatable("commands.datapack.create.success", id), true);
++                try (
++                    BufferedWriter mcmetaFile = Files.newBufferedWriter(packDir.resolve("pack.mcmeta"), StandardCharsets.UTF_8);
++                    JsonWriter jsonWriter = new JsonWriter(mcmetaFile);
++                ) {
++                    jsonWriter.setSerializeNulls(false);
++                    jsonWriter.setIndent("  ");
++                    GsonHelper.writeValue(jsonWriter, topMcmeta, null);
++                }
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
++                    source.sendSuccess(() -> Component.translatable("commands.datapack.create.success", id), true);
++                    source.callback().onSuccess(Command.SINGLE_SUCCESS);
++                });
++            } catch (IOException e) {
++                LOGGER.warn("Failed to create pack at {}", datapackDir.toAbsolutePath(), e);
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> {
++                    source.sendFailure((Component) ERROR_PACK_IO_FAILURE.create(id).getRawMessage());
++                    source.callback().onFailure();
++                });
++            }
++        });
++        // GoldLeaf end
+         return Command.SINGLE_SUCCESS;
+     }
+ 
+@@ -243,9 +255,18 @@ public class DataPackCommand {
+ 
+     private static int listAvailablePacks(final CommandSourceStack source) {
+         PackRepository repository = source.getServer().getPackRepository();
+-        repository.reload();
+-        Collection<Pack> selectedPacks = repository.getSelectedPacks();
+-        Collection<Pack> availablePacks = repository.getAvailablePacks();
++        // GoldLeaf start - GLF-11 read cached pack list synchronously without tick-thread disk I/O, refreshing repository off-tick (S-005)
++        final Collection<Pack> selectedPacks;
++        final Collection<Pack> availablePacks;
++        synchronized (repository) {
++            selectedPacks = List.copyOf(repository.getSelectedPacks());
++            availablePacks = List.copyOf(repository.getAvailablePacks());
++        }
++        net.minecraft.util.Util.ioPool().execute(() -> {
++            synchronized (repository) {
++                repository.reload();
++            }
++        });
+         FeatureFlagSet enabledFeatures = source.enabledFeatures();
+         List<Pack> unselectedPacks = availablePacks.stream()
+             .filter(p -> !selectedPacks.contains(p) && p.getRequestedFeatures().isSubsetOf(enabledFeatures))
+@@ -262,12 +283,16 @@ public class DataPackCommand {
+         }
+ 
+         return unselectedPacks.size();
++        // GoldLeaf end
+     }
+ 
+     private static int listEnabledPacks(final CommandSourceStack source) {
+         PackRepository repository = source.getServer().getPackRepository();
+-        repository.reload();
+-        Collection<? extends Pack> selectedPacks = repository.getSelectedPacks();
++        // GoldLeaf start - GLF-11 read cached enabled packs synchronously without tick-thread disk I/O (S-005)
++        final Collection<? extends Pack> selectedPacks;
++        synchronized (repository) {
++            selectedPacks = List.copyOf(repository.getSelectedPacks());
++        }
+         if (selectedPacks.isEmpty()) {
+             source.sendSuccess(() -> Component.translatable("commands.datapack.list.enabled.none"), false);
+         } else {
+@@ -280,6 +305,7 @@ public class DataPackCommand {
+         }
+ 
+         return selectedPacks.size();
++        // GoldLeaf end
+     }
+ 
+     private static Pack getPack(final CommandContext<CommandSourceStack> context, final String name, final boolean enabling) throws CommandSyntaxException {
+diff --git a/net/minecraft/server/commands/DebugCommand.java b/net/minecraft/server/commands/DebugCommand.java
+index 812659bc14a356bde510d245557f94746bc576cc..c96ae7d50f29eae633ca4c5ec277266c46544289 100644
+--- a/net/minecraft/server/commands/DebugCommand.java
++++ b/net/minecraft/server/commands/DebugCommand.java
+@@ -70,34 +70,40 @@ public class DebugCommand {
+         );
+     }
+ 
++    // GoldLeaf start - GLF-11 region-aware /debug start|stop telemetry session (avoids single-thread TimeProfiler UOE)
++    private static volatile long goldleaf$debugStartNanos = -1L;
++    private static volatile long goldleaf$debugStartTick = -1L;
++
+     private static int start(final CommandSourceStack source) throws CommandSyntaxException {
+-        MinecraftServer server = source.getServer();
+-        if (server.isTimeProfilerRunning()) {
++        if (goldleaf$debugStartNanos >= 0L) {
+             throw ERROR_ALREADY_RUNNING.create();
+         }
+-
+-        server.startTimeProfiler();
++        goldleaf$debugStartNanos = Util.getNanos();
++        goldleaf$debugStartTick = io.papermc.paper.threadedregions.RegionizedServer.getGlobalTickData().getCurrentTick();
+         source.sendSuccess(() -> Component.translatable("commands.debug.started"), true);
+         return 0;
+     }
+ 
+     private static int stop(final CommandSourceStack source) throws CommandSyntaxException {
+-        MinecraftServer server = source.getServer();
+-        if (!server.isTimeProfilerRunning()) {
++        final long startNanos = goldleaf$debugStartNanos;
++        if (startNanos < 0L) {
+             throw ERROR_NOT_RUNNING.create();
+         }
+-
+-        ProfileResults results = server.stopTimeProfiler();
+-        double seconds = (double)results.getNanoDuration() / TimeUtil.NANOSECONDS_PER_SECOND;
+-        double tps = results.getTickDuration() / seconds;
++        goldleaf$debugStartNanos = -1L;
++        final long elapsedNanos = Math.max(1L, Util.getNanos() - startNanos);
++        final long elapsedTicks = Math.max(0L, io.papermc.paper.threadedregions.RegionizedServer.getGlobalTickData().getCurrentTick() - goldleaf$debugStartTick);
++        goldleaf$debugStartTick = -1L;
++        double seconds = (double) elapsedNanos / TimeUtil.NANOSECONDS_PER_SECOND;
++        double tps = elapsedTicks / seconds;
+         source.sendSuccess(
+             () -> Component.translatable(
+-                "commands.debug.stopped", String.format(Locale.ROOT, "%.2f", seconds), results.getTickDuration(), String.format(Locale.ROOT, "%.2f", tps)
++                "commands.debug.stopped", String.format(Locale.ROOT, "%.2f", seconds), (int) elapsedTicks, String.format(Locale.ROOT, "%.2f", tps)
+             ),
+             true
+         );
+-        return (int)tps;
++        return (int) tps;
+     }
++    // GoldLeaf end
+ 
+     private static class TraceCustomExecutor
+         extends CustomCommandExecutor.WithErrorHandling<CommandSourceStack>
+@@ -131,48 +137,68 @@ public class DebugCommand {
+             CommandDispatcher<CommandSourceStack> dispatcher = source.getServer().getFunctions().getDispatcher();
+             CommandResponseTracker<CommandFunction<CommandSourceStack>> tracker = CommandResponseTracker.create();
+ 
+-            try {
+-                Path dirPath = server.getFile("debug");
+-                Files.createDirectories(dirPath);
+-                final PrintWriter output = new PrintWriter(Files.newBufferedWriter(dirPath.resolve(outputName), StandardCharsets.UTF_8));
+-                DebugCommand.Tracer tracer = new DebugCommand.Tracer(output);
+-                context.tracer(tracer);
++            // GoldLeaf start - GLF-11 non-blocking in-memory bounded /debug function tracer flushed off-tick (S-005, S-002)
++            Path outputFile = server.getFile("debug").resolve(outputName);
++            DebugCommand.Tracer tracer = new DebugCommand.Tracer(outputFile, source, outputName);
++            context.tracer(tracer);
+ 
+-                for (final CommandFunction<CommandSourceStack> function : functions) {
+-                    try {
+-                        CommandSourceStack functionSource = source.withSource(tracer).withMaximumPermission(LevelBasedPermissionSet.GAMEMASTER);
+-                        InstantiatedFunction<CommandSourceStack> instantiatedFunction = function.instantiate(null, dispatcher);
+-                        context.queueNext((new CallFunction<CommandSourceStack>(instantiatedFunction, CommandResultCallback.EMPTY, false) {
+-                            @Override
+-                            public void execute(final CommandSourceStack sender, final ExecutionContext<CommandSourceStack> contextx, final Frame frame) {
+-                                output.println(function.id());
+-                                super.execute(sender, contextx, frame);
+-                            }
+-                        }).bind(functionSource));
+-                        tracker.track(function, instantiatedFunction.entries().size());
+-                    } catch (FunctionInstantiationException exception) {
+-                        source.sendFailure(exception.messageComponent());
+-                    }
++            for (final CommandFunction<CommandSourceStack> function : functions) {
++                try {
++                    CommandSourceStack functionSource = source.withSource(tracer).withMaximumPermission(LevelBasedPermissionSet.GAMEMASTER);
++                    InstantiatedFunction<CommandSourceStack> instantiatedFunction = function.instantiate(null, dispatcher);
++                    context.queueNext((new CallFunction<CommandSourceStack>(instantiatedFunction, CommandResultCallback.EMPTY, false) {
++                        @Override
++                        public void execute(final CommandSourceStack sender, final ExecutionContext<CommandSourceStack> contextx, final Frame frame) {
++                            tracer.appendRawLine(function.id().toString());
++                            super.execute(sender, contextx, frame);
++                        }
++                    }).bind(functionSource));
++                    tracker.track(function, instantiatedFunction.entries().size());
++                } catch (FunctionInstantiationException exception) {
++                    source.sendFailure(exception.messageComponent());
+                 }
+-            } catch (UncheckedIOException | IOException e) {
+-                DebugCommand.LOGGER.warn("Tracing failed", e);
+-                source.sendFailure(Component.translatable("commands.debug.function.traceFailed"));
+             }
+ 
+             context.queueNext(
+                 (var3, var4) -> source.sendSuccess(() -> tracker.dispatch(CommandResponseTracker.ElementType.ANY, RESPONSE_TRACE, outputName), true)
+             );
++            // GoldLeaf end
+         }
+     }
+ 
+     private static class Tracer implements CommandSource, TraceCallbacks {
+         public static final int INDENT_OFFSET = 1;
+-        private final PrintWriter output;
++        // GoldLeaf start - GLF-11 thread-safe bounded buffer flushed off-tick via PaperCommandContinuationSpi (S-005, S-002)
++        private final Path outputFile;
++        private final CommandSourceStack originSource;
++        private final String outputName;
++        private final java.util.List<String> lines = new java.util.ArrayList<>();
++        private final StringBuilder currentLine = new StringBuilder();
+         private int lastIndent;
+         private boolean waitingForResult;
++        private boolean closed;
+ 
+-        private Tracer(final PrintWriter output) {
+-            this.output = output;
++        private Tracer(final Path outputFile, final CommandSourceStack originSource, final String outputName) {
++            this.outputFile = outputFile;
++            this.originSource = originSource;
++            this.outputName = outputName;
++        }
++
++        private synchronized void appendRawLine(final String line) {
++            this.flushPendingLine();
++            if (this.lines.size() < io.papermc.paper.spi.PaperCommandContinuationSpi.MAX_TRACE_LINES) {
++                this.lines.add(line);
++            }
++        }
++
++        private void flushPendingLine() {
++            if (!this.currentLine.isEmpty()) {
++                if (this.lines.size() < io.papermc.paper.spi.PaperCommandContinuationSpi.MAX_TRACE_LINES) {
++                    this.lines.add(this.currentLine.toString());
++                }
++                this.currentLine.setLength(0);
++            }
++            this.waitingForResult = false;
+         }
+ 
+         private void indentAndSave(final int value) {
+@@ -182,66 +208,60 @@ public class DebugCommand {
+ 
+         private void printIndent(final int value) {
+             for (int i = 0; i < value + 1; i++) {
+-                this.output.write("    ");
++                this.currentLine.append("    ");
+             }
+         }
+ 
+         private void newLine() {
+             if (this.waitingForResult) {
+-                this.output.println();
+-                this.waitingForResult = false;
++                this.flushPendingLine();
+             }
+         }
+ 
+         @Override
+-        public void onCommand(final int depth, final String command) {
++        public synchronized void onCommand(final int depth, final String command) {
+             this.newLine();
+             this.indentAndSave(depth);
+-            this.output.print("[C] ");
+-            this.output.print(command);
++            this.currentLine.append("[C] ").append(command);
+             this.waitingForResult = true;
+         }
+ 
+         @Override
+-        public void onReturn(final int depth, final String command, final int result) {
++        public synchronized void onReturn(final int depth, final String command, final int result) {
+             if (this.waitingForResult) {
+-                this.output.print(" -> ");
+-                this.output.println(result);
+-                this.waitingForResult = false;
++                this.currentLine.append(" -> ").append(result);
++                this.flushPendingLine();
+             } else {
+                 this.indentAndSave(depth);
+-                this.output.print("[R = ");
+-                this.output.print(result);
+-                this.output.print("] ");
+-                this.output.println(command);
++                this.currentLine.append("[R = ").append(result).append("] ").append(command);
++                this.flushPendingLine();
+             }
+         }
+ 
+         @Override
+-        public void onCall(final int depth, final Identifier function, final int size) {
++        public synchronized void onCall(final int depth, final Identifier function, final int size) {
+             this.newLine();
+             this.indentAndSave(depth);
+-            this.output.print("[F] ");
+-            this.output.print(function);
+-            this.output.print(" size=");
+-            this.output.println(size);
++            this.currentLine.append("[F] ").append(function).append(" size=").append(size);
++            this.flushPendingLine();
+         }
+ 
+         @Override
+-        public void onError(final String message) {
++        public synchronized void onError(final String message) {
+             this.newLine();
+             this.indentAndSave(this.lastIndent + 1);
+-            this.output.print("[E] ");
+-            this.output.print(message);
++            this.currentLine.append("[E] ").append(message);
++            this.flushPendingLine();
+         }
+ 
+         @Override
+-        public void sendSystemMessage(final Component message) {
++        public synchronized void sendSystemMessage(final Component message) {
+             this.newLine();
+             this.printIndent(this.lastIndent + 1);
+-            this.output.print("[M] ");
+-            this.output.println(message.getString());
++            this.currentLine.append("[M] ").append(message.getString());
++            this.flushPendingLine();
+         }
++        // GoldLeaf end
+ 
+         @Override
+         public boolean acceptsSuccess() {
+@@ -271,8 +291,25 @@ public class DebugCommand {
+         // Paper end
+ 
+         @Override
+-        public void close() {
+-            IOUtils.closeQuietly(this.output);
++        public synchronized void close() {
++            if (this.closed) {
++                return;
++            }
++            this.closed = true;
++            this.flushPendingLine();
++            final java.util.List<String> snapshot = java.util.List.copyOf(this.lines);
++            this.lines.clear();
++            io.papermc.paper.spi.PaperCommandContinuationSpi.flushDebugTraceAsync(
++                this.outputFile,
++                snapshot,
++                () -> {},
++                err -> {
++                    DebugCommand.LOGGER.warn("Tracing failed for {}", this.outputName, err);
++                    io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(
++                        () -> this.originSource.sendFailure(Component.translatable("commands.debug.function.traceFailed"))
++                    );
++                }
++            );
+         }
+     }
+ }
+diff --git a/net/minecraft/server/commands/ExecuteCommand.java b/net/minecraft/server/commands/ExecuteCommand.java
+index 1a3de1a672b3157e7433b83252b798aa08ca8ed5..8cfbd973f9fbae2d56f07808dfde0d46f4a94b0b 100644
+--- a/net/minecraft/server/commands/ExecuteCommand.java
++++ b/net/minecraft/server/commands/ExecuteCommand.java
+@@ -472,7 +472,7 @@ public class ExecuteCommand {
+                     .then(
+                         Commands.argument("pos", BlockPosArgument.blockPos())
+                             .then(
+-                                addConditional(
++                                addPositionalConditional(
+                                     execute,
+                                     Commands.argument("block", BlockPredicateArgument.blockPredicate(context)),
+                                     expected,
+@@ -487,7 +487,7 @@ public class ExecuteCommand {
+                     .then(
+                         Commands.argument("pos", BlockPosArgument.blockPos())
+                             .then(
+-                                addConditional(
++                                addPositionalConditional(
+                                     execute,
+                                     Commands.argument("biome", ResourceOrTagArgument.resourceOrTag(context, Registries.BIOME)),
+                                     expected,
+@@ -677,9 +677,7 @@ public class ExecuteCommand {
+                 provider.wrap(
+                     Commands.literal("data"),
+                     p -> p.then(
+-                        Commands.argument("path", NbtPathArgument.nbtPath())
+-                            .fork(execute, c -> expect(c, expected, checkMatchingData(provider.access(c), NbtPathArgument.getPath(c, "path")) > 0))
+-                            .executes(createNumericConditionalHandler(expected, c -> checkMatchingData(provider.access(c), NbtPathArgument.getPath(c, "path"))))
++                        addDataConditional(execute, Commands.argument("path", NbtPathArgument.nbtPath()), provider, expected)
+                     )
+                 )
+             );
+@@ -846,9 +844,716 @@ public class ExecuteCommand {
+     private static ArgumentBuilder<CommandSourceStack, ?> addIfBlocksConditional(
+         final CommandNode<CommandSourceStack> root, final ArgumentBuilder<CommandSourceStack, ?> argument, final boolean expected, final boolean skipAir
+     ) {
+-        return argument.fork(root, c -> expect(c, expected, checkRegions(c, skipAir).isPresent()))
+-            .executes(expected ? c -> checkIfRegions(c, skipAir) : c -> checkUnlessRegions(c, skipAir));
++        // GoldLeaf start - GLF-11 region-safe execute if|unless blocks across arbitrary Folia regions (F-001, S-005)
++        return argument.fork(root, new RegionBlocksConditionalModifier(expected, skipAir))
++            .executes(c -> executeIfBlocksTerminal(c, expected, skipAir));
++        // GoldLeaf end
++    }
++
++    // GoldLeaf start - GLF-11 region-safe execute if|unless block, biome, blocks, and data conditionals (F-001, S-005, REQ-GL-COMPAT-011)
++    private static ArgumentBuilder<CommandSourceStack, ?> addPositionalConditional(
++        final CommandNode<CommandSourceStack> root,
++        final ArgumentBuilder<CommandSourceStack, ?> argument,
++        final boolean expected,
++        final ExecuteCommand.CommandPredicate predicate
++    ) {
++        return argument.fork(root, new RegionPositionalConditionalModifier(expected, predicate)).executes(c -> {
++            final CommandSourceStack source = c.getSource();
++            final ServerLevel level = source.getLevel();
++            final BlockPos pos = BlockPosArgument.getBlockPos(c, "pos");
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++                if (expected == predicate.test(c)) {
++                    source.sendSuccess(() -> Component.translatable("commands.execute.conditional.pass"), false);
++                    return Command.SINGLE_SUCCESS;
++                } else {
++                    throw ERROR_CONDITIONAL_FAILED.create();
++                }
++            }
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                level,
++                pos.getX() >> 4,
++                pos.getZ() >> 4,
++                () -> {
++                    try {
++                        if (expected == predicate.test(c)) {
++                            source.sendSuccess(() -> Component.translatable("commands.execute.conditional.pass"), false);
++                            source.callback().onSuccess(Command.SINGLE_SUCCESS);
++                        } else {
++                            source.sendFailure((Component) ERROR_CONDITIONAL_FAILED.create().getRawMessage());
++                            source.callback().onFailure();
++                        }
++                    } catch (final CommandSyntaxException ex) {
++                        source.sendFailure((Component) ex.getRawMessage());
++                        source.callback().onFailure();
++                    }
++                }
++            );
++            return 0;
++        });
++    }
++
++    private static ArgumentBuilder<CommandSourceStack, ?> addDataConditional(
++        final CommandNode<CommandSourceStack> root,
++        final ArgumentBuilder<CommandSourceStack, ?> argument,
++        final ArgProvider<DataAccessor> provider,
++        final boolean expected
++    ) {
++        return argument.fork(root, new RegionDataConditionalModifier(provider, expected)).executes(c -> {
++            final DataAccessor accessor = provider.access(c);
++            final NbtPathArgument.NbtPath path = NbtPathArgument.getPath(c, "path");
++            if (accessor.isOwnedByCurrentThread()) {
++                return createNumericConditionalHandler(expected, ctx -> checkMatchingData(accessor, path)).run(c);
++            }
++            final CommandSourceStack source = c.getSource();
++            accessor.executeOnOwningThread(() -> {
++                try {
++                    final int matches = checkMatchingData(accessor, path);
++                    if (expected) {
++                        if (matches > 0) {
++                            source.sendSuccess(() -> Component.translatable("commands.execute.conditional.pass_count", matches), false);
++                            source.callback().onSuccess(matches);
++                        } else {
++                            source.sendFailure((Component) ERROR_CONDITIONAL_FAILED.create().getRawMessage());
++                            source.callback().onFailure();
++                        }
++                    } else if (matches == 0) {
++                        source.sendSuccess(() -> Component.translatable("commands.execute.conditional.pass"), false);
++                        source.callback().onSuccess(Command.SINGLE_SUCCESS);
++                    } else {
++                        source.sendFailure((Component) ERROR_CONDITIONAL_FAILED_COUNT.create(matches).getRawMessage());
++                        source.callback().onFailure();
++                    }
++                } catch (final CommandSyntaxException ex) {
++                    source.sendFailure((Component) ex.getRawMessage());
++                    source.callback().onFailure();
++                }
++            }, () -> {
++                if (!expected) {
++                    source.sendSuccess(() -> Component.translatable("commands.execute.conditional.pass"), false);
++                    source.callback().onSuccess(Command.SINGLE_SUCCESS);
++                } else {
++                    source.sendFailure((Component) ERROR_CONDITIONAL_FAILED.create().getRawMessage());
++                    source.callback().onFailure();
++                }
++            });
++            return 0;
++        });
++    }
++
++    private static void resumeModifierWithFilteredSources(
++        final net.minecraft.commands.execution.ExecutionContext<CommandSourceStack> activeCtx,
++        final boolean originGlobal,
++        final ServerLevel originLevel,
++        final BlockPos originPos,
++        final CommandSourceStack originalSource,
++        final List<CommandSourceStack> filteredSources,
++        final ContextChain<CommandSourceStack> currentStep,
++        final ChainModifiers modifiers,
++        final net.minecraft.commands.execution.Frame frame
++    ) {
++        final Runnable resume = () -> {
++            if (!filteredSources.isEmpty()) {
++                final ContextChain<CommandSourceStack> nextStage = currentStep.nextStage();
++                final String input = currentStep.getTopContext().getInput();
++                activeCtx.queueNext(
++                    new net.minecraft.commands.execution.CommandQueueEntry<>(
++                        frame,
++                        new BuildContexts.Continuation<>(input, nextStage, modifiers, originalSource, filteredSources)
++                    )
++                );
++            } else if (modifiers.isReturn()) {
++                activeCtx.queueNext(new net.minecraft.commands.execution.CommandQueueEntry<CommandSourceStack>(frame, FallthroughTask.instance()));
++            }
++            Commands.resumeSuspendedExecutionContext(activeCtx);
++        };
++        if (originGlobal) {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(resume);
++        } else {
++            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                originLevel,
++                originPos.getX() >> 4,
++                originPos.getZ() >> 4,
++                resume
++            );
++        }
++    }
++
++    private static final class RegionPositionalConditionalModifier implements CustomModifierExecutor.ModifierAdapter<CommandSourceStack> {
++        private final boolean expected;
++        private final ExecuteCommand.CommandPredicate predicate;
++
++        private RegionPositionalConditionalModifier(final boolean expected, final ExecuteCommand.CommandPredicate predicate) {
++            this.expected = expected;
++            this.predicate = predicate;
++        }
++
++        @Override
++        public void apply(
++            final CommandSourceStack originalSource,
++            final List<CommandSourceStack> currentSources,
++            final ContextChain<CommandSourceStack> currentStep,
++            final ChainModifiers modifiers,
++            final ExecutionControl<CommandSourceStack> output
++        ) {
++            final CommandContext<CommandSourceStack> topContext = currentStep.getTopContext();
++            boolean allLocal = true;
++            for (final CommandSourceStack src : currentSources) {
++                final BlockPos pos = BlockPosArgument.getBlockPos(topContext.copyFor(src), "pos");
++                if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(src.getLevel(), pos)) {
++                    allLocal = false;
++                    break;
++                }
++            }
++            if (allLocal) {
++                final List<CommandSourceStack> filtered = new ArrayList<>(currentSources.size());
++                for (final CommandSourceStack src : currentSources) {
++                    try {
++                        if (this.predicate.test(topContext.copyFor(src)) == this.expected) {
++                            filtered.add(src);
++                        }
++                    } catch (final CommandSyntaxException e) {
++                        src.handleError(e, modifiers.isForked(), output.tracer());
++                        if (!modifiers.isForked()) {
++                            return;
++                        }
++                    }
++                }
++                if (!filtered.isEmpty()) {
++                    output.queueNext(new BuildContexts.Continuation<>(topContext.getInput(), currentStep.nextStage(), modifiers, originalSource, filtered));
++                } else if (modifiers.isReturn()) {
++                    output.queueNext(FallthroughTask.instance());
++                }
++                return;
++            }
++
++            final net.minecraft.commands.execution.ExecutionContext<CommandSourceStack> activeCtx = Commands.currentExecutionContext();
++            if (activeCtx == null) {
++                return;
++            }
++            if (!io.papermc.paper.spi.PaperCommandContinuationSpi.recordCrossRegionHop(
++                activeCtx.goldleaf$chainId(),
++                activeCtx.goldleaf$incrementAndGetHopCount()
++            )) {
++                return;
++            }
++
++            activeCtx.goldleaf$suspend();
++            final boolean originGlobal = io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread();
++            final ServerLevel originLevel = originalSource.getLevel();
++            final BlockPos originPos = BlockPos.containing(originalSource.getPosition());
++            final net.minecraft.commands.execution.Frame frame = output.currentFrame();
++            final List<CommandSourceStack> snapshot = List.copyOf(currentSources);
++            final List<CommandSourceStack> filtered = new ArrayList<>(snapshot.size());
++            this.evalStep(snapshot, 0, topContext, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++        }
++
++        private void evalStep(
++            final List<CommandSourceStack> sources,
++            final int index,
++            final CommandContext<CommandSourceStack> topContext,
++            final ChainModifiers modifiers,
++            final net.minecraft.commands.execution.ExecutionContext<CommandSourceStack> activeCtx,
++            final boolean originGlobal,
++            final ServerLevel originLevel,
++            final BlockPos originPos,
++            final CommandSourceStack originalSource,
++            final ContextChain<CommandSourceStack> currentStep,
++            final net.minecraft.commands.execution.Frame frame,
++            final List<CommandSourceStack> filtered
++        ) {
++            if (index >= sources.size()) {
++                resumeModifierWithFilteredSources(activeCtx, originGlobal, originLevel, originPos, originalSource, filtered, currentStep, modifiers, frame);
++                return;
++            }
++            final CommandSourceStack src = sources.get(index);
++            final CommandContext<CommandSourceStack> srcCtx = topContext.copyFor(src);
++            final BlockPos pos = BlockPosArgument.getBlockPos(srcCtx, "pos");
++            final Runnable check = () -> {
++                try {
++                    if (this.predicate.test(srcCtx) == this.expected) {
++                        filtered.add(src);
++                    }
++                } catch (final CommandSyntaxException e) {
++                    src.handleError(e, modifiers.isForked(), activeCtx.tracer());
++                    if (!modifiers.isForked()) {
++                        resumeModifierWithFilteredSources(activeCtx, originGlobal, originLevel, originPos, originalSource, List.of(), currentStep, modifiers, frame);
++                        return;
++                    }
++                }
++                this.evalStep(sources, index + 1, topContext, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++            };
++            final ServerLevel targetLevel = src.getLevel();
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(targetLevel, pos)) {
++                check.run();
++            } else {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                    targetLevel,
++                    pos.getX() >> 4,
++                    pos.getZ() >> 4,
++                    check
++                );
++            }
++        }
++    }
++
++    private static final class RegionDataConditionalModifier implements CustomModifierExecutor.ModifierAdapter<CommandSourceStack> {
++        private final ArgProvider<DataAccessor> provider;
++        private final boolean expected;
++
++        private RegionDataConditionalModifier(final ArgProvider<DataAccessor> provider, final boolean expected) {
++            this.provider = provider;
++            this.expected = expected;
++        }
++
++        @Override
++        public void apply(
++            final CommandSourceStack originalSource,
++            final List<CommandSourceStack> currentSources,
++            final ContextChain<CommandSourceStack> currentStep,
++            final ChainModifiers modifiers,
++            final ExecutionControl<CommandSourceStack> output
++        ) {
++            final CommandContext<CommandSourceStack> topContext = currentStep.getTopContext();
++            final NbtPathArgument.NbtPath path = NbtPathArgument.getPath(topContext, "path");
++            boolean allLocal = true;
++            for (final CommandSourceStack src : currentSources) {
++                try {
++                    if (!this.provider.access(topContext.copyFor(src)).isOwnedByCurrentThread()) {
++                        allLocal = false;
++                        break;
++                    }
++                } catch (final CommandSyntaxException ignored) {
++                    // Handled per-source below
++                }
++            }
++            if (allLocal) {
++                final List<CommandSourceStack> filtered = new ArrayList<>(currentSources.size());
++                for (final CommandSourceStack src : currentSources) {
++                    try {
++                        final DataAccessor accessor = this.provider.access(topContext.copyFor(src));
++                        if ((checkMatchingData(accessor, path) > 0) == this.expected) {
++                            filtered.add(src);
++                        }
++                    } catch (final CommandSyntaxException e) {
++                        src.handleError(e, modifiers.isForked(), output.tracer());
++                        if (!modifiers.isForked()) {
++                            return;
++                        }
++                    }
++                }
++                if (!filtered.isEmpty()) {
++                    output.queueNext(new BuildContexts.Continuation<>(topContext.getInput(), currentStep.nextStage(), modifiers, originalSource, filtered));
++                } else if (modifiers.isReturn()) {
++                    output.queueNext(FallthroughTask.instance());
++                }
++                return;
++            }
++
++            final net.minecraft.commands.execution.ExecutionContext<CommandSourceStack> activeCtx = Commands.currentExecutionContext();
++            if (activeCtx == null) {
++                return;
++            }
++            if (!io.papermc.paper.spi.PaperCommandContinuationSpi.recordCrossRegionHop(
++                activeCtx.goldleaf$chainId(),
++                activeCtx.goldleaf$incrementAndGetHopCount()
++            )) {
++                return;
++            }
++
++            activeCtx.goldleaf$suspend();
++            final boolean originGlobal = io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread();
++            final ServerLevel originLevel = originalSource.getLevel();
++            final BlockPos originPos = BlockPos.containing(originalSource.getPosition());
++            final net.minecraft.commands.execution.Frame frame = output.currentFrame();
++            final List<CommandSourceStack> snapshot = List.copyOf(currentSources);
++            final List<CommandSourceStack> filtered = new ArrayList<>(snapshot.size());
++            this.evalStep(snapshot, 0, topContext, path, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++        }
++
++        private void evalStep(
++            final List<CommandSourceStack> sources,
++            final int index,
++            final CommandContext<CommandSourceStack> topContext,
++            final NbtPathArgument.NbtPath path,
++            final ChainModifiers modifiers,
++            final net.minecraft.commands.execution.ExecutionContext<CommandSourceStack> activeCtx,
++            final boolean originGlobal,
++            final ServerLevel originLevel,
++            final BlockPos originPos,
++            final CommandSourceStack originalSource,
++            final ContextChain<CommandSourceStack> currentStep,
++            final net.minecraft.commands.execution.Frame frame,
++            final List<CommandSourceStack> filtered
++        ) {
++            if (index >= sources.size()) {
++                resumeModifierWithFilteredSources(activeCtx, originGlobal, originLevel, originPos, originalSource, filtered, currentStep, modifiers, frame);
++                return;
++            }
++            final CommandSourceStack src = sources.get(index);
++            final DataAccessor accessor;
++            try {
++                accessor = this.provider.access(topContext.copyFor(src));
++            } catch (final CommandSyntaxException e) {
++                src.handleError(e, modifiers.isForked(), activeCtx.tracer());
++                if (!modifiers.isForked()) {
++                    resumeModifierWithFilteredSources(activeCtx, originGlobal, originLevel, originPos, originalSource, List.of(), currentStep, modifiers, frame);
++                    return;
++                }
++                this.evalStep(sources, index + 1, topContext, path, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++                return;
++            }
++            accessor.executeOnOwningThread(() -> {
++                try {
++                    if ((checkMatchingData(accessor, path) > 0) == this.expected) {
++                        filtered.add(src);
++                    }
++                } catch (final CommandSyntaxException e) {
++                    src.handleError(e, modifiers.isForked(), activeCtx.tracer());
++                    if (!modifiers.isForked()) {
++                        resumeModifierWithFilteredSources(activeCtx, originGlobal, originLevel, originPos, originalSource, List.of(), currentStep, modifiers, frame);
++                        return;
++                    }
++                }
++                this.evalStep(sources, index + 1, topContext, path, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++            }, () -> {
++                if (!this.expected) {
++                    filtered.add(src);
++                }
++                this.evalStep(sources, index + 1, topContext, path, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++            });
++        }
++    }
++
++    private record BlockSnapshotEntry(
++        BlockState state,
++        net.minecraft.world.level.block.entity.@Nullable BlockEntityType<?> beType,
++        net.minecraft.core.component.@Nullable DataComponentMap components,
++        @Nullable CompoundTag customTag
++    ) {}
++
++    private static boolean isTickThreadForBox(final ServerLevel level, final BoundingBox box) {
++        return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, net.minecraft.world.phys.AABB.of(box));
++    }
++
++    private static void checkRegionsAsync(
++        final ServerLevel level,
++        final BlockPos startPos,
++        final BlockPos endPos,
++        final BlockPos destPos,
++        final boolean skipAir,
++        final java.util.function.Consumer<OptionalInt> onResult,
++        final java.util.function.Consumer<CommandSyntaxException> onError
++    ) {
++        final BoundingBox from = BoundingBox.fromCorners(startPos, endPos);
++        final BoundingBox destination = BoundingBox.fromCorners(destPos, destPos.offset(from.getLength()));
++        final BlockPos offset = new BlockPos(destination.minX() - from.minX(), destination.minY() - from.minY(), destination.minZ() - from.minZ());
++        final long area = (long) from.getXSpan() * from.getYSpan() * from.getZSpan();
++        if (area > 32768L) {
++            onError.accept(ERROR_AREA_TOO_LARGE.create(32768, area));
++            return;
++        }
++        if (isTickThreadForBox(level, from) && isTickThreadForBox(level, destination)) {
++            try {
++                if (!level.hasChunksAt(from.minX(), from.minZ(), from.maxX(), from.maxZ())
++                    || !level.hasChunksAt(destination.minX(), destination.minZ(), destination.maxX(), destination.maxZ())) {
++                    onError.accept(BlockPosArgument.ERROR_NOT_LOADED.create());
++                    return;
++                }
++                onResult.accept(checkRegions(level, startPos, endPos, destPos, skipAir));
++            } catch (final CommandSyntaxException ex) {
++                onError.accept(ex);
++            }
++            return;
++        }
++
++        // Phase 1: Collect unique source chunks and snapshot every block on its owning region thread (F-001, S-005)
++        final List<long[]> srcChunks = new ArrayList<>();
++        for (int cz = from.minZ() >> 4; cz <= from.maxZ() >> 4; cz++) {
++            for (int cx = from.minX() >> 4; cx <= from.maxX() >> 4; cx++) {
++                srcChunks.add(new long[]{cx, cz});
++            }
++        }
++        final java.util.concurrent.ConcurrentHashMap<BlockPos, BlockSnapshotEntry> snapshots = new java.util.concurrent.ConcurrentHashMap<>();
++        final java.util.concurrent.atomic.AtomicBoolean aborted = new java.util.concurrent.atomic.AtomicBoolean(false);
++        final java.util.concurrent.atomic.AtomicInteger remainingSrc = new java.util.concurrent.atomic.AtomicInteger(srcChunks.size());
++        final RegistryAccess registryAccess = level.registryAccess();
++
++        for (final long[] chunkCoord : srcChunks) {
++            final int cx = (int) chunkCoord[0];
++            final int cz = (int) chunkCoord[1];
++            final Runnable snapChunk = () -> {
++                if (aborted.get()) {
++                    return;
++                }
++                if (level.getChunkIfLoaded(cx, cz) == null) {
++                    if (aborted.compareAndSet(false, true)) {
++                        onError.accept(BlockPosArgument.ERROR_NOT_LOADED.create());
++                    }
++                    return;
++                }
++                final int minX = Math.max(from.minX(), cx << 4);
++                final int maxX = Math.min(from.maxX(), (cx << 4) + 15);
++                final int minZ = Math.max(from.minZ(), cz << 4);
++                final int maxZ = Math.min(from.maxZ(), (cz << 4) + 15);
++                try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
++                    for (int z = minZ; z <= maxZ; z++) {
++                        for (int y = from.minY(); y <= from.maxY(); y++) {
++                            for (int x = minX; x <= maxX; x++) {
++                                final BlockPos sp = new BlockPos(x, y, z);
++                                final BlockState state = level.getBlockState(sp);
++                                if (skipAir && state.is(Blocks.AIR)) {
++                                    continue;
++                                }
++                                final BlockEntity be = level.getBlockEntity(sp);
++                                if (be != null) {
++                                    final TagValueOutput out = TagValueOutput.createWithContext(reporter.forChild(be.problemPath()), registryAccess);
++                                    be.saveCustomOnly(out);
++                                    snapshots.put(sp.offset(offset), new BlockSnapshotEntry(state, be.getType(), be.components(), out.buildResult()));
++                                } else {
++                                    snapshots.put(sp.offset(offset), new BlockSnapshotEntry(state, null, null, null));
++                                }
++                            }
++                        }
++                    }
++                }
++                if (remainingSrc.decrementAndGet() == 0 && !aborted.get()) {
++                    // Phase 2: Compare against destination chunks on each destination chunk's owning region thread
++                    final List<long[]> dstChunks = new ArrayList<>();
++                    for (int dcz = destination.minZ() >> 4; dcz <= destination.maxZ() >> 4; dcz++) {
++                        for (int dcx = destination.minX() >> 4; dcx <= destination.maxX() >> 4; dcx++) {
++                            dstChunks.add(new long[]{dcx, dcz});
++                        }
++                    }
++                    final java.util.concurrent.atomic.AtomicInteger remainingDst = new java.util.concurrent.atomic.AtomicInteger(dstChunks.size());
++                    final java.util.concurrent.atomic.AtomicBoolean mismatch = new java.util.concurrent.atomic.AtomicBoolean(false);
++                    final java.util.concurrent.atomic.AtomicInteger matchedCount = new java.util.concurrent.atomic.AtomicInteger(0);
++
++                    for (final long[] dstCoord : dstChunks) {
++                        final int dcx = (int) dstCoord[0];
++                        final int dcz = (int) dstCoord[1];
++                        final Runnable cmpChunk = () -> {
++                            if (aborted.get() || mismatch.get()) {
++                                if (remainingDst.decrementAndGet() == 0 && !aborted.get()) {
++                                    onResult.accept(OptionalInt.empty());
++                                }
++                                return;
++                            }
++                            if (level.getChunkIfLoaded(dcx, dcz) == null) {
++                                if (aborted.compareAndSet(false, true)) {
++                                    onError.accept(BlockPosArgument.ERROR_NOT_LOADED.create());
++                                }
++                                return;
++                            }
++                            final int dMinX = Math.max(destination.minX(), dcx << 4);
++                            final int dMaxX = Math.min(destination.maxX(), (dcx << 4) + 15);
++                            final int dMinZ = Math.max(destination.minZ(), dcz << 4);
++                            final int dMaxZ = Math.min(destination.maxZ(), (dcz << 4) + 15);
++                            int localCount = 0;
++                            try (ProblemReporter.ScopedCollector reporter = new ProblemReporter.ScopedCollector(LOGGER)) {
++                                outer:
++                                for (int z = dMinZ; z <= dMaxZ; z++) {
++                                    for (int y = destination.minY(); y <= destination.maxY(); y++) {
++                                        for (int x = dMinX; x <= dMaxX; x++) {
++                                            final BlockPos dp = new BlockPos(x, y, z);
++                                            final BlockSnapshotEntry expectedEntry = snapshots.get(dp);
++                                            if (expectedEntry == null) {
++                                                continue;
++                                            }
++                                            if (expectedEntry.state() != level.getBlockState(dp)) {
++                                                mismatch.set(true);
++                                                break outer;
++                                            }
++                                            if (expectedEntry.beType() != null) {
++                                                final BlockEntity destBe = level.getBlockEntity(dp);
++                                                if (destBe == null
++                                                    || destBe.getType() != expectedEntry.beType()
++                                                    || !expectedEntry.components().equals(destBe.components())) {
++                                                    mismatch.set(true);
++                                                    break outer;
++                                                }
++                                                final TagValueOutput destOut = TagValueOutput.createWithContext(reporter.forChild(destBe.problemPath()), registryAccess);
++                                                destBe.saveCustomOnly(destOut);
++                                                if (!expectedEntry.customTag().equals(destOut.buildResult())) {
++                                                    mismatch.set(true);
++                                                    break outer;
++                                                }
++                                            }
++                                            localCount++;
++                                        }
++                                    }
++                                }
++                            }
++                            matchedCount.addAndGet(localCount);
++                            if (remainingDst.decrementAndGet() == 0 && !aborted.get()) {
++                                onResult.accept(mismatch.get() ? OptionalInt.empty() : OptionalInt.of(matchedCount.get()));
++                            }
++                        };
++                        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, dcx, dcz)) {
++                            cmpChunk.run();
++                        } else {
++                            io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(level, dcx, dcz, cmpChunk);
++                        }
++                    }
++                }
++            };
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, cx, cz)) {
++                snapChunk.run();
++            } else {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(level, cx, cz, snapChunk);
++            }
++        }
++    }
++
++    private static int executeIfBlocksTerminal(
++        final CommandContext<CommandSourceStack> context,
++        final boolean expected,
++        final boolean skipAir
++    ) throws CommandSyntaxException {
++        final CommandSourceStack source = context.getSource();
++        final ServerLevel level = source.getLevel();
++        final BlockPos startPos = BlockPosArgument.getBlockPos(context, "start");
++        final BlockPos endPos = BlockPosArgument.getBlockPos(context, "end");
++        final BlockPos destPos = BlockPosArgument.getBlockPos(context, "destination");
++        final BoundingBox from = BoundingBox.fromCorners(startPos, endPos);
++        final BoundingBox destination = BoundingBox.fromCorners(destPos, destPos.offset(from.getLength()));
++        if (isTickThreadForBox(level, from) && isTickThreadForBox(level, destination)) {
++            return expected ? checkIfRegions(context, skipAir) : checkUnlessRegions(context, skipAir);
++        }
++        checkRegionsAsync(level, startPos, endPos, destPos, skipAir, count -> {
++            if (expected) {
++                if (count.isPresent()) {
++                    source.sendSuccess(() -> Component.translatable("commands.execute.conditional.pass_count", count.getAsInt()), false);
++                    source.callback().onSuccess(count.getAsInt());
++                } else {
++                    source.sendFailure((Component) ERROR_CONDITIONAL_FAILED.create().getRawMessage());
++                    source.callback().onFailure();
++                }
++            } else if (count.isPresent()) {
++                source.sendFailure((Component) ERROR_CONDITIONAL_FAILED_COUNT.create(count.getAsInt()).getRawMessage());
++                source.callback().onFailure();
++            } else {
++                source.sendSuccess(() -> Component.translatable("commands.execute.conditional.pass"), false);
++                source.callback().onSuccess(Command.SINGLE_SUCCESS);
++            }
++        }, ex -> {
++            source.sendFailure((Component) ex.getRawMessage());
++            source.callback().onFailure();
++        });
++        return 0;
++    }
++
++    private static final class RegionBlocksConditionalModifier implements CustomModifierExecutor.ModifierAdapter<CommandSourceStack> {
++        private final boolean expected;
++        private final boolean skipAir;
++
++        private RegionBlocksConditionalModifier(final boolean expected, final boolean skipAir) {
++            this.expected = expected;
++            this.skipAir = skipAir;
++        }
++
++        @Override
++        public void apply(
++            final CommandSourceStack originalSource,
++            final List<CommandSourceStack> currentSources,
++            final ContextChain<CommandSourceStack> currentStep,
++            final ChainModifiers modifiers,
++            final ExecutionControl<CommandSourceStack> output
++        ) {
++            final CommandContext<CommandSourceStack> topContext = currentStep.getTopContext();
++            boolean allLocal = true;
++            for (final CommandSourceStack src : currentSources) {
++                final CommandContext<CommandSourceStack> sc = topContext.copyFor(src);
++                final BlockPos s = BlockPosArgument.getBlockPos(sc, "start");
++                final BlockPos e = BlockPosArgument.getBlockPos(sc, "end");
++                final BlockPos d = BlockPosArgument.getBlockPos(sc, "destination");
++                final BoundingBox from = BoundingBox.fromCorners(s, e);
++                final BoundingBox dest = BoundingBox.fromCorners(d, d.offset(from.getLength()));
++                if (!isTickThreadForBox(src.getLevel(), from) || !isTickThreadForBox(src.getLevel(), dest)) {
++                    allLocal = false;
++                    break;
++                }
++            }
++            if (allLocal) {
++                final List<CommandSourceStack> filtered = new ArrayList<>(currentSources.size());
++                for (final CommandSourceStack src : currentSources) {
++                    try {
++                        if (checkRegions(topContext.copyFor(src), this.skipAir).isPresent() == this.expected) {
++                            filtered.add(src);
++                        }
++                    } catch (final CommandSyntaxException e) {
++                        src.handleError(e, modifiers.isForked(), output.tracer());
++                        if (!modifiers.isForked()) {
++                            return;
++                        }
++                    }
++                }
++                if (!filtered.isEmpty()) {
++                    output.queueNext(new BuildContexts.Continuation<>(topContext.getInput(), currentStep.nextStage(), modifiers, originalSource, filtered));
++                } else if (modifiers.isReturn()) {
++                    output.queueNext(FallthroughTask.instance());
++                }
++                return;
++            }
++
++            final net.minecraft.commands.execution.ExecutionContext<CommandSourceStack> activeCtx = Commands.currentExecutionContext();
++            if (activeCtx == null) {
++                return;
++            }
++            if (!io.papermc.paper.spi.PaperCommandContinuationSpi.recordCrossRegionHop(
++                activeCtx.goldleaf$chainId(),
++                activeCtx.goldleaf$incrementAndGetHopCount()
++            )) {
++                return;
++            }
++            activeCtx.goldleaf$suspend();
++            final boolean originGlobal = io.papermc.paper.threadedregions.RegionizedServer.isGlobalTickThread();
++            final ServerLevel originLevel = originalSource.getLevel();
++            final BlockPos originPos = BlockPos.containing(originalSource.getPosition());
++            final net.minecraft.commands.execution.Frame frame = output.currentFrame();
++            final List<CommandSourceStack> snapshot = List.copyOf(currentSources);
++            final List<CommandSourceStack> filtered = new ArrayList<>(snapshot.size());
++            this.evalStep(snapshot, 0, topContext, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++        }
++
++        private void evalStep(
++            final List<CommandSourceStack> sources,
++            final int index,
++            final CommandContext<CommandSourceStack> topContext,
++            final ChainModifiers modifiers,
++            final net.minecraft.commands.execution.ExecutionContext<CommandSourceStack> activeCtx,
++            final boolean originGlobal,
++            final ServerLevel originLevel,
++            final BlockPos originPos,
++            final CommandSourceStack originalSource,
++            final ContextChain<CommandSourceStack> currentStep,
++            final net.minecraft.commands.execution.Frame frame,
++            final List<CommandSourceStack> filtered
++        ) {
++            if (index >= sources.size()) {
++                resumeModifierWithFilteredSources(activeCtx, originGlobal, originLevel, originPos, originalSource, filtered, currentStep, modifiers, frame);
++                return;
++            }
++            final CommandSourceStack src = sources.get(index);
++            final CommandContext<CommandSourceStack> sc = topContext.copyFor(src);
++            final BlockPos s = BlockPosArgument.getBlockPos(sc, "start");
++            final BlockPos e = BlockPosArgument.getBlockPos(sc, "end");
++            final BlockPos d = BlockPosArgument.getBlockPos(sc, "destination");
++            checkRegionsAsync(src.getLevel(), s, e, d, this.skipAir, count -> {
++                if (count.isPresent() == this.expected) {
++                    filtered.add(src);
++                }
++                this.evalStep(sources, index + 1, topContext, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++            }, ex -> {
++                src.handleError(ex, modifiers.isForked(), activeCtx.tracer());
++                if (!modifiers.isForked()) {
++                    resumeModifierWithFilteredSources(activeCtx, originGlobal, originLevel, originPos, originalSource, List.of(), currentStep, modifiers, frame);
++                    return;
++                }
++                this.evalStep(sources, index + 1, topContext, modifiers, activeCtx, originGlobal, originLevel, originPos, originalSource, currentStep, frame, filtered);
++            });
++        }
+     }
++    // GoldLeaf end
+ 
+     private static int checkIfRegions(final CommandContext<CommandSourceStack> context, final boolean skipAir) throws CommandSyntaxException {
+         OptionalInt count = checkRegions(context, skipAir);
+diff --git a/net/minecraft/server/commands/ReloadCommand.java b/net/minecraft/server/commands/ReloadCommand.java
+index 80fef4277b9e986c17a4cb895e130726bdb63229..dd89e6ece30ae29bfe6aa613d849f259a3a40936 100644
+--- a/net/minecraft/server/commands/ReloadCommand.java
++++ b/net/minecraft/server/commands/ReloadCommand.java
+@@ -53,10 +53,17 @@ public class ReloadCommand {
+             MinecraftServer server = source.getServer();
+             PackRepository packRepository = server.getPackRepository();
+             WorldData worldData = server.getWorldData();
+-            Collection<String> currentPacks = packRepository.getSelectedIds();
+-            Collection<String> newSelectedPacks = discoverNewPacks(packRepository, worldData, currentPacks);
++            Collection<String> currentPacks = java.util.List.copyOf(packRepository.getSelectedIds());
++            // GoldLeaf start - GLF-11 offload pack discovery onto Util.ioPool() before Global-Thread reload (S-005)
+             source.sendSuccess(() -> Component.translatable("commands.reload.success"), true);
+-            reloadPacks(newSelectedPacks, source);
++            net.minecraft.util.Util.ioPool().execute(() -> {
++                final Collection<String> newSelectedPacks;
++                synchronized (packRepository) {
++                    newSelectedPacks = discoverNewPacks(packRepository, worldData, currentPacks);
++                }
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().addTask(() -> reloadPacks(newSelectedPacks, source));
++            });
++            // GoldLeaf end
+             return 0;
+         }));
+     }
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 8c415fdc1d6cd16ee8f305fd439e88ecac348829..d5781f72cee6f7023bc2b9870f55a27814e95b8f 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1132,22 +1132,31 @@ public class ServerGamePacketListenerImpl
+         } else {
+             BaseCommandBlock commandBlock = packet.getCommandBlock(this.player.level());
+             if (commandBlock != null) {
+-                String command = packet.getCommand();
+-                commandBlock.setCommand(command);
+-                commandBlock.setTrackOutput(packet.isTrackOutput());
+-                if (!packet.isTrackOutput()) {
+-                    commandBlock.setLastOutput(null);
+-                }
++                // GoldLeaf start - GLF-11 route off-region command-minecart GUI edit to minecart's owning region (F-001)
++                final Runnable applyEdit = () -> {
++                    String command = packet.getCommand();
++                    commandBlock.setCommand(command);
++                    commandBlock.setTrackOutput(packet.isTrackOutput());
++                    if (!packet.isTrackOutput()) {
++                        commandBlock.setLastOutput(null);
++                    }
+ 
+-                boolean commandBlockEnabled = this.player.level().isCommandBlockEnabled();
+-                if (commandBlockEnabled) {
+-                    commandBlock.onUpdated(this.player.level());
+-                }
++                    boolean commandBlockEnabled = this.player.level().isCommandBlockEnabled();
++                    if (commandBlockEnabled) {
++                        commandBlock.onUpdated(this.player.level());
++                    }
+ 
+-                if (!StringUtil.isNullOrEmpty(command)) {
+-                    this.player
+-                        .sendSystemMessage(Component.translatable(commandBlockEnabled ? "advMode.setCommand.success" : "advMode.setCommand.disabled", command));
++                    if (!StringUtil.isNullOrEmpty(command)) {
++                        this.player
++                            .sendSystemMessage(Component.translatable(commandBlockEnabled ? "advMode.setCommand.success" : "advMode.setCommand.disabled", command));
++                    }
++                };
++                if (commandBlock.goldleaf$isOwnedByCurrentThread()) {
++                    applyEdit.run();
++                } else {
++                    commandBlock.goldleaf$runOnOwningThread(this.player.level(), applyEdit);
+                 }
++                // GoldLeaf end
+             }
+         }
+     }
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 8bdb320c9ae4bec6761577b83274db116e46521c..67d7f01cb3dab6180d1cf8bc1c8edfefaf3db38c 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -1455,15 +1455,15 @@ public abstract class PlayerList {
+     }
+     public void reloadAdvancementData() {
+         // Paper end - API for updating recipes on clients
+-        // CraftBukkit start
+-        // for (PlayerAdvancements playerAdvancements : this.advancements.values()) {
+-        //     playerAdvancements.reload(this.server.getAdvancements());
+-        // }
++        // GoldLeaf start - GLF-11 route advancement reload strictly to each player's owning region (F-001)
++        final net.minecraft.server.ServerAdvancementManager advManager = this.server.getAdvancements();
+         for (ServerPlayer player : this.players) {
+-            player.getAdvancements().reload(this.server.getAdvancements());
+-            player.getAdvancements().flushDirty(player, false); // CraftBukkit - trigger immediate flush of advancements
++            player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) -> {
++                sp.getAdvancements().reload(advManager);
++                sp.getAdvancements().flushDirty(sp, false); // CraftBukkit - trigger immediate flush of advancements
++            });
+         }
+-        // CraftBukkit end
++        // GoldLeaf end
+ 
+         // Paper start - API for updating recipes on clients
+     }
+@@ -1481,9 +1481,13 @@ public abstract class PlayerList {
+             recipeManager.getSynchronizedItemProperties(), recipeManager.getSynchronizedStonecutterRecipes()
+         );
+ 
++        // GoldLeaf start - GLF-11 route recipe book sync strictly to each player's owning region (F-001)
+         for (ServerPlayer player : this.players) {
+-            player.connection.send(recipes);
+-            player.getRecipeBook().sendInitialRecipeBook(player);
++            player.getBukkitEntity().taskScheduler.scheduleOrExecute((ServerPlayer sp) -> {
++                sp.connection.send(recipes);
++                sp.getRecipeBook().sendInitialRecipeBook(sp);
++            });
+         }
++        // GoldLeaf end
+     }
+ }
+diff --git a/net/minecraft/world/entity/vehicle/minecart/MinecartCommandBlock.java b/net/minecraft/world/entity/vehicle/minecart/MinecartCommandBlock.java
+index d72a2f42296ebb78a949e907c28f0cd6afa486b3..7c6399789d37dd77f3686a4f4dc75f904c78efbd 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/MinecartCommandBlock.java
++++ b/net/minecraft/world/entity/vehicle/minecart/MinecartCommandBlock.java
+@@ -153,5 +153,21 @@ public class MinecartCommandBlock extends AbstractMinecart {
+             ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(MinecartCommandBlock.this, "Asynchronous sendSystemMessage to a command block");
+         }
+         // Folia end
++
++        // GoldLeaf start - GLF-11 minecart command block region ownership routing (F-001)
++        @Override
++        public boolean goldleaf$isOwnedByCurrentThread() {
++            return ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(MinecartCommandBlock.this);
++        }
++
++        @Override
++        public void goldleaf$runOnOwningThread(final ServerLevel level, final Runnable action) {
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(MinecartCommandBlock.this)) {
++                action.run();
++            } else {
++                MinecartCommandBlock.this.getBukkitEntity().taskScheduler.scheduleOrExecute((net.minecraft.world.entity.Entity ignored) -> action.run());
++            }
++        }
++        // GoldLeaf end
+     }
+ }
+diff --git a/net/minecraft/world/level/BaseCommandBlock.java b/net/minecraft/world/level/BaseCommandBlock.java
+index 664422d93449a11b545832558326dfbe8f2cefd7..ea8b0d42efe2c9cce5f08af74000a5572bc98e6b 100644
+--- a/net/minecraft/world/level/BaseCommandBlock.java
++++ b/net/minecraft/world/level/BaseCommandBlock.java
+@@ -26,6 +26,7 @@ public abstract class BaseCommandBlock {
+     private long lastExecution = -1L;
+     private boolean updateLastExecution = true;
+     private int successCount;
++    private volatile int goldleaf$publishedSuccessCount; // GoldLeaf - GLF-11 seam-safe conditional command block visibility
+     private boolean trackOutput = true;
+     private @Nullable Component lastOutput;
+     private String command = "";
+@@ -39,8 +40,13 @@ public abstract class BaseCommandBlock {
+         return this.successCount;
+     }
+ 
++    public int goldleaf$getPublishedSuccessCount() {
++        return this.goldleaf$publishedSuccessCount;
++    }
++
+     public void setSuccessCount(final int successCount) {
+         this.successCount = successCount;
++        this.goldleaf$publishedSuccessCount = successCount;
+     }
+ 
+     public Component getLastOutput() {
+@@ -91,37 +97,82 @@ public abstract class BaseCommandBlock {
+     }
+ 
+     public boolean performCommand(final ServerLevel level) {
+-        if (true) return false; // Folia - region threading
++        return this.performCommand(level, null);
++    }
++
++    // GoldLeaf start - GLF-11 region-safe BaseCommandBlock execution with cross-region continuation support (REQ-GL-COMPAT-012)
++    public boolean performCommand(final ServerLevel level, final @Nullable Runnable onChainContinuation) {
+         if (level.getGameTime() == this.lastExecution) {
++            if (onChainContinuation != null) {
++                onChainContinuation.run();
++            }
+             return false;
+         }
+ 
+         if ("Searge".equalsIgnoreCase(this.command)) {
+             this.lastOutput = Component.literal("#itzlipofutzli");
+-            this.successCount = 1;
++            this.setSuccessCount(1);
++            if (onChainContinuation != null) {
++                onChainContinuation.run();
++            }
+             return true;
+         }
+ 
+-        this.successCount = 0;
++        this.setSuccessCount(0);
++        boolean suspended = false;
+         if (level.isCommandBlockEnabled() && !StringUtil.isNullOrEmpty(this.command)) {
+             try {
+                 this.lastOutput = null;
+ 
+-                try (BaseCommandBlock.CloseableCommandBlockSource commandSource = this.createSource(level)) {
+-                    CommandSource effectiveCommandSource = Objects.requireNonNullElse(commandSource, CommandSource.NULL);
+-                    CommandSourceStack commandSourceStack = this.createCommandSourceStack(level, effectiveCommandSource).withCallback((success, result) -> {
+-                        if (success) {
+-                            this.successCount++;
+-                        }
+-                    });
+-                    // Paper start - ServerCommandEvent
+-                    org.bukkit.event.server.ServerCommandEvent event = new org.bukkit.event.server.ServerCommandEvent(commandSourceStack.getBukkitSender(), net.minecraft.commands.Commands.trimOptionalPrefix(this.command));
+-                    if (!event.callEvent()) {
+-                        return true;
++                final BaseCommandBlock.CloseableCommandBlockSource commandSource = this.createSource(level);
++                final java.util.concurrent.atomic.AtomicInteger asyncSuccess = new java.util.concurrent.atomic.AtomicInteger(0);
++                final CommandSource effectiveCommandSource = Objects.requireNonNullElse(commandSource, CommandSource.NULL);
++                final CommandSourceStack commandSourceStack = this.createCommandSourceStack(level, effectiveCommandSource).withCallback((success, result) -> {
++                    if (success) {
++                        final int nextCount = asyncSuccess.incrementAndGet();
++                        this.goldleaf$runOnOwningThread(level, () -> this.setSuccessCount(nextCount));
++                    }
++                });
++                // Paper start - ServerCommandEvent
++                org.bukkit.event.server.ServerCommandEvent event = new org.bukkit.event.server.ServerCommandEvent(commandSourceStack.getBukkitSender(), net.minecraft.commands.Commands.trimOptionalPrefix(this.command));
++                if (!event.callEvent()) {
++                    commandSource.close();
++                    if (onChainContinuation != null) {
++                        onChainContinuation.run();
+                     }
+-                    level.getServer().getCommands().performPrefixedCommand(commandSourceStack, event.getCommand());
+-                    // Paper end - ServerCommandEvent
++                    return true;
+                 }
++                final String trimmedCommand = net.minecraft.commands.Commands.trimOptionalPrefix(event.getCommand());
++                final com.mojang.brigadier.ParseResults<CommandSourceStack> parsed = level.getServer().getCommands().getDispatcher().parse(trimmedCommand, commandSourceStack);
++                final java.util.concurrent.atomic.AtomicBoolean contextCompleted = new java.util.concurrent.atomic.AtomicBoolean(false);
++                net.minecraft.commands.Commands.executeCommandInContext(commandSourceStack, execCtx -> {
++                    execCtx.goldleaf$addCompletionListener(() -> {
++                        contextCompleted.set(true);
++                        this.goldleaf$runOnOwningThread(level, () -> {
++                            try {
++                                commandSource.close();
++                            } catch (final Exception ignored) {
++                                // CloseableCommandBlockSource#close only flips closed flag
++                            }
++                            if (onChainContinuation != null) {
++                                onChainContinuation.run();
++                            }
++                        });
++                    });
++                    final com.mojang.brigadier.context.ContextChain<CommandSourceStack> chain =
++                        com.mojang.brigadier.context.ContextChain.tryFlatten(parsed.getContext().build(trimmedCommand)).orElse(null);
++                    if (chain != null) {
++                        net.minecraft.commands.execution.ExecutionContext.queueInitialCommandExecution(
++                            execCtx,
++                            trimmedCommand,
++                            chain,
++                            commandSourceStack,
++                            net.minecraft.commands.CommandResultCallback.EMPTY
++                        );
++                    }
++                });
++                suspended = !contextCompleted.get();
++                // Paper end - ServerCommandEvent
+             } catch (Throwable t) {
+                 CrashReport report = CrashReport.forThrowable(t, "Executing command block");
+                 CrashReportCategory category = report.addCategory("Command to be executed");
+@@ -129,6 +180,8 @@ public abstract class BaseCommandBlock {
+                 category.setDetail("Name", () -> this.getName().getString());
+                 throw new ReportedException(report);
+             }
++        } else if (onChainContinuation != null) {
++            onChainContinuation.run();
+         }
+ 
+         if (this.updateLastExecution) {
+@@ -137,9 +190,18 @@ public abstract class BaseCommandBlock {
+             this.lastExecution = -1L;
+         }
+ 
++        return !suspended;
++    }
++
++    public boolean goldleaf$isOwnedByCurrentThread() {
+         return true;
+     }
+ 
++    public void goldleaf$runOnOwningThread(final ServerLevel level, final Runnable action) {
++        action.run();
++    }
++    // GoldLeaf end
++
+     public BaseCommandBlock.CloseableCommandBlockSource createSource(final ServerLevel level) { // Paper - public, remove nullable
+         return new BaseCommandBlock.CloseableCommandBlockSource(level, this.trackOutput); // Paper - add back source when output disabled
+     }
+@@ -211,6 +273,18 @@ public abstract class BaseCommandBlock {
+         @Override
+         public void sendSystemMessage(final Component message) {
+             if (this.trackOutput && !this.closed) { // Paper - add back source when output disabled
++                // GoldLeaf start - GLF-11 route off-region command feedback back to owning command block region (F-001)
++                if (!BaseCommandBlock.this.goldleaf$isOwnedByCurrentThread()) {
++                    final Component formatted = Component.literal("[" + this.level.paperConfig().commandBlocks.timeFormatPattern.or(TIME_FORMAT).format(ZonedDateTime.now()) + "] ").append(message);
++                    BaseCommandBlock.this.goldleaf$runOnOwningThread(this.level, () -> {
++                        if (BaseCommandBlock.this.isValid() && BaseCommandBlock.this.trackOutput) {
++                            BaseCommandBlock.this.lastOutput = formatted;
++                            BaseCommandBlock.this.onUpdated(this.level);
++                        }
++                    });
++                    return;
++                }
++                // GoldLeaf end
+                 org.spigotmc.AsyncCatcher.catchOp("sendSystemMessage to a command block"); // Paper - Don't broadcast messages to command blocks
+                 BaseCommandBlock.this.threadCheck(); // Folia
+                 BaseCommandBlock.this.lastOutput = Component.literal("[" + this.level.paperConfig().commandBlocks.timeFormatPattern.or(TIME_FORMAT).format(ZonedDateTime.now()) + "] ").append(message); // Paper - per-world configurable time format
+diff --git a/net/minecraft/world/level/block/CommandBlock.java b/net/minecraft/world/level/block/CommandBlock.java
+index 5cdf7439fd303e2d0ada2b773551bebde693944b..ce427a553dfb0404e898018806ae84cad16d644f 100644
+--- a/net/minecraft/world/level/block/CommandBlock.java
++++ b/net/minecraft/world/level/block/CommandBlock.java
+@@ -109,13 +109,21 @@ public class CommandBlock extends BaseEntityBlock implements GameMasterBlock {
+     }
+ 
+     private void execute(final BlockState state, final ServerLevel level, final BlockPos pos, final BaseCommandBlock baseCommandBlock, final boolean commandSet) {
++        final Direction facing = state.getValue(FACING);
+         if (commandSet) {
+-            baseCommandBlock.performCommand(level);
++            // GoldLeaf start - GLF-11 continuation-aware chain execution so conditional blocks observe settled successCount
++            final boolean completedInline = baseCommandBlock.performCommand(level, () -> {
++                level.updateNeighbourForOutputSignal(pos, this);
++                executeChain(level, pos, facing, level.getGameRules().get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH), baseCommandBlock.getSuccessCount());
++            });
++            if (!completedInline) {
++                return;
++            }
++            // GoldLeaf end
+         } else {
+             baseCommandBlock.setSuccessCount(0);
++            executeChain(level, pos, facing, level.getGameRules().get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH), 0);
+         }
+-
+-        executeChain(level, pos, state.getValue(FACING));
+     }
+ 
+     @Override
+@@ -177,34 +185,74 @@ public class CommandBlock extends BaseEntityBlock implements GameMasterBlock {
+     }
+ 
+     private static void executeChain(final ServerLevel level, final BlockPos blockPos, Direction direction) {
++        executeChain(level, blockPos, direction, level.getGameRules().get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH), -1);
++    }
++
++    // GoldLeaf start - GLF-11 region-seam and continuation-safe command block chain execution (F-001, S-005, REQ-GL-COMPAT-012)
++    private static void executeChain(
++        final ServerLevel level,
++        final BlockPos blockPos,
++        Direction direction,
++        int maxIterations,
++        int prevSuccessCount
++    ) {
+         BlockPos.MutableBlockPos pos = blockPos.mutable();
+         GameRules gameRules = level.getGameRules();
+-        int maxIterations = gameRules.get(GameRules.MAX_COMMAND_SEQUENCE_LENGTH);
+ 
+         while (maxIterations-- > 0) {
+             pos.move(direction);
++            if (!level.isLoaded(pos)) {
++                return; // S-005: never synchronously load unloaded chunks at chain frontier
++            }
++            if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos)) {
++                final BlockPos nextStart = pos.immutable();
++                final Direction nextDir = direction;
++                final int remainingSteps = maxIterations + 1;
++                final int handedOffPrevSuccess = prevSuccessCount;
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                    level,
++                    nextStart.getX() >> 4,
++                    nextStart.getZ() >> 4,
++                    () -> executeChainFromStep(level, nextStart, nextDir, remainingSteps, handedOffPrevSuccess)
++                );
++                return;
++            }
+             BlockState state = level.getBlockState(pos);
+             Block block = state.getBlock();
+             if (!state.is(Blocks.CHAIN_COMMAND_BLOCK)
+                 || !(level.getBlockEntity(pos) instanceof CommandBlockEntity commandBlock)
+                 || commandBlock.getMode() != CommandBlockEntity.Mode.SEQUENCE) {
+-                break;
++                return;
+             }
+ 
++            final Direction nextDirection = state.getValue(FACING);
+             if (commandBlock.isPowered() || commandBlock.isAutomatic()) {
+                 BaseCommandBlock baseCommandBlock = commandBlock.getCommandBlock();
+-                if (commandBlock.markConditionMet()) {
+-                    if (!baseCommandBlock.performCommand(level)) {
+-                        break;
++                final boolean conditionMet = prevSuccessCount >= 0
++                    ? commandBlock.goldleaf$markConditionMetWithInheritedSuccess(prevSuccessCount)
++                    : commandBlock.markConditionMet();
++                if (conditionMet) {
++                    final BlockPos currentPos = pos.immutable();
++                    final int remainingAfterThis = maxIterations;
++                    final java.util.concurrent.atomic.AtomicBoolean continued = new java.util.concurrent.atomic.AtomicBoolean(false);
++                    final boolean completedInline = baseCommandBlock.performCommand(level, () -> {
++                        if (continued.compareAndSet(false, true)) {
++                            level.updateNeighbourForOutputSignal(currentPos, block);
++                            executeChain(level, currentPos, nextDirection, remainingAfterThis, baseCommandBlock.getSuccessCount());
++                        }
++                    });
++                    if (!completedInline) {
++                        return;
+                     }
+-
+-                    level.updateNeighbourForOutputSignal(pos, block);
++                    // Inline completion already invoked continuation callback above
++                    return;
+                 } else if (commandBlock.isConditional()) {
+                     baseCommandBlock.setSuccessCount(0);
++                    prevSuccessCount = 0;
+                 }
+             }
+ 
+-            direction = state.getValue(FACING);
++            direction = nextDirection;
+         }
+ 
+         if (maxIterations <= 0) {
+@@ -212,4 +260,19 @@ public class CommandBlock extends BaseEntityBlock implements GameMasterBlock {
+             LOGGER.warn("Command Block chain tried to execute more than {} steps!", limit);
+         }
+     }
++
++    private static void executeChainFromStep(
++        final ServerLevel level,
++        final BlockPos stepPos,
++        final Direction incomingDirection,
++        final int remainingSteps,
++        final int prevSuccessCount
++    ) {
++        if (remainingSteps <= 0 || !level.isLoaded(stepPos)) {
++            return;
++        }
++        final BlockPos syntheticOrigin = stepPos.relative(incomingDirection.getOpposite());
++        executeChain(level, syntheticOrigin, incomingDirection, remainingSteps, prevSuccessCount);
++    }
++    // GoldLeaf end
+ }
+diff --git a/net/minecraft/world/level/block/entity/CommandBlockEntity.java b/net/minecraft/world/level/block/entity/CommandBlockEntity.java
+index 10afbc1e6a1a397a7a4f4e77512496ad43c28218..991a281c990de0538de82175d91c00bd0f875847 100644
+--- a/net/minecraft/world/level/block/entity/CommandBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/CommandBlockEntity.java
+@@ -72,6 +72,28 @@ public class CommandBlockEntity extends BlockEntity {
+         }
+         // Folia end
+ 
++        // GoldLeaf start - GLF-11 region ownership helpers for async command block continuations (F-001)
++        @Override
++        public boolean goldleaf$isOwnedByCurrentThread() {
++            return CommandBlockEntity.this.level instanceof ServerLevel sl
++                && ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(sl, CommandBlockEntity.this.worldPosition);
++        }
++
++        @Override
++        public void goldleaf$runOnOwningThread(final ServerLevel level, final Runnable action) {
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, CommandBlockEntity.this.worldPosition)) {
++                action.run();
++            } else {
++                io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
++                    level,
++                    CommandBlockEntity.this.worldPosition.getX() >> 4,
++                    CommandBlockEntity.this.worldPosition.getZ() >> 4,
++                    action
++                );
++            }
++        }
++        // GoldLeaf end
++
+         @Override
+         public boolean isValid() {
+             return !CommandBlockEntity.this.isRemoved();
+@@ -147,6 +169,12 @@ public class CommandBlockEntity extends BlockEntity {
+         this.conditionMet = true;
+         if (this.isConditional()) {
+             BlockPos relative = this.worldPosition.relative(this.level.getBlockState(this.worldPosition).getValue(CommandBlock.FACING).getOpposite());
++            // GoldLeaf start - GLF-11 guard conditional lookup across region seams or unloaded chunks (F-001, S-005)
++            if (this.level instanceof ServerLevel sl && (!sl.isLoaded(relative) || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(sl, relative))) {
++                this.conditionMet = false;
++                return this.conditionMet;
++            }
++            // GoldLeaf end
+             if (this.level.getBlockState(relative).getBlock() instanceof CommandBlock) {
+                 this.conditionMet = this.level.getBlockEntity(relative) instanceof CommandBlockEntity commandBlockEntity
+                     && commandBlockEntity.getCommandBlock().getSuccessCount() > 0;
+@@ -158,6 +186,17 @@ public class CommandBlockEntity extends BlockEntity {
+         return this.conditionMet;
+     }
+ 
++    // GoldLeaf start - GLF-11 cross-region chain handoff passes settled predecessor successCount explicitly
++    public boolean goldleaf$markConditionMetWithInheritedSuccess(final int prevSuccessCount) {
++        if (!this.isConditional()) {
++            this.conditionMet = true;
++            return true;
++        }
++        this.conditionMet = prevSuccessCount > 0;
++        return this.conditionMet;
++    }
++    // GoldLeaf end
++
+     public CommandBlockEntity.Mode getMode() {
+         BlockState state = this.getBlockState();
+         if (state.is(Blocks.COMMAND_BLOCK)) {
+diff --git a/net/minecraft/world/level/timers/TimerQueue.java b/net/minecraft/world/level/timers/TimerQueue.java
+index a30a348d359c3e6342330b605467192350bd986f..e23bb429e4564a6d8603ccd92c7728f51099c506 100644
+--- a/net/minecraft/world/level/timers/TimerQueue.java
++++ b/net/minecraft/world/level/timers/TimerQueue.java
+@@ -24,10 +24,16 @@ public class TimerQueue<T> extends SavedData {
+     public static final SavedDataType<TimerQueue<MinecraftServer>> TYPE = new SavedDataType<>(
+         Identifier.withDefaultNamespace("scheduled_events"), TimerQueue::new, CODEC, DataFixTypes.SAVED_DATA_SCHEDULED_EVENTS
+     );
++    private final Object goldleaf$lock = new Object(); // GoldLeaf - GLF-11 thread-safe /schedule TimerQueue
++    private volatile boolean goldleaf$empty = true; // GoldLeaf - GLF-11 zero-cost idle fast path
+     private final Queue<TimerQueue.Event<T>> queue = new PriorityQueue<>(createComparator());
+     private UnsignedLong sequentialId = UnsignedLong.ZERO;
+     private final Table<String, Long, TimerQueue.Event<T>> events = HashBasedTable.create();
+ 
++    public boolean isEmpty() {
++        return this.goldleaf$empty;
++    }
++
+     @VisibleForTesting
+     protected static <T> Codec<TimerQueue<T>> codec(final TimerCallbacks<T> callbacks) {
+         return TimerQueue.Packed.codec(callbacks.codec()).xmap(TimerQueue::new, TimerQueue::pack);
+@@ -39,9 +45,12 @@ public class TimerQueue<T> extends SavedData {
+ 
+     public TimerQueue(final TimerQueue.Packed<T> packedEvents) {
+         this();
+-        this.queue.clear();
+-        this.events.clear();
+-        this.sequentialId = UnsignedLong.ZERO;
++        synchronized (this.goldleaf$lock) {
++            this.queue.clear();
++            this.events.clear();
++            this.sequentialId = UnsignedLong.ZERO;
++            this.goldleaf$empty = true;
++        }
+         packedEvents.events.forEach(event -> this.schedule(event.id, event.triggerTime, event.callback));
+     }
+ 
+@@ -49,47 +58,68 @@ public class TimerQueue<T> extends SavedData {
+     }
+ 
+     public void tick(final T context, final long currentTick) {
+-        while (true) {
+-            TimerQueue.Event<T> event = this.queue.peek();
+-            if (event == null || event.triggerTime > currentTick) {
+-                return;
++        if (this.goldleaf$empty) {
++            return;
++        }
++        // GoldLeaf start - GLF-11 pop due events without holding monitor during callback execution (prevents re-entrancy/deadlock)
++        final java.util.List<TimerQueue.Event<T>> due = new java.util.ArrayList<>();
++        synchronized (this.goldleaf$lock) {
++            while (true) {
++                TimerQueue.Event<T> event = this.queue.peek();
++                if (event == null || event.triggerTime > currentTick) {
++                    break;
++                }
++                this.queue.remove();
++                this.events.remove(event.id, event.triggerTime);
++                this.setDirty();
++                due.add(event);
+             }
+-
+-            this.queue.remove();
+-            this.events.remove(event.id, currentTick);
+-            this.setDirty();
++            this.goldleaf$empty = this.queue.isEmpty();
++        }
++        for (final TimerQueue.Event<T> event : due) {
+             event.callback.handle(context, this, currentTick);
+         }
++        // GoldLeaf end
+     }
+ 
+     public void schedule(final String id, final long time, final TimerCallback<T> callback) {
+-        if (!this.events.contains(id, time)) {
+-            this.sequentialId = this.sequentialId.plus(UnsignedLong.ONE);
+-            TimerQueue.Event<T> newEvent = new TimerQueue.Event<>(time, this.sequentialId, id, callback);
+-            this.events.put(id, time, newEvent);
+-            this.queue.add(newEvent);
+-            this.setDirty();
++        synchronized (this.goldleaf$lock) {
++            if (!this.events.contains(id, time)) {
++                this.sequentialId = this.sequentialId.plus(UnsignedLong.ONE);
++                TimerQueue.Event<T> newEvent = new TimerQueue.Event<>(time, this.sequentialId, id, callback);
++                this.events.put(id, time, newEvent);
++                this.queue.add(newEvent);
++                this.goldleaf$empty = false;
++                this.setDirty();
++            }
+         }
+     }
+ 
+     public int remove(final String id) {
+-        Collection<TimerQueue.Event<T>> eventsToRemove = this.events.row(id).values();
+-        eventsToRemove.forEach(this.queue::remove);
+-        int size = eventsToRemove.size();
+-        eventsToRemove.clear();
+-        this.setDirty();
+-        return size;
++        synchronized (this.goldleaf$lock) {
++            Collection<TimerQueue.Event<T>> eventsToRemove = this.events.row(id).values();
++            eventsToRemove.forEach(this.queue::remove);
++            int size = eventsToRemove.size();
++            eventsToRemove.clear();
++            this.goldleaf$empty = this.queue.isEmpty();
++            this.setDirty();
++            return size;
++        }
+     }
+ 
+     public Set<String> getEventsIds() {
+-        return Collections.unmodifiableSet(this.events.rowKeySet());
++        synchronized (this.goldleaf$lock) {
++            return Set.copyOf(this.events.rowKeySet());
++        }
+     }
+ 
+     @VisibleForTesting
+     protected TimerQueue.Packed<T> pack() {
+-        return new TimerQueue.Packed<>(
+-            this.queue.stream().sorted(createComparator()).map(event -> new TimerQueue.Event.Packed<>(event.triggerTime, event.id, event.callback)).toList()
+-        );
++        synchronized (this.goldleaf$lock) {
++            return new TimerQueue.Packed<>(
++                this.queue.stream().sorted(createComparator()).map(event -> new TimerQueue.Event.Packed<>(event.triggerTime, event.id, event.callback)).toList()
++            );
++        }
+     }
+ 
+     public record Event<T>(long triggerTime, UnsignedLong sequentialId, String id, TimerCallback<T> callback) {

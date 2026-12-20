@@ -28,7 +28,7 @@ RUN chmod +x /opt/goldleaf/scripts/goldleaf-launch.py /opt/goldleaf/scripts/gold
     && mkdir -p /data /opt/goldleaf/jar
 
 ENV JAVA_BIN=/usr/lib/jvm/java-25-openjdk/bin/java \
-    GOLDLEAF_JAR=/opt/goldleaf/jar/goldleaf-bundler.jar \
+    GOLDLEAF_JAR=/opt/goldleaf/jar/goldleaf-26.3.jar \
     GOLDLEAF_WORKDIR=/data \
     GOLDLEAF_BACKEND=auto \
     GOLDLEAF_MAX_RAM=2G \
@@ -37,4 +37,4 @@ ENV JAVA_BIN=/usr/lib/jvm/java-25-openjdk/bin/java \
 EXPOSE 25565/tcp
 
 ENTRYPOINT ["python3", "/opt/goldleaf/scripts/goldleaf-wake.py", "--launcher", "/opt/goldleaf/scripts/goldleaf-launch.py"]
-CMD ["--jar", "/opt/goldleaf/jar/goldleaf-bundler.jar", "--workdir", "/data", "--backend", "auto", "--listen-port", "25565", "--idle-hibernate-s", "300"]
+CMD ["--jar", "/opt/goldleaf/jar/goldleaf-26.3.jar", "--workdir", "/data", "--backend", "auto", "--listen-port", "25565", "--idle-hibernate-s", "300"]

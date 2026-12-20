@@ -1,0 +1,51 @@
+name: Bug or Plugin Compatibility Report
+description: Report a server bug, parity difference, or public-API plugin compatibility issue on GoldLeaf 26.3+
+title: "[Bug/Compat]: "
+labels: ["triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report server bugs, vanilla parity differences, or plugins using public Bukkit/Paper/Folia APIs that fail on GoldLeaf.
+        For suspected security vulnerabilities (crashes/dupes/RCE), use GitHub Private Vulnerability Reporting instead (`SECURITY.md`).
+  - type: input
+    id: goldleaf_build
+    attributes:
+      label: GoldLeaf JAR and Build
+      description: Exact JAR filename and commit/build from startup banner (e.g., goldleaf-26.3-42.jar)
+      placeholder: "goldleaf-26.3-42.jar"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Host OS, CPU Cores, RAM, and JDK 25 Version
+      placeholder: "Ubuntu 24.04 x86_64, 8 cores, 16 GiB RAM, OpenJDK 25.0.5"
+    validations:
+      required: true
+  - type: input
+    id: plugin_info
+    attributes:
+      label: Affected Plugin Name and Version (if applicable)
+      placeholder: "WorldGuard 7.0.22 (or N/A for vanilla/engine issue)"
+  - type: textarea
+    id: audit_output
+    attributes:
+      label: Output of --audit-plugins
+      description: Run `java -jar goldleaf-26.3-<build>.jar --audit-plugins ./plugins` and paste relevant lines.
+      render: text
+  - type: textarea
+    id: steps
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Ordered steps to reproduce, including whether the world uses .mca or .lca.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console Log / Stack Trace / DEVIATION_* Code
+      description: Paste relevant excerpts from `logs/latest.log` or attach a Spark profile URL.
+      render: text
+    validations:
+      required: true

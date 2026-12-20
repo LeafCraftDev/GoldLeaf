@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:14:45 -0600
+Subject: [PATCH] GoldLeaf: fix SaveAllCommand ABBA deadlock and
+ VillagerGoalPackages S-005 chunk load
+
+
+diff --git a/net/minecraft/server/commands/SaveAllCommand.java b/net/minecraft/server/commands/SaveAllCommand.java
+index c2513453cefd139071f642dca97abb04918fe890..2eb82b268ad7537ce280806116e13229f381c596 100644
+--- a/net/minecraft/server/commands/SaveAllCommand.java
++++ b/net/minecraft/server/commands/SaveAllCommand.java
+@@ -61,11 +61,17 @@ public class SaveAllCommand {
+         }
+ 
+         for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
++            // Snapshot region centers while holding ThreadedRegionizer's read lock, then release it BEFORE
++            // calling taskQueue.queueChunkTask (which acquires Moonrise's ReentrantAreaLock), avoiding ABBA
++            // deadlock against ChunkHolderManager#processUnloads (ReentrantAreaLock -> ThreadedRegionizer writeLock).
++            final java.util.List<net.minecraft.world.level.ChunkPos> regionCenters = new java.util.ArrayList<>();
+             level.regioniser.computeForAllRegions(region -> {
+                 final net.minecraft.world.level.ChunkPos center = region.getCenterChunk();
+-                if (center == null) {
+-                    return;
++                if (center != null) {
++                    regionCenters.add(center);
+                 }
++            });
++            for (final net.minecraft.world.level.ChunkPos center : regionCenters) {
+                 final java.util.concurrent.CompletableFuture<Void> regionDone = new java.util.concurrent.CompletableFuture<>();
+                 pending.add(regionDone);
+                 io.papermc.paper.threadedregions.RegionizedServer.getInstance().taskQueue.queueChunkTask(
+@@ -84,7 +90,7 @@ public class SaveAllCommand {
+                         }
+                     }
+                 );
+-            });
++            }
+         }
+ 
+         java.util.concurrent.CompletableFuture.allOf(pending.toArray(java.util.concurrent.CompletableFuture[]::new))
+diff --git a/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java b/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java
+index 35b564506edc94d4d6dabe239082d992e22efec4..e8a4012d0fe99e0c69b9e9ddce462aae7025f958 100644
+--- a/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java
++++ b/net/minecraft/world/entity/ai/behavior/VillagerGoalPackages.java
+@@ -67,8 +67,9 @@ public class VillagerGoalPackages {
+     }
+ 
+     private static boolean validateBedPoi(final ServerLevel level, final BlockPos blockPos) {
+-        BlockState blockState = level.getBlockState(blockPos);
+-        return blockState.is(BlockTags.VILLAGERS_CAN_SLEEP_ON_BED) && !blockState.getValue(BedBlock.OCCUPIED);
++        // GoldLeaf - S-005: avoid synchronous chunk load when validating a bed POI in an unloaded chunk.
++        BlockState blockState = level.getBlockStateIfLoaded(blockPos);
++        return blockState != null && blockState.is(BlockTags.VILLAGERS_CAN_SLEEP_ON_BED) && !blockState.getValue(BedBlock.OCCUPIED);
+     }
+ 
+     public static ImmutableList<Pair<Integer, ? extends BehaviorControl<? super Villager>>> getWorkPackage(

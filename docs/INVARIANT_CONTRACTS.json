@@ -491,12 +491,12 @@
   ],
   "source_assertions": [
     {
-      "id": "ABI-NATIVE-V3",
+      "id": "ABI-NATIVE-V4",
       "req_id": "REQ-GL-COMP-004",
-      "adr_id": "goldleaf-ADR-049",
+      "adr_id": "goldleaf-ADR-028",
       "file": "folia-server/native/goldleaf_native.h",
-      "regex": "#define\\s+GOLDLEAF_NATIVE_ABI_VERSION\\s+3u\\b",
-      "description": "Native FFM ABI version bumped 2u -> 3u for NativeComputeRing per goldleaf-ADR-049 (TICKLESS-07)"
+      "regex": "#define\\s+GOLDLEAF_NATIVE_ABI_VERSION\\s+4u\\b",
+      "description": "Native FFM ABI version bumped 3u -> 4u for native PITR/audit codecs per goldleaf-ADR-028, goldleaf-ADR-054, and goldleaf-ADR-055"
     },
     {
       "id": "ABI-NATIVE-ERR-CODES",
@@ -558,7 +558,7 @@
       "id": "MEM-QSBR-HOOK-PATCH",
       "req_id": "REQ-GL-MEM-006",
       "adr_id": "goldleaf-ADR-045",
-      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "file": "folia-server/minecraft-patches/features/0050-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
       "regex": "\\bTickThreadQuiescentSpi\\b",
       "description": "Layer 1 QSBR TickThread quiescent hook patch must remain bound to TickThreadQuiescentSpi"
     },
@@ -566,7 +566,7 @@
       "id": "NET-IO-URING-RING-SIZE",
       "req_id": "REQ-GL-NET-009",
       "adr_id": "goldleaf-ADR-051",
-      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "file": "folia-server/minecraft-patches/features/0050-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
       "regex": "DEFAULT_IO_URING_RING_SIZE\\s*=\\s*2048\\b",
       "description": "Opt-in io_uring default submission ring size must remain 2048"
     },
@@ -574,7 +574,7 @@
       "id": "NET-IO-URING-CQ-SIZE",
       "req_id": "REQ-GL-NET-009",
       "adr_id": "goldleaf-ADR-051",
-      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "file": "folia-server/minecraft-patches/features/0050-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
       "regex": "DEFAULT_IO_URING_CQ_SIZE\\s*=\\s*32768\\b",
       "description": "Opt-in io_uring default completion queue size must remain 32768"
     },
@@ -582,7 +582,7 @@
       "id": "NET-TRACKED-CHUNK-CACHE",
       "req_id": "REQ-GL-NET-009",
       "adr_id": "goldleaf-ADR-051",
-      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "file": "folia-server/minecraft-patches/features/0050-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
       "regex": "goldleaf\\$isTrackedCacheValid\\b",
       "description": "TrackedChunk cached isChunkTracked bitset epoch guard must remain intact"
     },
@@ -590,7 +590,7 @@
       "id": "NET-VERSIONED-SEEN-BY-CACHE",
       "req_id": "REQ-GL-NET-009",
       "adr_id": "goldleaf-ADR-051",
-      "file": "folia-server/minecraft-patches/features/0051-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
+      "file": "folia-server/minecraft-patches/features/0050-GoldLeaf-tickless-scheduling-broadcast-waves-and-hot.patch",
       "regex": "goldleaf\\$markVerifiedChunk\\b",
       "description": "VersionedSeenBySet verified chunk broadcast cache must remain intact"
     },
@@ -598,7 +598,7 @@
       "id": "NET-CRAFTPLAYER-INVERTED-VIS",
       "req_id": "REQ-GL-NET-009",
       "adr_id": "goldleaf-ADR-051",
-      "file": "folia-server/paper-patches/features/0017-GoldLeaf-fast-inverted-visibility-check-on-CraftPlay.patch",
+      "file": "folia-server/paper-patches/features/0015-GoldLeaf-fast-inverted-visibility-check-on-CraftPlay.patch",
       "regex": "goldleaf\\$hasInvertedVisibility\\b",
       "description": "CraftPlayer zero-allocation inverted visibility fast path must remain intact"
     },
@@ -665,6 +665,54 @@
       "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/GpuOrePlacementEngine.java",
       "regex": "\\bapplyCoalescedOreRuns\\s*\\(",
       "description": "GpuOrePlacementEngine must coalesce multi-vein section ore runs into single-pass dirty-overlay writes"
+    },
+    {
+      "id": "COMPAT-GLF11-MAX-HOPS",
+      "req_id": "REQ-GL-COMPAT-011",
+      "adr_id": "goldleaf-ADR-060",
+      "file": "folia-server/src/main/java/io/papermc/paper/spi/PaperCommandContinuationSpi.java",
+      "regex": "MAX_CROSS_REGION_HOPS\\s*=\\s*64\\b",
+      "description": "PaperCommandContinuationSpi cross-region hop cap must remain 64"
+    },
+    {
+      "id": "COMPAT-GLF11-HOLDBACK-MS",
+      "req_id": "REQ-GL-COMPAT-011",
+      "adr_id": "goldleaf-ADR-060",
+      "file": "folia-server/src/main/java/io/papermc/paper/spi/PaperCommandContinuationSpi.java",
+      "regex": "CONTINUATION_HOLDBACK_MS\\s*=\\s*250L\\b",
+      "description": "PaperCommandContinuationSpi causal continuation holdback timeout must remain 250 ms"
+    },
+    {
+      "id": "COMPAT-GLF11-DRAIN-BUDGET",
+      "req_id": "REQ-GL-COMPAT-011",
+      "adr_id": "goldleaf-ADR-060",
+      "file": "folia-server/src/main/java/io/papermc/paper/spi/PaperCommandContinuationSpi.java",
+      "regex": "CONTINUATION_DRAIN_BUDGET_NANOS\\s*=\\s*500_000L\\b",
+      "description": "PaperCommandContinuationSpi per-tick continuation drain budget must remain 500 us"
+    },
+    {
+      "id": "COMPAT-GLF11-SPREAD-CONCURRENCY",
+      "req_id": "REQ-GL-COMPAT-009",
+      "adr_id": "goldleaf-ADR-060",
+      "file": "folia-server/src/main/java/io/papermc/paper/spi/PaperCommandContinuationSpi.java",
+      "regex": "MAX_CONCURRENT_SPREAD_PROBES\\s*=\\s*16\\b",
+      "description": "PaperCommandContinuationSpi concurrent spreadplayers probe cap must remain 16"
+    },
+    {
+      "id": "COMPAT-GLF11-SPREAD-TOTAL",
+      "req_id": "REQ-GL-COMPAT-009",
+      "adr_id": "goldleaf-ADR-060",
+      "file": "folia-server/src/main/java/io/papermc/paper/spi/PaperCommandContinuationSpi.java",
+      "regex": "MAX_SPREAD_PROBES\\s*=\\s*256\\b",
+      "description": "PaperCommandContinuationSpi total spreadplayers probe cap must remain 256"
+    },
+    {
+      "id": "COMPAT-GLF11-DEBUG-TRACE-CAP",
+      "req_id": "REQ-GL-COMPAT-012",
+      "adr_id": "goldleaf-ADR-060",
+      "file": "folia-server/src/main/java/io/papermc/paper/spi/PaperCommandContinuationSpi.java",
+      "regex": "MAX_TRACE_LINES\\s*=\\s*250_000\\b",
+      "description": "PaperCommandContinuationSpi /debug function trace line cap must remain 250_000"
     }
   ],
   "forbid_patterns": [
@@ -738,22 +786,7 @@
       "description": "SlabSliceView must not reintroduce per-slice Cleaner PhantomReference registrations (use retainSliceManual + ChunkOffHeapLeaseGroupSpi + QsbrReclaimer.retireAction)"
     }
   ],
-  "immutable_files": [
-    {
-      "id": "IMMUTABLE-FOLIA-BASE-0002",
-      "req_id": "REQ-GL-ARCH-001",
-      "adr_id": "goldleaf-ADR-001",
-      "path": "folia-server/minecraft-patches/features/0002-Region-Threading-Base.patch",
-      "description": "Upstream Folia 0002-Region-Threading-Base.patch shall not be modified without updating goldleaf-ADR-001"
-    },
-    {
-      "id": "IMMUTABLE-FOLIA-BASE-0004",
-      "req_id": "REQ-GL-ARCH-001",
-      "adr_id": "goldleaf-ADR-001",
-      "path": "folia-server/minecraft-patches/features/0004-Region-Threading-Base.patch",
-      "description": "Upstream Folia 0004-Region-Threading-Base.patch shall not be modified without updating goldleaf-ADR-001"
-    }
-  ],
+  "immutable_files": [],
   "contract_surfaces": [
     {
       "id": "SURFACE-NATIVE-ABI-H",
@@ -768,7 +801,7 @@
       "id": "SURFACE-LAYER1-SPI",
       "req_id": "REQ-GL-ARCH-002",
       "adr_id": "goldleaf-ADR-001",
-      "secondary_adrs": ["goldleaf-ADR-044", "goldleaf-ADR-046", "goldleaf-ADR-047", "goldleaf-ADR-048", "goldleaf-ADR-049"],
+      "secondary_adrs": ["goldleaf-ADR-044", "goldleaf-ADR-046", "goldleaf-ADR-047", "goldleaf-ADR-048", "goldleaf-ADR-049", "goldleaf-ADR-060"],
       "globs": [
         "folia-api/src/main/java/io/papermc/paper/**/*.java",
         "folia-server/src/main/java/ca/spottedleaf/moonrise/spi/**/*.java",

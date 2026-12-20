@@ -409,11 +409,14 @@ class GoldLeafConfigTest {
             "lod.enabled",
             "bots.enabled",
             "security.disable-chat-signing",
-            "sharding.enabled"
+            "sharding.enabled",
+            "history.snapshots.enabled",
+            "history.actions.enabled"
         );
-        assertEquals(25, expected.size());
+        assertEquals(27, expected.size());
         assertEquals(expected, leaves);
         assertFalse(Files.exists(configDir.resolve(GoldLeafConfig.SHARDING_FILE_NAME)));
+        assertFalse(Files.exists(configDir.resolve(GoldLeafConfig.HISTORY_FILE_NAME)));
     }
 
     @Test
@@ -436,7 +439,7 @@ class GoldLeafConfigTest {
         assertEquals(400, loaded.diagnostics.bootTelemetrySlowPluginMs);
 
         final java.util.Set<String> leaves = collectYamlLeafPaths(configFile);
-        assertEquals(27, leaves.size(), "Expected 25 curated keys + 2 explicit overrides, got " + leaves);
+        assertEquals(29, leaves.size(), "Expected 27 curated keys + 2 explicit overrides, got " + leaves);
         assertTrue(leaves.contains("threading.max-chunk-task-drain-ms"));
         assertTrue(leaves.contains("diagnostics.boot-telemetry-slow-plugin-ms"));
         assertFalse(leaves.contains("threading.region-pacer-min-scale"));
@@ -466,7 +469,7 @@ class GoldLeafConfigTest {
         final GoldLeafConfig first = GoldLeafConfig.load(configFile);
         assertTrue(first.sharding.enabled);
         assertTrue(Files.isRegularFile(shardingFile));
-        assertEquals(25, collectYamlLeafPaths(configFile).size());
+        assertEquals(27, collectYamlLeafPaths(configFile).size());
         final java.util.Set<String> shardingLeaves = collectYamlLeafPaths(shardingFile);
         assertFalse(shardingLeaves.contains("enabled"), "enabled toggle must live only in goldleaf.yml");
         assertTrue(shardingLeaves.contains("node-id"));

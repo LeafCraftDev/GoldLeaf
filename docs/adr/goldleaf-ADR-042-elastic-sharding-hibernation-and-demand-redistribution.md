@@ -1,4 +1,4 @@
-# goldleaf-ADR-042 — Elastic Sharding, Zero-Idle Hibernation, Proxy-Automated Wake, and 3-Axis Demand Redistribution
+# goldleaf-ADR-042: Elastic Sharding, Zero-Idle Hibernation, Proxy-Automated Wake, and 3-Axis Demand Redistribution
 
 **Status:** Proposed
 **Date:** 2026-12-11
@@ -13,7 +13,7 @@
 1. **Native Sharding & Zero-Loading-Screen Handoffs:**
    - `GoldLeafShardPeerTransport` defines authenticated `LSHD` v1 (`0x4C534844`) peer frames `0x10..0x24`, node flags `NODE_FLAG_DRAINING (1 << 0)` and `NODE_FLAG_EMPTY_DISK_BOOTSTRAP (1 << 1)`, and member states `MEMBER_STATE_ACTIVE (0)`, `MEMBER_STATE_DRAINING (1)`, and `MEMBER_STATE_SUSPECT (2)`. Its non-blocking UDP `DatagramChannel` (`GoldLeafShardPeerTransport#openUdp`) remains bound across unprivileged CRIU checkpoint/restore cycles.
    - `GoldLeafShardEngine` implements `0x1D` (`FRAME_SHARD_HEARTBEAT_LOAD`) broadcasts with monotonic `frameSeq`, `0x1F` (`FRAME_CLUSTER_MEMBERSHIP_SYNC`) merge, `0x20` Pre-Warm Atomic Cutover (`GoldLeafShardEngine#startPreWarmLeaseTransfer`), `GoldLeafShardEngine#drainShardForWarmReboot`, `GoldLeafShardEngine#evaluateLoadRebalancing`, and `0x1E` Shared-World Crowd Offload (`CrowdOffloadCoordinator`).
-   - `QuicksilverLshdCodec` mirrors `0x13`, `0x14`, `0x1D`, `0x1E`, and `0x1F` and validates decoded shard states strictly within `[0, 2]`. `QuicksilverShardRouter` ingests `0x1D` heartbeats (enforcing `clockSkewMaxMs` and strictly increasing per-origin `frameSeq`), merges `0x1F` gossip via equal-epoch LWW tie-breaking (`incoming.state() > existing.state()`), evicts silent shards to `MEMBER_STATE_SUSPECT` in `QuicksilverShardRouter#sweepSuspectShards`, and resolves initial login targets in `QuicksilverShardRouter#resolveServerForSection` invoked from `AuthSessionHandler#connectToInitialServer`.
+   - `QuicksilverLshdCodec` mirrors `0x13`, `0x14`, `0x1D`, `0x1E`, and `0x1F` and validates decoded shard states within `[0, 2]`. `QuicksilverShardRouter` ingests `0x1D` heartbeats (enforcing `clockSkewMaxMs` and monotonically increasing per-origin `frameSeq`), merges `0x1F` gossip via equal-epoch LWW tie-breaking (`incoming.state() > existing.state()`), evicts silent shards to `MEMBER_STATE_SUSPECT` in `QuicksilverShardRouter#sweepSuspectShards`, and resolves initial login targets in `QuicksilverShardRouter#resolveServerForSection` invoked from `AuthSessionHandler#connectToInitialServer`.
 2. **Turnkey Two-Tier Zero-Idle Hibernation:**
    - `GoldLeaf/scripts/goldleaf-wake.py` provides `0.0 MiB` resting JVM RAM via Tier 2 (`criu` + rootless `pasta` with monotonic time-namespace freeze and repeatable `--udp-port` forwarding) and Tier 1 (`aot` via `GoldLeaf/scripts/goldleaf-launch.py` + JDK 25 Leyden `-XX:AOTCache`).
    - `ProtocolAwareWakeProxy` answers Minecraft Server List Ping (`next_state == 1`) and legacy `0xFE` pings from cache and wakes only on inbound TCP Login (`next_state == 2`) or Transfer (`next_state == 3`) connections.
@@ -35,7 +35,7 @@ Codebase inspection and empirical benchmarking (`E2` on `GoldLeaf 26.3` / `CRIU 
 
 Every threshold, fallback policy, and compression flag in this ADR is locked to direct hardware measurements (`E2`) and discrete-event simulation (`E4`) executed on **AMD Ryzen 9 3900X (12C/24T)**, **62 GiB RAM**, **Samsung SSD 9100 PRO 2TB NVMe (`btrfs`)**, **OpenJDK 25.0.5.1**, **CRIU 4.3.1** (`unshare -Urnimpf --mount-proc`), and **`folia-bundler-26.3.local-SNAPSHOT.jar`**.
 
-### `E2` — Resting Memory Floor, CRIU `--compress` Matrix & Tier 1 Leyden AOT
+### `E2`: Resting Memory Floor, CRIU `--compress` Matrix & Tier 1 Leyden AOT
 
 | Mode / Configuration | Checkpoint Disk Size | Dump Time | CRIU Restore / Boot | Total Wake-to-RCON | Resting RAM (PSS / tmpfs) | SSD Write / Cycle |
 |---|---:|---:|---:|---:|---:|---:|
@@ -48,10 +48,10 @@ Every threshold, fallback policy, and compression flag in this ADR is locked to 
 | **Tier 1 Leyden AOT `/stop` (Budget Fallback, 3-run range)** | `189.3 MiB` (static RO) | `613–816 ms` (`/stop`) | `2.76–3.01 s` (`Done!`) | **`3,230–3,530 ms`** | **`0.0 MiB`** | **`0 B`** |
 
 Key `E2` conclusions:
-- **CRIU `--compress --compress-block 256K --decompress-threads 4`** strictly dominates uncompressed CRIU on both SSD endurance (`3.29x` fewer bytes) and wake latency (`-47.8 ms`). At `max-criu-dumps-per-day = 6`, maximum CRIU wear is **`1.08 GB/day/host`** (`0.40 TB/yr`, `< 0.07%/yr` of a `600 TBW` TLC SSD).
-- **GC-shrunk idle-park is strictly dominated and rejected:** `tmpfs`-backed CRIU `--compress` uses **`3.3–4.3x` less RAM** (`183.8 MiB` vs `600–793 MiB` PSS) at `0 B` SSD wear and `353 ms` wake, while **Tier 1 Leyden AOT `/stop`** delivers `0.0 MiB` resting RAM at `0 B` SSD wear and `~3.4 s` wake (invisible during `1 -> N` scale-out and well inside Minecraft's `30 s` login timeout on `0 -> 1`).
+- **CRIU `--compress --compress-block 256K --decompress-threads 4`** dominates uncompressed CRIU on both SSD endurance (`3.29x` fewer bytes) and wake latency (`-47.8 ms`). At `max-criu-dumps-per-day = 6`, maximum CRIU wear is **`1.08 GB/day/host`** (`0.40 TB/yr`, `< 0.07%/yr` of a `600 TBW` TLC SSD).
+- **GC-shrunk idle-park is dominated and rejected:** `tmpfs`-backed CRIU `--compress` uses **`3.3–4.3x` less RAM** (`183.8 MiB` vs `600–793 MiB` PSS) at `0 B` SSD wear and `353 ms` wake, while **Tier 1 Leyden AOT `/stop`** delivers `0.0 MiB` resting RAM at `0 B` SSD wear and `~3.4 s` wake (invisible during `1 -> N` scale-out and well inside Minecraft's `30 s` login timeout on `0 -> 1`).
 
-### `E4` — 3-Axis Elastic Autoscaler Discrete-Event Simulation (`4` Shards, `2` Proxies)
+### `E4`: 3-Axis Elastic Autoscaler Discrete-Event Simulation (`4` Shards, `2` Proxies)
 
 Grounded in `E2` timings (`399 ms` CRIU wake, `1.21 s` dump, `184 MiB` image; `3,390 ms` AOT wake, `0.71 s` stop, `0 B` dump; `0.45 s` `RYOW` quiesce):
 
@@ -104,7 +104,7 @@ Sensitivity sweeps (`E4-B` / `E4-C`) further established:
    - **Predictive Headroom & Asymmetric Anti-Thrash:** Scale-in shall require `min-awake-sec` (`180 s`), `scale-in-cooldown-sec` (`180 s`), and projected post-pack receiver load `<= scale-in-players-headroom` (`0.60 * scale-out-players-ratio * softPlayerCap`) and `<= scale-in-mspt-headroom` (`0.65 * scale-out-mspt-p95`), draining `0`-player / `0`-region shards first and deferring shards with active `0x12` combat freeze (`leafshard-ADR-005`).
 6. **`ELASTIC-06` (Fail-Closed Two-Stage `RYOW` Quiesce & `HibernationLifecycleSpi` Abort/Rollback):**
    - `HibernationLifecycleSpi#prepare` shall abort fail-closed and invoke LIFO rollback (`afterWake()`) on already-executed hooks whenever **any** hook's `beforeHibernate()` throws, skipping GC and returning `PrepareResult(false, ...)` without entering `State.PREPARED` (`S-004`).
-   - `ShardingProductionHooks`'s off-tick poller shall handle `<workdir>/.goldleaf-quiesce-req.json` by invoking `HibernationLifecycleSpi.Registry.global().prepare(...)` off-tick (`TickThread.isTickThread() == false`, `S-005`), ensuring all registered hooks and pre-dump GC compaction actually execute.
+   - `ShardingProductionHooks`'s off-tick poller shall handle `<workdir>/.goldleaf-quiesce-req.json` by invoking `HibernationLifecycleSpi.Registry.global().prepare(...)` off-tick (`TickThread.isTickThread() == false`, `S-005`) so all registered hooks and pre-dump GC compaction execute.
    - `goldleaf-wake.py` shall never invoke `criu dump` or `/stop` unless `<workdir>/.goldleaf-quiesce-ack.json` (read under `.goldleaf-elastic.lock`) confirms `status == "QUIESCE_COMPLETE"` for the matching `nonce` with `onlinePlayers == 0 && localLeases == 0 && dirtyRegions == 0`.
 7. **`ELASTIC-07` (Protocol Compatibility, Severity-Rank `0x1F` Merge & Monotonic `frameSeq`):**
    - `0x1F` equal-epoch LWW merge shall order shard states by explicit severity rank (`ACTIVE=0 < DRAINING=1 < HIBERNATED=2 < SUSPECT=3`), never by raw wire ordinal.
@@ -136,7 +136,7 @@ graph LR
   GW -->|CRIU --compress / AOT / .goldleaf-quiesce-req| GL
 ```
 
-Responsibilities remain strictly separated across four planes:
+Responsibilities remain separated across four planes:
 - **`Quicksilver` Proxy Fleet (`Quicksilver/proxy`):** Answers SLP at `0.0 MiB` backend JVM RAM, tracks `S_compute` and `S_storage` membership via `0x1D`/`0x1F`, runs any-proxy coalesced off-EventLoop `0 -> 1` wakes and mid-`DRAINING` recovery, runs single-writer leader `1 <-> N` / `1 -> 0` 3-axis autoscaling, and exposes `/qs shard`.
 - **`GoldLeaf` Compute JVM (`:GoldLeaf:folia-server`):** Publishes live 3-axis `0x1D` telemetry, executes authenticated `0x25` directives, enforces the off-tick `HibernationLifecycleSpi` two-stage `RYOW` barrier, and hands off active `.lca` ownership to/from the local storage daemon (`goldleaf-ADR-043`).
 - **Standby Supervisor (`GoldLeaf/scripts/goldleaf-wake.py`):** Per-host CRIU (`--compress --compress-block 256K --decompress-threads 4`) / Tier 1 AOT supervisor owning the serialized wake/hibernate mutex, `24 h` CRIU SSD dump budget, authenticated HTTP `--control-port`, `pasta --udp-port` forwarding, and ephemeral-port `0x1D` standby beacons (with `ProtocolAwareWakeProxy` disabled under `--quicksilver-managed`).
@@ -146,22 +146,22 @@ Responsibilities remain strictly separated across four planes:
 
 ### 3. LSHD v1 Wire-Protocol Extensions
 
-All extensions preserve `LSHD` v1 (`0x4C534844`) `A.1.1` envelopes (`HMAC-SHA256` 16-byte truncated tag + `CRC-32C` + `clockSkewMaxMs` + strictly monotonic `frameSeq`, `S-004`).
+All extensions preserve `LSHD` v1 (`0x4C534844`) `A.1.1` envelopes (`HMAC-SHA256` 16-byte truncated tag + `CRC-32C` + `clockSkewMaxMs` + monotonic `frameSeq`, `S-004`).
 
 #### 3.1 Dormant Compute State & Node Flags (`0x1D` and `0x1F`)
 
 | Constant | Value | Frame(s) | Semantics |
 |---|---:|---|---|
-| `MEMBER_STATE_HIBERNATED` | `3` | `0x1F` (`ShardMemberRecord.state`) | Compute JVM is intentionally dormant at `0.0 MiB` RAM (or `184 MiB` `tmpfs` CRIU image) while `goldleaf-wake.py` is alive and wakeable. `ProxyMemberRecord.state` remains strictly `[0, 2]`. |
+| `MEMBER_STATE_HIBERNATED` | `3` | `0x1F` (`ShardMemberRecord.state`) | Compute JVM is intentionally dormant at `0.0 MiB` RAM (or `184 MiB` `tmpfs` CRIU image) while `goldleaf-wake.py` is alive and wakeable. `ProxyMemberRecord.state` remains in `[0, 2]`. |
 | `NODE_FLAG_HIBERNATED` | `1 << 2` (`0x04`) | `0x1D` (`nodeFlags`) | Set on standby beacons emitted by `goldleaf-wake.py` while asleep and on the final quiesced `0x1D` frame emitted by `GoldLeaf` prior to CRIU dump / AOT stop. |
 | `NODE_FLAG_PEER_ONLY_STORAGE` | `1 << 3` (`0x08`) | `0x1D` (`nodeFlags`) | Set when shared `cold-store-dir` NAS/S3 is absent and durability relies on peer RAID-1 / erasure replicas. |
 | `NODE_FLAG_STORAGE_DAEMON_ONLINE` | `1 << 4` (`0x10`) | `0x1D` (`nodeFlags`) | Set when the local `goldleaf-ADR-043` always-on storage daemon is healthy (`STORAGE_ONLINE`), permitting `N -> 1` and `0 -> 1` compute scaling without dropping RAID redundancy (`ELASTIC-02`). |
 
 **Normative `0x1F` State & Merge Rules (`ELASTIC-07`):**
 1. `QuicksilverLshdCodec` and `GoldLeafShardPeerTransport` shall validate `ShardMemberRecord.state` in `[0, 3]` fail-closed (`S-004`) and `ProxyMemberRecord.state` in `[0, 2]`.
-2. Equal-epoch `(membershipEpoch, lastHeartbeatMillis)` LWW tie-breaking shall compare explicit severity rank: `rank(ACTIVE)=0 < rank(DRAINING)=1 < rank(HIBERNATED)=2 < rank(SUSPECT)=3`, ensuring `SUSPECT` always dominates `HIBERNATED`.
+2. Equal-epoch `(membershipEpoch, lastHeartbeatMillis)` LWW tie-breaking shall compare explicit severity rank: `rank(ACTIVE)=0 < rank(DRAINING)=1 < rank(HIBERNATED)=2 < rank(SUSPECT)=3` so `SUSPECT` always dominates `HIBERNATED`.
 3. `QuicksilverShardRouter#onShardHeartbeat` shall keep `state = MEMBER_STATE_HIBERNATED` while `NODE_FLAG_HIBERNATED` beacons arrive (default `3,000 ms`); if beacons stop for `>= shardEvictTimeoutMs`, `QuicksilverShardRouter#sweepSuspectShards` shall transition `HIBERNATED -> SUSPECT`.
-4. Placement, rebalancing, crowd offload, and login routing shall exclude all compute states `!= MEMBER_STATE_ACTIVE`; crash failover (`0x13` `epoch + 1`) shall trigger strictly on `MEMBER_STATE_SUSPECT`.
+4. Placement, rebalancing, crowd offload, and login routing shall exclude all compute states `!= MEMBER_STATE_ACTIVE`; crash failover (`0x13` `epoch + 1`) shall trigger only on `MEMBER_STATE_SUSPECT`.
 
 #### 3.2 `0x1D` Backward-Compatible TLV Telemetry Trailer (3-Axis Load Balancing)
 
@@ -179,9 +179,9 @@ In `GoldLeafShardPeerTransport#decodeShardHeartbeatLoad`, legacy peers stop read
 | 7 | `uint8` | `heapUsedPct` | Current JVM used-heap percentage (`0..100`, `0` on standby beacons) |
 | 8 | `uint8` | `storageDaemonState` | `0 = NONE/LEGACY`, `1 = STORAGE_ONLINE`, `2 = STORAGE_DEGRADED`, `3 = STORAGE_OFFLINE` (`goldleaf-ADR-043`) |
 
-`QuicksilverLshdCodec` and `GoldLeafShardPeerTransport` shall accept both legacy `0x1D` frames (defaulting TLV fields to `0`) and `v1` TLV frames seamlessly.
+`QuicksilverLshdCodec` and `GoldLeafShardPeerTransport` shall accept both legacy `0x1D` frames (defaulting TLV fields to `0`) and `v1` TLV frames without wire-compatibility breaks.
 
-#### 3.3 `0x25` — `FRAME_ELASTIC_CONTROL` (Authenticated Live Shard Directives)
+#### 3.3 `0x25`: `FRAME_ELASTIC_CONTROL` (Authenticated Live Shard Directives)
 
 Transmitted from the `Quicksilver` Autoscaler Leader (or any proxy for `ELASTIC_OP_CANCEL_DRAIN` during mid-drain login recovery) to a live `GoldLeaf` shard under `A.1.1` HMAC-SHA256 + CRC-32C:
 
@@ -190,7 +190,7 @@ Transmitted from the `Quicksilver` Autoscaler Leader (or any proxy for `ELASTIC_
 | 1 | `int64, int64` | `requestId` | `UUID` (`msb`, `lsb`) for idempotent deduplication and audit logging |
 | 2 | `UTF` | `originProxyId` | Sender `Quicksilver` proxy ID (`<= 64` chars, non-blank) |
 | 3 | `UTF` | `targetNodeId` | Intended receiving `GoldLeaf` shard ID (`<= 64` chars; mismatch rejected fail-closed) |
-| 4 | `int64` | `frameSeq` | Strictly monotonic per-`(originProxyId, 0x25)` sequence (`> 0`) |
+| 4 | `int64` | `frameSeq` | Monotonic per-`(originProxyId, 0x25)` sequence (`> 0`) |
 | 5 | `uint8` | `elasticOp` | `0x01 = ELASTIC_OP_DRAIN_SHARD`, `0x02 = ELASTIC_OP_MOVE_REGION`, `0x03 = ELASTIC_OP_CANCEL_DRAIN`, `0x04 = ELASTIC_OP_ATTACH_CROWD_OFFLOAD` |
 | 6 | `UTF` | `preferredTargetShardId` | Destination shard ID (`""` = auto-select for `DRAIN_SHARD`; required for `MOVE_REGION` and `ATTACH_CROWD_OFFLOAD`) |
 | 7 | `UTF` | `worldId` | World ID for `MOVE_REGION` / `ATTACH_CROWD_OFFLOAD` (`""` otherwise) |
@@ -221,7 +221,7 @@ Transmitted from the `Quicksilver` Autoscaler Leader (or any proxy for `ELASTIC_
 #### 4.2 Serialized State-Machine Mutex, CRIU Compression & Daily SSD Dump Budget (`ELASTIC-03`, `ELASTIC-04`)
 - A single per-daemon state-machine lock (`lifecycle_lock`) shall serialize all `/v1/wake` and `/v1/hibernate` transitions:
   - Concurrent `/v1/wake` requests coalesce onto the in-flight transition.
-  - A `/v1/wake` arriving while `/v1/hibernate` is mid-dump waits behind `lifecycle_lock` and immediately restores/restarts the JVM as soon as the dump completes, eliminating mid-drain login races (`ELASTIC-03`).
+  - A `/v1/wake` arriving while `/v1/hibernate` is mid-dump waits behind `lifecycle_lock` and immediately restores/restarts the JVM as soon as the dump completes; this closes mid-drain login races (`ELASTIC-03`).
 - **Tier 2 CRIU Command Defaults (Proven by `E2`):**
   - `criu dump`: pass `--compress --compress-block 256K` (optional `--compress-acceleration 4` via `--criu-compress-accel`).
   - `criu restore`: pass `--decompress-threads 4` (configurable via `--criu-decompress-threads`, default `min(4, os.cpu_count())`).
@@ -261,7 +261,7 @@ Registered by `ShardingBootstrapRegistrar#register` (and unregistered cleanly in
 2. **Quiesce Stage (Admission Freeze & Active Drain):**
    - Assert `!TickThread.isTickThread()` (`S-005`).
    - Set `draining = true` on `GoldLeafShardEngine` (rejecting new lease claims, incoming `0x20` transfers, `0x1E` crowd admissions, and non-bypass player joins) and broadcast immediate `0x1D` with `NODE_FLAG_DRAINING`.
-   - If healthy `ACTIVE` peers exist and local leases/players remain, evacuate via `GoldLeafShardEngine#drainShardForWarmReboot` (`0x20` + `0x14`/`0x15`, `startConfigCount == 0`); if transitioning `1 -> 0` (or `2 -> 0`), assert `onlinePlayers == 0` and release empty leases cleanly.
+   - If healthy `ACTIVE` peers exist and local leases/players remain, evacuate via `GoldLeafShardEngine#drainShardForWarmReboot` (`0x20` + `0x14`/`0x15`, `startConfigCount == 0`); if transitioning `1 -> 0` (or `2 -> 0`), assert `onlinePlayers == 0` and release all empty leases.
    - Verify postcondition `onlinePlayers == 0 && localLeases == 0 && outboundTransfers.isEmpty()`; on violation, throw `IllegalStateException` to trigger `HibernationLifecycleSpi#prepare` fail-closed abort + rollback.
 3. **Commit Stage (Pause Hooks, Flush Storage, Handoff to Storage Daemon, Receipt):**
    - Call `ShardingProductionHooks#pauseForHibernation()` so no concurrent tick can mutate engine state or emit a stale `0x1D ACTIVE`.
@@ -278,7 +278,7 @@ Registered by `ShardingBootstrapRegistrar#register` (and unregistered cleanly in
 
 ### 6. Proxy-Automated `0 <-> 1 <-> N` Autoscaler & 3-Axis Load Balancing (`Quicksilver`)
 
-`QuicksilverElasticScaler` (proposed addition in `Quicksilver/proxy/src/main/java/dev/leafcraft/quicksilver/`) executes on a dedicated daemon `ScheduledExecutorService` strictly isolated from Netty I/O EventLoops (`S-005`).
+`QuicksilverElasticScaler` (proposed addition in `Quicksilver/proxy/src/main/java/dev/leafcraft/quicksilver/`) executes on a dedicated daemon `ScheduledExecutorService` isolated from Netty I/O EventLoops (`S-005`).
 
 #### 6.1 `QuicksilverConfig` Elastic Schema (`quicksilver.toml`)
 
@@ -330,7 +330,7 @@ Fail-closed validation bounds when `elastic.enabled = true`:
 
 | Transition | Authority | Trigger Condition | Choreography & Invariants |
 |---|---|---|---|
-| **`0 -> 1` (Cold Wake)** | Any ingress proxy | Login arrives when `active == 0 && hibernated >= 1` | Off-EventLoop coalesced `POST /v1/wake` (`inFlightWakes.computeIfAbsent(...)`, `S-002`, `S-005`). Picks same-`localeGroup` dormant host holding warm local replica for spawn/target region (`ELASTIC-05`). In legacy JVM-coupled `NODE_FLAG_PEER_ONLY_STORAGE` mode (no `NODE_FLAG_STORAGE_DAEMON_ONLINE`), wakes minimum pair (`0 -> 2`, `ELASTIC-02`). `"hold"` awaits `0x1D ACTIVE` bounded by `.orTimeout(wakeTimeoutMs)` then hops back to `mcConnection.eventLoop()` checking `!mcConnection.isClosed()`; `"fast-reject"` fires wake asynchronously and disconnects cleanly via `ConnectedPlayer#disconnect0`. |
+| **`0 -> 1` (Cold Wake)** | Any ingress proxy | Login arrives when `active == 0 && hibernated >= 1` | Off-EventLoop coalesced `POST /v1/wake` (`inFlightWakes.computeIfAbsent(...)`, `S-002`, `S-005`). Picks same-`localeGroup` dormant host holding warm local replica for spawn/target region (`ELASTIC-05`). In legacy JVM-coupled `NODE_FLAG_PEER_ONLY_STORAGE` mode (no `NODE_FLAG_STORAGE_DAEMON_ONLINE`), wakes minimum pair (`0 -> 2`, `ELASTIC-02`). `"hold"` awaits `0x1D ACTIVE` bounded by `.orTimeout(wakeTimeoutMs)` then hops back to `mcConnection.eventLoop()` checking `!mcConnection.isClosed()`; `"fast-reject"` fires wake asynchronously and closes the connection via `ConnectedPlayer#disconnect0`. |
 | **Mid-`DRAINING` Recovery** | Any ingress proxy | Login arrives when `active == 0 && draining >= 1` | Emits `0x25 (ELASTIC_OP_CANCEL_DRAIN)` to abort Quiesce Stage; if Commit/Dump Stage has started, falls through to `POST /v1/wake` serialized behind the daemon's `lifecycle_lock` (`ELASTIC-03`). |
 | **`1 -> N` (3-Axis Scale-Out)** | Leader proxy (`min(proxyId)`) | Sustained (`>= scale-out-hold-sec`, or `>= 3 s` emergency) pressure on Spatial CPU, Single-Section Crowd, or Capacity/Heap axis | Wakes locality-ranked same-`localeGroup` dormant shard (`ELASTIC-05`). Once `0x1D ACTIVE` arrives: Spatial axis triggers island-first `0x20` (`addedSeamPerimeter == 0` -> `selectRebalanceCandidate`); Crowd axis emits `0x25 (ELASTIC_OP_ATTACH_CROWD_OFFLOAD)` (`0x1E`); Healthy-MSPT Capacity axis steers new unleased logins first (`0` live moves). |
 | **`N -> 1` (Scale-In Pack)** | Leader proxy (`min(proxyId)`) | `active > effectiveMinActiveShards`, donor awake `>= min-awake-sec`, cooldown `>= scale-in-cooldown-sec`, and projected receiver load `<= 0.60x` players & `<= 0.65x` MSPT | Picks donor (`activePlayers` asc, `localRegionsOwned` asc, no `0x12` combat freeze) and healthiest receiver. Emits `0x25 (ELASTIC_OP_DRAIN_SHARD, target=receiver)`, awaits `activePlayers == 0 && localRegionsOwned == 0`, then calls `POST /v1/hibernate` (`CRIU --compress` or AOT fallback per daily SSD budget). |
@@ -338,13 +338,13 @@ Fail-closed validation bounds when `elastic.enabled = true`:
 
 #### 6.3 Operator Inspection & Override CLI (`Quicksilver` & `GoldLeaf`)
 - **Quicksilver Brigadier Command (`QuicksilverShardCommand`, registered in `VelocityServer`):**
-  - `/qs shard status [serverGroup]` — shows `nodeId`, `S_compute` state, `S_storage` state, `localeGroup`, `players`, `msptMean/p95`, `maxSecPlayers`, `heapPct`, `regions`, `backend`, `criuDumps24h`, `restingRssMib`, and current Autoscaler Leader `proxyId`.
-  - `/qs shard wake <nodeId>` — triggers coalesced `POST /v1/wake` and reports wake latency + backend.
-  - `/qs shard hibernate <nodeId> [--force]` — drains (if needed) and calls `POST /v1/hibernate` (logs `WARNING` audit record on `--force` floor override, `S-004`).
-  - `/qs shard drain <nodeId> [targetNodeId]` — emits `0x25 (ELASTIC_OP_DRAIN_SHARD)`.
-  - `/qs shard scale <targetCount> [serverGroup] [--force]` — adjusts active count respecting `ELASTIC-02`.
-  - `/qs shard pack [targetNodeId] [serverGroup]` — consolidates via `0x20` (`startConfigCount == 0`) and hibernates emptied peers.
-  - `/qs shard move <world> <rx> <rz> <targetNodeId>` — wakes `targetNodeId` if `HIBERNATED` and emits `0x25 (ELASTIC_OP_MOVE_REGION)`.
+  - `/qs shard status [serverGroup]`: shows `nodeId`, `S_compute` state, `S_storage` state, `localeGroup`, `players`, `msptMean/p95`, `maxSecPlayers`, `heapPct`, `regions`, `backend`, `criuDumps24h`, `restingRssMib`, and current Autoscaler Leader `proxyId`.
+  - `/qs shard wake <nodeId>`: triggers coalesced `POST /v1/wake` and reports wake latency + backend.
+  - `/qs shard hibernate <nodeId> [--force]`: drains (if needed) and calls `POST /v1/hibernate` (logs `WARNING` audit record on `--force` floor override, `S-004`).
+  - `/qs shard drain <nodeId> [targetNodeId]`: emits `0x25 (ELASTIC_OP_DRAIN_SHARD)`.
+  - `/qs shard scale <targetCount> [serverGroup] [--force]`: adjusts active count respecting `ELASTIC-02`.
+  - `/qs shard pack [targetNodeId] [serverGroup]`: consolidates via `0x20` (`startConfigCount == 0`) and hibernates emptied peers.
+  - `/qs shard move <world> <rx> <rz> <targetNodeId>`: wakes `targetNodeId` if `HIBERNATED` and emits `0x25 (ELASTIC_OP_MOVE_REGION)`.
 - **GoldLeaf Admin Command (`GoldLeafCommands#handleShard`):**
   - Adds `/goldleaf shard undrain` (`undrainAndResync`) and `/goldleaf shard move <world> <rx> <rz> <targetNodeId>` (`initiateRegionMove`).
 
@@ -352,15 +352,15 @@ Fail-closed validation bounds when `elastic.enabled = true`:
 
 ### 7. Rule D-005 4-Part Implementation Blueprint
 
-This ADR serves as the formal `Rule D-005` cross-module design proposal for review prior to implementation.
+This ADR is the formal `Rule D-005` cross-module design proposal for review prior to implementation.
 
-#### Part 1 — Affected Modules, Classes, and Scripts
+#### Part 1: Affected Modules, Classes, and Scripts
 
 | Module / Area | Target File / Class | Classification | Responsibility |
 |---|---|---|---|
 | `:GoldLeaf:folia-server` | `HibernationLifecycleSpi` | Existing Target | Fix `Registry#prepare` to abort fail-closed and LIFO-rollback (`afterWake`) on any `beforeHibernate` exception, skipping GC and never entering `State.PREPARED` (`ELASTIC-06`). |
 | `:GoldLeaf:folia-server` | `GoldLeafShardPeerTransport` | Existing Target | Add `MEMBER_STATE_HIBERNATED = 3`, `NODE_FLAG_HIBERNATED`, `NODE_FLAG_PEER_ONLY_STORAGE`, `NODE_FLAG_STORAGE_DAEMON_ONLINE`, backward-compatible `0x1D` TLV telemetry trailer (`0xE1` v1), and `0x25` (`FRAME_ELASTIC_CONTROL`, ops `0x01..0x04`). |
-| `:GoldLeaf:folia-server` | `GoldLeafShardEngine` | Existing Target | Exclude non-`ACTIVE` compute states from placement/rebalancing; run failover strictly on `SUSPECT`; severity-rank `0x1F` merge; island-first spatial split preference; handle `0x25` directives; add `undrainAndResync()` (lock-serialized `.goldleaf-elastic-seq` + `3x` `0x1D ACTIVE` burst) and `initiateRegionMove(...)`. |
+| `:GoldLeaf:folia-server` | `GoldLeafShardEngine` | Existing Target | Exclude non-`ACTIVE` compute states from placement/rebalancing; run failover only on `SUSPECT`; severity-rank `0x1F` merge; island-first spatial split preference; handle `0x25` directives; add `undrainAndResync()` (lock-serialized `.goldleaf-elastic-seq` + `3x` `0x1D ACTIVE` burst) and `initiateRegionMove(...)`. |
 | `:GoldLeaf:folia-server` | `ShardPlacementPolicy` | Existing Target | Add disconnected-island (`addedSeamPerimeter == 0`) priority before perimeter-penalized boundary splits in `selectRebalanceCandidate` (`ELASTIC-05`). |
 | `:GoldLeaf:folia-server` | `ShardingProductionHooks` | Existing Target | Wire live MSPT mean/p95, section max MSPT/players, heap %, off-tick `nvmeFreeMb`, and shared `ResidentPlayersProvider` into all 4 call sites in `runHeartbeatTick`; poll `.goldleaf-quiesce-req.json` off-tick invoking `HibernationLifecycleSpi.Registry.global().prepare(...)`; add `pauseForHibernation()` / `resumeFromHibernation()`. |
 | `:GoldLeaf:folia-server` | `ShardingHibernationHook` (`dev.leafcraft.goldleaf.sharding`) | Proposed Addition | Built-in `HibernationLifecycleSpi` enforcing the two-stage `RYOW` barrier, `.lca` flush & local storage-daemon lock handoff, `0x1D HIBERNATED` emission, rollback, and `afterWake` resync. |
@@ -374,18 +374,18 @@ This ADR serves as the formal `Rule D-005` cross-module design proposal for revi
 | `Quicksilver/proxy` | `AuthSessionHandler` & `VelocityServer` | Existing Target | Wire non-blocking `0 -> 1` cold wake (`hold` vs `fast-reject`) and mid-`DRAINING` recovery in `AuthSessionHandler#connectToInitialServer`; register `QuicksilverElasticScaler` + `QuicksilverShardCommand`. |
 | `GoldLeaf/scripts` & `packaging` | `GoldLeaf/scripts/goldleaf-wake.py`, `GoldLeaf/packaging/Containerfile` | Existing Target | Add `--control-port`, `--cluster-secret`, `--quicksilver-seed`, `--quicksilver-managed`, `--max-criu-dumps-per-day`, `--criu-tmpfs-dir`, CRIU `--compress --compress-block 256K --decompress-threads 4`, `lifecycle_lock` wake/hibernate mutex, HMAC HTTP `/v1/{status,wake,hibernate}`, ephemeral-port `0x1D` standby beacons, and `Containerfile` defaults. |
 
-#### Part 2 — Before / After Architecture Summary
+#### Part 2: Before / After Architecture Summary
 - **Before:** Shards emit `0` MSPT and pass `null` player capture across four calls in `ShardingProductionHooks#runHeartbeatTick`; `HibernationLifecycleSpi#prepare` swallows hook failures and skips GC under RCON; hibernated shards trip `SUSPECT` failover and RAID rebuild churn; `goldleaf-wake.py` writes uncompressed `605 MiB` CRIU dumps with no SSD cap and wakes only on direct TCP login; multi-proxy setups lack autoscaler arbitration and drop mid-drain logins.
 - **After:** Dormant compute JVMs advertise `MEMBER_STATE_HIBERNATED` (`0.0 MiB` RAM) independently of `S_storage` (`goldleaf-ADR-043`); `Quicksilver` automates `0 <-> 1 <-> N` across 3 load axes with single-writer `min(proxyId)` leadership, mid-`DRAINING` recovery, locality-aware wakes, and predictive `0.60x`/`0.65x` anti-thrash headroom; `goldleaf-wake.py` runs `3.29x` smaller LZ4-compressed CRIU checkpoints (`399 ms` wake) capped at `6` dumps/day with automatic Tier 1 AOT fallback (`0 B` SSD); and `GoldLeaf` enforces an off-tick, fail-closed, LIFO-rolling-back `HibernationLifecycleSpi` `RYOW` barrier.
 
-#### Part 3 — Governing ADRs & Safety Invariants
+#### Part 3: Governing ADRs & Safety Invariants
 - **Governing ADRs:** `goldleaf-ADR-016`, `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-037`, `goldleaf-ADR-043`, `quicksilver-ADR-001`, `leafshard-ADR-005`.
 - **Safety Invariants:**
   - `S-002`: Every coalesced wake future, `HibernationLifecycleSpi` registration, HTTP client resource, and `0x18`/`0x20` transfer handle shall be released on all success, timeout, disconnect, and abort paths.
   - `S-004`: Fail-closed validation on `0x1D` TLV, `0x25` frames, HTTP HMAC/nonces/timestamps, config bounds, `HibernationLifecycleSpi#prepare` hook failures (`409 Conflict` + LIFO rollback), and failed cold wakes (`ConnectedPlayer#disconnect0`).
   - `S-005`: Zero blocking HTTP, disk `.lca` flush, file-lock, or GC compaction calls on Folia region tick threads or Netty I/O EventLoops.
 
-#### Part 4 — Risks, Trade-Offs, and Mitigations
+#### Part 4: Risks, Trade-Offs, and Mitigations
 
 | Risk / Failure Mode | Severity | Concrete Mitigation |
 |---|---|---|
@@ -404,7 +404,7 @@ This ADR serves as the formal `Rule D-005` cross-module design proposal for revi
 
 | Alternative | Why Rejected |
 |---|---|
-| **GC-Shrunk Idle Park as CRIU Budget Fallback** | `E2` proved idle-parked `GoldLeaf 26.3` retains **`600–793 MiB` PSS** per sleeping shard even after off-tick `GC.run` and `ZGC -XX:+ZUncommit`. Strictly dominated by Tier 1 Leyden AOT `/stop` (`0.0 MiB` RAM, `0 B` SSD, `~3.4 s`) for RAM savings and by `tmpfs`-backed CRIU `--compress` (`183.8 MiB` RAM, `0 B` SSD, `353 ms`) for zero-SSD-wear fast wakes. |
+| **GC-Shrunk Idle Park as CRIU Budget Fallback** | `E2` proved idle-parked `GoldLeaf 26.3` retains **`600–793 MiB` PSS** per sleeping shard even after off-tick `GC.run` and `ZGC -XX:+ZUncommit`. Dominated by Tier 1 Leyden AOT `/stop` (`0.0 MiB` RAM, `0 B` SSD, `~3.4 s`) for RAM savings and by `tmpfs`-backed CRIU `--compress` (`183.8 MiB` RAM, `0 B` SSD, `353 ms`) for zero-SSD-wear fast wakes. |
 | **Uncompressed CRIU Checkpoints** | `E2` proved `--compress --compress-block 256K --decompress-threads 4` is both **`3.29x` smaller** (`183.8` vs `605.4 MiB`) and **`47.8 ms` faster** to restore (`398.6` vs `446.4 ms`). |
 | **Scalar-Only Autoscaling (No `0x1D` TLV Extension)** | `E4` demonstrated scalar MSPT triggers futile `0x20` spatial splits during single-section crowd spikes (`46.0` vs `36.4 ms` p95) and unnecessary live moves under healthy-MSPT capacity spikes. |
 | **Unified LSHD UDP Control Plane / Dynamic Control URLs in `0x1D`** | Binding `lshdPort` in `goldleaf-wake.py` fails CRIU restore with `EADDRINUSE`, and advertising HTTP control URLs in UDP frames weakens the SSRF trust boundary. |
@@ -454,13 +454,13 @@ Implementation of `goldleaf-ADR-042` shall satisfy all four verification gates (
 
 ## References
 
-- [`goldleaf-ADR-016`](goldleaf-ADR-016-boot-shutdown-telemetry-leyden-aot-and-plugin-warmup.md) — Boot/Shutdown Telemetry, Leyden AOT Direct-Classpath Launch, and Bounded Plugin I/O Warmup
-- [`goldleaf-ADR-034`](goldleaf-ADR-034-disaggregated-sharded-storage-and-player-state-handoff.md) — Disaggregated Sharded World Storage & Authoritative Player-State Handoff
-- [`goldleaf-ADR-036`](goldleaf-ADR-036-spatial-load-balanced-placement-and-declustered-raid-redundancy.md) — Spatially-Aware Load-Balanced Placement, Live Lease Transfers, Crowd Offload & Declustered RAID Redundancy
-- [`goldleaf-ADR-037`](goldleaf-ADR-037-selective-ram-reduction-and-tail-latency-architecture.md) — Selective Active-RAM Reduction and Tail-Latency Architecture
-- [`goldleaf-ADR-043`](goldleaf-ADR-043-always-on-host-storage-daemon-and-wal-raid-plane.md) — Always-On Host Storage Daemon, Single-Segment Chunk-Delta WAL, and Decoupled LAN RAID Plane
-- `quicksilver-ADR-001` (`Quicksilver/docs/adr/quicksilver-ADR-001-seamless-in-play-velocity-fork.md`) — Seamless In-Play Velocity Fork (`ConnectedPlayer#connectSeamless`)
-- `leafshard-ADR-005` (`resource/LeafShard/docs/adr/leafshard-ADR-005-geo-locale-lease-affinity-and-fps-rewind-combat-arbitration.md`) — Geo-Locale Region Lease Affinity & Combat Arbitration
+- [`goldleaf-ADR-016`](goldleaf-ADR-016-boot-shutdown-telemetry-leyden-aot-and-plugin-warmup.md): Boot/Shutdown Telemetry, Leyden AOT Direct-Classpath Launch, and Bounded Plugin I/O Warmup
+- [`goldleaf-ADR-034`](goldleaf-ADR-034-disaggregated-sharded-storage-and-player-state-handoff.md): Disaggregated Sharded World Storage & Authoritative Player-State Handoff
+- [`goldleaf-ADR-036`](goldleaf-ADR-036-spatial-load-balanced-placement-and-declustered-raid-redundancy.md): Spatially-Aware Load-Balanced Placement, Live Lease Transfers, Crowd Offload & Declustered RAID Redundancy
+- [`goldleaf-ADR-037`](goldleaf-ADR-037-selective-ram-reduction-and-tail-latency-architecture.md): Selective Active-RAM Reduction and Tail-Latency Architecture
+- [`goldleaf-ADR-043`](goldleaf-ADR-043-always-on-host-storage-daemon-and-wal-raid-plane.md): Always-On Host Storage Daemon, Single-Segment Chunk-Delta WAL, and Decoupled LAN RAID Plane
+- `quicksilver-ADR-001` (`Quicksilver/docs/adr/quicksilver-ADR-001-seamless-in-play-velocity-fork.md`): In-Play Velocity Fork (`ConnectedPlayer#connectSeamless`)
+- `leafshard-ADR-005` (`resource/LeafShard/docs/adr/leafshard-ADR-005-geo-locale-lease-affinity-and-fps-rewind-combat-arbitration.md`): Geo-Locale Region Lease Affinity & Combat Arbitration
 - Verified Source Files:
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/lifecycle/HibernationLifecycleSpi.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/GoldLeafShardPeerTransport.java`

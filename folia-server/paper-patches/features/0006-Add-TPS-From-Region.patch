@@ -5,10 +5,10 @@ Subject: [PATCH] Add TPS From Region
 
 
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index cf995db5766f27f2bc3166d88688a026d03391bd..25fb3d3fd8626ae6a5f24b2ff334e0100b629e9a 100644
+index 52e78754f74ba729d2a1376b41bee15e1da57836..7215eda37a58ee46dc0a925e3bcd2274e84b8afa 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-@@ -3042,4 +3042,69 @@ public final class CraftServer implements Server {
+@@ -3168,4 +3168,69 @@ public final class CraftServer implements Server {
      public void allowPausing(final Plugin plugin, final boolean value) {
          this.console.addPluginAllowingSleep(plugin.getName(), value);
      }

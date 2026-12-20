@@ -1,4 +1,4 @@
-# goldleaf-ADR-023 — Configurable RegionFileStorage FD Cache Cap and Idle Eviction
+# goldleaf-ADR-023: Configurable RegionFileStorage FD Cache Cap and Idle Eviction
 
 **Status:** Accepted
 **Date:** 2026-11-25
@@ -11,7 +11,7 @@ In stock Paper/Folia:
 
 1. `GoldLeafConfig.Storage.maxOpenRegions` only governed `.lca` archives; `.mca` `RegionFileStorage` ignored it.
 2. `RegionFileStorage#getRegionFile` evicted at most one entry (`if (this.regionCache.size() >= cacheSize)`), so dynamically reducing the cap left excess entries open.
-3. Open `RegionFile` handles were **never evicted on idle** — during wide-radius random teleportation or exploration spikes (e.g., `584` open `.mca` FDs observed in `/proc/<pid>/fd` after a 6-hour RTP soak), handles remained pinned indefinitely even after players moved away or logged off.
+3. Open `RegionFile` handles were **never evicted on idle**; during wide-radius random teleportation or exploration spikes (e.g., `584` open `.mca` FDs observed in `/proc/<pid>/fd` after a 6-hour RTP soak), handles remained pinned indefinitely even after players moved away or logged off.
 
 ## Decision
 
@@ -39,7 +39,7 @@ Extend `RegionFileStorage` (exported as `0022-Configurable-RegionFileStorage-FD-
 ## Consequences
 
 - **Positive:**
-  - Operators running `.mca` worlds with wide teleport/exploration radii can bound open OS file descriptors and direct `ByteBuffer` headers via `goldleaf.yml` (`storage.max-open-regions`, `storage.region-file-idle-timeout-seconds`) or JVM system properties without losing data integrity (evicted `.mca` files transparently reopen on subsequent reads/writes).
+  - Operators running `.mca` worlds with wide teleport/exploration radii can bound open OS file descriptors and direct `ByteBuffer` headers via `goldleaf.yml` (`storage.max-open-regions`, `storage.region-file-idle-timeout-seconds`) or JVM system properties without losing data integrity (evicted `.mca` files reopen on subsequent reads/writes).
   - Zero extra heap boxing (primitive `Long2LongOpenHashMap`) and zero extra locks (`synchronized (this)` already held).
 - **Negative / Trade-offs:**
   - When idle eviction is enabled (`> 0`), opportunistic eviction runs on the next `.mca` open after the throttle interval rather than on a completely silent server unless `evictIdleRegionFiles(...)` is invoked periodically.

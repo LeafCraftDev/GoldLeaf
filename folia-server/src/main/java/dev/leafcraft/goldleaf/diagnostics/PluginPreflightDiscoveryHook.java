@@ -198,6 +198,15 @@ public final class PluginPreflightDiscoveryHook {
         final boolean failClosed,
         final boolean archiveReports
     ) {
+        return runPreflight(archives, failClosed, archiveReports, null);
+    }
+
+    public static PreflightReport runPreflight(
+        final List<Path> archives,
+        final boolean failClosed,
+        final boolean archiveReports,
+        final java.util.@org.jspecify.annotations.Nullable List<PreflightProvider> explicitProviders
+    ) {
         Objects.requireNonNull(archives, "archives");
         if (archives.isEmpty()) {
             final PreflightReport empty = new PreflightReport(List.of(), List.of());
@@ -208,6 +217,9 @@ public final class PluginPreflightDiscoveryHook {
         }
 
         final List<Path> immutableArchives = List.copyOf(archives);
+        final List<PreflightProvider> activeProviders = explicitProviders != null
+            ? List.copyOf(explicitProviders)
+            : List.copyOf(PROVIDERS);
         final ExecutorService bootstrapExecutor = Executors.newSingleThreadExecutor(r -> {
             final Thread t = new Thread(r, "GoldLeaf-Plugin-Preflight-Worker");
             t.setDaemon(true);
@@ -217,7 +229,7 @@ public final class PluginPreflightDiscoveryHook {
         try {
             final CompletableFuture<PreflightReport> future = CompletableFuture.supplyAsync(
                 () -> {
-                    final PreflightReport report = executeScanOffThread(immutableArchives);
+                    final PreflightReport report = executeScanOffThread(immutableArchives, activeProviders);
                     if (archiveReports) {
                         writeReports(report, reportOutputDirectory);
                     }
@@ -397,7 +409,10 @@ public final class PluginPreflightDiscoveryHook {
         return sb.toString();
     }
 
-    private static PreflightReport executeScanOffThread(final List<Path> archives) {
+    private static PreflightReport executeScanOffThread(
+        final List<Path> archives,
+        final List<PreflightProvider> activeProviders
+    ) {
         final List<Path> scanned = new ArrayList<>(archives.size());
         final List<PreflightFinding> findings = new ArrayList<>();
 
@@ -410,7 +425,7 @@ public final class PluginPreflightDiscoveryHook {
                 // Fault isolated: continue analyzing remaining archives (S-004)
                 continue;
             }
-            for (final PreflightProvider provider : PROVIDERS) {
+            for (final PreflightProvider provider : activeProviders) {
                 try {
                     final List<PreflightFinding> providerFindings = provider.inspectArchive(archive);
                     if (providerFindings != null && !providerFindings.isEmpty()) {

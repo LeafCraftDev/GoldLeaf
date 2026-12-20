@@ -1,4 +1,4 @@
-# goldleaf-ADR-026 — Worldgen GPU Pipelining, `STRUCTURE_REFERENCES` Biome Priming, and Inline Terrain Continuation
+# goldleaf-ADR-026: Worldgen GPU Pipelining, `STRUCTURE_REFERENCES` Biome Priming, and Inline Terrain Continuation
 
 **Status:** Accepted (Implemented)
 **Date:** 2026-11-26
@@ -23,7 +23,7 @@ Empirical profiling and inspection of `ChunkPyramid` / `ChunkStep` established t
    - `IrOpenClTerrainAccelerator` **shall** unify `biomeWaveCoalescer` on coordinate-only `BiomeCoordRequest` payloads returning per-chunk copied `PrimedBiomePayload` (`RTreeBiomePayload` `384 B/chunk` or `Climate6BiomePayload`), stored in a strictly bounded `PrimedBiomeCache` (`MAX_PRIMED_BIOME_ENTRIES = 8192`, ~3 MiB max heap, FIFO eviction, zero `ChunkAccess` references, cleared on `close()`, `S-002`).
    - `IrOpenClTerrainAccelerator#submitBiomeAsync` **shall** consume primed entries only when `blender.isEmpty()`. When the primed future is already complete (`isDone()`), the payload **shall** be applied inline on the calling Moonrise worker thread (zero coalescer wait, zero `hostApplyExecutor` hop); when still in-flight, it attaches `hostApplyExecutor` continuation without re-dispatching GPU work. Priming faults **shall** log at `WARNING` and fail soft (`S-004`).
 2. **Inline `TERRAIN` Continuation Fast-Path in `NoiseBasedChunkGenerator#buildTerrain`:**
-   - On the async GPU `TERRAIN` path, when `error == null && acceleratedChunk != null`, `NoiseBasedChunkGenerator#buildTerrain` **shall** release `asyncSections`, check `isSurfaceAlreadyApplied(chunk)` and `isCarverAlreadyApplied(chunk)`, and return `CompletableFuture.completedFuture(chunk)` inline when both are `true`, eliminating the `terrainContinuationExecutor` hop on the GPU happy path.
+   - On the async GPU `TERRAIN` path, when `error == null && acceleratedChunk != null`, `NoiseBasedChunkGenerator#buildTerrain` **shall** release `asyncSections`, check `isSurfaceAlreadyApplied(chunk)` and `isCarverAlreadyApplied(chunk)`, and return `CompletableFuture.completedFuture(chunk)` inline when both are `true`. This removes the `terrainContinuationExecutor` hop on the GPU completion path.
    - Heavy CPU fallback work (`doFill`, `buildSurface`, or `generateCarversLazy`) **shall** remain offloaded to `terrainContinuationExecutor` so `hostApplyExecutor` threads are never blocked.
 3. **Prohibition on Pre-`ChunkLightTask` `LIGHT` Priming:**
    - GoldLeaf **shall not** prime `GpuLightEngine` before all radius-1 `FEATURES` neighbors have completed (i.e., before `ChunkLightTask` scheduling), preserving 100% vanilla lighting parity.
@@ -33,7 +33,7 @@ Empirical profiling and inspection of `ChunkPyramid` / `ChunkStep` established t
 | Metric | Baseline (`goldleaf-pass14b`) | Pipelined (`goldleaf-pipelined-proof-v3`) | Delta |
 |---|---:|---:|---|
 | `BIOMES` stage avg wall latency | `219.137 ms/ch` (`6,314` ch) | **`4.415 ms/ch`** (`6,299` ch) | **`49.6×` lower** |
-| `biomePrime` hit rate (`sub` / `hitReady` / `hitInFlight` / `evict`) | — | `6,250` / `5,296` (`84.7%`) / `954` (`15.3%`) / `0` | **`100%` hit, `0` evictions** |
+| `biomePrime` hit rate (`sub` / `hitReady` / `hitInFlight` / `evict`) | - | `6,250` / `5,296` (`84.7%`) / `954` (`15.3%`) / `0` | **`100%` hit, `0` evictions** |
 | `TERRAIN_BUILD_SURFACE` avg | `0.518 ms/ch` | **`0.303 ms/ch`** | **`-41.5%`** |
 | `TERRAIN_CARVERS` avg | `0.012 ms/ch` | **`0.007 ms/ch`** | **`-41.7%`** |
 | `gpuKernel` total / `cpuFallback` chunks | `3,745.5 ms` / `222` | `3,449.3 ms` / `94` | **`-7.9%` kernel, `-57.7%` fallbacks** |

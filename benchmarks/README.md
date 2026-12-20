@@ -1,60 +1,53 @@
-# GoldLeaf Portable Third-Party Verification & Benchmark Kit
+# GoldLeaf Portable Third-Party Verification and Benchmark Kit
 
-Zero hardcoded paths, Python 3.10+ standard library only, runnable directly on any OpenJDK 25 host or via Podman/Docker (`benchmarks/Containerfile`).
+Uses no hardcoded paths and requires only the Python 3.10+ standard library; runs directly on any OpenJDK 25 host or via Podman/Docker (`benchmarks/Containerfile`). Active multi-bot runs compile vendored `mc_bot_swarm.c` with `gcc` and `zlib` headers (precompiled inside `benchmarks/Containerfile`).
 
-Every run outputs a machine-readable JSON + Markdown report stamped with CPU model, core count, RAM, kernel, JDK version, and exact JAR SHA-256 digests (`schema: "goldleaf-third-party-verify-v1"`).
+Every run outputs a machine-readable JSON and Markdown report stamped with CPU model, core count, RAM, kernel, JDK version, and exact JAR SHA-256 digests (`schema: "goldleaf-third-party-verify-v1"` / `"goldleaf-portable-multifork-v1"`).
 
 ---
 
-## 1. Verify an Official Release JAR (Supply Chain & Natives)
+## 1. Verify an Official Release JAR (Supply Chain and Natives)
 
 ```bash
 python3 benchmarks/verify_goldleaf.py verify-artifact \
-  --jar ./goldleaf-26.3.jar \
-  --sha256 ./goldleaf-26.3.jar.sha256 \
+  --jar ./goldleaf-26.3-<build>.jar \
+  --sha256 ./goldleaf-26.3-<build>.jar.sha256 \
   --verify-attestation \
   --out-dir ./verify-out
 ```
 
-This checks:
-- Exact SHA-256 digest match.
-- Sigstore SLSA Build Provenance + CycloneDX 1.5 SBOM attestations via `gh attestation verify`.
-- Full inventory and SHA-256 hashes of every bundled native library inside `META-INF/native/`.
+Checks SHA-256 digest parity, Sigstore SLSA Build Provenance and CycloneDX 1.5 SBOM attestations via `gh attestation verify`, and SHA-256 hashes of every bundled native library inside `META-INF/native/`.
 
 ---
 
-## 2. Self-Verify `.lca` Zero Lock-In & 1-Bit Hamming SEC-DED Healing
+## 2. Verify `.lca` Round-Trip and 1-Bit Hamming `(72,64)` SEC-DED Recovery
 
-Test on a **non-destructive copy** of your own `.mca` world backup (never mutates your source folder):
+Run on a non-destructive copy of an existing `.mca` world backup:
 
 ```bash
 python3 benchmarks/verify_goldleaf.py lca-self-test \
-  --jar ./goldleaf-26.3.jar \
+  --jar ./goldleaf-26.3-<build>.jar \
   --world /path/to/world-backup \
   --out-dir ./verify-out
 ```
 
-Or run with an auto-generated synthetic vanilla `.mca` fixture (zero world files required):
+Or run with an auto-generated synthetic vanilla `.mca` fixture:
 
 ```bash
 python3 benchmarks/verify_goldleaf.py lca-self-test \
-  --jar ./goldleaf-26.3.jar \
+  --jar ./goldleaf-26.3-<build>.jar \
   --synthetic \
   --out-dir ./verify-out
 ```
 
-This executes all three proofs:
-1. `.mca -> .lca --verify` (chunk-by-chunk SHA-256/NBT parity + disk savings `%`).
-2. `.lca -> .mca --verify` (lossless zero-lock-in round-trip back to vanilla `.mca`).
-3. Flips 1 bit inside the `.lca` Hamming `(72,64)` SEC-DED pointer table and re-runs `.lca -> .mca --verify` to confirm 100% automatic single-bit self-healing.
-
 ---
 
-## 3. Side-by-Side Headless Server Benchmark (GoldLeaf vs. Paper / Stock Folia)
+## 3. Side-by-Side Headless Boot and Resting Memory Benchmark
 
 ```bash
 python3 benchmarks/verify_goldleaf.py bench-server \
-  --target goldleaf=./goldleaf-26.3.jar \
+  --target goldleaf=./goldleaf-26.3-<build>.jar \
+  --target canvas=./canvas-26.3.jar \
   --target folia=./folia-26.3.jar \
   --target paper=./paper-26.3.jar \
   --heap 4G \
@@ -66,30 +59,49 @@ python3 benchmarks/verify_goldleaf.py bench-server \
 
 ---
 
-## 4. Containerized Execution (Podman / Docker)
+## 4. Portable Multi-Fork Active Bot-Swarm Benchmark (`bench_multi_fork.py`)
 
-Step 1 — Build the verification image once:
+Runs repeatable multi-trial (`--runs 3`, median/min/max) Protocol `777` bot-swarm comparisons across any set of server JARs (`GoldLeaf`, `CanvasMC`, `Paper`, `Purpur`, `Leaf`, `Folia`) with dynamic Linux CPU partitioning (`--server-cpus auto`):
+
+```bash
+python3 benchmarks/bench_multi_fork.py \
+  --target goldleaf=./goldleaf-26.3-<build>.jar \
+  --target canvas=./canvas-26.3.jar \
+  --target paper=./paper-26.3.jar \
+  --scenario survival \
+  --bots 100 \
+  --steady-seconds 60 \
+  --runs 3 \
+  --ram-limit 4G \
+  --out-dir ./verify-out
+```
+
+---
+
+## 5. Containerized Execution (Podman / Docker)
+
+Step 1: Build the verification image once:
 
 ```bash
 podman build -f benchmarks/Containerfile -t goldleaf-verify:26.3 .
 ```
 
-Step 2 — Run any subcommand inside the container:
+Step 2: Run verification or multi-fork benchmarks inside the container:
 
 ```bash
 podman run --rm \
   -v "$(pwd)/jars:/jars:ro,Z" \
   -v "$(pwd)/verify-out:/out:Z" \
   goldleaf-verify:26.3 lca-self-test \
-    --jar /jars/goldleaf-26.3.jar \
+    --jar /jars/goldleaf-26.3-<build>.jar \
     --synthetic \
     --out-dir /out
 ```
 
 ---
 
-## 5. Community Hardware Submissions (`GLF-12`)
+## 6. Community Hardware Submissions (`GLF-12`)
 
-To submit independent results on hardware we do not own (4–8 core VPS, Hetzner CAX / Ampere ARM64, Raspberry Pi 5, Windows, macOS):
-1. Run `verify-artifact`, `lca-self-test`, and/or `bench-server` with `--out-dir ./submission`.
-2. Open a GitHub Discussion or PR in `LeafCraftDev/GoldLeaf` attaching the raw JSON and Markdown reports (`benchmark-report.json`, `lca-self-test.json`) unmodified.
+To submit independent results on hardware outside the dev lab (4-8 core VPS, Hetzner CAX / Ampere ARM64, Raspberry Pi 5, Windows, macOS):
+1. Run `verify-artifact`, `lca-self-test`, `bench-server`, and/or `bench_multi_fork.py` with `--out-dir ./submission`.
+2. Open a GitHub Discussion or PR in `LeafCraftDev/GoldLeaf` attaching the raw JSON and Markdown reports unmodified.

@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import dev.leafcraft.goldleaf.telemetry.ChunkExecutionMask;
 import io.papermc.paper.spi.ChunkActivityCounters;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -56,16 +55,13 @@ public final class ChunkFarmPinEvaluatorTest {
         final int mechanicalOpsDelta
     ) {
         assertFalse(evaluator.shouldPinChunk(
-            key, startTick, pendingBlockTicks, activeMechanicalBlockEntities, mechanicalOpsDelta,
-            ChunkExecutionMask.NONE, CALM_MSPT
+            key, startTick, pendingBlockTicks, activeMechanicalBlockEntities, mechanicalOpsDelta, CALM_MSPT
         ));
         assertFalse(evaluator.shouldPinChunk(
-            key, startTick + 1L, pendingBlockTicks, activeMechanicalBlockEntities, mechanicalOpsDelta,
-            ChunkExecutionMask.NONE, CALM_MSPT
+            key, startTick + 1L, pendingBlockTicks, activeMechanicalBlockEntities, mechanicalOpsDelta, CALM_MSPT
         ));
         return evaluator.shouldPinChunk(
-            key, startTick + 2L, pendingBlockTicks, activeMechanicalBlockEntities, mechanicalOpsDelta,
-            ChunkExecutionMask.NONE, CALM_MSPT
+            key, startTick + 2L, pendingBlockTicks, activeMechanicalBlockEntities, mechanicalOpsDelta, CALM_MSPT
         );
     }
 
@@ -116,22 +112,22 @@ public final class ChunkFarmPinEvaluatorTest {
         final long key = chunkKey(1, 1);
 
         // Single-tick button/door blip (even queried multiple times on the same tick) MUST NOT pin
-        assertFalse(evaluator.shouldPinChunk(key, 10L, 3, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
-        assertFalse(evaluator.shouldPinChunk(key, 10L, 3, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
-        assertFalse(evaluator.shouldPinChunk(key, 10L, 3, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(key, 10L, 3, 0, 0, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(key, 10L, 3, 0, 0, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(key, 10L, 3, 0, 0, CALM_MSPT));
         assertEquals(0, evaluator.pinnedCount());
         assertFalse(evaluator.isPinned(key, 10L));
 
         // 2nd distinct sample at tick 45 (elapsed 35 <= 40) -> still 2 < 3
-        assertFalse(evaluator.shouldPinChunk(key, 45L, 3, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(key, 45L, 3, 0, 0, CALM_MSPT));
         assertEquals(0, evaluator.pinnedCount());
 
         // 3rd sample at tick 51: tick 10 expired (51 - 10 = 41 > 40), only {45, 51} remain -> still 2 < 3
-        assertFalse(evaluator.shouldPinChunk(key, 51L, 3, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(key, 51L, 3, 0, 0, CALM_MSPT));
         assertEquals(0, evaluator.pinnedCount());
 
         // 4th sample at tick 85: {45, 51, 85} are all within 40 ticks (85 - 45 = 40 <= 40) -> pins!
-        assertTrue(evaluator.shouldPinChunk(key, 85L, 3, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertTrue(evaluator.shouldPinChunk(key, 85L, 3, 0, 0, CALM_MSPT));
         assertEquals(1, evaluator.pinnedCount());
         assertTrue(evaluator.isPinned(key, 85L));
     }
@@ -144,7 +140,7 @@ public final class ChunkFarmPinEvaluatorTest {
         final long singleFurnaceKey = chunkKey(2, 0);
         for (long t = 100L; t < 150L; t++) {
             assertFalse(evaluator.shouldPinChunk(
-                singleFurnaceKey, t, 0, 1, 0, ChunkExecutionMask.NONE, CALM_MSPT
+                singleFurnaceKey, t, 0, 1, 0, CALM_MSPT
             ));
         }
         assertEquals(0, evaluator.pinnedCount());
@@ -218,7 +214,6 @@ public final class ChunkFarmPinEvaluatorTest {
         final LevelChunk chunk = mock(LevelChunk.class);
         when(chunk.getBlockTicks()).thenReturn(emptyBlockTicks);
         when(chunk.getBlockEntities()).thenReturn(Map.of());
-        when(chunk.paper$getExecutionMask()).thenReturn(ChunkExecutionMask.NONE);
         when(chunk.paper$getActivityCountersIfPresent()).thenReturn(counters);
 
         final long chunkKey = chunkKey(8, 9);
@@ -236,12 +231,12 @@ public final class ChunkFarmPinEvaluatorTest {
         assertFalse(evaluator.shouldPinChunk(chunkKey, 23L, chunk, CALM_MSPT)); // delta = 0
         assertEquals(0, evaluator.pinnedCount());
 
-        // Drain/reset counters mid-stream (total drops 10 -> 0) -> resets cleanly with zero delta
-        counters.drainSnapshot();
+        // Reset counters mid-stream (total drops 10 -> 0) -> resets cleanly with zero delta
+        counters.reset();
         assertEquals(0, evaluator.computeMechanicalOpsDelta(chunkKey, 24L, counters));
         assertFalse(evaluator.shouldPinChunk(chunkKey, 25L, chunk, CALM_MSPT));
 
-        // Sustained activity across distinct ticks after drain (redstone + hopper + piston) -> pins!
+        // Sustained activity across distinct ticks after reset (redstone + hopper + piston) -> pins!
         counters.recordHopperTransfer();
         counters.recordHopperTransfer();
         assertFalse(evaluator.shouldPinChunk(chunkKey, 30L, chunk, CALM_MSPT)); // delta = 2 (sample 2/3 with tick 20)
@@ -251,8 +246,8 @@ public final class ChunkFarmPinEvaluatorTest {
         assertTrue(evaluator.shouldPinChunk(chunkKey, 31L, chunk, CALM_MSPT));
         assertTrue(evaluator.isPinned(chunkKey, 31L));
 
-        // Counter drain followed immediately by 3 new ops (total 3 < previous 4) produces clean non-negative delta 3
-        counters.drainSnapshot();
+        // Counter reset followed immediately by 3 new ops (total 3 < previous 4) produces clean non-negative delta 3
+        counters.reset();
         counters.recordRedstoneUpdate();
         counters.recordHopperTransfer();
         counters.recordPistonMove();
@@ -271,23 +266,23 @@ public final class ChunkFarmPinEvaluatorTest {
         // Pause for 100 ticks (ticks 103..202 -> elapsed <= 100) stays pinned
         for (long t = 103L; t <= 202L; t++) {
             assertTrue(
-                evaluator.shouldPinChunk(key, t, 0, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT),
+                evaluator.shouldPinChunk(key, t, 0, 0, 0, CALM_MSPT),
                 "Chunk must remain pinned within grace window at tick " + t
             );
         }
 
         // Refresh on final grace tick 202 extends grace window through tick 302
-        assertTrue(evaluator.shouldPinChunk(key, 202L, 0, 2, 1, ChunkExecutionMask.NONE, CALM_MSPT));
-        assertTrue(evaluator.shouldPinChunk(key, 302L, 0, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertTrue(evaluator.shouldPinChunk(key, 202L, 0, 2, 1, CALM_MSPT));
+        assertTrue(evaluator.shouldPinChunk(key, 302L, 0, 0, 0, CALM_MSPT));
         assertEquals(1, evaluator.pinnedCount());
 
         // Tick 303 (elapsed == 101 > 100) expires and unpins cleanly
-        assertFalse(evaluator.shouldPinChunk(key, 303L, 0, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(key, 303L, 0, 0, 0, CALM_MSPT));
         assertEquals(0, evaluator.pinnedCount());
         assertFalse(evaluator.isPinned(key, 303L));
 
         // After expiry, a single-tick blip at tick 500 MUST NOT re-pin immediately (requires fresh 3-tick qualification)
-        assertFalse(evaluator.shouldPinChunk(key, 500L, 4, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(key, 500L, 4, 0, 0, CALM_MSPT));
         assertEquals(0, evaluator.pinnedCount());
     }
 
@@ -299,38 +294,29 @@ public final class ChunkFarmPinEvaluatorTest {
         final long kTicks = chunkKey(1, 0);
         assertTrue(qualifyChunk(evaluator, kTicks, 100L, 4, 0, 0));
         assertTrue(evaluator.isPinned(kTicks, 102L));
-        assertFalse(evaluator.shouldPinChunk(kTicks, 103L, 129, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(kTicks, 103L, 129, 0, 0, CALM_MSPT));
         assertFalse(evaluator.isPinned(kTicks, 103L));
 
         // 2. mechanicalOpsDelta > 256 immediately unpins an already-pinned chunk
         final long kOps = chunkKey(2, 0);
         assertTrue(qualifyChunk(evaluator, kOps, 100L, 0, 0, 8));
         assertTrue(evaluator.isPinned(kOps, 102L));
-        assertFalse(evaluator.shouldPinChunk(kOps, 103L, 0, 0, 257, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(kOps, 103L, 0, 0, 257, CALM_MSPT));
         assertFalse(evaluator.isPinned(kOps, 103L));
 
-        // 3. executionMask != NONE immediately unpins an already-pinned chunk
-        final long kMasked = chunkKey(3, 0);
-        assertTrue(qualifyChunk(evaluator, kMasked, 100L, 0, 3, 1));
-        assertTrue(evaluator.isPinned(kMasked, 102L));
-        assertFalse(evaluator.shouldPinChunk(
-            kMasked, 103L, 0, 3, 1, ChunkExecutionMask.SUPPRESS_REDSTONE, CALM_MSPT
-        ));
-        assertFalse(evaluator.isPinned(kMasked, 103L));
-
-        // 4. Emergency MSPT >= 48.0 and non-finite MSPT immediately yield (return false) even for pinned chunks
+        // 3. Emergency MSPT >= 48.0 and non-finite MSPT immediately yield (return false) even for pinned chunks
         final long kHealthy = chunkKey(4, 0);
         assertTrue(qualifyChunk(evaluator, kHealthy, 100L, 4, 2, 4));
         assertTrue(evaluator.isPinned(kHealthy, 102L));
-        assertFalse(evaluator.shouldPinChunk(kHealthy, 103L, 4, 2, 4, ChunkExecutionMask.NONE, 48.0D));
-        assertFalse(evaluator.shouldPinChunk(kHealthy, 104L, 4, 2, 4, ChunkExecutionMask.NONE, 55.0D));
-        assertFalse(evaluator.shouldPinChunk(kHealthy, 105L, 4, 2, 4, ChunkExecutionMask.NONE, Double.NaN));
+        assertFalse(evaluator.shouldPinChunk(kHealthy, 103L, 4, 2, 4, 48.0D));
+        assertFalse(evaluator.shouldPinChunk(kHealthy, 104L, 4, 2, 4, 55.0D));
+        assertFalse(evaluator.shouldPinChunk(kHealthy, 105L, 4, 2, 4, Double.NaN));
         assertFalse(evaluator.shouldPinChunk(
-            kHealthy, 106L, 4, 2, 4, ChunkExecutionMask.NONE, Double.POSITIVE_INFINITY
+            kHealthy, 106L, 4, 2, 4, Double.POSITIVE_INFINITY
         ));
 
         // Once MSPT recovers below 48.0 within grace window, healthy contraption resumes normally
-        assertTrue(evaluator.shouldPinChunk(kHealthy, 107L, 4, 2, 4, ChunkExecutionMask.NONE, 32.0D));
+        assertTrue(evaluator.shouldPinChunk(kHealthy, 107L, 4, 2, 4, 32.0D));
     }
 
     @Test
@@ -359,7 +345,7 @@ public final class ChunkFarmPinEvaluatorTest {
         // S-002: Thousands of single-tick blips across distinct idle chunks never cause unbounded candidate growth
         for (int i = 0; i < 1_000; i++) {
             assertFalse(evaluator.shouldPinChunk(
-                chunkKey(10_000 + i, 5), 300L + (i / 10), 2, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT
+                chunkKey(10_000 + i, 5), 300L + (i / 10), 2, 0, 0, CALM_MSPT
             ));
         }
         assertTrue(evaluator.candidateCount() <= 256, "Candidate tracking must stay strictly bounded");
@@ -405,7 +391,7 @@ public final class ChunkFarmPinEvaluatorTest {
             false, 2, 2, 2, 3, 40L, 20L, 128, 256, 48.0D, 64
         ));
         assertFalse(evaluator.isPinned(k4, 37L));
-        assertFalse(evaluator.shouldPinChunk(k4, 37L, 4, 4, 4, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(evaluator.shouldPinChunk(k4, 37L, 4, 4, 4, CALM_MSPT));
         assertEquals(0, evaluator.pinnedCount());
         assertEquals(0, evaluator.candidateCount());
 
@@ -434,8 +420,8 @@ public final class ChunkFarmPinEvaluatorTest {
         assertTrue(qualifyChunk(regionB, onlyB, 123L, 2, 0, 0));     // lastActive 125
         assertTrue(qualifyChunk(regionB, expiredB, 48L, 2, 0, 0));   // lastActive 50
         // 2-of-3 candidate on regionB
-        assertFalse(regionB.shouldPinChunk(candidateB, 131L, 2, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
-        assertFalse(regionB.shouldPinChunk(candidateB, 132L, 2, 0, 0, ChunkExecutionMask.NONE, CALM_MSPT));
+        assertFalse(regionB.shouldPinChunk(candidateB, 131L, 2, 0, 0, CALM_MSPT));
+        assertFalse(regionB.shouldPinChunk(candidateB, 132L, 2, 0, 0, CALM_MSPT));
 
         final ChunkFarmPinEvaluator splitChild = regionA.copyForSplit();
         assertEquals(2, splitChild.pinnedCount());
@@ -475,9 +461,9 @@ public final class ChunkFarmPinEvaluatorTest {
         assertTrue(evaluator.isPinned(farmKey, 122L));
 
         // 2. Emergency MSPT (>= 48ms) must suppress BOTH shouldPinChunk() AND isPinned(), then recover cleanly
-        assertFalse(evaluator.shouldPinChunk(farmKey, 123L, 0, 2, 1, ChunkExecutionMask.NONE, 49.0D));
+        assertFalse(evaluator.shouldPinChunk(farmKey, 123L, 0, 2, 1, 49.0D));
         assertFalse(evaluator.isPinned(farmKey, 123L), "isPinned must return false while emergency MSPT yield is active");
-        assertTrue(evaluator.shouldPinChunk(farmKey, 124L, 0, 2, 1, ChunkExecutionMask.NONE, 32.0D));
+        assertTrue(evaluator.shouldPinChunk(farmKey, 124L, 0, 2, 1, 32.0D));
         assertTrue(evaluator.isPinned(farmKey, 124L), "isPinned must resume once MSPT recovers below emergency ceiling");
 
         // 3. Sweeping >512 chunks never evicts a pinned farm's baseline, and unknown baselines seed conservatively at 0

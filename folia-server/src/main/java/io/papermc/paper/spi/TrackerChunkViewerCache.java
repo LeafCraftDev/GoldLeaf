@@ -51,11 +51,17 @@ public final class TrackerChunkViewerCache {
     /** Bitmask combined with {@link #FLAG_ELIGIBLE}: viewer is in spectator mode. */
     public static final byte FLAG_SPECTATOR = 8;
 
+    // O(P) 2D spatial cell index (32x32-block cells) for O(local_cells) tracker scans (ADR-051, S-001, S-002).
+    public static final int SPATIAL_CELL_SHIFT = 5;
+    public static final int SPATIAL_CELL_SIZE = 1 << SPATIAL_CELL_SHIFT;
+
     private static final int INITIAL_POOL_CAPACITY = 16;
     private static final int MAX_RETAINED_SNAPSHOTS = 512;
     private static final int MAX_RETAINED_VIEWER_ARRAY = 2048;
     private static final int INITIAL_PLAYER_TABLE_CAP = 64;
     private static final int MAX_TRACKER_PLAYER_SLOT = 8192;
+    private static final int MAX_SPATIAL_CELLS = 256;
+    private static final int MIN_SPATIAL_GRID_PLAYERS = 16;
 
     /**
      * Reusable flat primitive snapshot of all {@code VIEW_DISTANCE} players observing a single
@@ -296,20 +302,77 @@ public final class TrackerChunkViewerCache {
     private double regionMaxZ;
     private int regionMinVdBlocks;
 
+    // O(P) 2D spatial cell index (32x32-block cells) for O(local_cells) tracker scans (ADR-051, S-001, S-002).
+    private @Nullable ServerPlayer[] playerBySlot = new ServerPlayer[INITIAL_PLAYER_TABLE_CAP];
+    private @Nullable ServerPlayerConnection[] connBySlot = new ServerPlayerConnection[INITIAL_PLAYER_TABLE_CAP];
+    private int maxActiveSlot = -1;
+    private long[] eligibleSlotBits = new long[2];
+    private long[] scratchInRangeBits = new long[2];
+    private int eligibleSlotWords;
+    private boolean spatialGridActive;
+    private int spatialMinCellX;
+    private int spatialMaxCellX;
+    private int spatialMinCellZ;
+    private int spatialMaxCellZ;
+    private int spatialGridW;
+    private int spatialGridH;
+    private int spatialPlayerCount;
+    private final int[] spatialCellOffsets = new int[MAX_SPATIAL_CELLS + 1];
+    private final int[] spatialCellCursor = new int[MAX_SPATIAL_CELLS];
+    private int[] tempEligibleSlots = new int[INITIAL_PLAYER_TABLE_CAP];
+    private int[] tempEligibleCellIdx = new int[INITIAL_PLAYER_TABLE_CAP];
+    private int[] gridSlots = new int[INITIAL_PLAYER_TABLE_CAP];
+    private double[] gridX = new double[INITIAL_PLAYER_TABLE_CAP];
+    private double[] gridY = new double[INITIAL_PLAYER_TABLE_CAP];
+    private double[] gridZ = new double[INITIAL_PLAYER_TABLE_CAP];
+    private int[] gridVdBlocks = new int[INITIAL_PLAYER_TABLE_CAP];
+    private @Nullable ServerPlayer[] gridPlayers = new ServerPlayer[INITIAL_PLAYER_TABLE_CAP];
+    private @Nullable ServerPlayerConnection[] gridConns = new ServerPlayerConnection[INITIAL_PLAYER_TABLE_CAP];
+    private long totalSpatialScans;
+
     private void ensurePlayerTableCapacity(final int slot) {
-        if (slot < this.playerSlotStamp.length) {
+        if (slot >= this.playerSlotStamp.length) {
+            int newCap = this.playerSlotStamp.length;
+            while (newCap <= slot) {
+                newCap <<= 1;
+            }
+            this.playerSlotStamp = Arrays.copyOf(this.playerSlotStamp, newCap);
+            this.playerX = Arrays.copyOf(this.playerX, newCap);
+            this.playerY = Arrays.copyOf(this.playerY, newCap);
+            this.playerZ = Arrays.copyOf(this.playerZ, newCap);
+            this.playerVdBlocks = Arrays.copyOf(this.playerVdBlocks, newCap);
+            this.playerBaseFlags = Arrays.copyOf(this.playerBaseFlags, newCap);
+            this.playerBySlot = Arrays.copyOf(this.playerBySlot, newCap);
+            this.connBySlot = Arrays.copyOf(this.connBySlot, newCap);
+        }
+        final int word = slot >>> 6;
+        if (word >= this.eligibleSlotBits.length) {
+            int nextWords = this.eligibleSlotBits.length;
+            while (nextWords <= word) {
+                nextWords <<= 1;
+            }
+            this.eligibleSlotBits = Arrays.copyOf(this.eligibleSlotBits, nextWords);
+            this.scratchInRangeBits = Arrays.copyOf(this.scratchInRangeBits, nextWords);
+        }
+    }
+
+    private void ensureSpatialGridCapacity(final int needed) {
+        if (needed <= this.gridSlots.length) {
             return;
         }
-        int newCap = this.playerSlotStamp.length;
-        while (newCap <= slot) {
+        int newCap = this.gridSlots.length;
+        while (newCap < needed) {
             newCap <<= 1;
         }
-        this.playerSlotStamp = Arrays.copyOf(this.playerSlotStamp, newCap);
-        this.playerX = Arrays.copyOf(this.playerX, newCap);
-        this.playerY = Arrays.copyOf(this.playerY, newCap);
-        this.playerZ = Arrays.copyOf(this.playerZ, newCap);
-        this.playerVdBlocks = Arrays.copyOf(this.playerVdBlocks, newCap);
-        this.playerBaseFlags = Arrays.copyOf(this.playerBaseFlags, newCap);
+        this.tempEligibleSlots = Arrays.copyOf(this.tempEligibleSlots, newCap);
+        this.tempEligibleCellIdx = Arrays.copyOf(this.tempEligibleCellIdx, newCap);
+        this.gridSlots = Arrays.copyOf(this.gridSlots, newCap);
+        this.gridX = Arrays.copyOf(this.gridX, newCap);
+        this.gridY = Arrays.copyOf(this.gridY, newCap);
+        this.gridZ = Arrays.copyOf(this.gridZ, newCap);
+        this.gridVdBlocks = Arrays.copyOf(this.gridVdBlocks, newCap);
+        this.gridPlayers = Arrays.copyOf(this.gridPlayers, newCap);
+        this.gridConns = Arrays.copyOf(this.gridConns, newCap);
     }
 
     /**
@@ -335,6 +398,19 @@ public final class TrackerChunkViewerCache {
         this.regionAllSimpleVisible = true;
         this.regionTableTotalPlayers = 0;
         this.regionTableEligibleCount = 0;
+        this.spatialGridActive = false;
+        this.spatialPlayerCount = 0;
+        if (this.maxActiveSlot >= 0) {
+            final int prevLimit = Math.min(this.maxActiveSlot + 1, this.playerBySlot.length);
+            Arrays.fill(this.playerBySlot, 0, prevLimit, null);
+            Arrays.fill(this.connBySlot, 0, prevLimit, null);
+            if (this.eligibleSlotWords > 0) {
+                Arrays.fill(this.eligibleSlotBits, 0, Math.min(this.eligibleSlotWords, this.eligibleSlotBits.length), 0L);
+            }
+            this.maxActiveSlot = -1;
+            this.eligibleSlotWords = 0;
+        }
+        int localMaxSlot = -1;
         double minX = Double.POSITIVE_INFINITY;
         double maxX = Double.NEGATIVE_INFINITY;
         double minY = Double.POSITIVE_INFINITY;
@@ -344,7 +420,10 @@ public final class TrackerChunkViewerCache {
         int minVd = Integer.MAX_VALUE;
 
         final PlatformHooks hooks = PlatformHooks.get();
-        for (int i = 0, len = localPlayers.size(); i < len; i++) {
+        final int localLen = localPlayers.size();
+        this.ensureSpatialGridCapacity(localLen);
+        int eligibleListIdx = 0;
+        for (int i = 0; i < localLen; i++) {
             final ServerPlayer player = localPlayers.get(i);
             if (player == null) {
                 continue;
@@ -387,6 +466,13 @@ public final class TrackerChunkViewerCache {
             this.playerZ[slot] = pz;
             this.playerVdBlocks[slot] = vdBlocks;
             this.playerBaseFlags[slot] = flag;
+            this.playerBySlot[slot] = player;
+            this.connBySlot[slot] = player.connection;
+            this.eligibleSlotBits[slot >>> 6] |= (1L << slot);
+            if (slot > localMaxSlot) {
+                localMaxSlot = slot;
+            }
+            this.tempEligibleSlots[eligibleListIdx++] = slot;
             this.regionTableEligibleCount++;
             if (px < minX) minX = px;
             if (px > maxX) maxX = px;
@@ -396,6 +482,8 @@ public final class TrackerChunkViewerCache {
             if (pz > maxZ) maxZ = pz;
             if (vdBlocks < minVd) minVd = vdBlocks;
         }
+        this.maxActiveSlot = localMaxSlot;
+        this.eligibleSlotWords = localMaxSlot >= 0 ? ((localMaxSlot >>> 6) + 1) : 0;
         this.regionMinX = minX;
         this.regionMaxX = maxX;
         this.regionMinY = minY;
@@ -403,6 +491,188 @@ public final class TrackerChunkViewerCache {
         this.regionMinZ = minZ;
         this.regionMaxZ = maxZ;
         this.regionMinVdBlocks = minVd == Integer.MAX_VALUE ? 0 : minVd;
+
+        // O(P) counting sort into 32x32-block spatial cells for simple-visible crowds (ADR-051).
+        if (this.regionAllSimpleVisible && eligibleListIdx >= MIN_SPATIAL_GRID_PLAYERS) {
+            final int cMinX = Math.floorDiv((int) Math.floor(minX), SPATIAL_CELL_SIZE);
+            final int cMaxX = Math.floorDiv((int) Math.floor(maxX), SPATIAL_CELL_SIZE);
+            final int cMinZ = Math.floorDiv((int) Math.floor(minZ), SPATIAL_CELL_SIZE);
+            final int cMaxZ = Math.floorDiv((int) Math.floor(maxZ), SPATIAL_CELL_SIZE);
+            final long wLong = (long) cMaxX - (long) cMinX + 1L;
+            final long hLong = (long) cMaxZ - (long) cMinZ + 1L;
+            if (wLong > 0L && hLong > 0L && wLong * hLong <= MAX_SPATIAL_CELLS) {
+                final int w = (int) wLong;
+                final int h = (int) hLong;
+                final int cellCount = w * h;
+                Arrays.fill(this.spatialCellOffsets, 0, cellCount + 1, 0);
+                for (int i = 0; i < eligibleListIdx; i++) {
+                    final int slot = this.tempEligibleSlots[i];
+                    final int cx = Math.floorDiv((int) Math.floor(this.playerX[slot]), SPATIAL_CELL_SIZE) - cMinX;
+                    final int cz = Math.floorDiv((int) Math.floor(this.playerZ[slot]), SPATIAL_CELL_SIZE) - cMinZ;
+                    final int cellIdx = cz * w + cx;
+                    this.tempEligibleCellIdx[i] = cellIdx;
+                    this.spatialCellOffsets[cellIdx + 1]++;
+                }
+                int sum = 0;
+                for (int c = 0; c < cellCount; c++) {
+                    sum += this.spatialCellOffsets[c + 1];
+                    this.spatialCellOffsets[c + 1] = sum;
+                    this.spatialCellCursor[c] = this.spatialCellOffsets[c];
+                }
+                for (int i = 0; i < eligibleListIdx; i++) {
+                    final int slot = this.tempEligibleSlots[i];
+                    final int cellIdx = this.tempEligibleCellIdx[i];
+                    final int dst = this.spatialCellCursor[cellIdx]++;
+                    this.gridSlots[dst] = slot;
+                    this.gridX[dst] = this.playerX[slot];
+                    this.gridY[dst] = this.playerY[slot];
+                    this.gridZ[dst] = this.playerZ[slot];
+                    this.gridVdBlocks[dst] = this.playerVdBlocks[slot];
+                    this.gridPlayers[dst] = this.playerBySlot[slot];
+                    this.gridConns[dst] = this.connBySlot[slot];
+                }
+                this.spatialMinCellX = cMinX;
+                this.spatialMaxCellX = cMaxX;
+                this.spatialMinCellZ = cMinZ;
+                this.spatialMaxCellZ = cMaxZ;
+                this.spatialGridW = w;
+                this.spatialGridH = h;
+                this.spatialPlayerCount = eligibleListIdx;
+                this.spatialGridActive = true;
+            }
+        }
+    }
+
+    public boolean isSpatialGridActive() {
+        return this.spatialGridActive;
+    }
+
+    public int spatialMinCellX() {
+        return this.spatialMinCellX;
+    }
+
+    public int spatialMaxCellX() {
+        return this.spatialMaxCellX;
+    }
+
+    public int spatialMinCellZ() {
+        return this.spatialMinCellZ;
+    }
+
+    public int spatialMaxCellZ() {
+        return this.spatialMaxCellZ;
+    }
+
+    public int spatialGridW() {
+        return this.spatialGridW;
+    }
+
+    public int regionMinVdBlocks() {
+        return this.regionMinVdBlocks;
+    }
+
+    public int eligibleSlotWords() {
+        return this.eligibleSlotWords;
+    }
+
+    public int[] spatialCellOffsets() {
+        return this.spatialCellOffsets;
+    }
+
+    public int[] gridSlots() {
+        return this.gridSlots;
+    }
+
+    public double[] gridX() {
+        return this.gridX;
+    }
+
+    public double[] gridY() {
+        return this.gridY;
+    }
+
+    public double[] gridZ() {
+        return this.gridZ;
+    }
+
+    public int[] gridVdBlocks() {
+        return this.gridVdBlocks;
+    }
+
+    public @Nullable ServerPlayer[] gridPlayers() {
+        return this.gridPlayers;
+    }
+
+    public @Nullable ServerPlayerConnection[] gridConns() {
+        return this.gridConns;
+    }
+
+    public @Nullable ServerPlayer[] playerBySlot() {
+        return this.playerBySlot;
+    }
+
+    public @Nullable ServerPlayerConnection[] connBySlot() {
+        return this.connBySlot;
+    }
+
+    double[] playerXBySlot() {
+        return this.playerX;
+    }
+
+    double[] playerYBySlot() {
+        return this.playerY;
+    }
+
+    double[] playerZBySlot() {
+        return this.playerZ;
+    }
+
+    int[] playerVdBySlot() {
+        return this.playerVdBlocks;
+    }
+
+    long[] eligibleSlotBits() {
+        return this.eligibleSlotBits;
+    }
+
+    public long[] acquireZeroedScratchInRangeBits() {
+        final int words = this.eligibleSlotWords;
+        if (words > 0) {
+            Arrays.fill(this.scratchInRangeBits, 0, words, 0L);
+        }
+        return this.scratchInRangeBits;
+    }
+
+    public boolean allSeenBitsInEligibleTable(final long @Nullable [] seenBits, final int seenSize) {
+        if (seenSize == 0) {
+            return true;
+        }
+        if (seenBits == null) {
+            return false;
+        }
+        final long[] elig = this.eligibleSlotBits;
+        final int eligWords = this.eligibleSlotWords;
+        int matched = 0;
+        for (int w = 0, len = seenBits.length; w < len; w++) {
+            final long bits = seenBits[w];
+            if (bits == 0L) {
+                continue;
+            }
+            final long allowed = w < eligWords ? elig[w] : 0L;
+            if ((bits & ~allowed) != 0L) {
+                return false;
+            }
+            matched += Long.bitCount(bits);
+        }
+        return matched == seenSize;
+    }
+
+    public void recordSpatialScan() {
+        this.totalSpatialScans++;
+    }
+
+    public long totalSpatialScans() {
+        return this.totalSpatialScans;
     }
 
     /**
@@ -840,6 +1110,22 @@ public final class TrackerChunkViewerCache {
         this.regionAllSimpleVisible = false;
         this.regionTableTotalPlayers = 0;
         this.regionTableEligibleCount = 0;
+        this.spatialGridActive = false;
+        if (this.spatialPlayerCount > 0) {
+            Arrays.fill(this.gridPlayers, 0, this.spatialPlayerCount, null);
+            Arrays.fill(this.gridConns, 0, this.spatialPlayerCount, null);
+            this.spatialPlayerCount = 0;
+        }
+        if (this.maxActiveSlot >= 0) {
+            final int limit = Math.min(this.maxActiveSlot + 1, this.playerBySlot.length);
+            Arrays.fill(this.playerBySlot, 0, limit, null);
+            Arrays.fill(this.connBySlot, 0, limit, null);
+            if (this.eligibleSlotWords > 0) {
+                Arrays.fill(this.eligibleSlotBits, 0, Math.min(this.eligibleSlotWords, this.eligibleSlotBits.length), 0L);
+            }
+            this.maxActiveSlot = -1;
+            this.eligibleSlotWords = 0;
+        }
     }
 
     /**
@@ -859,8 +1145,23 @@ public final class TrackerChunkViewerCache {
             this.playerZ = new double[INITIAL_PLAYER_TABLE_CAP];
             this.playerVdBlocks = new int[INITIAL_PLAYER_TABLE_CAP];
             this.playerBaseFlags = new byte[INITIAL_PLAYER_TABLE_CAP];
+            this.playerBySlot = new ServerPlayer[INITIAL_PLAYER_TABLE_CAP];
+            this.connBySlot = new ServerPlayerConnection[INITIAL_PLAYER_TABLE_CAP];
+            this.eligibleSlotBits = new long[2];
+            this.scratchInRangeBits = new long[2];
         } else {
             Arrays.fill(this.playerSlotStamp, 0);
+        }
+        if (this.gridSlots.length > INITIAL_PLAYER_TABLE_CAP) {
+            this.tempEligibleSlots = new int[INITIAL_PLAYER_TABLE_CAP];
+            this.tempEligibleCellIdx = new int[INITIAL_PLAYER_TABLE_CAP];
+            this.gridSlots = new int[INITIAL_PLAYER_TABLE_CAP];
+            this.gridX = new double[INITIAL_PLAYER_TABLE_CAP];
+            this.gridY = new double[INITIAL_PLAYER_TABLE_CAP];
+            this.gridZ = new double[INITIAL_PLAYER_TABLE_CAP];
+            this.gridVdBlocks = new int[INITIAL_PLAYER_TABLE_CAP];
+            this.gridPlayers = new ServerPlayer[INITIAL_PLAYER_TABLE_CAP];
+            this.gridConns = new ServerPlayerConnection[INITIAL_PLAYER_TABLE_CAP];
         }
     }
 

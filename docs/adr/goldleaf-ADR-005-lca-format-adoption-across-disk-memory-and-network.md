@@ -1,4 +1,4 @@
-# goldleaf-ADR-005 — Native `.lca` Format (`LCA-ICD-3.0`) Adoption Across Disk, Memory, and Network
+# goldleaf-ADR-005: Native `.lca` Format (`LCA-ICD-3.0`) Adoption Across Disk, Memory, and Network
 
 **Status:** Accepted (Implemented)
 **Date:** 2026-12-13
@@ -7,22 +7,22 @@
 
 ### 1. `.lca` (`LCA-ICD-3.0`, `formatVersion = 0x0003`) Fit for GoldLeaf
 
-`goldleaf-ADR-001` established that both ends of GoldLeaf's hardware barbell—4–8 core surplus workstations on the floor and 500–2,000+ player `LeafShard` clusters on the ceiling—hit the same four structural bottlenecks: region storage I/O and save stalls, chunk-serialization and heap pressure, multi-node state replication, and client chunk-streaming bandwidth.
+`goldleaf-ADR-001` established that both ends of GoldLeaf's hardware barbell (4–8 core surplus workstations on the floor and 500–2,000+ player `LeafShard` clusters on the ceiling) hit the same four structural bottlenecks: region storage I/O and save stalls, chunk-serialization and heap pressure, multi-node state replication, and client chunk-streaming bandwidth.
 
-The **`.lca` (LeafCraft Anvil)** binary format (`LCA-ICD-3.0`, `formatVersion = 0x0003`, MIT-licensed specification and codec in `api/anvil-api`) was engineered specifically to address all three layers—**disk**, **memory**, and **network**—with a single self-describing, `Zero Zstd`, lossless (`L_inf = 0`) chunk representation:
+The **`.lca` (LeafCraft Anvil)** binary format (`LCA-ICD-3.0`, `formatVersion = 0x0003`, MIT-licensed specification and codec in `api/anvil-api`) was engineered specifically to address all three layers (**disk**, **memory**, and **network**) with a single self-describing, `Zero Zstd`, lossless (`L_inf = 0`) chunk representation:
 
-1. **Layer 1 — Fixed Header, Lock-Free Pointer Directory & `SEC-DED` Parity (`0x0000..0x283F`, `~10.1 KiB` raw / `~25.6 KiB` total per open region):**
+1. **Layer 1: Fixed Header, Lock-Free Pointer Directory & `SEC-DED` Parity (`0x0000..0x283F`, `~10.1 KiB` raw / `~25.6 KiB` total per open region):**
    - `64 B` Superblock (`"LCA_V001"`, `formatVersion = 0x0003`, `storageKind` $\in \{0\text{ REGION\_VOXEL}, 1\text{ ENTITIES}, 2\text{ POI}, 3\text{ MAP\_TILE}\}$, `XXH64`/`CRC64` checksum `CBIT T2`, flags bit `3` reserved `0`), `8,192 B` Atomic Chunk Pointer Directory (`uint64[1024]`: `slabOffset35 | reserved1(0) | exactByteLen20 | generation8`), and `1,024 B` Extended Hamming `(72, 64)` `SEC-DED` pointer syndrome table, closed by an `8 B` `"LCA1_END"` footer canary.
    - Open live archives (`LcaLiveArchive`) retain only the header prefix in heap (`~12.8 MiB` across `512` open regions) and serve positional `FileChannel` reads/writes without `.linear`'s whole-region RAM retention or Windows `FileChannel#map` handle-lock leaks.
-2. **Layer 2 — Chained, Content-Agnostic Factored Region Shared Dictionary (`0x2040`, `anvil-api-ADR-006`):**
+2. **Layer 2: Chained, Content-Agnostic Factored Region Shared Dictionary (`0x2040`, `anvil-api-ADR-006`):**
    - Append-only `256 B`-aligned segments with pre-allocated slack, relative continuation trailers, and downward-growing `SEC-DED` syndromes (zero cross-chunk mutable LZ pattern arena).
    - `0x0003` factors states into four tables (`BaseBlock`, `PropTuple`, `BlockState`, `Biome`) and removes all hardcoded `STATIC_CORE_*` vanilla tables (quarantined in `LcaV2LegacyCodec` for non-mutating `0x0002` reads and atomic `.v3upgrade.tmp` upgrades), giving vanilla, future `26.x+`, and datapack/modded blocks identical `1-byte` `VarInt` local IDs and $O(1)$ pre-baked NBT caches.
-3. **Layer 3 — `256 B` CoW `ChunkFrame` Slabs & Columnar Residuals (`anvil-api-ADR-004`, `005`, `006`, `007`):**
-   - Live saves write to best-fit unpinned `256 B` sub-slabs via Copy-on-Write (`CoW`) guarded by a 4-epoch grace ring and 64-slot lock-free per-thread hazard pointers (`95.0%–100.0%` slot reuse across `10,000` saves, eliminating `.mca`'s `4 KiB` sector padding and `4.20 MB -> 18.69 MB` EOF spill growth).
+3. **Layer 3: `256 B` CoW `ChunkFrame` Slabs & Columnar Residuals (`anvil-api-ADR-004`, `005`, `006`, `007`):**
+   - Live saves write to best-fit unpinned `256 B` sub-slabs via Copy-on-Write (`CoW`) guarded by a 4-epoch grace ring and 64-slot lock-free per-thread hazard pointers (`95.0%–100.0%` slot reuse across `10,000` saves), which avoids `.mca`'s `4 KiB` sector padding and `4.20 MB -> 18.69 MB` EOF spill growth.
    - **Single Authoritative Disk Format (`0-LZ`, reserved pointer bit `28 = 0`, superblock flag bit `3 = 0`):** Zero outer LZ/Huffman decompression, zero cross-chunk mutable dictionary dependencies, direct Disk $\leftrightarrow$ Off-Heap RAM zero-copy binding (`DirectOffHeapChunkView`), $O(1)$ random block reads without whole-chunk decode, and clean-section `writev` gather writes (`377.26 µs` save / `43.06 µs` View Rd = `2.84×` faster than `.mca` at `58.68%` of `.mca` size; `6.48 MiB` / `-60.9%` on live MC `26.3` Overworld).
-   - **Wire-Only `LCD2` (`0x4C44`) Subset (`LcaRemoteStreamCodec`):** Stateless intra-batch / passthrough `LCD2` framing exists strictly in the network stream layer (`io.github.dailystruggle.anvil.stream`) for client-mod chunk (`LCA_NET_V1`, `LCAB`, `LCAS`, `ODCT`) and progressive LOD streaming—never on disk.
+   - **Wire-Only `LCD2` (`0x4C44`) Subset (`LcaRemoteStreamCodec`):** Stateless intra-batch / passthrough `LCD2` framing exists only in the network stream layer (`io.github.dailystruggle.anvil.stream`) for client-mod chunk (`LCA_NET_V1`, `LCAB`, `LCAS`, `ODCT`) and progressive LOD streaming, never on disk.
    - Pure-ID Slab-Local Micro-Palettes work past `8,192` states; `boilerplateFlags16` bit `14` (`0x4000`) carries `ChunkPatchTail` for $O(1)$ delta patching; bit `15` (`0x8000`) carries `v3` length-prefixed O(1) residual sub-streams: columnar `block_ticks` (`0x01`), `fluid_ticks` (`0x02`), template-deduplicated `block_entities` (`0x04`), sparse `PostProcessing` (`0x08`), and dictionary-encoded `structures` (`0x10`) with strict vanilla-schema / lossless fallback to `residualNbtSlice`.
-4. **Layer 4 — Self-Describing $16 \times 16 \times 16$ `SectionFrame`s & 4-Tier Bit-Rot Recovery:**
+4. **Layer 4: Self-Describing $16 \times 16 \times 16$ `SectionFrame`s & 4-Tier Bit-Rot Recovery:**
    - Uniform sections (`66.4%` of natural sections) fold into **`2 B`** inside `sectionOffsets[i]` (`0` body bytes).
    - Non-uniform sections omit dominant `palette[0]` (`~90.8%` of voxels), track active $4 \times 4 \times 4$ octants in `octreeOccupancyMask64`, pick the best of four 3D space-filling curves (`XZY`, `H_3`, `Y+H_2`, `YZX`), and encode minority states via adaptive Delta-Roaring containers bounded by a flat bit-packed ceiling (`leafrtp-ADR-072`), with opt-in `SEC_EXT_GRAY_BITPLANES = 0x02` (`-40.71%` Mode A on stratified structures).
    - Lighting folds uniform sections to **`1 B`** (`LIGHT_MODE_CONST`) and encodes gradients via 4-bitplane Reflected Gray code (`~89–210 B`), with optional `v3` Eikonal + `B1` (`64-bit` octant-bitmask + packed 4-bit residuals, `13.9×` faster decode than Gray residuals).
@@ -32,23 +32,23 @@ The **`.lca` (LeafCraft Anvil)** binary format (`LCA-ICD-3.0`, `formatVersion = 
 
 Inspecting `/home/leaf26/GoldLeaf` (`ver/26.3.x` materialized `folia-server`) confirms why native fork SPIs strictly outclass external plugin/bytecode interception (`LeafAnvil` `-javaagent` / `Unsafe.allocateInstance`):
 
-1. **Disk Seam (`ChunkSystemRegionFileStorage` — 7 methods):**
+1. **Disk Seam (`ChunkSystemRegionFileStorage`, 7 methods):**
    - `ChunkDataController`, `EntityDataController`, and `PoiDataController` (`ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.*`) all delegate cleanly to `ChunkSystemRegionFileStorage` (`moonrise$doesRegionFileNotExistNoIO`, `moonrise$getRegionFileIfLoaded`, `moonrise$getRegionFileIfExists`, `moonrise$startWrite`, `moonrise$finishWrite`, `moonrise$readData`, `moonrise$finishRead`), implemented by `RegionFileStorage.java`.
    - `RegionFileStorage#moonrise$startWrite` (`RegionFileStorage.java:81-103`) currently serializes a full `CompoundTag` via `NbtIo.write` into 4 KiB-sectored `.mca` files with per-chunk `Zlib`.
 2. **Memory & Serialization Seam (`SerializableChunkData`, `LevelChunkSection`, `PalettedContainer`):**
    - `SerializableChunkData#fromChunk` (`SerializableChunkData.java:471-524`) captures `chunk.getTicksForSerialization(level.getRedstoneGameTime())` (Folia's sole edit in this file), `blockEntities`, `heightmaps`, `structureData`, and `persistentDataContainer`.
    - `SerializableChunkData#write()` (`SerializableChunkData.java:526-590`) converts every `LevelChunkSection`'s `PalettedContainer<BlockState>` and `PalettedContainerRO<Holder<Biome>>` into boxed `CompoundTag`/`ListTag` trees and writes Starlight's `BLOCKLIGHT_STATE_TAG` / `SKYLIGHT_STATE_TAG` (`StarlightSectionData`).
    - `LevelChunkSection` (`LevelChunkSection.java:11-42`) implements Moonrise's `BlockCountingChunkSection` (`specialCollidingBlocks`, `ShortList tickingBlocks`), and `PalettedContainer` (`PalettedContainer.java:25-92`) exposes `public volatile Data<T> data`, `FastHashMapPalette`, `SimpleBitStorage` (`>= 4` bits/voxel = `2,048 B` minimum floor), and Paper's `presetValues` for anti-xray.
-   - **Critical Empirical Lesson (`leafanvil-ADR-003` §6, `leafanvil-ADR-006`):** Maintaining a *shadow* `.lca` `LcaSectionBacking` cache alongside already-hydrated NMS `PalettedContainer` objects does **not** reduce JVM heap—it trades a small cold-frame footprint (`~2–4 KiB`/chunk) for zero-NBT saves, zero-copy wire slicing, and `~10–500 ns` lock-free async reads (`goldleaf-ADR-002`). True heap reduction requires either avoiding `CompoundTag` churn or natively backing cold `PalettedContainer`s without breaking `BlockCountingChunkSection`.
+   - **Critical Empirical Lesson (`leafanvil-ADR-003` §6, `leafanvil-ADR-006`):** Maintaining a *shadow* `.lca` `LcaSectionBacking` cache alongside already-hydrated NMS `PalettedContainer` objects does **not** reduce JVM heap; it trades a small cold-frame footprint (`~2–4 KiB`/chunk) for zero-NBT saves, zero-copy wire slicing, and `~10–500 ns` lock-free async reads (`goldleaf-ADR-002`). True heap reduction requires either avoiding `CompoundTag` churn or natively backing cold `PalettedContainer`s without breaking `BlockCountingChunkSection`.
 3. **Network Seam (`PlayerChunkSender` & Netty):**
    - `PlayerChunkSender#sendNextChunks` / `sendChunk` (`PlayerChunkSender.java:55-97`) paces batches with `ClientboundChunkBatchStartPacket` / `ClientboundChunkBatchFinishedPacket`, invokes `level.chunkPacketBlockController.shouldModify(connection.player, chunk)` (Paper's region-thread anti-xray tax), and sends `ClientboundLevelChunkWithLightPacket` (`~45–85 KiB` raw / `~6–14 KiB` stateless per-packet `Zlib`, resent in full on every revisit).
    - Multi-node `LeafShard` clusters also require live `10-chunk` cross-border Halo synchronization; NBT-based replication saturates links and tick threads, whereas `.lca`'s `LCAS` (`0x4C434153`) frames reuse the exact `4-byte` `EntryPatchDelta` and `SectionWireSlice` primitives.
 
 ## Decision
 
-GoldLeaf adopts **`.lca` (`LCA-ICD-3.0`, `formatVersion = 0x0003`)** as its native world storage, zero-copy cold-chunk interchange, and negotiated/inter-shard wire format—scoped strictly to the **empirically proven best use cases** in each domain (disk, memory, and network) and partitioned into **Layer 1 (upstream-candidate Folia/Paper SPIs)** and **Layer 2 (GoldLeaf + MIT `api/anvil-api` / `LeafAnvil` / `LeafShard` wiring)** per `goldleaf-ADR-001`.
+GoldLeaf adopts **`.lca` (`LCA-ICD-3.0`, `formatVersion = 0x0003`)** as its native world storage, zero-copy cold-chunk interchange, and negotiated/inter-shard wire format, scoped to the **empirically proven best use cases** in each domain (disk, memory, and network) and partitioned into **Layer 1 (upstream-candidate Folia/Paper SPIs)** and **Layer 2 (GoldLeaf + MIT `api/anvil-api` / `LeafAnvil` / `LeafShard` wiring)** per `goldleaf-ADR-001`.
 
-### 1. Domain-by-Domain Adoption Matrix (Best Use Cases vs. Non-Goals)
+### 1. Domain-by-Domain Adoption Matrix (Scope & Guardrails)
 
 | Domain | Best Use Cases (Adopt in GoldLeaf) | Explicit Non-Goals / Guardrails |
 |---|---|---|
@@ -58,7 +58,7 @@ GoldLeaf adopts **`.lca` (`LCA-ICD-3.0`, `formatVersion = 0x0003`)** as its nati
 
 ### 2. Thin-SPI Patch Layering (`Layer 1` Upstream-Candidate vs. `Layer 2` GoldLeaf)
 
-#### Layer 1 — Upstream-Candidate Patches (`folia-server`, zero `.lca` / `goldleaf.yml` imports)
+#### Layer 1: Upstream-Candidate Patches (`folia-server`, zero `.lca` / `goldleaf.yml` imports)
 
 1. **`RegionStorageProvider` SPI (`ChunkSystemRegionFileStorage` / `RegionFileStorage`):**
    - Introduce a small provider factory SPI in `ca.spottedleaf.moonrise.patches.chunk_system.io` so `ChunkDataController`, `EntityDataController`, and `PoiDataController` can instantiate a pluggable `ChunkSystemRegionFileStorage` implementation (stock `.mca` `RegionFileStorage` by default).
@@ -71,15 +71,15 @@ GoldLeaf adopts **`.lca` (`LCA-ICD-3.0`, `formatVersion = 0x0003`)** as its nati
 4. **Async Read-Only Chunk Probe SPI (`goldleaf-ADR-002`):**
    - Wire into `goldleaf-ADR-002`'s async-first read router so `LeafAnvil` supplies Tier 0/1 (`baseFrame` / `frozenOverlay`) and Tier 3 (off-thread `AnvilChunkView`) reads with stock Paper/Folia fallback.
 
-#### Layer 2 — GoldLeaf Engine Wiring (`goldleaf.yml` + MIT `api/anvil-api` + `LeafAnvil` / `LeafShard`)
+#### Layer 2: GoldLeaf Engine Wiring (`goldleaf.yml` + MIT `api/anvil-api` + `LeafAnvil` / `LeafShard`)
 
 1. **Default `.lca` v3 Profile (`goldleaf.yml`):**
    - `storage.format: lca` (with `mca` opt-in fallback and automatic non-destructive detection of existing `.mca` / `0x0002` `.lca` worlds). Legacy `storage.lca-mode` and `storage.lca-mode-b-lcd2` keys are retired because `.lca` v3 has a single authoritative `0-LZ` disk profile (`anvil-api-ADR-008`).
    - Single authoritative live write profile: `formatVersion = 0x0003` (`LCA-ICD-3.0`), **unified `Disk = Memory = GPU DMA` format (`BLOCK_MODE_DELTA_ROARING` + `LIGHT_MODE_GRAY_PLANES`, cached Layer 2 region dictionaries, reserved pointer bit `28 = 0`, superblock bit `3 = 0`, and zero outer LZ/Huffman/Zstd decompression)**, **O(1) extended residual sub-streams (`block_ticks`, `fluid_ticks`, `block_entities`, sparse `PostProcessing`, dictionary-encoded `structures`)**, `SEC-DED` enabled, Eikonal light + `SEC_EXT_GRAY_BITPLANES` + `FEATURE_RANK_EXCL` disabled on live writes.
-   - **Verified MC `26.3` Overworld Disk Footprint (`1,089` FULL + `1,936` border proto-chunks, seed `42424242`, vs `16.57 MiB` vanilla `.mca`):** `goldleaf-cpu` **`6.48 MiB` (`-60.9%`)**, `goldleaf-gpu` **`6.48 MiB` (`-60.9%`)**, `goldleaf-optin` **`5.69 MiB` (`-65.7%`)** — all in pure O(1) `.lca` with zero Zstd/Zlib on terrain and zero inter-chunk dependence.
+   - **Verified MC `26.3` Overworld Disk Footprint (`1,089` FULL + `1,936` border proto-chunks, seed `42424242`, vs `16.57 MiB` vanilla `.mca`):** `goldleaf-cpu` **`6.48 MiB` (`-60.9%`)**, `goldleaf-gpu` **`6.48 MiB` (`-60.9%`)**, `goldleaf-optin` **`5.69 MiB` (`-65.7%`)**, all in pure O(1) `.lca` with zero Zstd/Zlib on terrain and zero inter-chunk dependence.
    - Atomic `0x0002 -> 0x0003` upgrade on writable open via `LcaRegionWriter.upgradeLegacyArchiveAtomically` (`.v3upgrade.tmp` + `force(true)` + `ATOMIC_MOVE`).
 2. **Open Interoperability & Tooling:**
-   - Expose MIT `api/anvil-api` conversion and self-healing utilities (`transcodeFromMca`, `transcodeToMca`, `healRegionBitRot`, `AnvilRegionInspectorCli`) directly via GoldLeaf CLI/admin commands so operators can convert worlds in either direction at any time.
+   - Expose MIT `api/anvil-api` conversion and SEC-DED recovery utilities (`transcodeFromMca`, `transcodeToMca`, `healRegionBitRot`, `AnvilRegionInspectorCli`) directly via GoldLeaf CLI/admin commands so operators can convert worlds in either direction offline.
 3. **Network & Sharding Wiring:**
    - Register `LCA_NET_V1` (`LeafAnvil-Net`, MIT) on the Layer 1 `PlayerChunkSender` SPI with `CAP_LCA_V3_SECTIONS`, `CAP_PROXY_SAFE_STORED_ZLIB`, optional `CAP_ORDERLESS_DICT_AND_MULTICAST` (`ODCT`/`MTCF`), and optional `leafanvil-ADR-007` progressive 3D occlusion streaming.
    - Expose `LcaInMemoryChunkCoordinator`'s `LCAS` (`0x4C434153`) delta/full-chunk export to `LeafShard` (`goldleaf-ADR-001` Stage 4).
@@ -94,7 +94,7 @@ GoldLeaf adopts **`.lca` (`LCA-ICD-3.0`, `formatVersion = 0x0003`)** as its nati
 **Phased Rollout:**
 1. **Stage 1 (Disk Storage SPI + `.lca` v3):** Ship Layer 1 `RegionStorageProvider` SPI covering `region/`, `entities/`, and `poi/` with single-format `v3-Columnar` `.lca`, `SEC-DED`, and MIT `.lca <-> .mca` converter.
 2. **Stage 2 (Zero-NBT Serialization + Cold `ChunkFrame` Residency + `goldleaf-ADR-002` Tiers 0/1/3):** Ship Layer 1 `SerializableChunkData` direct-section SPI, unified cold `ChunkFrame` + bounded AIMD `SparseDirtyCellMap` CoW splicing (`leafanvil-ADR-006`), and cache-line-isolated async read routing.
-3. **Stage 3 (Network SPI — `LCAS` Halo, `LCA_NET_V1`, `ODCT`/`MTCF` & 3D Occlusion):** Ship Layer 1 `PlayerChunkSender` SPI, wire `LeafShard` `LCAS` halo deltas and MIT `LeafAnvil-Net` negotiated client streaming (with proxy-safe stored-Zlib and optional `leafanvil-ADR-007` occlusion/culling).
+3. **Stage 3 (Network SPI: `LCAS` Halo, `LCA_NET_V1`, `ODCT`/`MTCF` & 3D Occlusion):** Ship Layer 1 `PlayerChunkSender` SPI, wire `LeafShard` `LCAS` halo deltas and MIT `LeafAnvil-Net` negotiated client streaming (with proxy-safe stored-Zlib and optional `leafanvil-ADR-007` occlusion/culling).
 4. **Stage 4 (Profile-Gated Native Cold `PalettedContainer` Backing):** Evaluate steady-state old-gen heap on 2–8 GB floor machines after Stages 1–3; if `PalettedContainer` heap remains a top bottleneck, back unmodified non-uniform sections natively with `.lca` slices while proving zero regression on `BlockCountingChunkSection` and redstone/mob tick MSPT.
 
 ### 4. Mandatory Verification & Non-Regression Gates
@@ -105,7 +105,7 @@ GoldLeaf adopts **`.lca` (`LCA-ICD-3.0`, `formatVersion = 0x0003`)** as its nati
 
 ### 5. Future Improvements (All Disk Additions Require Empirical Proof)
 
-1. **Zero-Decode GPU DMA → Unified `.lca` Format (`goldleaf-ADR-017` Phase D — Implemented):** GPU VRAM Stage 8 (`GpuVanillaSurfaceCompiler` `pack_sections_u8`) emits full `CURVE_H3` / `CURVE_YZX` `BLOCK_MODE_DELTA_ROARING` payloads (`TAG_SINGLETON` 1/2-run, `TAG_DELTA_ARRAY`, adaptive `TAG_DELTA_RUN`, `TAG_BITMAP`) directly in VRAM, which `CompactVanillaSurfaceWritebackApplier` activates straight into `GoldLeafOffHeapBlockSectionBacking` over pinned `ActiveSlab` slices (`goldleaf-ADR-030`, `goldleaf-ADR-045`) and `LcaDirectSectionSerializer` splices directly to disk with zero CPU re-encoding.
+1. **Zero-Decode GPU DMA → Unified `.lca` Format (`goldleaf-ADR-017` Phase D, Implemented):** GPU VRAM Stage 8 (`GpuVanillaSurfaceCompiler` `pack_sections_u8`) emits full `CURVE_H3` / `CURVE_YZX` `BLOCK_MODE_DELTA_ROARING` payloads (`TAG_SINGLETON` 1/2-run, `TAG_DELTA_ARRAY`, adaptive `TAG_DELTA_RUN`, `TAG_BITMAP`) directly in VRAM, which `CompactVanillaSurfaceWritebackApplier` activates straight into `GoldLeafOffHeapBlockSectionBacking` over pinned `ActiveSlab` slices (`goldleaf-ADR-030`, `goldleaf-ADR-045`) and `LcaDirectSectionSerializer` splices directly to disk with zero CPU re-encoding.
 2. **`8 B`-Aligned `SectionFrame`s + `4 KiB`-Aligned Spatial Chunk Clustering (`2×2` / `4×4`):** Word-aligning `SectionFrame`s inside `ChunkFrame` enables zero-copy `VarHandle`/`MemorySegment` slicing, while clustering adjacent chunks into `4 KiB`-aligned extents aligns NVMe/OS page-cache reads without paying `.mca`'s `4 KiB` per-chunk internal padding waste (requires empirical proof before adoption).
 3. **Precomputed `16 B` Per-Section Summary Counts (`nonEmpty`, `fluid`, `tickingCount`, `specialColliding`):** Storing precomputed `LevelChunkSection` counts in `.lca` eliminates the remaining inner 4,096-voxel decode pass on warm reload so outer-ring `FULL` chunks stay pure `COLD_LCA` (`0` voxel decode on load) until promoted to `ENTITY_TICKING` (requires empirical proof before adoption).
 
@@ -137,10 +137,10 @@ forbid:
 | Alternative | Why Rejected |
 |---|---|
 | **Stay on Vanilla `.mca` (`Zlib` + `4 KiB` sectors)** | Retains `~31%` sector padding, `4.20 MB -> 18.69 MB` EOF spill bloat, `CompoundTag`/`NbtIo` GC churn during pre-gen, zero bit-rot recovery, and no unified disk-memory-wire representation for `LeafShard`. |
-| **Adopt `.linear` (Kaiiju / Luminol)** | Whole-region `Zstd` streams impose `26.4 ms` cold single-chunk read amplification, `49–206 ms` (`405×`) single-chunk write amplification, and high per-region RAM residency—directly hurting 4–8 core / 8 GB floor hosts and region-threaded saves. |
+| **Adopt `.linear` (Kaiiju / Luminol)** | Whole-region `Zstd` streams impose `26.4 ms` cold single-chunk read amplification, `49–206 ms` (`405×`) single-chunk write amplification, and high per-region RAM residency, directly hurting 4–8 core / 8 GB floor hosts and region-threaded saves. |
 | **Keep `LeafAnvil` as an external `-javaagent` / `Unsafe` bytecode-interceptor plugin on GoldLeaf** | Unnecessary fragility when GoldLeaf owns the `26.3.x` fork; thin Layer 1 SPIs in `ChunkSystemRegionFileStorage`, `SerializableChunkData`, and `PlayerChunkSender` are cleaner, faster, and upstream-mergeable. |
 | **Enable Eikonal light residuals, `SEC_EXT_GRAY_BITPLANES`, or range coding by default on live saves** | Empirically refuted by `anvil-api-ADR-005` and `anvil-api-ADR-006`: range coding causes `1.7×–13.9×` decode regressions, Eikonal BFS adds `65.76 µs/chunk` on decode, and Gray bitplanes add `+48.9%` trial-encode overhead on natural terrain. Keep them opt-in for archival/schematic compaction. |
-| **Require `LeafAnvil-Net` on all connecting clients (`require-lca-client: true` default)** | Creates an adoption barrier for public servers; keeping `LCA_NET_V1` strictly negotiated with seamless vanilla fallback maximizes server adoption while still delivering immediate disk, memory, and `LeafShard` wins with zero client mod. |
+| **Require `LeafAnvil-Net` on all connecting clients (`require-lca-client: true` default)** | Creates an adoption barrier for public servers; keeping `LCA_NET_V1` negotiated with automatic vanilla fallback allows servers to adopt `.lca` for disk, memory, and `LeafShard` halos without requiring a client mod. |
 
 ## Consequences
 

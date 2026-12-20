@@ -111,12 +111,13 @@ public final class PaperCompatIntakeSpi {
         if (PaperCompatLocalitySpi.isStrictLocalityMode()) {
             return originalClassBytes;
         }
+        final Provider p = provider;
+        if (p == null) {
+            return originalClassBytes;
+        }
         if (foliaSupported && !isPaperLibEnvironmentClassName(internalClassName)) {
             return originalClassBytes;
         }
-        final Provider p = provider;
-        return p != null
-            ? p.transformClassIfNeeded(jarPath, internalClassName, originalClassBytes, foliaSupported)
-            : originalClassBytes;
+        return p.transformClassIfNeeded(jarPath, internalClassName, originalClassBytes, foliaSupported);
     }
 }

@@ -57,25 +57,32 @@ public final class GoldLeafCommands {
     private static final class GoldLeafAdminCommand extends Command {
 
         private static final String USAGE_GOLDLEAF =
-            "Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>|hibernate <prepare|resume|status>>";
+            "Usage: /goldleaf <hud|status|tp <x> <y> <z> [world]|shard <drain [target]|status>|hibernate <prepare|resume|status>|history <verb> [...]>";
         private static final String USAGE_HIBERNATE =
             "Usage: /goldleaf hibernate <prepare [--force] [--no-gc]|resume|status>";
 
         GoldLeafAdminCommand() {
             super(
                 "goldleaf",
-                "GoldLeaf diagnostics, live region HUD, and region-safe async teleport",
+                "GoldLeaf diagnostics, live region HUD, region-safe async teleport, and history",
                 USAGE_GOLDLEAF,
                 List.of()
             );
-            setPermission(PERM_HUD);
+        }
+
+        private static boolean hasAnyGoldLeafPermission(final CommandSender sender) {
+            return sender.isOp()
+                || sender.hasPermission(PERM_HUD)
+                || sender.hasPermission(PERM_HIBERNATE)
+                || GoldLeafHistoryCommand.hasAnyHistoryPermission(sender);
         }
 
         // Bukkit Command#execute returns true when the command handles its own usage messaging.
         @SuppressWarnings("java:S3516")
         @Override
         public boolean execute(final CommandSender sender, final String commandLabel, final String[] args) {
-            if (!testPermission(sender)) {
+            if (!hasAnyGoldLeafPermission(sender)) {
+                sender.sendMessage("You lack permission to run /goldleaf.");
                 return true;
             }
             if (args.length == 0) {
@@ -84,23 +91,61 @@ public final class GoldLeafCommands {
             }
             final String sub = args[0].toLowerCase(Locale.ROOT);
             switch (sub) {
-                case "hud" -> handleHud(sender);
-                case "status" -> handleStatus(sender);
-                case "tp" -> handleAsyncTeleport(sender, args);
-                case "shard" -> handleShard(sender, args);
+                case "hud" -> {
+                    if (!requireHudPerm(sender)) {
+                        return true;
+                    }
+                    handleHud(sender);
+                }
+                case "status" -> {
+                    if (!requireHudPerm(sender)) {
+                        return true;
+                    }
+                    handleStatus(sender);
+                }
+                case "tp" -> {
+                    if (!requireHudPerm(sender)) {
+                        return true;
+                    }
+                    handleAsyncTeleport(sender, args);
+                }
+                case "shard" -> {
+                    if (!requireHudPerm(sender)) {
+                        return true;
+                    }
+                    handleShard(sender, args);
+                }
                 case "hibernate" -> handleHibernate(sender, args);
+                case "history", "h" -> {
+                    final String[] subArgs = new String[args.length - 1];
+                    System.arraycopy(args, 1, subArgs, 0, subArgs.length);
+                    GoldLeafHistoryCommand.global().execute(sender, subArgs);
+                }
                 default -> sender.sendMessage(USAGE_GOLDLEAF);
             }
             return true;
         }
 
+        private static boolean requireHudPerm(final CommandSender sender) {
+            if (sender.isOp() || sender.hasPermission(PERM_HUD)) {
+                return true;
+            }
+            sender.sendMessage("You lack permission '" + PERM_HUD + "' to run this /goldleaf subcommand.");
+            return false;
+        }
+
         @Override
         public List<String> tabComplete(final CommandSender sender, final String alias, final String[] args) {
-            if (!testPermissionSilent(sender)) {
+            if (!hasAnyGoldLeafPermission(sender)) {
                 return List.of();
             }
             if (args.length == 1) {
-                return filterPrefix(List.of("hud", "status", "tp", "shard", "hibernate"), args[0]);
+                return filterPrefix(List.of("hud", "status", "tp", "shard", "hibernate", "history", "h"), args[0]);
+            }
+            if (args.length >= 2 && ("history".equalsIgnoreCase(args[0]) || "h".equalsIgnoreCase(args[0]))) {
+                final String[] subArgs = new String[args.length - 1];
+                System.arraycopy(args, 1, subArgs, 0, subArgs.length);
+                return GoldLeafHistoryCommand.global().tabComplete(sender, subArgs);
             }
             if (args.length == 2 && "shard".equalsIgnoreCase(args[0])) {
                 return filterPrefix(List.of("drain", "status"), args[1]);

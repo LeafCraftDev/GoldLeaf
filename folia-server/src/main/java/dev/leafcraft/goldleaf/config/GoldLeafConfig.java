@@ -23,6 +23,7 @@ public final class GoldLeafConfig {
 
     public static final String FILE_NAME = "goldleaf.yml";
     public static final String SHARDING_FILE_NAME = "goldleaf-sharding.yml";
+    public static final String HISTORY_FILE_NAME = "goldleaf-history.yml";
     public static final int CURRENT_VERSION = 1;
 
     private static final Logger LOGGER = LogUtils.getClassLogger();
@@ -30,10 +31,14 @@ public final class GoldLeafConfig {
         GoldLeaf global configuration.
         GoldLeaf preserves vanilla redstone and technical farm mechanics by default.
         Only core operator settings are written here; internal engine defaults remain automatic
-        unless explicitly overridden. Cluster settings live in goldleaf-sharding.yml when sharding.enabled is true.""";
+        unless explicitly overridden. Cluster settings live in goldleaf-sharding.yml when sharding.enabled is true,
+        and history retention/policy settings live in goldleaf-history.yml when history.snapshots.enabled or history.actions.enabled is true.""";
     private static final String SHARDING_HEADER = """
         GoldLeaf multi-node sharding configuration (goldleaf-ADR-001 Stage 4, ADR-034, ADR-036).
         Enable or disable sharding via sharding.enabled in goldleaf.yml.""";
+    private static final String HISTORY_HEADER = """
+        GoldLeaf 4D snapshot (goldleaf-ADR-054) and causal action audit (goldleaf-ADR-055) configuration.
+        Enable or disable via history.snapshots.enabled and history.actions.enabled in goldleaf.yml.""";
     private static final java.util.Set<java.util.List<String>> CURATED_YAML_PATHS = java.util.Set.of(
         java.util.List.of("config-version"),
         java.util.List.of("storage", "format"),
@@ -59,7 +64,9 @@ public final class GoldLeafConfig {
         java.util.List.of("lod", "enabled"),
         java.util.List.of("bots", "enabled"),
         java.util.List.of("security", "disable-chat-signing"),
-        java.util.List.of("sharding", "enabled")
+        java.util.List.of("sharding", "enabled"),
+        java.util.List.of("history", "snapshots", "enabled"),
+        java.util.List.of("history", "actions", "enabled")
     );
 
     private static volatile GoldLeafConfig instance = defaults();
@@ -77,15 +84,15 @@ public final class GoldLeafConfig {
     public Diagnostics diagnostics = new Diagnostics();
 
     @Setting("storage")
-    @Comment("Region disk storage format selection and LCA-ICD-3.0 codec settings (ADR-005).")
+    @Comment("Region disk storage format selection and codec settings.")
     public Storage storage = new Storage();
 
     @Setting("network")
-    @Comment("Layer 2 LCA_NET_V1 negotiated chunk streaming and LeafShard Tier 4 RPC settings (ADR-002, ADR-005).")
+    @Comment("LCA_NET_V1 negotiated chunk streaming and LeafShard RPC settings.")
     public Network network = new Network();
 
     @Setting("worldgen")
-    @Comment("Layer 1 worldgen acceleration SPI, section-batched doFill, wave coalescer, and worker pacing (ADR-004).")
+    @Comment("Worldgen acceleration SPI, section-batched doFill, wave coalescer, and worker pacing.")
     public Worldgen worldgen = new Worldgen();
 
     @Setting("entities")
@@ -93,42 +100,539 @@ public final class GoldLeafConfig {
     public Entities entities = new Entities();
 
     @Setting("protocols")
-    @Comment("Opt-in region-safe technical client protocol SPI settings (all protocols default false; ADR-010).")
+    @Comment("Opt-in region-safe technical client protocol SPI settings (all protocols default false).")
     public Protocols protocols = new Protocols();
 
     @Setting("lod")
-    @Comment("Opt-in zero-copy .lca LOD supply pipeline (goldleaf:lod_v1) for Voxy and Distant Horizons companion clients (default false; goldleaf-ADR-052).")
+    @Comment("Opt-in direct .lca LOD supply pipeline (goldleaf:lod_v1) for Voxy and Distant Horizons\n"
+        + "companion clients (default false).")
     public Lod lod = new Lod();
 
     @Setting("anti-exploit")
-    @Comment("Adaptive per-player chunk-gen backpressure and decode-time packet/NBT hardening (ADR-012).")
+    @Comment("Adaptive per-player chunk-gen backpressure and decode-time packet/NBT hardening.")
     public AntiExploit antiExploit = new AntiExploit();
 
     @Setting("bots")
-    @Comment("Opt-in region-safe fake player / bot SPI guardrails (default false; ADR-015).")
+    @Comment("Opt-in region-safe fake player / bot SPI guardrails (default false).")
     public Bots bots = new Bots();
 
     @Setting("security")
-    @Comment("Opt-in chat-signing disable and security settings (default false; ADR-018).")
+    @Comment("Opt-in chat-signing disable and security settings (default false).")
     public Security security = new Security();
 
     @Setting("compute")
-    @Comment("Public ComputeService off-tick GPU/CPU compute SPI settings (ADR-004, ADR-017).")
+    @Comment("Public ComputeService off-tick GPU/CPU compute SPI settings.")
     public Compute compute = new Compute();
 
     @Setting("native-accel")
-    @Comment("Tier 1 native C11/SIMD accelerator settings via JDK 25 FFM (goldleaf-ADR-028).")
+    @Comment("Native C11/SIMD accelerator settings via JDK 25 FFM.")
     public NativeAccel nativeAccel = new NativeAccel();
 
     @Setting("sharding")
-    @Comment("Native Layer 2 multi-node Folia region sharding engine settings (opt-in, default false; goldleaf-ADR-001 Stage 4).")
+    @Comment("Native multi-node Folia region sharding engine settings (opt-in, default false).")
     public Sharding sharding = new Sharding();
+
+    @Setting("history")
+    @Comment("Opt-in native structured 4D spatiotemporal snapshots and Causal Action DAG action history;\n"
+        + "both default false.")
+    public History history = new History();
+
+    @Setting("telemetry")
+    @Comment("Opt-in generalized off-heap kinematic telemetry, combat rewind, and local voxel-delta SPI\n"
+        + "settings (default false).")
+    public Telemetry telemetry = new Telemetry();
+
+    @ConfigSerializable
+    public static final class Telemetry {
+
+        @Setting("kinematics")
+        @Comment("Off-heap kinematic flight-recorder ring, hitbox rewind, and clip-trigger settings.")
+        public Kinematics kinematics = new Kinematics();
+
+        @ConfigSerializable
+        public static final class Kinematics {
+
+            @Setting("enabled")
+            @Comment("Opt-in default-off toggle; when false or unsubscribed, hooks execute a single volatile read\n"
+                + "(~0 ns).")
+            public boolean enabled = false;
+
+            @Setting("ring-slots")
+            @Comment("Power-of-two per-actor kinematic ring capacity in [128, 4096] (1024 = 51.2 s @ 20 Hz, 64-tick\n"
+                + "slabs).")
+            public int ringSlots = 1024;
+
+            @Setting("lossless-residuals")
+            @Comment("True => single-plane 80 B exact IEEE-754 frame; false => 64 B Q12 quantized frame.")
+            public boolean losslessResiduals = true;
+
+            @Setting("slab-pool-max-mb")
+            @Comment("Hard off-heap direct ByteBuffer pool cap in [4, 512] MiB.")
+            public int slabPoolMaxMb = 32;
+
+            @Setting("combat-ring-slots")
+            @Comment("Power-of-two combat exchange ring capacity in [64, 2048].")
+            public int combatRingSlots = 256;
+
+            @Setting("combat-rewind-max-ms")
+            @Comment("Clamped hitbox rewind ceiling in [0, 200] ms (aligned with sharding rewind limit).")
+            public int combatRewindMaxMs = 200;
+
+            @Setting("transaction-watermark-ring-slots")
+            @Comment("Power-of-two per-player outbound txSeq -> regionMutationSeq ring slots in [64, 1024].")
+            public int transactionWatermarkRingSlots = 256;
+
+            @Setting("impulse-ring-slots")
+            @Comment("Power-of-two per-actor non-combat impulse & teleport ring slots in [32, 512].")
+            public int impulseRingSlots = 64;
+
+            @Setting("voxel-delta-ring-slots")
+            @Comment("Power-of-two standalone voxel-delta ring slots in [512, 16384].")
+            public int voxelDeltaRingSlots = 2048;
+
+            @Setting("max-published-aabb-read-voxels")
+            @Comment("Bounded [64, 16384] cap on off-tick readPublishedBlockBox volume.")
+            public int maxPublishedAabbReadVoxels = 4096;
+
+            @Setting("max-tracked-non-player-actors")
+            @Comment("Hard cap [0, 4096] on tracked non-player actors; players are never evicted.")
+            public int maxTrackedNonPlayerActors = 256;
+
+            @Setting("auto-track-hard-colliding-vehicles")
+            @Comment("Auto-enrolls nearby boats/shulkers/minecarts within max-tracked-non-player-actors.")
+            public boolean autoTrackHardCollidingVehicles = true;
+
+            @Setting("hard-colliding-vehicle-radius-blocks")
+            @Comment("Proximity radius [4, 48] blocks for auto-enrolling hard-colliding vehicles.")
+            public int hardCollidingVehicleRadiusBlocks = 16;
+
+            @Setting("max-sync-observers")
+            @Comment("Maximum synchronous read-only region-thread observers in [1, 8].")
+            public int maxSyncObservers = 4;
+
+            @Setting("max-async-consumers")
+            @Comment("Maximum off-tick SPMC async stream consumers in [1, 16].")
+            public int maxAsyncConsumers = 8;
+
+            @Setting("clip-triggers-per-minute-per-consumer")
+            @Comment("Per-consumer clip trigger token bucket rate in [1, 600] per minute.")
+            public int clipTriggersPerMinutePerConsumer = 30;
+
+            @Setting("max-concurrent-active-clips")
+            @Comment("Global cap [1, 512] on concurrent active clip recordings.")
+            public int maxConcurrentActiveClips = 64;
+        }
+    }
+
+    @ConfigSerializable
+    public static final class History {
+
+        @Setting("commands")
+        @Comment("Unified /goldleaf history (shorthand /goldleaf h) command surface, preview token, and\n"
+            + "multi-shard policy settings.")
+        public Commands commands = new Commands();
+
+        @Setting("snapshots")
+        @Comment("Lossless 4D spatiotemporal PITR snapshot archive (.lcp).")
+        public Snapshots snapshots = new Snapshots();
+
+        @Setting("actions")
+        @Comment("Native structured Causal Action DAG attributed action history.")
+        public Actions actions = new Actions();
+
+        @Setting("storage-daemon")
+        @Comment("Clustered host :GoldLeaf:storage-daemon loopback IPC settings (opt-in, default false).")
+        public StorageDaemon storageDaemon = new StorageDaemon();
+
+        @Setting("recovery")
+        @Comment("Opt-in off-tick combinatorial cross-plane recovery settings (default false).")
+        public Recovery recovery = new Recovery();
+
+        @Setting("clips")
+        @Comment("Opt-in native structured kinematic clip data plane archival settings (default false).")
+        public Clips clips = new Clips();
+
+        @ConfigSerializable
+        public static final class Clips {
+
+            @Setting("enabled")
+            @Comment("Opt-in default-off toggle; requires telemetry.kinematics.enabled = true for live capture.")
+            public boolean enabled = false;
+
+            @Setting("recording-mode")
+            @Comment("Clip archival trigger policy: triggered | policy-continuous.")
+            public String recordingMode = "triggered";
+
+            @Setting("default-fidelity")
+            @Comment("Default clip fidelity mode: quantized-replay | lossless-forensic.")
+            public String defaultFidelity = "lossless-forensic";
+
+            @Setting("default-world-mode")
+            @Comment("Default clip world linkage mode: linked | baked-on-capture.")
+            public String defaultWorldMode = "linked";
+
+            @Setting("gop-ticks")
+            @Comment("Power-of-two GOP length in {32, 64} ticks (default 64 = 3.2 s).")
+            public int gopTicks = 64;
+
+            @Setting("retention-days")
+            @Comment("Auto-clip retention in [1, 365] days.")
+            public int retentionDays = 7;
+
+            @Setting("pinned-retention-days")
+            @Comment("Pinned clip retention ceiling in [1, 3650] days.")
+            public int pinnedRetentionDays = 90;
+
+            @Setting("max-archive-gb")
+            @Comment("Hard clip archive disk cap in GiB (>= 1).")
+            public int maxArchiveGb = 16;
+
+            @Setting("max-write-mbps")
+            @Comment("Off-tick clip write token bucket ceiling in MiB/s (>= 1).")
+            public int maxWriteMbps = 8;
+
+            @Setting("flush-batch-kb")
+            @Comment("Coalesced fdatasync flush batch size in KiB (>= 256, write-amplification guard).")
+            public int flushBatchKb = 1024;
+
+            @Setting("max-bake-chunk-radius")
+            @Comment("Maximum chunk radius [1, 8] for verbatim bake-on-pin arena baking (3 => 7x7 chunks).")
+            public int maxBakeChunkRadius = 3;
+        }
+
+        @ConfigSerializable
+        public static final class Recovery {
+
+            @Setting("live-cross-plane-heal")
+            @Comment("Enables opt-in off-tick cross-plane reconstruction when a live .lca chunk section fails\n"
+                + "multi-bit payload verification (default false).")
+            public boolean liveCrossPlaneHeal = false;
+
+            @Setting("allow-bounded-stale-fallback")
+            @Comment("Allows read-only fallback to BOUNDED_STALE_ANCHOR if strict audit continuity is broken; never\n"
+                + "overwrites authoritative .lca files on disk (default false).")
+            public boolean allowBoundedStaleFallback = false;
+
+            @Setting("max-live-replays-per-minute")
+            @Comment("Per-minute rate cap for off-tick live recovery attempts ([1, 6000], default 60).")
+            public int maxLiveReplaysPerMinute = 60;
+        }
+
+        @ConfigSerializable
+        public static final class StorageDaemon {
+
+            @Setting("enabled")
+            @Comment("Delegates history archival and non-waking history queries to local :GoldLeaf:storage-daemon\n"
+                + "over Unix socket (disables duplicate standalone local writes, default false).")
+            public boolean enabled = false;
+
+            @Setting("ipc-socket")
+            @Comment("Loopback Unix domain socket path for local :GoldLeaf:storage-daemon IPC (default\n"
+                + "'.goldleaf-storage.sock').")
+            public String ipcSocket = ".goldleaf-storage.sock";
+
+            @Setting("target-node-id")
+            @Comment("Target storage-daemon node-id matching storage-daemon.toml [daemon].node-id (default\n"
+                + "'shard-1').")
+            public String targetNodeId = "shard-1";
+
+            @Setting("cluster-secret")
+            @Comment("Shared HMAC-SHA256 secret for local storage-daemon IPC (falls back to sharding.cluster-secret\n"
+                + "when blank; required when enabled).")
+            public String clusterSecret = "";
+        }
+
+        @ConfigSerializable
+        public static final class Commands {
+
+            @Setting("aliases")
+            @Comment("Opt-in top-level aliases (e.g. [\"glh\"]); /goldleaf h is built-in and zero top-level aliases\n"
+                + "are claimed by default.")
+            public java.util.List<String> aliases = new java.util.ArrayList<>();
+
+            @Setting("preview-ttl-seconds")
+            @Comment("Sender-bound preview confirmation token TTL in seconds ([10, 600], default 60).")
+            public int previewTtlSeconds = 60;
+
+            @Setting("require-preview-above-blocks")
+            @Comment("Mutations exceeding this block count require preview -> confirm <token> (>= 0, default 4096; 0\n"
+                + "requires preview for all mutations).")
+            public int requirePreviewAboveBlocks = 4_096;
+
+            @Setting("offline-region-policy")
+            @Comment("Policy for unleased or hibernated regions during live rewind/rollback: reject |\n"
+                + "acquire-temp-lease | storage-daemon-offline-patch (default reject).")
+            public String offlineRegionPolicy = "reject";
+
+            @Setting("messages")
+            @Comment("Configurable operator feedback messages for /goldleaf history.")
+            public Messages messages = new Messages();
+        }
+
+        @ConfigSerializable
+        public static final class Messages {
+
+            @Setting("snapshots-disabled")
+            @Comment("Message shown when snapshot commands run while history.snapshots.enabled is false.")
+            public String snapshotsDisabled = "GoldLeaf snapshots are disabled (enable history.snapshots.enabled in goldleaf.yml).";
+
+            @Setting("actions-disabled")
+            @Comment("Message shown when action history commands run while history.actions.enabled is false.")
+            public String actionsDisabled = "GoldLeaf action history is disabled (enable history.actions.enabled in goldleaf.yml).";
+
+            @Setting("busy")
+            @Comment("Message shown when the background history worker queue is saturated.")
+            public String busy = "GoldLeaf history worker queue is busy; retry shortly.";
+
+            @Setting("invalid-syntax")
+            @Comment("Message shown for malformed /goldleaf history arguments. Placeholder: {detail}.")
+            public String invalidSyntax = "Invalid /goldleaf history syntax: {detail}";
+
+            @Setting("no-permission")
+            @Comment("Message shown when a sender lacks a required permission node. Placeholder: {permission}.")
+            public String noPermission = "You lack permission '{permission}' for this history operation.";
+
+            @Setting("token-missing-or-expired")
+            @Comment("Message shown when a preview confirm token is invalid or expired. Placeholder: {token}.")
+            public String tokenMissingOrExpired = "Preview token '{token}' is unknown, expired, or bound to another sender.";
+
+            @Setting("region-offline")
+            @Comment("Message shown when a target region is offline or hibernated. Placeholder: {policy}.")
+            public String regionOffline = "Target region is unleased or hibernated and history.commands.offline-region-policy is '{policy}'.";
+
+            @Setting("lease-fenced")
+            @Comment("Message shown when a cross-shard operation aborts due to a region lease change.")
+            public String leaseFenced = "Operation aborted fail-closed due to region lease cutover or remote shard fence.";
+
+            @Setting("container-quarantine")
+            @Comment("Message shown when modified containers are quarantined. Placeholders: {count}, {policy}.")
+            public String containerQuarantine = "Quarantined {count} modified container(s) under policy '{policy}'.";
+        }
+
+        @ConfigSerializable
+        public static final class Snapshots {
+
+            @Setting("enabled")
+            @Comment("Enables lossless 4D spatiotemporal PITR snapshots (.lcp, default false).")
+            public boolean enabled = false;
+
+            @Setting("archive-dir")
+            @Comment("Standalone snapshot archive directory relative to server root (default 'history/snapshots').")
+            public String archiveDir = "history/snapshots";
+
+            @Setting("hot-epoch-interval-seconds")
+            @Comment("Hot ring epoch coalescing window in seconds ([60, 900], default 300).")
+            public int hotEpochIntervalSeconds = 300;
+
+            @Setting("hot-retention-hours")
+            @Comment("Hot ring retention span in hours ([1, 168], default 24).")
+            public int hotRetentionHours = 24;
+
+            @Setting("warm-epoch-interval-minutes")
+            @Comment("Warm ring epoch boundary interval in minutes ([15, 360], warm*60 >=\n"
+                + "hot-epoch-interval-seconds, default 60).")
+            public int warmEpochIntervalMinutes = 60;
+
+            @Setting("warm-retention-days")
+            @Comment("Warm ring retention span in days ([0, 90], default 14).")
+            public int warmRetentionDays = 14;
+
+            @Setting("cold-retention-days")
+            @Comment("Cold tier retention span in days ([0, 365], 0 disables Cold tier, default 30).")
+            public int coldRetentionDays = 30;
+
+            @Setting("max-archive-gb")
+            @Comment("Hard snapshot archive disk cap in GiB ([1, 4096], default 32).")
+            public int maxArchiveGb = 32;
+
+            @Setting("max-write-mbps")
+            @Comment("Token-bucket background write/compaction ceiling in MiB/s ([1, 512], default 16).")
+            public int maxWriteMbps = 16;
+
+            @Setting("flush-batch-kb")
+            @Comment("Coalesced fdatasync batch floor in KiB ([256, 8192], default 1024; write-amplification guard).")
+            public int flushBatchKb = 1_024;
+
+            @Setting("segment-max-mb")
+            @Comment("Unpreallocated pool segment rotation ceiling in MiB ([16, 1024], default 128).")
+            public int segmentMaxMb = 128;
+
+            @Setting("compact-dead-ratio")
+            @Comment("Dead-byte ratio triggering atomic mark-and-sweep segment compaction ([0.10, 0.85], default\n"
+                + "0.40).")
+            public double compactDeadRatio = 0.40D;
+
+            @Setting("include-playerdata")
+            @Comment("Includes Layer 3 lossless dictionary-coded playerdata snapshots (default true).")
+            public boolean includePlayerdata = true;
+
+            @Setting("live-rewind-max-blocks")
+            @Comment("Maximum changed blocks allowed per live /goldleaf history rewind ([1024, 4194304], default\n"
+                + "262144).")
+            public int liveRewindMaxBlocks = 262_144;
+
+            @Setting("default-container-policy")
+            @Comment("Default container anti-dupe policy: quarantine-diff | skip-containers | paired-playerdata |\n"
+                + "force-with-audit.")
+            public String defaultContainerPolicy = "quarantine-diff";
+
+            @Setting("copy-on-first-edit")
+            @Comment("Opt-in copy-on-first-edit .lcp anchoring against live .lca (0 B baseline for untouched chunks,\n"
+                + "default false).")
+            public boolean copyOnFirstEdit = false;
+
+            @Setting("hot-elision-with-strict-audit")
+            @Comment("Opt-in Hot-tier strict-.lcau elision skipping Merkle slabs for sparse edits (<=\n"
+                + "hot-elision-max-voxels-per-section) while enabling 50 ms single-tick PITR (default false).")
+            public boolean hotElisionWithStrictAudit = false;
+
+            @Setting("hot-elision-max-voxels-per-section")
+            @Comment("Maximum mutated voxels per 16x16x16 section eligible for Hot-tier strict-.lcau elision ([1,\n"
+                + "256], default 16).")
+            public int hotElisionMaxVoxelsPerSection = 16;
+        }
+
+        @ConfigSerializable
+        public static final class Actions {
+
+            @Setting("enabled")
+            @Comment("Enables native structured Causal Action DAG attributed action history (default false).")
+            public boolean enabled = false;
+
+            @Setting("archive-dir")
+            @Comment("Standalone action archive directory relative to server root (default 'history/actions').")
+            public String archiveDir = "history/actions";
+
+            @Setting("capture-mode")
+            @Comment("Causal capture mode: strict (SHA-256 exact) | coalesced (epoch-net hopper/osc fold).")
+            public String captureMode = "strict";
+
+            @Setting("link-snapshots")
+            @Comment("Automatically links to Merkle snapshots for state-linked elision and 0 B Merkle skipping when\n"
+                + "snapshots are enabled (default true).")
+            public boolean linkSnapshots = true;
+
+            @Setting("epoch-interval-seconds")
+            @Comment("Region-epoch slab commit interval in seconds ([60, 900], default 300).")
+            public int epochIntervalSeconds = 300;
+
+            @Setting("retention-days")
+            @Comment("Action segment retention span in days ([1, 365], default 30; O(1) whole-segment purge).")
+            public int retentionDays = 30;
+
+            @Setting("max-archive-gb")
+            @Comment("Hard action archive disk cap in GiB ([1, 4096], default 32).")
+            public int maxArchiveGb = 32;
+
+            @Setting("max-write-mbps")
+            @Comment("Token-bucket background write ceiling in MiB/s ([1, 512], default 16).")
+            public int maxWriteMbps = 16;
+
+            @Setting("flush-batch-kb")
+            @Comment("Coalesced fdatasync floor in KiB ([256, 8192], default 1024; write-amplification guard).")
+            public int flushBatchKb = 1_024;
+
+            @Setting("region-ring-slots")
+            @Comment("Per-region fixed-size primitive long[] ring slot count (power of two in [1024, 65536], default\n"
+                + "4096).")
+            public int regionRingSlots = 4_096;
+
+            @Setting("sidecar-mode")
+            @Comment("External rebuildable .lcax sidecar index mode: none | bloom-hot | bloom-full | exact-full\n"
+                + "(default bloom-full).")
+            public String sidecarMode = "bloom-full";
+
+            @Setting("sidecar-hot-epochs")
+            @Comment("Number of recent epochs indexed when sidecar-mode is bloom-hot ([1, 288], default 24).")
+            public int sidecarHotEpochs = 24;
+
+            @Setting("conflict-policy")
+            @Comment("Selective rollback conflict policy: preserve-newer | overwrite-with-audit (default\n"
+                + "preserve-newer).")
+            public String conflictPolicy = "preserve-newer";
+
+            @Setting("default-container-policy")
+            @Comment("Default container anti-dupe policy: quarantine-diff | skip-containers | paired-playerdata |\n"
+                + "force-with-audit.")
+            public String defaultContainerPolicy = "quarantine-diff";
+
+            @Setting("rollback-max-blocks")
+            @Comment("Maximum blocks allowed per live /goldleaf history rollback ([1024, 4194304], default 262144).")
+            public int rollbackMaxBlocks = 262_144;
+
+            @Setting("coreprotect-api-compat")
+            @Comment("Opt-in CoreProtectAPI Java compatibility bridge backed by (no external SQL database, default\n"
+                + "false).")
+            public boolean coreProtectApiCompat = false;
+
+            @Setting("redact-commands")
+            @Comment("Command names whose arguments are masked before logging to keep passwords and tokens out of\n"
+                + "the action archive. Case-insensitive; leading '/' is optional.")
+            public java.util.List<String> redactCommands = new java.util.ArrayList<>(
+                java.util.List.of(
+                    "login", "l", "register", "reg", "changepassword", "changepw",
+                    "passwd", "2fa", "totp", "auth", "email", "recovery"
+                )
+            );
+
+            @Setting("compaction")
+            @Comment("Time-scaled action history compaction, anti-flood burst coalescing, and pressure pruning.\n"
+                + "Enabled by default when history.actions.enabled is true.")
+            public Compaction compaction = new Compaction();
+
+            @ConfigSerializable
+            public static final class Compaction {
+
+                @Setting("enabled")
+                @Comment("Enables tiered action compaction and pressure-triggered pruning (default true when\n"
+                    + "history.actions.enabled is true).")
+                public boolean enabled = true;
+
+                @Setting("hot-strict-hours")
+                @Comment("Hours kept at full per-event granularity before hourly Warm compaction ([1, 168], default 24).")
+                public int hotStrictHours = 24;
+
+                @Setting("warm-bucket-minutes")
+                @Comment("Time bucket width in minutes for Warm net-delta compaction ([15, 360], default 60).")
+                public int warmBucketMinutes = 60;
+
+                @Setting("warm-retention-days")
+                @Comment("Days kept in Warm hourly compaction before daily Cold compaction ([1, 90], default 7).")
+                public int warmRetentionDays = 7;
+
+                @Setting("cold-bucket-hours")
+                @Comment("Time bucket width in hours for Cold day-scale net-delta compaction ([6, 168], default 24).")
+                public int coldBucketHours = 24;
+
+                @Setting("drop-cold-sidecars")
+                @Comment("Drops per-chunk Bloom sidecar indexes on Cold segments to save disk space while keeping the\n"
+                    + "ZoneMap index active (default true).")
+                public boolean dropColdSidecars = true;
+
+                @Setting("adaptive-burst-coalesce")
+                @Comment("Folds only burst-flooding (actor, chunk) streams in Hot staging to prevent storage-flood\n"
+                    + "macros while keeping normal players strictly logged (default true).")
+                public boolean adaptiveBurstCoalesce = true;
+
+                @Setting("burst-actor-chunk-threshold")
+                @Comment("Events per (actor, chunk) in one flush window before adaptive anti-flood folding activates\n"
+                    + "([64, 16384], default 256).")
+                public int burstActorChunkThreshold = 256;
+
+                @Setting("prune-pressure-ratio")
+                @Comment("Fraction of max-archive-gb that triggers proactive aggressive compaction before oldest\n"
+                    + "segments are unlinked ([0.50, 0.95], default 0.80).")
+                public double prunePressureRatio = 0.80D;
+            }
+        }
+    }
 
     @ConfigSerializable
     public static final class Sharding {
 
         @Setting("enabled")
-        @Comment("Enables GoldLeaf's native Layer 2 multi-node sharding engine (default false). Cluster settings are stored in config/goldleaf-sharding.yml when enabled.")
+        @Comment("Enables GoldLeaf's native multi-node sharding engine (default false). Cluster settings are\n"
+            + "stored in config/goldleaf-sharding.yml when enabled.")
         public boolean enabled = false;
 
         @Setting("node-id")
@@ -136,47 +640,52 @@ public final class GoldLeafConfig {
         public String nodeId = "goldleaf-node-0";
 
         @Setting("locale-group")
-        @Comment("Normalized lowercase geographic PoP identifier for affinity routing (default 'global'; goldleaf-ADR-036).")
+        @Comment("Normalized lowercase geographic PoP identifier for affinity routing (default 'global').")
         public String localeGroup = "global";
 
         @Setting("server-group")
-        @Comment("Normalized lowercase multi-realm server group / pool identifier isolating leases and routing (default 'default'; goldleaf-ADR-036 §3.10).")
+        @Comment("Normalized lowercase multi-realm server group / pool identifier isolating leases and routing\n"
+            + "(default 'default').")
         public String serverGroup = "default";
 
         @Setting("cluster-secret")
-        @Comment("Shared secret authenticating LSHD 0x1D/0x1F/0x20 control frames via HMAC-SHA256 (required when join is non-empty; empty permitted only for static loopback clusters; S-004).")
+        @Comment("Shared secret authenticating control frames via HMAC-SHA256 (required when join is non-empty;\n"
+            + "empty permitted only for static loopback clusters).")
         public String clusterSecret = "";
 
         @Setting("join")
-        @Comment("Optional Quicksilver LSHD seed endpoints (host:port) for zero-touch dynamic join (goldleaf-ADR-036 §3.8; requires non-empty cluster-secret).")
+        @Comment("Optional Quicksilver seed endpoints (host:port) for automatic dynamic join (requires non-empty\n"
+            + "cluster-secret).")
         public java.util.List<String> join = new java.util.ArrayList<>();
 
         @Setting("clock-skew-max-ms")
-        @Comment("Maximum tolerated wall-clock skew in milliseconds for authenticated 0x1D/0x20 anti-replay verification (must be > 0, default 30000; S-004).")
+        @Comment("Maximum tolerated wall-clock skew in milliseconds for authenticated anti-replay verification\n"
+            + "(must be > 0, default 30000).")
         public long clockSkewMaxMs = 30_000L;
 
         @Setting("mc-advertise-host")
-        @Comment("Optional Minecraft TCP host advertised in 0x1D heartbeats (empty defaults to bind-host).")
+        @Comment("Optional Minecraft TCP host advertised in heartbeats (empty defaults to bind-host).")
         public String mcAdvertiseHost = "";
 
         @Setting("mc-advertise-port")
-        @Comment("Optional Minecraft TCP port advertised in 0x1D heartbeats (0 defaults to 25565).")
+        @Comment("Optional Minecraft TCP port advertised in heartbeats (0 defaults to 25565).")
         public int mcAdvertisePort = 0;
 
         @Setting("lshd-advertise-host")
-        @Comment("Optional LSHD UDP host advertised in 0x1D heartbeats (empty defaults to bind-host).")
+        @Comment("Optional UDP host advertised in heartbeats (empty defaults to bind-host).")
         public String lshdAdvertiseHost = "";
 
         @Setting("lshd-advertise-port")
-        @Comment("Optional LSHD UDP port advertised in 0x1D heartbeats (0 defaults to bound LSHD UDP port).")
+        @Comment("Optional UDP port advertised in heartbeats (0 defaults to bound UDP port).")
         public int lshdAdvertisePort = 0;
 
         @Setting("bind-host")
-        @Comment("Local bind address for the non-blocking LSHD UDP peer mesh transport.")
+        @Comment("Local bind address for the non-blocking UDP peer mesh transport.")
         public String bindHost = "127.0.0.1";
 
         @Setting("bind-port")
-        @Comment("Local UDP port for the non-blocking LSHD peer mesh transport ([1024, 65535], or 0 for ephemeral in tests).")
+        @Comment("Local UDP port for the non-blocking peer mesh transport ([1024, 65535], or 0 for ephemeral in\n"
+            + "tests).")
         public int bindPort = 25590;
 
         @Setting("peers")
@@ -188,15 +697,18 @@ public final class GoldLeafConfig {
         public long leaseTtlMs = 15_000L;
 
         @Setting("handoff-cooldown-ms")
-        @Comment("Cooldown/lock window in milliseconds per player during cross-shard handoff to prevent duplicate switches or container dupes (must be >= 100).")
+        @Comment("Cooldown/lock window in milliseconds per player during cross-shard handoff to prevent\n"
+            + "duplicate switches or container dupes (must be >= 100).")
         public long handoffCooldownMs = 1_500L;
 
         @Setting("handoff-hysteresis-blocks")
-        @Comment("Minimum distance in blocks a player must travel past a shard seam into a remotely leased section before triggering handoff (0 disables, range [0, 128], default 32 = 2 chunks).")
+        @Comment("Minimum distance in blocks a player must travel past a shard seam into a remotely leased\n"
+            + "section before triggering handoff (0 disables, range [0, 128], default 32 = 2 chunks).")
         public int handoffHysteresisBlocks = 32;
 
         @Setting("enforce-single-owner-containers")
-        @Comment("Blocks container opens targeting remotely leased sections or while a player handoff is in flight.")
+        @Comment("Blocks container opens targeting remotely leased sections or while a player handoff is in\n"
+            + "flight.")
         public boolean enforceSingleOwnerContainers = true;
 
         @Setting("arbitrate-cross-seam-combat")
@@ -204,30 +716,33 @@ public final class GoldLeafConfig {
         public boolean arbitrateCrossSeamCombat = true;
 
         @Setting("forward-cross-seam-ticks")
-        @Comment("Forwards scheduled block/fluid ticks targeting remotely leased sections over the LSHD peer mesh.")
+        @Comment("Forwards scheduled block/fluid ticks targeting remotely leased sections over the peer mesh.")
         public boolean forwardCrossSeamTicks = true;
 
         @Setting("storage")
-        @Comment("Disaggregated sharded storage settings: lease-gated .lca writes, async cold origin store, LRU local NVMe eviction, and inline player-state handoff (goldleaf-ADR-034).")
+        @Comment("Disaggregated sharded storage settings: lease-gated .lca writes, async cold origin store, LRU\n"
+            + "local NVMe eviction, and inline player-state handoff.")
         public Storage storage = new Storage();
 
         @Setting("visibility")
-        @Comment("Cross-shard resident replica ServerPlayer visibility, tab-list sync, and promote/demote-in-place settings.")
+        @Comment("Cross-shard resident replica ServerPlayer visibility, tab-list sync, and\n"
+            + "promote/demote-in-place settings.")
         public Visibility visibility = new Visibility();
 
         @Setting("placement")
-        @Comment("Spatial placement, 0x1D heartbeat telemetry, and 0x20 Pre-Warm Atomic Cutover warm-reboot settings (goldleaf-ADR-036).")
+        @Comment("Spatial placement, heartbeat telemetry, and 0x20 Pre-Warm Atomic Cutover warm-reboot settings.")
         public Placement placement = new Placement();
 
         @Setting("crowd-offload")
-        @Comment("Same-area Shared-World Crowd Offload spillover (0x1E), 3-plane netcode, and 3-ring kinematic LOD settings (goldleaf-ADR-036 §3.3).")
+        @Comment("Same-area Shared-World Crowd Offload spillover (0x1E), 3-plane netcode, and 3-ring kinematic\n"
+            + "LOD settings.")
         public CrowdOffload crowdOffload = new CrowdOffload();
 
         @ConfigSerializable
         public static final class CrowdOffload {
 
             @Setting("enabled")
-            @Comment("Opt-in same-area Shared-World Crowd Offload spillover via LSHD 0x1E (default false).")
+            @Comment("Opt-in same-area Shared-World Crowd Offload spillover via 0x1E (default false).")
             public boolean enabled = false;
 
             @Setting("player-threshold")
@@ -235,19 +750,23 @@ public final class GoldLeafConfig {
             public int playerThreshold = 80;
 
             @Setting("release-threshold")
-            @Comment("Combined section occupancy below which offload shards drain down (must be >= 0 and < player-threshold, default 55).")
+            @Comment("Combined section occupancy below which offload shards drain down (must be >= 0 and <\n"
+                + "player-threshold, default 55).")
             public int releaseThreshold = 55;
 
             @Setting("mspt-threshold")
-            @Comment("Sustained primary MSPT threshold in milliseconds triggering crowd offload scale-up (must be > 0.0, default 35.0).")
+            @Comment("Sustained primary MSPT threshold in milliseconds triggering crowd offload scale-up (must be >\n"
+                + "0.0, default 35.0).")
             public double msptThreshold = 35.0D;
 
             @Setting("hold-sec")
-            @Comment("Sustained pressure window in seconds before adding an offload shard (must be >= 1, default 15).")
+            @Comment("Sustained pressure window in seconds before adding an offload shard (must be >= 1, default\n"
+                + "15).")
             public int holdSec = 15;
 
             @Setting("cooldown-sec")
-            @Comment("Sustained low-load window in seconds before draining an offload shard back to primary (must be >= 1, default 60).")
+            @Comment("Sustained low-load window in seconds before draining an offload shard back to primary (must be\n"
+                + ">= 1, default 60).")
             public int cooldownSec = 60;
 
             @Setting("max-offload-shards-per-section")
@@ -255,7 +774,8 @@ public final class GoldLeafConfig {
             public int maxOffloadShardsPerSection = 4;
 
             @Setting("same-pop-preferred")
-            @Comment("Prefer same-PoP offload shards so high-rate 0x10/0x1C traffic stays on local LAN (default true).")
+            @Comment("Prefer same-PoP offload shards so high-rate 0x10/0x1C traffic stays on local LAN (default\n"
+                + "true).")
             public boolean samePopPreferred = true;
 
             @Setting("kinematics-topology")
@@ -275,7 +795,8 @@ public final class GoldLeafConfig {
             public int maxProximatePeerShards = 4;
 
             @Setting("ring1-max-live-replicas")
-            @Comment("Maximum 20 Hz resident ServerPlayer replicas per observer (tapered by local same-shard players, must be >= 0, default 40).")
+            @Comment("Maximum 20 Hz resident ServerPlayer replicas per observer (tapered by local same-shard\n"
+                + "players, must be >= 0, default 40).")
             public int ring1MaxLiveReplicas = 40;
 
             @Setting("ring2-max-decimated-players")
@@ -287,7 +808,8 @@ public final class GoldLeafConfig {
             public int ring2UpdateHz = 4;
 
             @Setting("per-observer-max-bytes-per-sec")
-            @Comment("Hard per-observer kinematics/halo bandwidth ceiling in bytes/sec (must be >= 1024, default 32768).")
+            @Comment("Hard per-observer kinematics/halo bandwidth ceiling in bytes/sec (must be >= 1024, default\n"
+                + "32768).")
             public int perObserverMaxBytesPerSec = 32_768;
 
             @Setting("world-delta-coalesce-ticks")
@@ -299,11 +821,13 @@ public final class GoldLeafConfig {
             public int combatRewindMaxMs = 200;
 
             @Setting("combat-history-window-ms")
-            @Comment("Per-player remote hitbox ring-buffer retention window in milliseconds (must be >= combat-rewind-max-ms, default 350).")
+            @Comment("Per-player remote hitbox ring-buffer retention window in milliseconds (must be >=\n"
+                + "combat-rewind-max-ms, default 350).")
             public int combatHistoryWindowMs = 350;
 
             @Setting("lca-wire-dict-enabled")
-            @Comment("Enables dynamic .lca ODCT/LCD2 wire dictionary encoding on 0x10 v1.1 payloads (zero Zlib/static dicts, default true).")
+            @Comment("Enables dynamic .lca ODCT/LCD2 wire dictionary encoding on chunk-sync payloads (no Zlib or\n"
+                + "static dicts, default true).")
             public boolean lcaWireDictEnabled = true;
         }
 
@@ -311,83 +835,101 @@ public final class GoldLeafConfig {
         public static final class Placement {
 
             @Setting("policy")
-            @Comment("Spatial placement and declustered RAID-1 policy: NONE | STATIC | SPATIAL_DECLUSTERED_RAID1 (goldleaf-ADR-036 §4.2).")
+            @Comment("Spatial placement and declustered RAID-1 policy: NONE | STATIC | SPATIAL_DECLUSTERED_RAID1.")
             public String policy = "SPATIAL_DECLUSTERED_RAID1";
 
             @Setting("capacity-weight")
-            @Comment("Shard capacity weight in [0.0, 16.0] (0.0 = auto-derive from CPU cores, heap, and free NVMe per ADR-036 A.3.3).")
+            @Comment("Shard capacity weight in [0.0, 16.0] (0.0 = auto-derive from CPU cores, heap, and free NVMe\n"
+                + "per A.3.3).")
             public double capacityWeight = 0.0D;
 
             @Setting("replication-factor")
-            @Comment("Hot/warm local .lca replication factor in [1, 4] (1 = primary only, 2 = primary + 1 RAID-1 mirror; default 2).")
+            @Comment("Hot/warm local .lca replication factor in [1, 4] (1 = primary only, 2 = primary + 1 RAID-1\n"
+                + "mirror; default 2).")
             public int replicationFactor = 2;
 
             @Setting("overlap-as-replica")
-            @Comment("Reuses adjacent border neighbor safety-ring copies as RAID-1 mirrors with zero extra NVMe duplication (default true).")
+            @Comment("Reuses adjacent border neighbor safety-ring copies as RAID-1 mirrors with zero extra NVMe\n"
+                + "duplication (default true).")
             public boolean overlapAsReplica = true;
 
             @Setting("offload-as-replica")
-            @Comment("Reuses active crowd-offload shard copies as RAID-1 mirrors with zero extra NVMe duplication (default true).")
+            @Comment("Reuses active crowd-offload shard copies as RAID-1 mirrors with zero extra NVMe duplication\n"
+                + "(default true).")
             public boolean offloadAsReplica = true;
 
             @Setting("auto-failover-enabled")
-            @Comment("Opt-in automatic epoch+1 takeover by designated RAID-1 backups when a primary misses heartbeats and its leases expire (default false).")
+            @Comment("Opt-in automatic epoch+1 takeover by designated RAID-1 backups when a primary misses\n"
+                + "heartbeats and its leases expire (default false).")
             public boolean autoFailoverEnabled = false;
 
             @Setting("mirror-sync-interval-sec")
-            @Comment("Off-tick 0x19/0x1A chunk-hash delta sync interval in seconds for designated RAID-1 backup regions (must be >= 5, default 30; S-005).")
+            @Comment("Off-tick 0x19/0x1A chunk-hash delta sync interval in seconds for designated RAID-1 backup\n"
+                + "regions (must be >= 5, default 30).")
             public int mirrorSyncIntervalSec = 30;
 
             @Setting("static-territories")
-            @Comment("Optional pinned static territory bounding boxes [{ world, min-region-x, max-region-x, min-region-z, max-region-z, primary-shard }].")
+            @Comment("Optional pinned static territory bounding boxes [{ world, min-region-x, max-region-x,\n"
+                + "min-region-z, max-region-z, primary-shard }].")
             public java.util.List<StaticTerritory> staticTerritories = new java.util.ArrayList<>();
 
             @Setting("heartbeat-interval-ms")
-            @Comment("Off-tick LSHD 0x1D heartbeat/load broadcast interval in milliseconds (must be >= 250, default 2000; S-005).")
+            @Comment("Off-tick heartbeat/load broadcast interval in milliseconds (must be >= 250, default 2000).")
             public long heartbeatIntervalMs = 2_000L;
 
             @Setting("heartbeat-miss-threshold")
-            @Comment("Number of missed 0x1D heartbeat intervals before a peer shard is marked suspect (must be >= 1, default 3).")
+            @Comment("Number of missed heartbeat intervals before a peer shard is marked suspect (must be >= 1,\n"
+                + "default 3).")
             public int heartbeatMissThreshold = 3;
 
             @Setting("soft-player-cap")
-            @Comment("Active player count triggering +100.0 saturation penalty in composite load score (must be > 0, default 100).")
+            @Comment("Active player count triggering +100.0 saturation penalty in composite load score (must be > 0,\n"
+                + "default 100).")
             public int softPlayerCap = 100;
 
             @Setting("mspt-soft-ceiling")
-            @Comment("Mean MSPT ceiling in milliseconds triggering +100.0 saturation penalty (must be > 0.0, default 40.0).")
+            @Comment("Mean MSPT ceiling in milliseconds triggering +100.0 saturation penalty (must be > 0.0, default\n"
+                + "40.0).")
             public double msptSoftCeiling = 40.0D;
 
             @Setting("lease-transfer-prewarm-timeout-ms")
-            @Comment("Maximum PRE_WARM window in milliseconds for 0x20 Pre-Warm Atomic Cutover before fail-closed abort (must be >= 200, default 10000).")
+            @Comment("Maximum PRE_WARM window in milliseconds for 0x20 Pre-Warm Atomic Cutover before fail-closed\n"
+                + "abort (must be >= 200, default 10000).")
             public long leaseTransferPrewarmTimeoutMs = 10_000L;
 
             @Setting("lease-transfer-quiesce-timeout-ms")
-            @Comment("Maximum QUIESCE mutation-freeze window in milliseconds for 0x20 Pre-Warm Atomic Cutover before rollback (must be >= 100, default 1500).")
+            @Comment("Maximum QUIESCE mutation-freeze window in milliseconds for 0x20 Pre-Warm Atomic Cutover before\n"
+                + "rollback (must be >= 100, default 1500).")
             public long leaseTransferQuiesceTimeoutMs = 1_500L;
 
             @Setting("locale-migration-enabled")
-            @Comment("Enables cooldown-gated, combat-frozen majority-locale lease migration via 0x20 cutover (goldleaf-ADR-036 §3.9.5, leafshard-ADR-005).")
+            @Comment("Enables cooldown-gated, combat-frozen majority-locale lease migration via 0x20 cutover\n"
+                + "(leafshard-).")
             public boolean localeMigrationEnabled = true;
 
             @Setting("locale-migration-majority-ratio")
-            @Comment("Minimum dominant-locale player share in [0.50, 1.00] required to trigger majority-locale lease migration (default 0.75).")
+            @Comment("Minimum dominant-locale player share in [0.50, 1.00] required to trigger majority-locale lease\n"
+                + "migration (default 0.75).")
             public double localeMigrationMajorityRatio = 0.75D;
 
             @Setting("locale-migration-cooldown-sec")
-            @Comment("Continuous dominance window in seconds before migrating a region lease to a dominant locale (must be >= 1, default 60).")
+            @Comment("Continuous dominance window in seconds before migrating a region lease to a dominant locale\n"
+                + "(must be >= 1, default 60).")
             public int localeMigrationCooldownSec = 60;
 
             @Setting("locale-migration-combat-freeze-ms")
-            @Comment("Freeze window in milliseconds after cross-shard 0x12 combat during which locale lease migration is suppressed (must be >= 0, default 10000).")
+            @Comment("Freeze window in milliseconds after cross-shard 0x12 combat during which locale lease\n"
+                + "migration is suppressed (must be >= 0, default 10000).")
             public long localeMigrationCombatFreezeMs = 10_000L;
 
             @Setting("rebalance-enabled")
-            @Comment("Opt-in perimeter-penalized dynamic load rebalancing via 0x20 Pre-Warm Atomic Cutover (goldleaf-ADR-036 §3.1.2, default false).")
+            @Comment("Opt-in perimeter-penalized dynamic load rebalancing via 0x20 Pre-Warm Atomic Cutover (default\n"
+                + "false).")
             public boolean rebalanceEnabled = false;
 
             @Setting("rebalance-mspt-delta")
-            @Comment("Minimum MSPT delta (> 0.0) between overloaded local shard and underloaded peer to consider boundary migration (default 12.0).")
+            @Comment("Minimum MSPT delta (> 0.0) between overloaded local shard and underloaded peer to consider\n"
+                + "boundary migration (default 12.0).")
             public double rebalanceMsptDelta = 12.0D;
 
             @Setting("rebalance-hold-sec")
@@ -399,28 +941,35 @@ public final class GoldLeafConfig {
             public int rebalanceCooldownSec = 120;
 
             @Setting("seam-perimeter-weight")
-            @Comment("Beta penalty weight (>= 0.0) on SeamPerimeter in Cost = alpha * LoadImbalance + beta * SeamPerimeter (default 1.5).")
+            @Comment("Beta penalty weight (>= 0.0) on SeamPerimeter in Cost = alpha * LoadImbalance + beta *\n"
+                + "SeamPerimeter (default 1.5).")
             public double seamPerimeterWeight = 1.5D;
 
             @ConfigSerializable
             public static final class StaticTerritory {
 
                 @Setting("world")
+                @Comment("Dimension identifier for this static territory band (default 'minecraft:overworld').")
                 public String world = "minecraft:overworld";
 
                 @Setting("min-region-x")
+                @Comment("Inclusive minimum 512x512 region X coordinate assigned to this territory.")
                 public int minRegionX = 0;
 
                 @Setting("max-region-x")
+                @Comment("Inclusive maximum 512x512 region X coordinate assigned to this territory.")
                 public int maxRegionX = 0;
 
                 @Setting("min-region-z")
+                @Comment("Inclusive minimum 512x512 region Z coordinate assigned to this territory.")
                 public int minRegionZ = 0;
 
                 @Setting("max-region-z")
+                @Comment("Inclusive maximum 512x512 region Z coordinate assigned to this territory.")
                 public int maxRegionZ = 0;
 
                 @Setting("primary-shard")
+                @Comment("Shard node-id that owns this region band as primary.")
                 public String primaryShard = "";
             }
         }
@@ -429,15 +978,18 @@ public final class GoldLeafConfig {
         public static final class Visibility {
 
             @Setting("enabled")
-            @Comment("Enables cross-shard resident replica ServerPlayer visibility and promote/demote-in-place handoffs when sharding is enabled (default true).")
+            @Comment("Enables cross-shard resident replica ServerPlayer visibility and promote/demote-in-place\n"
+                + "handoffs when sharding is enabled (default true).")
             public boolean enabled = true;
 
             @Setting("view-distance-blocks")
-            @Comment("Maximum horizontal distance in blocks at which a remote player is materialized as a resident replica ServerPlayer near local viewers ([16, 512], default 128).")
+            @Comment("Maximum horizontal distance in blocks at which a remote player is materialized as a resident\n"
+                + "replica ServerPlayer near local viewers ([16, 512], default 128).")
             public int viewDistanceBlocks = 128;
 
             @Setting("max-visible-shadow-players")
-            @Comment("Maximum concurrent resident replica ServerPlayer entities materialized per shard ([0, 256], default 40).")
+            @Comment("Maximum concurrent resident replica ServerPlayer entities materialized per shard ([0, 256],\n"
+                + "default 40).")
             public int maxVisibleShadowPlayers = 40;
 
             @Setting("sync-tab-list")
@@ -445,7 +997,8 @@ public final class GoldLeafConfig {
             public boolean syncTabList = true;
 
             @Setting("broadcast-interval-ms")
-            @Comment("Off-tick interval in milliseconds for batched 0x1C player kinematic broadcasts ([50, 1000], default 100).")
+            @Comment("Off-tick interval in milliseconds for batched 0x1C player kinematic broadcasts ([50, 1000],\n"
+                + "default 100).")
             public int broadcastIntervalMs = 100;
         }
 
@@ -453,59 +1006,73 @@ public final class GoldLeafConfig {
         public static final class Storage {
 
             @Setting("enforce-lease-write-fence")
-            @Comment("When sharding is enabled, refuses local .lca disk writes for chunks in remotely leased sections so halo chunks never amplify local disk or SSD TBW (default true).")
+            @Comment("When sharding is enabled, refuses local .lca disk writes for chunks in remotely leased\n"
+                + "sections so halo chunks never amplify local disk or SSD TBW (default true).")
             public boolean enforceLeaseWriteFence = true;
 
             @Setting("cold-store-dir")
-            @Comment("Optional shared POSIX/NFS/CephFS/local directory backing the cold durable .lca origin store (blank disables cold store).")
+            @Comment("Optional shared POSIX/NFS/CephFS/local directory backing the cold durable .lca origin store\n"
+                + "(blank disables cold store).")
             public String coldStoreDir = "";
 
             @Setting("local-nvme-cache-max-mb")
-            @Comment("Maximum local NVMe .lca cache size in MiB before fail-closed LRU eviction removes closed, unowned, cold-synced regions (0 = unlimited).")
+            @Comment("Maximum local NVMe .lca cache size in MiB before fail-closed LRU eviction removes closed,\n"
+                + "unowned, cold-synced regions (0 = unlimited).")
             public long localNvmeCacheMaxMb = 0L;
 
             @Setting("cold-sync-interval-sec")
-            @Comment("Background off-tick interval in seconds for flushing dirty .lca regions to the cold store and running LRU eviction (must be >= 5).")
+            @Comment("Background off-tick interval in seconds for flushing dirty .lca regions to the cold store and\n"
+                + "running LRU eviction (must be >= 5).")
             public int coldSyncIntervalSec = 60;
 
             @Setting("inline-player-state-handoff")
-            @Comment("Transfers compressed player NBT snapshots inline over LSHD 0x15 during cross-shard handoffs so inventory and position carry over atomically (default true).")
+            @Comment("Transfers compressed player NBT snapshots inline over 0x15 during cross-shard handoffs so\n"
+                + "inventory and position carry over atomically (default true).")
             public boolean inlinePlayerStateHandoff = true;
 
             @Setting("shared-playerdata-dir")
-            @Comment("Optional shared POSIX/NFS directory for authoritative playerdata/<uuid>.dat across shards (blank uses each server's local world/playerdata).")
+            @Comment("Optional shared POSIX/NFS directory for authoritative playerdata/<uuid>.dat across shards\n"
+                + "(blank uses each server's local world/playerdata).")
             public String sharedPlayerdataDir = "";
 
             @Setting("cold-upload-max-mbps")
-            @Comment("Maximum off-tick bandwidth in Mbps for uploading dirty .lca regions to the cold store (0 = unlimited, default 240 Mbps / 30 MB/s; S-005).")
+            @Comment("Maximum off-tick bandwidth in Mbps for uploading dirty .lca regions to the cold store (0 =\n"
+                + "unlimited, default 240 Mbps / 30 MiB/s).")
             public int coldUploadMaxMbps = 240;
 
             @Setting("overlap-ring-regions")
-            @Comment("Number of 32x32 .lca region rings around active remote leases or live subscriptions pinned on local NVMe against LRU eviction (0..4, default 1).")
+            @Comment("Number of 32x32 .lca region rings around active remote leases or live subscriptions pinned on\n"
+                + "local NVMe against LRU eviction (0..4, default 1).")
             public int overlapRingRegions = 1;
 
             @Setting("peer-delta-sync-enabled")
-            @Comment("When true, prefers peer-to-peer chunk-hash manifest delta sync (0x19/0x1A) before falling back to cold-store region fetches (default true).")
+            @Comment("When true, prefers peer-to-peer chunk-hash manifest delta sync (0x19/0x1A) before falling back\n"
+                + "to cold-store region fetches (default true).")
             public boolean peerDeltaSyncEnabled = true;
 
             @Setting("cold-store-mode")
-            @Comment("Cold archive backend mode: FILESYSTEM (shared POSIX/NFS cold-store-dir, default) or ERASURE_CODED_PEER (NAS-less RAID-5/6 Reed-Solomon peer archive, goldleaf-ADR-036 §3.7).")
+            @Comment("Cold archive backend mode: FILESYSTEM (shared POSIX/NFS cold-store-dir, default) or\n"
+                + "ERASURE_CODED_PEER (NAS-less RAID-5/6 Reed-Solomon peer archive).")
             public String coldStoreMode = "FILESYSTEM";
 
             @Setting("erasure-shard-dir")
-            @Comment("Local NVMe directory storing GLEC erasure-coded cold fragments when cold-store-mode is ERASURE_CODED_PEER (blank defaults to ./goldleaf-cold-ec).")
+            @Comment("Local NVMe directory storing GLEC erasure-coded cold fragments when cold-store-mode is\n"
+                + "ERASURE_CODED_PEER (blank defaults to./goldleaf-cold-ec).")
             public String erasureShardDir = "";
 
             @Setting("erasure-data-shards")
-            @Comment("Reed-Solomon data shard count k for ERASURE_CODED_PEER cold archiving ([1, 16], default 2 for 3-node RAID-5).")
+            @Comment("Reed-Solomon data shard count k for ERASURE_CODED_PEER cold archiving ([1, 16], default 2 for\n"
+                + "3-node RAID-5).")
             public int erasureDataShards = 2;
 
             @Setting("erasure-parity-shards")
-            @Comment("Reed-Solomon parity shard count m for ERASURE_CODED_PEER cold archiving ([1, 8], default 1; use 2 for RAID-6 on 6+ nodes).")
+            @Comment("Reed-Solomon parity shard count m for ERASURE_CODED_PEER cold archiving ([1, 8], default 1;\n"
+                + "use 2 for RAID-6 on 6+ nodes).")
             public int erasureParityShards = 1;
 
             @Setting("erasure-rpc-timeout-ms")
-            @Comment("Per-operation timeout in milliseconds for 0x21 erasure-coded fragment peer RPCs (must be > 0, default 5000).")
+            @Comment("Per-operation timeout in milliseconds for erasure-coded fragment peer RPCs (must be > 0,\n"
+                + "default 5000).")
             public long erasureRpcTimeoutMs = 5_000L;
         }
     }
@@ -514,7 +1081,8 @@ public final class GoldLeafConfig {
     public static final class NativeAccel {
 
         @Setting("enabled")
-        @Comment("Enables Tier 1 native C11/SIMD acceleration via JDK 25 FFM when libgoldleaf_native passes ABI verification.")
+        @Comment("Enables native C11/SIMD acceleration via JDK 25 FFM when libgoldleaf_native passes ABI\n"
+            + "verification.")
         public boolean enabled = true;
 
         @Setting("offheap-slab-max-mb")
@@ -522,8 +1090,19 @@ public final class GoldLeafConfig {
         public int offheapSlabMaxMb = 64;
 
         @Setting("lca-codec")
-        @Comment("Enables native flat-bitpack and Delta-Roaring codec acceleration in anvil-api via LcaNativeCodecSpi.")
+        @Comment("Enables native flat-bitpack and Delta-Roaring codec acceleration in anvil-api via\n"
+            + "LcaNativeCodecSpi.")
         public boolean lcaCodec = true;
+
+        @Setting("pitr-codec")
+        @Comment("Enables native octant/section bitpack and SEC-DED (72,64) acceleration in anvil-api via\n"
+            + "LcpNativeCodecSpi.")
+        public boolean pitrCodec = true;
+
+        @Setting("audit-codec")
+        @Comment("Enables native zero-LZ causal AST SoA chunk encode acceleration in anvil-api via\n"
+            + "LcauNativeCodecSpi.")
+        public boolean auditCodec = true;
 
         @Setting("anti-xray")
         @Comment("Enables native 4,096-voxel Anti-Xray 6-neighbor occlusion acceleration in LcaAntiXrayFastPath.")
@@ -546,15 +1125,19 @@ public final class GoldLeafConfig {
         public boolean explosionRaycast = true;
 
         @Setting("page-cache-advisor-enabled")
-        @Comment("JDK 25 FFM posix_fadvise(POSIX_FADV_DONTNEED) off-thread page-cache eviction for flushed .lca region files, auto-gated to Linux cgroup v2 containers when page-cache-advisor-auto-detect-cgroup-v2 is true (default true; goldleaf-ADR-038).")
+        @Comment("JDK 25 FFM posix_fadvise(POSIX_FADV_DONTNEED) off-thread page-cache eviction for flushed .lca\n"
+            + "region files, auto-gated to Linux cgroup v2 containers when\n"
+            + "page-cache-advisor-auto-detect-cgroup-v2 is true (default true).")
         public boolean pageCacheAdvisorEnabled = true;
 
         @Setting("page-cache-advisor-auto-detect-cgroup-v2")
-        @Comment("When page-cache-advisor-enabled is true, inspects /sys/fs/cgroup/memory.max so page-cache eviction targets memory-capped containers (default true; goldleaf-ADR-038).")
+        @Comment("When page-cache-advisor-enabled is true, inspects /sys/fs/cgroup/memory.max so page-cache\n"
+            + "eviction targets memory-capped containers (default true).")
         public boolean pageCacheAdvisorAutoDetectCgroupV2 = true;
 
         @Setting("page-cache-advisor-min-file-bytes")
-        @Comment("Minimum .lca region file size in bytes before advising POSIX_FADV_DONTNEED (>= 0, default 65536; goldleaf-ADR-038).")
+        @Comment("Minimum .lca region file size in bytes before advising POSIX_FADV_DONTNEED (>= 0, default\n"
+            + "65536).")
         public long pageCacheAdvisorMinFileBytes = 65_536L;
     }
 
@@ -562,10 +1145,8 @@ public final class GoldLeafConfig {
     public static final class Threading {
 
         @Setting("auto-tune-workstation")
-        @Comment(
-            "When true and paper-global.yml threaded-regions.threads <= 0, unlocks multi-region\n"
-                + "tick parallelism on 4-8+ core machines instead of collapsing to 1 tick thread."
-        )
+        @Comment("When true and paper-global.yml threaded-regions.threads <= 0, unlocks multi-region tick\n"
+            + "parallelism on 4-8+ core machines instead of collapsing to 1 tick thread.")
         public boolean autoTuneWorkstation = true;
 
         @Setting("min-auto-threads")
@@ -577,111 +1158,140 @@ public final class GoldLeafConfig {
         public int maxAutoThreads = -1;
 
         @Setting("max-chunk-task-drain-ms")
-        @Comment("Soft per-tick time budget in milliseconds for draining queued chunk tasks in RegionizedTaskQueue#drainTasks() (overflow drains in inter-tick slack; 0 disables, default 12).")
+        @Comment("Soft per-tick time budget in milliseconds for draining queued chunk tasks in\n"
+            + "RegionizedTaskQueue#drainTasks (overflow drains in inter-tick slack; 0 disables, default 12).")
         public int maxChunkTaskDrainMs = 12;
 
         @Setting("region-chunk-pacer-enabled")
-        @Comment("Enables per-region predict-api closed-loop chunk pacing, tickingQueue simultaneity damping, and multi-player water-filling fairness (goldleaf-ADR-033, default true).")
+        @Comment("Enables per-region predict-api closed-loop chunk pacing, tickingQueue simultaneity damping,\n"
+            + "and multi-player water-filling fairness (default true).")
         public boolean regionChunkPacerEnabled = true;
 
         @Setting("region-pacer-target-mspt-ms")
-        @Comment("Per-region MSPT target in milliseconds for AimdLimiter and BudgetPacer headroom gating (valid range [15.0, 48.0], default 38.0; goldleaf-ADR-033).")
+        @Comment("Per-region MSPT target in milliseconds for AimdLimiter and BudgetPacer headroom gating (valid\n"
+            + "range [15.0, 48.0], default 38.0).")
         public double regionPacerTargetMsptMs = 38.0D;
 
         @Setting("region-pacer-min-scale")
-        @Comment("Lower floor for per-region AimdLimiter pacing scale (valid range [0.05, 1.0], default 0.15; goldleaf-ADR-033).")
+        @Comment("Lower floor for per-region AimdLimiter pacing scale (valid range [0.05, 1.0], default 0.15).")
         public double regionPacerMinScale = 0.15D;
 
         @Setting("region-pacer-base-ticking-promotions")
-        @Comment("Base per-player tickingQueue promotions per tick when region pacing is active (valid range [1, 64], default 8; goldleaf-ADR-033).")
+        @Comment("Base per-player tickingQueue promotions per tick when region pacing is active (valid range [1,\n"
+            + "64], default 8).")
         public int regionPacerBaseTickingPromotions = 8;
 
         @Setting("region-pacer-min-ticking-promotions")
-        @Comment("Guaranteed minimum tickingQueue promotions per tick per player with ready chunks (valid range [1, 16], default 1; goldleaf-ADR-033).")
+        @Comment("Guaranteed minimum tickingQueue promotions per tick per player with ready chunks (valid range\n"
+            + "[1, 16], default 1).")
         public int regionPacerMinTickingPromotions = 1;
 
         @Setting("scratch-pool-enabled")
-        @Comment("Enables TickThread-scoped reusable scratch pools for pathfinding, collision, and entity push queries (goldleaf-ADR-037, default true).")
+        @Comment("Enables TickThread-scoped reusable scratch pools for pathfinding, collision, and entity push\n"
+            + "queries (default true).")
         public boolean scratchPoolEnabled = true;
 
         @Setting("scratch-pool-shrink-interval-ticks")
-        @Comment("Tick interval between high-water-mark trimming passes on TickThread scratch pools (must be >= 20, default 1200; goldleaf-ADR-037).")
+        @Comment("Tick interval between high-water-mark trimming passes on TickThread scratch pools (must be >=\n"
+            + "20, default 1200).")
         public int scratchPoolShrinkIntervalTicks = 1_200;
 
         @Setting("dynamic-simulation-distance-enabled")
-        @Comment("Opt-in per-region closed-loop dynamic simulation distance clamped to [dynamic-sim-min-distance, configured simulation-distance] without shrinking view-distance (default false; goldleaf-ADR-038).")
+        @Comment("Opt-in per-region closed-loop dynamic simulation distance clamped to\n"
+            + "[dynamic-sim-min-distance, configured simulation-distance] without shrinking view-distance\n"
+            + "(default false).")
         public boolean dynamicSimulationDistanceEnabled = false;
 
         @Setting("dynamic-sim-min-distance")
-        @Comment("Minimum effective simulation distance floor when dynamic simulation distance is active (>= 2, default 4; goldleaf-ADR-038).")
+        @Comment("Minimum effective simulation distance floor when dynamic simulation distance is active (>= 2,\n"
+            + "default 4).")
         public int dynamicSimMinDistance = 4;
 
         @Setting("dynamic-sim-pressure-mspt-ms")
-        @Comment("Region EWMA MSPT threshold in milliseconds triggering dynamic simulation-distance step-down ([15.0, 48.0], default 40.0; goldleaf-ADR-038).")
+        @Comment("Region EWMA MSPT threshold in milliseconds triggering dynamic simulation-distance step-down\n"
+            + "([15.0, 48.0], default 40.0).")
         public double dynamicSimPressureMsptMs = 40.0D;
 
         @Setting("dynamic-sim-heap-trigger-ratio")
-        @Comment("JVM heap occupancy ratio triggering dynamic simulation-distance step-down ((0.0, 1.0], default 0.75; goldleaf-ADR-038).")
+        @Comment("JVM heap occupancy ratio triggering dynamic simulation-distance step-down ((0.0, 1.0], default\n"
+            + "0.75).")
         public double dynamicSimHeapTriggerRatio = 0.75D;
 
         @Setting("dynamic-sim-slab-trigger-ratio")
-        @Comment("Off-heap ActiveSlab occupancy ratio triggering dynamic simulation-distance step-down ((0.0, 1.0], default 0.80; goldleaf-ADR-038).")
+        @Comment("Off-heap ActiveSlab occupancy ratio triggering dynamic simulation-distance step-down ((0.0,\n"
+            + "1.0], default 0.80).")
         public double dynamicSimSlabTriggerRatio = 0.80D;
 
         @Setting("dynamic-sim-step-down-hold-ticks")
-        @Comment("Consecutive pressured ticks required before stepping dynamic simulation distance down by 1 (>= 1, default 40; goldleaf-ADR-038).")
+        @Comment("Consecutive pressured ticks required before stepping dynamic simulation distance down by 1 (>=\n"
+            + "1, default 40).")
         public int dynamicSimStepDownHoldTicks = 40;
 
         @Setting("dynamic-sim-step-up-calm-ticks")
-        @Comment("Consecutive calm ticks required before stepping dynamic simulation distance up by 1 (>= 1, default 200; goldleaf-ADR-038).")
+        @Comment("Consecutive calm ticks required before stepping dynamic simulation distance up by 1 (>= 1,\n"
+            + "default 200).")
         public int dynamicSimStepUpCalmTicks = 200;
 
         @Setting("dynamic-sim-pin-contraptions")
-        @Comment("Retains TICK_TICKET_LEVEL on outer chunks satisfying the 4-rule non-sticky mechanical contraption predicate when dynamic simulation distance shrinks (default true; goldleaf-ADR-038).")
+        @Comment("Retains TICK_TICKET_LEVEL on outer chunks satisfying the 4-rule non-sticky mechanical\n"
+            + "contraption predicate when dynamic simulation distance shrinks (default true).")
         public boolean dynamicSimPinContraptions = true;
 
         @Setting("dynamic-sim-pin-emergency-mspt-ms")
-        @Comment("Region EWMA MSPT ceiling at or above which automatic contraption pinning yields to protect tick stability (> 0.0, default 48.0; goldleaf-ADR-038).")
+        @Comment("Region EWMA MSPT ceiling at or above which automatic contraption pinning yields to protect\n"
+            + "tick stability (> 0.0, default 48.0).")
         public double dynamicSimPinEmergencyMsptMs = 48.0D;
 
         @Setting("dynamic-sim-max-pinned-chunks")
-        @Comment("Hard cap on simultaneously pinned contraption chunks per region (>= 1, default 64; goldleaf-ADR-038, S-002).")
+        @Comment("Hard cap on simultaneously pinned contraption chunks per region (>= 1, default 64).")
         public int dynamicSimMaxPinnedChunks = 64;
 
         @Setting("defer-unloaded-regionizer-stubs")
-        @Comment("Defers empty INACCESSIBLE level 34..44 NewChunkHolder stubs from ThreadedRegionizer until ticketLevel <= 33 or chunk/entity/POI data attaches, with Global Region stub drain (default true; goldleaf-ADR-039).")
+        @Comment("Defers empty INACCESSIBLE level 34..44 NewChunkHolder stubs from ThreadedRegionizer until\n"
+            + "ticketLevel <= 33 or chunk/entity/POI data attaches, with Global Region stub drain (default\n"
+            + "true).")
         public boolean deferUnloadedRegionizerStubs = true;
 
         @Setting("simulation-only-regionizer-admission")
-        @Comment("Admits only simulation chunks (ticketLevel <= 32), their 1-chunk collision/fluid neighbor halo, and chunks holding non-visual tickets into ThreadedRegionizer, cleanly demoting pure player visual-ring Level 33 chunks once clean and read-only (default true; goldleaf-ADR-046, REGION-04, REGION-05).")
+        @Comment("Admits only simulation chunks (ticketLevel <= 32), their 1-chunk collision/fluid neighbor\n"
+            + "halo, and chunks holding non-visual tickets into ThreadedRegionizer, demoting pure player\n"
+            + "visual-ring Level 33 chunks once clean and read-only (default true).")
         public boolean simulationOnlyRegionizerAdmission = true;
 
         @Setting("intra-region-read-fanout-enabled")
-        @Comment("Phase-Split Read-Only dynamic intra-region parallelism borrowing idle tick threads for zero-event NaturalSpawner pre-filtering and parallel off-heap EntityComputeSlab slices (default true; goldleaf-ADR-039, goldleaf-ADR-041).")
+        @Comment("Phase-Split Read-Only dynamic intra-region parallelism borrowing idle tick threads for\n"
+            + "zero-event NaturalSpawner pre-filtering and parallel off-heap EntityComputeSlab slices\n"
+            + "(default true).")
         public boolean intraRegionReadFanoutEnabled = true;
 
         @Setting("intra-region-read-fanout-enter-mspt")
-        @Comment("Region rolling 5s MSPT threshold (ms) to engage read-only intra-region fan-out ([5.0, 200.0], default 35.0; goldleaf-ADR-039).")
+        @Comment("Region rolling 5s MSPT threshold (ms) to engage read-only intra-region fan-out ([5.0, 200.0],\n"
+            + "default 35.0).")
         public double intraRegionReadFanoutEnterMspt = 35.0D;
 
         @Setting("intra-region-read-fanout-exit-mspt")
-        @Comment("Region rolling 5s MSPT threshold (ms) to disengage read-only intra-region fan-out ([1.0, enter-mspt], default 25.0; goldleaf-ADR-039).")
+        @Comment("Region rolling 5s MSPT threshold (ms) to disengage read-only intra-region fan-out ([1.0,\n"
+            + "enter-mspt], default 25.0).")
         public double intraRegionReadFanoutExitMspt = 25.0D;
 
         @Setting("intra-region-read-fanout-max-workers")
-        @Comment("Maximum background daemon workers borrowed from idle tick-thread headroom for read-only intra-region fan-out (0 = auto-scale to idle tick threads up to 16, [0, 32], default 0; goldleaf-ADR-039).")
+        @Comment("Maximum background daemon workers borrowed from idle tick-thread headroom for read-only\n"
+            + "intra-region fan-out (0 = auto-scale to idle tick threads up to 16, [0, 32], default 0).")
         public int intraRegionReadFanoutMaxWorkers = 0;
 
         @Setting("contextual-region-splitting-enabled")
-        @Comment("Load- and idle-thread-gated Empty-Halo Seam Split heuristics in ThreadedRegionizer (default true; goldleaf-ADR-041).")
+        @Comment("Load- and idle-thread-gated Empty-Halo Seam Split heuristics in ThreadedRegionizer (default\n"
+            + "true).")
         public boolean contextualRegionSplittingEnabled = true;
 
         @Setting("contextual-region-split-enter-mspt")
-        @Comment("Region rolling 5s MSPT threshold (ms) to engage contextual Empty-Halo Seam Split ([5.0, 200.0], default 35.0; goldleaf-ADR-041).")
+        @Comment("Region rolling 5s MSPT threshold (ms) to engage contextual Empty-Halo Seam Split ([5.0,\n"
+            + "200.0], default 35.0).")
         public double contextualRegionSplitEnterMspt = 35.0D;
 
         @Setting("contextual-region-split-cooldown-seconds")
-        @Comment("Per-region split/merge hysteresis cooldown in seconds preventing repeated oscillation ([5, 300], default 20; goldleaf-ADR-041).")
+        @Comment("Per-region split/merge hysteresis cooldown in seconds preventing repeated oscillation ([5,\n"
+            + "300], default 20).")
         public int contextualRegionSplitCooldownSeconds = 20;
     }
 
@@ -693,7 +1303,7 @@ public final class GoldLeafConfig {
         public boolean logHardwareEnvelopeOnStartup = true;
 
         @Setting("chunk-telemetry-spi")
-        @Comment("Exposes Layer 1 chunk telemetry and ChunkExecutionMask SPI (idle cost ~0 ns, ADR-006).")
+        @Comment("Exposes read-only region tick-phase and chunk activity telemetry SPI (idle cost ~0 ns).")
         public boolean chunkTelemetrySpi = true;
 
         @Setting("chunk-telemetry-max-listeners")
@@ -701,15 +1311,33 @@ public final class GoldLeafConfig {
         public int chunkTelemetryMaxListeners = 4;
 
         @Setting("plugin-safety-preflight")
-        @Comment("Runs off-thread zero-classloading plugin archive preflight discovery at boot (ADR-007).")
+        @Comment("Runs off-thread zero-classloading plugin archive preflight discovery at boot.")
         public boolean pluginSafetyPreflight = true;
 
         @Setting("plugin-safety-preflight-fail-closed")
-        @Comment("When true, aborts startup on corrupt plugin archives or critical preflight hazards (CI strict mode).")
+        @Comment("When true, aborts startup on corrupt plugin archives or critical preflight hazards (CI strict\n"
+            + "mode).")
         public boolean pluginSafetyPreflightFailClosed = false;
 
+        @Setting("plugin-security-preflight")
+        @Comment("Opt-in boot-time emission of static bytecode security findings (backdoors/droppers and\n"
+            + "reachable CWE rules) into startup preflight reports (default false; always enabled by default\n"
+            + "in --audit-plugins CLI).")
+        public boolean pluginSecurityPreflight = false;
+
+        @Setting("plugin-security-block-backdoors")
+        @Comment("Opt-in intake-time rejection of plugins containing confirmed force-OP backdoors or covert\n"
+            + "Stage-2 classloader droppers unless allowlisted by SHA-256 (default false).")
+        public boolean pluginSecurityBlockBackdoors = false;
+
+        @Setting("plugin-security-allowlist-sha256")
+        @Comment("Explicit lowercase 64-hex SHA-256 digests of operator-verified plugin JARs exempted from\n"
+            + "confirmed backdoor/dropper blocking (logs WARN when matched).")
+        public java.util.List<String> pluginSecurityAllowlistSha256 = new java.util.ArrayList<>();
+
         @Setting("runtime-hazard-hooks")
-        @Comment("Opt-in O(1) tick-thread runtime hazard counters and callbacks for LeafFuzz / QA (false in production).")
+        @Comment("Opt-in O(1) tick-thread runtime hazard counters and callbacks for LeafFuzz / QA (false in\n"
+            + "production).")
         public boolean runtimeHazardHooks = false;
 
         @Setting("runtime-hazard-stall-threshold-ms")
@@ -717,55 +1345,61 @@ public final class GoldLeafConfig {
         public int runtimeHazardStallThresholdMs = 100;
 
         @Setting("watchdog-enriched-context")
-        @Comment("Appends lock-free region, nearby player, hot-chunk (ADR-006), and preflight-plugin (ADR-007) context to FoliaWatchdogThread dumps (ADR-011).")
+        @Comment("Appends lock-free region, nearby player, hot-chunk, and preflight-plugin context to\n"
+            + "FoliaWatchdogThread dumps.")
         public boolean watchdogEnrichedContext = true;
 
         @Setting("watchdog-max-players")
-        @Comment("Maximum nearby players listed per stalled region in watchdog dumps (must be >= 1; ADR-011).")
+        @Comment("Maximum nearby players listed per stalled region in watchdog dumps (must be >= 1).")
         public int watchdogMaxPlayers = 8;
 
         @Setting("watchdog-top-hot-chunks")
-        @Comment("Maximum hot chunks ranked by ChunkActivityCounters in watchdog dumps (must be >= 1; ADR-011).")
+        @Comment("Maximum hot chunks ranked by ChunkActivityCounters in watchdog dumps (must be >= 1).")
         public int watchdogTopHotChunks = 5;
 
         @Setting("live-region-hud-enabled")
-        @Comment("Allows permissioned admins to toggle the zero-idle-overhead live region HUD (/goldleaf hud; ADR-011).")
+        @Comment("Allows permissioned admins to toggle the zero-idle-overhead live region HUD (goldleaf hud).")
         public boolean liveRegionHudEnabled = true;
 
         @Setting("live-region-hud-interval-ticks")
-        @Comment("Update interval in ticks for subscribed live region HUDs (must be >= 1; ADR-011).")
+        @Comment("Update interval in ticks for subscribed live region HUDs (must be >= 1).")
         public int liveRegionHudIntervalTicks = 20;
 
         @Setting("startup-summary-enabled")
-        @Comment("Logs one concise startup summary covering hardware threads, active storage format + converter, and plugin preflight counts (ADR-011).")
+        @Comment("Logs one concise startup summary covering hardware threads, active storage format + converter,\n"
+            + "and plugin preflight counts.")
         public boolean startupSummaryEnabled = true;
 
         @Setting("boot-telemetry-enabled")
-        @Comment("Records monotonic boot/shutdown phase spans and logs slow plugin onEnable attribution (ADR-016).")
+        @Comment("Records monotonic boot/shutdown phase spans and logs slow plugin onEnable attribution.")
         public boolean bootTelemetryEnabled = true;
 
         @Setting("boot-telemetry-slow-plugin-ms")
-        @Comment("Minimum plugin onEnable duration in milliseconds reported in the boot waterfall slow-plugin list (must be >= 1; ADR-016).")
+        @Comment("Minimum plugin onEnable duration in milliseconds reported in the boot waterfall slow-plugin\n"
+            + "list (must be >= 1).")
         public int bootTelemetrySlowPluginMs = 250;
 
         @Setting("shutdown-non-daemon-thread-audit")
-        @Comment("Audits lingering non-daemon threads at the end of server shutdown to diagnose /stop hangs (ADR-016).")
+        @Comment("Audits lingering non-daemon threads at the end of server shutdown to diagnose /stop hangs.")
         public boolean shutdownNonDaemonThreadAudit = true;
 
         @Setting("plugin-io-prefetch-enabled")
-        @Comment("Pre-faults plugins/*.jar and plugins/*/*.yml into the OS page cache on bounded daemon workers before loadPlugins (ADR-016).")
+        @Comment("Pre-faults plugins/*.jar and plugins/*/*.yml into the OS page cache on bounded daemon workers\n"
+            + "before loadPlugins.")
         public boolean pluginIoPrefetchEnabled = true;
 
         @Setting("plugin-io-prefetch-threads")
-        @Comment("Maximum bounded daemon worker threads for boot-time plugin JAR/YAML page-cache prefetch (must be in [1, 16]; ADR-016).")
+        @Comment("Maximum bounded daemon worker threads for boot-time plugin JAR/YAML page-cache prefetch (must\n"
+            + "be in [1, 16]).")
         public int pluginIoPrefetchThreads = 4;
 
         @Setting("plugin-io-prefetch-max-file-bytes")
-        @Comment("Maximum bytes prefetched per individual plugin file (must be >= 1048576; ADR-016).")
+        @Comment("Maximum bytes prefetched per individual plugin file (must be >= 1048576).")
         public long pluginIoPrefetchMaxFileBytes = 64L * 1024L * 1024L;
 
         @Setting("plugin-io-prefetch-max-total-bytes")
-        @Comment("Maximum aggregate bytes prefetched across all plugin files during boot (must be >= plugin-io-prefetch-max-file-bytes; ADR-016).")
+        @Comment("Maximum aggregate bytes prefetched across all plugin files during boot (must be >=\n"
+            + "plugin-io-prefetch-max-file-bytes).")
         public long pluginIoPrefetchMaxTotalBytes = 512L * 1024L * 1024L;
     }
 
@@ -773,39 +1407,39 @@ public final class GoldLeafConfig {
     public static final class Protocols {
 
         @Setting("servux-enabled")
-        @Comment("Opt-in Servux protocol support for MiniHUD/Litematica structures and metadata (default false; ADR-010).")
+        @Comment("Opt-in Servux protocol support for MiniHUD/Litematica structures and metadata (default false).")
         public boolean servuxEnabled = false;
 
         @Setting("servux-max-structure-radius")
-        @Comment("Maximum chunk radius for Servux structure bounding-box queries (must be >= 1; ADR-010).")
+        @Comment("Maximum chunk radius for Servux structure bounding-box queries (must be >= 1).")
         public int servuxMaxStructureRadius = 128;
 
         @Setting("syncmatica-enabled")
-        @Comment("Opt-in Syncmatica shared schematic synchronization with async disk I/O (default false; ADR-010).")
+        @Comment("Opt-in Syncmatica shared schematic synchronization with async disk I/O (default false).")
         public boolean syncmaticaEnabled = false;
 
         @Setting("syncmatica-max-file-bytes")
-        @Comment("Maximum allowed schematic file size in bytes for Syncmatica uploads (must be >= 1024; ADR-010).")
+        @Comment("Maximum allowed schematic file size in bytes for Syncmatica uploads (must be >= 1024).")
         public int syncmaticaMaxFileBytes = 2 * 1024 * 1024;
 
         @Setting("jade-enabled")
-        @Comment("Opt-in Jade/WTHIT server-authoritative tooltip inspection within player reach (default false; ADR-010).")
+        @Comment("Opt-in Jade/WTHIT server-authoritative tooltip inspection within player reach (default false).")
         public boolean jadeEnabled = false;
 
         @Setting("appleskin-enabled")
-        @Comment("Opt-in AppleSkin saturation/exhaustion delta synchronization (default false; ADR-010).")
+        @Comment("Opt-in AppleSkin saturation/exhaustion delta synchronization (default false).")
         public boolean appleskinEnabled = false;
 
         @Setting("map-world-id-enabled")
-        @Comment("Opt-in XaeroMap/JourneyMap deterministic world/shard UUID announcement (default false; ADR-010).")
+        @Comment("Opt-in XaeroMap/JourneyMap deterministic world/shard UUID announcement (default false).")
         public boolean mapWorldIdEnabled = false;
 
         @Setting("max-payload-bytes")
-        @Comment("Hard per-channel custom payload byte cap enforced before handler dispatch (must be >= 256; ADR-010).")
+        @Comment("Hard per-channel custom payload byte cap enforced before handler dispatch (must be >= 256).")
         public int maxPayloadBytes = 1024 * 1024;
 
         @Setting("max-packets-per-second")
-        @Comment("Per-player token-bucket rate limit for technical protocol payloads per second (must be >= 1; ADR-010).")
+        @Comment("Per-player token-bucket rate limit for technical protocol payloads per second (must be >= 1).")
         public int maxPacketsPerSecond = 60;
     }
 
@@ -813,59 +1447,68 @@ public final class GoldLeafConfig {
     public static final class Lod {
 
         @Setting("enabled")
-        @Comment("Enables GoldLeaf's zero-copy .lca LOD supply channel (goldleaf:lod_v1) for Voxy and Distant Horizons companion clients (default false; goldleaf-ADR-052).")
+        @Comment("Enables GoldLeaf's direct .lca LOD supply channel (goldleaf:lod_v1) for Voxy and Distant\n"
+            + "Horizons companion clients (default false).")
         public boolean enabled = false;
 
         @Setting("max-radius-chunks")
-        @Comment("Maximum LOD streaming radius in chunks around each player ([16, 1024], default 256; goldleaf-ADR-052).")
+        @Comment("Maximum LOD streaming radius in chunks around each player ([16, 1024], default 256).")
         public int maxRadiusChunks = 256;
 
         @Setting("workers")
-        @Comment("Bounded daemon worker threads for off-tick .lca/VRAM LOD encoding ([1, 16], default 2; goldleaf-ADR-052, S-002).")
+        @Comment("Bounded daemon worker threads for off-tick .lca/VRAM LOD encoding ([1, 16], default 2).")
         public int workers = 2;
 
         @Setting("max-inflight-per-player")
-        @Comment("Maximum concurrent in-flight LOD chunk reads per player ([4, 1024], default 128; goldleaf-ADR-052).")
+        @Comment("Maximum concurrent in-flight LOD chunk reads per player ([4, 1024], default 128).")
         public int maxInflightPerPlayer = 128;
 
         @Setting("max-inflight-global")
-        @Comment("Maximum concurrent in-flight LOD chunk reads across all players ([16, 8192], default 512; goldleaf-ADR-052).")
+        @Comment("Maximum concurrent in-flight LOD chunk reads across all players ([16, 8192], default 512).")
         public int maxInflightGlobal = 512;
 
         @Setting("max-batch-size")
-        @Comment("Maximum chunk coordinates accepted in a single CHUNK_REQUEST_BATCH frame ([1, 128], default 64; goldleaf-ADR-052).")
+        @Comment("Maximum chunk coordinates accepted in a single CHUNK_REQUEST_BATCH frame ([1, 128], default\n"
+            + "64).")
         public int maxBatchSize = 64;
 
         @Setting("max-requests-per-second-per-player")
-        @Comment("Maximum LOD chunk requests accepted per player per second ([8, 8192], default 512; goldleaf-ADR-052).")
+        @Comment("Maximum LOD chunk requests accepted per player per second ([8, 8192], default 512).")
         public int maxRequestsPerSecondPerPlayer = 512;
 
         @Setting("max-bytes-per-second-per-player")
-        @Comment("Maximum outbound LOD wire bytes per player per second ([65536, 134217728], default 4194304 = 4 MiB/s; goldleaf-ADR-052).")
+        @Comment("Maximum outbound LOD wire bytes per player per second ([65536, 134217728], default 4194304 = 4\n"
+            + "MiB/s).")
         public int maxBytesPerSecondPerPlayer = 4 * 1024 * 1024;
 
         @Setting("realtime-updates-enabled")
-        @Comment("Pushes coalesced CHUNK_INVALIDATE notices when chunks inside a viewer's LOD radius mutate (default true; goldleaf-ADR-052).")
+        @Comment("Pushes coalesced CHUNK_INVALIDATE notices when chunks inside a viewer's LOD radius mutate\n"
+            + "(default true).")
         public boolean realtimeUpdatesEnabled = true;
 
         @Setting("sync-on-load-enabled")
-        @Comment("Allows clients to send local chunk epoch receipts to skip unchanged LOD chunks on rejoin (default true; goldleaf-ADR-052).")
+        @Comment("Allows clients to send local chunk epoch receipts to skip unchanged LOD chunks on rejoin\n"
+            + "(default true).")
         public boolean syncOnLoadEnabled = true;
 
         @Setting("surface-only-when-antixray")
-        @Comment("When Paper Anti-Xray is active on a world, restricts LOD frames to exposed/surface sections so underground ores are never leaked (default true; goldleaf-ADR-052).")
+        @Comment("When Paper Anti-Xray is active on a world, restricts LOD frames to exposed/surface sections so\n"
+            + "underground ores are never leaked (default true).")
         public boolean surfaceOnlyWhenAntixray = true;
 
         @Setting("distant-gen-enabled")
-        @Comment("Allows strictly rate-capped asynchronous generation of missing outer LOD chunks via GoldLeaf's chunk/GPU worldgen pipeline (default false; goldleaf-ADR-052).")
+        @Comment("Allows strictly rate-capped asynchronous generation of missing outer LOD chunks via GoldLeaf's\n"
+            + "chunk/GPU worldgen pipeline (default false).")
         public boolean distantGenEnabled = false;
 
         @Setting("distant-gen-max-per-second-per-player")
-        @Comment("Maximum missing LOD chunks queued for distant generation per player per second ([1, 1024], default 16; goldleaf-ADR-052).")
+        @Comment("Maximum missing LOD chunks queued for distant generation per player per second ([1, 1024],\n"
+            + "default 16).")
         public int distantGenMaxPerSecondPerPlayer = 16;
 
         @Setting("distant-gen-max-inflight-global")
-        @Comment("Global cap on concurrent distant-generation LOD chunk loads across all players ([1, 1024], default 64; goldleaf-ADR-052).")
+        @Comment("Global cap on concurrent distant-generation LOD chunk loads across all players ([1, 1024],\n"
+            + "default 64).")
         public int distantGenMaxInflightGlobal = 64;
     }
 
@@ -873,51 +1516,61 @@ public final class GoldLeafConfig {
     public static final class AntiExploit {
 
         @Setting("chunk-gen-backpressure-enabled")
-        @Comment("Enables adaptive per-player chunk-gen backpressure; zero effect below queue saturation watermark (ADR-012).")
+        @Comment("Enables adaptive per-player chunk-gen backpressure; zero effect below queue saturation\n"
+            + "watermark.")
         public boolean chunkGenBackpressureEnabled = true;
 
         @Setting("chunk-gen-saturation-watermark")
-        @Comment("In-flight world chunk-generation queue depth above which per-player debt pacing activates (must be >= 1, default 256 calibrated for 936-1730 cps SIMD/GPU generation and vd=16 single-player flight; ADR-012).")
+        @Comment("In-flight world chunk-generation queue depth above which per-player debt pacing activates\n"
+            + "(must be >= 1, default 256 calibrated for 936-1730 cps SIMD/GPU generation and vd=16\n"
+            + "single-player flight).")
         public int chunkGenSaturationWatermark = 256;
 
         @Setting("chunk-gen-min-send-distance")
-        @Comment("Retained for YAML compatibility (must be >= 2; ADR-012). Backpressure paces chunk generation rate only and does not shrink client view distance.")
+        @Comment("Retained for YAML compatibility (must be >= 2). Backpressure paces chunk generation rate only\n"
+            + "and does not shrink client view distance.")
         public int chunkGenMinSendDistance = 4;
 
         @Setting("chunk-gen-debt-decay-seconds")
-        @Comment("Half-life / decay window in seconds for per-player generation debt recovery (must be >= 1; ADR-012).")
+        @Comment("Half-life / decay window in seconds for per-player generation debt recovery (must be >= 1).")
         public int chunkGenDebtDecaySeconds = 15;
 
         @Setting("chunk-gen-heap-soft-ratio")
-        @Comment("JVM heap occupancy ratio ([0.50, 0.95], default 0.75) above which chunk generation smoothly paces down and speculative GPU priming pauses.")
+        @Comment("JVM heap occupancy ratio ([0.50, 0.95], default 0.75) above which chunk generation smoothly\n"
+            + "paces down and speculative GPU priming pauses.")
         public double chunkGenHeapSoftRatio = 0.75;
 
         @Setting("chunk-gen-heap-hard-ratio")
-        @Comment("JVM heap occupancy ratio ([soft + 0.05, 0.98], default 0.85) at or above which new ungenerated chunk enqueues pause (0/tick) while disk loads and unloads drain.")
+        @Comment("JVM heap occupancy ratio ([soft + 0.05, 0.98], default 0.85) at or above which new ungenerated\n"
+            + "chunk enqueues pause (0/tick) while disk loads and unloads drain.")
         public double chunkGenHeapHardRatio = 0.85;
 
         @Setting("packet-hardening-enabled")
-        @Comment("Enforces tighter serverbound NBT depth/byte quotas and structural book/UTF-8 caps at Netty decode time (ADR-012).")
+        @Comment("Enforces tighter serverbound NBT depth/byte quotas and structural book/UTF-8 caps at Netty\n"
+            + "decode time.")
         public boolean packetHardeningEnabled = true;
 
         @Setting("serverbound-nbt-max-bytes")
-        @Comment("Maximum NBT byte quota for untrusted serverbound client packets; does not affect disk saves (must be >= 4096; ADR-012).")
+        @Comment("Maximum NBT byte quota for untrusted serverbound client packets; does not affect disk saves\n"
+            + "(must be >= 4096).")
         public int serverboundNbtMaxBytes = 2 * 1024 * 1024;
 
         @Setting("serverbound-nbt-max-depth")
-        @Comment("Maximum NBT nesting depth for untrusted serverbound client packets; disk saves remain 512 (must be in [8, 512]; ADR-012).")
+        @Comment("Maximum NBT nesting depth for untrusted serverbound client packets; disk saves remain 512\n"
+            + "(must be in [8, 512]).")
         public int serverboundNbtMaxDepth = 64;
 
         @Setting("max-book-pages")
-        @Comment("Maximum pages accepted in serverbound book-edit payloads (must be >= 1; ADR-012).")
+        @Comment("Maximum pages accepted in serverbound book-edit payloads (must be >= 1).")
         public int maxBookPages = 100;
 
         @Setting("max-book-page-utf8-bytes")
-        @Comment("Maximum UTF-8 byte length per book page in serverbound book-edit payloads (must be >= 64; ADR-012).")
+        @Comment("Maximum UTF-8 byte length per book page in serverbound book-edit payloads (must be >= 64).")
         public int maxBookPageUtf8Bytes = 1024;
 
         @Setting("max-malformed-packets-per-second")
-        @Comment("Per-connection malformed-packet threshold before fail-closed INVALID_PAYLOAD disconnect (must be >= 1; ADR-012).")
+        @Comment("Per-connection malformed-packet threshold before fail-closed INVALID_PAYLOAD disconnect (must\n"
+            + "be >= 1).")
         public int maxMalformedPacketsPerSecond = 5;
     }
 
@@ -925,19 +1578,20 @@ public final class GoldLeafConfig {
     public static final class Bots {
 
         @Setting("enabled")
-        @Comment("Opt-in region-safe synthetic player / bot SPI for technical SMP farms and LeafFuzz (default false; ADR-015).")
+        @Comment("Opt-in region-safe synthetic player / bot SPI for technical SMP farms and LeafFuzz (default\n"
+            + "false).")
         public boolean enabled = false;
 
         @Setting("max-total")
-        @Comment("Global hard cap on simultaneous synthetic players across the server (must be >= 1; ADR-015).")
+        @Comment("Global hard cap on simultaneous synthetic players across the server (must be >= 1).")
         public int maxTotal = 16;
 
         @Setting("max-per-player")
-        @Comment("Per-owner hard cap on simultaneous synthetic players (must be >= 1; ADR-015).")
+        @Comment("Per-owner hard cap on simultaneous synthetic players (must be >= 1).")
         public int maxPerPlayer = 2;
 
         @Setting("allow-chunk-loading")
-        @Comment("Whether synthetic players are permitted to keep surrounding chunks loaded (default false; ADR-015).")
+        @Comment("Whether synthetic players are permitted to keep surrounding chunks loaded (default false).")
         public boolean allowChunkLoading = false;
     }
 
@@ -945,7 +1599,8 @@ public final class GoldLeafConfig {
     public static final class Storage {
 
         @Setting("format")
-        @Comment("Region disk format: 'lca' (native LCA-ICD-3.0 unified disk=memory columnar format with cached region dictionaries and non-destructive .mca auto-detect) or 'mca' (vanilla Anvil).")
+        @Comment("Region disk format: 'lca' (native unified disk=memory columnar format with cached region\n"
+            + "dictionaries and non-destructive .mca auto-detect) or 'mca' (vanilla Anvil).")
         public String format = "lca";
 
         @Setting("auto-migrate-mca")
@@ -957,39 +1612,48 @@ public final class GoldLeafConfig {
         public boolean backupMigratedMca = true;
 
         @Setting("max-open-regions")
-        @Comment("Maximum number of open region archives (.lca and .mca) cached per storage folder (must be >= 1).")
+        @Comment("Maximum number of open region archives (.lca and .mca) cached per storage folder (must be >=\n"
+            + "1).")
         public int maxOpenRegions = 256;
 
         @Setting("region-file-idle-timeout-seconds")
-        @Comment("Closes cached .mca RegionFile handles after this many idle seconds to release OS file descriptors and direct buffers (0 disables idle eviction).")
+        @Comment("Closes cached .mca RegionFile handles after this many idle seconds to release OS file\n"
+            + "descriptors and direct buffers (0 disables idle eviction).")
         public int regionFileIdleTimeoutSeconds = 0;
 
         @Setting("lca-native-section-backing")
-        @Comment("Backs loaded .lca PalettedContainers natively with immutable LcaSectionBacking + sparse dirty overlay, bypassing voxel NBT decode on load (ADR-005 Stage 4).")
+        @Comment("Backs loaded .lca PalettedContainers natively with immutable LcaSectionBacking + sparse dirty\n"
+            + "overlay, bypassing voxel NBT decode on load.")
         public boolean lcaNativeSectionBacking = true;
 
         @Setting("lazy-entity-hydration")
-        @Comment("Defers entity deserialization for disk-loaded outer-ring exploration chunks until ENTITY_TICKING or direct entity access (ADR-005).")
+        @Comment("Defers entity deserialization for disk-loaded outer-ring exploration chunks until\n"
+            + "ENTITY_TICKING or direct entity access.")
         public boolean lazyEntityHydration = true;
 
         @Setting("lazy-entity-refreeze")
-        @Comment("Re-freezes passive entities back into dormant pendingEntityChunk after a quiet window when exploration chunks downgrade out of ENTITY_TICKING (ADR-005).")
+        @Comment("Re-freezes passive entities back into dormant pendingEntityChunk after a quiet window when\n"
+            + "exploration chunks downgrade out of ENTITY_TICKING.")
         public boolean lazyEntityRefreeze = true;
 
         @Setting("lca-hot-promote-dirty-threshold")
-        @Comment("Unique dirty voxels per section before promoting that individual section to native mutable SimpleBitStorage (0 disables; ADR-005 Stage 4).")
+        @Comment("Unique dirty voxels per section before promoting that individual section to native mutable\n"
+            + "SimpleBitStorage (0 disables).")
         public int lcaHotPromoteDirtyThreshold = 64;
 
         @Setting("lca-hot-promote-read-threshold")
-        @Comment("Delta-Roaring voxel reads on a cold section before promoting that individual section to native SimpleBitStorage (0 disables; automatically 0 when -Xmx < 1 GiB).")
+        @Comment("Delta-Roaring voxel reads on a cold section before promoting that individual section to native\n"
+            + "SimpleBitStorage (0 disables; automatically 0 when -Xmx < 1 GiB).")
         public int lcaHotPromoteReadThreshold = 2048;
 
         @Setting("lca-compact-quiet-window-ticks")
-        @Comment("Quiet ticks required before off-tick compaction demotes a dirty/HOT_MUTABLE section back to COLD_LCA (ADR-005 Stage 4).")
+        @Comment("Quiet ticks required before off-tick compaction demotes a dirty/HOT_MUTABLE section back to\n"
+            + "COLD_LCA.")
         public int lcaCompactQuietWindowTicks = 200;
 
         @Setting("lca-compact-pressure-quiet-window-ticks")
-        @Comment("Tightened quiet-window ticks used when JVM heap occupancy exceeds lca-compact-heap-pressure-ratio.")
+        @Comment("Tightened quiet-window ticks used when JVM heap occupancy exceeds\n"
+            + "lca-compact-heap-pressure-ratio.")
         public int lcaCompactPressureQuietWindowTicks = 40;
 
         @Setting("lca-compact-heap-pressure-ratio")
@@ -997,119 +1661,163 @@ public final class GoldLeafConfig {
         public double lcaCompactHeapPressureRatio = 0.70;
 
         @Setting("lca-compact-generated-chunks")
-        @Comment("When true, eagerly snapshots and compacts freshly generated LevelChunkSections into COLD_LCA at ChunkFullTask handoff (default false: avoids tick-thread voxel snapshotting during active generation and spawn boot; sections still compact on downgrade or disk reload).")
+        @Comment("When true, eagerly snapshots and compacts freshly generated LevelChunkSections into COLD_LCA\n"
+            + "at ChunkFullTask handoff (default false: avoids tick-thread voxel snapshotting during active\n"
+            + "generation and spawn boot; sections still compact on downgrade or disk reload).")
         public boolean lcaCompactGeneratedChunks = false;
 
         @Setting("skip-save-unmodified-cold-chunks")
-        @Comment("Opt-in: skips saving freshly generated, unmodified, consistently unvisited chunks to disk so GPU regeneration replaces cold exploration storage (default false; disk-loaded, modified, warm, or revisited chunks always save normally).")
+        @Comment("Opt-in: skips saving freshly generated, unmodified, consistently unvisited chunks to disk so\n"
+            + "GPU regeneration replaces cold exploration storage (default false; disk-loaded, modified,\n"
+            + "warm, or revisited chunks always save normally).")
         public boolean skipSaveUnmodifiedColdChunks = false;
 
         @Setting("cold-chunk-min-inhabited-ticks")
-        @Comment("Minimum player inhabitedTime ticks before a freshly generated unmodified chunk graduates to persistent storage (0 = persist on any visit, default 200 = 10s).")
+        @Comment("Minimum player inhabitedTime ticks before a freshly generated unmodified chunk graduates to\n"
+            + "persistent storage (0 = persist on any visit, default 200 = 10s).")
         public long coldChunkMinInhabitedTicks = 200L;
 
         @Setting("cold-chunk-min-revisits")
-        @Comment("Number of fresh generations of the same coordinates before an unvisited chunk graduates to persistent storage as statistically warm (0 disables revisit promotion, default 2).")
+        @Comment("Number of fresh generations of the same coordinates before an unvisited chunk graduates to\n"
+            + "persistent storage as statistically warm (0 disables revisit promotion, default 2).")
         public int coldChunkMinRevisits = 2;
 
         @Setting("cold-chunk-ignore-natural-ticks")
-        @Comment("Opt-in: ignores natural fluid/block settling ticks on unvisited chunks (inhabitedTime == 0) when skip-save-unmodified-cold-chunks is enabled (default false).")
+        @Comment("Opt-in: ignores natural fluid/block settling ticks on unvisited chunks (inhabitedTime == 0)\n"
+            + "when skip-save-unmodified-cold-chunks is enabled (default false).")
         public boolean coldChunkIgnoreNaturalTicks = false;
 
         @Setting("offheap-read-cache-slots")
-        @Comment("Per-thread off-heap `.lca` ReadCache slot cap (4 KiB/slot; -1 auto-scales to JVM max heap [256/512/1024], 0 disables, or >= 4).")
+        @Comment("Per-thread off-heap .lca ReadCache slot cap (4 KiB/slot; -1 auto-scales to JVM max heap\n"
+            + "[256/512/1024], 0 disables, or >= 4).")
         public int offheapReadCacheSlots = -1;
 
         @Setting("max-offheap-slab-mb")
-        @Comment("Unified byte cap in MiB across all live NativeOffHeapAllocator blocks and OpenCL-pinned ActiveSlabs (-1 auto-scales to JVM max heap [64/384/768 MiB] or dynamic total-ram-limit-mb floor, 0 disables cap, or >= 16).")
+        @Comment("Unified byte cap in MiB across all live NativeOffHeapAllocator blocks and OpenCL-pinned\n"
+            + "ActiveSlabs (-1 auto-scales to JVM max heap [64/384/768 MiB] or dynamic total-ram-limit-mb\n"
+            + "floor, 0 disables cap, or >= 16).")
         public int maxOffheapSlabMb = -1;
 
         @Setting("total-ram-limit-mb")
-        @Comment("Optional shared total-process RAM limit in MiB (0 disables dynamic C budgeting and uses static max-offheap-slab-mb; >= 1024 dynamically scales C off-heap headroom against total - overhead - committed JVM heap; overrideable via -Dgoldleaf.ramLimitMb=<N>; goldleaf-ADR-053).")
+        @Comment("Optional shared total-process RAM limit in MiB (0 disables dynamic C budgeting and uses static\n"
+            + "max-offheap-slab-mb; >= 1024 dynamically scales C off-heap headroom against total - overhead -\n"
+            + "committed JVM heap; overrideable via -Dgoldleaf.ramLimitMb=<N>).")
         public int totalRamLimitMb = 0;
 
         @Setting("gpu-writer-slab-headroom-mb")
-        @Comment("Dedicated MiB band reserved inside max-offheap-slab-mb exclusively for GPU DMA writer slabs so CPU .lca residency cannot starve GPU terrain waves (-1 auto-scales on GPU hosts [0 on CPU-only], 0 disables, or >= 8 and <= max-offheap-slab-mb/2; goldleaf-ADR-053).")
+        @Comment("Dedicated MiB band reserved inside max-offheap-slab-mb exclusively for GPU DMA writer slabs so\n"
+            + "CPU .lca residency cannot starve GPU terrain waves (-1 auto-scales on GPU hosts [0 on\n"
+            + "CPU-only], 0 disables, or >= 8 and <= max-offheap-slab-mb/2).")
         public int gpuWriterSlabHeadroomMb = -1;
 
         @Setting("vram-chunk-tier-enabled")
-        @Comment("Enables the off-tick clean-.lca discrete-GPU VRAM L2 chunk cache between RAM and SSD (default false per goldleaf-ADR-053 STATICMEM-03 containment until zero-copy VRAM ingest/activation lands; automatically disabled on CPU-only hosts and unified-memory GPUs/APUs; SSD remains 100% authoritative for crash durability; goldleaf-ADR-038, goldleaf-ADR-045, goldleaf-ADR-053).")
+        @Comment("Enables the off-tick clean-.lca discrete-GPU VRAM L2 chunk cache between RAM and SSD (default\n"
+            + "false per containment until direct VRAM ingest/activation lands; automatically disabled on\n"
+            + "CPU-only hosts and unified-memory GPUs/APUs; SSD remains 100% authoritative for crash\n"
+            + "durability).")
         public boolean vramChunkTierEnabled = false;
 
         @Setting("vram-chunk-tier-max-mb")
-        @Comment("VRAM budget in MiB for the discrete-GPU clean-.lca L2 chunk cache (-1 auto-scales to min(2048 MiB, 25% device global VRAM), 0 disables, or >= 64; goldleaf-ADR-038, goldleaf-ADR-045).")
+        @Comment("VRAM budget in MiB for the discrete-GPU clean-.lca L2 chunk cache (-1 auto-scales to min(2048\n"
+            + "MiB, 25% device global VRAM), 0 disables, or >= 64).")
         public int vramChunkTierMaxMb = -1;
 
         @Setting("slab-pool-idle-ttl-seconds")
-        @Comment("Idle TTL in seconds before unused pooled ActiveSlabs are released back to the OS (0 disables idle eviction, default 30).")
+        @Comment("Idle TTL in seconds before unused pooled ActiveSlabs are released back to the OS (0 disables\n"
+            + "idle eviction, default 30).")
         public int slabPoolIdleTtlSeconds = 30;
 
         @Setting("slab-defrag-occupancy-threshold")
-        @Comment("Retired ActiveSlab live-slice occupancy ratio below which surviving slices are evacuated lock-free to reclaim fragmented slabs (0.0 disables, else in (0.0, 0.75], default 0.25).")
+        @Comment("Retired ActiveSlab live-slice occupancy ratio below which surviving slices are evacuated\n"
+            + "lock-free to reclaim fragmented slabs (0.0 disables, else in (0.0, 0.75], default 0.25).")
         public double slabDefragOccupancyThreshold = 0.25;
 
         @Setting("residency-cache-max-mb")
-        @Comment("Byte budget in MiB per world for LcaChunkResidencyCache (-1 auto-scales to JVM max heap [8/32/64 MiB], 0 disables caching new clean base frames, or >= 1).")
+        @Comment("Byte budget in MiB per world for LcaChunkResidencyCache (-1 auto-scales to JVM max heap\n"
+            + "[8/32/64 MiB], 0 disables caching new clean base frames, or >= 1).")
         public int residencyCacheMaxMb = -1;
 
         @Setting("lca-compact-generated-outer-ring-mode")
-        @Comment("Controls immediate off-tick `.lca` compaction of freshly generated outer-ring (> simulation-distance) chunks at ChunkFullTask handoff: 'auto' (active on <= 1 GiB heaps or when live heap >= lca-compact-heap-pressure-ratio), 'always', or 'off'.")
+        @Comment("Controls immediate off-tick .lca compaction of freshly generated outer-ring (>\n"
+            + "simulation-distance) chunks at ChunkFullTask handoff: 'auto' (active on <= 1 GiB heaps or when\n"
+            + "live heap >= lca-compact-heap-pressure-ratio), 'always', or 'off'.")
         public String lcaCompactGeneratedOuterRingMode = "auto";
 
         @Setting("ghost-view-ring-enabled")
-        @Comment("Tier-2 Ghost View-Ring releasing PLAYER_TICKET post-send for clean and freshly generated untouched outer chunks while retaining client-rendered chunks without ForgetPacket (default true, opt-out; goldleaf-ADR-038, goldleaf-ADR-040).")
+        @Comment("Tier-2 Ghost View-Ring releasing PLAYER_TICKET post-send for clean and freshly generated\n"
+            + "untouched outer chunks while retaining client-rendered chunks without ForgetPacket (default\n"
+            + "true, opt-out).")
         public boolean ghostViewRingEnabled = true;
 
         @Setting("ghost-view-ring-evict-margin-beyond-sim")
-        @Comment("Chunks beyond effective simulation distance before clean outer chunks qualify for Ghost View-Ring ticket release (>= 1, default 2; goldleaf-ADR-038).")
+        @Comment("Chunks beyond effective simulation distance before clean outer chunks qualify for Ghost\n"
+            + "View-Ring ticket release (>= 1, default 2).")
         public int ghostViewRingEvictMarginBeyondSim = 2;
 
         @Setting("ghost-view-ring-recall-hysteresis")
-        @Comment("Hysteresis band in chunks between ghost eviction radius and async .lca recall radius (>= 1, default 1; goldleaf-ADR-038).")
+        @Comment("Hysteresis band in chunks between ghost eviction radius and async .lca recall radius (>= 1,\n"
+            + "default 1).")
         public int ghostViewRingRecallHysteresis = 1;
 
         @Setting("ghost-view-ring-max-evictions-per-tick")
-        @Comment("Maximum outer chunks transitioned to Ghost View-Ring per player per tick (>= 1, default 32 to keep pace with vd=16..24 flight; goldleaf-ADR-038).")
+        @Comment("Maximum outer chunks transitioned to Ghost View-Ring per player per tick (>= 1, default 32 to\n"
+            + "keep pace with vd=16..24 flight).")
         public int ghostViewRingMaxEvictionsPerTick = 32;
 
         @Setting("ghost-view-ring-trigger-heap-ratio")
-        @Comment("Minimum JVM heap occupancy ratio before Ghost View-Ring starts releasing outer PLAYER_TICKETs ([0.0, 1.0], default 0.60; goldleaf-ADR-038).")
+        @Comment("Minimum JVM heap occupancy ratio before Ghost View-Ring starts releasing outer PLAYER_TICKETs\n"
+            + "([0.0, 1.0], default 0.60).")
         public double ghostViewRingTriggerHeapRatio = 0.60D;
 
         @Setting("region-sorted-recall-batching-enabled")
-        @Comment("Groups each player's dequeued chunk load and Ghost View-Ring recall batch by (regionX, regionZ) anchored on nearest-region priority to prevent intra-batch region ping-pong (default true; goldleaf-ADR-038).")
+        @Comment("Groups each player's dequeued chunk load and Ghost View-Ring recall batch by (regionX,\n"
+            + "regionZ) anchored on nearest-region priority to prevent intra-batch region ping-pong (default\n"
+            + "true).")
         public boolean regionSortedRecallBatchingEnabled = true;
 
         @Setting("io-read-region-elevator-mode")
-        @Comment("Cross-region C-SCAN async read elevator in MoonriseRegionFileIO: 'auto' enables automatically on Linux rotational disks (/sys/block/*/queue/rotational == 1), 'true' forces on, 'false' disables (default 'auto'; goldleaf-ADR-038).")
+        @Comment("Cross-region C-SCAN async read elevator in MoonriseRegionFileIO: 'auto' enables automatically\n"
+            + "on Linux rotational disks (sys/block/*/queue/rotational == 1), 'true' forces on, 'false'\n"
+            + "disables (default 'auto').")
         public String ioReadRegionElevatorMode = "auto";
 
         @Setting("io-read-elevator-max-burst-per-region")
-        @Comment("Maximum queued async chunk reads drained contiguously for a single region per coalesced turn before advancing for fairness (>= 1, default 32; goldleaf-ADR-038).")
+        @Comment("Maximum queued async chunk reads drained contiguously for a single region per coalesced turn\n"
+            + "before advancing for fairness (>= 1, default 32).")
         public int ioReadElevatorMaxBurstPerRegion = 32;
 
         @Setting("io-read-elevator-max-concurrent-regions")
-        @Comment("Maximum concurrent region read bursts dispatched simultaneously for CHUNK_DATA (>= 1, default 2; goldleaf-ADR-038).")
+        @Comment("Maximum concurrent region read bursts dispatched simultaneously for CHUNK_DATA (>= 1, default\n"
+            + "2).")
         public int ioReadElevatorMaxConcurrentRegions = 2;
 
         @Setting("lca-active-strict")
-        @Comment("Keeps active .lca-loaded and GPU-generated chunks as Sparse LcaNativeChunk descriptors and promotes hot-read/active-dirty sections off-heap to ActiveSlab FLAT_BITPACK instead of unpacking to Java-heap SimpleBitStorage (default true; goldleaf-ADR-040).")
+        @Comment("Keeps active .lca-loaded and GPU-generated chunks as Sparse LcaNativeChunk descriptors and\n"
+            + "promotes hot-read/active-dirty sections off-heap to ActiveSlab FLAT_BITPACK instead of\n"
+            + "unpacking to Java-heap SimpleBitStorage (default true).")
         public boolean lcaActiveStrict = true;
 
         @Setting("direct-lca-visual-streaming")
-        @Comment("Zero-hydration outer visual-horizon streamer serving clean persisted chunks (> simulation-distance) straight from .lca storage to Netty without hydrating NewChunkHolder/LevelChunk/ThreadedRegionizer entries (default true, opt-out; automatically bypasses Anti-Xray/custom ChunkPacketBlockController/PlayerChunkLoadEvent listeners and recalls immediately on chunk mutation; goldleaf-ADR-040).")
+        @Comment("Direct-from-disk outer visual-horizon streamer serving clean persisted chunks (>\n"
+            + "simulation-distance) straight from .lca storage to Netty without hydrating\n"
+            + "NewChunkHolder/LevelChunk/ThreadedRegionizer entries (default true, opt-out; automatically\n"
+            + "bypasses Anti-Xray/custom ChunkPacketBlockController/PlayerChunkLoadEvent listeners and\n"
+            + "recalls immediately on chunk mutation).")
         public boolean directLcaVisualStreaming = true;
 
         @Setting("direct-lca-stream-workers")
-        @Comment("Bounded daemon worker threads for direct outer-ring .lca -> wire streaming ([1, 16], default 2; goldleaf-ADR-040).")
+        @Comment("Bounded daemon worker threads for direct outer-ring .lca -> wire streaming ([1, 16], default\n"
+            + "2).")
         public int directLcaStreamWorkers = 2;
 
         @Setting("direct-lca-stream-max-inflight-per-player")
-        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads per player ([2, 64], default 32 to cover a full vd=16 leading edge; goldleaf-ADR-040).")
+        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads per player ([2, 64],\n"
+            + "default 32 to cover a full vd=16 leading edge).")
         public int directLcaStreamMaxInflightPerPlayer = 32;
 
         @Setting("direct-lca-stream-max-inflight-global")
-        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads across all players ([16, 2048], default 256; goldleaf-ADR-040).")
+        @Comment("Maximum concurrent in-flight direct .lca visual chunk stream reads across all players ([16,\n"
+            + "2048], default 256).")
         public int directLcaStreamMaxInflightGlobal = 256;
     }
 
@@ -1117,11 +1825,13 @@ public final class GoldLeafConfig {
     public static final class Network {
 
         @Setting("lca-net-v1-enabled")
-        @Comment("Enables native Layer 2 LCA_NET_V1 negotiated chunk streaming on PlayerChunkSender SPI (default true; unnegotiated vanilla clients fall back with zero overhead; ADR-005 Stage 3).")
+        @Comment("Enables native LCA_NET_V1 negotiated chunk streaming on PlayerChunkSender SPI (default true;\n"
+            + "unnegotiated vanilla clients fall back without extra overhead).")
         public boolean lcaNetV1Enabled = true;
 
         @Setting("require-lca-client")
-        @Comment("When true, rejects non-LCA_NET_V1 clients instead of falling back to vanilla chunk packets (default false; ADR-005).")
+        @Comment("When true, rejects non-LCA_NET_V1 clients instead of falling back to vanilla chunk packets\n"
+            + "(default false).")
         public boolean requireLcaClient = false;
 
         @Setting("lca-net-batch-lcd2")
@@ -1137,99 +1847,116 @@ public final class GoldLeafConfig {
         public int lcaNetMaxSessionCacheChunks = 4096;
 
         @Setting("leafshard-tier4-rpc-enabled")
-        @Comment("Enables Layer 2 LeafShard Tier 4 non-blocking LSHD remote chunk-read RPC (ADR-002).")
+        @Comment("Enables LeafShard non-blocking remote chunk-read RPC.")
         public boolean leafShardTier4RpcEnabled = false;
 
         @Setting("leafshard-tier4-rpc-timeout-ms")
-        @Comment("Per-request timeout in milliseconds for Tier 4 remote shard RPCs (must be >= 5).")
+        @Comment("Per-request timeout in milliseconds for remote shard RPCs (must be >= 5).")
         public int leafShardTier4RpcTimeoutMs = 50;
 
         @Setting("leafshard-tier4-max-in-flight-rpcs")
-        @Comment("Maximum concurrent in-flight Tier 4 remote shard RPCs before failing closed (must be >= 1).")
+        @Comment("Maximum concurrent in-flight remote shard RPCs before failing closed (must be >= 1).")
         public int leafShardTier4MaxInFlightRpcs = 256;
 
         @Setting("entity-tracker-allocation-free-purge")
-        @Comment("Reuses per-TrackedEntity scratch arrays during seenBy purge/clear passes to cut Young-Gen churn (ADR-009).")
+        @Comment("Reuses per-TrackedEntity scratch arrays during seenBy purge/clear passes to cut Young-Gen\n"
+            + "churn.")
         public boolean entityTrackerAllocationFreePurge = true;
 
         @Setting("entity-tracker-shared-broadcast-threshold")
-        @Comment("Minimum seenBy viewer count before BroadcastPacketEncoder pre-encodes eligible entity packets once (0 disables, else >= 2, default 2; ADR-009).")
+        @Comment("Minimum seenBy viewer count before BroadcastPacketEncoder pre-encodes eligible entity packets\n"
+            + "once (0 disables, else >= 2, default 2).")
         public int entityTrackerSharedBroadcastThreshold = 2;
 
         @Setting("off-tick-chunk-packet-encoding")
-        @Comment("Enables deferred off-tick ClientboundLevelChunkPacketData encoding (ready=false -> true) on GoldLeaf-ChunkEncode-* workers for clean chunk sends (goldleaf-ADR-031).")
+        @Comment("Enables deferred off-tick ClientboundLevelChunkPacketData encoding (ready=false -> true) on\n"
+            + "GoldLeaf-ChunkEncode-* workers for clean chunk sends.")
         public boolean offTickChunkPacketEncoding = true;
 
         @Setting("direct-chunk-wire-buffers")
-        @Comment("Pooled direct Netty ByteBuf section payloads in ClientboundLevelChunkPacketData eliminating intermediate heap byte[] copies (default true; set false if plugins reflect on private byte[] buffer; goldleaf-ADR-045 ZCR-06).")
+        @Comment("Pooled direct Netty ByteBuf section payloads in ClientboundLevelChunkPacketData eliminating\n"
+            + "intermediate heap byte[] copies (default true; set false if plugins reflect on private byte[]\n"
+            + "buffer).")
         public boolean directChunkWireBuffers = true;
 
         @Setting("anti-xray-off-tick-encoding")
-        @Comment("Opt-in off-tick chunk packet assembly and Anti-Xray obfuscation over immutable sectionEpoch snapshots (ADR-009).")
+        @Comment("Opt-in off-tick chunk packet assembly and Anti-Xray obfuscation over immutable sectionEpoch\n"
+            + "snapshots.")
         public boolean antiXrayOffTickEncoding = false;
 
         @Setting("anti-xray-lca-fast-path")
-        @Comment("Uses .lca palette and octreeOccupancyMask64 coarse skips for uniform/occluded sections during Anti-Xray (ADR-009).")
+        @Comment("Uses .lca palette and octreeOccupancyMask64 coarse skips for uniform/occluded sections during\n"
+            + "Anti-Xray.")
         public boolean antiXrayLcaFastPath = true;
 
         @Setting("wire-slice-cache-enabled")
-        @Comment("Caches epoch-fenced encoded and zlib-compressed chunk wire slices across hub viewers (goldleaf-ADR-031).")
+        @Comment("Caches epoch-fenced encoded and zlib-compressed chunk wire slices across hub viewers.")
         public boolean wireSliceCacheEnabled = true;
 
         @Setting("wire-slice-cache-max-entries")
-        @Comment("Maximum cached chunk wire-slice entries before bounded FIFO eviction ([64, 65536], default 4096; goldleaf-ADR-031).")
+        @Comment("Maximum cached chunk wire-slice entries before bounded FIFO eviction ([64, 65536], default\n"
+            + "4096).")
         public int wireSliceCacheMaxEntries = 4096;
 
         @Setting("wire-slice-cache-max-bytes")
-        @Comment("Maximum total bytes retained by CompressedWireSliceCache ([1048576, 536870912], default 67108864; goldleaf-ADR-031).")
+        @Comment("Maximum total bytes retained by CompressedWireSliceCache ([1048576, 536870912], default\n"
+            + "67108864).")
         public long wireSliceCacheMaxBytes = 64L * 1024L * 1024L;
 
         @Setting("wire-slice-native-deflate-enabled")
-        @Comment("Uses libdeflate via libgoldleaf_native FFM for wire-slice zlib compression with automatic JDK Deflater fallback (goldleaf-ADR-031).")
+        @Comment("Uses libdeflate via libgoldleaf_native FFM for wire-slice zlib compression with automatic JDK\n"
+            + "Deflater fallback.")
         public boolean wireSliceNativeDeflateEnabled = true;
 
         @Setting("wire-slice-deflate-level")
-        @Comment("Zlib compression level for cached wire slices ([1, 12], default 4; goldleaf-ADR-031).")
+        @Comment("Zlib compression level for cached wire slices ([1, 12], default 4).")
         public int wireSliceDeflateLevel = 4;
 
         @Setting("gpu-chunk-wire-pipeline-enabled")
-        @Comment("Opt-in fire-and-forget fused OpenCL GPU Anti-Xray + MC 26.3 wire packet emission pipeline (goldleaf-ADR-027/ADR-031).")
+        @Comment("Opt-in fire-and-forget fused OpenCL GPU Anti-Xray + MC 26.3 wire packet emission pipeline.")
         public boolean gpuChunkWirePipelineEnabled = false;
 
         @Setting("gpu-chunk-wire-batch-window-ms")
-        @Comment("Coalescing micro-batch window in milliseconds for the fire-and-forget GPU chunk wire pipeline ([1, 10], default 2).")
+        @Comment("Coalescing micro-batch window in milliseconds for the fire-and-forget GPU chunk wire pipeline\n"
+            + "([1, 10], default 2).")
         public int gpuChunkWireBatchWindowMs = 2;
 
         @Setting("gpu-chunk-wire-min-sections")
-        @Comment("Minimum coalesced sections before firing an immediate GPU chunk wire wave ([1, 256], default 16).")
+        @Comment("Minimum coalesced sections before firing an immediate GPU chunk wire wave ([1, 256], default\n"
+            + "16).")
         public int gpuChunkWireMinSections = 16;
 
         @Setting("connection-packet-ring-size")
-        @Comment("Pre-allocated power-of-two per-connection MPSC packet ring slots ([16, 4096], default 256; goldleaf-ADR-050 NETVFS-01).")
+        @Comment("Pre-allocated power-of-two per-connection MPSC packet ring slots ([16, 4096], default 256).")
         public int connectionPacketRingSize = 256;
 
         @Setting("tracker-entity-storm-threshold")
-        @Comment("Per-chunk non-player tracked entity count above which TrackerEntityStormGovernor auto-engages spawn pacing and cosmetic range clamping (0 disables, >= 0, default 256).")
+        @Comment("Per-chunk non-player tracked entity count above which TrackerEntityStormGovernor auto-engages\n"
+            + "spawn pacing and cosmetic range clamping (0 disables, >= 0, default 256).")
         public int trackerEntityStormThreshold = 256;
 
         @Setting("tracker-entity-storm-spawn-budget-per-viewer")
-        @Comment("Maximum Tier-3 cosmetic entity addPairing spawns per viewer per tick during an active chunk entity storm (>= 1, default 64).")
+        @Comment("Maximum Tier-3 cosmetic entity addPairing spawns per viewer per tick during an active chunk\n"
+            + "entity storm (>= 1, default 64).")
         public int trackerEntityStormSpawnBudgetPerViewer = 64;
 
         @Setting("tracker-entity-storm-min-item-range")
-        @Comment("Floor tracking range in blocks for Tier-3 cosmetic entities under extreme chunk entity storms ([4, 64], default 16).")
+        @Comment("Floor tracking range in blocks for Tier-3 cosmetic entities under extreme chunk entity storms\n"
+            + "([4, 64], default 16).")
         public int trackerEntityStormMinItemRange = 16;
 
         @Setting("broadcast-lod-enabled")
-        @Comment("Enables automatic pressure-gated 3-ring cosmetic broadcast LOD in SharedBroadcastPacketEncoder (Ring 1 0-24b + combat at 20 Hz, Ring 2 24-64b at 5-10 Hz, Ring 3 >64b at 2 Hz; default true; goldleaf-ADR-036, ADR-051).")
+        @Comment("Enables automatic pressure-gated 3-ring cosmetic broadcast LOD in SharedBroadcastPacketEncoder\n"
+            + "(Ring 1 0-24b + combat at 20 Hz, Ring 2 24-64b at 5-10 Hz, Ring 3 >64b at 2 Hz; default true).")
         public boolean broadcastLodEnabled = true;
 
         @Setting("broadcast-lod-enter-viewers")
-        @Comment("Viewer count threshold that engages CROWD_LOD mode (>= 16, default 512; goldleaf-ADR-051).")
+        @Comment("Viewer count threshold that engages CROWD_LOD mode (>= 16, default 512).")
         public int broadcastLodEnterViewers = 512;
 
         @Setting("broadcast-lod-exit-viewers")
-        @Comment("Viewer count hysteresis exit threshold to return to NORMAL 20 Hz mode (>= 8, <= enter, default 384; goldleaf-ADR-051).")
+        @Comment("Viewer count hysteresis exit threshold to return to NORMAL 20 Hz mode (>= 8, <= enter, default\n"
+            + "384).")
         public int broadcastLodExitViewers = 384;
 
         @Setting("broadcast-lod-enter-mspt")
@@ -1237,7 +1964,8 @@ public final class GoldLeafConfig {
         public double broadcastLodEnterMspt = 30.0D;
 
         @Setting("broadcast-lod-exit-mspt")
-        @Comment("Region EWMA MSPT hysteresis exit threshold to return to NORMAL mode (>= 1.0, <= enter, default 22.0).")
+        @Comment("Region EWMA MSPT hysteresis exit threshold to return to NORMAL mode (>= 1.0, <= enter, default\n"
+            + "22.0).")
         public double broadcastLodExitMspt = 22.0D;
 
         @Setting("broadcast-lod-ring1-radius")
@@ -1249,11 +1977,14 @@ public final class GoldLeafConfig {
         public int broadcastLodRing2Radius = 64;
 
         @Setting("quicksilver-entity-fanout-enabled")
-        @Comment("Enables capability-negotiated quicksilver:entity_fanout shard-to-proxy O(N) entity broadcast waves for Quicksilver proxies (default true; transparent per-viewer fallback on non-Quicksilver connections).")
+        @Comment("Enables capability-negotiated quicksilver:entity_fanout shard-to-proxy O(N) entity broadcast\n"
+            + "waves for Quicksilver proxies (default true; transparent per-viewer fallback on\n"
+            + "non-Quicksilver connections).")
         public boolean quicksilverEntityFanoutEnabled = true;
 
         @Setting("quicksilver-entity-fanout-min-viewers")
-        @Comment("Minimum capable non-intercepted viewers required to emit a single O(N) OP_FANOUT_WAVE instead of per-viewer delivery (>= 2, default 4).")
+        @Comment("Minimum capable non-intercepted viewers required to emit a single O(N) OP_FANOUT_WAVE instead\n"
+            + "of per-viewer delivery (>= 2, default 4).")
         public int quicksilverEntityFanoutMinViewers = 4;
     }
 
@@ -1261,119 +1992,146 @@ public final class GoldLeafConfig {
     public static final class Worldgen {
 
         @Setting("opencl-gpu-enabled")
-        @Comment("Enables GoldLeaf's native :bytecode-api IR-to-GPU terrain accelerator (OpenCL or Vulkan SPIR-V; ADR-004/ADR-017/ADR-029).")
+        @Comment("Enables GoldLeaf's native :bytecode-api IR-to-GPU terrain accelerator (OpenCL or Vulkan\n"
+            + "SPIR-V).")
         public boolean openclGpuEnabled = false;
 
         @Setting("gpu-backend")
-        @Comment("Preferred GPU compute backend for worldgen: 'auto' (OpenCL -> Vulkan SPIR-V -> Native CPU), 'opencl', or 'vulkan' (goldleaf-ADR-029 §3).")
+        @Comment("Preferred GPU compute backend for worldgen: 'auto' (OpenCL -> Vulkan SPIR-V -> Native CPU),\n"
+            + "'opencl', or 'vulkan'.")
         public String gpuBackend = "auto";
 
         @Setting("opencl-multi-gpu-enabled")
-        @Comment("Stripes OpenCL worldgen waves across all detected GPUs when opencl-device-index is -1 (default true).")
+        @Comment("Stripes OpenCL worldgen waves across all detected GPUs when opencl-device-index is -1 (default\n"
+            + "true).")
         public boolean openclMultiGpuEnabled = true;
 
         @Setting("opencl-device-index")
-        @Comment("Pins OpenCL worldgen to a single GPU device index (>= 0), or -1 for automatic single/multi-GPU selection (default -1).")
+        @Comment("Pins OpenCL worldgen to a single GPU device index (>= 0), or -1 for automatic single/multi-GPU\n"
+            + "selection (default -1).")
         public int openclDeviceIndex = -1;
 
         @Setting("section-batched-do-fill")
-        @Comment("Hoists LevelChunkSection lookups out of NoiseBasedChunkGenerator#doFill inner Y loop (100% vanilla-exact).")
+        @Comment("Hoists LevelChunkSection lookups out of NoiseBasedChunkGenerator#doFill inner Y loop (100%\n"
+            + "vanilla-exact).")
         public boolean sectionBatchedDoFill = true;
 
         @Setting("parity-mode")
-        @Comment("Terrain accelerator arithmetic contract: 'vanilla-exact' (INT64_Q32_FP32 default, zero FP64), 'fast' (relaxed FP32), or 'vanilla-exact-fp64' (opt-in diagnostic FP64).")
+        @Comment("Terrain accelerator arithmetic contract: 'vanilla-exact' (INT64_Q32_FP32 default, zero FP64),\n"
+            + "'fast' (relaxed FP32), or 'vanilla-exact-fp64' (opt-in diagnostic FP64).")
         public String parityMode = "vanilla-exact";
 
         @Setting("require-accelerator")
-        @Comment("Strict anti-regression gate: fail closed instead of silently falling back to stock CPU when an accelerator declines or is absent.")
+        @Comment("Strict anti-regression gate: fail closed instead of silently falling back to stock CPU when an\n"
+            + "accelerator declines or is absent.")
         public boolean requireAccelerator = false;
 
         @Setting("wave-max-size")
-        @Comment("Maximum chunks coalesced into a single BIOMES/TERRAIN accelerator wave (1..64; ADR-004 target 16..32).")
+        @Comment("Maximum chunks coalesced into a single BIOMES/TERRAIN accelerator wave (1..64; target 16..32).")
         public int waveMaxSize = 24;
 
         @Setting("wave-flush-deadline-ms")
-        @Comment("Maximum wait in milliseconds before flushing a partial accelerator wave (1..10; ADR-004 target 1..2).")
+        @Comment("Maximum wait in milliseconds before flushing a partial accelerator wave (1..10; target 1..2).")
         public int waveFlushDeadlineMs = 2;
 
         @Setting("auto-pace-generation-workers")
-        @Comment("Coordinates Moonrise generation worker count with GoldLeaf's hardware-envelope curve (ADR-003/ADR-004).")
+        @Comment("Coordinates Moonrise generation worker count with GoldLeaf's hardware-envelope curve.")
         public boolean autoPaceGenerationWorkers = true;
 
         @Setting("smt-headroom-pacing")
-        @Comment("Opt-in: caps auto-paced Moonrise generation workers to leave physical-core headroom for Folia region tick threads on SMT hosts (default false).")
+        @Comment("Opt-in: caps auto-paced Moonrise generation workers to leave physical-core headroom for Folia\n"
+            + "region tick threads on SMT hosts (default false).")
         public boolean smtHeadroomPacing = false;
 
         @Setting("apply-pool-threads")
-        @Comment("Bounded CPU worker count for parallel GPU wave hostApply writeback (0 = auto max(2, min(8, cores/(4*gpus))), range 0..64).")
+        @Comment("Bounded CPU worker count for parallel GPU wave hostApply writeback (0 = auto max(2, min(8,\n"
+            + "cores/(4*gpus))), range 0..64).")
         public int applyPoolThreads = 0;
 
         @Setting("native-cpu-spillover-threads")
-        @Comment("Dedicated shared Tier-1 Native CPU spillover thread pool size for GPU-declined and sparse hybrid waves (0 = auto hardware-envelope paced via WorldgenWorkerPacer, range 0..64; goldleaf-ADR-029, goldleaf-ADR-053).")
+        @Comment("Dedicated shared Tier-1 Native CPU spillover thread pool size for GPU-declined and sparse\n"
+            + "hybrid waves (0 = auto hardware-envelope paced via WorldgenWorkerPacer, range 0..64).")
         public int nativeCpuSpilloverThreads = 0;
 
         @Setting("gpu-surface-enabled")
-        @Comment("Opt-in fused GPU 4-bit TERRAIN+SURFACE stratification (auto-active in parity-mode 'fast'; disabled by default in 'vanilla-exact' to preserve vanilla SurfaceRules).")
+        @Comment("Opt-in fused GPU 4-bit TERRAIN+SURFACE stratification (auto-active in parity-mode 'fast';\n"
+            + "disabled by default in 'vanilla-exact' to preserve vanilla SurfaceRules).")
         public boolean gpuSurfaceEnabled = false;
 
         @Setting("hilbert-ore-veins")
-        @Comment("Opt-in O(size) 3D Hilbert-curve ore-vein placer replacing vanilla multi-sphere ore rasterization with contiguous veiny blobs (default false to preserve vanilla-exact ore geometry).")
+        @Comment("Opt-in O(size) 3D Hilbert-curve ore-vein placer replacing vanilla multi-sphere ore\n"
+            + "rasterization with contiguous veiny blobs (default false to preserve vanilla-exact ore\n"
+            + "geometry).")
         public boolean hilbertOreVeins = false;
 
         @Setting("gpu-light-enabled")
-        @Comment("Opt-in vanilla-exact OpenCL GPU Sky+Block lighting offload (default false on single-GPU servers to avoid OpenCL driver contention with concurrent TERRAIN waves).")
+        @Comment("Opt-in vanilla-exact OpenCL GPU Sky+Block lighting offload (default false on single-GPU\n"
+            + "servers to avoid OpenCL driver contention with concurrent TERRAIN waves).")
         public boolean gpuLightEnabled = false;
 
         @Setting("gpu-carver-mask")
-        @Comment("Vanilla-exact OpenCL GPU CaveWorldCarver + CanyonWorldCarver 9x9 mask generation (eliminates CPU CARVER_MASK and mask PCIe upload; default true).")
+        @Comment("Vanilla-exact OpenCL GPU CaveWorldCarver + CanyonWorldCarver 9x9 mask generation (eliminates\n"
+            + "CPU CARVER_MASK and mask PCIe upload; default true).")
         public boolean gpuCarverMask = true;
 
         @Setting("macro-noise-octaves")
-        @Comment("Opt-in Macro-13 BlendedNoise octave pruning (>98% terrain energy, 97.5%+ same-coordinate parity, ~2.5x faster GPU terrain density; default false).")
+        @Comment("Opt-in Macro-13 BlendedNoise octave pruning (>98% terrain energy, 97.5%+ same-coordinate\n"
+            + "parity, ~2.5x faster GPU terrain density; default false).")
         public boolean macroNoiseOctaves = false;
 
         @Setting("gpu-in-vram-features")
-        @Comment("Opt-in in-VRAM GPU Pass 4 features (3D Hilbert ores, FreezeTopLayer snow/ice, springs, and intra-chunk ground-cover vegetation; default false).")
+        @Comment("Opt-in in-VRAM GPU Pass 4 features (3D Hilbert ores, FreezeTopLayer snow/ice, springs, and\n"
+            + "intra-chunk ground-cover vegetation; default false).")
         public boolean gpuInVramFeatures = false;
 
         @Setting("native-cpu-enabled")
-        @Comment("Enables Tier 1 native C11/SIMD CPU worldgen backend when bundled Vanilla library passes ABI check (default true; goldleaf-ADR-029).")
+        @Comment("Enables native C11/SIMD CPU worldgen backend when bundled Vanilla library passes ABI check\n"
+            + "(default true).")
         public boolean nativeCpuEnabled = true;
 
         @Setting("gpu-min-wave-size")
-        @Comment("Minimum chunk wave size on discrete GPUs before routing to Tier 2 GPU; smaller sparse waves execute inline on Tier 1 Native CPU (>= 1, default 4; goldleaf-ADR-029).")
+        @Comment("Minimum chunk wave size on discrete GPUs before routing to Tier 2 GPU; smaller sparse waves\n"
+            + "execute inline on Native CPU (>= 1, default 4).")
         public int gpuMinWaveSize = 4;
 
         @Setting("igpu-min-wave-size")
-        @Comment("Minimum chunk wave size on unified-memory integrated GPUs before routing to Tier 2 iGPU (>= 1, default 2; goldleaf-ADR-029).")
+        @Comment("Minimum chunk wave size on unified-memory integrated GPUs before routing to Tier 2 iGPU (>= 1,\n"
+            + "default 2).")
         public int igpuMinWaveSize = 2;
 
         @Setting("hybrid-cpu-spillover")
-        @Comment("Opt-in: allows idle CPU workers to drain overflow worldgen waves in native SIMD when Tier 2 GPU is saturated (default false until profiled; goldleaf-ADR-029).")
+        @Comment("Opt-in: allows idle CPU workers to drain overflow worldgen waves in native SIMD when Tier 2\n"
+            + "GPU is saturated (default false until profiled).")
         public boolean hybridCpuSpillover = false;
 
         @Setting("native-cpu-aot-compile")
-        @Comment("Opt-in: enables background AOT C11/SIMD compilation for custom datapack NoiseRouters via host toolchain (default false; goldleaf-ADR-029).")
+        @Comment("Opt-in: enables background AOT C11/SIMD compilation for custom datapack NoiseRouters via host\n"
+            + "toolchain (default false).")
         public boolean nativeCpuAotCompile = false;
 
         @Setting("native-cpu-aot-timeout-sec")
-        @Comment("Per-module subprocess timeout in seconds for opt-in datapack native CPU AOT compilation ([5, 120], default 30; goldleaf-ADR-029).")
+        @Comment("Per-module subprocess timeout in seconds for opt-in datapack native CPU AOT compilation ([5,\n"
+            + "120], default 30).")
         public int nativeCpuAotTimeoutSec = 30;
 
         @Setting("native-cpu-aot-max-mem-mb")
-        @Comment("Subprocess virtual memory ceiling in MiB for opt-in datapack native CPU AOT compilation ([128, 2048], default 512; goldleaf-ADR-029).")
+        @Comment("Subprocess virtual memory ceiling in MiB for opt-in datapack native CPU AOT compilation ([128,\n"
+            + "2048], default 512).")
         public int nativeCpuAotMaxMemMb = 512;
 
         @Setting("native-cpu-aot-max-loaded-libs")
-        @Comment("Maximum concurrently loaded datapack AOT native libraries before deterministic LRU Arena eviction ([1, 32], default 8; goldleaf-ADR-029, S-002).")
+        @Comment("Maximum concurrently loaded datapack AOT native libraries before deterministic LRU Arena\n"
+            + "eviction ([1, 32], default 8).")
         public int nativeCpuAotMaxLoadedLibs = 8;
 
         @Setting("secure-seed")
-        @Comment("Opt-in 1024-bit cryptographic secure-seed protection against seedcrackers (default disabled; immutable per world; ADR-018).")
+        @Comment("Opt-in 1024-bit cryptographic secure-seed protection against seedcrackers (default disabled;\n"
+            + "immutable per world).")
         public SecureSeed secureSeed = new SecureSeed();
 
         @Setting("directional-chunk-priority")
-        @Comment("Velocity and facing-direction elliptical focal chunk prioritization for RegionizedPlayerChunkLoader (ADR-020).")
+        @Comment("Velocity and facing-direction elliptical focal chunk prioritization for\n"
+            + "RegionizedPlayerChunkLoader.")
         public DirectionalChunkPriority directionalChunkPriority = new DirectionalChunkPriority();
     }
 
@@ -1381,23 +2139,28 @@ public final class GoldLeafConfig {
     public static final class DirectionalChunkPriority {
 
         @Setting("enabled")
-        @Comment("Prioritizes chunks ahead of player facing direction and movement velocity without changing the radial view-distance footprint (default true; ADR-020).")
+        @Comment("Prioritizes chunks ahead of player facing direction and movement velocity without changing the\n"
+            + "radial view-distance footprint (default true).")
         public boolean enabled = true;
 
         @Setting("look-bias")
-        @Comment("Base elliptical eccentricity along player facing yaw when standing or walking slowly (0.0..0.85, default 0.45).")
+        @Comment("Base elliptical eccentricity along player facing yaw when standing or walking slowly\n"
+            + "(0.0..0.85, default 0.45).")
         public double lookBias = ca.spottedleaf.moonrise.spi.PlayerChunkPrioritySpi.DEFAULT_LOOK_BIAS;
 
         @Setting("velocity-bias")
-        @Comment("Maximum elliptical eccentricity blended toward player horizontal movement velocity during high-speed travel (0.0..0.90, default 0.75).")
+        @Comment("Maximum elliptical eccentricity blended toward player horizontal movement velocity during\n"
+            + "high-speed travel (0.0..0.90, default 0.75).")
         public double velocityBias = ca.spottedleaf.moonrise.spi.PlayerChunkPrioritySpi.DEFAULT_VELOCITY_BIAS;
 
         @Setting("inner-radial-radius")
-        @Comment("Inner isotropic safety ring radius in chunks around the player that always loads first (0..8, default 2).")
+        @Comment("Inner isotropic safety ring radius in chunks around the player that always loads first (0..8,\n"
+            + "default 2).")
         public int innerRadialRadius = ca.spottedleaf.moonrise.spi.PlayerChunkPrioritySpi.DEFAULT_INNER_RADIAL_RADIUS;
 
         @Setting("yaw-reprioritize-degrees")
-        @Comment("Minimum yaw rotation in degrees before re-sorting non-empty queues while stationary in the same chunk (5.0..180.0, default 25.0).")
+        @Comment("Minimum yaw rotation in degrees before re-sorting non-empty queues while stationary in the\n"
+            + "same chunk (5.0..180.0, default 25.0).")
         public double yawReprioritizeDegrees = ca.spottedleaf.moonrise.spi.PlayerChunkPrioritySpi.DEFAULT_YAW_REPRIORITIZE_DEGREES;
     }
 
@@ -1405,11 +2168,15 @@ public final class GoldLeafConfig {
     public static final class SecureSeed {
 
         @Setting("enabled")
-        @Comment("Enables 1024-bit SHA-512 domain-separated secure seed derivation across structures, features, slime chunks, End spikes, biomeZoomSeed, and terrain/bedrock noise (default false; immutable per world; ADR-018).")
+        @Comment("Enables 1024-bit SHA-512 domain-separated secure seed derivation across structures, features,\n"
+            + "slime chunks, End spikes, biomeZoomSeed, and terrain/bedrock noise (default false; immutable\n"
+            + "per world).")
         public boolean enabled = false;
 
         @Setting("allow-unsafe-migration")
-        @Comment("Dangerous override: allows booting an existing world when worldgen.secure-seed.enabled disagrees with the world's persisted secure-seed mode (may cause chunk-border discontinuities; default false; S-004).")
+        @Comment("Dangerous override: allows booting an existing world when worldgen.secure-seed.enabled\n"
+            + "disagrees with the world's persisted secure-seed mode (may cause chunk-border discontinuities;\n"
+            + "default false).")
         public boolean allowUnsafeMigration = false;
     }
 
@@ -1417,7 +2184,8 @@ public final class GoldLeafConfig {
     public static final class Security {
 
         @Setting("disable-chat-signing")
-        @Comment("Opt-in disables cryptographic player chat signing enforcement and strips client chat signatures (default false; ADR-018).")
+        @Comment("Opt-in disables cryptographic player chat signing enforcement and strips client chat\n"
+            + "signatures (default false).")
         public boolean disableChatSigning = false;
     }
 
@@ -1429,15 +2197,18 @@ public final class GoldLeafConfig {
         public boolean enabled = true;
 
         @Setting("allow-custom-opencl")
-        @Comment("Allows plugins listed in custom-kernel-allowlist to submit custom OpenCL C99 kernels (default false).")
+        @Comment("Allows plugins listed in custom-kernel-allowlist to submit custom OpenCL C99 kernels (default\n"
+            + "false).")
         public boolean allowCustomOpenCl = false;
 
         @Setting("custom-kernel-allowlist")
-        @Comment("Explicit owner/plugin IDs permitted to register custom OpenCL C99 kernels when allow-custom-opencl is true.")
+        @Comment("Explicit owner/plugin IDs permitted to register custom OpenCL C99 kernels when\n"
+            + "allow-custom-opencl is true.")
         public java.util.List<String> customKernelAllowlist = new java.util.ArrayList<>();
 
         @Setting("max-vram-bytes-per-owner")
-        @Comment("Maximum reserved compute VRAM (input + output + persistent state) per owning plugin in bytes (default 64 MiB).")
+        @Comment("Maximum reserved compute VRAM (input + output + persistent state) per owning plugin in bytes\n"
+            + "(default 64 MiB).")
         public long maxVramBytesPerOwner = 64L * 1024L * 1024L;
 
         @Setting("max-total-vram-bytes")
@@ -1445,7 +2216,8 @@ public final class GoldLeafConfig {
         public long maxTotalVramBytes = 256L * 1024L * 1024L;
 
         @Setting("max-gpu-budget-ms-per-tick")
-        @Comment("Per-tick compute budget in milliseconds before PacedSession automatically steps down cadence (1..40).")
+        @Comment("Per-tick compute budget in milliseconds before PacedSession automatically steps down cadence\n"
+            + "(1..40).")
         public int maxGpuBudgetMsPerTick = 6;
 
         @Setting("worker-threads")
@@ -1453,62 +2225,74 @@ public final class GoldLeafConfig {
         public int workerThreads = 2;
 
         @Setting("arbiter")
-        @Comment("Unified steady-state GPU/CPU workload arbiter and idle headroom lending (goldleaf-ADR-027).")
+        @Comment("Unified steady-state GPU/CPU workload arbiter and idle headroom lending.")
         public Arbiter arbiter = new Arbiter();
 
         @ConfigSerializable
         public static final class Arbiter {
 
             @Setting("enabled")
-            @Comment("Enables unified GPU/CPU priority arbitration and idle-worldgen headroom lending (default true).")
+            @Comment("Enables unified GPU/CPU priority arbitration and idle-worldgen headroom lending (default\n"
+                + "true).")
             public boolean enabled = true;
 
             @Setting("worldgen-quiet-window-ms")
-            @Comment("Milliseconds of worldgen quiescence before P2 steady-state GPU offload or pacer lending activates (>= 50, default 250).")
+            @Comment("Milliseconds of worldgen quiescence before P2 steady-state GPU offload or pacer lending\n"
+                + "activates (>= 50, default 250).")
             public int worldgenQuietWindowMs = 250;
 
             @Setting("steady-state-max-vram-share-pct")
-            @Comment("Maximum percentage of shared compute VRAM budget usable by steady-state P2/P3 workloads ([10, 90], default 60).")
+            @Comment("Maximum percentage of shared compute VRAM budget usable by steady-state P2/P3 workloads ([10,\n"
+                + "90], default 60).")
             public int steadyStateMaxVramSharePct = 60;
 
             @Setting("p2-max-dispatch-ms")
-            @Comment("Maximum per-micro-batch GPU dispatch target in milliseconds for P2 steady-state waves ([1, 10], default 2).")
+            @Comment("Maximum per-micro-batch GPU dispatch target in milliseconds for P2 steady-state waves ([1,\n"
+                + "10], default 2).")
             public int p2MaxDispatchMs = 2;
 
             @Setting("pacer-max-lend-pct")
-            @Comment("Maximum percentage of idle CHUNK_GEN_DISPATCH pacer budget lent to OFF_TICK_LCA_IO and PACKET_FLUSH ([0, 80], default 50).")
+            @Comment("Maximum percentage of idle CHUNK_GEN_DISPATCH pacer budget lent to OFF_TICK_LCA_IO and\n"
+                + "PACKET_FLUSH ([0, 80], default 50).")
             public int pacerMaxLendPct = 50;
 
             @Setting("autosave-lca-pack-enabled")
-            @Comment("Enables batched GPU .lca `.lca` autosave & background compaction packing on GPU-capable hosts (default true; zero-overhead no-op on CPU-only hosts).")
+            @Comment("Enables batched GPU .lca autosave & background compaction packing on GPU-capable hosts\n"
+                + "(default true; no-op on CPU-only hosts).")
             public boolean autosaveLcaPackEnabled = true;
 
             @Setting("autosave-lca-pack-min-sections")
-            @Comment("Minimum dirty sections per flush required before GPU .lca packing activates (>= 1, default 16).")
+            @Comment("Minimum dirty sections per flush required before GPU .lca packing activates (>= 1, default\n"
+                + "16).")
             public int autosaveLcaPackMinSections = 16;
 
             @Setting("autosave-lca-pack-direct-slab")
-            @Comment("Routes both GPU and CPU `.lca` packers directly into GoldLeafActivePinnedArena.ActiveSlab with zero heap LcaBlockSection copy (goldleaf-ADR-031).")
+            @Comment("Routes both GPU and CPU .lca packers directly into GoldLeafActivePinnedArena.ActiveSlab with\n"
+                + "direct slab packing.")
             public boolean autosaveLcaPackDirectSlab = true;
 
             @Setting("autosave-lca-pack-coalesce-disk-saves")
-            @Comment("Enables cross-chunk disk-save coalescing (<= 64 sections / <= 2 ms deadline) in AutosaveLcaPackCoordinator; auto-bypassed on CPU-only hosts (goldleaf-ADR-031).")
+            @Comment("Enables cross-chunk disk-save coalescing (<= 64 sections / <= 2 ms deadline) in\n"
+                + "AutosaveLcaPackCoordinator; auto-bypassed on CPU-only hosts.")
             public boolean autosaveLcaPackCoalesceDiskSaves = true;
 
             @Setting("wire-unpack-gpu-enabled")
-            @Comment("Opt-in GPU batch wire unpack kernel (goldleaf:lca_unpack_wire_batch) under P2_STEADY_STATE_IO_NET (default false until Gate 10 passes; goldleaf-ADR-031).")
+            @Comment("Opt-in GPU batch wire unpack kernel (goldleaf:lca_unpack_wire_batch) under\n"
+                + "P2_STEADY_STATE_IO_NET (default false until Gate 10 passes).")
             public boolean wireUnpackGpuEnabled = false;
 
             @Setting("wire-unpack-min-sections")
-            @Comment("Minimum queued sections to dispatch clean wire unpack onto a discrete GPU (>= 1, default 32; goldleaf-ADR-031).")
+            @Comment("Minimum queued sections to dispatch clean wire unpack onto a discrete GPU (>= 1, default 32).")
             public int wireUnpackMinSections = 32;
 
             @Setting("wire-unpack-igpu-min-sections")
-            @Comment("Minimum queued sections for host-staged wire unpack on unified-memory iGPUs/APUs (>= 1, default 8; goldleaf-ADR-031).")
+            @Comment("Minimum queued sections for host-staged wire unpack on unified-memory iGPUs/APUs (>= 1,\n"
+                + "default 8).")
             public int wireUnpackIgpuMinSections = 8;
 
             @Setting("anti-xray-enabled")
-            @Comment("Opt-in batched GPU off-tick Anti-Xray obfuscation (Gate 10 measured 1.96x standalone vs C11 AVX2; 15.11x when fused with MC 26.3 wire packing in GpuChunkWirePipeline).")
+            @Comment("Opt-in batched GPU off-tick Anti-Xray obfuscation (Gate 10 measured 1.96x standalone vs C11\n"
+                + "AVX2; 15.11x when fused with MC 26.3 wire packing in GpuChunkWirePipeline).")
             public boolean antiXrayEnabled = false;
 
             @Setting("anti-xray-min-sections")
@@ -1524,15 +2308,18 @@ public final class GoldLeafConfig {
             public int dynamicLightMinChunks = 4;
 
             @Setting("mass-explosion-enabled")
-            @Comment("Enables coalesced GPU raycasting for spatially disjoint same-tick mass explosions (default false until Gate 10 proof).")
+            @Comment("Enables coalesced GPU raycasting for spatially disjoint same-tick mass explosions (default\n"
+                + "false until Gate 10 proof).")
             public boolean massExplosionEnabled = false;
 
             @Setting("mass-explosion-min-batch")
-            @Comment("Minimum spatially disjoint same-tick explosions required before GPU raycasting activates (>= 1, default 4).")
+            @Comment("Minimum spatially disjoint same-tick explosions required before GPU raycasting activates (>=\n"
+                + "1, default 4).")
             public int massExplosionMinBatch = 4;
 
             @Setting("tracker-broadphase-enabled")
-            @Comment("Enables crowded-hub GPU entity-tracker broad-phase sweeps (default true; Gate 10 verified 46.22x at >= 10,000 pairs; goldleaf-ADR-027).")
+            @Comment("Enables crowded-hub GPU entity-tracker broad-phase sweeps (default true; Gate 10 verified\n"
+                + "46.22x at >= 10,000 pairs).")
             public boolean trackerBroadphaseEnabled = true;
 
             @Setting("tracker-broadphase-min-pairs")
@@ -1545,163 +2332,210 @@ public final class GoldLeafConfig {
     public static final class Entities {
 
         @Setting("gpu-acceleration")
-        @Comment("Offloads exact entity pushing, despawn distance, and mob AI checks to your GPU (or native CPU SIMD if no GPU is present). 100% vanilla behavior and farm-safe (default false).")
+        @Comment("Offloads exact entity pushing, despawn distance, and mob AI checks to your GPU (or native CPU\n"
+            + "SIMD if no GPU is present). 100% vanilla behavior and farm-safe (default false).")
         public boolean gpuAcceleration = false;
 
         @Setting("fast-pathfinding")
-        @Comment("Uses a lightweight built-in neural pathfinder with automatic vanilla A* fallback when mobs get stuck. Near-vanilla; cuts pathfinding CPU heavily. Options: 'off', 'under-load', 'always' (default 'off').")
+        @Comment("Uses a lightweight built-in neural pathfinder with automatic vanilla A* fallback when mobs get\n"
+            + "stuck. Near-vanilla; cuts pathfinding CPU heavily. Options: 'off', 'under-load', 'always'\n"
+            + "(default 'off').")
         public String fastPathfinding = "off";
 
         @Setting("protect-mob-farms")
-        @Comment("Keeps villagers in farms/trading halls, bartering piglins, fleeing hoglins, and mobs in minecarts/boats on exact vanilla AI and pathfinding (default true).")
+        @Comment("Keeps villagers in farms/trading halls, bartering piglins, fleeing hoglins, and mobs in\n"
+            + "minecarts/boats on exact vanilla AI and pathfinding (default true).")
         public boolean protectMobFarms = true;
 
         @Setting("throttle-distant-ai-under-load")
-        @Comment("Slows AI tick rate for distant, non-farm mobs only when a region falls behind (MSPT > throttle-enter-mspt). Never throttles mobs when TPS is healthy (default false).")
+        @Comment("Slows AI tick rate for distant, non-farm mobs only when a region falls behind (MSPT >\n"
+            + "throttle-enter-mspt). Never throttles mobs when TPS is healthy (default false).")
         public boolean throttleDistantAiUnderLoad = false;
 
         @Setting("cache-unreachable-villager-pois")
-        @Comment("Prevents crowds of villagers from repeatedly pathfinding to the same unreachable bed or workstation. 100% farm-safe; bypasses beds/workstations within 6 blocks (default true).")
+        @Comment("Prevents crowds of villagers from repeatedly pathfinding to the same unreachable bed or\n"
+            + "workstation. 100% farm-safe; bypasses beds/workstations within 6 blocks (default true).")
         public boolean cacheUnreachableVillagerPois = true;
 
         @Setting("voxel-arena-enabled")
-        @Comment("Opt-in persistent off-heap C11 2 KiB per-section voxel tile arena driving whole WalkNodeEvaluator A* pathfinding and batched K5 air/fluid/collision pre-checks (default false; goldleaf-ADR-039).")
+        @Comment("Opt-in persistent off-heap C11 2 KiB per-section voxel tile arena driving whole\n"
+            + "WalkNodeEvaluator A* pathfinding and batched K5 air/fluid/collision pre-checks (default\n"
+            + "false).")
         public boolean voxelArenaEnabled = false;
 
         @Setting("voxel-arena-max-mib")
-        @Comment("Hard off-heap memory cap in MiB for the persistent C11 voxel tile arena ([8, 512], default 64; goldleaf-ADR-039, S-002).")
+        @Comment("Hard off-heap memory cap in MiB for the persistent C11 voxel tile arena ([8, 512], default\n"
+            + "64).")
         public int voxelArenaMaxMib = 64;
 
         @Setting("cpu-brain-bitmask-gate")
-        @Comment("Enables lossless pure-CPU Brain bitmask precondition gating and allocation-free running-behavior iteration without requiring GPU acceleration (default true; goldleaf-ADR-038).")
+        @Comment("Enables lossless pure-CPU Brain bitmask precondition gating and allocation-free\n"
+            + "running-behavior iteration without requiring GPU acceleration (default true).")
         public boolean cpuBrainBitmaskGate = true;
 
         @Setting("cpu-goal-selector-bitmask-gate")
-        @Comment("Enables lossless pure-CPU GoalSelector 4-slot locked-flag array and exact-class vanilla goal bitmask pre-filtering (default true; goldleaf-ADR-038).")
+        @Comment("Enables lossless pure-CPU GoalSelector 4-slot locked-flag array and exact-class vanilla goal\n"
+            + "bitmask pre-filtering (default true).")
         public boolean cpuGoalSelectorBitmaskGate = true;
 
         @Setting("chunk-epoch-path-type-cache")
-        @Comment("Enables section-epoch-fenced 4-bit packed PathType caching and zero-allocation WalkNodeEvaluator bounding-box scans (default true; goldleaf-ADR-038).")
+        @Comment("Enables section-epoch-fenced 4-bit packed PathType caching and zero-allocation\n"
+            + "WalkNodeEvaluator bounding-box scans (default true).")
         public boolean chunkEpochPathTypeCache = true;
 
         @Setting("stationary-floor-collision-guard")
-        @Comment("Enables bit-exact section-epoch-fenced full-cube floor collision short-circuiting for stationary grounded entities in Entity#collide (default true; goldleaf-ADR-038).")
+        @Comment("Enables bit-exact section-epoch-fenced full-cube floor collision short-circuiting for\n"
+            + "stationary grounded entities in Entity#collide (default true).")
         public boolean stationaryFloorCollisionGuard = true;
 
         @Setting("confined-mob-epoch-folding")
-        @Comment("ADR-131 Regime 2 zero-alloc, farm-safe confined-mob epoch folding with 0-tick fail-open wakeup on block, entity, damage, or interaction events (default true; goldleaf-ADR-038).")
+        @Comment("Allocation-free, farm-safe confined-mob epoch folding with 0-tick fail-open wakeup on block,\n"
+            + "entity, damage, or interaction events (default true).")
         public boolean confinedMobEpochFolding = true;
 
         @Setting("confined-mob-quiet-window-ticks")
-        @Comment("Consecutive quiet ticks required before an eligible confined vanilla mob folds (>= 1, default 40; goldleaf-ADR-038).")
+        @Comment("Consecutive quiet ticks required before an eligible confined vanilla mob folds (>= 1, default\n"
+            + "40).")
         public int confinedMobQuietWindowTicks = 40;
 
         @Setting("confined-mob-max-folded-ticks")
-        @Comment("Maximum ticks a folded confined mob may remain folded before a mandatory full audit tick (>= 1, default 200; goldleaf-ADR-038).")
+        @Comment("Maximum ticks a folded confined mob may remain folded before a mandatory full audit tick (>=\n"
+            + "1, default 200).")
         public int confinedMobMaxFoldedTicks = 200;
 
         @Setting("tickless-entity-scheduling")
-        @Comment("Enables per-region NO_HZ tickless entity scheduling (Hashed Hierarchical Timer Wheel + Section-Epoch Waitqueue with 0-tick same-tick wakeups and lossless catch-up; default true; goldleaf-ADR-049).")
+        @Comment("Enables per-region NO_HZ tickless entity scheduling (Hashed Hierarchical Timer Wheel +\n"
+            + "Section-Epoch Waitqueue with 0-tick same-tick wakeups and lossless catch-up; default true).")
         public boolean ticklessEntityScheduling = true;
 
         @Setting("tickless-quiet-window-ticks")
-        @Comment("Consecutive quiet ticks required before an eligible confined vanilla mob leaves entityTickList (>= 1, default 40; goldleaf-ADR-049).")
+        @Comment("Consecutive quiet ticks required before an eligible confined vanilla mob leaves entityTickList\n"
+            + "(>= 1, default 40).")
         public int ticklessQuietWindowTicks = 40;
 
         @Setting("tickless-max-sleep-ticks")
-        @Comment("Maximum ticks a dormant entity may sleep before a mandatory audit wakeup ([1, 16383], default 200; goldleaf-ADR-049).")
+        @Comment("Maximum ticks a dormant entity may sleep before a mandatory audit wakeup ([1, 16383], default\n"
+            + "200).")
         public int ticklessMaxSleepTicks = 200;
 
         @Setting("tickless-villager-sleep-enabled")
-        @Comment("Allows eligible confined vanilla Villagers with no hostile threat or decaying side-effect Brain memories to enter tickless sleep capped at dayTime schedule boundaries (default true; goldleaf-ADR-049, goldleaf-ADR-008).")
+        @Comment("Allows eligible confined vanilla Villagers with no hostile threat or decaying side-effect\n"
+            + "Brain memories to enter tickless sleep capped at dayTime schedule boundaries (default true).")
         public boolean ticklessVillagerSleepEnabled = true;
 
         @Setting("tickless-non-mob-sleep-enabled")
-        @Comment("Allows quiescent resting ItemEntity, ExperienceOrb, and stationary unmounted Boat/Minecart entities on verified solid floors to sleep on TicklessEntityScheduler with lossless wake and catch-up (default true; goldleaf-ADR-049).")
+        @Comment("Allows quiescent resting ItemEntity, ExperienceOrb, and stationary unmounted Boat/Minecart\n"
+            + "entities on verified solid floors to sleep on TicklessEntityScheduler with lossless wake and\n"
+            + "catch-up (default true).")
         public boolean ticklessNonMobSleepEnabled = true;
 
         @Setting("tickless-non-mob-quiet-window-ticks")
-        @Comment("Consecutive stationary grounded ticks before a resting non-Mob entity enters tickless dormancy (>= 1, default 20; goldleaf-ADR-049).")
+        @Comment("Consecutive stationary grounded ticks before a resting non-Mob entity enters tickless dormancy\n"
+            + "(>= 1, default 20).")
         public int ticklessNonMobQuietWindowTicks = 20;
 
         @Setting("parallel-mob-engine-enabled")
-        @Comment("Opt-in Hybrid C11 Slab Parallel Mob Engine for bulk !isFarmExempt ground mobs reading RAII-pinned live .lca FLAT_BITPACK slabs (default false; goldleaf-ADR-041).")
+        @Comment("Opt-in Hybrid C11 Slab Parallel Mob Engine for bulk !isFarmExempt ground mobs reading\n"
+            + "RAII-pinned live .lca FLAT_BITPACK slabs (default false).")
         public boolean parallelMobEngineEnabled = false;
 
         @Setting("parallel-mob-engine-enter-mspt")
-        @Comment("Region rolling 5s MSPT threshold (ms) to engage the parallel C11 mob engine ([5.0, 200.0], default 35.0; goldleaf-ADR-041).")
+        @Comment("Region rolling 5s MSPT threshold (ms) to engage the parallel C11 mob engine ([5.0, 200.0],\n"
+            + "default 35.0).")
         public double parallelMobEngineEnterMspt = 35.0D;
 
         @Setting("parallel-mob-engine-exit-mspt")
-        @Comment("Region rolling 5s MSPT threshold (ms) to disengage the parallel C11 mob engine ([1.0, enter-mspt], default 25.0; goldleaf-ADR-041).")
+        @Comment("Region rolling 5s MSPT threshold (ms) to disengage the parallel C11 mob engine ([1.0,\n"
+            + "enter-mspt], default 25.0).")
         public double parallelMobEngineExitMspt = 25.0D;
 
         @Setting("parallel-mob-engine-min-mobs")
-        @Comment("Minimum eligible !isFarmExempt ground mobs in a region before dispatching parallel C11 workers ([16, 16384], default 128; goldleaf-ADR-041).")
+        @Comment("Minimum eligible !isFarmExempt ground mobs in a region before dispatching parallel C11 workers\n"
+            + "([16, 16384], default 128).")
         public int parallelMobEngineMinMobs = 128;
 
         @Setting("parallel-mob-engine-max-workers")
-        @Comment("Maximum idle-core worker slices for the parallel C11 mob engine (0 = auto-scale to idle tick threads up to 16, [0, 32], default 0; goldleaf-ADR-041).")
+        @Comment("Maximum idle-core worker slices for the parallel C11 mob engine (0 = auto-scale to idle tick\n"
+            + "threads up to 16, [0, 32], default 0).")
         public int parallelMobEngineMaxWorkers = 0;
 
         @Setting("parallel-entity-sensors-enabled")
-        @Comment("Phase-Split Read-Only parallel pre-pass for vanilla Brain sensors (NearestLivingEntitySensor, PlayerSensor, SecondaryPoiSensor) borrowing idle tick threads when region MSPT crosses fan-out hysteresis (default true; goldleaf-ADR-039, goldleaf-ADR-041).")
+        @Comment("Phase-Split Read-Only parallel pre-pass for vanilla Brain sensors (NearestLivingEntitySensor,\n"
+            + "PlayerSensor, SecondaryPoiSensor) borrowing idle tick threads when region MSPT crosses fan-out\n"
+            + "hysteresis (default true).")
         public boolean parallelEntitySensorsEnabled = true;
 
         @Setting("parallel-entity-sensors-min-mobs")
-        @Comment("Minimum Brain-driven mobs with due sensors in a region tick before fanning out read-only sensor scans ([4, 4096], default 16; goldleaf-ADR-041).")
+        @Comment("Minimum Brain-driven mobs with due sensors in a region tick before fanning out read-only\n"
+            + "sensor scans ([4, 4096], default 16).")
         public int parallelEntitySensorsMinMobs = 16;
 
         @Setting("parallel-pathfinding-enabled")
-        @Comment("Phase-Split Read-Only parallel C11 GlSparseVoxelGrid A* pre-pass for standard GroundPathNavigation delayed recomputations and active target pursuits, committing 1-tick paths after EntityPathfindEvent on TickThread (default true; goldleaf-ADR-039, goldleaf-ADR-041).")
+        @Comment("Phase-Split Read-Only parallel C11 GlSparseVoxelGrid A* pre-pass for standard\n"
+            + "GroundPathNavigation delayed recomputations and active target pursuits, committing 1-tick\n"
+            + "paths after EntityPathfindEvent on TickThread (default true).")
         public boolean parallelPathfindingEnabled = true;
 
         @Setting("parallel-pathfinding-min-mobs")
-        @Comment("Minimum eligible GroundPathNavigation requests in a region tick before fanning out C11 parallel pathfinding ([2, 4096], default 8; goldleaf-ADR-041).")
+        @Comment("Minimum eligible GroundPathNavigation requests in a region tick before fanning out C11\n"
+            + "parallel pathfinding ([2, 4096], default 8).")
         public int parallelPathfindingMinMobs = 8;
 
         @Setting("parallel-pathfinding-max-nodes")
-        @Comment("Maximum A* node expansions per mob in the parallel C11 pathfinding pre-pass ([32, 2048], default 256; goldleaf-ADR-041).")
+        @Comment("Maximum A* node expansions per mob in the parallel C11 pathfinding pre-pass ([32, 2048],\n"
+            + "default 256).")
         public int parallelPathfindingMaxNodes = 256;
 
         @Setting("travel-spawn-damping-enabled")
-        @Comment("Pressure-gated fast-travel spawn damping: when region 5s rolling MSPT >= enter-mspt OR region loaded entities >= enter-entities, suppresses transient natural mob spawns in chunks where every non-spectator player within 128 blocks is sustained fast-traveling; 0% effect on healthy 20 TPS regions and around any stationary/walking/AFK player (default true; goldleaf-ADR-008).")
+        @Comment("Pressure-gated fast-travel spawn damping: when region 5s rolling MSPT >= enter-mspt OR region\n"
+            + "loaded entities >= enter-entities, suppresses transient natural mob spawns in chunks where\n"
+            + "every non-spectator player within 128 blocks is sustained fast-traveling; 0% effect on healthy\n"
+            + "20 TPS regions and around any stationary/walking/AFK player (default true).")
         public boolean travelSpawnDampingEnabled = true;
 
         @Setting("travel-spawn-damping-enter-mspt")
-        @Comment("Region rolling 5s MSPT threshold (ms) above which travel spawn damping engages ([0.0, 200.0], default 30.0; 0.0 = always active when enabled; goldleaf-ADR-008).")
+        @Comment("Region rolling 5s MSPT threshold (ms) above which travel spawn damping engages ([0.0, 200.0],\n"
+            + "default 30.0; 0.0 = always active when enabled).")
         public double travelSpawnDampingEnterMspt = 30.0D;
 
         @Setting("travel-spawn-damping-enter-entities")
-        @Comment("Region loaded entity count threshold above which travel spawn damping engages ([0, 100000], default 400; 0 = disable entity-count trigger; goldleaf-ADR-008).")
+        @Comment("Region loaded entity count threshold above which travel spawn damping engages ([0, 100000],\n"
+            + "default 400; 0 = disable entity-count trigger).")
         public int travelSpawnDampingEnterEntities = 400;
 
         @Setting("travel-spawn-damping-speed-bps")
-        @Comment("Horizontal speed EMA threshold (blocks/second) classifying a player as fast-traveling ([2.0, 100.0], default 7.0; walking is ~4.3, sprinting ~5.6, elytra 20-33).")
+        @Comment("Horizontal speed EMA threshold (blocks/second) classifying a player as fast-traveling ([2.0,\n"
+            + "100.0], default 7.0; walking is ~4.3, sprinting ~5.6, elytra 20-33).")
         public double travelSpawnDampingSpeedBps = 7.0D;
 
         @Setting("travel-spawn-damping-sustain-ticks")
-        @Comment("Consecutive fast-travel ticks required before travel spawn damping engages for a player ([1, 400], default 20 = 1.0 s).")
+        @Comment("Consecutive fast-travel ticks required before travel spawn damping engages for a player ([1,\n"
+            + "400], default 20 = 1.0 s).")
         public int travelSpawnDampingSustainTicks = 20;
 
         @Setting("travel-spawn-damping-animals")
-        @Comment("When true, also damps persistent CREATURE animal spawns around sustained fast-traveling players (default false: only damps transient monsters/ambient).")
+        @Comment("When true, also damps persistent CREATURE animal spawns around sustained fast-traveling\n"
+            + "players (default false: only damps transient monsters/ambient).")
         public boolean travelSpawnDampingAnimals = false;
 
         @Setting("region-spawn-rate-limit-enabled")
-        @Comment("MSPT-gated short-term per-region natural mob spawn rate limiter smoothing burst spawns when region 5s rolling MSPT >= enter-mspt; 0% effect on healthy regions (default true; goldleaf-ADR-008, goldleaf-ADR-033).")
+        @Comment("MSPT-gated short-term per-region natural mob spawn rate limiter smoothing burst spawns when\n"
+            + "region 5s rolling MSPT >= enter-mspt; 0% effect on healthy regions (default true).")
         public boolean regionSpawnRateLimitEnabled = true;
 
         @Setting("region-spawn-rate-limit-enter-mspt")
-        @Comment("Region rolling 5s MSPT threshold (ms) above which the short-term natural spawn rate limiter engages ([5.0, 200.0], default 30.0).")
+        @Comment("Region rolling 5s MSPT threshold (ms) above which the short-term natural spawn rate limiter\n"
+            + "engages ([5.0, 200.0], default 30.0).")
         public double regionSpawnRateLimitEnterMspt = 30.0D;
 
         @Setting("region-spawn-rate-limit-max-per-tick")
-        @Comment("Maximum natural mob spawns committed per region tick when above enter-mspt ([1, 1024], default 16).")
+        @Comment("Maximum natural mob spawns committed per region tick when above enter-mspt ([1, 1024], default\n"
+            + "16).")
         public int regionSpawnRateLimitMaxPerTick = 16;
 
         @Setting("region-spawn-rate-limit-max-per-second")
-        @Comment("Maximum natural mob spawns committed per 20-tick rolling window per region when above enter-mspt ([1, 4096], default 64).")
+        @Comment("Maximum natural mob spawns committed per 20-tick rolling window per region when above\n"
+            + "enter-mspt ([1, 4096], default 64).")
         public int regionSpawnRateLimitMaxPerSecond = 64;
 
         @Setting("advanced")
@@ -1712,7 +2546,8 @@ public final class GoldLeafConfig {
         public static final class Advanced {
 
             @Setting("backend")
-            @Comment("Compute backend for entity acceleration: 'auto' (GPU with native CPU fallback), 'gpu', or 'cpu' (default 'auto').")
+            @Comment("Compute backend for entity acceleration: 'auto' (GPU with native CPU fallback), 'gpu', or\n"
+                + "'cpu' (default 'auto').")
             public String backend = "auto";
 
             @Setting("min-entities")
@@ -1724,11 +2559,13 @@ public final class GoldLeafConfig {
             public int maxEntitiesPerRegion = 16384;
 
             @Setting("fast-path-enter-mspt")
-            @Comment("Region MSPT threshold to activate fast pathfinding when fast-pathfinding is 'under-load' ([1.0, 200.0], default 35.0).")
+            @Comment("Region MSPT threshold to activate fast pathfinding when fast-pathfinding is 'under-load'\n"
+                + "([1.0, 200.0], default 35.0).")
             public double fastPathEnterMspt = 35.0D;
 
             @Setting("fast-path-exit-mspt")
-            @Comment("Region MSPT threshold to return to vanilla pathfinding after load subsides (< fast-path-enter-mspt, [0.5, 199.0], default 30.0).")
+            @Comment("Region MSPT threshold to return to vanilla pathfinding after load subsides (<\n"
+                + "fast-path-enter-mspt, [0.5, 199.0], default 30.0).")
             public double fastPathExitMspt = 30.0D;
 
             @Setting("fast-path-max-steps")
@@ -1744,23 +2581,28 @@ public final class GoldLeafConfig {
             public String fastPathWeightsFile = "";
 
             @Setting("k4-backend")
-            @Comment("Dense INT8 K4 MLP backend ('auto', 'npu', 'vnni', 'cpu', 'gpu', 'vulkan', 'java'; default 'auto').")
+            @Comment("Dense INT8 K4 MLP backend ('auto', 'npu', 'vnni', 'cpu', 'gpu', 'vulkan', 'java'; default\n"
+                + "'auto').")
             public String k4Backend = "auto";
 
             @Setting("throttle-enter-mspt")
-            @Comment("Region MSPT threshold to start throttling distant non-farm mob AI ([1.0, 200.0], default 42.0).")
+            @Comment("Region MSPT threshold to start throttling distant non-farm mob AI ([1.0, 200.0], default\n"
+                + "42.0).")
             public double throttleEnterMspt = 42.0D;
 
             @Setting("throttle-exit-mspt")
-            @Comment("Region MSPT threshold to stop throttling distant mob AI (< throttle-enter-mspt, [0.5, 199.0], default 36.0).")
+            @Comment("Region MSPT threshold to stop throttling distant mob AI (< throttle-enter-mspt, [0.5, 199.0],\n"
+                + "default 36.0).")
             public double throttleExitMspt = 36.0D;
 
             @Setting("throttle-emergency-mspt")
-            @Comment("Region MSPT emergency threshold allowing close-range non-farm throttling (>= throttle-enter-mspt, [2.0, 250.0], default 48.0).")
+            @Comment("Region MSPT emergency threshold allowing close-range non-farm throttling (>=\n"
+                + "throttle-enter-mspt, [2.0, 250.0], default 48.0).")
             public double throttleEmergencyMspt = 48.0D;
 
             @Setting("throttle-start-distance")
-            @Comment("Minimum distance in blocks from the nearest player before a non-farm mob can be throttled ([0, 128], default 16).")
+            @Comment("Minimum distance in blocks from the nearest player before a non-farm mob can be throttled ([0,\n"
+                + "128], default 16).")
             public int throttleStartDistance = 16;
 
             @Setting("throttle-max-interval")
@@ -1768,7 +2610,8 @@ public final class GoldLeafConfig {
             public int throttleMaxInterval = 8;
 
             @Setting("unreachable-poi-cache-ttl-ticks")
-            @Comment("How long (in ticks) to remember an unreachable distant villager bed/workstation ([20, 400], default 80 = 4s).")
+            @Comment("How long (in ticks) to remember an unreachable distant villager bed/workstation ([20, 400],\n"
+                + "default 80 = 4s).")
             public int unreachablePoiCacheTtlTicks = 80;
         }
     }
@@ -2101,6 +2944,15 @@ public final class GoldLeafConfig {
             if (config.sharding == null) {
                 config.sharding = new Sharding();
             }
+            if (config.history == null) {
+                config.history = new History();
+            }
+            if (config.history.snapshots == null) {
+                config.history.snapshots = new History.Snapshots();
+            }
+            if (config.history.actions == null) {
+                config.history.actions = new History.Actions();
+            }
 
             final Path shardingFile = configFile.resolveSibling(SHARDING_FILE_NAME);
             final boolean shardingFileExists = Files.isRegularFile(shardingFile);
@@ -2133,6 +2985,45 @@ public final class GoldLeafConfig {
                 }
             }
 
+            final Path historyFile = configFile.resolveSibling(HISTORY_FILE_NAME);
+            final boolean historyFileExists = Files.isRegularFile(historyFile);
+            final boolean hasInlineHistoryKeys = hasInlineNonEnabledHistoryKeys(explicitPaths);
+            final boolean snapshotsMasterEnabled = config.history.snapshots.enabled;
+            final boolean actionsMasterEnabled = config.history.actions.enabled;
+            final boolean useSeparateHistoryFile = historyFileExists
+                || ((snapshotsMasterEnabled || actionsMasterEnabled) && !hasInlineHistoryKeys);
+
+            YamlConfigurationLoader historyLoader = null;
+            if (useSeparateHistoryFile) {
+                historyLoader = YamlConfigurationLoader.builder()
+                    .path(historyFile)
+                    .nodeStyle(NodeStyle.BLOCK)
+                    .indent(2)
+                    .defaultOptions(opts -> opts.header(HISTORY_HEADER).shouldCopyDefaults(false))
+                    .build();
+                if (historyFileExists) {
+                    final CommentedConfigurationNode historyRaw = historyLoader.load();
+                    final History externalHistory = historyRaw.get(History.class, new History());
+                    if (externalHistory.snapshots == null) {
+                        externalHistory.snapshots = new History.Snapshots();
+                    }
+                    if (externalHistory.actions == null) {
+                        externalHistory.actions = new History.Actions();
+                    }
+                    externalHistory.snapshots.enabled = snapshotsMasterEnabled;
+                    externalHistory.actions.enabled = actionsMasterEnabled;
+                    if (hasInlineHistoryKeys) {
+                        LOGGER.warn(
+                            "Ignoring inline history.* keys in {} because {} exists; manage history settings in {}",
+                            configFile,
+                            historyFile.getFileName(),
+                            historyFile
+                        );
+                    }
+                    config.history = externalHistory;
+                }
+            }
+
             config.validate();
 
             if (useSeparateShardingFile && shardingLoader != null) {
@@ -2142,11 +3033,22 @@ public final class GoldLeafConfig {
                 shardingLoader.save(shardingOut);
             }
 
+            if (useSeparateHistoryFile && historyLoader != null) {
+                final CommentedConfigurationNode historyOut = historyLoader.createNode();
+                historyOut.set(History.class, config.history);
+                historyOut.node("snapshots").removeChild("enabled");
+                historyOut.node("actions").removeChild("enabled");
+                historyLoader.save(historyOut);
+            }
+
             final CommentedConfigurationNode outRoot = loader.createNode();
             outRoot.set(GoldLeafConfig.class, config);
 
             for (final java.util.List<String> explicitPath : explicitPaths) {
                 if (useSeparateShardingFile && isInlineNonEnabledShardingPath(explicitPath)) {
+                    continue;
+                }
+                if (useSeparateHistoryFile && isInlineNonEnabledHistoryPath(explicitPath)) {
                     continue;
                 }
                 if (outRoot.node(explicitPath.toArray()).virtual()) {
@@ -2161,6 +3063,9 @@ public final class GoldLeafConfig {
             final java.util.Set<java.util.List<String>> keptPaths = new java.util.HashSet<>(CURATED_YAML_PATHS);
             for (final java.util.List<String> explicitPath : explicitPaths) {
                 if (useSeparateShardingFile && isInlineNonEnabledShardingPath(explicitPath)) {
+                    continue;
+                }
+                if (useSeparateHistoryFile && isInlineNonEnabledHistoryPath(explicitPath)) {
                     continue;
                 }
                 keptPaths.add(explicitPath);
@@ -2226,6 +3131,28 @@ public final class GoldLeafConfig {
         return path.size() >= 2
             && "sharding".equals(path.get(0))
             && !"enabled".equals(path.get(1));
+    }
+
+    private static boolean hasInlineNonEnabledHistoryKeys(
+        final java.util.Set<java.util.List<String>> explicitPaths
+    ) {
+        for (final java.util.List<String> path : explicitPaths) {
+            if (isInlineNonEnabledHistoryPath(path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isInlineNonEnabledHistoryPath(final java.util.List<String> path) {
+        if (path.isEmpty() || !"history".equals(path.get(0))) {
+            return false;
+        }
+        if (path.size() == 3 && "enabled".equals(path.get(2))
+            && ("snapshots".equals(path.get(1)) || "actions".equals(path.get(1)))) {
+            return false;
+        }
+        return true;
     }
 
     private static boolean pruneNode(
@@ -2534,6 +3461,27 @@ public final class GoldLeafConfig {
                 "goldleaf.yml diagnostics.runtime-hazard-stall-threshold-ms must be >= 20, got "
                     + this.diagnostics.runtimeHazardStallThresholdMs
             );
+        }
+        if (this.diagnostics.pluginSecurityAllowlistSha256 == null) {
+            this.diagnostics.pluginSecurityAllowlistSha256 = new java.util.ArrayList<>();
+        } else if (!this.diagnostics.pluginSecurityAllowlistSha256.isEmpty()) {
+            final java.util.Set<String> normalizedAllowlist = new java.util.LinkedHashSet<>();
+            for (final String rawDigest : this.diagnostics.pluginSecurityAllowlistSha256) {
+                if (rawDigest == null) {
+                    throw new ConfigurateException(
+                        "goldleaf.yml diagnostics.plugin-security-allowlist-sha256 must not contain null entries"
+                    );
+                }
+                final String norm = rawDigest.trim().toLowerCase(java.util.Locale.ROOT);
+                if (norm.length() != 64 || !norm.chars().allMatch(c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    throw new ConfigurateException(
+                        "goldleaf.yml diagnostics.plugin-security-allowlist-sha256 entries must be 64-hex SHA-256 digests, got '"
+                            + rawDigest + "'"
+                    );
+                }
+                normalizedAllowlist.add(norm);
+            }
+            this.diagnostics.pluginSecurityAllowlistSha256 = new java.util.ArrayList<>(normalizedAllowlist);
         }
         if (this.worldgen.parityMode == null) {
             throw new ConfigurateException(
@@ -3570,6 +4518,8 @@ public final class GoldLeafConfig {
         }
         this.validateCrowdOffloadConfig();
         this.validateTieredResidencyAndEntityConfig();
+        this.validateHistoryConfig();
+        this.validateTelemetryConfig();
         this.configVersion = CURRENT_VERSION;
     }
 
@@ -3902,6 +4852,406 @@ public final class GoldLeafConfig {
                     + ") must be >= combat-rewind-max-ms (" + co.combatRewindMaxMs + ")"
             );
         }
+    }
+
+    private void validateTelemetryConfig() throws ConfigurateException {
+        if (this.telemetry == null) {
+            this.telemetry = new Telemetry();
+        }
+        if (this.telemetry.kinematics == null) {
+            this.telemetry.kinematics = new Telemetry.Kinematics();
+        }
+        final Telemetry.Kinematics k = this.telemetry.kinematics;
+        validatePowerOfTwoRange("telemetry.kinematics.ring-slots", k.ringSlots, 128, 4096);
+        validateIntRange("telemetry.kinematics.slab-pool-max-mb", k.slabPoolMaxMb, 4, 512);
+        validatePowerOfTwoRange("telemetry.kinematics.combat-ring-slots", k.combatRingSlots, 64, 2048);
+        validateIntRange("telemetry.kinematics.combat-rewind-max-ms", k.combatRewindMaxMs, 0, 200);
+        validatePowerOfTwoRange("telemetry.kinematics.transaction-watermark-ring-slots", k.transactionWatermarkRingSlots, 64, 1024);
+        validatePowerOfTwoRange("telemetry.kinematics.impulse-ring-slots", k.impulseRingSlots, 32, 512);
+        validatePowerOfTwoRange("telemetry.kinematics.voxel-delta-ring-slots", k.voxelDeltaRingSlots, 512, 16384);
+        validateIntRange("telemetry.kinematics.max-published-aabb-read-voxels", k.maxPublishedAabbReadVoxels, 64, 16384);
+        validateIntRange("telemetry.kinematics.max-tracked-non-player-actors", k.maxTrackedNonPlayerActors, 0, 4096);
+        validateIntRange("telemetry.kinematics.hard-colliding-vehicle-radius-blocks", k.hardCollidingVehicleRadiusBlocks, 4, 48);
+        validateIntRange("telemetry.kinematics.max-sync-observers", k.maxSyncObservers, 1, 8);
+        validateIntRange("telemetry.kinematics.max-async-consumers", k.maxAsyncConsumers, 1, 16);
+        validateIntRange("telemetry.kinematics.clip-triggers-per-minute-per-consumer", k.clipTriggersPerMinutePerConsumer, 1, 600);
+        validateIntRange("telemetry.kinematics.max-concurrent-active-clips", k.maxConcurrentActiveClips, 1, 512);
+    }
+
+    private static void validatePowerOfTwoRange(final String key, final int value, final int min, final int max)
+        throws ConfigurateException {
+        if (value < min || value > max || Integer.bitCount(value) != 1) {
+            throw new ConfigurateException(
+                "goldleaf.yml " + key + " must be a power of two in [" + min + ", " + max + "], got " + value
+            );
+        }
+    }
+
+    private static void validateIntRange(final String key, final int value, final int min, final int max)
+        throws ConfigurateException {
+        if (value < min || value > max) {
+            throw new ConfigurateException(
+                "goldleaf.yml " + key + " must be in [" + min + ", " + max + "], got " + value
+            );
+        }
+    }
+
+    private static void validateHistoryClipsConfig(final History.Clips c) throws ConfigurateException {
+        if (c.recordingMode == null) {
+            throw new ConfigurateException("goldleaf.yml history.clips.recording-mode must not be null");
+        }
+        final String mode = c.recordingMode.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"triggered".equals(mode) && !"policy-continuous".equals(mode)) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.clips.recording-mode must be 'triggered' or 'policy-continuous', got '"
+                    + c.recordingMode + "'"
+            );
+        }
+        c.recordingMode = mode;
+
+        if (c.defaultFidelity == null) {
+            throw new ConfigurateException("goldleaf.yml history.clips.default-fidelity must not be null");
+        }
+        final String fidelity = c.defaultFidelity.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"quantized-replay".equals(fidelity) && !"lossless-forensic".equals(fidelity)) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.clips.default-fidelity must be 'quantized-replay' or 'lossless-forensic', got '"
+                    + c.defaultFidelity + "'"
+            );
+        }
+        c.defaultFidelity = fidelity;
+
+        if (c.defaultWorldMode == null) {
+            throw new ConfigurateException("goldleaf.yml history.clips.default-world-mode must not be null");
+        }
+        final String worldMode = c.defaultWorldMode.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!"linked".equals(worldMode) && !"baked-on-capture".equals(worldMode)) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.clips.default-world-mode must be 'linked' or 'baked-on-capture', got '"
+                    + c.defaultWorldMode + "'"
+            );
+        }
+        c.defaultWorldMode = worldMode;
+
+        if (c.gopTicks != 32 && c.gopTicks != 64) {
+            throw new ConfigurateException("goldleaf.yml history.clips.gop-ticks must be 32 or 64, got " + c.gopTicks);
+        }
+        validateIntRange("history.clips.retention-days", c.retentionDays, 1, 365);
+        validateIntRange("history.clips.pinned-retention-days", c.pinnedRetentionDays, 1, 3650);
+        if (c.maxArchiveGb < 1) {
+            throw new ConfigurateException("goldleaf.yml history.clips.max-archive-gb must be >= 1, got " + c.maxArchiveGb);
+        }
+        if (c.maxWriteMbps < 1) {
+            throw new ConfigurateException("goldleaf.yml history.clips.max-write-mbps must be >= 1, got " + c.maxWriteMbps);
+        }
+        if (c.flushBatchKb < 256) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.clips.flush-batch-kb must be >= 256 (ADR-043 E3-A WAF guard), got " + c.flushBatchKb
+            );
+        }
+        validateIntRange("history.clips.max-bake-chunk-radius", c.maxBakeChunkRadius, 1, 8);
+    }
+
+    private void validateHistoryConfig() throws ConfigurateException {
+        if (this.history == null) {
+            this.history = new History();
+        }
+        if (this.history.commands == null) {
+            this.history.commands = new History.Commands();
+        }
+        if (this.history.commands.aliases == null) {
+            this.history.commands.aliases = new java.util.ArrayList<>();
+        }
+        if (this.history.commands.messages == null) {
+            this.history.commands.messages = new History.Messages();
+        }
+        if (this.history.snapshots == null) {
+            this.history.snapshots = new History.Snapshots();
+        }
+        if (this.history.actions == null) {
+            this.history.actions = new History.Actions();
+        }
+        if (this.history.storageDaemon == null) {
+            this.history.storageDaemon = new History.StorageDaemon();
+        }
+        if (this.history.clips == null) {
+            this.history.clips = new History.Clips();
+        }
+        validateHistoryClipsConfig(this.history.clips);
+
+        final History.StorageDaemon sd = this.history.storageDaemon;
+        if (sd.enabled) {
+            if (sd.ipcSocket == null || sd.ipcSocket.isBlank()) {
+                throw new ConfigurateException("goldleaf.yml history.storage-daemon.ipc-socket must not be blank when enabled");
+            }
+            if (sd.targetNodeId == null || sd.targetNodeId.isBlank() || sd.targetNodeId.length() > 64) {
+                throw new ConfigurateException("goldleaf.yml history.storage-daemon.target-node-id must be 1..64 non-blank chars");
+            }
+            final String resolvedSecret = (sd.clusterSecret != null && !sd.clusterSecret.isBlank())
+                ? sd.clusterSecret
+                : (this.sharding != null ? this.sharding.clusterSecret : "");
+            if (resolvedSecret == null || resolvedSecret.isBlank()) {
+                throw new ConfigurateException(
+                    "goldleaf.yml history.storage-daemon requires non-blank cluster-secret (or sharding.cluster-secret) when enabled (S-004)"
+                );
+            }
+            if (this.history.snapshots.enabled || this.history.actions.enabled) {
+                throw new ConfigurateException(
+                    "goldleaf.yml dual-writer conflict: history.storage-daemon.enabled=true cannot coexist with standalone history.snapshots.enabled or history.actions.enabled (PITR-05, AUDIT-07, S-004)"
+                );
+            }
+        }
+
+        final History.Commands cmd = this.history.commands;
+        if (cmd.previewTtlSeconds < 10 || cmd.previewTtlSeconds > 600) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.commands.preview-ttl-seconds must be in [10, 600], got " + cmd.previewTtlSeconds
+            );
+        }
+        if (cmd.requirePreviewAboveBlocks < 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.commands.require-preview-above-blocks must be >= 0, got "
+                    + cmd.requirePreviewAboveBlocks
+            );
+        }
+        cmd.offlineRegionPolicy = normalizeHistoryEnum(
+            cmd.offlineRegionPolicy,
+            "reject",
+            "goldleaf.yml history.commands.offline-region-policy",
+            "reject",
+            "acquire-temp-lease",
+            "storage-daemon-offline-patch"
+        );
+
+        final History.Snapshots snap = this.history.snapshots;
+        if (snap.archiveDir == null || snap.archiveDir.isBlank()) {
+            throw new ConfigurateException("goldleaf.yml history.snapshots.archive-dir must not be blank");
+        }
+        if (snap.hotEpochIntervalSeconds < 60 || snap.hotEpochIntervalSeconds > 900) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.hot-epoch-interval-seconds must be in [60, 900], got "
+                    + snap.hotEpochIntervalSeconds
+            );
+        }
+        if (snap.hotRetentionHours < 1 || snap.hotRetentionHours > 168) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.hot-retention-hours must be in [1, 168], got " + snap.hotRetentionHours
+            );
+        }
+        if (snap.warmEpochIntervalMinutes < 15
+            || snap.warmEpochIntervalMinutes > 360
+            || snap.warmEpochIntervalMinutes * 60 < snap.hotEpochIntervalSeconds) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.warm-epoch-interval-minutes must be in [15, 360] and >= hot-epoch-interval-seconds, got "
+                    + snap.warmEpochIntervalMinutes
+            );
+        }
+        if (snap.warmRetentionDays < 0 || snap.warmRetentionDays > 90) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.warm-retention-days must be in [0, 90], got " + snap.warmRetentionDays
+            );
+        }
+        if (snap.coldRetentionDays < 0 || snap.coldRetentionDays > 365) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.cold-retention-days must be in [0, 365], got " + snap.coldRetentionDays
+            );
+        }
+        if (snap.maxArchiveGb < 1 || snap.maxArchiveGb > 4_096) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.max-archive-gb must be in [1, 4096], got " + snap.maxArchiveGb
+            );
+        }
+        if (snap.maxWriteMbps < 1 || snap.maxWriteMbps > 512) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.max-write-mbps must be in [1, 512], got " + snap.maxWriteMbps
+            );
+        }
+        if (snap.flushBatchKb < 256 || snap.flushBatchKb > 8_192) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.flush-batch-kb must be in [256, 8192], got " + snap.flushBatchKb
+            );
+        }
+        if (snap.segmentMaxMb < 16 || snap.segmentMaxMb > 1_024) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.segment-max-mb must be in [16, 1024], got " + snap.segmentMaxMb
+            );
+        }
+        if (!Double.isFinite(snap.compactDeadRatio) || snap.compactDeadRatio < 0.10D || snap.compactDeadRatio > 0.85D) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.compact-dead-ratio must be in [0.10, 0.85], got "
+                    + snap.compactDeadRatio
+            );
+        }
+        if (snap.liveRewindMaxBlocks < 1_024 || snap.liveRewindMaxBlocks > 4_194_304) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.live-rewind-max-blocks must be in [1024, 4194304], got "
+                    + snap.liveRewindMaxBlocks
+            );
+        }
+        snap.defaultContainerPolicy = normalizeHistoryEnum(
+            snap.defaultContainerPolicy,
+            "quarantine-diff",
+            "goldleaf.yml history.snapshots.default-container-policy",
+            "quarantine-diff",
+            "skip-containers",
+            "paired-playerdata",
+            "force-with-audit"
+        );
+        if (snap.hotElisionMaxVoxelsPerSection < 1 || snap.hotElisionMaxVoxelsPerSection > 256) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.snapshots.hot-elision-max-voxels-per-section must be in [1, 256], got "
+                    + snap.hotElisionMaxVoxelsPerSection
+            );
+        }
+
+        final History.Actions act = this.history.actions;
+        if (act.archiveDir == null || act.archiveDir.isBlank()) {
+            throw new ConfigurateException("goldleaf.yml history.actions.archive-dir must not be blank");
+        }
+        act.captureMode = normalizeHistoryEnum(
+            act.captureMode,
+            "strict",
+            "goldleaf.yml history.actions.capture-mode",
+            "strict",
+            "coalesced"
+        );
+        if (act.epochIntervalSeconds < 60 || act.epochIntervalSeconds > 900) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.epoch-interval-seconds must be in [60, 900], got "
+                    + act.epochIntervalSeconds
+            );
+        }
+        if (act.retentionDays < 1 || act.retentionDays > 365) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.retention-days must be in [1, 365], got " + act.retentionDays
+            );
+        }
+        if (act.maxArchiveGb < 1 || act.maxArchiveGb > 4_096) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.max-archive-gb must be in [1, 4096], got " + act.maxArchiveGb
+            );
+        }
+        if (act.maxWriteMbps < 1 || act.maxWriteMbps > 512) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.max-write-mbps must be in [1, 512], got " + act.maxWriteMbps
+            );
+        }
+        if (act.flushBatchKb < 256 || act.flushBatchKb > 8_192) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.flush-batch-kb must be in [256, 8192], got " + act.flushBatchKb
+            );
+        }
+        if (act.regionRingSlots < 1_024
+            || act.regionRingSlots > 65_536
+            || (act.regionRingSlots & (act.regionRingSlots - 1)) != 0) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.region-ring-slots must be a power of two in [1024, 65536], got "
+                    + act.regionRingSlots
+            );
+        }
+        act.sidecarMode = normalizeHistoryEnum(
+            act.sidecarMode,
+            "bloom-full",
+            "goldleaf.yml history.actions.sidecar-mode",
+            "none",
+            "bloom-hot",
+            "bloom-full",
+            "exact-full"
+        );
+        if (act.sidecarHotEpochs < 1 || act.sidecarHotEpochs > 288) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.sidecar-hot-epochs must be in [1, 288], got " + act.sidecarHotEpochs
+            );
+        }
+        act.conflictPolicy = normalizeHistoryEnum(
+            act.conflictPolicy,
+            "preserve-newer",
+            "goldleaf.yml history.actions.conflict-policy",
+            "preserve-newer",
+            "overwrite-with-audit"
+        );
+        act.defaultContainerPolicy = normalizeHistoryEnum(
+            act.defaultContainerPolicy,
+            "quarantine-diff",
+            "goldleaf.yml history.actions.default-container-policy",
+            "quarantine-diff",
+            "skip-containers",
+            "paired-playerdata",
+            "force-with-audit"
+        );
+        if (act.rollbackMaxBlocks < 1_024 || act.rollbackMaxBlocks > 4_194_304) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.rollback-max-blocks must be in [1024, 4194304], got "
+                    + act.rollbackMaxBlocks
+            );
+        }
+        if (act.compaction == null) {
+            act.compaction = new History.Actions.Compaction();
+        }
+        final History.Actions.Compaction comp = act.compaction;
+        if (comp.hotStrictHours < 1 || comp.hotStrictHours > 168) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.compaction.hot-strict-hours must be in [1, 168], got " + comp.hotStrictHours
+            );
+        }
+        if (comp.warmBucketMinutes < 15 || comp.warmBucketMinutes > 360) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.compaction.warm-bucket-minutes must be in [15, 360], got " + comp.warmBucketMinutes
+            );
+        }
+        if (comp.warmRetentionDays < 1 || comp.warmRetentionDays > 90) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.compaction.warm-retention-days must be in [1, 90], got " + comp.warmRetentionDays
+            );
+        }
+        if (comp.coldBucketHours < 6 || comp.coldBucketHours > 168) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.compaction.cold-bucket-hours must be in [6, 168], got " + comp.coldBucketHours
+            );
+        }
+        if (comp.burstActorChunkThreshold < 64 || comp.burstActorChunkThreshold > 16_384) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.compaction.burst-actor-chunk-threshold must be in [64, 16384], got "
+                    + comp.burstActorChunkThreshold
+            );
+        }
+        if (!Double.isFinite(comp.prunePressureRatio)
+            || comp.prunePressureRatio < 0.50D
+            || comp.prunePressureRatio > 0.95D) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.actions.compaction.prune-pressure-ratio must be in [0.50, 0.95], got "
+                    + comp.prunePressureRatio
+            );
+        }
+        if (this.history.recovery == null) {
+            this.history.recovery = new History.Recovery();
+        }
+        final History.Recovery rec = this.history.recovery;
+        if (rec.maxLiveReplaysPerMinute < 1 || rec.maxLiveReplaysPerMinute > 6_000) {
+            throw new ConfigurateException(
+                "goldleaf.yml history.recovery.max-live-replays-per-minute must be in [1, 6000], got "
+                    + rec.maxLiveReplaysPerMinute
+            );
+        }
+    }
+
+    private static String normalizeHistoryEnum(
+        final @Nullable String raw,
+        final String defaultValue,
+        final String keyName,
+        final String... allowed
+    ) throws ConfigurateException {
+        final String normalized = raw == null || raw.isBlank()
+            ? defaultValue
+            : raw.trim().toLowerCase(java.util.Locale.ROOT);
+        for (final String candidate : allowed) {
+            if (candidate.equals(normalized)) {
+                return normalized;
+            }
+        }
+        throw new ConfigurateException(
+            keyName + " must be one of " + java.util.Arrays.toString(allowed) + ", got '" + raw + "'"
+        );
     }
 
     static boolean isLoopbackBindHost(final @Nullable String host) {

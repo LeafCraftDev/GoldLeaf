@@ -1,4 +1,4 @@
-# goldleaf-ADR-024 — Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract
+# goldleaf-ADR-024: Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract
 
 **Status:** Accepted (Implemented)
 **Date:** 2026-11-26
@@ -12,7 +12,7 @@ A full read-only audit of MC `26.3`'s materialized worldgen AST against GoldLeaf
 1. **Three missing `DensityFunction` AST nodes (18/21 lowered):** `DensityFunctionIrLowerer` rejected `FindTopSurfaceFunction` (heavily used by Terralith/Tectonic-style datapacks), `DistanceToPointFunction`, and `EndIslandFunction` (explicitly fail-closed in `IrOpenClTerrainAcceleratorTest`), forcing custom Overworld/End datapacks onto CPU.
 2. **Silent trilinear interpolation drop in `DensityFunctionIrLowerer#lowerSplitForSectionFill`:** When `CoarseChannelDiscovery` marked a tree incompatible (e.g., mixed `InterpolatedFunction` cell sizes such as `4x8` + `8x4`, non-divisor cell dimensions, or exceeding `MAX_CHANNELS`), the fallback called `lower(..., assumeAlignedCoarseGrid = true, ...)`, silently erasing trilinear interpolation instead of failing closed. `CoarseChannelDiscovery` also omitted descent into `SplineFunction`, `FindTopSurfaceFunction`, `SliceFunction`, and `RoundFunction.multiple()`.
 3. **Missing `TemperatureCondition` in `GpuVanillaSurfaceCompiler`:** `TemperatureCondition` (`Biome#coldEnoughToSnow`) was unconditionally rejected (`"TemperatureCondition not yet supported on GPU"`), disabling GPU surface compilation for any datapack using snowline rules (`SurfaceRules.temperature()`).
-4. **Header-slot collision on non-Overworld default fluids in `GpuVanillaSurfaceCompiler`:** `CompilationContext` registered `[AIR, defaultBlock, defaultFluid, LAVA]` via deduplicating `addBlock(...)`. In dimensions where `defaultFluid` is `AIR` (the End) or `LAVA` (the Nether), slots `2` and/or `3` were collapsed, shifting user `BlockRule` states into slot `3` — which `apply_vanilla_surface_u8`, `fill_terrain_u8`, and `pack_sections_u8` interpret as fluid/lava.
+4. **Header-slot collision on non-Overworld default fluids in `GpuVanillaSurfaceCompiler`:** `CompilationContext` registered `[AIR, defaultBlock, defaultFluid, LAVA]` via deduplicating `addBlock(...)`. In dimensions where `defaultFluid` is `AIR` (the End) or `LAVA` (the Nether), slots `2` and/or `3` were collapsed, shifting user `BlockRule` states into slot `3`, which `apply_vanilla_surface_u8`, `fill_terrain_u8`, and `pack_sections_u8` interpret as fluid/lava.
 5. **Overworld-only `GpuFeaturePassCompiler` leakage in `IrOpenClTerrainAccelerator`:** When `gpuInVramFeatures` was enabled, `IrOpenClTerrainAccelerator` unconditionally passed `includeFeatureBlocks = true` to `GpuVanillaSurfaceCompiler.compile` (injecting 28 Overworld blocks and 21 Overworld biomes into every dimension's `u8` palette) and attempted `GpuFeaturePassCompiler.compile` (hardcoded Overworld ores/snow/grass) on non-Overworld and datapack dimensions.
 6. **64-block palette cap and silent aquifer drop in `GpuCarverAquiferCompiler`:** `GpuCarverAquiferCompiler` packed block property bitmasks (`uncarvableMask`, `tickingFluidMask`, `surfOpaqueMask`, `oceanOpaqueMask`) into single 64-bit `long` words and returned `null` whenever `blockPalette.length > 64`. In `IrOpenClTerrainAccelerator`, a `null` carver/aquifer kernel silently ran `apply_vanilla_surface_u8` without aquifers on dimensions with `settings.aquifers().isPresent()`.
 7. **Hardcoded vanilla Overworld `OreVeinRule` channels in `GpuVanillaSurfaceCompiler`:** `GpuVanillaSurfaceCompiler` ignored custom `OreVeinRule#density()`, `richness()`, and `fillerGap()` expressions, always binding vanilla Overworld `ORE_VEININESS/A/B/GAP` at `by = -64 + (ocy << 3)`.
@@ -28,7 +28,7 @@ GoldLeaf's typed-AST OpenCL frontend shall support the complete standard MC `26.
 - **`DensityFunction` (21 / 21 vanilla nodes):** `BinaryFunction`, `UnaryFunction`, `ConstantFunction`, `YClampedGradientFunction`, `ClampFunction`, `RangeChoiceFunction`, `LerpFunction`, `IntervalSelectFunction`, `PowFunction`, `RoundFunction`, `SliceFunction`, `SplineFunction`, `NoiseFunction`, `ShiftedNoiseFunction`, `ShiftFunction`, `BlendedNoise`, `InterpolatedFunction` (uniform cell dimensions dividing chunk/section bounds), `BlendDensityFunction` / `BlendAlphaFunction` / `BlendOffsetFunction` (unblended chunk fast-path), **`DistanceToPointFunction`**, **`EndIslandFunction`**, and **`FindTopSurfaceFunction`**.
 - **`MaterialCondition` (10 / 10 vanilla conditions + Paper flat bedrock):** `BiomeCondition`, `NoiseThresholdCondition`, `VerticalGradientCondition`, `YCondition`, `WaterCondition`, `StoneDepthCondition`, `SteepCondition`, `HoleCondition`, `AbovePreliminarySurfaceCondition`, `NotCondition`, and **`TemperatureCondition`**.
 - **`MaterialRule` (5 / 5 vanilla rules):** `BlockRule`, `ConditionRule`, `SequenceRule`, `BandlandsRule`, and `OreVeinRule` (preserving the fast coarse-grid path for vanilla Overworld veins and lowering custom datapack vein density functions via auxiliary density evaluators).
-- **Biomes:** Dynamic `MultiNoiseBiomeSource` (6-channel GPU climate + `GpuBiomeRTree` up to `256` unique biomes and `65,536` flattened R-tree nodes — covering `leaf-worldgen`'s `19,807` climate entries and Terralith-scale packs — with automatic fallback to 6-channel GPU climate + CPU R-tree above `256` biomes or `65,536` nodes).
+- **Biomes:** Dynamic `MultiNoiseBiomeSource` (6-channel GPU climate + `GpuBiomeRTree` up to `256` unique biomes and `65,536` flattened R-tree nodes, covering `leaf-worldgen`'s `19,807` climate entries and Terralith-scale packs, with automatic fallback to 6-channel GPU climate + CPU R-tree above `256` biomes or `65,536` nodes).
 - **Carvers & Ores:** Explicit allowlisted providers in `GpuCarverMaskCompiler` (`UniformHeight`, `ConstantInt`/`UniformInt`/`VeryBiasedToBottomInt`, `ConstantFloat`/`UniformFloat`/`TrapezoidFloat`, `genDepth <= 384`), widened `255`-block and `512`-cell / `64`-Y-band `GpuCarverAquiferCompiler` (supporting `512`-block extended-height Tectonic/Terralith dimensions up to `~640` blocks tall with lockstep `GOLDLEAF_AQ_CACHE_INTS_PER_CHUNK = 1028` in `goldleaf_opencl.c`), and strict `RuleTest` allowlisting in `GpuOrePlacementEngine`.
 
 ### 2. Exact `INT64_Q32_FP32` Lowering Specifications (Zero `FP64`, Zero Reflection)
@@ -58,11 +58,11 @@ All newly supported AST nodes lower directly into `:bytecode-api`'s existing `By
 The following constructs remain intentionally CPU-evaluated with single-shot structured diagnostic logging, zero dual execution, and zero silent half-GPU corruption:
 
 - Third-party Java `ChunkGenerator` subclasses (not `NoiseBasedChunkGenerator`).
-- Non-`MultiNoiseBiomeSource` providers (`TheEndBiomeSource`, `FixedBiomeSource`, `CheckerboardColumnBiomeSource`) — already microseconds on CPU and bypassed in `isEligibleForGpuBiomes`.
+- Non-`MultiNoiseBiomeSource` providers (`TheEndBiomeSource`, `FixedBiomeSource`, `CheckerboardColumnBiomeSource`), which take microseconds on CPU and are bypassed in `isEligibleForGpuBiomes`.
 - Unrecognized `PositionalRandomFactory` implementations (outside `XoroshiroRandomSource` and `LegacyRandomSource`) in `MaterialRule`/`OreVeinRule`, and unkeyed `Holder.direct(Biome)` in `BiomeCondition`.
 - Dimensions exceeding `255` distinct surface `BlockState`s or `254` distinct referenced biome/temperature IDs (graceful dimension-level fallback from `u8` GPU surface to 2-bit GPU terrain + CPU `buildSurface`), or `>256` unique biomes in `MultiNoiseBiomeSource` (graceful fallback from `GpuBiomeRTree` to 6-channel GPU climate + CPU R-tree).
-- Mixed or non-divisor `InterpolatedFunction` cell sizes (`lowerSplitForSectionFill` now passes `assumeAlignedCoarseGrid = false` on fallback so unlifted `InterpolatedFunction` fails closed cleanly instead of silently dropping trilinear interpolation).
-- Unrecognized custom `DensityFunction`, `MaterialRule`, `MaterialCondition`, `Noise`, `WorldCarver`, `HeightProvider`/`IntProvider`/`FloatProvider` (e.g., `BiasedToBottomHeight`, `TrapezoidHeight`, `WeightedListInt`, `ClampedNormalFloat`), or `genDepth > 384` in `GpuCarverMaskCompiler` (falls back cleanly to CPU carver mask).
+- Mixed or non-divisor `InterpolatedFunction` cell sizes (`lowerSplitForSectionFill` now passes `assumeAlignedCoarseGrid = false` on fallback so unlifted `InterpolatedFunction` fails closed and delegates trilinear interpolation to CPU).
+- Unrecognized custom `DensityFunction`, `MaterialRule`, `MaterialCondition`, `Noise`, `WorldCarver`, `HeightProvider`/`IntProvider`/`FloatProvider` (e.g., `BiasedToBottomHeight`, `TrapezoidHeight`, `WeightedListInt`, `ClampedNormalFloat`), or `genDepth > 384` in `GpuCarverMaskCompiler` (falls back to CPU carver mask).
 - Non-empty `Blender` chunks (legacy chunk boundary blending).
 
 ## Alternatives Considered
@@ -87,14 +87,14 @@ MC `26.4` is expected to evolve worldgen composition (e.g., `UpscaleFunction` re
   - `DatapackWorldgenParityTest` enforces an automated regression and live-GPU parity gate for datapack worldgen.
 - **Negative / Trade-offs:**
   - Dimensions exceeding `255` distinct surface `BlockState`s or `254` distinct referenced biome/temperature classes continue to use 2-bit GPU terrain + CPU `buildSurface` rather than full `u8` GPU surface.
-  - `GpuCarverMaskCompiler` retains its `MAX_GEN_DEPTH = 384` bound; taller `512`-block dimensions fall back cleanly to CPU carver mask generation while keeping GPU terrain, biomes, and surface.
+  - `GpuCarverMaskCompiler` retains its `MAX_GEN_DEPTH = 384` bound; taller `512`-block dimensions fall back to CPU carver mask generation while keeping GPU terrain, biomes, and surface.
   - `FindTopSurfaceFunction` executes a bounded column loop per work-item; datapacks with very small `cellHeight` over tall vertical spans incur proportionally higher per-voxel ALU cost on GPU, though still substantially faster than CPU evaluation.
 
 ## References
 
-- [`goldleaf-ADR-004`](goldleaf-ADR-004-worldgen-patching-boundary-and-gpu-offload-spi.md) — Worldgen Patching Boundary and Native `26.3+` GPU Offload SPI
-- [`goldleaf-ADR-017`](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md) — Typed-AST-to-IR OpenCL Worldgen Pipeline and Throughput Envelope
-- [`goldleaf-ADR-019`](goldleaf-ADR-019-reproducible-multi-fork-benchmark-harness-and-vanilla-parity-gate.md) — Reproducible Multi-Fork Benchmark Harness and Vanilla-Parity Gate
+- [`goldleaf-ADR-004`](goldleaf-ADR-004-worldgen-patching-boundary-and-gpu-offload-spi.md): Worldgen Patching Boundary and Native `26.3+` GPU Offload SPI
+- [`goldleaf-ADR-017`](goldleaf-ADR-017-typed-ast-ir-opencl-worldgen-pipeline-and-throughput-envelope.md): Typed-AST-to-IR OpenCL Worldgen Pipeline and Throughput Envelope
+- [`goldleaf-ADR-019`](goldleaf-ADR-019-reproducible-multi-fork-benchmark-harness-and-vanilla-parity-gate.md): Reproducible Multi-Fork Benchmark Harness and Vanilla-Parity Gate
 - `folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/DensityFunctionIrLowerer.java`
 - `folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/GpuVanillaSurfaceCompiler.java`
 - `folia-server/src/main/java/dev/leafcraft/goldleaf/worldgen/GpuCarverAquiferCompiler.java`

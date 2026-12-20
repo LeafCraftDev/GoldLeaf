@@ -1,4 +1,4 @@
-# goldleaf-ADR-014 — Zero-Friction Migration CLI (`.lca <-> .mca`), Honest Auto-Tuner Config Surface, and Technical-Vanilla Parity Compatibility
+# goldleaf-ADR-014: Offline Migration CLI (`.lca <-> .mca`), Hardware Auto-Tuner Config Surface, and Technical-Vanilla Parity Compatibility
 
 **Status:** Accepted
 **Date:** 2026-11-21
@@ -14,11 +14,11 @@ Even when a Paper/Folia fork offers compelling performance and storage gains, ex
    - `GoldLeafConfig.java` (`GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java`) establishes `storage.format = "lca"` (native `LCA-ICD-3.0` default for new worlds per `goldleaf-ADR-005`) paired with non-destructive auto-detection of existing `.mca` regions (`storage.auto-migrate-mca = false`, `storage.backup-migrated-mca = true`), and `goldleaf-ADR-005` specifies an MIT `.lca <-> .mca` tool. However, the **user-facing migration workflow, verification guarantees, and CLI contract** need to be elevated to a first-class architectural decision.
 2. **Cargo-Cult YAML Tuning & Technical-Vanilla Parity Ambiguity:**
    - Admins routinely copy-paste outdated Reddit/Discord YAML tuning guides (`paper-global.yml`, `spigot.yml`, `bukkit.yml`) that conflict with Folia's regionized scheduler or silently break technical farms.
-   - Technical SMP operators also rely on Paper's `GlobalConfiguration.UnsupportedSettings` (`GoldLeaf/paper-server/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java`, lines 168–188 — `allowPistonDuplication`, `allowPermanentBlockBreakExploits`, `allowHeadlessPistons`, `allowUnsafeEndPortalTeleportation`, `skipTripwireHookPlacementValidation`) and need clear, documented assurance that GoldLeaf preserves those exact toggles without hidden overrides.
+   - Technical SMP operators also rely on Paper's `GlobalConfiguration.UnsupportedSettings` (`GoldLeaf/paper-server/src/main/java/io/papermc/paper/configuration/GlobalConfiguration.java`, lines 168–188: `allowPistonDuplication`, `allowPermanentBlockBreakExploits`, `allowHeadlessPistons`, `allowUnsafeEndPortalTeleportation`, `skipTripwireHookPlacementValidation`) and need clear, documented assurance that GoldLeaf preserves those exact toggles without hidden overrides.
 
 ## Decision
 
-GoldLeaf treats **Zero-Friction Reversible Migration**, an **Honest Hardware-Aware Auto-Tuner (`goldleaf.yml`)**, and **Documented Technical-Vanilla Parity Compatibility** as flagship user-facing contracts.
+GoldLeaf treats **Reversible Offline Migration**, a **Hardware-Aware Auto-Tuner (`goldleaf.yml`)**, and **Documented Technical-Vanilla Parity Compatibility** as user-facing contracts.
 
 ### 1. Standalone MIT `.lca <-> .mca` Migration & Audit CLI (`goldleaf-migrate` / `LeafAnvil` CLI)
 
@@ -31,13 +31,13 @@ Ship a standalone, zero-server-dependency MIT-licensed CLI (invocable both as a 
    - `--dry-run` reports exact projected disk savings, chunk counts, corrupt/truncated source chunks, and estimated conversion wall-time without writing any files.
    - `--verify` performs a full chunk-by-chunk NBT/section semantic equivalence check (round-tripping `.mca -> .lca -> .mca` and validating `SEC-DED` ECC + chunk payload hashes) and exits non-zero on any mismatch (`S-004`).
 3. **Fail-Closed Online Migration Guard (`GoldLeafConfig.Storage`):**
-   - Preserve `storage.format = "lca"` (native `LCA-ICD-3.0` default for new worlds per `goldleaf-ADR-005`) together with `storage.auto-migrate-mca = false` and non-destructive auto-detection of existing `.mca` region files as permanent out-of-the-box defaults in `GoldLeafConfig.java`, so dropping the GoldLeaf JAR onto an existing Paper/Folia `.mca` server performs **zero** unsolicited disk-format mutations while new worlds use `.lca` by default.
+   - Preserve `storage.format = "lca"` (native `LCA-ICD-3.0` default for new worlds per `goldleaf-ADR-005`) together with `storage.auto-migrate-mca = false` and non-destructive auto-detection of existing `.mca` region files as permanent shipping defaults in `GoldLeafConfig.java`, so starting the GoldLeaf JAR on an existing Paper/Folia `.mca` server performs **zero** unsolicited disk-format mutations while new worlds use `.lca` by default.
 
-### 2. Honest Auto-Tuner & Anti-Cargo-Cult Config Surface (`goldleaf.yml`)
+### 2. Hardware Auto-Tuner & Minimal Config Surface (`goldleaf.yml`)
 
 1. **Thin, Self-Documenting `goldleaf.yml` (`GoldLeafConfig.java`):**
-   - Every section in `config/goldleaf.yml` shall govern **infrastructure, hardware envelope, storage, network offload, or opt-in SPIs**—never gameplay mechanics.
-   - `GoldLeafConfig#validate()` fails closed (`ConfigurateException`, `S-004`) on invalid formats, inverted bounds, or unrecognized enum values rather than silently clamping or ignoring typos.
+   - Every section in `config/goldleaf.yml` shall govern **infrastructure, hardware envelope, storage, network offload, or opt-in SPIs**, never gameplay mechanics.
+   - `GoldLeafConfig#validate()` fails closed (`ConfigurateException`, `S-004`) on invalid formats, inverted bounds, or unrecognized enum values.
    - **Curated Sparse Surface & Sharding Split (Amendment 2026-12-12):** `GoldLeafConfig#load` serializes only **24 curated operator-facing keys** to `config/goldleaf.yml` by default (`config-version`, `storage.{format,auto-migrate-mca,skip-save-unmodified-cold-chunks}`, `threading.{auto-tune-workstation,max-auto-threads,dynamic-simulation-distance-enabled}`, `worldgen.{opencl-gpu-enabled,parity-mode,secure-seed.enabled}`, `entities.{protect-mob-farms,throttle-distant-ai-under-load,fast-pathfinding}`, `network.lca-net-v1-enabled`, `anti-exploit.{chunk-gen-backpressure-enabled,packet-hardening-enabled}`, `protocols.{servux,syncmatica,jade,appleskin,map-world-id}-enabled`, `bots.enabled`, `security.disable-chat-signing`, and `sharding.enabled`). Internal engine tuning knobs remain automatic in code and are honored, validated (`S-004`), and preserved on save only when explicitly written by an operator or benchmark harness; unrecognized keys emit a `WARN` log (`S-004`). Multi-node sharding cluster settings live in sibling `config/goldleaf-sharding.yml`, generated and loaded only when `sharding.enabled: true` (or when `goldleaf-sharding.yml` already exists), with inline `sharding.*` compatibility preserved when no separate sharding file exists.
 2. **Hardware-Envelope Drift & Conflict Advisories (`HardwareEnvelope` + `TickThreadAutoTuner`):**
    - On startup (integrated into `goldleaf-ADR-011`'s concise startup summary), compare `HardwareEnvelope.detect()` against active `paper-global.yml` / `spigot.yml` / `goldleaf.yml` settings and emit plain-language, actionable advisories when:
@@ -59,7 +59,7 @@ Ship a standalone, zero-server-dependency MIT-licensed CLI (invocable both as a 
 ### 4. Mandatory Verification Gates
 
 1. **Round-Trip Byte/NBT Parity Gate:** Automated CI test converting fixture worlds `.mca -> .lca -> .mca` via the CLI `--verify` path and asserting `100%` chunk-count and NBT semantic equivalence plus non-zero exit code on injected corruption (`S-004`).
-2. **Drop-In Zero-Mutation Boot Test:** Boot GoldLeaf against a copy of a stock Paper/Folia `.mca` world with default `goldleaf.yml` (`storage.format = "lca"`, `storage.auto-migrate-mca = false`) and verify existing `.mca` files are auto-detected non-destructively with zero unsolicited conversion to `.lca`.
+2. **Non-Mutating Boot Test:** Boot GoldLeaf against a copy of a stock Paper/Folia `.mca` world with default `goldleaf.yml` (`storage.format = "lca"`, `storage.auto-migrate-mca = false`) and verify existing `.mca` files are auto-detected non-destructively with zero unsolicited conversion to `.lca`.
 3. **Config Fail-Closed Unit Tests:** Extend `GoldLeafConfigTest` to cover invalid config values, hardware-advisory generation, and preservation of `UnsupportedSettings` defaults.
 
 ## Alternatives Considered
