@@ -1119,7 +1119,7 @@ public final class ServerLevelBulkBlockEditExecutor
     ) {
         chunk.markUnsaved();
         PlayerWorkingSetPagerSpi.notifyChunkMutated(level, chunk.coordinateKey);
-        if (!notifyClients) {
+        if (!notifyClients || level == null) {
             return;
         }
         final ChunkPos pos = chunk.getPos();
