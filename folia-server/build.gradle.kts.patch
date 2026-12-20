@@ -98,7 +98,7 @@
 +    implementation("io.github.leafcraftdev:anvil-api:1.0.7")
 +
 +    // GoldLeaf - Tier-1 JVM bytecode-to-IR lifter and OpenCL/Vulkan emitter (ADR-004, ADR-029)
-+    implementation("io.github.leafcraftdev:bytecode-api:1.0.5")
++    implementation("io.github.leafcraftdev:bytecode-api:1.0.6")
 +
 +    // GoldLeaf - mechanics-neutral AIMD pacing & per-region telemetry (ADR-001 Stage 5)
 +    implementation("io.github.leafcraftdev:predict-api:1.0.1")
@@ -133,8 +133,8 @@
 +// GoldLeaf - [DSN-1] verify mavenLocal bytecode-api freshness against sibling monorepo sources
 +val verifyBytecodeApiFreshness = tasks.register("verifyBytecodeApiFreshness") {
 +    group = "verification"
-+    description = "Verifies mavenLocal bytecode-api:1.0.5 is present and newer than parent api/bytecode-api sources."
-+    val m2Jar = file("${System.getProperty("user.home")}/.m2/repository/io/github/leafcraftdev/bytecode-api/1.0.5/bytecode-api-1.0.5.jar")
++    description = "Verifies mavenLocal bytecode-api:1.0.6 is present and newer than parent api/bytecode-api sources."
++    val m2Jar = file("${System.getProperty("user.home")}/.m2/repository/io/github/leafcraftdev/bytecode-api/1.0.6/bytecode-api-1.0.6.jar")
 +    val parentSrc = rootProject.layout.projectDirectory.file("../api/bytecode-api/src/main/java").asFile
 +    doLast {
 +        if (!parentSrc.isDirectory) return@doLast
@@ -148,7 +148,7 @@
 +            .maxOfOrNull { it.lastModified() } ?: 0L
 +        if (newestSrc > m2Jar.lastModified() + 1000L) {
 +            throw GradleException(
-+                "Stale mavenLocal bytecode-api:1.0.5 (${m2Jar.absolutePath}) is older than ../api/bytecode-api/src/main/java. " +
++                "Stale mavenLocal bytecode-api:1.0.6 (${m2Jar.absolutePath}) is older than ../api/bytecode-api/src/main/java. " +
 +                    "Run `./gradlew :bytecode-api:publishToMavenLocal` in the parent RTP repo first."
 +            )
 +        }

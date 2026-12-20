@@ -209,6 +209,11 @@ class GoldLeafLodServiceTest {
             ));
             assertTrue(service.handleIncomingPayload(playerId, reqBatch));
             assertTrue(backend.dataLatch.await(5, TimeUnit.SECONDS));
+            // backend.sendPayload() decrements dataLatch just before the worker increments totalChunksStreamed.
+            final long counterDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (service.totalChunksStreamed() < 2L && System.nanoTime() < counterDeadline) {
+                Thread.onSpinWait();
+            }
 
             assertEquals(1L, service.totalUnchangedSkips());
             assertEquals(1L, service.totalDistantGenQueued());
