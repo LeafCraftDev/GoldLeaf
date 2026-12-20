@@ -12,6 +12,7 @@ Generic Issue Import JSON (for `sonar.externalIssuesReportPaths`).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -37,6 +38,7 @@ PATCH_DIR_TO_APPLIED_ROOT: dict[str, str] = {
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+|_)(?:,(\d+))? @@")
 SUPPRESS_RE = re.compile(r"goldleaf-audit-ok:\s*([A-Za-z0-9_,-]+)")
 LAYER1_PATCH_RE = re.compile(r"Paper-Layer-1", re.IGNORECASE)
+PATCH_NUM_PREFIX_RE = re.compile(r"(^|/)(\d{4})-(?=[^/]+\.patch$)")
 
 # Rule regexes
 RE_GOLDLEAF_PKG = re.compile(r"\bdev\.leafcraft\.goldleaf\b")
@@ -202,6 +204,7 @@ class Finding:
     sonar_severity: str
     sonar_type: str
     engine_id: str = "goldleaf-patch-audit"
+    fingerprint_key: str | None = None
 
 
 def is_goldleaf_patch(patch_dir_rel: str, patch_name: str, include_all: bool = False) -> bool:
@@ -338,12 +341,40 @@ def _is_comment_only(code: str) -> bool:
     )
 
 
+def _normalize_patch_identity(file_path: str) -> str:
+    """Strip the leading 4-digit patch sequence prefix so renumbering preserves SARIF identity."""
+    if not file_path.endswith(".patch"):
+        return file_path
+    return PATCH_NUM_PREFIX_RE.sub(r"\1", file_path)
+
+
+def _sarif_partial_fingerprints(finding: Finding) -> dict[str, str]:
+    if finding.fingerprint_key is not None:
+        raw_key = finding.fingerprint_key
+    elif finding.file_path.endswith(".patch"):
+        raw_key = f"{finding.rule_id}|{_normalize_patch_identity(finding.file_path)}|{finding.message}"
+    else:
+        raw_key = f"{finding.rule_id}|{finding.file_path}|{finding.line}|{finding.message}"
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:32]
+    return {
+        "primaryLocationLineHash": f"{digest}:1",
+        "goldleafPatchHunk/v1": digest,
+    }
+
+
 def audit_hunks(hunks: Sequence[PatchHunk], max_hunk_lines: int = 120) -> list[Finding]:
     findings: list[Finding] = []
+    oversized_occurrence: dict[tuple[str, str], int] = {}
 
     for hunk in hunks:
-        if len(hunk.added_lines) > max_hunk_lines:
+        if len(hunk.added_lines) > max_hunk_lines and not any(
+            _is_suppressed(item.text, "GL-PATCH-006") for item in hunk.added_lines
+        ):
             spec = RULES["GL-PATCH-006"]
+            patch_slug = _normalize_patch_identity(hunk.patch_rel)
+            occ_key = (patch_slug, hunk.target_rel)
+            occ = oversized_occurrence.get(occ_key, 0) + 1
+            oversized_occurrence[occ_key] = occ
             findings.append(
                 Finding(
                     rule_id=spec.rule_id,
@@ -356,6 +387,7 @@ def audit_hunks(hunks: Sequence[PatchHunk], max_hunk_lines: int = 120) -> list[F
                     sarif_level=spec.sarif_level,
                     sonar_severity=spec.sonar_severity,
                     sonar_type=spec.sonar_type,
+                    fingerprint_key=f"{spec.rule_id}|{patch_slug}|{hunk.target_rel}|{occ}",
                 )
             )
 
@@ -682,6 +714,7 @@ def to_sarif(findings: Sequence[Finding]) -> dict:
             "ruleId": f.rule_id,
             "level": f.sarif_level,
             "message": {"text": f.message},
+            "partialFingerprints": _sarif_partial_fingerprints(f),
             "locations": [
                 {
                     "physicalLocation": {

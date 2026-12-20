@@ -98,209 +98,36 @@ index 5d8b9a2698c35c4cf3196b92810641283ee37592..477c6c9e74b83989dff01ab1e3bbdf4e
              super(owner, propertyKeys, propertyValues);
              // Paper start - optimise TypedInstance
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 2cd970a6a178fb94cff1a477369f6aa453ad50f8..09ba4932e54a8300958b269637a34eee4800898f 100644
+index 2ace84c5435b879373b45ab29504183f2988fc82..46aca2c20d49457495561e2ba0aa224495342274 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
-@@ -250,16 +250,194 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
-     }
+@@ -251,15 +251,21 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
  
      public void goldleaf$updateHeightmaps(final int localX, final int y, final int localZ, final BlockState state) {
-+        final Heightmap hmMb;
-+        final Heightmap hmMbnl;
-+        final Heightmap hmOf;
-+        final Heightmap hmWs;
          if (this.goldleaf$hmMotionBlocking != null) {
 -            this.goldleaf$hmMotionBlocking.update(localX, y, localZ, state);
 -            this.goldleaf$hmMotionBlockingNoLeaves.update(localX, y, localZ, state);
 -            this.goldleaf$hmOceanFloor.update(localX, y, localZ, state);
 -            this.goldleaf$hmWorldSurface.update(localX, y, localZ, state);
-+            hmMb = this.goldleaf$hmMotionBlocking;
-+            hmMbnl = this.goldleaf$hmMotionBlockingNoLeaves;
-+            hmOf = this.goldleaf$hmOceanFloor;
-+            hmWs = this.goldleaf$hmWorldSurface;
++            dev.leafcraft.goldleaf.compat.GoldLeafHeightmapHelper.updateHeightmaps(
++                this, localX, y, localZ, state,
++                this.goldleaf$hmMotionBlocking,
++                this.goldleaf$hmMotionBlockingNoLeaves,
++                this.goldleaf$hmOceanFloor,
++                this.goldleaf$hmWorldSurface
++            );
          } else {
 -            this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(localX, y, localZ, state);
 -            this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(localX, y, localZ, state);
 -            this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).update(localX, y, localZ, state);
 -            this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).update(localX, y, localZ, state);
-+            hmMb = this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING);
-+            hmMbnl = this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES);
-+            hmOf = this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR);
-+            hmWs = this.heightmaps.get(Heightmap.Types.WORLD_SURFACE);
-+        }
-+        final int idx = localX | (localZ << 4);
-+        final int mask = state.goldleaf$getHeightmapMask();
-+        int scanMask = 0;
-+
-+        if (hmMb != null) {
-+            final int fa = hmMb.goldleaf$getFirstAvailableByIndex(idx);
-+            if (y > fa - 2) {
-+                if ((mask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING) != 0) {
-+                    if (y >= fa) {
-+                        hmMb.goldleaf$setHeightByIndex(idx, y + 1);
-+                    }
-+                } else if (fa - 1 == y) {
-+                    scanMask |= net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING;
-+                }
-+            }
-+        }
-+        if (hmMbnl != null) {
-+            final int fa = hmMbnl.goldleaf$getFirstAvailableByIndex(idx);
-+            if (y > fa - 2) {
-+                if ((mask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES) != 0) {
-+                    if (y >= fa) {
-+                        hmMbnl.goldleaf$setHeightByIndex(idx, y + 1);
-+                    }
-+                } else if (fa - 1 == y) {
-+                    scanMask |= net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES;
-+                }
-+            }
-+        }
-+        if (hmOf != null) {
-+            final int fa = hmOf.goldleaf$getFirstAvailableByIndex(idx);
-+            if (y > fa - 2) {
-+                if ((mask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_OCEAN_FLOOR) != 0) {
-+                    if (y >= fa) {
-+                        hmOf.goldleaf$setHeightByIndex(idx, y + 1);
-+                    }
-+                } else if (fa - 1 == y) {
-+                    scanMask |= net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_OCEAN_FLOOR;
-+                }
-+            }
-+        }
-+        if (hmWs != null) {
-+            final int fa = hmWs.goldleaf$getFirstAvailableByIndex(idx);
-+            if (y > fa - 2) {
-+                if ((mask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_WORLD_SURFACE) != 0) {
-+                    if (y >= fa) {
-+                        hmWs.goldleaf$setHeightByIndex(idx, y + 1);
-+                    }
-+                } else if (fa - 1 == y) {
-+                    scanMask |= net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_WORLD_SURFACE;
-+                }
-+            }
-+        }
-+        if (scanMask == 0) {
-+            return;
-+        }
-+        this.goldleaf$scanHeightmapsDownward(localX, y - 1, localZ, idx, scanMask, hmMb, hmMbnl, hmOf, hmWs);
-+    }
-+
-+    private void goldleaf$scanHeightmapsDownward(
-+        final int localX,
-+        final int startY,
-+        final int localZ,
-+        final int idx,
-+        int scanMask,
-+        final @Nullable Heightmap hmMb,
-+        final @Nullable Heightmap hmMbnl,
-+        final @Nullable Heightmap hmOf,
-+        final @Nullable Heightmap hmWs
-+    ) {
-+        final int minY = this.getMinY();
-+        final LevelChunkSection[] secs = this.sections;
-+        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
-+        final int xzBits = (localZ << 4) | localX;
-+        int cy = startY;
-+        while (cy >= minY && scanMask != 0) {
-+            final int secIdx = this.getSectionIndex(cy);
-+            final int secMinY = Math.max(minY, (cy >> 4) << 4);
-+            final LevelChunkSection sec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
-+            if (sec != null) {
-+                if (sec.hasOnlyAir()) {
-+                    cy = secMinY - 1;
-+                    continue;
-+                }
-+                for (int sy = cy; sy >= secMinY; sy--) {
-+                    final BlockState candidate = sec.getBlockState(localX, sy & 15, localZ);
-+                    final int hit = scanMask & candidate.goldleaf$getHeightmapMask();
-+                    if (hit != 0) {
-+                        final int newH = sy + 1;
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING) != 0) {
-+                            hmMb.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES) != 0) {
-+                            hmMbnl.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_OCEAN_FLOOR) != 0) {
-+                            hmOf.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_WORLD_SURFACE) != 0) {
-+                            hmWs.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        scanMask &= ~hit;
-+                        if (scanMask == 0) {
-+                            return;
-+                        }
-+                    }
-+                }
-+            } else if (desc != null) {
-+                if (desc.isSectionEmpty(secIdx)) {
-+                    cy = secMinY - 1;
-+                    continue;
-+                }
-+                final BlockState uniform = desc.getUniformState(secIdx);
-+                if (uniform != null) {
-+                    final int hit = scanMask & uniform.goldleaf$getHeightmapMask();
-+                    if (hit != 0) {
-+                        final int newH = cy + 1;
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING) != 0) {
-+                            hmMb.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES) != 0) {
-+                            hmMbnl.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_OCEAN_FLOOR) != 0) {
-+                            hmOf.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_WORLD_SURFACE) != 0) {
-+                            hmWs.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        scanMask &= ~hit;
-+                        if (scanMask == 0) {
-+                            return;
-+                        }
-+                    }
-+                    cy = secMinY - 1;
-+                    continue;
-+                }
-+                for (int sy = cy; sy >= secMinY; sy--) {
-+                    final BlockState candidate = desc.getBlockStateByIndex(secIdx, ((sy & 15) << 8) | xzBits);
-+                    final int hit = scanMask & candidate.goldleaf$getHeightmapMask();
-+                    if (hit != 0) {
-+                        final int newH = sy + 1;
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING) != 0) {
-+                            hmMb.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES) != 0) {
-+                            hmMbnl.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_OCEAN_FLOOR) != 0) {
-+                            hmOf.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        if ((hit & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_WORLD_SURFACE) != 0) {
-+                            hmWs.goldleaf$setHeightByIndex(idx, newH);
-+                        }
-+                        scanMask &= ~hit;
-+                        if (scanMask == 0) {
-+                            return;
-+                        }
-+                    }
-+                }
-+            }
-+            cy = secMinY - 1;
-+        }
-+        if ((scanMask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING) != 0) {
-+            hmMb.goldleaf$setHeightByIndex(idx, minY);
-+        }
-+        if ((scanMask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_MOTION_BLOCKING_NO_LEAVES) != 0) {
-+            hmMbnl.goldleaf$setHeightByIndex(idx, minY);
-+        }
-+        if ((scanMask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_OCEAN_FLOOR) != 0) {
-+            hmOf.goldleaf$setHeightByIndex(idx, minY);
-+        }
-+        if ((scanMask & net.minecraft.world.level.block.state.BlockBehaviour.BlockStateBase.GOLDLEAF_HM_WORLD_SURFACE) != 0) {
-+            hmWs.goldleaf$setHeightByIndex(idx, minY);
++            dev.leafcraft.goldleaf.compat.GoldLeafHeightmapHelper.updateHeightmaps(
++                this, localX, y, localZ, state,
++                this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING),
++                this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES),
++                this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR),
++                this.heightmaps.get(Heightmap.Types.WORLD_SURFACE)
++            );
          }
      }
  

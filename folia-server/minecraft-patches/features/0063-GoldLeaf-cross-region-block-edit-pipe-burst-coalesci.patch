@@ -171,7 +171,7 @@ index 0a238a6deaf6b6db6bc8974732e47e43a6daf409..b48bb42d638d2fc2c8551470d3ee724b
                  List<ServerPlayer> borderPlayers = this.moonrise$getPlayers(true); // Paper - rewrite chunk system
                  if (!borderPlayers.isEmpty()) {
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index ac81112f38dc2f2fe86177529ebc6c0ceee3f44d..4c1b681150954eb0e97fa36492d5f57bb388423b 100644
+index ba9fc77bb02f8c699eebe1d018d7fa73797be35d..6049514bace37de6a5bb85be5e372d6e7a7f2250 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
 @@ -84,15 +84,43 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
@@ -523,7 +523,7 @@ index 44fcc919a2de54c3ceb0fd0875aadaea083fabad..5d8b9a2698c35c4cf3196b9281064128
  
              for (Direction direction : BlockBehaviour.UPDATE_SHAPE_ORDER) {
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa453ad50f8 100644
+index 5acd698ecce48e34ca8e17c4e7d5a2240fc562d7..2ace84c5435b879373b45ab29504183f2988fc82 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -92,7 +92,8 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
@@ -536,7 +536,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
      private final ServerLevel level; // CraftBukkit - type
      private @Nullable Supplier<FullChunkStatus> fullStatus;
      private LevelChunk.@Nullable PostLoadProcessor postLoad;
-@@ -204,6 +205,141 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -204,6 +205,83 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
      private final int maxSection;
      private final boolean debug;
      private final BlockState defaultBlockState;
@@ -607,78 +607,20 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
 +        final int lzMax,
 +        final BlockState state
 +    ) {
-+        this.goldleaf$updateSingleHeightmapCuboid(Heightmap.Types.MOTION_BLOCKING, this.goldleaf$hmMotionBlocking != null ? this.goldleaf$hmMotionBlocking : this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING), lxMin, lxMax, yMin, yMax, lzMin, lzMax, state);
-+        this.goldleaf$updateSingleHeightmapCuboid(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, this.goldleaf$hmMotionBlockingNoLeaves != null ? this.goldleaf$hmMotionBlockingNoLeaves : this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES), lxMin, lxMax, yMin, yMax, lzMin, lzMax, state);
-+        this.goldleaf$updateSingleHeightmapCuboid(Heightmap.Types.OCEAN_FLOOR, this.goldleaf$hmOceanFloor != null ? this.goldleaf$hmOceanFloor : this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR), lxMin, lxMax, yMin, yMax, lzMin, lzMax, state);
-+        this.goldleaf$updateSingleHeightmapCuboid(Heightmap.Types.WORLD_SURFACE, this.goldleaf$hmWorldSurface != null ? this.goldleaf$hmWorldSurface : this.heightmaps.get(Heightmap.Types.WORLD_SURFACE), lxMin, lxMax, yMin, yMax, lzMin, lzMax, state);
-+    }
-+
-+    private void goldleaf$updateSingleHeightmapCuboid(
-+        final Heightmap.Types type,
-+        final @Nullable Heightmap heightmap,
-+        final int lxMin,
-+        final int lxMax,
-+        final int yMin,
-+        final int yMax,
-+        final int lzMin,
-+        final int lzMax,
-+        final BlockState state
-+    ) {
-+        if (heightmap == null) {
-+            return;
-+        }
-+        final java.util.function.Predicate<BlockState> predicate = type.isOpaque();
-+        if (predicate.test(state)) {
-+            final int newHeight = yMax + 1;
-+            for (int lz = lzMin; lz <= lzMax; lz++) {
-+                for (int lx = lxMin; lx <= lxMax; lx++) {
-+                    if (yMax >= heightmap.getFirstAvailable(lx, lz)) {
-+                        heightmap.paper$setHeightBulk(lx, lz, newHeight);
-+                    }
-+                }
-+            }
-+            return;
-+        }
-+        final int minY = this.getMinY();
-+        final LevelChunkSection[] secs = this.sections;
-+        for (int lz = lzMin; lz <= lzMax; lz++) {
-+            for (int lx = lxMin; lx <= lxMax; lx++) {
-+                final int highestTaken = heightmap.getFirstAvailable(lx, lz) - 1;
-+                if (highestTaken < yMin || highestTaken > yMax) {
-+                    continue;
-+                }
-+                int foundHeight = minY;
-+                int y = yMin - 1;
-+                while (y >= minY) {
-+                    final int secIdx = this.getSectionIndex(y);
-+                    final LevelChunkSection sec = (secIdx >= 0 && secIdx < secs.length) ? secs[secIdx] : null;
-+                    if (sec == null || sec.hasOnlyAir()) {
-+                        y = ((y >> 4) << 4) - 1;
-+                        continue;
-+                    }
-+                    final int secMinY = Math.max(minY, (y >> 4) << 4);
-+                    boolean found = false;
-+                    for (int sy = y; sy >= secMinY; sy--) {
-+                        if (predicate.test(sec.getBlockState(lx, sy & 15, lz))) {
-+                            foundHeight = sy + 1;
-+                            found = true;
-+                            break;
-+                        }
-+                    }
-+                    if (found) {
-+                        break;
-+                    }
-+                    y = secMinY - 1;
-+                }
-+                heightmap.paper$setHeightBulk(lx, lz, foundHeight);
-+            }
-+        }
++        dev.leafcraft.goldleaf.compat.GoldLeafHeightmapHelper.updateHeightmapsCuboid(
++            this,
++            this.goldleaf$hmMotionBlocking != null ? this.goldleaf$hmMotionBlocking : this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING),
++            this.goldleaf$hmMotionBlockingNoLeaves != null ? this.goldleaf$hmMotionBlockingNoLeaves : this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES),
++            this.goldleaf$hmOceanFloor != null ? this.goldleaf$hmOceanFloor : this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR),
++            this.goldleaf$hmWorldSurface != null ? this.goldleaf$hmWorldSurface : this.heightmaps.get(Heightmap.Types.WORLD_SURFACE),
++            lxMin, lxMax, yMin, yMax, lzMin, lzMax, state
++        );
 +    }
 +    // GoldLeaf end - per-block setBlockState de-overhead & light-burst coalescing
  
      @Override
      public final BlockState moonrise$getBlock(final int x, final int y, final int z) {
-@@ -305,6 +441,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -305,6 +383,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
          final boolean empty = ((Object)this instanceof EmptyLevelChunk);
          this.debug = !empty && this.level != null && this.level.isDebug();
          this.defaultBlockState = empty ? VOID_AIR_BLOCKSTATE : AIR_BLOCKSTATE;
@@ -690,7 +632,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
          // Paper end - get block chunk optimisation
      }
  
-@@ -394,7 +535,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -394,7 +477,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
          super.markUnsaved(); // Folia - region threading - unsavedListener is not really use
          this.goldleaf$chunkContentEpoch++;
          if (this.level instanceof ServerLevel serverLevel) {
@@ -703,7 +645,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
          }
          if (this.loaded) {
              if (!(this.getInhabitedTime() == 0L
-@@ -569,7 +714,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -569,7 +656,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
  
      @Override
      public @Nullable BlockState setBlockState(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int flags) {
@@ -719,7 +661,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
          int y = pos.getY();
          int sectionIndex = this.getSectionIndex(y);
          int localX = pos.getX() & 15;
-@@ -587,7 +739,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -587,7 +681,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
              oldState = desc.setBlockStateInPlace(sectionIndex, localX, localY, localZ, state);
              if (oldState == null) {
                  section = this.getSection(sectionIndex);
@@ -728,7 +670,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
              }
          } else {
              if (section == null) {
-@@ -597,7 +749,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -597,7 +691,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
              if (wasEmpty && state.isAir()) {
                  return null;
              }
@@ -737,7 +679,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
          }
          if (oldState == state) {
              return null;
-@@ -612,21 +764,49 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -612,21 +706,49 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
          // Paper start - cold-section residency and dirty-voxel halo SPI notifications
          final ca.spottedleaf.moonrise.spi.ChunkResidencySpi residencySpi = ca.spottedleaf.moonrise.spi.ChunkResidencySpi.get();
          final boolean haloActive = io.papermc.paper.threadedregions.spi.DirtyVoxelHaloSink.isActive();
@@ -797,7 +739,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
                  }
              }
              if (haloActive && currentWorldData != null) {
-@@ -643,10 +823,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -643,10 +765,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
  
          Block newBlock = state.getBlock();
          this.paper$recordBlockExemption(newBlock); // GoldLeaf - ADR-006 specialist/piston exemption tracking
@@ -809,7 +751,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
          boolean isEmpty = section != null ? section.hasOnlyAir() : this.paper$isSectionEmpty(sectionIndex);
          if (wasEmpty != isEmpty) {
              this.level.getChunkSource().getLightEngine().updateSectionStatus(pos, isEmpty);
-@@ -726,12 +903,6 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -726,12 +845,6 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
          }
  
          this.markUnsaved();
@@ -822,7 +764,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
          return oldState;
      }
  
-@@ -752,12 +923,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -752,12 +865,14 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
  
      public @Nullable BlockEntity getBlockEntity(final BlockPos pos, final LevelChunk.EntityCreationType creationType) {
          // CraftBukkit start
@@ -840,7 +782,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
              CompoundTag tag = this.pendingBlockEntities.remove(pos);
              if (tag != null) {
                  BlockEntity promoted = this.promotePendingBlockEntity(pos, tag);
-@@ -978,6 +1151,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+@@ -978,6 +1093,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
          this.paper$executionMask = 0;
          this.paper$exemptionFlags = 0;
          this.paper$activityCounters = null;

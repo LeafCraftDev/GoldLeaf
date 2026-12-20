@@ -237,6 +237,60 @@ class PatchStaticAuditTest(unittest.TestCase):
             sonar_data = json.loads(sonar_out.read_text(encoding="utf-8"))
             self.assertEqual(sonar_data["issues"], [])
 
+    def test_gl_patch_006_respects_hunk_suppression_and_stable_fingerprints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = Path(tmp) / "a"
+            root_b = Path(tmp) / "b"
+            body = "\n".join(
+                [
+                    "--- a/net/minecraft/world/level/BlockGetter.java",
+                    "+++ b/net/minecraft/world/level/BlockGetter.java",
+                    "@@ -10,1 +10,8 @@",
+                    "+    int x0 = 0;",
+                    "+    int x1 = 1;",
+                    "+    int x2 = 2;",
+                    "+    int x3 = 3;",
+                    "+    int x4 = 4;",
+                    "+    int x5 = 5;",
+                    "+    int x6 = 6;",
+                    "+    int x7 = 7;",
+                ]
+            ) + "\n"
+            # Same patch slug renumbered from 0042 -> 0041 must keep identical SARIF fingerprints
+            self._write_patch(
+                root_a,
+                "folia-server/minecraft-patches/features/0042-Paper-Layer-1-test.patch",
+                body,
+            )
+            self._write_patch(
+                root_b,
+                "folia-server/minecraft-patches/features/0041-Paper-Layer-1-test.patch",
+                body,
+            )
+            _, findings_a = psa.run_audit(root_a, max_hunk_lines=5)
+            _, findings_b = psa.run_audit(root_b, max_hunk_lines=5)
+            self.assertEqual(len(findings_a), 1)
+            self.assertEqual(len(findings_b), 1)
+            sarif_a = psa.to_sarif(findings_a)["runs"][0]["results"][0]
+            sarif_b = psa.to_sarif(findings_b)["runs"][0]["results"][0]
+            self.assertEqual(sarif_a["partialFingerprints"], sarif_b["partialFingerprints"])
+            self.assertIn("primaryLocationLineHash", sarif_a["partialFingerprints"])
+            self.assertIn("goldleafPatchHunk/v1", sarif_a["partialFingerprints"])
+
+            # Hunk-level goldleaf-audit-ok: GL-PATCH-006 suppresses oversized hunk note
+            root_c = Path(tmp) / "c"
+            suppressed = body.replace(
+                "+    int x0 = 0;",
+                "+    // goldleaf-audit-ok: GL-PATCH-006\n+    int x0 = 0;",
+            )
+            self._write_patch(
+                root_c,
+                "folia-server/minecraft-patches/features/0041-Paper-Layer-1-test.patch",
+                suppressed,
+            )
+            _, findings_c = psa.run_audit(root_c, max_hunk_lines=5)
+            self.assertEqual([f for f in findings_c if f.rule_id == "GL-PATCH-006"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
