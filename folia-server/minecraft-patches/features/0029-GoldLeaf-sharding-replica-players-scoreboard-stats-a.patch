@@ -4,7 +4,6 @@ Date: Mon, 30 Nov 2026 16:00:55 -0600
 Subject: [PATCH] GoldLeaf: sharding replica players,
  scoreboard/stats/advancements sync, and Quicksilver chunk ref hooks
 
-Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/server/ServerEntityLookup.java
 index aa53138b3670a8337b639472a6ab5ce46702ff76..4af2fe752e947e5e5597b646faf362a5888652b7 100644

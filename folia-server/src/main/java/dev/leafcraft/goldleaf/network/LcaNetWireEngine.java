@@ -262,6 +262,7 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
         PlayerWireSession(final NegotiatedSession negotiated, final int maxCachedChunks) {
             this.negotiated = negotiated;
             final int cap = Math.max(16, maxCachedChunks);
+            // Rule D-011: bounded per-session client chunk baseline window with high hot working set revisitation.
             this.knownChunks = new LinkedHashMap<>(Math.min(cap, 256), 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(final Map.Entry<Long, ClientChunkBaseline> eldest) {

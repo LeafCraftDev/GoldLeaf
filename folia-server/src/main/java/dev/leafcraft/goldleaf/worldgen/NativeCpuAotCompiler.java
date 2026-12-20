@@ -586,6 +586,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
             t.setDaemon(true);
             return t;
         });
+        // Rule D-011: bounded compiled AOT shared-library registry (default <= 8 entries) with high revisitation.
         this.loadedLru = new LinkedHashMap<>(16, 0.75f, true);
     }
 

@@ -261,6 +261,46 @@ Benchmark run shows 1.3x speedup with ASan clean.
             self.assertIn("INTAKE-002", codes)
             self.assertIn("INTAKE-004", codes)
 
+    def test_false_positive_boundaries_for_cli_daemon_patch_deletions_and_py_fixtures(self) -> None:
+        diff = """\
+diff --git a/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/SampleCli.java b/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/SampleCli.java
+--- a/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/SampleCli.java
++++ b/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/SampleCli.java
+@@ -1,0 +1,2 @@
++System.out.println("ok");
++System.err.println("err");
+diff --git a/storage-daemon/src/main/java/dev/leafcraft/goldleaf/storagedaemon/Pacer.java b/storage-daemon/src/main/java/dev/leafcraft/goldleaf/storagedaemon/Pacer.java
+--- a/storage-daemon/src/main/java/dev/leafcraft/goldleaf/storagedaemon/Pacer.java
++++ b/storage-daemon/src/main/java/dev/leafcraft/goldleaf/storagedaemon/Pacer.java
+@@ -1,0 +1,1 @@
++Thread.sleep(5L);
+diff --git a/folia-server/minecraft-patches/features/0099-Cleanup.patch b/folia-server/minecraft-patches/features/0099-Cleanup.patch
+--- /dev/null
++++ b/folia-server/minecraft-patches/features/0099-Cleanup.patch
+@@ -0,0 +1,2 @@
++-        // Phase 1 old comment removed
+++        // Pass 1 domain comment added
+diff --git a/scripts/test_sample_gate.py b/scripts/test_sample_gate.py
+--- a/scripts/test_sample_gate.py
++++ b/scripts/test_sample_gate.py
+@@ -1,0 +1,3 @@
++def test_disabled_fixture():
++    sample = "@Disabled\\n"
++    assert sample
+"""
+        report = gate.evaluate_pr(
+            changed_paths=[
+                "folia-server/src/main/java/dev/leafcraft/goldleaf/storage/SampleCli.java",
+                "storage-daemon/src/main/java/dev/leafcraft/goldleaf/storagedaemon/Pacer.java",
+                "folia-server/minecraft-patches/features/0099-Cleanup.patch",
+                "scripts/test_sample_gate.py",
+            ],
+            file_diffs=gate.parse_unified_diff(diff),
+            commit_messages="Refine intake gate false positives",
+            pr_body=GOOD_BODY,
+        )
+        self.assertEqual(report["status"], "PASS", report["findings"])
+
 
 if __name__ == "__main__":
     unittest.main()

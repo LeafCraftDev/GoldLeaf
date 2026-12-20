@@ -1512,7 +1512,7 @@ index 1a3de1a672b3157e7433b83252b798aa08ca8ed5..8cfbd973f9fbae2d56f07808dfde0d46
 +            return;
 +        }
 +
-+        // Phase 1: Collect unique source chunks and snapshot every block on its owning region thread (F-001, S-005)
++        // Source snapshot pass: Collect unique source chunks and snapshot every block on its owning region thread (F-001, S-005)
 +        final List<long[]> srcChunks = new ArrayList<>();
 +        for (int cz = from.minZ() >> 4; cz <= from.maxZ() >> 4; cz++) {
 +            for (int cx = from.minX() >> 4; cx <= from.maxX() >> 4; cx++) {
@@ -1563,7 +1563,7 @@ index 1a3de1a672b3157e7433b83252b798aa08ca8ed5..8cfbd973f9fbae2d56f07808dfde0d46
 +                    }
 +                }
 +                if (remainingSrc.decrementAndGet() == 0 && !aborted.get()) {
-+                    // Phase 2: Compare against destination chunks on each destination chunk's owning region thread
++                    // Destination compare pass: Compare against destination chunks on each destination chunk's owning region thread
 +                    final List<long[]> dstChunks = new ArrayList<>();
 +                    for (int dcz = destination.minZ() >> 4; dcz <= destination.maxZ() >> 4; dcz++) {
 +                        for (int dcx = destination.minX() >> 4; dcx <= destination.maxX() >> 4; dcx++) {

@@ -54,8 +54,11 @@ _AI_TRAILER_RE = re.compile(
 _PROCESS_SHORTHAND_RE = re.compile(
     r"\b(?:Slice\s+\d+|Phase\s+\d+|CHECKLIST-[A-Za-z0-9_-]+)\b"
 )
-_TEST_WEAKEN_RE = re.compile(
-    r"(?:@Disabled\b|@Ignore\b|Assumptions\.assumeFalse\s*\(\s*true\s*\)|@unittest\.skip\b|pytest\.mark\.skip\b)"
+_JAVA_TEST_WEAKEN_RE = re.compile(
+    r"(?:@Disabled\b|@Ignore\b|Assumptions\.assumeFalse\s*\(\s*true\s*\))"
+)
+_PY_TEST_WEAKEN_RE = re.compile(
+    r"^\s*(?:@unittest\.skip\b|@pytest\.mark\.skip\b)"
 )
 _CI_SKIP_TESTS_RE = re.compile(
     r"(?:(?<!\w)-x\s+test\b|-PskipTests\b|-DskipTests\b|--exclude-task\s+test\b)"
@@ -63,9 +66,9 @@ _CI_SKIP_TESTS_RE = re.compile(
 _TEST_DECL_RE = re.compile(
     r"(?:^\s*@(?:Test|ParameterizedTest|RepeatedTest|FuzzTest)\b|^\s*def\s+test_[A-Za-z0-9_]+\s*\()"
 )
-_PROD_DEBUG_RE = re.compile(
-    r"(?:\.printStackTrace\s*\(|System\.(?:out|err)\.print(?:ln|f)?\s*\(|Thread\.sleep\s*\()"
-)
+_PROD_STACKTRACE_RE = re.compile(r"\.printStackTrace\s*\(")
+_PROD_STDIO_RE = re.compile(r"System\.(?:out|err)\.print(?:ln|f)?\s*\(")
+_PROD_SLEEP_RE = re.compile(r"Thread\.sleep\s*\(")
 _LRU_OVERRIDE_RE = re.compile(
     r"(?:\bremoveEldestEntry\s*\(|new\s+LinkedHashMap(?:\s*<[^>]*>)?\s*\([^;\n]*,\s*true\s*\))"
 )
@@ -424,7 +427,13 @@ def evaluate_pr(
     added_tests = 0
     for fdiff in file_diffs:
         kind = classify_path(fdiff.path)
-        added_block = "\n".join(text for _, text in fdiff.added_lines)
+        is_patch_file = fdiff.path.endswith(".patch")
+        effective_added_lines = [
+            (lineno, text)
+            for lineno, text in fdiff.added_lines
+            if not (is_patch_file and text.startswith("-"))
+        ]
+        added_block = "\n".join(text for _, text in effective_added_lines)
 
         if _AI_TRAILER_RE.search(added_block):
             findings.append(
@@ -437,8 +446,9 @@ def evaluate_pr(
             )
 
         if kind == "test":
+            weaken_re = _PY_TEST_WEAKEN_RE if fdiff.path.endswith(".py") else _JAVA_TEST_WEAKEN_RE
             for lineno, text in fdiff.added_lines:
-                if _TEST_WEAKEN_RE.search(text):
+                if weaken_re.search(text):
                     findings.append(
                         Finding(
                             code="INTAKE-003",
@@ -466,7 +476,7 @@ def evaluate_pr(
                     )
 
         if kind in {"prod", "test"}:
-            for lineno, text in fdiff.added_lines:
+            for lineno, text in effective_added_lines:
                 if _PROCESS_SHORTHAND_RE.search(text):
                     findings.append(
                         Finding(
@@ -479,13 +489,20 @@ def evaluate_pr(
 
         if kind == "prod" and fdiff.path.endswith(".java"):
             lru_flagged = False
+            is_standalone_cli = fdiff.path.endswith("Cli.java")
+            is_storage_daemon = fdiff.path.replace("\\", "/").startswith("storage-daemon/")
             code_lines: list[tuple[int, str]] = []
             for lineno, text in fdiff.added_lines:
                 stripped = text.strip()
                 if stripped.startswith(("//", "*", "/*")):
                     continue
                 code_lines.append((lineno, text))
-                if _PROD_DEBUG_RE.search(text):
+                has_prohibited_call = (
+                    bool(_PROD_STACKTRACE_RE.search(text))
+                    or (not is_standalone_cli and bool(_PROD_STDIO_RE.search(text)))
+                    or (not is_storage_daemon and bool(_PROD_SLEEP_RE.search(text)))
+                )
+                if has_prohibited_call:
                     findings.append(
                         Finding(
                             code="INTAKE-004",

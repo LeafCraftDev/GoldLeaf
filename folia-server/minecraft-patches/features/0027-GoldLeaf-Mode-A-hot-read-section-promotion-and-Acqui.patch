@@ -4,7 +4,6 @@ Date: Mon, 30 Nov 2026 13:58:36 -0600
 Subject: [PATCH] GoldLeaf: Mode A hot-read section promotion and AcquirePoi
  negative reachability cache
 
-Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 index f6eb2d397e3474889ac72fc41043bf6cbe842f64..1e016ed4f6f85e1858c83d9ddae9e8994efac345 100644

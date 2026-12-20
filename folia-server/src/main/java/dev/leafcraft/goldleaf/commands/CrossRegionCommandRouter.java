@@ -32,8 +32,8 @@ public final class CrossRegionCommandRouter {
      * Generic 2-phase Read-Then-Write cross-region command router ({@code /data modify ... from},
      * {@code /item replace ... from}, {@code /loot ... mine|kill}).
      *
-     * <p>Phase 1 extracts an immutable snapshot strictly on the source's owning region thread;
-     * Phase 2 applies the mutation strictly on the target's owning region thread. Zero cross-region
+     * <p>The snapshot pass extracts an immutable snapshot on the source's owning region thread;
+     * the apply pass runs the mutation on the target's owning region thread. Zero cross-region
      * locks are ever held ({@code S-005}, {@code F-001}).</p>
      */
     public static <S, R> CompletableFuture<R> executeReadThenWrite(

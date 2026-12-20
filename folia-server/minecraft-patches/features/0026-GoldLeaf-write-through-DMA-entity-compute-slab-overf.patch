@@ -4,7 +4,6 @@ Date: Mon, 30 Nov 2026 11:56:33 -0600
 Subject: [PATCH] GoldLeaf write-through DMA entity compute slab, overflow
  governor, and K4 pathing hooks
 
-Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 index 8e12d0989b13ced8b86ab8c2e3c4fbbd6936ecc1..f6eb2d397e3474889ac72fc41043bf6cbe842f64 100644

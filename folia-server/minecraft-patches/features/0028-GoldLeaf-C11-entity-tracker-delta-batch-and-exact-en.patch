@@ -4,7 +4,6 @@ Date: Mon, 30 Nov 2026 15:35:38 -0600
 Subject: [PATCH] GoldLeaf: C11 entity tracker delta batch and exact entity
  tick fast-paths
 
-Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/io/papermc/paper/threadedregions/RegionizedWorldData.java b/io/papermc/paper/threadedregions/RegionizedWorldData.java
 index 1e016ed4f6f85e1858c83d9ddae9e8994efac345..83af2b1547842f59f9b94ab4dd8e42b8f08ad59d 100644

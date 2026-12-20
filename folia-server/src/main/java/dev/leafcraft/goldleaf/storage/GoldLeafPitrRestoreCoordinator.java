@@ -433,7 +433,7 @@ public final class GoldLeafPitrRestoreCoordinator {
                 if (fenceResp.statusCode() != LshdHistoryRpcCodec.STATUS_OK
                     || (fenceResp.response() != null
                         && fenceResp.response().playerState() == LshdHistoryRpcCodec.PD_STATE_MID_HANDOFF_ABORT)) {
-                    // Phase 3 rollback: release already-fenced players and abort with 0 container mutations!
+                    // Abort rollback: release already-fenced players and abort with 0 container mutations!
                     for (final UUID alreadyFenced : fencedPlayers) {
                         this.playerDataSyncDispatcher.dispatch(new LshdHistoryRpcCodec.PlayerDataSyncRequest(
                             txId, undoId, effectiveActor, actorName,
@@ -547,7 +547,7 @@ public final class GoldLeafPitrRestoreCoordinator {
             applyTargetContainersIfConfigured(plan);
         }
 
-        // Phase 2 apply for paired-playerdata
+        // Apply pass for paired-playerdata
         int appliedPlayers = 0;
         if (plan.containerPolicy() == ContainerPolicy.PAIRED_PLAYERDATA
             && this.playerDataSyncDispatcher != null

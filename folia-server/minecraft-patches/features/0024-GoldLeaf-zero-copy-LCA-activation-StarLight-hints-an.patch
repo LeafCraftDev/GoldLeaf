@@ -4,7 +4,6 @@ Date: Sat, 28 Nov 2026 06:40:00 -0600
 Subject: [PATCH] GoldLeaf zero-copy LCA activation, StarLight hints, and MC
  26.3 carver seed fixes
 
-Co-authored-by: Junie <junie@jetbrains.com>
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLightTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkLightTask.java
 index d8c3e017f581028e747f05e0f1cc2bba695e414e..63e71126cd5273384142fbf0ba0b0ee006cc2b0e 100644

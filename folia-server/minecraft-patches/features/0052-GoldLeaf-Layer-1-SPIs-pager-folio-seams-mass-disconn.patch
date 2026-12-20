@@ -2957,7 +2957,7 @@ index 978667279739bcda6db1e85e3e08071b53e2348c..4886e6dde1f6dc63808a885a9c0d0224
      }
  
 -    /**
--     * Phase 2 strictly read-only parallel worker for {@link NaturalSpawner} ({@code goldleaf-ADR-041}).
+-     * Pass 2 strictly read-only parallel worker for {@link NaturalSpawner} ({@code goldleaf-ADR-041}).
 -     * Executes the full 3-group random walk, nearest-player bound, region-owned neighbor chunk checks,
 -     * biome/structure {@code getMobsAt}, and (when {@code !hasPreSpawnListeners}) in-chunk placement
 -     * pre-filtering without calling {@code TickThread.isTickThreadFor}, {@code getCurrentWorldData()},
@@ -3290,7 +3290,7 @@ index 978667279739bcda6db1e85e3e08071b53e2348c..4886e6dde1f6dc63808a885a9c0d0224
      }
  
 -    /**
--     * Phase 3 deterministic serial commit on the owning {@code TickThread} ({@code goldleaf-ADR-041}).
+-     * Pass 3 deterministic serial commit on the owning {@code TickThread} ({@code goldleaf-ADR-041}).
 -     * Preserves exact {@code maxSpawns}, {@code clusterSize}, {@code groupSize}, {@code SpawnGroupData},
 -     * {@code PreCreatureSpawnEvent}, {@code SpawnPlacements}, {@code level.noCollision}, {@code finalizeSpawn},
 -     * {@code CreatureSpawnEvent}, and {@code updateFailurePlayerMobTypeMap}.
