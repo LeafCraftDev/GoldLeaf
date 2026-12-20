@@ -46,6 +46,11 @@ public final class DaemonStoragePlacement {
         }
     });
 
+    /** Releases the calling thread's cached SHA-256 digest instance ({@code S-002}). */
+    public static void clearThreadLocalDigest() {
+        SHA256_LOCAL.remove();
+    }
+
     private DaemonStoragePlacement() {
     }
 

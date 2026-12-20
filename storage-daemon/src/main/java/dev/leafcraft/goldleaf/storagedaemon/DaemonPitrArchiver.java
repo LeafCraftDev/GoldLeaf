@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -747,6 +748,33 @@ public final class DaemonPitrArchiver implements AutoCloseable {
     }
 
     private record DecodedVoxelWal(String originNodeId, long leaseEpoch, long regionTickWatermark, int[][] sections) {
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof DecodedVoxelWal other)) {
+                return false;
+            }
+            return this.leaseEpoch == other.leaseEpoch
+                && this.regionTickWatermark == other.regionTickWatermark
+                && Objects.equals(this.originNodeId, other.originNodeId)
+                && Arrays.deepEquals(this.sections, other.sections);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.originNodeId, this.leaseEpoch, this.regionTickWatermark);
+            return 31 * result + Arrays.deepHashCode(this.sections);
+        }
+
+        @Override
+        public String toString() {
+            return "DecodedVoxelWal[originNodeId=" + this.originNodeId
+                + ", leaseEpoch=" + this.leaseEpoch
+                + ", regionTickWatermark=" + this.regionTickWatermark
+                + ", sections=" + Arrays.deepToString(this.sections) + "]";
+        }
     }
 
     private record DecodedLayerNbtWal(

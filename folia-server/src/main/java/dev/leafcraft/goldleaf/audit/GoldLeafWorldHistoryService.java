@@ -2232,6 +2232,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         };
     }
 
+    @SuppressWarnings("java:S2583") // MinecraftServer.getServer() is @NullMarked but null in unit tests/shutdown
     public static @Nullable ServerLevel findServerLevel(final String worldIdOrName) {
         final MinecraftServer server = MinecraftServer.getServer();
         if (server == null) {
@@ -2391,6 +2392,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
      * Restores Layer 1 container/block-entity NBT on the owning Folia region thread ({@code F-001})
      * when {@code containers:force-with-audit} or {@code containers:paired-playerdata} is executed.
      */
+    @SuppressWarnings("java:S2583") // Bukkit.getServer() is @NullMarked but null in unit tests/shutdown
     public static void applyLiveContainersOnRegionThread(
         final String worldId,
         final int rx,

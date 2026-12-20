@@ -944,6 +944,7 @@ public final class GoldLeafLodService {
     private static final class LiveServerBackend implements SupplyBackend {
 
         @Override
+        @SuppressWarnings("java:S2583") // ServerPlayer#level() is @NullMarked but guarded defensively against partial teardown
         public @Nullable PlayerViewContext resolvePlayerContext(final UUID playerId) {
             final ServerPlayer player = resolvePlayer(playerId);
             if (player == null || player.hasDisconnected()) {

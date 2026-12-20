@@ -149,6 +149,56 @@ public final class LshdHistoryRpcCodec {
         public byte[] payload() {
             return Arrays.copyOf(this.payload, this.payload.length);
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof RpcFragment other)) {
+                return false;
+            }
+            return this.frameType == other.frameType
+                && this.wireVersion == other.wireVersion
+                && this.op == other.op
+                && this.frameSeq == other.frameSeq
+                && this.timestampMillis == other.timestampMillis
+                && this.chunkIndex == other.chunkIndex
+                && this.chunkCount == other.chunkCount
+                && this.status == other.status
+                && this.reassembledCrc32c == other.reassembledCrc32c
+                && this.requestId.equals(other.requestId)
+                && this.originNodeId.equals(other.originNodeId)
+                && this.targetNodeId.equals(other.targetNodeId)
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.frameType, this.wireVersion, this.op, this.requestId, this.originNodeId,
+                this.targetNodeId, this.frameSeq, this.timestampMillis, this.chunkIndex,
+                this.chunkCount, this.status, this.reassembledCrc32c
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "RpcFragment[frameType=" + this.frameType
+                + ", wireVersion=" + this.wireVersion
+                + ", op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originNodeId=" + this.originNodeId
+                + ", targetNodeId=" + this.targetNodeId
+                + ", frameSeq=" + this.frameSeq
+                + ", timestampMillis=" + this.timestampMillis
+                + ", chunkIndex=" + this.chunkIndex
+                + ", chunkCount=" + this.chunkCount
+                + ", status=" + this.status
+                + ", reassembledCrc32c=" + this.reassembledCrc32c
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     /** Fully reassembled, CRC-32C verified RPC message ready for op dispatch. */
@@ -170,6 +220,47 @@ public final class LshdHistoryRpcCodec {
         @Override
         public byte[] payload() {
             return Arrays.copyOf(this.payload, this.payload.length);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ReassembledRpc other)) {
+                return false;
+            }
+            return this.frameType == other.frameType
+                && this.op == other.op
+                && this.frameSeq == other.frameSeq
+                && this.timestampMillis == other.timestampMillis
+                && this.status == other.status
+                && Objects.equals(this.requestId, other.requestId)
+                && Objects.equals(this.originNodeId, other.originNodeId)
+                && Objects.equals(this.targetNodeId, other.targetNodeId)
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.frameType, this.op, this.requestId, this.originNodeId,
+                this.targetNodeId, this.frameSeq, this.timestampMillis, this.status
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "ReassembledRpc[frameType=" + this.frameType
+                + ", op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originNodeId=" + this.originNodeId
+                + ", targetNodeId=" + this.targetNodeId
+                + ", frameSeq=" + this.frameSeq
+                + ", timestampMillis=" + this.timestampMillis
+                + ", status=" + this.status
+                + ", payload=" + Arrays.toString(this.payload) + "]";
         }
     }
 
@@ -293,6 +384,47 @@ public final class LshdHistoryRpcCodec {
         @Override
         public byte[] dictNbtBytes() {
             return Arrays.copyOf(this.dictNbtBytes, this.dictNbtBytes.length);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof PlayerDataSyncRequest other)) {
+                return false;
+            }
+            return this.phase == other.phase
+                && this.targetSnapshotEpochId == other.targetSnapshotEpochId
+                && this.targetWallTimeMs == other.targetWallTimeMs
+                && this.txId.equals(other.txId)
+                && this.undoId.equals(other.undoId)
+                && this.actorUuid.equals(other.actorUuid)
+                && this.actorName.equals(other.actorName)
+                && this.targetPlayerUuid.equals(other.targetPlayerUuid)
+                && Arrays.equals(this.dictNbtBytes, other.dictNbtBytes);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.txId, this.undoId, this.actorUuid, this.actorName, this.phase,
+                this.targetPlayerUuid, this.targetSnapshotEpochId, this.targetWallTimeMs
+            );
+            return 31 * result + Arrays.hashCode(this.dictNbtBytes);
+        }
+
+        @Override
+        public String toString() {
+            return "PlayerDataSyncRequest[txId=" + this.txId
+                + ", undoId=" + this.undoId
+                + ", actorUuid=" + this.actorUuid
+                + ", actorName=" + this.actorName
+                + ", phase=" + this.phase
+                + ", targetPlayerUuid=" + this.targetPlayerUuid
+                + ", targetSnapshotEpochId=" + this.targetSnapshotEpochId
+                + ", targetWallTimeMs=" + this.targetWallTimeMs
+                + ", dictNbtBytes=" + Arrays.toString(this.dictNbtBytes) + "]";
         }
     }
 

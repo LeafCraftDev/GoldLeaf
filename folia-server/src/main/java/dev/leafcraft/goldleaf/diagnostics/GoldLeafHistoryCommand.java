@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -135,6 +136,69 @@ public final class GoldLeafHistoryCommand {
         boolean previewFlag,
         List<String> positional
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ParsedArgs other)) {
+                return false;
+            }
+            return this.globalScope == other.globalScope
+                && this.previewFlag == other.previewFlag
+                && Objects.equals(this.timeSpec, other.timeSpec)
+                && Objects.equals(this.snapshotId, other.snapshotId)
+                && Objects.equals(this.radius, other.radius)
+                && Arrays.equals(this.box, other.box)
+                && Arrays.equals(this.region, other.region)
+                && Objects.equals(this.worldName, other.worldName)
+                && Objects.equals(this.actorName, other.actorName)
+                && Objects.equals(this.excludeActorName, other.excludeActorName)
+                && Objects.equals(this.actionFilter, other.actionFilter)
+                && Objects.equals(this.blockFilter, other.blockFilter)
+                && Objects.equals(this.excludeBlockFilter, other.excludeBlockFilter)
+                && Objects.equals(this.causeId, other.causeId)
+                && Objects.equals(this.containerPolicy, other.containerPolicy)
+                && Objects.equals(this.conflictPolicy, other.conflictPolicy)
+                && Objects.equals(this.playersSelector, other.playersSelector)
+                && Objects.equals(this.tierFilter, other.tierFilter)
+                && Objects.equals(this.positional, other.positional);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.timeSpec, this.snapshotId, this.radius, this.globalScope, this.worldName,
+                this.actorName, this.excludeActorName, this.actionFilter, this.blockFilter,
+                this.excludeBlockFilter, this.causeId, this.containerPolicy, this.conflictPolicy,
+                this.playersSelector, this.tierFilter, this.previewFlag, this.positional
+            );
+            result = 31 * result + Arrays.hashCode(this.box);
+            return 31 * result + Arrays.hashCode(this.region);
+        }
+
+        @Override
+        public String toString() {
+            return "ParsedArgs[timeSpec=" + this.timeSpec
+                + ", snapshotId=" + this.snapshotId
+                + ", radius=" + this.radius
+                + ", globalScope=" + this.globalScope
+                + ", box=" + Arrays.toString(this.box)
+                + ", region=" + Arrays.toString(this.region)
+                + ", worldName=" + this.worldName
+                + ", actorName=" + this.actorName
+                + ", excludeActorName=" + this.excludeActorName
+                + ", actionFilter=" + this.actionFilter
+                + ", blockFilter=" + this.blockFilter
+                + ", excludeBlockFilter=" + this.excludeBlockFilter
+                + ", causeId=" + this.causeId
+                + ", containerPolicy=" + this.containerPolicy
+                + ", conflictPolicy=" + this.conflictPolicy
+                + ", playersSelector=" + this.playersSelector
+                + ", tierFilter=" + this.tierFilter
+                + ", previewFlag=" + this.previewFlag
+                + ", positional=" + this.positional + "]";
+        }
     }
 
     public static GoldLeafHistoryCommand global() {

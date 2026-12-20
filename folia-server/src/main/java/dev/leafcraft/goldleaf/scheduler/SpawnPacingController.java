@@ -336,6 +336,7 @@ public final class SpawnPacingController {
      * Begins natural-spawning rate accounting for the current region tick and returns the
      * remaining natural-spawn budget for this tick ({@link Integer#MAX_VALUE} when unthrottled).
      */
+    @SuppressWarnings("java:S2583") // getLocalEntities() is @NullMarked but guarded for mock/partial RegionizedWorldData
     public static int beginRegionSpawnTick(
         final RegionizedWorldData worldData,
         final long currentGameTime,

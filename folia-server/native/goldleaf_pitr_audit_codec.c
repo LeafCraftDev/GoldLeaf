@@ -332,10 +332,26 @@ static inline void gl_bw_bits(GlBitWriter* bw, uint64_t val, int32_t count) {
     if (count <= 0) {
         return;
     }
+    if (count > 64) {
+        count = 64;
+    }
+    while (count > 32) {
+        const int32_t hi = count - 32;
+        if (bw->bits + hi > 56) {
+            gl_bw_flush_bytes(bw);
+        }
+        const uint64_t hi_mask = (1ULL << (uint32_t)hi) - 1ULL;
+        bw->acc = (bw->acc << (uint32_t)hi) | ((val >> 32) & hi_mask);
+        bw->bits += hi;
+        if (bw->bits >= 32) {
+            gl_bw_flush_bytes(bw);
+        }
+        count = 32;
+    }
     if (bw->bits + count > 56) {
         gl_bw_flush_bytes(bw);
     }
-    const uint64_t mask = (count >= 64) ? ~0ULL : ((1ULL << (uint32_t)count) - 1ULL);
+    const uint64_t mask = (1ULL << (uint32_t)count) - 1ULL;
     bw->acc = (bw->acc << (uint32_t)count) | (val & mask);
     bw->bits += count;
     if (bw->bits >= 32) {

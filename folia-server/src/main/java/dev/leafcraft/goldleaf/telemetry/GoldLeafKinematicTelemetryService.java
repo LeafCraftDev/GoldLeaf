@@ -244,9 +244,6 @@ public final class GoldLeafKinematicTelemetryService
             if (wmRing != null) {
                 wmRing.close();
             }
-            if (impRing != null) {
-                impRing.close();
-            }
             this.actorCapRejectionsTotal.incrementAndGet();
             return -1;
         }
@@ -867,6 +864,11 @@ public final class GoldLeafKinematicTelemetryService
             this.worldSlotToDeltaRing.clear();
             this.worldNameToSlot.clear();
             this.clipCoalescer.clear();
+            this.tlsFrameScratch.remove();
+            this.tlsWatermarkScratch.remove();
+            this.tlsImpulseScratch.remove();
+            this.tlsAabbScratch.remove();
+            this.tlsApiFrameScratch.remove();
             this.slabPool.close();
         }
     }

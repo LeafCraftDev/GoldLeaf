@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -263,5 +264,38 @@ class GoldLeafLodWireCodecTest {
             GoldLeafLodWireCodec.decodeInvalidateBatch(payload);
             GoldLeafLodWireCodec.decodeCancelRequests(payload);
         }
+    }
+
+    @Test
+    void sectionPayloadsCompareArrayContentsInEqualsHashCodeAndToString() {
+        final var bioA = new GoldLeafLodWireCodec.SectionBiomePayload(new int[] {1, 2}, new byte[] {3, 4});
+        final var bioB = new GoldLeafLodWireCodec.SectionBiomePayload(new int[] {1, 2}, new byte[] {3, 4});
+        final var bioC = new GoldLeafLodWireCodec.SectionBiomePayload(new int[] {1, 2}, new byte[] {3, 5});
+        assertEquals(bioA, bioB);
+        assertEquals(bioA.hashCode(), bioB.hashCode());
+        assertNotEquals(bioA, bioC);
+        assertTrue(bioA.toString().contains("[1, 2]"));
+
+        final var secA = new GoldLeafLodWireCodec.SectionLodPayload(
+            0, GoldLeafLodWireCodec.BLOCK_KIND_UNIFORM_STATE, 1, new byte[] {7}, bioA,
+            GoldLeafLodWireCodec.LIGHT_KIND_RAW_2048, new byte[] {8},
+            GoldLeafLodWireCodec.LIGHT_KIND_RAW_2048, new byte[] {9}
+        );
+        final var secB = new GoldLeafLodWireCodec.SectionLodPayload(
+            0, GoldLeafLodWireCodec.BLOCK_KIND_UNIFORM_STATE, 1, new byte[] {7}, bioB,
+            GoldLeafLodWireCodec.LIGHT_KIND_RAW_2048, new byte[] {8},
+            GoldLeafLodWireCodec.LIGHT_KIND_RAW_2048, new byte[] {9}
+        );
+        final var secC = new GoldLeafLodWireCodec.SectionLodPayload(
+            0, GoldLeafLodWireCodec.BLOCK_KIND_UNIFORM_STATE, 1, new byte[] {6}, bioA,
+            GoldLeafLodWireCodec.LIGHT_KIND_RAW_2048, new byte[] {8},
+            GoldLeafLodWireCodec.LIGHT_KIND_RAW_2048, new byte[] {9}
+        );
+        assertEquals(secA, secB);
+        assertEquals(secA.hashCode(), secB.hashCode());
+        assertNotEquals(secA, secC);
+        assertTrue(secA.toString().contains("[7]"));
+        assertNull(GoldLeafLodWireCodec.decodeStatusBatch(null));
+        assertNull(GoldLeafLodWireCodec.decodeInvalidateBatch(null));
     }
 }

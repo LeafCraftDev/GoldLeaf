@@ -1,6 +1,7 @@
 package io.papermc.paper.spi;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -82,6 +83,36 @@ public final class PaperChunkDataReadSpi {
             Objects.requireNonNull(worldName, "worldName");
             Objects.requireNonNull(source, "source");
             Objects.requireNonNull(uncompressedNbtBytes, "uncompressedNbtBytes");
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ChunkNbtData other)) {
+                return false;
+            }
+            return this.chunkX == other.chunkX
+                && this.chunkZ == other.chunkZ
+                && this.worldName.equals(other.worldName)
+                && this.source == other.source
+                && Arrays.equals(this.uncompressedNbtBytes, other.uncompressedNbtBytes);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.worldName, this.chunkX, this.chunkZ, this.source);
+            return 31 * result + Arrays.hashCode(this.uncompressedNbtBytes);
+        }
+
+        @Override
+        public String toString() {
+            return "ChunkNbtData[worldName=" + this.worldName
+                + ", chunkX=" + this.chunkX
+                + ", chunkZ=" + this.chunkZ
+                + ", source=" + this.source
+                + ", uncompressedNbtBytes=" + Arrays.toString(this.uncompressedNbtBytes) + "]";
         }
     }
 

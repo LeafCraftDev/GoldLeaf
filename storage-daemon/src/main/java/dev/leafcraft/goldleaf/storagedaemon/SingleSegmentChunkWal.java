@@ -95,6 +95,51 @@ public final class SingleSegmentChunkWal implements AutoCloseable {
         public byte[] payload() {
             return Arrays.copyOf(this.payload, this.payload.length);
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof WalRecord other)) {
+                return false;
+            }
+            return this.walSeq == other.walSeq
+                && this.segmentId == other.segmentId
+                && this.fileOffset == other.fileOffset
+                && this.recordKind == other.recordKind
+                && this.regionX == other.regionX
+                && this.regionZ == other.regionZ
+                && this.chunkIndex == other.chunkIndex
+                && this.contentHash64 == other.contentHash64
+                && this.worldId.equals(other.worldId)
+                && this.storageCategory.equals(other.storageCategory)
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.walSeq, this.segmentId, this.fileOffset, this.recordKind, this.worldId,
+                this.storageCategory, this.regionX, this.regionZ, this.chunkIndex, this.contentHash64
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "WalRecord[walSeq=" + this.walSeq
+                + ", segmentId=" + this.segmentId
+                + ", fileOffset=" + this.fileOffset
+                + ", recordKind=" + this.recordKind
+                + ", worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", regionX=" + this.regionX
+                + ", regionZ=" + this.regionZ
+                + ", chunkIndex=" + this.chunkIndex
+                + ", contentHash64=" + this.contentHash64
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     /** Infers the canonical {@code SUB-05} {@code recordKind} from storage category and payload magic. */

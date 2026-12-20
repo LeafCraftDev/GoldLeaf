@@ -40,6 +40,11 @@ public final class ShardPlacementPolicy {
         }
     });
 
+    /** Releases the calling thread's cached SHA-256 digest instance ({@code S-002}). */
+    public static void clearThreadLocalDigest() {
+        SHA256_LOCAL.remove();
+    }
+
     public static final int MIN_CAPACITY_WEIGHT_MILLI = 250;
     public static final int MAX_CAPACITY_WEIGHT_MILLI = 16_000;
     public static final int DEFAULT_CAPACITY_WEIGHT_MILLI = 1_000;

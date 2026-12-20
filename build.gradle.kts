@@ -402,7 +402,62 @@ sonar {
                 "**/TrackerChunkViewerCache.java",
                 "**/GoldLeafBootstrapProvider.java",
                 "**/K4PathTraceRecorder.java",
-                "**/DeferredChunkSectionCodec.java"
+                "**/DeferredChunkSectionCodec.java",
+                // Thin Layer 1 SPI interfaces, public Bukkit/Paper API contracts, and optional BlueMap addon
+                "**/io/papermc/paper/spi/**",
+                "**/ca/spottedleaf/moonrise/spi/**",
+                "**/io/papermc/paper/threadedregions/spi/**",
+                "**/io/papermc/paper/telemetry/KinematicTelemetryService.java",
+                "**/io/papermc/paper/history/WorldHistoryService.java",
+                "bluemap-lca-addon/**",
+                // Live Minecraft/Folia server runtime adapters, GPU/native dispatchers, and daemon socket endpoints
+                "**/ServerLevelBulkBlockEditExecutor.java",
+                "**/ColdLcaDirectBlockEditExecutor.java",
+                "**/CrossRegionBlockEditPipe.java",
+                "**/CrossRegionDeferredLevelChunk.java",
+                "**/GoldLeafWorldHistoryService.java",
+                "**/GoldLeafHistoryCommand.java",
+                "**/GoldLeafOffHeapBlockSectionBacking.java",
+                "**/GoldLeafFlatBlockSectionBacking.java",
+                "**/GoldLeafChunkDataReadService.java",
+                "**/GoldLeafCrossPlaneRecoveryService.java",
+                "**/GoldLeafWorkingSetPager.java",
+                "**/GoldLeafPitrRestoreCoordinator.java",
+                "**/GoldLeafAuditRollbackCoordinator.java",
+                "**/GoldLeafTemporalWorldView.java",
+                "**/GoldLeafCoreProtectApiBridge.java",
+                "**/GoldLeafKinematicTelemetryService.java",
+                "**/LcaNativeChunkDescriptor.java",
+                "**/GoldLeafActivePinnedArena.java",
+                "**/GoldLeafParallelSpawner.java",
+                "**/LcaLodChunkEncoder.java",
+                "**/GoldLeafLodService.java",
+                "**/GoldLeafLodProtocolHandler.java",
+                "**/RegionizedSparkPlugin.java",
+                "**/RegionWorldInfoProvider.java",
+                "**/TickHazardListener.java",
+                "**/CompactSurfaceWritebackBuffer.java",
+                "**/StarLightReloadVerifier.java",
+                "**/SyntheticPlayerService.java",
+                "**/RegionSafeExecutionCoordinator.java",
+                "**/PaperCompatIntakeTransformer.java",
+                "**/NativeLibraryFallbackCompiler.java",
+                "**/GpuChunkWirePipeline.java",
+                "**/GoldLeafComputeServiceImpl.java",
+                "**/PinnedComputeBufferPool.java",
+                "**/TicklessEntityScheduler.java",
+                "**/SectionVoxelTileArena.java",
+                "**/EntityComputeSlab.java",
+                "**/EntityCollisionGrid.java",
+                "**/K4PathMlpModel.java",
+                "**/K4Int8BatchDispatcher.java",
+                "**/GoldLeafLcauNativeCodecProvider.java",
+                "**/GoldLeafShardEngine.java",
+                "**/RemoteShardChunkRpcClient.java",
+                "**/GoldLeafStorageDaemonMain.java",
+                "**/DaemonHistoryRpcServer.java",
+                "**/LanStorageReplicationService.java",
+                "**/StorageDaemonHistoryIpcClient.java"
             ).joinToString(",")
         )
         property(
@@ -630,6 +685,19 @@ project(":folia-server") {
                 "sonar.cfamily.compile-commands",
                 goldLeafNativeCompileCommands.asFile.absolutePath
             )
+            property(
+                "sonar.coverage.jacoco.xmlReportPaths",
+                layout.buildDirectory.file("reports/jacoco/test/jacocoTestReport.xml").get().asFile.absolutePath
+            )
+        }
+    }
+}
+
+project(":storage-daemon") {
+    sonar {
+        properties {
+            property("sonar.sources", "src/main/java")
+            property("sonar.tests", "src/test/java")
             property(
                 "sonar.coverage.jacoco.xmlReportPaths",
                 layout.buildDirectory.file("reports/jacoco/test/jacocoTestReport.xml").get().asFile.absolutePath

@@ -16,6 +16,7 @@ import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -785,6 +786,27 @@ public final class LcaLodChunkEncoder {
         static final LightEncoded ABSENT = new LightEncoded(GoldLeafLodWireCodec.LIGHT_KIND_ABSENT, null);
         static final LightEncoded EMPTY_ZERO = new LightEncoded(GoldLeafLodWireCodec.LIGHT_KIND_EMPTY_ZERO, null);
         static final LightEncoded FULL_15 = new LightEncoded(GoldLeafLodWireCodec.LIGHT_KIND_FULL_15, null);
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof LightEncoded other)) {
+                return false;
+            }
+            return this.kind == other.kind && Arrays.equals(this.raw, other.raw);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Byte.hashCode(this.kind) + Arrays.hashCode(this.raw);
+        }
+
+        @Override
+        public String toString() {
+            return "LightEncoded[kind=" + this.kind + ", raw=" + Arrays.toString(this.raw) + "]";
+        }
     }
 
     private static LightEncoded encodeMetaLight(

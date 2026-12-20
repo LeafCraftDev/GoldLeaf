@@ -143,6 +143,63 @@ public final class LanStorageReplicationService implements AutoCloseable {
                 this.storageWeightMilli
             );
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof PeerStorageState other)) {
+                return false;
+            }
+            return this.storagePort == other.storagePort
+                && this.storageEpoch == other.storageEpoch
+                && this.lastFrameSeq == other.lastFrameSeq
+                && this.storageState == other.storageState
+                && this.lastSeenMs == other.lastSeenMs
+                && this.degradedSinceMs == other.degradedSinceMs
+                && this.nvmeFreeMb == other.nvmeFreeMb
+                && this.walBacklogBytes == other.walBacklogBytes
+                && this.replicaRegionCount == other.replicaRegionCount
+                && this.ecFragmentCount == other.ecFragmentCount
+                && this.nvmeTotalMb == other.nvmeTotalMb
+                && this.storageWeightMilli == other.storageWeightMilli
+                && Objects.equals(this.storageNodeId, other.storageNodeId)
+                && Objects.equals(this.localeGroup, other.localeGroup)
+                && Objects.equals(this.storageHost, other.storageHost)
+                && Arrays.equals(this.warmRegionBloom, other.warmRegionBloom);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.storageNodeId, this.localeGroup, this.storageHost, this.storagePort,
+                this.storageEpoch, this.lastFrameSeq, this.storageState, this.lastSeenMs,
+                this.degradedSinceMs, this.nvmeFreeMb, this.walBacklogBytes, this.replicaRegionCount,
+                this.ecFragmentCount, this.nvmeTotalMb, this.storageWeightMilli
+            );
+            return 31 * result + Arrays.hashCode(this.warmRegionBloom);
+        }
+
+        @Override
+        public String toString() {
+            return "PeerStorageState[storageNodeId=" + this.storageNodeId
+                + ", localeGroup=" + this.localeGroup
+                + ", storageHost=" + this.storageHost
+                + ", storagePort=" + this.storagePort
+                + ", storageEpoch=" + this.storageEpoch
+                + ", lastFrameSeq=" + this.lastFrameSeq
+                + ", storageState=" + this.storageState
+                + ", lastSeenMs=" + this.lastSeenMs
+                + ", degradedSinceMs=" + this.degradedSinceMs
+                + ", nvmeFreeMb=" + this.nvmeFreeMb
+                + ", walBacklogBytes=" + this.walBacklogBytes
+                + ", replicaRegionCount=" + this.replicaRegionCount
+                + ", ecFragmentCount=" + this.ecFragmentCount
+                + ", warmRegionBloom=" + Arrays.toString(this.warmRegionBloom)
+                + ", nvmeTotalMb=" + this.nvmeTotalMb
+                + ", storageWeightMilli=" + this.storageWeightMilli + "]";
+        }
     }
 
     /** Self-describing {@code GLEC} v1 fragment persisted under {@code <storage-root>/ec-shards/}. */
@@ -164,6 +221,45 @@ public final class LanStorageReplicationService implements AutoCloseable {
         public byte[] payload() {
             return this.payload.clone();
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof StoredEcFragment other)) {
+                return false;
+            }
+            return this.dataShards == other.dataShards
+                && this.parityShards == other.parityShards
+                && this.shardIndex == other.shardIndex
+                && this.generation == other.generation
+                && this.originalLength == other.originalLength
+                && this.originalCrc32c == other.originalCrc32c
+                && this.shardCrc32c == other.shardCrc32c
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.dataShards, this.parityShards, this.shardIndex, this.generation,
+                this.originalLength, this.originalCrc32c, this.shardCrc32c
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "StoredEcFragment[dataShards=" + this.dataShards
+                + ", parityShards=" + this.parityShards
+                + ", shardIndex=" + this.shardIndex
+                + ", generation=" + this.generation
+                + ", originalLength=" + this.originalLength
+                + ", originalCrc32c=" + this.originalCrc32c
+                + ", shardCrc32c=" + this.shardCrc32c
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     /** Persisted playerdata mirror record ({@code 0x22}). */
@@ -175,6 +271,32 @@ public final class LanStorageReplicationService implements AutoCloseable {
         @Override
         public byte[] payload() {
             return this.payload.clone();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof StoredPlayerData other)) {
+                return false;
+            }
+            return this.savedAtMillis == other.savedAtMillis
+                && Objects.equals(this.playerId, other.playerId)
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.playerId, this.savedAtMillis);
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "StoredPlayerData[playerId=" + this.playerId
+                + ", savedAtMillis=" + this.savedAtMillis
+                + ", payload=" + Arrays.toString(this.payload) + "]";
         }
     }
 
@@ -1021,6 +1143,11 @@ public final class LanStorageReplicationService implements AutoCloseable {
                 return null;
             }
             return future.get(DEFAULT_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (final InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            LOGGER.warn("[GoldLeaf-LAN S-004] 0x22 playerdata GET interrupted for {} from {}: {}",
+                playerId, fallbackPeerId, ex.getMessage());
+            return null;
         } catch (final Exception ex) {
             LOGGER.warn("[GoldLeaf-LAN S-004] 0x22 playerdata GET failed for {} from {}: {}",
                 playerId, fallbackPeerId, ex.getMessage());
@@ -1521,6 +1648,10 @@ public final class LanStorageReplicationService implements AutoCloseable {
             }
             final Integer status = ackFuture.get(DEFAULT_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             return status != null && status == DaemonStorageWireCodec.EC_STATUS_OK;
+        } catch (final InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            LOGGER.warn("[GoldLeaf-LAN S-004] 0x21 PUT_CHUNK interrupted to {}: {}", targetNode, ex.getMessage());
+            return false;
         } catch (final Exception ex) {
             LOGGER.warn("[GoldLeaf-LAN S-004] 0x21 PUT_CHUNK failed to {}: {}", targetNode, ex.getMessage());
             return false;
@@ -1553,6 +1684,10 @@ public final class LanStorageReplicationService implements AutoCloseable {
                 return null;
             }
             return fut.get(DEFAULT_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (final InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            LOGGER.warn("[GoldLeaf-LAN S-004] 0x21 GET_REQ interrupted from {}: {}", targetNode, ex.getMessage());
+            return null;
         } catch (final Exception ex) {
             LOGGER.warn("[GoldLeaf-LAN S-004] 0x21 GET_REQ failed from {}: {}", targetNode, ex.getMessage());
             return null;

@@ -9,6 +9,7 @@ import io.github.dailystruggle.anvil.substrate.RecoveryProvenance;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
@@ -85,6 +86,45 @@ public final class GoldLeafCrossPlaneRecoveryService {
                 List.of("history.recovery.live-cross-plane-heal is disabled")
             );
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof LiveSectionRecoveryOutcome other)) {
+                return false;
+            }
+            return this.anchorEpochId == other.anchorEpochId
+                && this.replayedEvents == other.replayedEvents
+                && this.persistedToDisk == other.persistedToDisk
+                && this.readable == other.readable
+                && this.rateLimited == other.rateLimited
+                && this.provenance == other.provenance
+                && Arrays.equals(this.sectionVoxelsYzx, other.sectionVoxelsYzx)
+                && this.diagnostics.equals(other.diagnostics);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.provenance, this.anchorEpochId, this.replayedEvents,
+                this.persistedToDisk, this.readable, this.rateLimited, this.diagnostics
+            );
+            return 31 * result + Arrays.hashCode(this.sectionVoxelsYzx);
+        }
+
+        @Override
+        public String toString() {
+            return "LiveSectionRecoveryOutcome[provenance=" + this.provenance
+                + ", sectionVoxelsYzx=" + Arrays.toString(this.sectionVoxelsYzx)
+                + ", anchorEpochId=" + this.anchorEpochId
+                + ", replayedEvents=" + this.replayedEvents
+                + ", persistedToDisk=" + this.persistedToDisk
+                + ", readable=" + this.readable
+                + ", rateLimited=" + this.rateLimited
+                + ", diagnostics=" + this.diagnostics + "]";
+        }
     }
 
     /** Outcome of an off-tick Tier 5 full-chunk {@code .lca} recovery attempt. */
@@ -101,6 +141,45 @@ public final class GoldLeafCrossPlaneRecoveryService {
         public LiveChunkRecoveryOutcome {
             Objects.requireNonNull(worstProvenance, "worstProvenance");
             diagnostics = List.copyOf(diagnostics);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof LiveChunkRecoveryOutcome other)) {
+                return false;
+            }
+            return this.anchorEpochId == other.anchorEpochId
+                && this.totalReplayedEvents == other.totalReplayedEvents
+                && this.persistedToDisk == other.persistedToDisk
+                && this.readable == other.readable
+                && this.rateLimited == other.rateLimited
+                && this.worstProvenance == other.worstProvenance
+                && Arrays.deepEquals(this.sectionsYzx, other.sectionsYzx)
+                && this.diagnostics.equals(other.diagnostics);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.worstProvenance, this.anchorEpochId, this.totalReplayedEvents,
+                this.persistedToDisk, this.readable, this.rateLimited, this.diagnostics
+            );
+            return 31 * result + Arrays.deepHashCode(this.sectionsYzx);
+        }
+
+        @Override
+        public String toString() {
+            return "LiveChunkRecoveryOutcome[worstProvenance=" + this.worstProvenance
+                + ", sectionsYzx=" + Arrays.deepToString(this.sectionsYzx)
+                + ", anchorEpochId=" + this.anchorEpochId
+                + ", totalReplayedEvents=" + this.totalReplayedEvents
+                + ", persistedToDisk=" + this.persistedToDisk
+                + ", readable=" + this.readable
+                + ", rateLimited=" + this.rateLimited
+                + ", diagnostics=" + this.diagnostics + "]";
         }
     }
 

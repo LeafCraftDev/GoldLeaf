@@ -123,6 +123,7 @@ public final class LazyEntityHydrationPolicy {
      * Region-thread-confined ({@code F-001}) check returning {@code true} if any player currently
      * viewing chunk {@code (chunkX, chunkZ)} lies within {@code maxTrackingChunks} (Chebyshev).
      */
+    @SuppressWarnings("java:S2583") // getCurrentWorldData()/getNearbyPlayers() are @NullMarked but may be null off-region
     public static boolean isWithinAnyPlayerTrackingRange(
         final @Nullable ServerLevel world,
         final int chunkX,

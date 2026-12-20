@@ -172,6 +172,7 @@ public final class GoldLeafParallelSpawner implements NaturalSpawnerSpi {
     }
 
     @Override
+    @SuppressWarnings("java:S2583") // StructureManager#registryAccess() is @NullMarked but guarded for unit test mocks
     public @Nullable Structure resolveFortressStructure(final StructureManager structureManager) {
         final RegistryAccess regAccess = structureManager.registryAccess();
         if (regAccess == null) {

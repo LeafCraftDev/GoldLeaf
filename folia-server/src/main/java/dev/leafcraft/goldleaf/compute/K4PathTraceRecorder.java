@@ -448,6 +448,7 @@ public final class K4PathTraceRecorder {
             }
         }
 
+        @SuppressWarnings("java:S2095") // out is lazily created on first record and always closed in finally
         private void writerLoop() {
             BufferedOutputStream out = null;
             try {
@@ -495,9 +496,8 @@ public final class K4PathTraceRecorder {
                 }
             } finally {
                 if (out != null) {
-                    try {
-                        out.flush();
-                        out.close();
+                    try (BufferedOutputStream toClose = out) {
+                        toClose.flush();
                     } catch (final IOException e) {
                         LOGGER.warn("GoldLeaf K4 trace flush/close failed", e);
                     }

@@ -4,6 +4,7 @@ import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
 import ca.spottedleaf.moonrise.spi.SectionBiomeView;
 import ca.spottedleaf.moonrise.spi.SectionFolioSpi;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -29,6 +30,8 @@ public final class SectionFolio implements SectionFolioSpi {
     private static final int TIER_SHIFT = 2;
     private static final int TIER_MASK = 0x03;
     private static final int FLAG_HAS_SIDECAR = 1 << 4;
+    private static final AtomicIntegerFieldUpdater<SectionFolio> SECTION_EPOCH_UPDATER =
+        AtomicIntegerFieldUpdater.newUpdater(SectionFolio.class, "sectionEpoch");
 
     private volatile @Nullable ColdSectionBackingSpi<BlockState> directBacking;
     private volatile @Nullable BlockState uniformState;
@@ -110,7 +113,7 @@ public final class SectionFolio implements SectionFolioSpi {
         this.uniformState = Objects.requireNonNull(state, "state");
         this.packedCounts = packCounts(nonEmptyCount, tickingBlockCount, tickingFluidCount, specialCollidingCount);
         this.flags = packFlags(lightOpacityHint, TIER_UNIFORM, hasSidecar());
-        this.sectionEpoch++;
+        SECTION_EPOCH_UPDATER.incrementAndGet(this);
     }
 
     public void setColdBacking(
@@ -125,7 +128,7 @@ public final class SectionFolio implements SectionFolioSpi {
         this.directBacking = Objects.requireNonNull(backing, "backing");
         this.packedCounts = packCounts(nonEmptyCount, tickingBlockCount, tickingFluidCount, specialCollidingCount);
         this.flags = packFlags(lightOpacityHint, TIER_COLD_OFFHEAP, hasSidecar());
-        this.sectionEpoch++;
+        SECTION_EPOCH_UPDATER.incrementAndGet(this);
     }
 
     public void promoteHotMutable(
@@ -138,7 +141,7 @@ public final class SectionFolio implements SectionFolioSpi {
         this.uniformState = null;
         this.packedCounts = packCounts(nonEmptyCount, tickingBlockCount, tickingFluidCount, specialCollidingCount);
         this.flags = packFlags(LevelChunkSection.LIGHT_OPACITY_HINT_MIXED, TIER_HOT_MUTABLE, hasSidecar());
-        this.sectionEpoch++;
+        SECTION_EPOCH_UPDATER.incrementAndGet(this);
     }
 
     public void setHasSidecar(final boolean hasSidecar) {

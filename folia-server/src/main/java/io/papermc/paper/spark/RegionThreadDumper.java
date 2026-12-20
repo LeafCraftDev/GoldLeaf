@@ -38,6 +38,7 @@ public final class RegionThreadDumper implements ThreadDumper {
         this.aliveThreadsSupplier = Objects.requireNonNull(aliveThreadsSupplier, "aliveThreadsSupplier");
     }
 
+    @SuppressWarnings("java:S2583") // TickRegions.getScheduler()/getAliveThreads() can be null before scheduler init
     private static Thread[] defaultAliveThreads() {
         final TickRegionScheduler scheduler = TickRegions.getScheduler();
         if (scheduler == null) {

@@ -128,6 +128,29 @@ public final class GoldLeafLodWireCodec {
         public boolean isUniform() {
             return this.biomeKeyIndices.length <= 1 || this.cellIndices64 == null;
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof SectionBiomePayload other)) {
+                return false;
+            }
+            return Arrays.equals(this.biomeKeyIndices, other.biomeKeyIndices)
+                && Arrays.equals(this.cellIndices64, other.cellIndices64);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Arrays.hashCode(this.biomeKeyIndices) + Arrays.hashCode(this.cellIndices64);
+        }
+
+        @Override
+        public String toString() {
+            return "SectionBiomePayload[biomeKeyIndices=" + Arrays.toString(this.biomeKeyIndices)
+                + ", cellIndices64=" + Arrays.toString(this.cellIndices64) + "]";
+        }
     }
 
     public record SectionLodPayload(
@@ -141,6 +164,48 @@ public final class GoldLeafLodWireCodec {
         byte blockLightKind,
         byte @Nullable [] blockLightBytes
     ) {
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof SectionLodPayload other)) {
+                return false;
+            }
+            return this.sectionY == other.sectionY
+                && this.blockKind == other.blockKind
+                && this.uniformStateId == other.uniformStateId
+                && this.skyLightKind == other.skyLightKind
+                && this.blockLightKind == other.blockLightKind
+                && Arrays.equals(this.blockPayload, other.blockPayload)
+                && Objects.equals(this.biomes, other.biomes)
+                && Arrays.equals(this.skyLightBytes, other.skyLightBytes)
+                && Arrays.equals(this.blockLightBytes, other.blockLightBytes);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.sectionY, this.blockKind, this.uniformStateId,
+                this.biomes, this.skyLightKind, this.blockLightKind
+            );
+            result = 31 * result + Arrays.hashCode(this.blockPayload);
+            result = 31 * result + Arrays.hashCode(this.skyLightBytes);
+            return 31 * result + Arrays.hashCode(this.blockLightBytes);
+        }
+
+        @Override
+        public String toString() {
+            return "SectionLodPayload[sectionY=" + this.sectionY
+                + ", blockKind=" + this.blockKind
+                + ", uniformStateId=" + this.uniformStateId
+                + ", blockPayload=" + Arrays.toString(this.blockPayload)
+                + ", biomes=" + this.biomes
+                + ", skyLightKind=" + this.skyLightKind
+                + ", skyLightBytes=" + Arrays.toString(this.skyLightBytes)
+                + ", blockLightKind=" + this.blockLightKind
+                + ", blockLightBytes=" + Arrays.toString(this.blockLightBytes) + "]";
+        }
     }
 
     public record ChunkDataFrame(
@@ -528,7 +593,7 @@ public final class GoldLeafLodWireCodec {
 
     public static @Nullable ChunkStatusBatch decodeStatusBatch(final byte @Nullable [] bytes) {
         final List<ChunkStatusEntry> decoded = decodeStatusLikeBatch(bytes, OP_CHUNK_STATUS_BATCH);
-        if (decoded == null) {
+        if (bytes == null || decoded == null) {
             return null;
         }
         final long sessionGen = readLongBE(bytes, 1);
@@ -541,7 +606,7 @@ public final class GoldLeafLodWireCodec {
 
     public static @Nullable ChunkInvalidateBatch decodeInvalidateBatch(final byte @Nullable [] bytes) {
         final List<ChunkStatusEntry> decoded = decodeStatusLikeBatch(bytes, OP_CHUNK_INVALIDATE);
-        if (decoded == null) {
+        if (bytes == null || decoded == null) {
             return null;
         }
         final long sessionGen = readLongBE(bytes, 1);

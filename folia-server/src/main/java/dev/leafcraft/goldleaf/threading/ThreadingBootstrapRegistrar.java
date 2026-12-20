@@ -40,6 +40,7 @@ public final class ThreadingBootstrapRegistrar {
         TickThreadQuiescentSpi.register(QsbrReclaimer.tickThreadProvider());
         io.papermc.paper.threadedregions.spi.RegionGracefulDegradationSpi.register(
             new io.papermc.paper.threadedregions.spi.RegionGracefulDegradationSpi.Provider() {
+                @SuppressWarnings("java:S2583") // getCurrentRegion()/getRegionChunkPacer() are @NullMarked but null off-region
                 private dev.leafcraft.goldleaf.scheduler.@Nullable RegionGracefulDegradationController current() {
                     final var region = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
                     if (region == null) {

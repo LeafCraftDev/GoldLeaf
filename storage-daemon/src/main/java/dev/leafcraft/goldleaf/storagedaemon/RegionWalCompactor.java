@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -90,6 +91,29 @@ public final class RegionWalCompactor implements AutoCloseable {
         @Override
         public long[] contentHashes() {
             return this.contentHashes.clone();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof RegionManifest other)) {
+                return false;
+            }
+            return Arrays.equals(this.chunkIndices, other.chunkIndices)
+                && Arrays.equals(this.contentHashes, other.contentHashes);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Arrays.hashCode(this.chunkIndices) + Arrays.hashCode(this.contentHashes);
+        }
+
+        @Override
+        public String toString() {
+            return "RegionManifest[chunkIndices=" + Arrays.toString(this.chunkIndices)
+                + ", contentHashes=" + Arrays.toString(this.contentHashes) + "]";
         }
     }
 

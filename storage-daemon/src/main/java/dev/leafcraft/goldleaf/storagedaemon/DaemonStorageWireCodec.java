@@ -116,6 +116,17 @@ public final class DaemonStorageWireCodec {
             result = 31 * result + Arrays.hashCode(this.chunkIndices);
             return 31 * result + Arrays.hashCode(this.contentHashes);
         }
+
+        @Override
+        public String toString() {
+            return "LcaManifestSync[worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", regionX=" + this.regionX
+                + ", regionZ=" + this.regionZ
+                + ", requesterShardId=" + this.requesterShardId
+                + ", chunkIndices=" + Arrays.toString(this.chunkIndices)
+                + ", contentHashes=" + Arrays.toString(this.contentHashes) + "]";
+        }
     }
 
     /** {@code 0x1A} deduplicated chunk delta payload with hardware CRC-32C and 64-bit content hash. */
@@ -165,6 +176,18 @@ public final class DaemonStorageWireCodec {
                 this.chunkIndex, this.contentHash, this.crc32c
             );
             return 31 * result + Arrays.hashCode(this.chunkPayload);
+        }
+
+        @Override
+        public String toString() {
+            return "LcaChunkDelta[worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", regionX=" + this.regionX
+                + ", regionZ=" + this.regionZ
+                + ", chunkIndex=" + this.chunkIndex
+                + ", contentHash=" + this.contentHash
+                + ", crc32c=" + this.crc32c
+                + ", chunkPayload=" + Arrays.toString(this.chunkPayload) + "]";
         }
     }
 
@@ -242,6 +265,29 @@ public final class DaemonStorageWireCodec {
             );
             return 31 * result + Arrays.hashCode(this.payload);
         }
+
+        @Override
+        public String toString() {
+            return "EcBlobOp[op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originShardId=" + this.originShardId
+                + ", worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", regionX=" + this.regionX
+                + ", regionZ=" + this.regionZ
+                + ", shardIndex=" + this.shardIndex
+                + ", dataShards=" + this.dataShards
+                + ", parityShards=" + this.parityShards
+                + ", generation=" + this.generation
+                + ", originalLength=" + this.originalLength
+                + ", originalCrc32c=" + this.originalCrc32c
+                + ", shardCrc32c=" + this.shardCrc32c
+                + ", chunkIndex=" + this.chunkIndex
+                + ", chunkCount=" + this.chunkCount
+                + ", status=" + this.status
+                + ", timestampMillis=" + this.timestampMillis
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     /** {@code 0x22} authenticated peer playerdata mirror PUT/GET/RESP payload. */
@@ -292,6 +338,18 @@ public final class DaemonStorageWireCodec {
                 this.savedAtMillis, this.found, this.timestampMillis
             );
             return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "PlayerDataBackupOp[op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originShardId=" + this.originShardId
+                + ", playerId=" + this.playerId
+                + ", savedAtMillis=" + this.savedAtMillis
+                + ", found=" + this.found
+                + ", timestampMillis=" + this.timestampMillis
+                + ", payload=" + Arrays.toString(this.payload) + "]";
         }
     }
 
@@ -400,6 +458,25 @@ public final class DaemonStorageWireCodec {
             );
             return 31 * result + Arrays.hashCode(this.warmRegionBloom);
         }
+
+        @Override
+        public String toString() {
+            return "StorageHeartbeat[storageNodeId=" + this.storageNodeId
+                + ", localeGroup=" + this.localeGroup
+                + ", storageHost=" + this.storageHost
+                + ", storagePort=" + this.storagePort
+                + ", storageEpoch=" + this.storageEpoch
+                + ", frameSeq=" + this.frameSeq
+                + ", storageState=" + this.storageState
+                + ", nvmeFreeMb=" + this.nvmeFreeMb
+                + ", walBacklogBytes=" + this.walBacklogBytes
+                + ", replicaRegionCount=" + this.replicaRegionCount
+                + ", ecFragmentCount=" + this.ecFragmentCount
+                + ", timestampMillis=" + this.timestampMillis
+                + ", warmRegionBloom=" + Arrays.toString(this.warmRegionBloom)
+                + ", nvmeTotalMb=" + this.nvmeTotalMb
+                + ", storageWeightMilli=" + this.storageWeightMilli + "]";
+        }
     }
 
     /** Matches {@code GoldLeafShardPeerTransport#computeContentHash64} bit-for-bit. */
@@ -462,9 +539,9 @@ public final class DaemonStorageWireCodec {
         final int b1 = (int) (Long.remainderUnsigned(h, bitCount));
         final int b2 = (int) (Long.remainderUnsigned(Long.rotateLeft(h, 21) ^ 0x9E3779B97F4A7C15L, bitCount));
         final int b3 = (int) (Long.remainderUnsigned(Long.rotateLeft(h, 43) ^ 0xBF58476D1CE4E5B9L, bitCount));
-        return ((bloom64[b1 >>> 3] & (1 << (b1 & 7))) != 0)
-            && ((bloom64[b2 >>> 3] & (1 << (b2 & 7))) != 0)
-            && ((bloom64[b3 >>> 3] & (1 << (b3 & 7))) != 0);
+        return (((bloom64[b1 >>> 3] & 0xFF) & (1 << (b1 & 7))) != 0)
+            && (((bloom64[b2 >>> 3] & 0xFF) & (1 << (b2 & 7))) != 0)
+            && (((bloom64[b3 >>> 3] & 0xFF) & (1 << (b3 & 7))) != 0);
     }
 
     private static long computeRegionBloomHash(

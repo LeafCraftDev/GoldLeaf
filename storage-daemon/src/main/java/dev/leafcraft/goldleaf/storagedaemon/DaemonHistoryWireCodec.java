@@ -147,6 +147,56 @@ public final class DaemonHistoryWireCodec {
         public byte[] payload() {
             return Arrays.copyOf(this.payload, this.payload.length);
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof RpcFragment other)) {
+                return false;
+            }
+            return this.frameType == other.frameType
+                && this.wireVersion == other.wireVersion
+                && this.op == other.op
+                && this.frameSeq == other.frameSeq
+                && this.timestampMillis == other.timestampMillis
+                && this.chunkIndex == other.chunkIndex
+                && this.chunkCount == other.chunkCount
+                && this.status == other.status
+                && this.reassembledCrc32c == other.reassembledCrc32c
+                && this.requestId.equals(other.requestId)
+                && this.originNodeId.equals(other.originNodeId)
+                && this.targetNodeId.equals(other.targetNodeId)
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.frameType, this.wireVersion, this.op, this.requestId, this.originNodeId,
+                this.targetNodeId, this.frameSeq, this.timestampMillis, this.chunkIndex,
+                this.chunkCount, this.status, this.reassembledCrc32c
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "RpcFragment[frameType=" + this.frameType
+                + ", wireVersion=" + this.wireVersion
+                + ", op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originNodeId=" + this.originNodeId
+                + ", targetNodeId=" + this.targetNodeId
+                + ", frameSeq=" + this.frameSeq
+                + ", timestampMillis=" + this.timestampMillis
+                + ", chunkIndex=" + this.chunkIndex
+                + ", chunkCount=" + this.chunkCount
+                + ", status=" + this.status
+                + ", reassembledCrc32c=" + this.reassembledCrc32c
+                + ", payload=" + Arrays.toString(this.payload) + "]";
+        }
     }
 
     public record ReassembledRpc(
@@ -167,6 +217,47 @@ public final class DaemonHistoryWireCodec {
         @Override
         public byte[] payload() {
             return Arrays.copyOf(this.payload, this.payload.length);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ReassembledRpc other)) {
+                return false;
+            }
+            return this.frameType == other.frameType
+                && this.op == other.op
+                && this.frameSeq == other.frameSeq
+                && this.timestampMillis == other.timestampMillis
+                && this.status == other.status
+                && Objects.equals(this.requestId, other.requestId)
+                && Objects.equals(this.originNodeId, other.originNodeId)
+                && Objects.equals(this.targetNodeId, other.targetNodeId)
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.frameType, this.op, this.requestId, this.originNodeId,
+                this.targetNodeId, this.frameSeq, this.timestampMillis, this.status
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "ReassembledRpc[frameType=" + this.frameType
+                + ", op=" + this.op
+                + ", requestId=" + this.requestId
+                + ", originNodeId=" + this.originNodeId
+                + ", targetNodeId=" + this.targetNodeId
+                + ", frameSeq=" + this.frameSeq
+                + ", timestampMillis=" + this.timestampMillis
+                + ", status=" + this.status
+                + ", payload=" + Arrays.toString(this.payload) + "]";
         }
     }
 
@@ -287,6 +378,47 @@ public final class DaemonHistoryWireCodec {
         @Override
         public byte[] payload() {
             return Arrays.copyOf(this.payload, this.payload.length);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof WalAppendRequest other)) {
+                return false;
+            }
+            return this.rx == other.rx
+                && this.rz == other.rz
+                && this.chunkIndex == other.chunkIndex
+                && this.contentHash64 == other.contentHash64
+                && this.recordKind == other.recordKind
+                && Objects.equals(this.txId, other.txId)
+                && Objects.equals(this.worldId, other.worldId)
+                && Objects.equals(this.storageCategory, other.storageCategory)
+                && Arrays.equals(this.payload, other.payload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.txId, this.worldId, this.storageCategory, this.rx, this.rz,
+                this.chunkIndex, this.contentHash64, this.recordKind
+            );
+            return 31 * result + Arrays.hashCode(this.payload);
+        }
+
+        @Override
+        public String toString() {
+            return "WalAppendRequest[txId=" + this.txId
+                + ", worldId=" + this.worldId
+                + ", storageCategory=" + this.storageCategory
+                + ", rx=" + this.rx
+                + ", rz=" + this.rz
+                + ", chunkIndex=" + this.chunkIndex
+                + ", contentHash64=" + this.contentHash64
+                + ", payload=" + Arrays.toString(this.payload)
+                + ", recordKind=" + this.recordKind + "]";
         }
     }
 
@@ -990,6 +1122,28 @@ public final class DaemonHistoryWireCodec {
     /** Bounded FIFO idempotency cache ({@code 4,096} entries, {@code 300 s} TTL) for {@code 0x28} mutations. */
     public static final class IdempotencyCache {
         private record CachedEntry(byte[] responsePayload, long storedAtMs) {
+            @Override
+            public boolean equals(final Object obj) {
+                if (this == obj) {
+                    return true;
+                }
+                if (!(obj instanceof CachedEntry other)) {
+                    return false;
+                }
+                return this.storedAtMs == other.storedAtMs
+                    && Arrays.equals(this.responsePayload, other.responsePayload);
+            }
+
+            @Override
+            public int hashCode() {
+                return 31 * Arrays.hashCode(this.responsePayload) + Long.hashCode(this.storedAtMs);
+            }
+
+            @Override
+            public String toString() {
+                return "CachedEntry[responsePayload=" + Arrays.toString(this.responsePayload)
+                    + ", storedAtMs=" + this.storedAtMs + "]";
+            }
         }
 
         private final Map<UUID, CachedEntry> cache = new LinkedHashMap<>();

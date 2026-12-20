@@ -82,6 +82,7 @@ public final class ServerLevelBulkBlockEditExecutor
         return INSTANCE;
     }
 
+    @SuppressWarnings("java:S2583") // MinecraftServer.getServer() is @NullMarked but can be null in unit tests/shutdown
     static @Nullable ServerLevel resolveLevel(final String worldName) {
         final MinecraftServer server = MinecraftServer.getServer();
         if (server == null) {
@@ -600,6 +601,7 @@ public final class ServerLevelBulkBlockEditExecutor
             if (remoteLoaded != null) {
                 final ThreadedRegionizer.ThreadedRegion<?, ?> region =
                     level.regioniser.getRegionAtUnsynchronised(cx, cz);
+                @SuppressWarnings("java:S2583") // getRegionAtUnsynchronised can return null between region splits
                 final Object groupKey = region != null
                     ? region
                     : CoordinateUtils.getChunkKey(cx >> regionShift, cz >> regionShift);
@@ -1121,8 +1123,12 @@ public final class ServerLevelBulkBlockEditExecutor
             return;
         }
         final ChunkPos pos = chunk.getPos();
-        final NewChunkHolder chunkHolder = ((ChunkSystemServerLevel) level)
-            .moonrise$getChunkTaskScheduler().chunkHolderManager.getChunkHolder(pos.x(), pos.z());
+        final var chunkTaskScheduler = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler();
+        if (chunkTaskScheduler == null || chunkTaskScheduler.chunkHolderManager == null) {
+            return;
+        }
+        final NewChunkHolder chunkHolder =
+            chunkTaskScheduler.chunkHolderManager.getChunkHolder(pos.x(), pos.z());
         if (chunkHolder == null || chunkHolder.vanillaChunkHolder == null) {
             return;
         }

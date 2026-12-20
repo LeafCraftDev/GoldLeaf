@@ -72,6 +72,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
     }
 
     /** Boots a fully wired storage daemon instance under {@code .goldleaf-storage.lock}. */
+    @SuppressWarnings("java:S2095") // lan and rpc ownership transfers to GoldLeafStorageDaemonMain#close()
     public static GoldLeafStorageDaemonMain start(
         final StorageDaemonConfig config,
         final boolean bindUnixSocket
@@ -83,6 +84,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
      * Boots a fully wired storage daemon instance under {@code .goldleaf-storage.lock}, optionally
      * binding both the loopback Unix-domain IPC socket and the dedicated LAN UDP {@code storagePort}.
      */
+    @SuppressWarnings("java:S2095") // lan and rpc ownership transfers to GoldLeafStorageDaemonMain#close()
     public static GoldLeafStorageDaemonMain start(
         final StorageDaemonConfig config,
         final boolean bindUnixSocket,
@@ -127,7 +129,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
                 TimeUnit.SECONDS
             );
             return instance;
-        } catch (final IOException | RuntimeException ex) {
+        } catch (final Throwable ex) {
             closeQuietly(rpc, ex);
             closeQuietly(clipSink, ex);
             closeQuietly(audit, ex);
@@ -136,7 +138,16 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
             closeQuietly(compactor, ex);
             closeQuietly(wal, ex);
             closeQuietly(lock, ex);
-            throw ex;
+            if (ex instanceof IOException ioEx) {
+                throw ioEx;
+            }
+            if (ex instanceof RuntimeException rtEx) {
+                throw rtEx;
+            }
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            throw new IllegalStateException("Storage daemon startup failed", ex);
         }
     }
 

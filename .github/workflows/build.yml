@@ -99,7 +99,7 @@ jobs:
         run: ./gradlew fuzzGoldLeafNativeSmoke --console=plain --stacktrace
 
       - name: Generate Native Compile Commands & JaCoCo Coverage
-        run: ./gradlew generateGoldLeafNativeCompileCommands :folia-api:jacocoTestReport :folia-server:jacocoTestReport --stacktrace
+        run: ./gradlew generateGoldLeafNativeCompileCommands :folia-api:jacocoTestReport :folia-server:jacocoTestReport :storage-daemon:jacocoTestReport --stacktrace
 
       - name: Changed-Line Coverage Gate (min 80%)
         if: github.event_name == 'pull_request' && needs.pr-intake.outputs.heavy_bypassed != 'true'

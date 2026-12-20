@@ -43,6 +43,7 @@ public final class StorageDaemonLock implements AutoCloseable {
      *
      * @throws IllegalStateException if another writer already holds the lock ({@code S-004})
      */
+    @SuppressWarnings("java:S2095") // channel ownership transfers to returned StorageDaemonLock#close()
     public static StorageDaemonLock acquire(final Path storageRoot) throws IOException {
         Objects.requireNonNull(storageRoot, "storageRoot");
         Files.createDirectories(storageRoot);
@@ -69,13 +70,22 @@ public final class StorageDaemonLock implements AutoCloseable {
                 );
             }
             return new StorageDaemonLock(lockPath, channel, acquired);
-        } catch (final IOException | RuntimeException ex) {
+        } catch (final Throwable ex) {
             try {
                 channel.close();
             } catch (final IOException suppressed) {
                 ex.addSuppressed(suppressed);
             }
-            throw ex;
+            if (ex instanceof IOException ioEx) {
+                throw ioEx;
+            }
+            if (ex instanceof RuntimeException rtEx) {
+                throw rtEx;
+            }
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            throw new IllegalStateException("Lock acquisition failed", ex);
         }
     }
 

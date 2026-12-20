@@ -65,6 +65,7 @@ public final class StorageBootstrapRegistrar {
         }
         LazyEntityHydrationSpi.register(new LazyEntityHydrationSpi() {
             @Override
+            @SuppressWarnings("java:S2583") // defensive null check on GoldLeafConfig.get() during early boot/tests
             public boolean shouldDeferHydration(final net.minecraft.server.level.ServerLevel world, final int chunkX, final int chunkZ) {
                 final GoldLeafConfig cfg = GoldLeafConfig.get();
                 return LazyEntityHydrationPolicy.shouldDeferHydration(world, chunkX, chunkZ, cfg != null ? cfg.storage : null);

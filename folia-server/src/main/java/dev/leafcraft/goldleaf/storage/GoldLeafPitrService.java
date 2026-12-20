@@ -159,6 +159,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
      * {@code storageDaemonOwnsArchive} is {@code true} alongside local standalone writing
      * ({@code PITR-05}, {@code S-004}).
      */
+    @SuppressWarnings("java:S2095") // opened LcpArchiveEngine ownership transfers to this.engine (closed on shutdown)
     public synchronized void configure(
         final @Nullable GoldLeafConfig config,
         final Path baseDir,
@@ -186,19 +187,39 @@ public final class GoldLeafPitrService implements AutoCloseable {
         final Path resolvedRoot = baseDir.resolve(snapCfg.archiveDir).normalize();
         final PitrConfig pitrConfig = toPitrConfig(snapCfg);
         final LcpArchiveEngine opened = LcpArchiveEngine.openWritable(resolvedRoot, pitrConfig);
-        final List<Long> existingIds = opened.listEpochIds();
+        try {
+            final List<Long> existingIds = opened.listEpochIds();
 
-        this.archiveRoot = resolvedRoot;
-        this.activeConfig = snapCfg;
-        this.engine = opened;
-        this.latestCommittedEpochId = existingIds.isEmpty() ? 0L : existingIds.get(existingIds.size() - 1);
-        synchronized (this.engineLock) {
-            refreshCachedArchiveStatsLocked(opened, resolvedRoot);
+            this.archiveRoot = resolvedRoot;
+            this.activeConfig = snapCfg;
+            this.engine = opened;
+            this.latestCommittedEpochId = existingIds.isEmpty() ? 0L : existingIds.get(existingIds.size() - 1);
+            synchronized (this.engineLock) {
+                refreshCachedArchiveStatsLocked(opened, resolvedRoot);
+            }
+            this.activeMode = "standalone";
+            this.active = true;
+            loadUndoEpochs(resolvedRoot);
+            io.papermc.paper.spi.PaperHistorySpi.refreshActiveFlags();
+        } catch (final Throwable ex) {
+            this.engine = null;
+            this.active = false;
+            try {
+                opened.close();
+            } catch (final IOException suppressed) {
+                ex.addSuppressed(suppressed);
+            }
+            if (ex instanceof IOException ioEx) {
+                throw ioEx;
+            }
+            if (ex instanceof RuntimeException rtEx) {
+                throw rtEx;
+            }
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            throw new IllegalStateException("GoldLeaf PITR startup failed", ex);
         }
-        this.activeMode = "standalone";
-        this.active = true;
-        loadUndoEpochs(resolvedRoot);
-        io.papermc.paper.spi.PaperHistorySpi.refreshActiveFlags();
 
         final ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
             final Thread t = new Thread(r, "GoldLeaf-PitrWorker");

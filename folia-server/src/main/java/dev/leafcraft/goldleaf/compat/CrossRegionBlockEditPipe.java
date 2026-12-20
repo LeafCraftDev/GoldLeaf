@@ -130,7 +130,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
         if (fallbackBiome == null) {
             return null;
         }
-        synchronized (slot) {
+        synchronized (slot.lock) {
             deferred = slot.deferredChunk;
             if (deferred == null) {
                 deferred = new CrossRegionDeferredLevelChunk(level, new ChunkPos(chunkX, chunkZ), fallbackBiome, this);
@@ -157,6 +157,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
     }
 
     @Override
+    @SuppressWarnings("java:S2583") // RegionizedServer.getInstance() is @NullMarked but null outside server runtime
     public void onChunkBlockChangedOffRegion(
         final Object serverLevelObj,
         final int x,
@@ -186,7 +187,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
         // idle deferred-chunk handles so zero references linger across world teardown (S-002).
         this.slots.entrySet().removeIf(entry -> {
             final ChunkPipeSlot slot = entry.getValue();
-            synchronized (slot) {
+            synchronized (slot.lock) {
                 if (slot.activeBatch == null && slot.drainingBatch == null && !slot.drainScheduled) {
                     slot.deferredChunk = null;
                     this.pendingSlotsCount.decrementAndGet();
@@ -227,13 +228,15 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
 
         final BlockState previous;
         boolean shouldSchedule = false;
-        synchronized (slot) {
+        synchronized (slot.lock) {
             final BlockState pendingPrev = slot.readPendingLocked(sectionIdx, pos12);
             if (pendingPrev != null) {
                 previous = pendingPrev;
             } else {
                 final BlockState resident = readResidentBlockState(level, cx, cz, chunkKey, sectionIdx, x, y, z);
-                previous = resident != null ? resident : Blocks.AIR.defaultBlockState();
+                @SuppressWarnings("java:S2583") // defensive fallback if unloaded/corrupt section yields null
+                final BlockState resolvedPrev = resident != null ? resident : Blocks.AIR.defaultBlockState();
+                previous = resolvedPrev;
             }
             if (previous == state) {
                 if (slot.activeBatch == null && slot.drainingBatch == null && !slot.drainScheduled && slot.deferredChunk == null) {
@@ -331,7 +334,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
         if (ColdLcaDirectBlockEditExecutor.resolveProvider(level) != null
             && !ColdLcaDirectBlockEditExecutor.hasLiveChunkHolder(level, cx, cz)) {
             final ChunkBatch batch;
-            synchronized (slot) {
+            synchronized (slot.lock) {
                 batch = slot.activeBatch;
                 if (batch == null || batch.totalWrites() <= 0) {
                     if (slot.drainingBatch == null) {
@@ -351,7 +354,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
                         && res.outcome() == ColdLcaDirectBlockEditExecutor.Outcome.APPLIED) {
                         this.totalDrainedBatches.incrementAndGet();
                         final boolean hasMore;
-                        synchronized (slot) {
+                        synchronized (slot.lock) {
                             slot.drainingBatch = null;
                             if (slot.activeBatch == null) {
                                 slot.drainScheduled = false;
@@ -373,10 +376,10 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
                             level.getWorld().getName(), cx, cz, err
                         );
                     }
-                    // DSN-2: atomically merge drainingBatch back under synchronized (slot) before
+                    // DSN-2: atomically merge drainingBatch back under synchronized (slot.lock) before
                     // clearing drainingBatch so RYOW readPendingLocked never observes a gap and
                     // newer writes in activeBatch always win.
-                    synchronized (slot) {
+                    synchronized (slot.lock) {
                         if (slot.activeBatch == null) {
                             slot.activeBatch = batch;
                         } else {
@@ -425,6 +428,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
         }
     }
 
+    @SuppressWarnings("java:S2583") // RegionizedServer.getInstance() is @NullMarked but null outside server runtime
     private void queueOwningRegionDrain(
         final ServerLevel level,
         final int cx,
@@ -461,7 +465,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
         boolean reschedule = false;
         for (int round = 0; round < 8; round++) {
             final ChunkBatch batch;
-            synchronized (slot) {
+            synchronized (slot.lock) {
                 batch = slot.activeBatch;
                 slot.activeBatch = null;
                 slot.drainingBatch = batch;
@@ -479,7 +483,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
                 );
             }
 
-            synchronized (slot) {
+            synchronized (slot.lock) {
                 slot.drainingBatch = null;
                 if (slot.activeBatch == null) {
                     slot.drainScheduled = false;
@@ -498,7 +502,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
     }
 
     private void abortDrainOnError(final WorldChunkKey key, final ChunkPipeSlot slot) {
-        synchronized (slot) {
+        synchronized (slot.lock) {
             slot.drainingBatch = null;
             if (slot.activeBatch != null) {
                 // Keep pending work visible only if another caller enqueues; drop broken schedule flag
@@ -557,6 +561,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
     }
 
     static final class ChunkPipeSlot {
+        final Object lock = new Object();
         @Nullable ChunkBatch activeBatch;
         volatile @Nullable ChunkBatch drainingBatch;
         boolean drainScheduled;
@@ -571,7 +576,7 @@ public final class CrossRegionBlockEditPipe implements PaperCompatLocalitySpi.Cr
         }
 
         @Nullable BlockState readPending(final int sectionIdx, final int pos12) {
-            synchronized (this) {
+            synchronized (this.lock) {
                 return this.readPendingLocked(sectionIdx, pos12);
             }
         }

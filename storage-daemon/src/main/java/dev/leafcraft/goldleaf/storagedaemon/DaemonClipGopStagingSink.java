@@ -72,6 +72,42 @@ public final class DaemonClipGopStagingSink implements AutoCloseable {
         public byte[] gopPayload() {
             return Arrays.copyOf(this.gopPayload, this.gopPayload.length);
         }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof StagedGopFragment other)) {
+                return false;
+            }
+            return this.gopIndex == other.gopIndex
+                && this.leaseEpoch == other.leaseEpoch
+                && this.startTick == other.startTick
+                && this.endTick == other.endTick
+                && this.clipId.equals(other.clipId)
+                && this.originNodeId.equals(other.originNodeId)
+                && Arrays.equals(this.gopPayload, other.gopPayload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(
+                this.clipId, this.gopIndex, this.originNodeId, this.leaseEpoch, this.startTick, this.endTick
+            );
+            return 31 * result + Arrays.hashCode(this.gopPayload);
+        }
+
+        @Override
+        public String toString() {
+            return "StagedGopFragment[clipId=" + this.clipId
+                + ", gopIndex=" + this.gopIndex
+                + ", originNodeId=" + this.originNodeId
+                + ", leaseEpoch=" + this.leaseEpoch
+                + ", startTick=" + this.startTick
+                + ", endTick=" + this.endTick
+                + ", gopPayload=" + Arrays.toString(this.gopPayload) + "]";
+        }
     }
 
     private record RegionKey(String worldId, int rx, int rz) {

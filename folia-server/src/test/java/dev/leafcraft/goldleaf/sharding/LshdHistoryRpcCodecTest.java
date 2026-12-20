@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.sharding;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -200,5 +201,49 @@ public class LshdHistoryRpcCodecTest {
         );
         assertEquals(ccResp, LshdHistoryRpcCodec.decodeConflictCheckResponse(LshdHistoryRpcCodec.encodeConflictCheckResponse(ccResp)));
         assertTrue(ccResp.isCoverageComplete());
+    }
+
+    @Test
+    void rpcRecordsCompareArrayContentsInEqualsHashCodeAndToString() {
+        final UUID id = UUID.fromString("00000000-0000-0000-0000-000000000099");
+        final byte[] p1 = new byte[] {4, 5, 6};
+        final byte[] p2 = new byte[] {4, 5, 6};
+        final byte[] p3 = new byte[] {4, 5, 7};
+
+        final var fragA = new LshdHistoryRpcCodec.RpcFragment((byte) 1, 1, 2, id, "a", "b", 1L, 2L, 0, 1, 0, 9, p1);
+        final var fragB = new LshdHistoryRpcCodec.RpcFragment((byte) 1, 1, 2, id, "a", "b", 1L, 2L, 0, 1, 0, 9, p2);
+        final var fragC = new LshdHistoryRpcCodec.RpcFragment((byte) 1, 1, 2, id, "a", "b", 1L, 2L, 0, 1, 0, 9, p3);
+        assertEquals(fragA, fragB);
+        assertEquals(fragA.hashCode(), fragB.hashCode());
+        assertNotEquals(fragA, fragC);
+        assertTrue(fragA.toString().contains("[4, 5, 6]"));
+
+        final var rpcA = new LshdHistoryRpcCodec.ReassembledRpc((byte) 1, 2, id, "a", "b", 1L, 2L, 0, p1);
+        final var rpcB = new LshdHistoryRpcCodec.ReassembledRpc((byte) 1, 2, id, "a", "b", 1L, 2L, 0, p2);
+        final var rpcC = new LshdHistoryRpcCodec.ReassembledRpc((byte) 1, 2, id, "a", "b", 1L, 2L, 0, p3);
+        assertEquals(rpcA, rpcB);
+        assertEquals(rpcA.hashCode(), rpcB.hashCode());
+        assertNotEquals(rpcA, rpcC);
+        assertTrue(rpcA.toString().contains("[4, 5, 6]"));
+
+        final var pdA = new LshdHistoryRpcCodec.PlayerDataSyncRequest(id, id, id, "Admin", 1, id, 2, 3L, p1);
+        final var pdB = new LshdHistoryRpcCodec.PlayerDataSyncRequest(id, id, id, "Admin", 1, id, 2, 3L, p2);
+        final var pdC = new LshdHistoryRpcCodec.PlayerDataSyncRequest(id, id, id, "Admin", 1, id, 2, 3L, p3);
+        assertEquals(pdA, pdB);
+        assertEquals(pdA.hashCode(), pdB.hashCode());
+        assertNotEquals(pdA, pdC);
+        assertTrue(pdA.toString().contains("[4, 5, 6]"));
+
+        final var nbtA = new io.papermc.paper.spi.PaperChunkDataReadSpi.ChunkNbtData(
+            "world", 1, 2, io.papermc.paper.spi.PaperChunkDataReadSpi.ReadSource.HOT_MEMORY, p1
+        );
+        final var nbtB = new io.papermc.paper.spi.PaperChunkDataReadSpi.ChunkNbtData(
+            "world", 1, 2, io.papermc.paper.spi.PaperChunkDataReadSpi.ReadSource.HOT_MEMORY, p2
+        );
+        assertEquals(nbtA, nbtB);
+        assertEquals(nbtA.hashCode(), nbtB.hashCode());
+        assertTrue(nbtA.toString().contains("[4, 5, 6]"));
+
+        ShardPlacementPolicy.clearThreadLocalDigest();
     }
 }

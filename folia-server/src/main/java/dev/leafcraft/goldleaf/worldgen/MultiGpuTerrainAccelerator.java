@@ -97,6 +97,7 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
         this.sharedSpilloverThreadCount = sharedSpilloverExecutor != null ? Math.max(0, sharedSpilloverThreadCount) : 0;
     }
 
+    @SuppressWarnings("java:S2095") // sharedSpillover ownership transfers to MultiGpuTerrainAccelerator#close()
     public static MultiGpuTerrainAccelerator createForAllDevices(final Path cacheDir) {
         Objects.requireNonNull(cacheDir, "cacheDir");
         final int deviceCount = GoldLeafOpenClBridge.deviceCount();
@@ -105,9 +106,11 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
         }
         final NativeCpuTerrainAccelerator sharedCpu =
             IrOpenClTerrainAccelerator.createSharedNativeCpuDelegate(cacheDir);
+        @SuppressWarnings("java:S2583") // createSharedNativeCpuDelegate may return null when native CPU delegate is disabled
         final int spilloverThreads = sharedCpu != null
             ? IrOpenClTerrainAccelerator.resolveTier1SpilloverThreadCount(GoldLeafConfig.get())
             : 0;
+        @SuppressWarnings("java:S2583") // createSharedNativeCpuDelegate may return null when native CPU delegate is disabled
         final ExecutorService sharedSpillover = sharedCpu != null
             ? IrOpenClTerrainAccelerator.createSharedTier1SpilloverExecutor("goldleaf-tier1-spillover", spilloverThreads)
             : null;
@@ -136,7 +139,7 @@ public final class MultiGpuTerrainAccelerator implements TerrainGenerationAccele
                 sharedSpillover != null,
                 spilloverThreads
             );
-        } catch (final RuntimeException ex) {
+        } catch (final Throwable ex) {
             for (final TerrainGenerationAccelerator accel : accelerators) {
                 if (accel instanceof AutoCloseable closeable) {
                     try {
