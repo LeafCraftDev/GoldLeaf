@@ -614,7 +614,9 @@ public final class PlayerCrowdVisibilitySelector {
         final boolean bitsetOnly
     ) {
         if (bitsetOnly) {
-            return chunkMap.goldleaf$tryIsChunkTrackedBitsetOnly(viewer, entityChunkX, entityChunkZ);
+            // Fail closed on parallel workers when ChunkMap lacks a lock-free bitset probe,
+            // triggering serial fallback where isChunkTracked runs on the owning region thread.
+            return -1;
         }
         return chunkMap.isChunkTracked(viewer, entityChunkX, entityChunkZ) ? 1 : 0;
     }

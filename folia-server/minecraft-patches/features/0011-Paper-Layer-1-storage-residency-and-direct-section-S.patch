@@ -313,7 +313,7 @@ index b5508c0488ba395ad9eb03baeee01922e2ec3364..b99b788555c35b2fef145c5995090405
      boolean loadedTicketLevel;
      // Paper end
 +    // GoldLeaf start - chunk telemetry & execution mask SPI (ADR-006)
-+    private int paper$executionMask = io.papermc.paper.spi.PaperTelemetrySpi.MASK_NONE;
++    private int paper$executionMask = 0;
 +    private long paper$maskEpoch = 0L;
 +    private byte paper$exemptionFlags = 0;
 +    private io.papermc.paper.spi.@Nullable ChunkActivityCounters paper$activityCounters;
@@ -425,7 +425,7 @@ index b5508c0488ba395ad9eb03baeee01922e2ec3364..b99b788555c35b2fef145c5995090405
          this.loadedTicketLevel = false;
          // Paper end
 +        // GoldLeaf start - reset execution mask & release lazy telemetry sidecar on unload (ADR-006, S-002)
-+        this.paper$executionMask = io.papermc.paper.spi.PaperTelemetrySpi.MASK_NONE;
++        this.paper$executionMask = 0;
 +        this.paper$exemptionFlags = 0;
 +        this.paper$activityCounters = null;
 +        final ca.spottedleaf.moonrise.spi.ChunkResidencySpi residencySpi = ca.spottedleaf.moonrise.spi.ChunkResidencySpi.get();

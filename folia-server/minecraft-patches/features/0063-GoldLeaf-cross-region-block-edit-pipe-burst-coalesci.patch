@@ -841,7 +841,7 @@ index 7e9e5656fc06c5c089d396436d59b7790e9c24b1..2cd970a6a178fb94cff1a477369f6aa4
              if (tag != null) {
                  BlockEntity promoted = this.promotePendingBlockEntity(pos, tag);
 @@ -978,6 +1151,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
-         this.paper$executionMask = io.papermc.paper.spi.PaperTelemetrySpi.MASK_NONE;
+         this.paper$executionMask = 0;
          this.paper$exemptionFlags = 0;
          this.paper$activityCounters = null;
 +        this.goldleaf$cachedResidencySpi = null;

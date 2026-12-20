@@ -101,7 +101,7 @@
 +    implementation("io.github.leafcraftdev:bytecode-api:1.0.5")
 +
 +    // GoldLeaf - mechanics-neutral AIMD pacing & per-region telemetry (ADR-001 Stage 5)
-+    implementation("io.github.leafcraftdev:predict-api:1.0.0")
++    implementation("io.github.leafcraftdev:predict-api:1.0.1")
 +    implementation("io.github.leafcraftdev:metrics-api:1.0.0")
  }
  

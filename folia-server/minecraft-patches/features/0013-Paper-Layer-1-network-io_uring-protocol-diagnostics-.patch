@@ -654,21 +654,18 @@ index 92a174eb11521a68a1d2d65f6786ea4eea7438e5..1bc75d582ff5367445511e9275a79221
      }
      // Folia end - region threading
  
-@@ -278,6 +278,17 @@ public class RedstoneWireBlock extends Block {
+@@ -278,6 +278,14 @@ public class RedstoneWireBlock extends Block {
       * Note: Added 'source' argument so as to help determine direction of information flow
       */
      private void updateSurroundingRedstone(Level worldIn, BlockPos pos, BlockState state, @Nullable Orientation orientation, boolean blockAdded) {
-+        // GoldLeaf start - ChunkExecutionMask & ChunkActivityCounters hook (ADR-006)
-+        final net.minecraft.world.level.chunk.LevelChunk paperChunk = worldIn.getChunkIfLoaded(pos);
-+        if (paperChunk != null) {
-+            if (io.papermc.paper.spi.PaperTelemetrySpi.isExecutionSuppressed(paperChunk, io.papermc.paper.spi.PaperTelemetrySpi.SUPPRESS_REDSTONE)) {
-+                return;
-+            }
-+            if (io.papermc.paper.spi.PaperTelemetrySpi.isTelemetryActive()) {
++        // GoldLeaf start - ChunkActivityCounters hook (ADR-006)
++        if (io.papermc.paper.spi.PaperTelemetrySpi.isTelemetryActive()) {
++            final net.minecraft.world.level.chunk.LevelChunk paperChunk = worldIn.getChunkIfLoaded(pos);
++            if (paperChunk != null) {
 +                paperChunk.paper$getOrCreateActivityCounters().recordRedstoneUpdate();
 +            }
 +        }
-+        // GoldLeaf end - ChunkExecutionMask & ChunkActivityCounters hook (ADR-006)
++        // GoldLeaf end - ChunkActivityCounters hook (ADR-006)
          if (worldIn.paperConfig().misc.redstoneImplementation == io.papermc.paper.configuration.WorldConfiguration.Misc.RedstoneImplementation.EIGENCRAFT) {
              // since 24w33a the source pos is no longer given, but instead an Orientation parameter
              // when this is not null, it can be used to find the source pos, which the turbo uses
@@ -726,21 +723,18 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..35b0f92cf6c91bdf4ecb2dda052ccec3
      }
  
      @Override
-@@ -139,6 +155,17 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -139,6 +155,14 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
      }
  
      public static void pushItemsTick(final Level level, final BlockPos pos, final BlockState state, final HopperBlockEntity entity) {
-+        // GoldLeaf start - ChunkExecutionMask & ChunkActivityCounters hook (ADR-006)
-+        final net.minecraft.world.level.chunk.LevelChunk paperChunk = level.getChunkIfLoaded(pos);
-+        if (paperChunk != null) {
-+            if (io.papermc.paper.spi.PaperTelemetrySpi.isExecutionSuppressed(paperChunk, io.papermc.paper.spi.PaperTelemetrySpi.SUPPRESS_HOPPERS)) {
-+                return;
-+            }
-+            if (io.papermc.paper.spi.PaperTelemetrySpi.isTelemetryActive()) {
++        // GoldLeaf start - ChunkActivityCounters hook (ADR-006)
++        if (io.papermc.paper.spi.PaperTelemetrySpi.isTelemetryActive()) {
++            final net.minecraft.world.level.chunk.LevelChunk paperChunk = level.getChunkIfLoaded(pos);
++            if (paperChunk != null) {
 +                paperChunk.paper$getOrCreateActivityCounters().recordHopperTransfer();
 +            }
 +        }
-+        // GoldLeaf end - ChunkExecutionMask & ChunkActivityCounters hook (ADR-006)
++        // GoldLeaf end - ChunkActivityCounters hook (ADR-006)
          entity.cooldownTime--;
          entity.tickedGameTime = level.getRedstoneGameTime(); // Folia - region threading
          if (!entity.isOnCooldown()) {
@@ -840,21 +834,18 @@ diff --git a/net/minecraft/world/level/block/piston/PistonBaseBlock.java b/net/m
 index a71916d41a6e02106fd73725dfb180170bed00d6..c5139f5dd5517fbee26c0f2ba65814b478352ad6 100644
 --- a/net/minecraft/world/level/block/piston/PistonBaseBlock.java
 +++ b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
-@@ -92,6 +92,17 @@ public class PistonBaseBlock extends DirectionalBlock {
+@@ -92,6 +92,14 @@ public class PistonBaseBlock extends DirectionalBlock {
      }
  
      private void checkIfExtend(final Level level, final BlockPos pos, final BlockState state) {
-+        // GoldLeaf start - ChunkExecutionMask & ChunkActivityCounters hook (ADR-006)
-+        final net.minecraft.world.level.chunk.LevelChunk paperChunk = level.getChunkIfLoaded(pos);
-+        if (paperChunk != null) {
-+            if (io.papermc.paper.spi.PaperTelemetrySpi.isExecutionSuppressed(paperChunk, io.papermc.paper.spi.PaperTelemetrySpi.SUPPRESS_PISTONS)) {
-+                return;
-+            }
-+            if (io.papermc.paper.spi.PaperTelemetrySpi.isTelemetryActive()) {
++        // GoldLeaf start - ChunkActivityCounters hook (ADR-006)
++        if (io.papermc.paper.spi.PaperTelemetrySpi.isTelemetryActive()) {
++            final net.minecraft.world.level.chunk.LevelChunk paperChunk = level.getChunkIfLoaded(pos);
++            if (paperChunk != null) {
 +                paperChunk.paper$getOrCreateActivityCounters().recordPistonMove();
 +            }
 +        }
-+        // GoldLeaf end - ChunkExecutionMask & ChunkActivityCounters hook (ADR-006)
++        // GoldLeaf end - ChunkActivityCounters hook (ADR-006)
          Direction direction = state.getValue(FACING);
          boolean extend = this.getNeighborSignal(level, pos, direction);
          if (extend && !state.getValue(EXTENDED)) {
