@@ -334,10 +334,11 @@ diff --git a/net/minecraft/world/level/block/FireBlock.java b/net/minecraft/worl
 index c8b1e2bc7a83ea95635cf9bdcf7e189144e5b45d..d1006c6a9f779bf03fbf7cee05856834cdb67e38 100644
 --- a/net/minecraft/world/level/block/FireBlock.java
 +++ b/net/minecraft/world/level/block/FireBlock.java
-@@ -219,7 +219,13 @@ public class FireBlock extends BaseFireBlock {
+@@ -220,8 +220,14 @@ public class FireBlock extends BaseFireBlock {
                                              if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockIgniteEvent(level, testPos, pos).isCancelled()) {
                                                  continue;
                                              }
+ 
 -                                            org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockSpreadEvent(level, pos, testPos, this.getStateWithAge(level, testPos, spreadAge), UPDATE_ALL); // CraftBukkit
 +                                            final BlockState prevFireSpreadState = level.getBlockState(testPos);
 +                                            if (org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockSpreadEvent(level, pos, testPos, this.getStateWithAge(level, testPos, spreadAge), UPDATE_ALL)
