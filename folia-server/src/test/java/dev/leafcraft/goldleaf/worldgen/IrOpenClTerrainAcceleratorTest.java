@@ -1201,6 +1201,7 @@ class IrOpenClTerrainAcceleratorTest {
                              final java.util.concurrent.CompletableFuture<Boolean> fut = new java.util.concurrent.CompletableFuture<>();
                              outs.add(fut);
                              applyExec.execute(() -> {
+                                 boolean ok = false;
                                  try {
                                      applyThreadNames.add(Thread.currentThread().getName());
                                      applyConcurrencyLatch.countDown();
@@ -1208,11 +1209,12 @@ class IrOpenClTerrainAcceleratorTest {
                                      if (id == 7) {
                                          throw new RuntimeException("injected chunk apply fault");
                                      }
-                                     fut.complete(Boolean.TRUE);
+                                     ok = true;
                                  } catch (final Throwable t) {
-                                     fut.complete(Boolean.FALSE);
+                                     ok = false;
                                  } finally {
                                      lease.releaseChunk();
+                                     fut.complete(ok);
                                  }
                              });
                          }

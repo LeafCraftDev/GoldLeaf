@@ -31,7 +31,7 @@ dependencies {
     // Optional: standalone MIT-licensed region-file & history archive library (Java 17, zero Bukkit/NMS imports;
     // Java package namespace `io.github.dailystruggle.anvil.*` preserved for binary compatibility across releases).
     // Bundled on GoldLeaf's server classpath; add as a dependency for standalone or cross-server tools.
-    compileOnly("io.github.leafcraftdev:anvil-api:1.0.8")
+    compileOnly("io.github.leafcraftdev:anvil-api:1.0.9")
 }
 ```
 

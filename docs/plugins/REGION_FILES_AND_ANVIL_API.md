@@ -2,7 +2,7 @@
 
 Back to router: **[`README.md`](./README.md)**.
 
-`api/anvil-api` (`io.github.leafcraftdev:anvil-api:1.0.8`, MIT license, pure Java 17) is a standalone, platform-neutral region-file and archive library with zero Bukkit, Paper, Folia, or NMS imports. GoldLeaf bundles it on the server classpath for native `.lca` storage, and plugins or offline tools can use it directly for arbitrary region-file reading, writing, in-place block patching, off-tick probing, transcoding, and custom region format extensions.
+`api/anvil-api` (`io.github.leafcraftdev:anvil-api:1.0.9`, MIT license, pure Java 17) is a standalone, platform-neutral region-file and archive library with zero Bukkit, Paper, Folia, or NMS imports. GoldLeaf bundles it on the server classpath for native `.lca` storage, and plugins or offline tools can use it directly for arbitrary region-file reading, writing, in-place block patching, off-tick probing, transcoding, and custom region format extensions.
 
 ---
 

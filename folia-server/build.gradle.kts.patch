@@ -95,7 +95,7 @@
      implementation("me.lucko:spark-paper:1.10.191")
 +
 +    // GoldLeaf - native .lca LCA-ICD-3.0 region storage codec (ADR-005)
-+    implementation("io.github.leafcraftdev:anvil-api:1.0.8")
++    implementation("io.github.leafcraftdev:anvil-api:1.0.9")
 +
 +    // GoldLeaf - Tier-1 JVM bytecode-to-IR lifter and OpenCL/Vulkan emitter (ADR-004, ADR-029)
 +    implementation("io.github.leafcraftdev:bytecode-api:1.0.6")

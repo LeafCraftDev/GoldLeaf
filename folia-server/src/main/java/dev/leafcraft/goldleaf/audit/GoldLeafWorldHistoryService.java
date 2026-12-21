@@ -1063,11 +1063,15 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             || Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get())) {
             return;
         }
-        // Exclude repeating plain-item transfers in hopper clocks / looped hopper minecart farms
-        // (custom-component items and player clicks are never suppressed).
+        // Conditional in-memory condensation in GoldLeafAuditService (LcauHopperCondenser)
+        // preserves static filters, periodic hopper clocks, and monotonic farm accumulation minus
+        // removals before disk flush; only engage the tick-thread emergency circuit breaker when
+        // a pathological lag machine pushes the region ring past 90% saturation (S-002, S-005).
         if (actorUuid == null
             && "#hopper".equals(actorName)
             && (itemComponentNbt == null || itemComponentNbt.length == 0)
+            && this.auditService.isRegionRingNearSaturation(
+                level.dimension().identifier().toString(), pos.getX(), pos.getZ())
             && shouldSuppressRepeatingPlainHopper(pos.asLong(), itemRegistryId, level.getGameTime())) {
             return;
         }

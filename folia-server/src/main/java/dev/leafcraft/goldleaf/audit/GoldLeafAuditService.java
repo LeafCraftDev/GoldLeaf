@@ -12,6 +12,7 @@ import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.CaptureMode;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ConflictPolicy;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.LodConfig;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.SidecarMode;
+import io.github.dailystruggle.anvil.audit.LcauHopperCondenser;
 import io.github.dailystruggle.anvil.audit.LcauLodCompactor;
 import io.github.dailystruggle.anvil.pitr.LcaPitrCli;
 import io.github.dailystruggle.anvil.pitr.LcpArchiveEngine;
@@ -183,6 +184,7 @@ public final class GoldLeafAuditService implements AutoCloseable {
     private static final int CHUNK_SAVE_WAVE_CHUNK_THRESHOLD = 32;
     private static final int MIN_COALESCED_EVENTS = 256;
     private static final int GLOBAL_MAX_STAGED_EVENTS = 65_536;
+    private static final int HOPPER_RAM_CONDENSE_THRESHOLD = 2_048;
     private static final int MAX_IDLE_STAGED_REGION_ENTRIES = 64;
     private static final long RETENTION_CHECK_INTERVAL_NANOS = 60_000_000_000L;
     private static final long TICKS_PER_DAY = 86_400L * 20L;
@@ -210,6 +212,10 @@ public final class GoldLeafAuditService implements AutoCloseable {
     private final AtomicLong secDedRepairsTotal = new AtomicLong(0L);
     private final AtomicLong lodCompactedSegmentsTotal = new AtomicLong(0L);
     private final AtomicLong burstFoldedEventsTotal = new AtomicLong(0L);
+    private final AtomicLong hopperStaticDroppedTotal = new AtomicLong(0L);
+    private final AtomicLong hopperMonotonicCondensedTotal = new AtomicLong(0L);
+    private final AtomicLong hopperClockCondensedTotal = new AtomicLong(0L);
+    private final AtomicLong hopperRngDroppedTotal = new AtomicLong(0L);
     private final AtomicBoolean urgentDrainScheduled = new AtomicBoolean(false);
     private final Runnable urgentDrainTask = this::urgentDrainRingsSafe;
     private volatile long lastBurstWarnNanos = 0L;
@@ -1343,6 +1349,34 @@ public final class GoldLeafAuditService implements AutoCloseable {
     }
 
     /**
+     * Lock-free region-ring saturation check ({@code >= 90%} full) used as an emergency circuit
+     * breaker for pathological lag-machine plain-{@code #hopper} floods ({@code S-002}, {@code S-005}).
+     */
+    public boolean isRegionRingNearSaturation(final String worldId, final int blockX, final int blockZ) {
+        if (!this.active || worldId == null) {
+            return false;
+        }
+        final RegionAuditRing ring = this.rings.get(new RegionKey(worldId, blockX >> 9, blockZ >> 9));
+        return ring != null && (long) ring.pendingCount() * 10L >= (long) ring.capacity() * 9L;
+    }
+
+    public long hopperStaticDroppedTotal() {
+        return this.hopperStaticDroppedTotal.get();
+    }
+
+    public long hopperMonotonicCondensedTotal() {
+        return this.hopperMonotonicCondensedTotal.get();
+    }
+
+    public long hopperClockCondensedTotal() {
+        return this.hopperClockCondensedTotal.get();
+    }
+
+    public long hopperRngDroppedTotal() {
+        return this.hopperRngDroppedTotal.get();
+    }
+
+    /**
      * Returns current operational status for {@code /goldleaf history status} in {@code O(1)}
      * without acquiring {@code engineLock} or scanning disk ({@code S-005}).
      */
@@ -1553,6 +1587,48 @@ public final class GoldLeafAuditService implements AutoCloseable {
                 }
             }
             staged.size = dst + drained;
+            if (staged.size >= HOPPER_RAM_CONDENSE_THRESHOLD) {
+                condenseStagedHoppersLocked(staged);
+            }
+        }
+    }
+
+    private void condenseStagedHoppersLocked(final StagedRegionSoa staged) {
+        if (staged.size <= 0) {
+            return;
+        }
+        final Integer hopperActorId = this.actorNameToId.get("#hopper");
+        if (hopperActorId == null || hopperActorId <= 0) {
+            return;
+        }
+        final LcauHopperCondenser.SoaCondenseResult res = LcauHopperCondenser.condenseSoa(
+            staged.size,
+            staged.ticks,
+            staged.xs,
+            staged.ys,
+            staged.zs,
+            staged.actors,
+            staged.actions,
+            staged.oldStates,
+            staged.newStates,
+            staged.amounts,
+            staged.metaIds,
+            staged.causeIds,
+            hopperActorId
+        );
+        staged.size = res.newSize();
+        final LcauHopperCondenser.CondenseStats stats = res.stats();
+        if (stats.staticZeroNetDropped() > 0) {
+            this.hopperStaticDroppedTotal.addAndGet(stats.staticZeroNetDropped());
+        }
+        if (stats.monotonicEventsCondensed() > 0) {
+            this.hopperMonotonicCondensedTotal.addAndGet(stats.monotonicEventsCondensed());
+        }
+        if (stats.periodicClockEventsCondensed() > 0) {
+            this.hopperClockCondensedTotal.addAndGet(stats.periodicClockEventsCondensed());
+        }
+        if (stats.rngChatterDropped() > 0) {
+            this.hopperRngDroppedTotal.addAndGet(stats.rngChatterDropped());
         }
     }
 
@@ -1583,8 +1659,13 @@ public final class GoldLeafAuditService implements AutoCloseable {
         final long explicitStartEpoch,
         final long explicitEndEpoch
     ) throws IOException {
+        if (staged.size <= 0) {
+            return 0;
+        }
+        condenseStagedHoppersLocked(staged);
         final int count = staged.size;
         if (count <= 0) {
+            staged.resetAfterFlush();
             return 0;
         }
         final long pitrStart;

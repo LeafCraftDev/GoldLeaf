@@ -22,12 +22,12 @@ tasks.named<io.papermc.paperweight.checkstyle.tasks.MergeCheckstyleConfigs>("mer
 // (zero NMS, zero :folia-server internals, zero PacketEvents; goldleaf-ADR-057 LCTK-07).
 dependencies {
     compileOnly(project(":folia-api"))
-    implementation("io.github.leafcraftdev:anvil-api:1.0.8")
+    implementation("io.github.leafcraftdev:anvil-api:1.0.9")
     compileOnly("org.slf4j:slf4j-api:2.0.17")
     compileOnly("org.jspecify:jspecify:1.0.0")
 
     testImplementation(project(":folia-api"))
-    testImplementation("io.github.leafcraftdev:anvil-api:1.0.8")
+    testImplementation("io.github.leafcraftdev:anvil-api:1.0.9")
     testCompileOnly("org.jspecify:jspecify:1.0.0")
     testImplementation("org.junit.jupiter:junit-jupiter:6.0.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:6.0.3")

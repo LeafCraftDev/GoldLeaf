@@ -1120,4 +1120,94 @@ public class GoldLeafWorldHistoryServiceTest {
         org.junit.jupiter.api.Assertions.assertArrayEquals(synthetic, GoldLeafPitrService.ensureGzipForVanillaDat(synthetic));
         org.junit.jupiter.api.Assertions.assertArrayEquals(synthetic, GoldLeafPitrService.stripGzipIfPresent(synthetic));
     }
+
+    @Test
+    void auditServiceCondensesStaticFiltersClocksAndMonotonicFarmsMinusRemovalsInRam(@TempDir final Path tempDir)
+        throws Exception {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.actions.enabled = true;
+        cfg.history.actions.archiveDir = "condense/actions";
+        cfg.history.actions.captureMode = "strict";
+        cfg.history.actions.sidecarMode = "bloom-4b";
+
+        try (GoldLeafAuditService audit = new GoldLeafAuditService()) {
+            audit.configure(cfg, tempDir, null, false);
+            final int hopperId = audit.resolveOrRegisterActor(null, "#hopper");
+            final int aliceId = audit.resolveOrRegisterActor(UUID.randomUUID(), "Alice");
+
+            // 1) Static sorter filter at (10,64,10): 100 zero-net +1/-1 pass-throughs -> 0 events on disk.
+            for (int i = 0; i < 100; i++) {
+                audit.recordActionOnRegionThread(
+                    "minecraft:overworld", 100L + i * 8L, 10, 64, 10, hopperId,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_ADD, 501, 0, 1, 0L
+                );
+                audit.recordActionOnRegionThread(
+                    "minecraft:overworld", 104L + i * 8L, 10, 64, 10, hopperId,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_REMOVE, 501, 0, 1, 0L
+                );
+            }
+
+            // 2) Farm chest at (20,64,20): +250 iron -> Alice takes -64 -> +150 iron -> 3 events on disk, net +336.
+            for (int i = 0; i < 250; i++) {
+                audit.recordActionOnRegionThread(
+                    "minecraft:overworld", 1000L + i * 8L, 20, 64, 20, hopperId,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_ADD, 801, 0, 1, 0L
+                );
+            }
+            audit.recordActionOnRegionThread(
+                "minecraft:overworld", 4000L, 20, 64, 20, aliceId,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_REMOVE, 801, 0, 64, 0L
+            );
+            for (int i = 0; i < 150; i++) {
+                audit.recordActionOnRegionThread(
+                    "minecraft:overworld", 4100L + i * 8L, 20, 64, 20, hopperId,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_ADD, 801, 0, 1, 0L
+                );
+            }
+
+            // 3) Periodic Etho clock hopper at (30,64,30): +20 then -20 then +12 at 8-tick cadence -> 1 event (+12).
+            long ct = 6000L;
+            for (int i = 0; i < 20; i++) {
+                audit.recordActionOnRegionThread(
+                    "minecraft:overworld", ct, 30, 64, 30, hopperId,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_ADD, 901, 0, 1, 0L
+                );
+                ct += 8L;
+            }
+            for (int i = 0; i < 20; i++) {
+                audit.recordActionOnRegionThread(
+                    "minecraft:overworld", ct, 30, 64, 30, hopperId,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_REMOVE, 901, 0, 1, 0L
+                );
+                ct += 8L;
+            }
+            for (int i = 0; i < 12; i++) {
+                audit.recordActionOnRegionThread(
+                    "minecraft:overworld", ct, 30, 64, 30, hopperId,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_ADD, 901, 0, 1, 0L
+                );
+                ct += 8L;
+            }
+
+            final int persisted = audit.drainAllRingsNow(0L, 0L);
+            assertEquals(4, persisted, "653 raw hopper/player transfers must condense to 4 persisted events");
+            assertEquals(200L, audit.hopperStaticDroppedTotal());
+            assertEquals(398L, audit.hopperMonotonicCondensedTotal());
+            assertEquals(51L, audit.hopperClockCondensedTotal());
+
+            // Global rollback of farm chest restores exact n accumulated items minus Alice's removal (-336).
+            final var farmPlan = audit.planFilteredRollbackOffTick(
+                "minecraft:overworld",
+                java.util.Set.of(),
+                java.util.Set.of(),
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_MASK_CONTAINER,
+                null,
+                19, 63, 19, 21, 65, 21,
+                0L, 10_000L,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ConflictPolicy.OVERWRITE_ALL
+            );
+            assertEquals(1, farmPlan.containerDeltas().size());
+            assertEquals(-336, farmPlan.containerDeltas().get(0).signedDelta());
+        }
+    }
 }

@@ -20,7 +20,7 @@ tasks.named<io.papermc.paperweight.checkstyle.tasks.MergeCheckstyleConfigs>("mer
 
 // Keep :storage-daemon pure-Java with zero Minecraft/NMS dependencies (goldleaf-ADR-043, PITR-05, AUDIT-07).
 dependencies {
-    implementation("io.github.leafcraftdev:anvil-api:1.0.8")
+    implementation("io.github.leafcraftdev:anvil-api:1.0.9")
     implementation("org.slf4j:slf4j-api:2.0.17")
     compileOnly("org.jspecify:jspecify:1.0.0")
 
