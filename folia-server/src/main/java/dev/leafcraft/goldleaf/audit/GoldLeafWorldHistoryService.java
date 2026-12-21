@@ -3615,7 +3615,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
                 ));
             } catch (final IOException | RuntimeException ex) {
                 this.activePlayerDataFences.remove(playerId);
-                LOGGER.warn("[GoldLeaf-PITR S-004] Failed Phase 1 playerdata fence/undo for {}", playerId, ex);
+                LOGGER.warn("[GoldLeaf-PITR S-004] Failed playerdata fence/undo capture for {}", playerId, ex);
                 return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
                     LshdHistoryRpcCodec.STATUS_INTERNAL_ERROR, null, ex.getMessage()
                 ));

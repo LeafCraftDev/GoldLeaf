@@ -86,7 +86,7 @@ public final class OffHeapFeatureWorkingArena {
      *
      * @param worldId    optional dimension identifier for slab attribution
      * @param forceMount when {@code true}, mounts even sparse sections (e.g. dense terrain fill or
-     *                   Phase 2 C11 feature kernels); when {@code false}, sparse writes below
+     *                   native C11 feature kernels); when {@code false}, sparse writes below
      *                   {@link #SPARSE_MOUNT_THRESHOLD} stay overlaid on the `.lca` base
      */
     public Scope beginScope(final @Nullable String worldId, final boolean forceMount) {

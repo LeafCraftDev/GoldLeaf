@@ -654,7 +654,7 @@ public class GoldLeafWorldHistoryServiceTest {
                 final Path liveDatFile = playerDataDir.resolve(playerId + ".dat");
                 Files.write(liveDatFile, newDat);
 
-                // 2. Phase 1 fences the player and captures a real pre-op undo epoch
+                // 2. Fence-and-capture stage fences the player and captures a real pre-op undo epoch
                 final UUID tx1 = UUID.randomUUID();
                 final UUID undoId = UUID.randomUUID();
                 final var phase1 = historySvc.dispatchPlayerDataSync(
@@ -666,10 +666,10 @@ public class GoldLeafWorldHistoryServiceTest {
                 ).join();
                 assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_OK, phase1.statusCode());
                 assertNotNull(phase1.response());
-                assertTrue(phase1.response().undoPlayerDataEpochId() > ep1.epochId(), "Phase 1 must commit pre-op undo epoch");
+                assertTrue(phase1.response().undoPlayerDataEpochId() > ep1.epochId(), "Fence-and-capture stage must commit pre-op undo epoch");
                 assertTrue(historySvc.isPlayerDataFenced(playerId));
 
-                // Concurrent Phase 1 with a different txId must fail closed while fenced
+                // Concurrent fence-and-capture with a different txId must fail closed while fenced
                 final var concurrent = historySvc.dispatchPlayerDataSync(
                     new dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PlayerDataSyncRequest(
                         UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "Admin2",
@@ -679,7 +679,7 @@ public class GoldLeafWorldHistoryServiceTest {
                 ).join();
                 assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_PLAYER_IN_HANDOFF, concurrent.statusCode());
 
-                // 3. Phase 2 restores epoch 1 bytes to playerdata/<uuid>.dat and releases fence
+                // 3. Apply stage restores epoch 1 bytes to playerdata/<uuid>.dat and releases fence
                 final var phase2 = historySvc.dispatchPlayerDataSync(
                     new dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PlayerDataSyncRequest(
                         tx1, undoId, UUID.randomUUID(), "Admin",
@@ -691,7 +691,7 @@ public class GoldLeafWorldHistoryServiceTest {
                 assertFalse(historySvc.isPlayerDataFenced(playerId));
                 org.junit.jupiter.api.Assertions.assertArrayEquals(oldDat, Files.readAllBytes(liveDatFile));
 
-                // Undo epoch captured in Phase 1 holds the pre-op newDat bytes
+                // Undo epoch captured during fence-and-capture holds the pre-op newDat bytes
                 final var undoLayer = pitr.checkoutLayerNbt(
                     io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.LAYER_PLAYERDATA,
                     GoldLeafWorldHistoryService.PLAYERDATA_WORLD_ID,
