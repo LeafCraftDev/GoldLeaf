@@ -200,7 +200,7 @@ class VehicleCollisionAndDormancyTest {
 
     @Test
     void adaptiveChunkGenBackpressureThrottlesFreshGenerationPerRegionWithoutCrossRegionLeakage() {
-        final AdaptiveChunkGenBackpressure bp = new AdaptiveChunkGenBackpressure();
+        final AdaptiveChunkGenBackpressure bp = AdaptiveChunkGenBackpressure.withHeapOccupancySupplier(() -> 0.25D);
         final UUID hotRegionPlayer = UUID.randomUUID();
         final UUID wildernessPlayer = UUID.randomUUID();
         final long t0 = TimeUnit.SECONDS.toNanos(100L);

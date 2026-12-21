@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.compute;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
+import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
 import dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena;
 import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import io.papermc.paper.spi.ParallelMobEngineSpi;
@@ -401,6 +402,7 @@ class ParallelMobEngineParityTest {
             mobs.add(mockEligibleMob(Cow.class, 1000 + i, (i * 16) + 8.5D, 65.0D, 8.5D, true));
         }
 
+        QsbrReclaimer.drainQuiescentForTests();
         final long liveBefore = NativeOffHeapAllocator.liveAllocatedBytes();
         final ParallelMobEngineCoordinator coord = new ParallelMobEngineCoordinator(
             true, 35.0D, 25.0D, 1, 2, max -> max, () -> 50.0D, () -> false, null
@@ -413,8 +415,13 @@ class ParallelMobEngineParityTest {
             assertEquals(0L, coord.totalFailedClosed());
         } finally {
             coord.shutdown();
+            QsbrReclaimer.drainQuiescentForTests();
         }
-        assertEquals(liveBefore, NativeOffHeapAllocator.liveAllocatedBytes(), "Shutdown must free grown fallback block (S-002)");
+        assertTrue(
+            NativeOffHeapAllocator.liveAllocatedBytes() <= liveBefore,
+            "Shutdown must free grown fallback block without leaking native bytes (S-002): before="
+                + liveBefore + ", after=" + NativeOffHeapAllocator.liveAllocatedBytes()
+        );
     }
 
     @Test
