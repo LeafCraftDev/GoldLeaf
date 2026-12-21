@@ -3544,6 +3544,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         });
     }
 
+    @SuppressWarnings("java:S2583") // MinecraftServer.getServer() is @NullMarked but null in unit tests/shutdown
     CompletableFuture<GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome> dispatchPlayerDataSync(
         final LshdHistoryRpcCodec.PlayerDataSyncRequest request
     ) {
@@ -3678,6 +3679,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         ));
     }
 
+    @SuppressWarnings("java:S2583") // MinecraftServer.getServer() is @NullMarked but null in unit tests/shutdown
     private @Nullable Path resolvePlayerDataDirectory() {
         final Path override = this.playerDataDirOverrideForTest;
         if (override != null) {
@@ -3728,6 +3730,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         return null;
     }
 
+    @SuppressWarnings("java:S2583") // resolvePlayerDataDirectory() returns null when MinecraftServer.getServer() is null
     private void collectAuxPlayerFilesIfPresent(final UUID playerId, final Map<String, byte[]> out)
         throws IOException {
         final Path pdDir = resolvePlayerDataDirectory();

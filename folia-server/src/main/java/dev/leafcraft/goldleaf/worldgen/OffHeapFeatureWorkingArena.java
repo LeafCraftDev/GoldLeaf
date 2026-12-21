@@ -231,7 +231,11 @@ public final class OffHeapFeatureWorkingArena {
         if (scope == null) {
             return;
         }
-        this.activeScope.set(scope.prevScope);
+        if (scope.prevScope == null) {
+            this.activeScope.remove();
+        } else {
+            this.activeScope.set(scope.prevScope);
+        }
         final WorkerPool pool = scope.pool;
         final int count = scope.mountedCount;
         try {
@@ -317,6 +321,8 @@ public final class OffHeapFeatureWorkingArena {
      * Deterministically frees all pooled off-heap working slots on server shutdown ({@code S-002}).
      */
     public void drainForShutdown() {
+        this.activeScope.remove();
+        this.workerPool.remove();
         for (final WorkerPool pool : this.allPools) {
             pool.freeAll();
         }
@@ -431,7 +437,7 @@ public final class OffHeapFeatureWorkingArena {
 
         WorkingSectionBacking(
             final MemorySegment voxelsSeg,
-            final BlockState fallbackUniform,
+            final @Nullable BlockState fallbackUniform,
             final boolean initialNoAir
         ) {
             this.voxelsSeg = voxelsSeg;
@@ -475,6 +481,7 @@ public final class OffHeapFeatureWorkingArena {
         }
 
         @Override
+        @SuppressWarnings("java:S2583") // Block.stateById() is @NullMarked but returns null for invalid/corrupt IDs
         public BlockState getByIndex(final int index) {
             if (this.unmounted) {
                 final ColdSectionBackingSpi<BlockState> repl = this.committedReplacement;
@@ -516,6 +523,7 @@ public final class OffHeapFeatureWorkingArena {
         }
 
         @Override
+        @SuppressWarnings("java:S2583") // Block.stateById() is @NullMarked but returns null for invalid/corrupt IDs
         public BlockState getAndSet(final int x, final int y, final int z, final BlockState value) {
             Objects.requireNonNull(value, "value");
             final int pos12 = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
@@ -649,6 +657,7 @@ public final class OffHeapFeatureWorkingArena {
         }
 
         @Override
+        @SuppressWarnings("java:S2583") // Block.stateById() is @NullMarked but returns null for invalid/corrupt IDs
         public void copyInto(final PalettedContainer<BlockState> destination) {
             if (this.unmounted) {
                 final ColdSectionBackingSpi<BlockState> repl = this.committedReplacement;

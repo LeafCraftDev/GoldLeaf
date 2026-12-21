@@ -244,6 +244,15 @@ public class LshdHistoryRpcCodecTest {
         assertEquals(nbtA.hashCode(), nbtB.hashCode());
         assertTrue(nbtA.toString().contains("[4, 5, 6]"));
 
+        final var shipA = new LshdHistoryRpcCodec.ClipFragmentShipRequest(id, id, 3, 9L, 100L, 131L, p1);
+        final var shipB = new LshdHistoryRpcCodec.ClipFragmentShipRequest(id, id, 3, 9L, 100L, 131L, p2);
+        final var shipC = new LshdHistoryRpcCodec.ClipFragmentShipRequest(id, id, 3, 9L, 100L, 131L, p3);
+        assertEquals(shipA, shipB);
+        assertEquals(shipA.hashCode(), shipB.hashCode());
+        assertNotEquals(shipA, shipC);
+        assertNotEquals(shipA, "other");
+        assertTrue(shipA.toString().contains("gopPayloadBytes=3"));
+
         ShardPlacementPolicy.clearThreadLocalDigest();
     }
 }

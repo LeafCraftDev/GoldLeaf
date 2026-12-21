@@ -368,4 +368,143 @@ class OffHeapFeatureWorkingArenaTest {
             QsbrReclaimer.drainQuiescentForTests();
         }
     }
+
+    @Test
+    void workingSectionBackingFullApiNestedScopesAndUnmountedDelegation() {
+        final GoldLeafActivePinnedArena slabArena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 4);
+        final OffHeapFeatureWorkingArena workingArena = new OffHeapFeatureWorkingArena(slabArena);
+        try {
+            assertFalse(workingArena.isScopeActive());
+            final LevelChunkSection secA = LevelChunkSection.paper$createDirectBackedLazy(
+                null, null, null, 0, dummyBiomes(), null, Blocks.STONE.defaultBlockState(),
+                (short) 4096, (short) 0, (short) 0, (short) 0, (short) 0,
+                LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING, null, 1
+            );
+            secA.paper$setUnpublishedProto(true);
+            final LevelChunkSection secB = LevelChunkSection.paper$createDirectBackedLazy(
+                null, null, null, 1, dummyBiomes(), null, Blocks.AIR.defaultBlockState(),
+                (short) 0, (short) 0, (short) 0, (short) 0, (short) 0,
+                LevelChunkSection.LIGHT_OPACITY_HINT_ALL_TRANSPARENT_NON_EMITTING, null, 1
+            );
+            secB.paper$setUnpublishedProto(true);
+
+            final OffHeapFeatureWorkingArena.Scope outer = workingArena.beginScope("minecraft:overworld", true);
+            assertTrue(workingArena.isScopeActive());
+            final OffHeapFeatureWorkingArena.WorkingSectionBacking backingA;
+            final OffHeapFeatureWorkingArena.WorkingSectionBacking backingB;
+            try {
+                backingA = workingArena.tryMountSectionIfInScope(secA, true);
+                assertNotNull(backingA);
+                assertSame(backingA, workingArena.tryMountSectionIfInScope(secA, true));
+                assertNotNull(backingA.voxelsSegment());
+                assertTrue(backingA.isFeatureWorkingBacking());
+                assertFalse(backingA.isCleanUniform());
+                assertEquals(Blocks.STONE.defaultBlockState(), backingA.uniformFallback());
+                assertTrue(backingA.hasNoAir());
+                assertFalse(backingA.isDirty());
+
+                // Nested scope mounts secB cleanly and restores outer scope on endScope.
+                final OffHeapFeatureWorkingArena.Scope inner = workingArena.beginScope("minecraft:overworld", true);
+                try {
+                    backingB = workingArena.tryMountSectionIfInScope(secB, true);
+                    assertNotNull(backingB);
+                    assertFalse(backingB.hasNoAir());
+                    backingB.set(1, 2, 3, Blocks.AIR.defaultBlockState());
+                } finally {
+                    workingArena.endScope(inner);
+                }
+                assertTrue(workingArena.isScopeActive(), "Outer scope must remain active after inner scope ends");
+                // backingB was unmounted with uniform AIR fallback; verify unmounted delegation paths.
+                assertFalse(backingB.isFeatureWorkingBacking());
+                assertEquals(Blocks.AIR.defaultBlockState(), backingB.getByIndex(0));
+                assertEquals(Blocks.AIR.defaultBlockState(), backingB.getAndSet(0, 0, 0, Blocks.STONE.defaultBlockState()));
+                assertTrue(backingB.maybeHas(BlockState::isAir));
+                final int[] uniformCounts = new int[1];
+                backingB.count((st, cnt) -> uniformCounts[0] += cnt);
+                assertEquals(4096, uniformCounts[0]);
+                final java.util.List<BlockState> distinctUniform = new java.util.ArrayList<>();
+                backingB.forEachDistinct(distinctUniform::add);
+                assertEquals(1, distinctUniform.size());
+                final PalettedContainer<BlockState> uniformDest = new PalettedContainer<>(
+                    Blocks.STONE.defaultBlockState(),
+                    Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+                    null
+                );
+                backingB.copyInto(uniformDest);
+                assertEquals(Blocks.AIR.defaultBlockState(), uniformDest.get(0));
+                backingB.forEachMatchingCoordinate(st -> true, pos -> {});
+                backingB.setByIndex(0, Blocks.STONE.defaultBlockState());
+
+                // Exercise mounted operations on backingA.
+                backingA.set(2, 1, 3, Blocks.GOLD_ORE.defaultBlockState());
+                assertTrue(backingA.isDirty());
+                assertEquals(Blocks.GOLD_ORE.defaultBlockState(), backingA.get(2, 1, 3));
+                assertEquals(
+                    Blocks.GOLD_ORE.defaultBlockState(),
+                    backingA.getAndSet(2, 1, 3, Blocks.GOLD_ORE.defaultBlockState())
+                );
+                backingA.set(0, 0, 0, Blocks.AIR.defaultBlockState());
+                assertFalse(backingA.hasNoAir());
+                assertTrue(backingA.maybeHas(st -> st == Blocks.GOLD_ORE.defaultBlockState()));
+                assertFalse(backingA.maybeHas(st -> st == Blocks.DIAMOND_BLOCK.defaultBlockState()));
+
+                final int[] totalCount = new int[1];
+                backingA.count((st, cnt) -> totalCount[0] += cnt);
+                assertEquals(4096, totalCount[0]);
+
+                final java.util.Set<BlockState> distinct = new java.util.HashSet<>();
+                backingA.forEachDistinct(distinct::add);
+                assertTrue(distinct.contains(Blocks.GOLD_ORE.defaultBlockState()));
+                assertTrue(distinct.contains(Blocks.STONE.defaultBlockState()));
+                assertTrue(distinct.contains(Blocks.AIR.defaultBlockState()));
+
+                final int[] matched = new int[1];
+                backingA.forEachMatchingCoordinate(st -> st == Blocks.GOLD_ORE.defaultBlockState(), pos -> matched[0]++);
+                assertEquals(1, matched[0]);
+
+                final PalettedContainer<BlockState> dest = new PalettedContainer<>(
+                    Blocks.AIR.defaultBlockState(),
+                    Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+                    null
+                );
+                backingA.copyInto(dest);
+                assertEquals(Blocks.GOLD_ORE.defaultBlockState(), dest.get(2, 1, 3));
+                assertTrue(backingA.getSerializedSize(Block.BLOCK_STATE_REGISTRY) > 0);
+                backingA.markDirty();
+            } finally {
+                workingArena.endScope(outer);
+            }
+            assertFalse(workingArena.isScopeActive());
+
+            // Post-unmount delegation to committed replacement backing.
+            assertFalse(backingA.isFeatureWorkingBacking());
+            assertTrue(backingA.maybeHas(st -> st == Blocks.GOLD_ORE.defaultBlockState()));
+            final int[] postCount = new int[1];
+            backingA.count((st, cnt) -> postCount[0] += cnt);
+            assertEquals(4096, postCount[0]);
+            final java.util.Set<BlockState> postDistinct = new java.util.HashSet<>();
+            backingA.forEachDistinct(postDistinct::add);
+            assertTrue(postDistinct.contains(Blocks.GOLD_ORE.defaultBlockState()));
+            final int[] postMatch = new int[1];
+            backingA.forEachMatchingCoordinate(st -> st == Blocks.GOLD_ORE.defaultBlockState(), pos -> postMatch[0]++);
+            assertEquals(1, postMatch[0]);
+            final PalettedContainer<BlockState> postDest = new PalettedContainer<>(
+                Blocks.AIR.defaultBlockState(),
+                Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+                null
+            );
+            backingA.copyInto(postDest);
+            assertEquals(Blocks.GOLD_ORE.defaultBlockState(), postDest.get(2, 1, 3));
+
+            final ColdSectionBackingSpi<BlockState> committed = secA.paper$getColdBackingDirect();
+            if (committed != null) {
+                committed.onDetachedFromContainer();
+            }
+            QsbrReclaimer.drainQuiescentForTests();
+        } finally {
+            workingArena.drainForShutdown();
+            slabArena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+        }
+    }
 }

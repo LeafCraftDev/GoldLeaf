@@ -1103,6 +1103,41 @@ public final class LshdHistoryRpcCodec {
         public byte[] gopPayload() {
             return this.gopPayload.clone();
         }
+
+        @Override
+        public boolean equals(final @Nullable Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof ClipFragmentShipRequest other)) {
+                return false;
+            }
+            return this.gopIndex == other.gopIndex
+                && this.leaseEpoch == other.leaseEpoch
+                && this.startTick == other.startTick
+                && this.endTick == other.endTick
+                && Objects.equals(this.txId, other.txId)
+                && Objects.equals(this.clipId, other.clipId)
+                && Arrays.equals(this.gopPayload, other.gopPayload);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Objects.hash(this.txId, this.clipId, this.gopIndex, this.leaseEpoch, this.startTick, this.endTick);
+            result = 31 * result + Arrays.hashCode(this.gopPayload);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "ClipFragmentShipRequest[txId=" + this.txId
+                + ", clipId=" + this.clipId
+                + ", gopIndex=" + this.gopIndex
+                + ", leaseEpoch=" + this.leaseEpoch
+                + ", startTick=" + this.startTick
+                + ", endTick=" + this.endTick
+                + ", gopPayloadBytes=" + this.gopPayload.length + "]";
+        }
     }
 
     /** Encodes a {@link ClipFragmentShipRequest} payload for {@link #HA_OP_CLIP_FRAGMENT_SHIP}. */

@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import org.bukkit.Material;
 import org.bukkit.entity.EntityType;
@@ -564,14 +565,14 @@ public final class ReplaySessionController implements AutoCloseable {
         final boolean viewerIsBedrock;
         volatile boolean paused;
         volatile double speed = 1.0;
-        volatile boolean overlaysEnabled;
+        final AtomicBoolean overlaysEnabled;
         volatile int povActorIndex = -1;
         double tickAccumulator;
 
         ActiveSession(final UUID viewerUuid, final boolean viewerIsBedrock, final boolean overlaysEnabled) {
             this.viewerUuid = viewerUuid;
             this.viewerIsBedrock = viewerIsBedrock;
-            this.overlaysEnabled = overlaysEnabled;
+            this.overlaysEnabled = new AtomicBoolean(overlaysEnabled);
         }
 
         void setPaused(final boolean paused) {
@@ -583,8 +584,13 @@ public final class ReplaySessionController implements AutoCloseable {
         }
 
         boolean toggleOverlays() {
-            this.overlaysEnabled = !this.overlaysEnabled;
-            return this.overlaysEnabled;
+            boolean prev;
+            boolean next;
+            do {
+                prev = this.overlaysEnabled.get();
+                next = !prev;
+            } while (!this.overlaysEnabled.compareAndSet(prev, next));
+            return next;
         }
 
         abstract boolean tick();
@@ -788,11 +794,12 @@ public final class ReplaySessionController implements AutoCloseable {
                     if ((this.frameScratch.physicsContextMask64 & 4L) != 0L) {
                         poseFlags |= VirtualActorPacketService.POSE_FLAG_FALL_FLYING;
                     }
-                    if (this.overlaysEnabled) {
+                    final boolean overlays = this.overlaysEnabled.get();
+                    if (overlays) {
                         poseFlags |= VirtualActorPacketService.POSE_FLAG_GLOWING;
                     }
                     this.virtualActors.setPoseFlags(this.viewerUuid, vid, poseFlags);
-                    if (this.overlaysEnabled) {
+                    if (overlays) {
                         this.viewerAdapter.renderLookRay(
                             this.viewerUuid,
                             this.frameScratch.x,
@@ -827,7 +834,7 @@ public final class ReplaySessionController implements AutoCloseable {
                                 : VirtualActorPacketService.AnimationAction.MAGIC_CRITICAL_HIT;
                         this.virtualActors.animate(this.viewerUuid, victimVid, hitAnim);
                     }
-                    if (this.overlaysEnabled) {
+                    if (this.overlaysEnabled.get()) {
                         final double eyeX = this.combatScratch.attackerEyeQx / 4096.0;
                         final double eyeY = this.combatScratch.attackerEyeQy / 4096.0;
                         final double eyeZ = this.combatScratch.attackerEyeQz / 4096.0;
@@ -855,7 +862,7 @@ public final class ReplaySessionController implements AutoCloseable {
                     "Replay [CLIP] tick=" + tick + "/" + this.endTick
                         + " speed=" + this.speed + "x"
                         + (this.paused ? " [PAUSED]" : "")
-                        + (this.overlaysEnabled ? " [OVERLAY]" : "")
+                        + (this.overlaysEnabled.get() ? " [OVERLAY]" : "")
                 );
                 return true;
             } catch (final IOException ex) {
@@ -874,7 +881,7 @@ public final class ReplaySessionController implements AutoCloseable {
                 this.endTick,
                 this.paused,
                 this.speed,
-                this.overlaysEnabled,
+                this.overlaysEnabled.get(),
                 this.povActorIndex,
                 this.viewerIsBedrock,
                 this.actorVirtualIds.length
@@ -1111,7 +1118,7 @@ public final class ReplaySessionController implements AutoCloseable {
                         if ((this.frameScratch.inputAndPoseMask56 & 8L) != 0L) {
                             poseFlags |= VirtualActorPacketService.POSE_FLAG_SNEAKING;
                         }
-                        if (this.overlaysEnabled) {
+                        if (this.overlaysEnabled.get()) {
                             poseFlags |= VirtualActorPacketService.POSE_FLAG_GLOWING;
                             this.viewerAdapter.renderLookRay(
                                 this.viewerUuid,
@@ -1158,7 +1165,7 @@ public final class ReplaySessionController implements AutoCloseable {
                             lookYaw,
                             true
                         );
-                        if (this.overlaysEnabled) {
+                        if (this.overlaysEnabled.get()) {
                             this.viewerAdapter.renderLookRay(
                                 this.viewerUuid,
                                 targetX,
@@ -1223,7 +1230,7 @@ public final class ReplaySessionController implements AutoCloseable {
                 this.endTick,
                 this.paused,
                 this.speed,
-                this.overlaysEnabled,
+                this.overlaysEnabled.get(),
                 this.povActorIndex,
                 this.viewerIsBedrock,
                 this.minerSpawned ? 1 : 0

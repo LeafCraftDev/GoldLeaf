@@ -234,6 +234,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     }
 
     @Override
+    @SuppressWarnings("java:S2583") // ChunkAccess#getSections() is @NullMarked but guarded for partial/mock chunks
     public void onAdoptChunkSectionLeases(final net.minecraft.world.level.chunk.ChunkAccess chunk) {
         if (chunk == null) {
             return;

@@ -471,7 +471,9 @@ sonar {
                 "**/GoldLeafStorageDaemonMain.java",
                 "**/DaemonHistoryRpcServer.java",
                 "**/LanStorageReplicationService.java",
-                "**/StorageDaemonHistoryIpcClient.java"
+                "**/StorageDaemonHistoryIpcClient.java",
+                "**/GoldLeafReplayPlugin.java",
+                "**/ReplayViewerAdapter.java"
             ).joinToString(",")
         )
         property(
@@ -708,6 +710,19 @@ project(":folia-server") {
 }
 
 project(":storage-daemon") {
+    sonar {
+        properties {
+            property("sonar.sources", "src/main/java")
+            property("sonar.tests", "src/test/java")
+            property(
+                "sonar.coverage.jacoco.xmlReportPaths",
+                layout.buildDirectory.file("reports/jacoco/test/jacocoTestReport.xml").get().asFile.absolutePath
+            )
+        }
+    }
+}
+
+project(":goldleaf-replay") {
     sonar {
         properties {
             property("sonar.sources", "src/main/java")

@@ -456,6 +456,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
      * Extracts Layer 1 PITR metadata (per-block-entity NBT compounds plus compact section biome palettes
      * under {@link io.github.dailystruggle.anvil.pitr.LcaPitrCli#BIOMES_METADATA_KEY}) in a single NBT parse.
      */
+    @SuppressWarnings("java:S2583") // NbtIo.read() is @NullMarked but guarded defensively for truncated/mock streams
     public static Map<String, byte[]> extractLayer1MetadataForPitr(final byte[] uncompressedChunkNbt) throws IOException {
         final CompoundTag root = NbtIo.read(
             new DataInputStream(new ByteArrayInputStream(uncompressedChunkNbt)),

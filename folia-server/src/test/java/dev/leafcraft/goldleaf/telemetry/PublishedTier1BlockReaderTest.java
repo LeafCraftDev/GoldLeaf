@@ -52,7 +52,10 @@ final class PublishedTier1BlockReaderTest {
             residency.installBaseFrame("minecraft:overworld", 0, 0, base);
             final LcaChunkResidencyCache cache = residency.getCacheIfPresent("minecraft:overworld");
             assertTrue(cache != null);
-            final int pos12 = ((0 & 15) << 8) | ((3 & 15) << 4) | (2 & 15);
+            final int vx = 2;
+            final int vy = 0;
+            final int vz = 3;
+            final int pos12 = ((vy & 15) << 8) | ((vz & 15) << 4) | (vx & 15);
             assertTrue(cache.recordDirtyVoxel(chunkKey, 4, pos12, 55));
             cache.freezeTickEndSnapshot(chunkKey);
 

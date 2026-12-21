@@ -368,6 +368,7 @@ public final class WorldgenBootstrapRegistrar {
             }
 
             @Override
+            @SuppressWarnings("java:S2583") // WorldGenLevel and getLevel() are @NullMarked but guarded for mock/headless worldgen
             public @Nullable Object beginFeaturesWorkingScope(
                 final WorldGenLevel level,
                 final ChunkAccess centerChunk

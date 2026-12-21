@@ -29,7 +29,7 @@ public final class NettyKinematicTimingHook implements AutoCloseable {
         private volatile long lastArrivalNanoTime;
         private volatile int lastAckedTransactionSeq;
         private volatile int rttMicros;
-        private volatile int rttJitterMicros;
+        private final AtomicInteger rttJitterMicros = new AtomicInteger();
         private final AtomicInteger nextOutboundTransactionSeq = new AtomicInteger(1);
 
         public long lastArrivalNanoTime() {
@@ -45,7 +45,7 @@ public final class NettyKinematicTimingHook implements AutoCloseable {
         }
 
         public int rttJitterMicros() {
-            return this.rttJitterMicros;
+            return this.rttJitterMicros.get();
         }
 
         public int allocateOutboundTransactionSeq() {
@@ -66,10 +66,10 @@ public final class NettyKinematicTimingHook implements AutoCloseable {
                 final int prevRtt = this.rttMicros;
                 this.rttMicros = observedRttMicros;
                 if (observedJitterMicros >= 0) {
-                    this.rttJitterMicros = observedJitterMicros;
+                    this.rttJitterMicros.set(observedJitterMicros);
                 } else if (prevRtt > 0) {
                     final int diff = Math.abs(observedRttMicros - prevRtt);
-                    this.rttJitterMicros = (this.rttJitterMicros * 7 + diff) >>> 3;
+                    this.rttJitterMicros.updateAndGet(prev -> (prev * 7 + diff) >>> 3);
                 }
             }
         }

@@ -4134,6 +4134,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
      * immutable backing with zero intermediate {@link LcaBlockSection} or frame {@code byte[]}
      * allocations ({@code goldleaf-ADR-045}, {@code S-002}, {@code S-004}).
      */
+    @SuppressWarnings("java:S2583") // Block.stateById() is @NullMarked but returns null for invalid/corrupt runtime IDs
     public static @Nullable GoldLeafOffHeapBlockSectionBacking fromEncodedPayloadToActiveSlab(
         final LcaBlockSection.EncodedPayloadResult encoded,
         final @Nullable String worldId,
@@ -4687,7 +4688,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
         }
         if (ord != 0) {
             this.octreeMask64 |= 1L << YZX_TO_OCTANT6[pos12];
-            this.activeSlabMask4 = (byte) (this.activeSlabMask4 | (1 << (pos12 >>> 10)));
+            this.activeSlabMask4 = (byte) ((this.activeSlabMask4 & 0xFF) | (1 << (pos12 >>> 10)));
         } else if (oldOrd != 0) {
             this.octreeMaskDirty = true;
         }
@@ -4722,7 +4723,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
             seg.set(ValueLayout.JAVA_BYTE, bOff, (byte) ((cur & ~(0xF << shift)) | (ord << shift)));
             if (ord != 0) {
                 this.octreeMask64 |= 1L << YZX_TO_OCTANT6[pos12];
-                this.activeSlabMask4 = (byte) (this.activeSlabMask4 | (1 << (pos12 >>> 10)));
+                this.activeSlabMask4 = (byte) ((this.activeSlabMask4 & 0xFF) | (1 << (pos12 >>> 10)));
             } else if (oldOrd != 0) {
                 this.octreeMaskDirty = true;
             }
@@ -4743,7 +4744,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
             seg.set(ValueLayout.JAVA_BYTE, pos12, (byte) ord);
             if (ord != 0) {
                 this.octreeMask64 |= 1L << YZX_TO_OCTANT6[pos12];
-                this.activeSlabMask4 = (byte) (this.activeSlabMask4 | (1 << (pos12 >>> 10)));
+                this.activeSlabMask4 = (byte) ((this.activeSlabMask4 & 0xFF) | (1 << (pos12 >>> 10)));
             } else if (oldOrd != 0) {
                 this.octreeMaskDirty = true;
             }
@@ -7615,5 +7616,6 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
 
     public static void clearThreadLocalScratch() {
         WIRE_SCRATCH.remove();
+        THREAD_BACKING_SCRATCH.remove();
     }
 }
