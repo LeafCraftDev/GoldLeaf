@@ -160,7 +160,7 @@ public class StorageDaemonHistoryIpcClientTest {
     void goldLeafConfigFailsClosedOnDualWriterOrMissingDaemonSecret(@TempDir final Path tempDir) throws Exception {
         final Path cfgPath = tempDir.resolve("goldleaf.yml");
 
-        // Dual-writer conflict (storage-daemon + standalone snapshots) must fail closed (PITR-05, S-004)
+        // Dual-writer conflict (storage-daemon + explicit standalone actions) must fail closed (AUDIT-07, S-004)
         Files.writeString(cfgPath, """
             config-version: 1
             history:
@@ -169,7 +169,7 @@ public class StorageDaemonHistoryIpcClientTest {
                 ipc-socket: ".goldleaf-storage.sock"
                 target-node-id: "shard-1"
                 cluster-secret: "secret-123"
-              snapshots:
+              actions:
                 enabled: true
             """);
         assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(cfgPath));
@@ -186,7 +186,7 @@ public class StorageDaemonHistoryIpcClientTest {
             """);
         assertThrows(ConfigurateException.class, () -> GoldLeafConfig.load(cfgPath));
 
-        // Valid storage-daemon-only configuration loads cleanly
+        // Valid storage-daemon-only configuration loads cleanly (snapshots always active and delegated to daemon)
         Files.writeString(cfgPath, """
             config-version: 1
             history:
@@ -195,15 +195,30 @@ public class StorageDaemonHistoryIpcClientTest {
                 ipc-socket: ".goldleaf-storage.sock"
                 target-node-id: "shard-1"
                 cluster-secret: "secret-123"
-              snapshots:
-                enabled: false
               actions:
                 enabled: false
             """);
         final GoldLeafConfig loaded = GoldLeafConfig.load(cfgPath);
         assertTrue(loaded.history.storageDaemon.enabled);
-        assertFalse(loaded.history.snapshots.enabled);
+        assertTrue(loaded.history.snapshots.enabled);
         assertFalse(loaded.history.actions.enabled);
+
+        // Storage-daemon enabled without explicit standalone switches auto-disables implicit standalone actions
+        final Path implicitDaemonCfg = tempDir.resolve("daemon-only").resolve("goldleaf.yml");
+        Files.createDirectories(implicitDaemonCfg.getParent());
+        Files.writeString(implicitDaemonCfg, """
+            config-version: 1
+            history:
+              storage-daemon:
+                enabled: true
+                ipc-socket: ".goldleaf-storage.sock"
+                target-node-id: "shard-1"
+                cluster-secret: "secret-123"
+            """);
+        final GoldLeafConfig implicitLoaded = GoldLeafConfig.load(implicitDaemonCfg);
+        assertTrue(implicitLoaded.history.storageDaemon.enabled);
+        assertTrue(implicitLoaded.history.snapshots.enabled);
+        assertFalse(implicitLoaded.history.actions.enabled);
     }
 
     private static byte[] readFrame(final SocketChannel ch) throws IOException {

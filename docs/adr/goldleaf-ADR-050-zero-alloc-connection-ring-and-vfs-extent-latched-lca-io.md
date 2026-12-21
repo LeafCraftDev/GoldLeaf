@@ -1,8 +1,8 @@
 # goldleaf-ADR-050: Zero-Allocation Bounded `Connection` Packet Ring Buffer and VFS Extent-Latched `.lca` Concurrent I/O
 
-**Status:** Accepted (Implemented: Milestones 1 & 2, Gates 1A & 2A verified)
-**Date:** 2026-12-12
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `api/anvil-api` (`LcaRegionFileStorage`, `LcaRegionReader`, `LcaRegionWriter`, Java 17), `anvil-api-ADR-007`, `anvil-api-ADR-008`, `goldleaf-ADR-021`, `goldleaf-ADR-039`, `goldleaf-ADR-043`, `goldleaf-ADR-045`, `docs/dev/POTENTIAL_BUGS.md`, `S-002`, `S-004`, `S-005`.
+- **Status:** Accepted (Implemented: Milestones 1 & 2, Gates 1A & 2A verified)
+- **Date:** 2026-12-12
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `api/anvil-api` (`LcaRegionFileStorage`, `LcaRegionReader`, `LcaRegionWriter`, Java 17), `anvil-api-ADR-007`, `anvil-api-ADR-008`, `goldleaf-ADR-021`, `goldleaf-ADR-039`, `goldleaf-ADR-043`, `goldleaf-ADR-045`, `docs/dev/POTENTIAL_BUGS.md`, `S-002`, `S-004`, `S-005`.
 
 ---
 

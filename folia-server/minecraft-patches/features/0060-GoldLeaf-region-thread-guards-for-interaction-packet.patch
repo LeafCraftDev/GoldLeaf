@@ -6,10 +6,10 @@ Subject: [PATCH] GoldLeaf: region thread guards for interaction packets,
 
 
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index b2b7bb937b962e17ed8bb7a66c44cfd52bc74c8a..d7c7c35cde82a9b8499770bf854cf2cf488ba4d9 100644
+index 6aa0421aadde85afac9bdf89d77a50eaef4726fe..b392da3e156ec02a3f0b96801cc36783532b0f75 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
-@@ -3206,8 +3206,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -3202,8 +3202,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              getTypeCount(this.moonrise$getEntityLookup().getAll(), e -> e.typeHolder().getRegisteredName()), // Paper - rewrite chunk system
              0, // Folia - region threading
              "null", // Folia - region threading

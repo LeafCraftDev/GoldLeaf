@@ -94,8 +94,8 @@ class GoldLeafPitrAuditNativeParityBenchmarkTest {
 
     @Test
     void gate1MultiIsaBitExactParityAcrossAllLcauAstModesAndStateLinked(@TempDir final Path dir) throws Exception {
-        assertTrue(GoldLeafNativeBridge.isAvailable(), "libgoldleaf_native ABI 4 must load");
-        assertEquals(4, GoldLeafNativeBridge.abiVersion());
+        assertTrue(GoldLeafNativeBridge.isAvailable(), "libgoldleaf_native ABI 5 must load");
+        assertEquals(GoldLeafNativeBridge.EXPECTED_ABI_VERSION, GoldLeafNativeBridge.abiVersion());
         assertNotNull(LcauNativeCodecSpi.active());
 
         final LcauMetaPool metaPool = new LcauMetaPool(dir.resolve("meta"));

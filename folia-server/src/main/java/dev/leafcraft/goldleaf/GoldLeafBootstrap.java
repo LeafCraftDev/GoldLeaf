@@ -96,6 +96,16 @@ public final class GoldLeafBootstrap {
      */
     public static void shutdown() {
         dev.leafcraft.goldleaf.commands.CommandContinuationBootstrapRegistrar.shutdown();
+        io.papermc.paper.spi.PaperKinematicTelemetrySpi.resetDefault();
+        io.papermc.paper.telemetry.VirtualActorPacketService.register(null);
+        dev.leafcraft.goldleaf.telemetry.GoldLeafVirtualActorPacketService.global().clearAll();
+        final io.papermc.paper.telemetry.KinematicTelemetryService kinematicService =
+            io.papermc.paper.telemetry.KinematicTelemetryService.get();
+        io.papermc.paper.telemetry.KinematicTelemetryService.register(null);
+        if (kinematicService instanceof dev.leafcraft.goldleaf.telemetry.GoldLeafKinematicTelemetryService glKinematics) {
+            glKinematics.close();
+        }
+        dev.leafcraft.goldleaf.audit.GoldLeafClipArchiveService.registerGlobal(null);
         dev.leafcraft.goldleaf.audit.GoldLeafWorldHistoryService.global().shutdown();
         dev.leafcraft.goldleaf.audit.GoldLeafAuditService.global().shutdown();
         dev.leafcraft.goldleaf.storage.GoldLeafPitrService.global().shutdown();
@@ -107,6 +117,7 @@ public final class GoldLeafBootstrap {
         dev.leafcraft.goldleaf.compute.NativeComputeRing.shutdownAll();
         dev.leafcraft.goldleaf.compute.K4PathTraceRecorder.shutdown();
         dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer.drainAllOnShutdown();
+        dev.leafcraft.goldleaf.worldgen.OffHeapFeatureWorkingArena.global().drainForShutdown();
         dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
     }
 }

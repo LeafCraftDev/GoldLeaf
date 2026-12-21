@@ -137,6 +137,8 @@ jobs:
             folia-server/native/goldleaf_vulkan.c \
             folia-server/native/goldleaf_native_core.c \
             folia-server/native/goldleaf_compute_ring.c \
+            folia-server/native/goldleaf_pitr_audit_codec.c \
+            folia-server/native/goldleaf_aes_cfb8.c \
             folia-server/native/goldleaf_native_avx2.c \
             folia-server/native/goldleaf_native_avx512.c \
             folia-server/native/goldleaf_worldgen_vanilla.c \

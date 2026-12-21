@@ -49,12 +49,36 @@ public final class RegionAuditRing {
 
     public static final PeekResult INCONCLUSIVE_RESULT = new PeekResult(PeekStatus.INCONCLUSIVE, -1, -1L);
 
+    /** Zero-allocation visitor for recent local voxel deltas in {@link #forEachRecentInAabb}. */
+    @FunctionalInterface
+    public interface RecentVoxelDeltaVisitor {
+        void accept(
+            long tick,
+            long mutationSeq,
+            int x,
+            int y,
+            int z,
+            int oldStateId,
+            int newStateId,
+            int flags
+        );
+    }
+
+    private static final int RECENT_TICK_BUCKETS = 64;
+    private static final int RECENT_TICK_BUCKET_MASK = RECENT_TICK_BUCKETS - 1;
+
     private final String worldId;
     private final int regionX;
     private final int regionZ;
     private final int capacity;
     private final int mask;
     private final long[] slots; // 3 longs (24 bytes) per slot
+    private final long[] bucketTicks = new long[RECENT_TICK_BUCKETS];
+    private final long[] bucketStartSeqs = new long[RECENT_TICK_BUCKETS];
+    private final long[] bucketEndSeqs = new long[RECENT_TICK_BUCKETS];
+    private final long[] bucketChunkMasks = new long[RECENT_TICK_BUCKETS];
+    private volatile long latestBucketTick = Long.MIN_VALUE;
+    private volatile int latestBucketSlot = -1;
     private final AtomicReference<byte[][]> metaPayloads = new AtomicReference<>();
     private final AtomicLong writeSeq = new AtomicLong(0L);
     private final AtomicLong readSeq = new AtomicLong(0L);
@@ -180,8 +204,131 @@ public final class RegionAuditRing {
                 mp[slotIdx] = null;
             }
         }
+        if (action == LcauArchiveFormat.ACTION_BLOCK_BREAK
+            || action == LcauArchiveFormat.ACTION_BLOCK_PLACE
+            || action == LcauArchiveFormat.ACTION_BLOCK_CHANGE) {
+            recordRecentTickBucket(tick, w, chunkBloomBit(x >> 4, z >> 4));
+        }
         this.writeSeq.setRelease(w + 1L);
         return true;
+    }
+
+    private void recordRecentTickBucket(final long tick, final long seq, final long chunkBit) {
+        int bSlot = this.latestBucketSlot;
+        if (bSlot < 0 || this.latestBucketTick != tick) {
+            bSlot = (bSlot + 1) & RECENT_TICK_BUCKET_MASK;
+            this.bucketTicks[bSlot] = tick;
+            this.bucketStartSeqs[bSlot] = seq;
+            this.bucketEndSeqs[bSlot] = seq + 1L;
+            this.bucketChunkMasks[bSlot] = chunkBit;
+            this.latestBucketTick = tick;
+            this.latestBucketSlot = bSlot;
+        } else {
+            this.bucketChunkMasks[bSlot] |= chunkBit;
+            this.bucketEndSeqs[bSlot] = seq + 1L;
+        }
+    }
+
+    /** Computes the deterministic 64-bit spatial Bloom bit for chunk {@code (chunkX, chunkZ)}. */
+    public static long chunkBloomBit(final int chunkX, final int chunkZ) {
+        final int h = (chunkX * 31) ^ (chunkZ * 997);
+        return 1L << (h & 63);
+    }
+
+    /** Computes the union 64-bit spatial Bloom mask covering all chunks intersecting the AABB. */
+    public static long queryChunkMask64(final int minX, final int minZ, final int maxX, final int maxZ) {
+        final int minCx = minX >> 4;
+        final int maxCx = maxX >> 4;
+        final int minCz = minZ >> 4;
+        final int maxCz = maxZ >> 4;
+        if ((long) (maxCx - minCx + 1) * (long) (maxCz - minCz + 1) >= 64L) {
+            return -1L;
+        }
+        long mask = 0L;
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                mask |= chunkBloomBit(cx, cz);
+            }
+        }
+        return mask;
+    }
+
+    /**
+     * Non-allocating recent-tail AABB block-mutation query with {@code O(1)} per-tick 64-bit chunk
+     * spatial Bloom short-circuiting ({@code goldleaf-ADR-056} {@code KTELEM-04}, {@code S-005}).
+     *
+     * <p>Reads {@link #writeSeq} via {@code getAcquire()} (avoiding locks on the region tick
+     * thread) and verifies post-read slot stability ({@code wCheck - seq < capacity - 1}) with
+     * {@link VarHandle#loadLoadFence()} to guarantee zero torn reads under concurrent writes.</p>
+     */
+    public int forEachRecentInAabb(
+        final int minX,
+        final int minY,
+        final int minZ,
+        final int maxX,
+        final int maxY,
+        final int maxZ,
+        final long sinceMutationSeq,
+        final long tickEpochBase,
+        final RecentVoxelDeltaVisitor visitor
+    ) {
+        Objects.requireNonNull(visitor, "visitor");
+        final long wNow = this.writeSeq.getAcquire();
+        if (wNow <= 0L) {
+            return 0;
+        }
+        final int headBucket = this.latestBucketSlot;
+        if (headBucket < 0) {
+            return 0;
+        }
+        final long minRetainedSeq = Math.max(0L, wNow - this.capacity + 1L);
+        final long queryMask = queryChunkMask64(minX, minZ, maxX, maxZ);
+        int visited = 0;
+
+        for (int b = 0; b < RECENT_TICK_BUCKETS; b++) {
+            final int slot = (headBucket - b) & RECENT_TICK_BUCKET_MASK;
+            final long startSeq = this.bucketStartSeqs[slot];
+            final long endSeq = this.bucketEndSeqs[slot];
+            final long bucketMask = this.bucketChunkMasks[slot];
+            VarHandle.loadLoadFence();
+            if (endSeq <= startSeq || endSeq <= minRetainedSeq || endSeq <= sinceMutationSeq + 1L) {
+                continue;
+            }
+            if ((bucketMask & queryMask) == 0L) {
+                continue; // O(1) spatial Bloom short-circuit (KTELEM-04, Rule D-011)
+            }
+            final long clampedStart = Math.max(startSeq, Math.max(minRetainedSeq, sinceMutationSeq + 1L));
+            final long clampedEnd = Math.min(endSeq, wNow);
+            for (long seq = clampedStart; seq < clampedEnd; seq++) {
+                final int base = ((int) (seq & this.mask)) * 3;
+                final long w0 = this.slots[base];
+                final long w1 = this.slots[base + 1];
+                final long w2 = this.slots[base + 2];
+                VarHandle.loadLoadFence();
+                final long wCheck = this.writeSeq.getAcquire();
+                if (wCheck - seq >= this.capacity - 1L) {
+                    continue; // Writer lapped this slot; skip fail-closed without torn data
+                }
+                final int action = (int) ((w1 >>> 56) & 0xFFL);
+                if (action != LcauArchiveFormat.ACTION_BLOCK_BREAK
+                    && action != LcauArchiveFormat.ACTION_BLOCK_PLACE
+                    && action != LcauArchiveFormat.ACTION_BLOCK_CHANGE) {
+                    continue;
+                }
+                final int x = unpackX(w0);
+                final int y = unpackY(w0);
+                final int z = unpackZ(w0);
+                if (x < minX || x > maxX || y < minY || y > maxY || z < minZ || z > maxZ) {
+                    continue;
+                }
+                final long tick = tickEpochBase + ((w2 >>> 32) & 0xFFFF_FFFFL);
+                final int oldState = (int) ((w1 >>> 16) & 0xFFFFL);
+                final int newState = (int) (w1 & 0xFFFFL);
+                visitor.accept(tick, seq, x, y, z, oldState, newState, action);
+                visited++;
+            }
+        }
+        return visited;
     }
 
     /**

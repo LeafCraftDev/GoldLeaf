@@ -1091,4 +1091,298 @@ class ActiveSlabUnifiedResidencyTest {
             QsbrReclaimer.drainQuiescentForTests();
         }
     }
+
+    @Test
+    void exclusiveProtoOffHeapFlatWritesSealAndPromoteWithoutHeapFallback() {
+        QsbrReclaimer.drainQuiescentForTests();
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 8, 8L * 1024L * 1024L, 0L);
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState[] states20 = new BlockState[] {
+            air,
+            Blocks.STONE.defaultBlockState(),
+            Blocks.DEEPSLATE.defaultBlockState(),
+            Blocks.DIRT.defaultBlockState(),
+            Blocks.GRASS_BLOCK.defaultBlockState(),
+            Blocks.OAK_LOG.defaultBlockState(),
+            Blocks.OAK_LEAVES.defaultBlockState(),
+            Blocks.COAL_ORE.defaultBlockState(),
+            Blocks.IRON_ORE.defaultBlockState(),
+            Blocks.GOLD_ORE.defaultBlockState(),
+            Blocks.DIAMOND_ORE.defaultBlockState(),
+            Blocks.TUFF.defaultBlockState(),
+            Blocks.GRAVEL.defaultBlockState(),
+            Blocks.SAND.defaultBlockState(),
+            Blocks.CLAY.defaultBlockState(),
+            Blocks.CALCITE.defaultBlockState(),
+            Blocks.GRANITE.defaultBlockState(),
+            Blocks.DIORITE.defaultBlockState(),
+            Blocks.ANDESITE.defaultBlockState(),
+            Blocks.COPPER_ORE.defaultBlockState()
+        };
+        try {
+            // 1. Uniform AIR -> exclusive 4-bit ProtoChunk off-heap ActiveSlab: 16 states stay dirtyCount==0
+            final GoldLeafOffHeapBlockSectionBacking protoSec = GoldLeafOffHeapBlockSectionBacking.fromUniformToActiveSlab(
+                air, states20[1], 17, true, "minecraft:overworld", arena
+            );
+            assertNotNull(protoSec);
+            assertEquals(4, protoSec.flatBits());
+            assertEquals(2048, protoSec.payloadLength());
+            assertTrue(protoSec.isExclusiveFlatMutable());
+            assertEquals(0, protoSec.dirtyCount());
+            assertEquals(states20[1], protoSec.getByIndex(17));
+            assertEquals(air, protoSec.getByIndex(0));
+
+            for (int i = 2; i < 16; i++) {
+                final BlockState prev = protoSec.getAndSet(i & 15, i >>> 8, (i >>> 4) & 15, states20[i]);
+                assertEquals(air, prev);
+            }
+            assertEquals(0, protoSec.dirtyCount(), "Up to 16 states in exclusive 4-bit flat slice must write in-place with 0 dirty overlay");
+
+            // 17th state spills to dirtyOverlay and must be immediately readable BEFORE promotion,
+            // while triggering off-heap 4-bit -> 8-bit ActiveSlab promotion
+            protoSec.setByIndex(300, states20[16]);
+            assertEquals(states20[16], protoSec.getByIndex(300), "17th spilled state in dirtyOverlay must be readable immediately via getByIndex");
+            assertFalse(protoSec.isExclusiveFlatMutable(), "Spilling to dirtyOverlay must clear exclusiveFlatMutable");
+            assertTrue(protoSec.shouldPromoteToExclusiveFlatOffHeap(), "17th state must request off-heap 8-bit flat promotion");
+            final GoldLeafOffHeapBlockSectionBacking wide8 = protoSec.promoteToExclusiveFlatOffHeap(arena);
+            assertNotNull(wide8);
+            assertEquals(8, wide8.flatBits());
+            assertEquals(4096, wide8.payloadLength());
+            assertEquals(0, wide8.dirtyCount());
+            assertTrue(wide8.isExclusiveFlatMutable());
+            wide8.setByIndex(301, states20[17]);
+            wide8.setByIndex(302, states20[18]);
+            wide8.setByIndex(303, states20[19]);
+            assertEquals(0, wide8.dirtyCount(), "8-bit exclusive flat slice must absorb states 18..20 in-place");
+            assertEquals(states20[1], wide8.getByIndex(17));
+            assertEquals(states20[16], wide8.getByIndex(300));
+            assertEquals(states20[19], wide8.getByIndex(303));
+            for (int i = 2; i < 16; i++) {
+                assertEquals(states20[i], wide8.getByIndex(i));
+            }
+
+            // Sealing before LevelChunk publication forces subsequent writes into OffHeapDirtyOverlay
+            wide8.sealExclusiveFlatMutable();
+            assertFalse(wide8.isExclusiveFlatMutable());
+            wide8.setByIndex(500, Blocks.EMERALD_BLOCK.defaultBlockState());
+            assertEquals(1, wide8.dirtyCount(), "Post-seal writes must route to concurrent OffHeapDirtyOverlay");
+            assertEquals(Blocks.EMERALD_BLOCK.defaultBlockState(), wide8.getByIndex(500));
+
+            // 2. Live LevelChunk uniform -> sealed 1-bit (512 B) off-heap ActiveSlab
+            final GoldLeafOffHeapBlockSectionBacking liveSec = GoldLeafOffHeapBlockSectionBacking.fromUniformToActiveSlab(
+                air, Blocks.TORCH.defaultBlockState(), 42, false, "minecraft:overworld", arena
+            );
+            assertNotNull(liveSec);
+            assertEquals(1, liveSec.flatBits());
+            assertEquals(512, liveSec.payloadLength());
+            assertFalse(liveSec.isExclusiveFlatMutable());
+            assertEquals(Blocks.TORCH.defaultBlockState(), liveSec.getByIndex(42));
+            assertEquals(air, liveSec.getByIndex(43));
+
+            // 3. MODE_DELTA_ROARING ProtoChunk section promotes off-heap to 4-bit exclusive flat at 8 edits
+            final int[] drVox = new int[4096];
+            final int stoneId = Block.getId(states20[1]);
+            final int airId = Block.getId(air);
+            for (int i = 0; i < 4096; i++) {
+                drVox[i] = i < 2048 ? stoneId : airId;
+            }
+            final LcaBlockSection encoded = LcaBlockSection.encodeFromRuntimeVoxels(drVox);
+            assertNotNull(encoded);
+            final byte[] wire = encoded.toWireSectionFrameBytes();
+            final int payLen = encoded.payloadByteLength();
+            final int payOff = wire.length - payLen;
+            final ByteBuffer drDirect = ByteBuffer.allocateDirect(payLen).order(ByteOrder.LITTLE_ENDIAN);
+            drDirect.put(0, wire, payOff, payLen);
+            final int[] drIds = encoded.paletteRuntimeIds();
+            final BlockState[] drPal = new BlockState[drIds.length];
+            for (int i = 0; i < drIds.length; i++) {
+                drPal[i] = Block.stateById(drIds[i]);
+            }
+            final GoldLeafOffHeapBlockSectionBacking drProto = GoldLeafOffHeapBlockSectionBacking.fromOffHeapDeltaRoaringToActiveSlab(
+                drDirect, 0, payLen, encoded.curveId(), encoded.blockMode(), encoded.octreeMask64(),
+                drPal, drIds, "minecraft:overworld", arena
+            );
+            assertNotNull(drProto);
+            drProto.markProtoChunkPromoEligible();
+            for (int i = 0; i < 7; i++) {
+                drProto.setByIndex(i, states20[3]);
+                assertFalse(drProto.shouldPromoteToExclusiveFlatOffHeap());
+            }
+            drProto.setByIndex(7, states20[3]);
+            assertTrue(drProto.shouldPromoteToExclusiveFlatOffHeap(), "8th dirty edit on ProtoChunk Delta-Roaring must trigger off-heap flat promotion");
+            final GoldLeafOffHeapBlockSectionBacking drPromoted = drProto.promoteToExclusiveFlatOffHeap(arena);
+            assertNotNull(drPromoted);
+            assertEquals(4, drPromoted.flatBits());
+            assertEquals(0, drPromoted.dirtyCount());
+            assertTrue(drPromoted.isExclusiveFlatMutable());
+            for (int i = 0; i < 8; i++) {
+                assertEquals(states20[3], drPromoted.getByIndex(i));
+            }
+            assertEquals(states20[1], drPromoted.getByIndex(8));
+            assertEquals(air, drPromoted.getByIndex(2048));
+
+            protoSec.onDetachedFromContainer();
+            wide8.onDetachedFromContainer();
+            liveSec.onDetachedFromContainer();
+            drProto.onDetachedFromContainer();
+            drPromoted.onDetachedFromContainer();
+            QsbrReclaimer.drainQuiescentForTests();
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+            GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        }
+    }
+
+    @Test
+    void exclusiveFlatOctreeMaskStaysExactForCbitT6bAndOreBatchWritesInPlace() {
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 4);
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState dirt = Blocks.DIRT.defaultBlockState();
+        final BlockState ironOre = Blocks.IRON_ORE.defaultBlockState();
+        final BlockState coalOre = Blocks.COAL_ORE.defaultBlockState();
+        final BlockState[] extras = new BlockState[] {
+            Blocks.GRANITE.defaultBlockState(),
+            Blocks.DIORITE.defaultBlockState(),
+            Blocks.ANDESITE.defaultBlockState(),
+            Blocks.DEEPSLATE.defaultBlockState(),
+            Blocks.GRAVEL.defaultBlockState(),
+            Blocks.CLAY.defaultBlockState(),
+            Blocks.SAND.defaultBlockState()
+        };
+        try {
+            // 1. Non-air uniform base (STONE) -> single DIRT at pos12=0 (octant 0):
+            //    ord!=0 exists ONLY in octant 0, so octreeMask64 must be 1L (not -1L).
+            final GoldLeafOffHeapBlockSectionBacking sec = GoldLeafOffHeapBlockSectionBacking.fromUniformToActiveSlab(
+                stone, dirt, 0, true, "minecraft:overworld", arena
+            );
+            assertNotNull(sec);
+            assertEquals(1L, sec.octreeMask64(), "Non-air uniform flat slice must only mark octants containing ord != 0");
+
+            // Add 7 more distinct states at octants 1..7 so paletteLen == 9 (exact 4-bit gather-write compatible)
+            for (int i = 0; i < extras.length; i++) {
+                final int pos12 = ((i + 1) & 3) * 4 + ((((i + 1) >>> 2) & 3) << 6);
+                sec.setByIndex(pos12, extras[i]);
+            }
+            assertTrue(sec.isDirectGatherWriteCompatible(), "9-entry 4-bit flat slice must be gather-write compatible");
+
+            // Overwrite voxel 0 back to ord==0 (STONE) so octant 0 becomes all-ord==0
+            final BlockState prev = sec.getAndSet(0, 0, 0, stone);
+            assertEquals(dirt, prev);
+            assertEquals(0, sec.dirtyCount());
+
+            // Seal must recompute exact octreeMask64 (clearing octant 0 bit) so CBIT T6b never fails on reload
+            sec.sealExclusiveFlatMutable();
+            assertEquals(0L, sec.octreeMask64() & 1L, "CBIT T6b: octant 0 bit must be cleared when overwritten back to ord==0");
+
+            // 2. Exclusive flat ProtoChunk slice must absorb applyMappedOreBatch and applyCoalescedOreRuns in-place
+            final GoldLeafOffHeapBlockSectionBacking oreSec = GoldLeafOffHeapBlockSectionBacking.fromUniformToActiveSlab(
+                stone, dirt, 4095, true, "minecraft:overworld", arena
+            );
+            assertNotNull(oreSec);
+            final int ironId = Block.getId(ironOre);
+            final int coalId = Block.getId(coalOre);
+            final int[] batchPos = new int[] { 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+            final int[] palRepl = new int[] { ironId, -1 };
+            final int mutatedBatch = oreSec.applyMappedOreBatch(batchPos, batchPos.length, palRepl, id -> -1);
+            assertEquals(batchPos.length, mutatedBatch);
+            assertEquals(0, oreSec.dirtyCount(), "applyMappedOreBatch on exclusiveFlatMutable must write in-place with 0 dirty overlay");
+            for (final int p : batchPos) {
+                assertEquals(ironOre, oreSec.getByIndex(p));
+            }
+
+            final int[] coalPos = new int[] { 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 };
+            final int[] runOff = new int[] { 0 };
+            final int[] runLen = new int[] { coalPos.length };
+            final int[] runVein = new int[] { 0 };
+            final int[][] veinPalRepl = new int[][] { new int[] { coalId, -1, -1 } };
+            final int mutatedCoal = oreSec.applyCoalescedOreRuns(
+                coalPos, runOff, runLen, runVein, 1, coalPos.length, veinPalRepl, (v, id) -> -1
+            );
+            assertEquals(coalPos.length, mutatedCoal);
+            assertEquals(0, oreSec.dirtyCount(), "applyCoalescedOreRuns on exclusiveFlatMutable must write in-place with 0 dirty overlay");
+            for (final int p : coalPos) {
+                assertEquals(coalOre, oreSec.getByIndex(p));
+            }
+            assertEquals(stone, oreSec.getByIndex(0));
+            assertEquals(dirt, oreSec.getByIndex(4095));
+
+            sec.onDetachedFromContainer();
+            oreSec.onDetachedFromContainer();
+            QsbrReclaimer.drainQuiescentForTests();
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+            GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        }
+    }
+
+    @Test
+    void flatBitpackCompressesToDeltaRoaringWithPooledScratch() {
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 4);
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState ironOre = Blocks.IRON_ORE.defaultBlockState();
+        final BlockState dirt = Blocks.DIRT.defaultBlockState();
+        try {
+            final GoldLeafOffHeapBlockSectionBacking sec = GoldLeafOffHeapBlockSectionBacking.fromUniformToActiveSlab(
+                stone, dirt, 0, true, "minecraft:overworld", arena
+            );
+            assertNotNull(sec);
+            assertTrue(sec.isFlatBitpack(), "FlatBitPack backing must report isFlatBitpack() == true");
+            for (int i = 1; i <= 16; i++) {
+                sec.setByIndex(i, ironOre);
+            }
+            sec.sealExclusiveFlatMutable();
+            final LcaBlockSection.EncodeScratch scratch = new LcaBlockSection.EncodeScratch();
+            final LcaBlockSection encoded = sec.toMaterializedLcaSection(scratch);
+            assertNotNull(encoded);
+            assertTrue(
+                encoded.payloadByteLength() < sec.payloadLength(),
+                "On-disk Delta-Roaring encode (" + encoded.payloadByteLength() + " B) must compress below 2 KiB RAM flat slice"
+            );
+            final int[] expected = new int[4096];
+            final int[] actualOrds = new int[4096];
+            final int[] actual = new int[4096];
+            sec.materializeRuntimeVoxelsInto(null, expected);
+            encoded.materializeOrdinals(actualOrds);
+            final int[] encPal = encoded.paletteRuntimeIds();
+            for (int i = 0; i < 4096; i++) {
+                actual[i] = encPal[actualOrds[i]];
+            }
+            org.junit.jupiter.api.Assertions.assertArrayEquals(expected, actual);
+
+            sec.onDetachedFromContainer();
+            QsbrReclaimer.drainQuiescentForTests();
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+            GoldLeafOffHeapBlockSectionBacking.drainDirtyOverlayPoolForShutdown();
+        }
+    }
+
+    @Test
+    void cpuWriterSlabReusesFromSharedPoolAndDrainsAfterRetire() {
+        final long baselineReserved = NativeOffHeapAllocator.totalReservedOffHeapBytes();
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 4);
+        try {
+            final GoldLeafActivePinnedArena.ActiveSlab first = arena.tryCheckoutWriterSlab(-1, 2048);
+            assertNotNull(first);
+            first.retainSliceManual(2048);
+            arena.returnWriterSlab(first);
+            // Partially-filled slab with live slices stays reusable in shared temporal-cohort DeviceWriterPool
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            assertEquals(0, arena.retiredLiveSlabCount(), "Trim must not prematurely retire partially-filled CPU writer slabs with live slices");
+            final GoldLeafActivePinnedArena.ActiveSlab second = arena.tryCheckoutWriterSlab(-1, 2048);
+            org.junit.jupiter.api.Assertions.assertSame(first, second, "Shared CPU writer pool must reuse partial slab");
+            second.releaseSliceManual(2048);
+            second.retire();
+
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            assertEquals(0L, arena.liveOffHeapBytes(), "Retired idle CPU writer slab must drain on trimPooledSlabs");
+            assertEquals(baselineReserved, NativeOffHeapAllocator.totalReservedOffHeapBytes());
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+            QsbrReclaimer.drainQuiescentForTests();
+        }
+    }
 }

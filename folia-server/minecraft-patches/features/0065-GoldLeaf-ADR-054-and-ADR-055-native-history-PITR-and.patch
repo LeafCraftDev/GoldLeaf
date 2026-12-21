@@ -5,8 +5,30 @@ Subject: [PATCH] GoldLeaf: ADR-054 and ADR-055 native history PITR and causal
  audit SPI hooks
 
 
+diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
+index d13d3d7995ad40a2915e2058efc336135d40f524..1b4ff63950f1814b79d1a5e6716b5edce896cc07 100644
+--- a/net/minecraft/server/PlayerAdvancements.java
++++ b/net/minecraft/server/PlayerAdvancements.java
+@@ -142,8 +142,16 @@ public class PlayerAdvancements {
+         try {
+             FileUtil.createDirectoriesSafe(this.playerSavePath.getParent());
+ 
++            final String jsonString = GSON.toJson(json);
+             try (Writer outputWriter = Files.newBufferedWriter(this.playerSavePath, StandardCharsets.UTF_8)) {
+-                GSON.toJson(json, GSON.newJsonWriter(outputWriter));
++                outputWriter.write(jsonString);
++            }
++            if (io.papermc.paper.spi.PaperHistorySpi.isSnapshotsActive() && this.player != null) { // GoldLeaf - ADR-054 player advancements PITR staging
++                io.papermc.paper.spi.PaperHistorySpi.onPlayerAuxDataSaved(
++                    this.player.getUUID(),
++                    "advancements/" + this.player.getStringUUID() + ".json",
++                    jsonString.getBytes(StandardCharsets.UTF_8)
++                );
+             }
+         } catch (IOException | JsonIOException e) {
+             LOGGER.error("Couldn't save player advancements to {}", this.playerSavePath, e);
 diff --git a/net/minecraft/server/level/ServerPlayerGameMode.java b/net/minecraft/server/level/ServerPlayerGameMode.java
-index ec3ed04efcb214f688f6c0809f72678a888e3f5e..3bdc0ae2f50349107a487f930fb4684a7524153c 100644
+index ec3ed04efcb214f688f6c0809f72678a888e3f5e..a6d3e32943545ec0f517ae9eee326f9fe770b20b 100644
 --- a/net/minecraft/server/level/ServerPlayerGameMode.java
 +++ b/net/minecraft/server/level/ServerPlayerGameMode.java
 @@ -220,6 +220,11 @@ public class ServerPlayerGameMode {
@@ -21,20 +43,28 @@ index ec3ed04efcb214f688f6c0809f72678a888e3f5e..3bdc0ae2f50349107a487f930fb4684a
                  // CraftBukkit start
                  org.bukkit.event.player.PlayerInteractEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.callPlayerInteractEvent(this.player, org.bukkit.event.block.Action.LEFT_CLICK_BLOCK, pos, direction, this.player.getInventory().getSelectedItem(), InteractionHand.MAIN_HAND);
                  if (event.isCancelled()) {
-@@ -433,6 +438,12 @@ public class ServerPlayerGameMode {
+@@ -424,6 +429,7 @@ public class ServerPlayerGameMode {
+         org.bukkit.block.BlockState bState = bblock.getState();
+         this.level.getCurrentWorldData().captureDrops = new java.util.ArrayList<>(); // Folia - region threading
+         // CraftBukkit end
++        final byte[] goldleaf$beNbt = io.papermc.paper.spi.PaperHistorySpi.encodeBlockEntity(this.level, pos, state); // GoldLeaf - ADR-055 pre-removal block-entity NBT (0-alloc for plain blocks)
+         BlockState adjustedState = block.playerWillDestroy(this.level, pos, state, this.player);
+         boolean changed = this.level.removeBlock(pos, false);
+         if (SharedConstants.DEBUG_BLOCK_BREAK) {
+@@ -433,6 +439,12 @@ public class ServerPlayerGameMode {
          boolean forwardedOptimisticBreak = false;
          if (changed) {
              block.destroy(this.level, pos, adjustedState);
 +            if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive()) { // GoldLeaf - ADR-055 zero-alloc action audit
 +                io.papermc.paper.spi.PaperHistorySpi.onBlockBreak(
 +                    this.level, pos, this.player.getUUID(), this.player.getScoreboardName(),
-+                    adjustedState, this.level.getBlockState(pos), 0L
++                    adjustedState, this.level.getBlockState(pos), 0L, goldleaf$beNbt
 +                );
 +            }
              final io.papermc.paper.threadedregions.spi.RegionShardArbitrator shardArbitrator =
                  io.papermc.paper.threadedregions.spi.RegionShardArbitrator.get();
              if (shardArbitrator != null) {
-@@ -543,6 +554,13 @@ public class ServerPlayerGameMode {
+@@ -543,6 +555,13 @@ public class ServerPlayerGameMode {
          final ServerPlayer player, final Level level, final ItemStack itemStack, final InteractionHand hand, final BlockHitResult hitResult
      ) {
          BlockPos pos = hitResult.getBlockPos();
@@ -100,11 +130,181 @@ index bb4104c19e930bcc8f6f43bea094e135997130cb..5a6d6bc1a4c81f6309d9b68c7dd7c0d1
  
          // CraftBukkit end
  
+diff --git a/net/minecraft/stats/ServerStatsCounter.java b/net/minecraft/stats/ServerStatsCounter.java
+index 55174de7b5ef04103b8814bf0d9f557a91199ed8..70fb51e3ab0aee31b63240f9b3aad81947f28ffc 100644
+--- a/net/minecraft/stats/ServerStatsCounter.java
++++ b/net/minecraft/stats/ServerStatsCounter.java
+@@ -93,8 +93,22 @@ public class ServerStatsCounter extends StatsCounter {
+         try {
+             FileUtil.createDirectoriesSafe(this.file.getParent());
+ 
++            final String jsonString = GSON.toJson(this.toJson());
+             try (Writer writer = Files.newBufferedWriter(this.file, StandardCharsets.UTF_8)) {
+-                GSON.toJson(this.toJson(), GSON.newJsonWriter(writer));
++                writer.write(jsonString);
++            }
++            if (io.papermc.paper.spi.PaperHistorySpi.isSnapshotsActive() && this.file.getFileName() != null) { // GoldLeaf - ADR-054 player stats PITR staging
++                final String fileName = this.file.getFileName().toString();
++                if (fileName.endsWith(".json")) {
++                    try {
++                        final java.util.UUID pid = java.util.UUID.fromString(fileName.substring(0, fileName.length() - 5));
++                        io.papermc.paper.spi.PaperHistorySpi.onPlayerAuxDataSaved(
++                            pid, "stats/" + fileName, jsonString.getBytes(StandardCharsets.UTF_8)
++                        );
++                    } catch (final IllegalArgumentException ignoredInvalidUuid) {
++                        // Non-UUID stat file ignored cleanly
++                    }
++                }
+             }
+         } catch (IOException | JsonIOException e) {
+             LOGGER.error("Couldn't save stats to {}", this.file, e);
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index 23e2f153202058cc5ee7ee92c60248f2ec979cca..85437499acdcd36e4b7f6b68ff4c722731426207 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1991,6 +1991,21 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+ 
+                 afterEvent.run();
+                 // Paper end
++                if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive()
++                    && !(this instanceof net.minecraft.server.level.ServerPlayer)
++                    && !(this instanceof net.minecraft.world.entity.decoration.ArmorStand)) { // GoldLeaf - ADR-055 entity kill audit
++                    final byte[] goldleaf$entityNbt = io.papermc.paper.spi.PaperHistorySpi.encodeEntityForRollback(this);
++                    final String goldleaf$typeKey = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(this.getType()).toString();
++                    io.papermc.paper.spi.PaperHistorySpi.onEntityKill(
++                        serverLevel,
++                        this.blockPosition(),
++                        io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorUuid(source),
++                        io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorName(source),
++                        goldleaf$typeKey,
++                        0L,
++                        goldleaf$entityNbt
++                    );
++                }
+ 
+                 if (sourceEntity == null || sourceEntity.killedEntity(serverLevel, this, source)) {
+                     this.gameEvent(GameEvent.ENTITY_DIE);
+diff --git a/net/minecraft/world/entity/decoration/ArmorStand.java b/net/minecraft/world/entity/decoration/ArmorStand.java
+index 0ffcf91694269568ae5e63cbd325e622323e220e..ddef8b6d1d792332974d519d6c84f791db747028 100644
+--- a/net/minecraft/world/entity/decoration/ArmorStand.java
++++ b/net/minecraft/world/entity/decoration/ArmorStand.java
+@@ -355,7 +355,10 @@ public class ArmorStand extends LivingEntity {
+             // CraftBukkit end
+             // Paper start - avoid duplicate event call
+             org.bukkit.event.entity.EntityDeathEvent event = this.brokenByAnything(level, source);
+-            if (!event.isCancelled()) this.kill(level, source, false); // CraftBukkit
++            if (!event.isCancelled()) {
++                this.goldleaf$recordArmorStandBreak(level, source);
++                this.kill(level, source, false); // CraftBukkit
++            }
+             // Paper end
+             return false;
+         }
+@@ -395,6 +398,7 @@ public class ArmorStand extends LivingEntity {
+                 return false;
+             } else {
+                 if (source.isCreativePlayer()) {
++                    this.goldleaf$recordArmorStandBreak(level, source);
+                     this.playBrokenSound();
+                     this.showBreakingParticles();
+                     this.kill(level, source); // CraftBukkit
+@@ -409,7 +413,10 @@ public class ArmorStand extends LivingEntity {
+                 } else {
+                     org.bukkit.event.entity.EntityDeathEvent event = this.brokenByPlayer(level, source); // Paper
+                     this.showBreakingParticles();
+-                    if (!event.isCancelled()) this.kill(level, source, false); // Paper - we still need to kill to follow vanilla logic (emit the game event etc...)
++                    if (!event.isCancelled()) {
++                        this.goldleaf$recordArmorStandBreak(level, source);
++                        this.kill(level, source, false); // Paper - we still need to kill to follow vanilla logic (emit the game event etc...)
++                    }
+                 }
+ 
+                 return true;
+@@ -417,6 +424,23 @@ public class ArmorStand extends LivingEntity {
+         }
+     }
+ 
++    // GoldLeaf start - ADR-055 armor stand break audit
++    private void goldleaf$recordArmorStandBreak(final ServerLevel level, final DamageSource source) {
++        if (!io.papermc.paper.spi.PaperHistorySpi.isActionsActive()) {
++            return;
++        }
++        io.papermc.paper.spi.PaperHistorySpi.onHangingBreak(
++            level,
++            this.blockPosition(),
++            io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorUuid(source),
++            io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorName(source),
++            net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(this.getType()).toString(),
++            0L,
++            io.papermc.paper.spi.PaperHistorySpi.encodeEntityForRollback(this)
++        );
++    }
++    // GoldLeaf end - ADR-055 armor stand break audit
++
+     @Override
+     public void handleEntityEvent(final @EntityEvent.Value byte id) {
+         if (id == EntityEvent.ARMORSTAND_WOBBLE) {
+@@ -463,7 +487,10 @@ public class ArmorStand extends LivingEntity {
+         if (health <= 0.5F) {
+             // Paper start - avoid duplicate event call
+             org.bukkit.event.entity.EntityDeathEvent event = this.brokenByAnything(level, source);
+-            if (!event.isCancelled()) this.kill(level, source, false); // CraftBukkit
++            if (!event.isCancelled()) {
++                this.goldleaf$recordArmorStandBreak(level, source);
++                this.kill(level, source, false); // CraftBukkit
++            }
+             // Paper end
+         } else {
+             this.setHealth(health);
+diff --git a/net/minecraft/world/entity/decoration/BlockAttachedEntity.java b/net/minecraft/world/entity/decoration/BlockAttachedEntity.java
+index 0526ac2faf920185ec8079d7f5b7969b92a8b2c0..7834cfd950d72671c7c899a9cc94cdeedf87d261 100644
+--- a/net/minecraft/world/entity/decoration/BlockAttachedEntity.java
++++ b/net/minecraft/world/entity/decoration/BlockAttachedEntity.java
+@@ -163,6 +163,17 @@ public abstract class BlockAttachedEntity extends Entity {
+                 return true;
+             }
+             // CraftBukkit end
++            if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive()) { // GoldLeaf - ADR-055 hanging break audit
++                io.papermc.paper.spi.PaperHistorySpi.onHangingBreak(
++                    level,
++                    this.pos,
++                    io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorUuid(source),
++                    io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorName(source),
++                    net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(this.getType()).toString(),
++                    0L,
++                    io.papermc.paper.spi.PaperHistorySpi.encodeEntityForRollback(this)
++                );
++            }
+             this.kill(level, source); // Paper - Backport MC-311924 fix
+             this.markHurt();
+             this.dropItem(level, source.getEntity());
+diff --git a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecartContainer.java b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecartContainer.java
+index d3651110e15e8e1ad530df4bb4c05dbc73a79a63..9a6192f100501373991146c4d7f4fa86bbbb379a 100644
+--- a/net/minecraft/world/entity/vehicle/minecart/AbstractMinecartContainer.java
++++ b/net/minecraft/world/entity/vehicle/minecart/AbstractMinecartContainer.java
+@@ -35,6 +35,17 @@ public abstract class AbstractMinecartContainer extends AbstractMinecart impleme
+ 
+     @Override
+     public void destroy(final ServerLevel level, final DamageSource source) {
++        if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive()) { // GoldLeaf - ADR-055 container minecart break audit (preserves velocity + items)
++            io.papermc.paper.spi.PaperHistorySpi.onEntityKill(
++                level,
++                this.blockPosition(),
++                io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorUuid(source),
++                io.papermc.paper.spi.PaperHistorySpi.resolveDamageActorName(source),
++                net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(this.getType()).toString(),
++                0L,
++                io.papermc.paper.spi.PaperHistorySpi.encodeEntityForRollback(this)
++            );
++        }
+         super.destroy(level, source);
+         this.chestVehicleDestroyed(source, level, this);
+     }
 diff --git a/net/minecraft/world/inventory/AbstractContainerMenu.java b/net/minecraft/world/inventory/AbstractContainerMenu.java
-index bb584da75d693254a9843fc1c856bacfcdd7d149..cd1d905ac87bfd06dcdacdd1ec00a5e801b1ae1f 100644
+index bb584da75d693254a9843fc1c856bacfcdd7d149..11f67364eb23c8756759bb827081377c439f1076 100644
 --- a/net/minecraft/world/inventory/AbstractContainerMenu.java
 +++ b/net/minecraft/world/inventory/AbstractContainerMenu.java
-@@ -384,6 +384,29 @@ public abstract class AbstractContainerMenu {
+@@ -384,6 +384,36 @@ public abstract class AbstractContainerMenu {
      }
  
      public void clicked(final int slotIndex, final int buttonNum, final ContainerInput containerInput, final Player player) {
@@ -115,6 +315,7 @@ index bb584da75d693254a9843fc1c856bacfcdd7d149..cd1d905ac87bfd06dcdacdd1ec00a5e8
 +            && this.slots.size() <= 128;
 +        int[] beforeItemIds = null;
 +        int[] beforeCounts = null;
++        ItemStack[] beforeCustomStacks = null;
 +        if (auditContainer) {
 +            final int n = this.slots.size();
 +            beforeItemIds = new int[n];
@@ -126,6 +327,12 @@ index bb584da75d693254a9843fc1c856bacfcdd7d149..cd1d905ac87bfd06dcdacdd1ec00a5e8
 +                    if (!st.isEmpty()) {
 +                        beforeItemIds[i] = BuiltInRegistries.ITEM.getId(st.getItem());
 +                        beforeCounts[i] = st.getCount();
++                        if (!st.getComponentsPatch().isEmpty()) {
++                            if (beforeCustomStacks == null) {
++                                beforeCustomStacks = new ItemStack[n];
++                            }
++                            beforeCustomStacks[i] = st.copyWithCount(1);
++                        }
 +                    }
 +                }
 +            }
@@ -134,7 +341,7 @@ index bb584da75d693254a9843fc1c856bacfcdd7d149..cd1d905ac87bfd06dcdacdd1ec00a5e8
          try {
              this.doClick(slotIndex, buttonNum, containerInput, player);
          } catch (Exception e) {
-@@ -397,6 +420,55 @@ public abstract class AbstractContainerMenu {
+@@ -397,6 +427,68 @@ public abstract class AbstractContainerMenu {
              category.setDetail("Type", containerInput);
              throw new ReportedException(report);
          }
@@ -152,7 +359,11 @@ index bb584da75d693254a9843fc1c856bacfcdd7d149..cd1d905ac87bfd06dcdacdd1ec00a5e8
 +                final int afterCount = after.isEmpty() ? 0 : after.getCount();
 +                final int prevId = beforeItemIds[i];
 +                final int prevCount = beforeCounts[i];
-+                if (afterId == prevId && afterCount == prevCount) {
++                final ItemStack prevCustom = beforeCustomStacks != null ? beforeCustomStacks[i] : null;
++                final boolean afterHasCustom = !after.isEmpty() && !after.getComponentsPatch().isEmpty();
++                final boolean sameComponents = (prevCustom == null && !afterHasCustom)
++                    || (prevCustom != null && afterHasCustom && ItemStack.isSameItemSameComponents(prevCustom, after));
++                if (afterId == prevId && afterCount == prevCount && sameComponents) {
 +                    continue;
 +                }
 +                net.minecraft.core.BlockPos containerPos = null;
@@ -168,19 +379,28 @@ index bb584da75d693254a9843fc1c856bacfcdd7d149..cd1d905ac87bfd06dcdacdd1ec00a5e8
 +                if (containerPos == null) {
 +                    continue;
 +                }
-+                if (afterId == prevId) {
++                if (afterId == prevId && sameComponents) {
++                    final byte[] meta = afterHasCustom
++                        ? io.papermc.paper.spi.PaperHistorySpi.encodeItemComponents(serverLevel, after)
++                        : null;
 +                    io.papermc.paper.spi.PaperHistorySpi.onContainerTransfer(
-+                        serverLevel, containerPos, sp.getUUID(), sp.getScoreboardName(), afterId, afterCount - prevCount, 0L
++                        serverLevel, containerPos, sp.getUUID(), sp.getScoreboardName(), afterId, afterCount - prevCount, 0L, meta
 +                    );
 +                } else {
 +                    if (prevCount > 0) {
++                        final byte[] prevMeta = prevCustom != null
++                            ? io.papermc.paper.spi.PaperHistorySpi.encodeItemComponents(serverLevel, prevCustom)
++                            : null;
 +                        io.papermc.paper.spi.PaperHistorySpi.onContainerTransfer(
-+                            serverLevel, containerPos, sp.getUUID(), sp.getScoreboardName(), prevId, -prevCount, 0L
++                            serverLevel, containerPos, sp.getUUID(), sp.getScoreboardName(), prevId, -prevCount, 0L, prevMeta
 +                        );
 +                    }
 +                    if (afterCount > 0) {
++                        final byte[] afterMeta = afterHasCustom
++                            ? io.papermc.paper.spi.PaperHistorySpi.encodeItemComponents(serverLevel, after)
++                            : null;
 +                        io.papermc.paper.spi.PaperHistorySpi.onContainerTransfer(
-+                            serverLevel, containerPos, sp.getUUID(), sp.getScoreboardName(), afterId, afterCount, 0L
++                            serverLevel, containerPos, sp.getUUID(), sp.getScoreboardName(), afterId, afterCount, 0L, afterMeta
 +                        );
 +                    }
 +                }
@@ -190,6 +410,29 @@ index bb584da75d693254a9843fc1c856bacfcdd7d149..cd1d905ac87bfd06dcdacdd1ec00a5e8
      }
  
      private void doClick(final int slotIndex, final int buttonNum, final ContainerInput containerInput, final Player player) {
+diff --git a/net/minecraft/world/item/ArmorStandItem.java b/net/minecraft/world/item/ArmorStandItem.java
+index 9ed039c323cccf163e7b3f39d73fcc7e3b5c663c..98850aa5e4ae630b37d81e49d01295f993395d4d 100644
+--- a/net/minecraft/world/item/ArmorStandItem.java
++++ b/net/minecraft/world/item/ArmorStandItem.java
+@@ -54,6 +54,18 @@ public class ArmorStandItem extends Item {
+                 }
+                 // CraftBukkit end
+                 serverLevel.addFreshEntityWithPassengers(entity);
++                if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive()) { // GoldLeaf - ADR-055 armor stand place audit
++                    final net.minecraft.world.entity.player.Player placer = context.getPlayer();
++                    io.papermc.paper.spi.PaperHistorySpi.onHangingPlace(
++                        serverLevel,
++                        entity.blockPosition(),
++                        placer != null ? placer.getUUID() : null,
++                        placer != null ? placer.getScoreboardName() : "#armor_stand",
++                        net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString(),
++                        0L,
++                        io.papermc.paper.spi.PaperHistorySpi.encodeEntityForRollback(entity)
++                    );
++                }
+                 level.playSound(null, entity.getX(), entity.getY(), entity.getZ(), SoundEvents.ARMOR_STAND_PLACE, SoundSource.BLOCKS, 0.75F, 0.8F);
+                 entity.gameEvent(GameEvent.ENTITY_PLACE, context.getPlayer());
+             }
 diff --git a/net/minecraft/world/item/BlockItem.java b/net/minecraft/world/item/BlockItem.java
 index 68f1e9483b93ef071877a4c99f4bd14e0d363145..3d7312e67b322af5045e848bc43ae4d438a9b412 100644
 --- a/net/minecraft/world/item/BlockItem.java
@@ -281,8 +524,30 @@ index 39b43b87985e324d0fa5017a1baa4c8b8373ac58..8bd06230f751d65295615571beeb7521
              level.gameEvent(player, GameEvent.BLOCK_CHANGE, pos);
              if (player != null) {
                  context.getItemInHand().hurtAndBreak(1, player, context.getHand().asEquipmentSlot());
+diff --git a/net/minecraft/world/item/HangingEntityItem.java b/net/minecraft/world/item/HangingEntityItem.java
+index 56a048740794db66917c2975a65d9d8fc5a8dc36..87dc51b2b4b84006bd2e5852c2879d8b6ee51418 100644
+--- a/net/minecraft/world/item/HangingEntityItem.java
++++ b/net/minecraft/world/item/HangingEntityItem.java
+@@ -81,6 +81,17 @@ public class HangingEntityItem extends Item {
+                 entity.playPlacementSound();
+                 level.gameEvent(player, GameEvent.ENTITY_PLACE, entity.position());
+                 level.addFreshEntity(entity);
++                if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive() && level instanceof net.minecraft.server.level.ServerLevel serverLevel) { // GoldLeaf - ADR-055 hanging place audit
++                    io.papermc.paper.spi.PaperHistorySpi.onHangingPlace(
++                        serverLevel,
++                        blockPos,
++                        player != null ? player.getUUID() : null,
++                        player != null ? player.getScoreboardName() : "#hanging",
++                        net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString(),
++                        0L,
++                        io.papermc.paper.spi.PaperHistorySpi.encodeEntityForRollback(entity)
++                    );
++                }
+             }
+ 
+             itemInHand.shrink(1);
 diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
-index ff1e44938f1bd515420f14d88204180ea97e71f6..5c16bbbf6bb1cdd50563bb7787a8b167cba6d0e4 100644
+index ff1e44938f1bd515420f14d88204180ea97e71f6..3340f8f837bca48ded24eac67fcf173386bffaef 100644
 --- a/net/minecraft/world/level/ServerExplosion.java
 +++ b/net/minecraft/world/level/ServerExplosion.java
 @@ -588,6 +588,28 @@ public class ServerExplosion implements Explosion {
@@ -314,16 +579,20 @@ index ff1e44938f1bd515420f14d88204180ea97e71f6..5c16bbbf6bb1cdd50563bb7787a8b167
          for (BlockPos pos : targetBlocks) {
              // CraftBukkit start - TNTPrimeEvent
              BlockState state = this.level.getBlockState(pos);
-@@ -603,6 +625,15 @@ public class ServerExplosion implements Explosion {
+@@ -602,7 +624,19 @@ public class ServerExplosion implements Explosion {
+             }
              // CraftBukkit end
  
++            final byte[] goldleaf$beNbt = goldleaf$explosionCauseId != 0L
++                ? io.papermc.paper.spi.PaperHistorySpi.encodeBlockEntity(this.level, pos, state)
++                : null; // GoldLeaf - ADR-055 pre-explosion block-entity NBT (0-alloc for plain blocks)
              this.level.getBlockState(pos).onExplosionHit(this.level, pos, this, (stackx, position) -> addOrAppendStack(stacks, stackx, position));
 +            if (goldleaf$explosionCauseId != 0L && !state.isAir()) {
 +                final BlockState afterState = this.level.getBlockState(pos);
 +                if (afterState != state) {
 +                    io.papermc.paper.spi.PaperHistorySpi.onBlockBreak(
 +                        this.level, pos, goldleaf$explosionActorUuid, goldleaf$explosionActorName,
-+                        state, afterState, goldleaf$explosionCauseId
++                        state, afterState, goldleaf$explosionCauseId, goldleaf$beNbt
 +                    );
 +                }
 +            }
@@ -331,11 +600,10 @@ index ff1e44938f1bd515420f14d88204180ea97e71f6..5c16bbbf6bb1cdd50563bb7787a8b167
  
          for (ServerExplosion.StackCollector stack : stacks) {
 diff --git a/net/minecraft/world/level/block/FireBlock.java b/net/minecraft/world/level/block/FireBlock.java
-index c8b1e2bc7a83ea95635cf9bdcf7e189144e5b45d..d1006c6a9f779bf03fbf7cee05856834cdb67e38 100644
+index c8b1e2bc7a83ea95635cf9bdcf7e189144e5b45d..a5b9ee1e2386c8af8235c371a709ea90c3a271e0 100644
 --- a/net/minecraft/world/level/block/FireBlock.java
 +++ b/net/minecraft/world/level/block/FireBlock.java
-@@ -220,8 +220,14 @@ public class FireBlock extends BaseFireBlock {
-                                             if (org.bukkit.craftbukkit.event.CraftEventFactory.callBlockIgniteEvent(level, testPos, pos).isCancelled()) {
+@@ -221,7 +221,13 @@ public class FireBlock extends BaseFireBlock {
                                                  continue;
                                              }
  
@@ -350,73 +618,95 @@ index c8b1e2bc7a83ea95635cf9bdcf7e189144e5b45d..d1006c6a9f779bf03fbf7cee05856834
                                          }
                                          // CraftBukkit end
                                      }
-@@ -282,6 +288,11 @@ public class FireBlock extends BaseFireBlock {
+@@ -272,6 +278,9 @@ public class FireBlock extends BaseFireBlock {
+                 return;
+             }
+             // CraftBukkit end
++            final byte[] goldleaf$beNbt = (io.papermc.paper.spi.PaperHistorySpi.isActionsActive() && level instanceof net.minecraft.server.level.ServerLevel beLevel)
++                ? io.papermc.paper.spi.PaperHistorySpi.encodeBlockEntity(beLevel, pos, oldState)
++                : null; // GoldLeaf - ADR-055 pre-burn block-entity NBT
+             if (random.nextInt(age + 10) < 5 && !level.isRainingAt(pos)) {
+                 int newAge = Math.min(age + random.nextInt(5) / 4, 15);
+                 // Paper start - Add BlockSpreadEvent for fire spread
+@@ -282,6 +291,11 @@ public class FireBlock extends BaseFireBlock {
              } else {
                  if (!oldState.is(Blocks.TNT)) level.removeBlock(pos, false); // Paper - TNTPrimeEvent; We might be cancelling it below, move the setAir down
              }
 +            if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive() && level instanceof net.minecraft.server.level.ServerLevel serverLevel) { // GoldLeaf - ADR-055 fire burn audit
 +                io.papermc.paper.spi.PaperHistorySpi.onBlockBreak(
-+                    serverLevel, pos, null, "#fire", oldState, level.getBlockState(pos), 0L
++                    serverLevel, pos, null, "#fire", oldState, level.getBlockState(pos), 0L, goldleaf$beNbt
 +                );
 +            }
  
              Block block = oldState.getBlock();
              if (block instanceof TntBlock) {
 diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-index 6c509554015fa25eebc174450f7dff0b8ec7e75a..1dc3a854137597711d9adfce504c4874dad420b7 100644
+index 20c32ed6112f7855888306425df4b18aa765f178..016cac3a07b41b13a5b80b90d4b18b1465fceb14 100644
 --- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-@@ -284,9 +284,23 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -281,9 +281,29 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
                      }
                  }
  
 +                final net.minecraft.world.item.Item movedItemType = movedItem.getItem(); // GoldLeaf - ADR-055 capture item before addItem shrinks stack
++                final ItemStack movedCustomCopy = (io.papermc.paper.spi.PaperHistorySpi.isActionsActive() && !movedItem.getComponentsPatch().isEmpty())
++                    ? movedItem.copyWithCount(1)
++                    : null; // GoldLeaf - ADR-055 zero-alloc custom component snapshot
                  final ItemStack remainingItem = addItem(hopper, destination, movedItem, direction);
                  final int remainingItemCount = remainingItem.getCount();
                  if (remainingItemCount != movedItemCount) {
 +                    if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive() && level instanceof net.minecraft.server.level.ServerLevel serverLevel) { // GoldLeaf - ADR-055 native hopper audit (preserves hopper.disable-move-event)
 +                        final int transferred = movedItemCount - remainingItemCount;
 +                        final int itemId = net.minecraft.core.registries.BuiltInRegistries.ITEM.getId(movedItemType);
++                        final byte[] itemMeta = movedCustomCopy != null
++                            ? io.papermc.paper.spi.PaperHistorySpi.encodeItemComponents(serverLevel, movedCustomCopy)
++                            : null;
 +                        io.papermc.paper.spi.PaperHistorySpi.onContainerTransfer(
-+                            serverLevel, hopper.getBlockPos(), null, "#hopper", itemId, -transferred, 0L
++                            serverLevel, hopper.getBlockPos(), null, "#hopper", itemId, -transferred, 0L, itemMeta
 +                        );
 +                        final BlockPos destPos = goldleaf$resolveContainerPos(destination);
 +                        if (destPos != null) {
 +                            io.papermc.paper.spi.PaperHistorySpi.onContainerTransfer(
-+                                serverLevel, destPos, null, "#hopper", itemId, transferred, 0L
++                                serverLevel, destPos, null, "#hopper", itemId, transferred, 0L, itemMeta
 +                            );
 +                        }
 +                    }
                      origItemStack = origItemStack.copy(true);
                      origItemStack.setCount(originalItemCount);
                      if (!origItemStack.isEmpty()) {
-@@ -323,9 +337,25 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -320,9 +340,31 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
              }
          }
  
 +        final net.minecraft.world.item.Item movedItemType = movedItem.getItem(); // GoldLeaf - ADR-055 capture item before addItem shrinks stack
++        final ItemStack movedCustomCopy = (io.papermc.paper.spi.PaperHistorySpi.isActionsActive() && !movedItem.getComponentsPatch().isEmpty())
++            ? movedItem.copyWithCount(1)
++            : null; // GoldLeaf - ADR-055 zero-alloc custom component snapshot
          final ItemStack remainingItem = addItem(container, hopper, movedItem, null);
          final int remainingItemCount = remainingItem.getCount();
          if (remainingItemCount != movedItemCount) {
 +            if (io.papermc.paper.spi.PaperHistorySpi.isActionsActive() && level instanceof net.minecraft.server.level.ServerLevel serverLevel) { // GoldLeaf - ADR-055 native hopper audit (preserves hopper.disable-move-event)
 +                final int transferred = movedItemCount - remainingItemCount;
 +                final int itemId = net.minecraft.core.registries.BuiltInRegistries.ITEM.getId(movedItemType);
++                final byte[] itemMeta = movedCustomCopy != null
++                    ? io.papermc.paper.spi.PaperHistorySpi.encodeItemComponents(serverLevel, movedCustomCopy)
++                    : null;
 +                final BlockPos srcPos = goldleaf$resolveContainerPos(container);
 +                if (srcPos != null) {
 +                    io.papermc.paper.spi.PaperHistorySpi.onContainerTransfer(
-+                        serverLevel, srcPos, null, "#hopper", itemId, -transferred, 0L
++                        serverLevel, srcPos, null, "#hopper", itemId, -transferred, 0L, itemMeta
 +                    );
 +                }
 +                if (hopper instanceof BlockEntity hopperBe) {
 +                    io.papermc.paper.spi.PaperHistorySpi.onContainerTransfer(
-+                        serverLevel, hopperBe.getBlockPos(), null, "#hopper", itemId, transferred, 0L
++                        serverLevel, hopperBe.getBlockPos(), null, "#hopper", itemId, transferred, 0L, itemMeta
 +                    );
 +                }
 +            }
              origItemStack = origItemStack.copy(true);
              origItemStack.setCount(originalItemCount);
              if (!origItemStack.isEmpty()) {
-@@ -353,6 +383,23 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -350,6 +392,23 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
          return false;
      }
  
@@ -458,10 +748,10 @@ index 19cc33503f303c6965c02f37b81531955350706f..bf1cea969406f75d0b8969f41ac2a4b3
          return result.asImmutable();
      }
 diff --git a/net/minecraft/world/level/block/piston/PistonBaseBlock.java b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
-index c5139f5dd5517fbee26c0f2ba65814b478352ad6..42d72b91bd93c4f8048fc3985c0fcd170b0cc215 100644
+index 1862054dee7cc2c93a151d832f1d0434568bdbd7..8a0c72fd8ae86013eaec4b23e639b95f848736dc 100644
 --- a/net/minecraft/world/level/block/piston/PistonBaseBlock.java
 +++ b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
-@@ -367,6 +367,9 @@ public class PistonBaseBlock extends DirectionalBlock {
+@@ -364,6 +364,9 @@ public class PistonBaseBlock extends DirectionalBlock {
          }
          // CraftBukkit end
  
@@ -471,7 +761,7 @@ index c5139f5dd5517fbee26c0f2ba65814b478352ad6..42d72b91bd93c4f8048fc3985c0fcd17
          for (int i = toDestroy.size() - 1; i >= 0; i--) {
              BlockPos pos = toDestroy.get(i);
              BlockState state = level.getBlockState(pos);
-@@ -377,6 +380,11 @@ public class PistonBaseBlock extends DirectionalBlock {
+@@ -374,6 +377,11 @@ public class PistonBaseBlock extends DirectionalBlock {
              }
  
              level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
@@ -483,7 +773,7 @@ index c5139f5dd5517fbee26c0f2ba65814b478352ad6..42d72b91bd93c4f8048fc3985c0fcd17
              level.gameEvent(GameEvent.BLOCK_DESTROY, pos, GameEvent.Context.of(state));
              toUpdate[updateIndex++] = state;
          }
-@@ -403,6 +411,11 @@ public class PistonBaseBlock extends DirectionalBlock {
+@@ -400,6 +408,11 @@ public class PistonBaseBlock extends DirectionalBlock {
              if (!allowDesync) {
                  level.setBlock(oldPos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_MOVE_BY_PISTON | Block.UPDATE_SKIP_ON_PLACE); // set air to prevent later physics updates from seeing this block
              }

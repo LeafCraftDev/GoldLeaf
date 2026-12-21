@@ -32,13 +32,14 @@ public final class GoldLeafConfig {
         GoldLeaf preserves vanilla redstone and technical farm mechanics by default.
         Only core operator settings are written here; internal engine defaults remain automatic
         unless explicitly overridden. Cluster settings live in goldleaf-sharding.yml when sharding.enabled is true,
-        and history retention/policy settings live in goldleaf-history.yml when history.snapshots.enabled or history.actions.enabled is true.""";
+        and history retention/policy settings live in goldleaf-history.yml.""";
     private static final String SHARDING_HEADER = """
         GoldLeaf multi-node sharding configuration (goldleaf-ADR-001 Stage 4, ADR-034, ADR-036).
         Enable or disable sharding via sharding.enabled in goldleaf.yml.""";
     private static final String HISTORY_HEADER = """
         GoldLeaf 4D snapshot (goldleaf-ADR-054) and causal action audit (goldleaf-ADR-055) configuration.
-        Enable or disable via history.snapshots.enabled and history.actions.enabled in goldleaf.yml.""";
+        4D snapshots are always active as part of GoldLeaf's storage layer (standalone or storage-daemon);
+        enable or disable causal action audit via history.actions.enabled in goldleaf.yml.""";
     private static final java.util.Set<java.util.List<String>> CURATED_YAML_PATHS = java.util.Set.of(
         java.util.List.of("config-version"),
         java.util.List.of("storage", "format"),
@@ -65,7 +66,6 @@ public final class GoldLeafConfig {
         java.util.List.of("bots", "enabled"),
         java.util.List.of("security", "disable-chat-signing"),
         java.util.List.of("sharding", "enabled"),
-        java.util.List.of("history", "snapshots", "enabled"),
         java.util.List.of("history", "actions", "enabled")
     );
 
@@ -373,8 +373,8 @@ public final class GoldLeafConfig {
         public static final class Messages {
 
             @Setting("snapshots-disabled")
-            @Comment("Message shown when snapshot commands run while history.snapshots.enabled is false.")
-            public String snapshotsDisabled = "GoldLeaf snapshots are disabled (enable history.snapshots.enabled in goldleaf.yml).";
+            @Comment("Message shown when standalone snapshot commands run while snapshot ownership is delegated or uninitialized.")
+            public String snapshotsDisabled = "GoldLeaf standalone snapshots are inactive (delegated to storage-daemon or uninitialized).";
 
             @Setting("actions-disabled")
             @Comment("Message shown when action history commands run while history.actions.enabled is false.")
@@ -412,9 +412,10 @@ public final class GoldLeafConfig {
         @ConfigSerializable
         public static final class Snapshots {
 
+            @Deprecated
             @Setting("enabled")
-            @Comment("Enables lossless 4D spatiotemporal PITR snapshots (.lcp, default false).")
-            public boolean enabled = false;
+            @Comment("Deprecated: 4D PITR snapshots are always active as part of GoldLeaf's storage layer (retained for legacy YAML compatibility).")
+            public boolean enabled = true;
 
             @Setting("archive-dir")
             @Comment("Standalone snapshot archive directory relative to server root (default 'history/snapshots').")
@@ -442,8 +443,8 @@ public final class GoldLeafConfig {
             public int coldRetentionDays = 30;
 
             @Setting("max-archive-gb")
-            @Comment("Hard snapshot archive disk cap in GiB ([1, 4096], default 32).")
-            public int maxArchiveGb = 32;
+            @Comment("Hard snapshot archive disk cap in GiB ([1, 4096], default 8).")
+            public int maxArchiveGb = 8;
 
             @Setting("max-write-mbps")
             @Comment("Token-bucket background write/compaction ceiling in MiB/s ([1, 512], default 16).")
@@ -477,14 +478,14 @@ public final class GoldLeafConfig {
             public String defaultContainerPolicy = "quarantine-diff";
 
             @Setting("copy-on-first-edit")
-            @Comment("Opt-in copy-on-first-edit .lcp anchoring against live .lca (0 B baseline for untouched chunks,\n"
-                + "default false).")
-            public boolean copyOnFirstEdit = false;
+            @Comment("Copy-on-first-edit .lcp anchoring against live .lca (0 B baseline for untouched chunks,\n"
+                + "default true).")
+            public boolean copyOnFirstEdit = true;
 
             @Setting("hot-elision-with-strict-audit")
-            @Comment("Opt-in Hot-tier strict-.lcau elision skipping Merkle slabs for sparse edits (<=\n"
-                + "hot-elision-max-voxels-per-section) while enabling 50 ms single-tick PITR (default false).")
-            public boolean hotElisionWithStrictAudit = false;
+            @Comment("Hot-tier strict-.lcau elision skipping Merkle slabs for sparse edits (<=\n"
+                + "hot-elision-max-voxels-per-section) while enabling 50 ms single-tick PITR (default true).")
+            public boolean hotElisionWithStrictAudit = true;
 
             @Setting("hot-elision-max-voxels-per-section")
             @Comment("Maximum mutated voxels per 16x16x16 section eligible for Hot-tier strict-.lcau elision ([1,\n"
@@ -496,8 +497,8 @@ public final class GoldLeafConfig {
         public static final class Actions {
 
             @Setting("enabled")
-            @Comment("Enables native structured Causal Action DAG attributed action history (default false).")
-            public boolean enabled = false;
+            @Comment("Enables native structured Causal Action DAG attributed action history (default true).")
+            public boolean enabled = true;
 
             @Setting("archive-dir")
             @Comment("Standalone action archive directory relative to server root (default 'history/actions').")
@@ -521,8 +522,8 @@ public final class GoldLeafConfig {
             public int retentionDays = 30;
 
             @Setting("max-archive-gb")
-            @Comment("Hard action archive disk cap in GiB ([1, 4096], default 32).")
-            public int maxArchiveGb = 32;
+            @Comment("Hard action archive disk cap in GiB ([1, 4096], default 4).")
+            public int maxArchiveGb = 4;
 
             @Setting("max-write-mbps")
             @Comment("Token-bucket background write ceiling in MiB/s ([1, 512], default 16).")
@@ -2652,6 +2653,9 @@ public final class GoldLeafConfig {
     public static GoldLeafConfig init(final Path configDirectory) throws ConfigurateException {
         final GoldLeafConfig loaded = load(configDirectory.resolve(FILE_NAME));
         instance = loaded;
+        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.refreshStrictActiveLcaCache(
+            loaded.storage != null && loaded.storage.lcaActiveStrict
+        );
         dev.leafcraft.goldleaf.diagnostics.TickHazardMonitor.refreshFromConfig();
         dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
         if (loaded.diagnostics.logHardwareEnvelopeOnStartup && !hardwareEnvelopeLogged) {
@@ -2988,10 +2992,19 @@ public final class GoldLeafConfig {
             final Path historyFile = configFile.resolveSibling(HISTORY_FILE_NAME);
             final boolean historyFileExists = Files.isRegularFile(historyFile);
             final boolean hasInlineHistoryKeys = hasInlineNonEnabledHistoryKeys(explicitPaths);
-            final boolean snapshotsMasterEnabled = config.history.snapshots.enabled;
+            final boolean explicitSnapshotsEnabled = explicitPaths.contains(
+                java.util.List.of("history", "snapshots", "enabled")
+            );
+            if (explicitSnapshotsEnabled && !config.history.snapshots.enabled) {
+                LOGGER.warn(
+                    "Ignoring legacy history.snapshots.enabled=false in {}; 4D PITR snapshots are always active as part of GoldLeaf's storage layer (configure retention or storage-daemon in {})",
+                    configFile,
+                    HISTORY_FILE_NAME
+                );
+            }
+            config.history.snapshots.enabled = true;
             final boolean actionsMasterEnabled = config.history.actions.enabled;
-            final boolean useSeparateHistoryFile = historyFileExists
-                || ((snapshotsMasterEnabled || actionsMasterEnabled) && !hasInlineHistoryKeys);
+            final boolean useSeparateHistoryFile = historyFileExists || !hasInlineHistoryKeys;
 
             YamlConfigurationLoader historyLoader = null;
             if (useSeparateHistoryFile) {
@@ -3010,7 +3023,7 @@ public final class GoldLeafConfig {
                     if (externalHistory.actions == null) {
                         externalHistory.actions = new History.Actions();
                     }
-                    externalHistory.snapshots.enabled = snapshotsMasterEnabled;
+                    externalHistory.snapshots.enabled = true;
                     externalHistory.actions.enabled = actionsMasterEnabled;
                     if (hasInlineHistoryKeys) {
                         LOGGER.warn(
@@ -3021,6 +3034,18 @@ public final class GoldLeafConfig {
                         );
                     }
                     config.history = externalHistory;
+                }
+            }
+
+            if (config.history.storageDaemon != null && config.history.storageDaemon.enabled) {
+                // 4D snapshots delegate ownership cleanly to storage-daemon when storage-daemon.enabled=true.
+                // When the operator did not explicitly set history.actions.enabled in goldleaf.yml,
+                // disable the implicit standalone action default so daemon-only configs load cleanly (AUDIT-07, S-004).
+                final boolean explicitActionsEnabled = explicitPaths.contains(
+                    java.util.List.of("history", "actions", "enabled")
+                );
+                if (!explicitActionsEnabled && config.history.actions.enabled) {
+                    config.history.actions.enabled = false;
                 }
             }
 
@@ -3066,6 +3091,9 @@ public final class GoldLeafConfig {
                     continue;
                 }
                 if (useSeparateHistoryFile && isInlineNonEnabledHistoryPath(explicitPath)) {
+                    continue;
+                }
+                if (java.util.List.of("history", "snapshots", "enabled").equals(explicitPath)) {
                     continue;
                 }
                 keptPaths.add(explicitPath);
@@ -4995,12 +5023,13 @@ public final class GoldLeafConfig {
                     "goldleaf.yml history.storage-daemon requires non-blank cluster-secret (or sharding.cluster-secret) when enabled (S-004)"
                 );
             }
-            if (this.history.snapshots.enabled || this.history.actions.enabled) {
+            if (this.history.actions.enabled) {
                 throw new ConfigurateException(
-                    "goldleaf.yml dual-writer conflict: history.storage-daemon.enabled=true cannot coexist with standalone history.snapshots.enabled or history.actions.enabled (PITR-05, AUDIT-07, S-004)"
+                    "goldleaf.yml dual-writer conflict: history.storage-daemon.enabled=true cannot coexist with standalone history.actions.enabled (AUDIT-07, S-004)"
                 );
             }
         }
+        this.history.snapshots.enabled = true;
 
         final History.Commands cmd = this.history.commands;
         if (cmd.previewTtlSeconds < 10 || cmd.previewTtlSeconds > 600) {

@@ -1,7 +1,7 @@
 # goldleaf-ADR-018: Zero-Boot Plugin Audit CLI, Opt-In Chat Signing Disable, and Deferred 1024-Bit Secure Seed Seams
 
-**Status:** Accepted (v0.1 Scope Implemented)
-**Date:** 2026-11-22
+- **Status:** Accepted (v0.1 Scope Implemented)
+- **Date:** 2026-11-22
 
 ## Context
 

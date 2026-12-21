@@ -408,7 +408,7 @@ index cffc5dff41113f88e3575911ad774b7994300253..64dcd39cf11b5f22d697e6065ec712d2
                  final net.minecraft.world.level.block.state.BlockState defaultSnowBlock = net.minecraft.world.level.block.Blocks.SNOW.defaultBlockState();
                  for (int lz = 0; lz < 16; ++lz) {
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index b99b788555c35b2fef145c5995090405fdee9287..22bfdbba80b8d150cec98dc6aca0ce67fce92eab 100644
+index 5d915a2b20038614e91246fc74dc7cb41cd5ec15..549014d6c2220b3fec879d593d35a0d9410220da 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -142,6 +142,28 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

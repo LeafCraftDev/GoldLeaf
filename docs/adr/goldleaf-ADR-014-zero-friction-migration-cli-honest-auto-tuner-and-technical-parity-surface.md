@@ -1,7 +1,7 @@
 # goldleaf-ADR-014: Offline Migration CLI (`.lca <-> .mca`), Hardware Auto-Tuner Config Surface, and Technical-Vanilla Parity Compatibility
 
-**Status:** Accepted
-**Date:** 2026-11-21
+- **Status:** Accepted
+- **Date:** 2026-11-21
 
 ## Context
 

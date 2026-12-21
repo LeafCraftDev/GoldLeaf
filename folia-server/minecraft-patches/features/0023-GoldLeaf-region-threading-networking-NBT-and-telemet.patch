@@ -188,7 +188,7 @@ index ac095f59d9f17d8239d6493d1c1e3942139b039f..e7cc9e1d1eb5148903a9a578639b4a0e
              out.writeBytes(uncompressed);
          } else {
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 30c5e1810cf4d3e3edb4e54cb45a3105cc1c2611..870e5961e64b673d507dd4b352905dce494fb2d0 100644
+index e358dd3898e5d58562f38ed6104231847f63ce10..6311c59cc0be918a48583cf14e99f2d2ce668034 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -1488,7 +1488,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet

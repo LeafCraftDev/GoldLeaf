@@ -1052,7 +1052,7 @@ index 812659bc14a356bde510d245557f94746bc576cc..c96ae7d50f29eae633ca4c5ec277266c
      }
  }
 diff --git a/net/minecraft/server/commands/ExecuteCommand.java b/net/minecraft/server/commands/ExecuteCommand.java
-index 1a3de1a672b3157e7433b83252b798aa08ca8ed5..8cfbd973f9fbae2d56f07808dfde0d46f4a94b0b 100644
+index 1a3de1a672b3157e7433b83252b798aa08ca8ed5..05c5a16545f0633842af4f7754aaea458f53cf74 100644
 --- a/net/minecraft/server/commands/ExecuteCommand.java
 +++ b/net/minecraft/server/commands/ExecuteCommand.java
 @@ -472,7 +472,7 @@ public class ExecuteCommand {

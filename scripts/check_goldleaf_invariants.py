@@ -495,10 +495,30 @@ def parse_junit_xml_dir(junit_dir: Path) -> dict[str, dict[str, Any]]:
     return results
 
 
+def _collect_junit_results(repo_root: Path, junit_dir: Path) -> dict[str, dict[str, Any]]:
+    """Merges JUnit XML results from primary junit_dir and sibling Gradle subproject test-results dirs."""
+    dirs: list[Path] = [junit_dir]
+    seen: set[Path] = {junit_dir.resolve()} if junit_dir.exists() else set()
+    for subproject in ("folia-api", "storage-daemon", "goldleaf-replay", "bluemap-lca-addon"):
+        cand = repo_root / subproject / "build" / "test-results" / "test"
+        if cand.is_dir():
+            resolved = cand.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                dirs.append(cand)
+    merged: dict[str, dict[str, Any]] = {}
+    for d in dirs:
+        for cls_name, rec in parse_junit_xml_dir(d).items():
+            prev = merged.get(cls_name)
+            if prev is None or rec["mtime"] >= prev["mtime"]:
+                merged[cls_name] = rec
+    return merged
+
+
 def write_test_receipt(repo_root: Path, junit_dir: Path, receipt_path: Path, diff_base: str = "HEAD") -> int:
     """Emits content-hashed test-freshness receipt after Gradle test execution (DSN-1 fix)."""
     digest_info = compute_worktree_digest(repo_root, diff_base=diff_base)
-    junit_results = parse_junit_xml_dir(junit_dir)
+    junit_results = _collect_junit_results(repo_root, junit_dir)
     payload = {
         "schema_version": 1,
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -975,7 +995,7 @@ def evaluate_all(
                     )
                 )
             else:
-                junit_results = parse_junit_xml_dir(junit_dir)
+                junit_results = _collect_junit_results(repo_root, junit_dir)
                 newest_touched_mtime = 0.0
                 for rel in touched_files:
                     if rel.endswith((".java", ".c", ".h", ".patch", ".kts", ".py")):

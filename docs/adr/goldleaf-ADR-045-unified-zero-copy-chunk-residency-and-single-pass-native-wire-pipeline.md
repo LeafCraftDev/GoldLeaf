@@ -1,8 +1,8 @@
 # goldleaf-ADR-045: Unified Zero-Copy Chunk Residency, Single-Source Off-Heap Dirty Overlays, and Single-Pass Native Wire Pipeline
 
-**Status:** Accepted (Implemented: Milestones 1–4 Code Complete; Gate 4A Live PSS Slope Qualification Pending)
-**Date:** 2026-12-13
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25 FFM, C11/`AVX2`/`AVX-512`/`NEON`, OpenCL `1.2`), `api/anvil-api` (`anvil-api-ADR-007`, `anvil-api-ADR-008`), `ADR-113`, `ADR-115`, `goldleaf-ADR-005`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-019`, `goldleaf-ADR-027`, `goldleaf-ADR-028`, `goldleaf-ADR-030`, `goldleaf-ADR-031`, `goldleaf-ADR-032`, `goldleaf-ADR-037`, `goldleaf-ADR-038`, `goldleaf-ADR-039`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `S-001..S-007`, `F-001..F-003`.
+- **Status:** Accepted (Implemented: Milestones 1–4 Code Complete; Gate 4A Live PSS Slope Qualification Pending)
+- **Date:** 2026-12-13
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25 FFM, C11/`AVX2`/`AVX-512`/`NEON`, OpenCL `1.2`), `api/anvil-api` (`anvil-api-ADR-007`, `anvil-api-ADR-008`), `ADR-113`, `ADR-115`, `goldleaf-ADR-005`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-019`, `goldleaf-ADR-027`, `goldleaf-ADR-028`, `goldleaf-ADR-030`, `goldleaf-ADR-031`, `goldleaf-ADR-032`, `goldleaf-ADR-037`, `goldleaf-ADR-038`, `goldleaf-ADR-039`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `S-001..S-007`, `F-001..F-003`.
 
 ---
 

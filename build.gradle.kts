@@ -181,6 +181,20 @@ val generateGoldLeafNativeCompileCommands = tasks.register("generateGoldLeafNati
                 "-c", ringSrc.absolutePath, "-o", "goldleaf_compute_ring.o"
             )
         }
+        val pitrAuditSrc = nativeDir.resolve("goldleaf_pitr_audit_codec.c")
+        if (pitrAuditSrc.isFile) {
+            entries += pitrAuditSrc.absolutePath to listOf(
+                cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-fPIC", "-fvisibility=hidden",
+                "-c", pitrAuditSrc.absolutePath, "-o", "goldleaf_pitr_audit_codec.o"
+            )
+        }
+        val aesCfb8Src = nativeDir.resolve("goldleaf_aes_cfb8.c")
+        if (aesCfb8Src.isFile) {
+            entries += aesCfb8Src.absolutePath to listOf(
+                cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-fPIC", "-fvisibility=hidden",
+                "-c", aesCfb8Src.absolutePath, "-o", "goldleaf_aes_cfb8.o"
+            )
+        }
         val hostArch = System.getProperty("os.arch").lowercase()
         val isArm64 = hostArch == "aarch64" || hostArch == "arm64"
         if (!isArm64) {

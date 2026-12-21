@@ -40,8 +40,12 @@ public class GoldLeafHistoryCommandTest {
     void historyConfigDefaultsValidAndOutOfRangeValuesFailClosed() throws Exception {
         final GoldLeafConfig clean = new GoldLeafConfig();
         clean.validate();
-        assertFalse(clean.history.snapshots.enabled);
-        assertFalse(clean.history.actions.enabled);
+        assertTrue(clean.history.snapshots.enabled);
+        assertTrue(clean.history.actions.enabled);
+        assertTrue(clean.history.snapshots.copyOnFirstEdit);
+        assertTrue(clean.history.snapshots.hotElisionWithStrictAudit);
+        assertEquals(8, clean.history.snapshots.maxArchiveGb);
+        assertEquals(4, clean.history.actions.maxArchiveGb);
         assertEquals("reject", clean.history.commands.offlineRegionPolicy);
         assertEquals("quarantine-diff", clean.history.snapshots.defaultContainerPolicy);
         assertEquals("preserve-newer", clean.history.actions.conflictPolicy);

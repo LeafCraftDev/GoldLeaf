@@ -1573,7 +1573,7 @@ index 02cd40a9bb931886b881c364e3528375f34f2959..f5f5ae7670a407cb4976e26011239c58
                  // Paper start - allocation-free seenBy purge
                  if (io.papermc.paper.spi.PaperNetworkSpi.isEntityTrackerAllocationFreePurgeEnabled()) {
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index e0d8ad6c99db472dc45a887b6da8747cd171e17f..ac81112f38dc2f2fe86177529ebc6c0ceee3f44d 100644
+index a72ecbb2011fc6df53a08db45e5711c8ab85bc7d..ba9fc77bb02f8c699eebe1d018d7fa73797be35d 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
 @@ -826,6 +826,11 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
@@ -2546,7 +2546,7 @@ index bc646876a7f36b7073368214b86e4bb02da633ca..8191e45294ec1a9f616b2139f4d20966
  
          return false;
 diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
-index 25b2f7ce0e8d803ba6ccb2bb2400686e311728bc..978667279739bcda6db1e85e3e08071b53e2348c 100644
+index 1ebb4f888933742547b644f19945d587085b4ea6..57bf84fab08dd11d11a0a6d5feb0c512976ae53d 100644
 --- a/net/minecraft/world/level/NaturalSpawner.java
 +++ b/net/minecraft/world/level/NaturalSpawner.java
 @@ -281,8 +281,8 @@ public final class NaturalSpawner {
@@ -2719,7 +2719,7 @@ index 25b2f7ce0e8d803ba6ccb2bb2400686e311728bc..978667279739bcda6db1e85e3e08071b
          }
          return false;
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 943cc666f98cfd1860776f23f05d2776d733c94e..1dab3674a1bb57060a77caa2e485ff79e95fad1e 100644
+index 39afe0d402386c839e8f28acae1c6bba93d83e60..4f8ca0822bc6c037c50cac7a9fc93b938b2978ec 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -981,7 +981,8 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

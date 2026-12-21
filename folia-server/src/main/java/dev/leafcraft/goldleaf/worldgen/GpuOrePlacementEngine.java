@@ -578,6 +578,11 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         // Advance exact Xoroshiro128++ state by size * 2 longs (matching size calls to WorldgenRandom#nextDouble)
         xoro.consumeCount(size << 1);
 
+        // O(1) .lca octree / uniform whole-vein cull (strictly AFTER RNG consumption for 100% vanilla parity; S-001)
+        if (canCullVeinByOctree(compiled, xStart, yStart, zStart, sizeXZ, sizeY, regionChunks, regionMinX, regionMinZ)) {
+            return;
+        }
+
         final int v = s.veinCount;
         if (v >= s.veinTargets.length) {
             s.growVeins(v + 64);
@@ -601,6 +606,107 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
         s.veinFeatures[v] = ore;
         s.veinRequireBuried[v] = requireBuried;
         s.veinCount = v + 1;
+    }
+
+    /**
+     * Returns {@code true} when every section/octant overlapped by the vein's conservative 3D
+     * bounding box is provably free of any block state matched by {@code targets} (using `.lca`
+     * {@code octreeMask64 | dirtyOctantMask64} and uniform section fast paths, {@code S-001}).
+     */
+    static boolean canCullVeinByOctree(
+        final CompiledOreTargets targets,
+        final int xStart,
+        final int yStart,
+        final int zStart,
+        final int sizeXZ,
+        final int sizeY,
+        final ChunkAccess[] regionChunks,
+        final int regionMinX,
+        final int regionMinZ
+    ) {
+        final int minRx = Math.max(0, xStart - regionMinX);
+        final int maxRx = Math.min(47, xStart + sizeXZ - regionMinX);
+        final int minRz = Math.max(0, zStart - regionMinZ);
+        final int maxRz = Math.min(47, zStart + sizeXZ - regionMinZ);
+        if (minRx > maxRx || minRz > maxRz) {
+            return true;
+        }
+        final ChunkAccess center = regionChunks[4];
+        final int minBuildY = center.getMinY();
+        final int minSectionY = minBuildY >> 4;
+        final int sectionCount = center.getSections().length;
+        final int minSecIdx = Math.max(0, (yStart >> 4) - minSectionY);
+        final int maxSecIdx = Math.min(sectionCount - 1, ((yStart + sizeY) >> 4) - minSectionY);
+        if (minSecIdx > maxSecIdx) {
+            return true;
+        }
+        final int cx0 = minRx >> 4;
+        final int cx1 = maxRx >> 4;
+        final int cz0 = minRz >> 4;
+        final int cz1 = maxRz >> 4;
+        for (int cz = cz0; cz <= cz1; cz++) {
+            final int secMinLz = cz == cz0 ? (minRz & 15) : 0;
+            final int secMaxLz = cz == cz1 ? (maxRz & 15) : 15;
+            for (int cx = cx0; cx <= cx1; cx++) {
+                final int secMinLx = cx == cx0 ? (minRx & 15) : 0;
+                final int secMaxLx = cx == cx1 ? (maxRx & 15) : 15;
+                final ChunkAccess chunk = regionChunks[cz * 3 + cx];
+                for (int secIdx = minSecIdx; secIdx <= maxSecIdx; secIdx++) {
+                    final LevelChunkSection sec = chunk.getSection(secIdx);
+                    if (sec == null || sec.hasOnlyAir()) {
+                        continue;
+                    }
+                    final int secBaseY = (minSectionY + secIdx) << 4;
+                    final int secTopY = secBaseY + 15;
+                    final BlockState uniform = sec.paper$getUniformStateFast();
+                    if (uniform != null) {
+                        if (!uniform.isAir()
+                            && (targets.resolveStateId(uniform, secBaseY) >= 0
+                                || targets.resolveStateId(uniform, secTopY) >= 0)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing =
+                        sec.paper$getColdBackingDirect();
+                    if (backing == null) {
+                        return false;
+                    }
+                    final int secMinLy = secIdx == minSecIdx ? Math.max(0, yStart - secBaseY) : 0;
+                    final int secMaxLy = secIdx == maxSecIdx ? Math.min(15, (yStart + sizeY) - secBaseY) : 15;
+                    final BlockState boxUniform = backing.uniformStateInBox(
+                        secMinLx, secMaxLx, secMinLy, secMaxLy, secMinLz, secMaxLz
+                    );
+                    if (boxUniform != null) {
+                        if (!boxUniform.isAir()
+                            && (targets.resolveStateId(boxUniform, secBaseY) >= 0
+                                || targets.resolveStateId(boxUniform, secTopY) >= 0)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
+                        && offHeap.dirtyCount() == 0) {
+                        final BlockState[] pal = offHeap.paletteRef();
+                        boolean palMatch = false;
+                        for (int p = 0; p < pal.length; p++) {
+                            final BlockState st = pal[p];
+                            if (!st.isAir()
+                                && (targets.resolveStateId(st, secBaseY) >= 0
+                                    || targets.resolveStateId(st, secTopY) >= 0)) {
+                                palMatch = true;
+                                break;
+                            }
+                        }
+                        if (!palMatch) {
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static int getChunkMaxOceanFloorWg(final ChunkAccess[] regionChunks, final Scratch s, final int chunkIdx) {
@@ -818,8 +924,10 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                                 continue;
                             }
                             final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
-                            if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
-                                && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
+                            if ((backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
+                                    && (!requireBuried || offHeap.isAllOpaqueNonEmitting()))
+                                || (backing instanceof OffHeapFeatureWorkingArena.WorkingSectionBacking wb
+                                    && (!requireBuried || wb.hasNoAir()))) {
                                 i = queueOffHeapSectionRunFromArray(
                                     voxels, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secKey, v,
                                     requireBuried, regionChunks, sectionCount, cachedSection, s
@@ -1084,8 +1192,10 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                                 continue;
                             }
                             final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
-                            if (backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
-                                && (!requireBuried || offHeap.isAllOpaqueNonEmitting())) {
+                            if ((backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap
+                                    && (!requireBuried || offHeap.isAllOpaqueNonEmitting()))
+                                || (backing instanceof OffHeapFeatureWorkingArena.WorkingSectionBacking wb
+                                    && (!requireBuried || wb.hasNoAir()))) {
                                 i = queueOffHeapSectionRunFromBuffer(
                                     voxelsBuf, i, end, minBuildY, minSectionY, chunkIdx, secIdx, secKey, v,
                                     requireBuried, regionChunks, sectionCount, cachedSection, s
@@ -1304,10 +1414,14 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             return;
         }
         final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> backing = section.paper$getColdBackingDirect();
+        final int secBaseY = (minSectionY + secIdx) << 4;
+        if (backing instanceof OffHeapFeatureWorkingArena.WorkingSectionBacking wb) {
+            applyCoalescedOreRunsToWorkingBacking(head, secBaseY, section, wb, s);
+            return;
+        }
         if (!(backing instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap)) {
             return;
         }
-        final int secBaseY = (minSectionY + secIdx) << 4;
         final BlockState[] pal = offHeap.paletteRef();
         final int palLen = pal.length;
         final int stamp = s.nextFlushStamp();
@@ -1372,6 +1486,14 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             }
             return;
         }
+        if (offHeap.dirtyCount() + totalCandidates >= OffHeapFeatureWorkingArena.SPARSE_MOUNT_THRESHOLD) {
+            final OffHeapFeatureWorkingArena.WorkingSectionBacking mounted =
+                OffHeapFeatureWorkingArena.global().tryMountSectionIfInScope(section, true);
+            if (mounted != null) {
+                applyCoalescedOreRunsToWorkingBacking(head, secBaseY, section, mounted, s);
+                return;
+            }
+        }
         s.coalescedDirtyMapper.bind(s.veinTargets, secBaseY);
         final int mutated;
         try {
@@ -1389,6 +1511,51 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
             s.coalescedDirtyMapper.clear();
         }
         if (mutated > 0) {
+            section.paper$markSolidNonTickingBatchModified();
+        }
+    }
+
+    private static void applyCoalescedOreRunsToWorkingBacking(
+        final int head,
+        final int secBaseY,
+        final LevelChunkSection section,
+        final OffHeapFeatureWorkingArena.WorkingSectionBacking wb,
+        final Scratch s
+    ) {
+        final java.lang.foreign.MemorySegment seg = wb.voxelsSegment();
+        int mutated = 0;
+        for (int node = head; node != -1; node = s.coalRunNext[node]) {
+            final CompiledOreTargets targets = s.veinTargets[s.coalRunVein[node]];
+            final int off = s.coalRunPosOff[node];
+            final int end = off + s.coalRunPosLen[node];
+            for (int k = off; k < end; k++) {
+                final int pos12 = s.coalPosFlat[k];
+                final long byteOff = (long) (pos12 & 0xFFF) << 2;
+                final int curId = seg.get(java.lang.foreign.ValueLayout.JAVA_INT, byteOff);
+                if (curId == 0) {
+                    continue;
+                }
+                final BlockState cur = net.minecraft.world.level.block.Block.stateById(curId);
+                if (cur == null || cur.isAir()) {
+                    continue;
+                }
+                final int replId = targets.resolveStateId(cur, secBaseY);
+                if (replId < 0 || replId == curId) {
+                    continue;
+                }
+                if (cur == targets.stoneState || cur == targets.deepslateState || isSolidNonTicking(cur)) {
+                    seg.set(java.lang.foreign.ValueLayout.JAVA_INT, byteOff, replId);
+                    mutated++;
+                } else {
+                    final BlockState repl = net.minecraft.world.level.block.Block.stateById(replId);
+                    if (repl != null) {
+                        section.setBlockState(pos12 & 15, (pos12 >>> 8) & 15, (pos12 >>> 4) & 15, repl, false);
+                    }
+                }
+            }
+        }
+        if (mutated > 0) {
+            wb.markDirty();
             section.paper$markSolidNonTickingBatchModified();
         }
     }
@@ -1544,6 +1711,36 @@ public final class GpuOrePlacementEngine implements AutoCloseable {
                 }
             }
             return;
+        }
+        if (offHeap.dirtyCount() + count >= OffHeapFeatureWorkingArena.SPARSE_MOUNT_THRESHOLD) {
+            final OffHeapFeatureWorkingArena.WorkingSectionBacking mounted =
+                OffHeapFeatureWorkingArena.global().tryMountSectionIfInScope(section, true);
+            if (mounted != null) {
+                final java.lang.foreign.MemorySegment seg = mounted.voxelsSegment();
+                int mutated = 0;
+                for (int k = 0; k < count; k++) {
+                    final int pos12 = pos12Buf[k];
+                    final long byteOff = (long) (pos12 & 0xFFF) << 2;
+                    final int curId = seg.get(java.lang.foreign.ValueLayout.JAVA_INT, byteOff);
+                    if (curId == 0) {
+                        continue;
+                    }
+                    final BlockState cur = net.minecraft.world.level.block.Block.stateById(curId);
+                    if (cur == null || cur.isAir()) {
+                        continue;
+                    }
+                    final int replId = targets.resolveStateId(cur, secBaseY);
+                    if (replId >= 0 && replId != curId) {
+                        seg.set(java.lang.foreign.ValueLayout.JAVA_INT, byteOff, replId);
+                        mutated++;
+                    }
+                }
+                if (mutated > 0) {
+                    mounted.markDirty();
+                    section.paper$markSolidNonTickingBatchModified();
+                }
+                return;
+            }
         }
         s.dirtyStateMapper.bind(targets, secBaseY);
         final int mutated;

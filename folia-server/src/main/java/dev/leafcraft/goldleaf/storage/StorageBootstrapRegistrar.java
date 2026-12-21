@@ -9,8 +9,10 @@ import ca.spottedleaf.moonrise.spi.PlayerWorkingSetPagerSpi;
 import ca.spottedleaf.moonrise.spi.RegionStorageSpi;
 import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
 import dev.leafcraft.goldleaf.audit.GoldLeafAuditService;
+import dev.leafcraft.goldleaf.audit.GoldLeafClipArchiveService;
 import dev.leafcraft.goldleaf.audit.GoldLeafWorldHistoryService;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.diagnostics.GoldLeafHistoryCommand;
 import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.network.DirectLcaVisualStreamer;
 import dev.leafcraft.goldleaf.scheduler.LshdRemoteShardRpcClient;
@@ -120,6 +122,9 @@ public final class StorageBootstrapRegistrar {
             }
             GoldLeafPitrService.global().configure(config, baseDir, daemonEnabled);
             GoldLeafAuditService.global().configure(config, baseDir, GoldLeafPitrService.global(), daemonEnabled);
+            final GoldLeafClipArchiveService clipArchive =
+                GoldLeafClipArchiveService.configureGlobal(config, baseDir, daemonEnabled);
+            GoldLeafHistoryCommand.global().attachClipArchiveService(clipArchive);
             GoldLeafWorldHistoryService.global().reconfigure(config, storageDaemonHistoryIpcClient);
         } catch (final java.io.IOException ex) {
             org.slf4j.LoggerFactory.getLogger(StorageBootstrapRegistrar.class)

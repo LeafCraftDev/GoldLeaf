@@ -115,7 +115,7 @@ index 8d46f1b0507076abd8ffff67c427120dcb58600a..93a6cea4bcd90c9feff9b26a9b30aec7
      protected final ChunkPos chunkPos; public final long coordinateKey; public final int locX; public final int locZ; // Paper - cache coordinate key
      private long inhabitedTime;
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 28d7d1e58f713195256f567ffa4eaef9d5641d47..7e9e5656fc06c5c089d396436d59b7790e9c24b1 100644
+index 662b67b9f4717550a240620c8dc646a9606ba453..5acd698ecce48e34ca8e17c4e7d5a2240fc562d7 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -356,12 +356,16 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

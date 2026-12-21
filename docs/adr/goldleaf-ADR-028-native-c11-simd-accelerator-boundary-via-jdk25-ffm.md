@@ -1,7 +1,7 @@
 # goldleaf-ADR-028: Native C11 / SIMD Accelerator Boundary (`libgoldleaf_native`) via JDK 25 FFM
 
-**Status:** Accepted (Implemented: `AVX2`, `AVX-512`+`VNNI`/`VPOPCNTDQ`/`VBMI2`, `linux-aarch64` `NEON`/`SDOT`, `libdeflate`, & `ASan`/`UBSan` Verified)
-**Date:** 2026-11-28
+- **Status:** Accepted (Implemented: `AVX2`, `AVX-512`+`VNNI`/`VPOPCNTDQ`/`VBMI2`, `linux-aarch64` `NEON`/`SDOT`, `libdeflate`, & `ASan`/`UBSan` Verified)
+- **Date:** 2026-11-28
 
 ## Context
 
@@ -169,13 +169,21 @@ forbid:
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/storage/LcaDirectSectionSerializer.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/LcaAntiXrayFastPath.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/EntityTrackerScaling.java`
+  - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/network/GoldLeafAesCfb8Cipher.java`
   - `GoldLeaf/folia-server/src/main/java/dev/leafcraft/goldleaf/compute/MassExplosionRaycastKernel.java`
 - Related ADRs:
-  - `goldleaf-ADR-001`, `goldleaf-ADR-003`, `goldleaf-ADR-004`, `goldleaf-ADR-005`, `goldleaf-ADR-008`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-027`, `goldleaf-ADR-029`
+  - `goldleaf-ADR-001`, `goldleaf-ADR-003`, `goldleaf-ADR-004`, `goldleaf-ADR-005`, `goldleaf-ADR-008`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-027`, `goldleaf-ADR-029`, `goldleaf-ADR-051`
   - `docs/adr/ADR-131-three-regime-mob-ai-encoding-and-technical-farm-parity-proofs.md`
   - `docs/dev/RULES.md` (`F-001..F-003`, `S-002`, `S-004`, `S-005`, `Rule D-002`)
 
+### Amendment (2026-12-20): ABI `5u` Hardware AES-NI Single-Stream & Interleaved 8-Way `AES-128-CFB8` Kernels
+
+- **ABI Bump (`4u -> 5u`):** Added isolated portable C11 translation unit `folia-server/native/goldleaf_aes_cfb8.c` (`__attribute__((target("aes,sse4.1")))` gated behind runtime `CPUID.01H:ECX` bits 25 + 19, returning `GL_ERR_UNAVAILABLE` on non-AES-NI CPUs and non-x86_64 hosts with automatic OpenSSL/JCE fallback) exporting `gl_aes128_cfb8_caps`, `gl_aes128_cfb8_init`, `gl_aes128_cfb8_encrypt_1way`, `gl_aes128_cfb8_decrypt_1way` (8-byte parallel AES-NI decrypt), `gl_aes128_cfb8_encrypt_batch` (length-sorted 8-way/4-way/1-way interleaved AES-NI), `gl_aes128_cfb8_encrypt_shared_batch`, and `gl_aes128_cfb8_wipe`.
+- **Non-Critical FFM & Layer 1/2 Separation:** Bound all ABI `5u` cipher entry points as standard (non-critical) FFM downcalls in `GoldLeafNativeBridge` so multi-viewer broadcast waves never pin JVM GC safepoints past the `50 us` critical leaf cap (`REQ-GL-COMP-003`). Wired into `Connection#setEncryptionKey` and `CipherEncoder` strictly through Layer 1 `io.papermc.paper.spi.NativeCipherSpi` (zero Layer 2 imports in Layer 1, `REQ-GL-ARCH-002`), sharing one EventLoop-confined `192`-byte off-heap context (`GoldLeafAesCfb8Cipher`, wiped on `close()` per `S-002`) between single-packet `CipherEncoder` and `EventLoopBroadcastWave` interleaved batch encryption.
+- **Measured Speedup (`Ryzen 9 3900X`, OpenJDK `25.0.5.1`, OpenSSL `3.5.9`):** Bit-exact against NIST SP 800-38A F.3.13 and OpenSSL `EVP_aes_128_cfb8`; raises single-core throughput from `43.9-45.5 MiB/s` to `69.2-73.1 MiB/s` (`1.57-1.61x`, 1-way), `274.3-279.3 MiB/s` (`6.08-6.25x`, 4-way), and `420.2-440.1 MiB/s` (`9.24-10.02x`, 8-way; `3,393-3,448 MiB/s` across 8 threads).
+
 - External Platform Specifications & Libraries:
   - OpenJDK [JEP 454: Foreign Function & Memory API](https://openjdk.org/jeps/454).
+  - NIST [SP 800-38A: Recommendation for Block Cipher Modes of Operation](https://csrc.nist.gov/pubs/sp/800/38/a/final) (F.3.13 CFB8-AES128 test vector).
   - E. Biggers, [`ebiggers/libdeflate`](https://github.com/ebiggers/libdeflate) (MIT; runtime-loaded native DEFLATE/zlib acceleration).
   - Linux Kernel [Control Group v2 (`cgroup-v2`)](https://docs.kernel.org/admin-guide/cgroup-v2.html) documentation.

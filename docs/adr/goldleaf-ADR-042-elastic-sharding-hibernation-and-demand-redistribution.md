@@ -1,8 +1,8 @@
 # goldleaf-ADR-042: Elastic Sharding, Zero-Idle Hibernation, Proxy-Automated Wake, and 3-Axis Demand Redistribution
 
-**Status:** Proposed
-**Date:** 2026-12-11
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`), `Quicksilver` (`Quicksilver/proxy`), `GoldLeaf/scripts/goldleaf-wake.py`, `goldleaf-ADR-016`, `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-037`, `goldleaf-ADR-043`, `quicksilver-ADR-001`, `leafshard-ADR-005`, `S-002`, `S-004`, `S-005`.
+- **Status:** Proposed
+- **Date:** 2026-12-11
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`), `Quicksilver` (`Quicksilver/proxy`), `GoldLeaf/scripts/goldleaf-wake.py`, `goldleaf-ADR-016`, `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-037`, `goldleaf-ADR-043`, `quicksilver-ADR-001`, `leafshard-ADR-005`, `S-002`, `S-004`, `S-005`.
 
 ---
 

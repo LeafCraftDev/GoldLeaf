@@ -406,7 +406,7 @@ index f200099fac4a1d8357d08db066dc83c8a96695cf..69c2a94b8e63e349681420279cd4e810
          if (true) { // Paper - rewrite chunk system
              this.level.tickThunder(chunk);
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index e4d8499ccff4e7d898d6d6d9a4f1f37f42afbd3d..b6ecfbee90dbbd331b1f9d646c1f5723960125c6 100644
+index 8e8288fe72b2323106c0b7c8bb8cb1f3da9d81e0..4ec08440337565863e6dd966d0b21b6e2a606fc0 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -270,7 +270,29 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet

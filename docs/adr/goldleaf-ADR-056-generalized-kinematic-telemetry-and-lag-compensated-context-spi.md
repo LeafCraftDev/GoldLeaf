@@ -1,8 +1,8 @@
 # goldleaf-ADR-056: Generalized Kinematic Telemetry, Combat Rewind, and Local Voxel-Delta Context SPI (`KinematicTelemetryService`)
 
-**Status:** Proposed
-**Date:** 2026-12-18
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-api`, `:GoldLeaf:folia-server`, `:GoldLeaf:storage-daemon`), `api/anvil-api` (Java 17), `anvil-api-ADR-003`, `anvil-api-ADR-007`, `goldleaf-ADR-001`, `goldleaf-ADR-002`, `goldleaf-ADR-006`, `goldleaf-ADR-013`, `goldleaf-ADR-015`, `goldleaf-ADR-036`, `goldleaf-ADR-043`, `goldleaf-ADR-044`, `goldleaf-ADR-050`, `goldleaf-ADR-053`, `goldleaf-ADR-054`, `goldleaf-ADR-055`, `goldleaf-ADR-057`, `goldleaf-ADR-058`, `leafshard-ADR-004`, `leafshard-ADR-005`, `leafsleuth-ADR-002`, `leafsleuth-ADR-004`, `leafsleuth-ADR-005`, `GL-PATCH-001`, `REQ-GL-ARCH-002`, `S-001`, `S-002`, `S-004`, `S-005`, `S-007`, `F-001..F-003`, `Rule D-011`.
+- **Status:** Accepted
+- **Date:** 2026-12-20
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-api`, `:GoldLeaf:folia-server`, `:GoldLeaf:storage-daemon`), `api/anvil-api` (Java 17), `anvil-api-ADR-003`, `anvil-api-ADR-007`, `goldleaf-ADR-001`, `goldleaf-ADR-002`, `goldleaf-ADR-006`, `goldleaf-ADR-013`, `goldleaf-ADR-015`, `goldleaf-ADR-036`, `goldleaf-ADR-043`, `goldleaf-ADR-044`, `goldleaf-ADR-050`, `goldleaf-ADR-053`, `goldleaf-ADR-054`, `goldleaf-ADR-055`, `goldleaf-ADR-057`, `goldleaf-ADR-058`, `leafshard-ADR-004`, `leafshard-ADR-005`, `leafsleuth-ADR-002`, `leafsleuth-ADR-004`, `leafsleuth-ADR-005`, `GL-PATCH-001`, `REQ-GL-ARCH-002`, `S-001`, `S-002`, `S-004`, `S-005`, `S-007`, `F-001..F-003`, `Rule D-011`.
 
 ---
 
@@ -302,7 +302,7 @@ This ADR is the formal `Rule D-005` cross-module design proposal prior to implem
 - **After:** A single opt-in, zero-allocation Tier 0 off-heap direct-slab telemetry plane (`api/anvil-api` + `folia-api` + `folia-server`) captures Netty packet timing, RTT/transaction acks, outbound `transactionSeq -> regionMutationSeq` watermarks, pre-physics kinematics, server physics context/residuals, unified setback-fenced hitbox rewind, combat exchanges, non-combat velocity impulses/teleports, immutable `ActorMetadata`, bounded nearby hard-colliding vehicles, `O(1)`-short-circuited local voxel-delta views, and off-tick `Tier 1` published base-terrain reads once per actor/region and serves anticheats, `LeafSleuth`, server-native `LCTK` clip data flushes, and external replay playback plugins over isolated sync-pull and async-SPMC flyweight lanes with `~0 ns` idle overhead.
 
 #### Part 3: Governing Requirements and Safety Invariants
-- **Requirement ID:** `REQ-GL-OPS-010` (`PLANNED` in [`REQUIREMENTS.md`](../REQUIREMENTS.md) and [`TRACEABILITY.md`](../TRACEABILITY.md)).
+- **Requirement ID:** `REQ-GL-OPS-010` (`ACTIVE` in [`REQUIREMENTS.md`](../REQUIREMENTS.md) and [`TRACEABILITY.md`](../TRACEABILITY.md)).
 - **Governing ADRs:** `goldleaf-ADR-001`, `goldleaf-ADR-002`, `goldleaf-ADR-006`, `goldleaf-ADR-013`, `goldleaf-ADR-036`, `goldleaf-ADR-043`, `goldleaf-ADR-050`, `goldleaf-ADR-053`, `goldleaf-ADR-055`, `goldleaf-ADR-057`, `goldleaf-ADR-058`.
 - **Safety and Threading Invariants:**
   - `S-001`: Setback/teleport/handoff purges `ActorHitboxRing` immediately so stale positions cannot generate unsafe or ghost combat hits.

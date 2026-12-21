@@ -1,11 +1,14 @@
 package dev.leafcraft.goldleaf.network;
 
+import dev.leafcraft.goldleaf.nativeaccel.GoldLeafNativeBridge;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.ReferenceCountUtil;
 import java.util.Arrays;
 import java.util.Objects;
+import net.minecraft.network.CipherEncoder;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +45,7 @@ final class EventLoopBroadcastWave implements Runnable {
     final byte[] framedSlab;
     final Channel[] channels;
     final ChannelHandlerContext[] writeCtxs;
+    final @Nullable ChannelHandlerContext @Nullable [] encryptCtxs;
     final int[] viewerTotalBytes;
     final int[] packetOffsets;
     final int[] packetLengths;
@@ -106,9 +110,48 @@ final class EventLoopBroadcastWave implements Runnable {
         final int[] groupPacketLengths,
         final int[] groupPacketExclude
     ) {
+        this(
+            framedSlab,
+            channels,
+            writeCtxs,
+            null,
+            viewerTotalBytes,
+            packetOffsets,
+            packetLengths,
+            packetViewerEnd,
+            viewerIds,
+            groupMembers,
+            groupTotalBytes,
+            viewerExcludedBytes,
+            groupPacketGroup,
+            groupPacketOffsets,
+            groupPacketLengths,
+            groupPacketExclude
+        );
+    }
+
+    EventLoopBroadcastWave(
+        final byte[] framedSlab,
+        final Channel[] channels,
+        final ChannelHandlerContext[] writeCtxs,
+        final @Nullable ChannelHandlerContext @Nullable [] encryptCtxs,
+        final int[] viewerTotalBytes,
+        final int[] packetOffsets,
+        final int[] packetLengths,
+        final int[] packetViewerEnd,
+        final int[] viewerIds,
+        final int[][] groupMembers,
+        final int[] groupTotalBytes,
+        final int[] viewerExcludedBytes,
+        final int[] groupPacketGroup,
+        final int[] groupPacketOffsets,
+        final int[] groupPacketLengths,
+        final int[] groupPacketExclude
+    ) {
         this.framedSlab = Objects.requireNonNull(framedSlab, "framedSlab");
         this.channels = Objects.requireNonNull(channels, "channels");
         this.writeCtxs = Objects.requireNonNull(writeCtxs, "writeCtxs");
+        this.encryptCtxs = encryptCtxs;
         this.viewerTotalBytes = Objects.requireNonNull(viewerTotalBytes, "viewerTotalBytes");
         this.packetOffsets = Objects.requireNonNull(packetOffsets, "packetOffsets");
         this.packetLengths = Objects.requireNonNull(packetLengths, "packetLengths");
@@ -189,7 +232,54 @@ final class EventLoopBroadcastWave implements Runnable {
                 }
             }
 
-            // 3. Emit one coalesced write + flush per viewer at prependerCtx (traversing CipherEncoder if encrypted).
+            // 2b. Interleaved 8-way AES-NI batch encryption on this EventLoop for eligible encrypted viewers.
+            boolean[] preEncrypted = null;
+            if (this.encryptCtxs != null) {
+                int encCount = 0;
+                int[] encViewerSlots = null;
+                long[] encCtxAddrs = null;
+                long[] encBufAddrs = null;
+                int[] encLens = null;
+                for (int v = 0; v < this.viewerCount; v++) {
+                    final ByteBuf buf = viewerBufs[v];
+                    if (buf == null || !buf.isReadable() || !buf.hasMemoryAddress()) {
+                        continue;
+                    }
+                    final ChannelHandlerContext encCtx = v < this.encryptCtxs.length ? this.encryptCtxs[v] : null;
+                    if (encCtx == null || encCtx.isRemoved() || !(encCtx.handler() instanceof CipherEncoder cipherEnc)) {
+                        continue;
+                    }
+                    final long ctxAddr = cipherEnc.paper$nativeEncryptContextAddress();
+                    if (ctxAddr == 0L) {
+                        continue;
+                    }
+                    if (encViewerSlots == null) {
+                        final int cap = this.viewerCount - v;
+                        encViewerSlots = new int[cap];
+                        encCtxAddrs = new long[cap];
+                        encBufAddrs = new long[cap];
+                        encLens = new int[cap];
+                    }
+                    encViewerSlots[encCount] = v;
+                    encCtxAddrs[encCount] = ctxAddr;
+                    encBufAddrs[encCount] = buf.memoryAddress() + buf.readerIndex();
+                    encLens[encCount] = buf.readableBytes();
+                    encCount++;
+                }
+                if (encCount > 0) {
+                    final int rc = GoldLeafNativeBridge.aes128Cfb8EncryptBatch(
+                        encCtxAddrs, encBufAddrs, encLens, encCount
+                    );
+                    if (rc == GoldLeafNativeBridge.GL_OK) {
+                        preEncrypted = new boolean[this.viewerCount];
+                        for (int i = 0; i < encCount; i++) {
+                            preEncrypted[encViewerSlots[i]] = true;
+                        }
+                    }
+                }
+            }
+
+            // 3. Emit one coalesced write + flush per viewer (at encryptCtx if pre-encrypted, else prependerCtx).
             for (int v = 0; v < this.viewerCount; v++) {
                 final ByteBuf buf = viewerBufs[v];
                 if (buf == null) {
@@ -197,7 +287,9 @@ final class EventLoopBroadcastWave implements Runnable {
                 }
                 viewerBufs[v] = null;
                 final Channel ch = this.channels[v];
-                final ChannelHandlerContext ctx = this.writeCtxs[v];
+                final ChannelHandlerContext ctx = (preEncrypted != null && preEncrypted[v] && this.encryptCtxs != null)
+                    ? this.encryptCtxs[v]
+                    : this.writeCtxs[v];
                 if (ch == null || ctx == null || !ch.isActive() || ctx.isRemoved() || !buf.isReadable()) {
                     ReferenceCountUtil.safeRelease(buf);
                     continue;

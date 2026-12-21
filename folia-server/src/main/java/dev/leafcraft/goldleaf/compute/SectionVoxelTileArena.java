@@ -10,6 +10,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,6 +24,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.PathNavigationRegion;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -294,12 +296,83 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         return this.liveUniformReads.get();
     }
 
+    private static final Object CLASS_LUT_LOCK = new Object();
+    private static volatile boolean blockTagsBoundSnapshot;
+    private static volatile byte[] blockStateClassLut = new byte[0];
+
+    /**
+     * Clears the cached {@link #classifyBlockState(BlockState)} lookup table (e.g. on datapack
+     * tag reload, {@code S-004}).
+     */
+    public static void clearBlockStateClassCache() {
+        synchronized (CLASS_LUT_LOCK) {
+            blockStateClassLut = new byte[0];
+            blockTagsBoundSnapshot = false;
+        }
+    }
+
     /**
      * Classifies a single {@link BlockState} into its 4-bit voxel nibble.
      * Any door, fence, slab, stair, hazard, fluid, or non-full collision block sets
      * {@link #VOXEL_HAZARD_SPECIAL} or {@link #VOXEL_FLUID} so C11 fails closed to vanilla Java.
+     *
+     * <p>Uses a bounds-checked copy-on-grow {@code volatile byte[]} LUT indexed by
+     * {@link Block#getId(BlockState)} once block tags are bound, eliminating repeated
+     * {@link BlockTags} hash-set lookups on {@code putDirty()} hot paths ({@code S-004}).</p>
      */
     public static byte classifyBlockState(final BlockState state) {
+        if (state == null || state.isAir()) {
+            return 0;
+        }
+        if (!blockTagsBoundSnapshot) {
+            if (!Blocks.OAK_DOOR.defaultBlockState().is(BlockTags.DOORS)) {
+                return classifyBlockStateUncached(state);
+            }
+            synchronized (CLASS_LUT_LOCK) {
+                if (!blockTagsBoundSnapshot) {
+                    blockStateClassLut = new byte[0];
+                    blockTagsBoundSnapshot = true;
+                }
+            }
+        }
+        final int id = Block.getId(state);
+        if (id < 0) {
+            return classifyBlockStateUncached(state);
+        }
+        byte[] lut = blockStateClassLut;
+        if (id < lut.length) {
+            final byte cached = lut[id];
+            if (cached >= 0) {
+                return cached;
+            }
+            final byte computed = classifyBlockStateUncached(state);
+            lut[id] = computed;
+            return computed;
+        }
+        final byte computed = classifyBlockStateUncached(state);
+        synchronized (CLASS_LUT_LOCK) {
+            lut = blockStateClassLut;
+            if (id >= lut.length) {
+                final int regSize = Math.max(id + 1, Block.BLOCK_STATE_REGISTRY.size());
+                final int nextLen = Math.max(regSize, lut.length + 1024);
+                final byte[] next = new byte[nextLen];
+                Arrays.fill(next, (byte) -1);
+                if (lut.length > 0) {
+                    System.arraycopy(lut, 0, next, 0, lut.length);
+                }
+                next[id] = computed;
+                blockStateClassLut = next;
+            } else {
+                lut[id] = computed;
+            }
+        }
+        return computed;
+    }
+
+    /**
+     * Uncached reference classifier for {@link #classifyBlockState(BlockState)}.
+     */
+    public static byte classifyBlockStateUncached(final BlockState state) {
         if (state == null || state.isAir()) {
             return 0;
         }

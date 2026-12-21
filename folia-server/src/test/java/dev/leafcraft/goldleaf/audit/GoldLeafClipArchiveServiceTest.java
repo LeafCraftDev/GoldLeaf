@@ -7,16 +7,22 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.diagnostics.GoldLeafHistoryCommand;
+import dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec;
+import dev.leafcraft.goldleaf.storage.GoldLeafPitrService;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkClipReader;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkClipWriter;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkFormat;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkOffHeapGopView;
 import io.github.dailystruggle.anvil.substrate.LeafSubstrateFormat;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import org.bukkit.command.CommandSender;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.spongepowered.configurate.ConfigurateException;
@@ -141,6 +147,66 @@ final class GoldLeafClipArchiveServiceTest {
                 assertTrue(reader.verifyAll().valid());
                 assertArrayEquals(lcpSlab, reader.bakedLcpSlabBytes());
             }
+
+            // Data-only /goldleaf history clips subcommands + LCTK-07 rejection of play/stop in core.
+            final GoldLeafHistoryCommand cmd = new GoldLeafHistoryCommand(
+                new GoldLeafPitrService(), new GoldLeafAuditService(), null, null, () -> nowMs);
+            cmd.attachClipArchiveService(service);
+            final List<String> out = new ArrayList<>();
+            final CommandSender admin = fakeSender("Admin", true, Set.of(), out);
+
+            cmd.execute(admin, new String[]{"clips", "list"});
+            assertTrue(out.stream().anyMatch(s -> s.contains(oldPinned.toString())), "Expected clip in list: " + out);
+
+            out.clear();
+            cmd.execute(admin, new String[]{"clips", "info", oldPinned.toString()});
+            assertTrue(out.stream().anyMatch(s -> s.contains("pinned=true")), "Expected pinned info: " + out);
+
+            out.clear();
+            cmd.execute(admin, new String[]{"clips", "unpin", oldPinned.toString()});
+            assertFalse(service.isPinned(oldPinned));
+
+            out.clear();
+            cmd.execute(admin, new String[]{"clips", "play", oldPinned.toString()});
+            assertTrue(
+                out.stream().anyMatch(s -> s.contains("plugin-owned")),
+                "Expected LCTK-07 rejection of core replay play command: " + out);
+
+            // LshdHistoryRpcCodec 0x28 HA_OP_CLIP_FRAGMENT_SHIP payload round-trip (LCTK-05).
+            final UUID txId = UUID.randomUUID();
+            final byte[] rawGop = new byte[gop0.remaining()];
+            gop0.duplicate().get(rawGop);
+            final byte[] encoded = LshdHistoryRpcCodec.encodeClipFragmentShipRequest(
+                new LshdHistoryRpcCodec.ClipFragmentShipRequest(txId, oldPinned, 0, 7L, 0L, 31L, rawGop));
+            final var decoded = LshdHistoryRpcCodec.decodeClipFragmentShipRequest(encoded);
+            assertEquals(txId, decoded.txId());
+            assertEquals(oldPinned, decoded.clipId());
+            assertEquals(7L, decoded.leaseEpoch());
+            assertArrayEquals(rawGop, decoded.gopPayload());
         }
+    }
+
+    private static CommandSender fakeSender(
+        final String name,
+        final boolean op,
+        final Set<String> perms,
+        final List<String> out
+    ) {
+        return (CommandSender) Proxy.newProxyInstance(
+            CommandSender.class.getClassLoader(),
+            new Class<?>[]{CommandSender.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getName" -> name;
+                case "isOp" -> op;
+                case "hasPermission" -> op || (args != null && args.length == 1 && perms.contains(String.valueOf(args[0])));
+                case "sendMessage" -> {
+                    if (args != null && args.length >= 1) {
+                        out.add(String.valueOf(args[0]));
+                    }
+                    yield null;
+                }
+                default -> null;
+            }
+        );
     }
 }

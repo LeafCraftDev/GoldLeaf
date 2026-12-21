@@ -1,8 +1,8 @@
 # goldleaf-ADR-059: Multi-Axis Capability-Weighted Compact Sharding, Telemetry-Driven Redundancy, and Storage-Balanced RAID-6
 
-**Status:** Proposed
-**Date:** 2026-12-19
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:storage-daemon`), `Quicksilver` (`dev.leafcraft.quicksilver`), `goldleaf-ADR-006`, `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-042`, `goldleaf-ADR-043`, `goldleaf-ADR-053`, `ADR-115`, `Rule D-011`, `Rule D-012`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
+- **Status:** Proposed
+- **Date:** 2026-12-19
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:storage-daemon`), `Quicksilver` (`dev.leafcraft.quicksilver`), `goldleaf-ADR-006`, `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-042`, `goldleaf-ADR-043`, `goldleaf-ADR-053`, `ADR-115`, `Rule D-011`, `Rule D-012`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
 
 ---
 

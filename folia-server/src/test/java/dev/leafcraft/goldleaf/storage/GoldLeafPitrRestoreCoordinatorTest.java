@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.storage;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -34,16 +35,28 @@ import org.junit.jupiter.api.io.TempDir;
 public class GoldLeafPitrRestoreCoordinatorTest {
 
     @Test
-    void disabledFastPathAndDualWriterConflictFailClosed(@TempDir final Path tempDir) throws Exception {
+    void snapshotsAlwaysActiveInStandaloneAndDelegateCleanlyToStorageDaemon(@TempDir final Path tempDir) throws Exception {
         final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "pitr-always-on";
+        assertTrue(cfg.history.snapshots.enabled);
+        // Legacy snapshots.enabled=false is ignored in standalone mode (snapshots are always part of storage)
+        cfg.history.snapshots.enabled = false;
         try (GoldLeafPitrService svc = new GoldLeafPitrService()) {
             svc.configure(cfg, tempDir, false);
+            assertTrue(svc.isActive());
+            assertEquals("standalone", svc.activeMode());
+            assertTrue(svc.stageChunkVoxelsOffTick("minecraft:overworld", 0, 0, new int[24][4096]));
+
+            // When storage-daemon owns archival, local standalone service delegates cleanly without throwing
+            svc.configure(cfg, tempDir, true);
             assertFalse(svc.isActive());
-            assertEquals("disabled", svc.activeMode());
+            assertEquals("storage-daemon", svc.activeMode());
             assertFalse(svc.stageChunkVoxelsOffTick("minecraft:overworld", 0, 0, new int[24][4096]));
 
-            cfg.history.snapshots.enabled = true;
-            assertThrows(IllegalStateException.class, () -> svc.configure(cfg, tempDir, true));
+            // Null config stays disabled
+            svc.configure(null, tempDir, false);
+            assertFalse(svc.isActive());
+            assertEquals("disabled", svc.activeMode());
         }
     }
 
@@ -260,6 +273,134 @@ public class GoldLeafPitrRestoreCoordinatorTest {
                 forcePlan, UUID.randomUUID(), "Mod", ClaimVerifier.ALLOW_ALL, "reject", false
             ).join();
             assertEquals(LshdHistoryRpcCodec.STATUS_POLICY_DISABLED, deniedForce.statusCode());
+        }
+    }
+
+    @Test
+    void layer2EntitiesAndPoiMergeAcrossSameEpochAndSubsequentEpochs(@TempDir final Path tempDir) throws Exception {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "pitr-layer2-merge";
+        final byte[] entitiesV1 = "entities-v1".getBytes(StandardCharsets.UTF_8);
+        final byte[] poiV1 = "poi-v1".getBytes(StandardCharsets.UTF_8);
+        final byte[] poiV2 = "poi-v2".getBytes(StandardCharsets.UTF_8);
+        try (GoldLeafPitrService pitr = new GoldLeafPitrService()) {
+            pitr.configure(cfg, tempDir, false);
+            assertTrue(pitr.stageLayerNbtOffTick(
+                LcpArchiveFormat.LAYER_ENTITY_POI, "minecraft:overworld", 0, 0, 7,
+                Map.of("entities", entitiesV1)
+            ));
+            assertTrue(pitr.stageLayerNbtOffTick(
+                LcpArchiveFormat.LAYER_ENTITY_POI, "minecraft:overworld", 0, 0, 7,
+                Map.of("poi", poiV1)
+            ));
+            final EpochSnapshot ep1 = pitr.flushStagedEpochNow(1_700_000_000_000L, EpochTier.HOT);
+            assertNotNull(ep1);
+
+            final Map<String, byte[]> checkedEp1 = pitr.checkoutLayerNbt(
+                LcpArchiveFormat.LAYER_ENTITY_POI, "minecraft:overworld", 0, 0, 7, ep1.epochId()
+            );
+            assertNotNull(checkedEp1);
+            assertArrayEquals(entitiesV1, checkedEp1.get("entities"));
+            assertArrayEquals(poiV1, checkedEp1.get("poi"));
+
+            // Updating only poi in epoch 2 must preserve entities from epoch 1
+            assertTrue(pitr.stageLayerNbtOffTick(
+                LcpArchiveFormat.LAYER_ENTITY_POI, "minecraft:overworld", 0, 0, 7,
+                Map.of("poi", poiV2)
+            ));
+            final EpochSnapshot ep2 = pitr.flushStagedEpochNow(1_700_000_060_000L, EpochTier.HOT);
+            assertNotNull(ep2);
+
+            final Map<String, byte[]> checkedEp2 = pitr.checkoutLayerNbt(
+                LcpArchiveFormat.LAYER_ENTITY_POI, "minecraft:overworld", 0, 0, 7, ep2.epochId()
+            );
+            assertNotNull(checkedEp2);
+            assertArrayEquals(entitiesV1, checkedEp2.get("entities"));
+            assertArrayEquals(poiV2, checkedEp2.get("poi"));
+        }
+    }
+
+    @Test
+    void worldMetaCaptureDeduplicatesUnchangedFilesAndLiveRewindDispatchesLayer2Entities(@TempDir final Path tempDir)
+        throws Exception {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "pitr-wmeta-ent";
+
+        final Path worldDir = tempDir.resolve("world");
+        java.nio.file.Files.createDirectories(worldDir.resolve("data"));
+        final byte[] levelV1 = "level-dat-v1".getBytes(StandardCharsets.UTF_8);
+        final byte[] levelV2 = "level-dat-v2-modified".getBytes(StandardCharsets.UTF_8);
+        final byte[] raidsDat = "raids-dat-v1".getBytes(StandardCharsets.UTF_8);
+        java.nio.file.Files.write(worldDir.resolve("level.dat"), levelV1);
+        java.nio.file.Files.write(worldDir.resolve("data/raids.dat"), raidsDat);
+
+        final int[][] snapChunk = new int[24][4096];
+        snapChunk[4][0] = 5;
+        final int[][] liveChunk = new int[24][4096];
+        liveChunk[4][0] = 1;
+        final byte[] entitiesBlob = "layer2-entities-chunk-0-0".getBytes(StandardCharsets.UTF_8);
+
+        final GoldLeafBulkBlockEditService bulkSvc = new GoldLeafBulkBlockEditService(
+            4,
+            (regionKey, ops, relight, notify) -> CompletableFuture.completedFuture(
+                new GoldLeafBulkBlockEditService.PartitionExecutionStats(ops.size(), 1, 0)
+            )
+        );
+
+        try (GoldLeafPitrService pitr = new GoldLeafPitrService()) {
+            pitr.configure(cfg, tempDir, false);
+
+            // 1. World-meta capture deduplicates unchanged files at 0 B and re-stages only changed files
+            assertEquals(2, pitr.captureWorldMetaOffTick(worldDir));
+            assertEquals(0, pitr.captureWorldMetaOffTick(worldDir));
+            java.nio.file.Files.write(worldDir.resolve("level.dat"), levelV2);
+            assertEquals(1, pitr.captureWorldMetaOffTick(worldDir));
+
+            // 2. Stage chunk voxels + Layer 2 entities and commit epoch
+            assertTrue(pitr.stageChunkVoxelsOffTick("minecraft:overworld", 0, 0, snapChunk));
+            assertTrue(pitr.stageLayerNbtOffTick(
+                LcpArchiveFormat.LAYER_ENTITY_POI, "minecraft:overworld", 0, 0, 0,
+                Map.of("entities", entitiesBlob)
+            ));
+            final EpochSnapshot ep = pitr.flushStagedEpochNow(1_700_000_000_000L, EpochTier.HOT);
+            assertNotNull(ep);
+
+            final Map<String, byte[]> checkedMeta = pitr.checkoutLayerNbt(
+                LcpArchiveFormat.LAYER_PLAYERDATA,
+                io.github.dailystruggle.anvil.pitr.LcaPitrCli.WORLD_META_WORLD_ID,
+                0, 0, 0, ep.epochId()
+            );
+            assertNotNull(checkedMeta);
+            assertArrayEquals(levelV2, checkedMeta.get("level.dat"));
+            assertArrayEquals(raidsDat, checkedMeta.get("data/raids.dat"));
+
+            // 3. Live rewind dispatches Layer 2 entities to LiveEntityChunkApplier
+            final List<byte[]> appliedEntities = new ArrayList<>();
+            final GoldLeafPitrRestoreCoordinator coord = new GoldLeafPitrRestoreCoordinator(
+                pitr, bulkSvc, (w, cx, cz) -> liveChunk, (w, rx, rz, idx) -> Map.of(),
+                id -> "state:" + id,
+                (w, rx, rz) -> new GoldLeafPitrRestoreCoordinator.RegionLocality(
+                    GoldLeafPitrRestoreCoordinator.RegionOwnership.LOCAL, "local", 1L
+                ),
+                null, null, -4
+            );
+            coord.setLiveEntityChunkApplier((w, rx, rz, idx, x0, y0, z0, x1, y1, z1, layer2) -> {
+                if (layer2.containsKey("entities")) {
+                    appliedEntities.add(layer2.get("entities"));
+                }
+            });
+
+            final var plan = coord.planRewind(
+                "minecraft:overworld", ep.epochId(), 0, 0, 0, 8, 8, 8,
+                ContainerPolicy.FORCE_WITH_AUDIT, List.of(), 100
+            );
+            assertFalse(GoldLeafPitrRestoreCoordinator.isGlobalConsistentScope(plan));
+            final var rep = coord.executeRewind(
+                plan, UUID.randomUUID(), "Admin", ClaimVerifier.ALLOW_ALL, "reject", true
+            ).join();
+            assertEquals(LshdHistoryRpcCodec.STATUS_OK, rep.statusCode());
+            assertEquals(1, appliedEntities.size());
+            assertArrayEquals(entitiesBlob, appliedEntities.get(0));
         }
     }
 

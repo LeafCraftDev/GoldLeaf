@@ -114,7 +114,9 @@ GoldLeaf CI does not redistribute paid or license-restricted JARs. Operators who
 
 <!-- END GENERATED COMPATIBILITY MATRIX -->
 
-## First-Party Companion Plugins (Not Counted as Third-Party Proof)
+## First-Party Companion Plugins
+
+First-party companion plugins are tracked separately from third-party compatibility counts.
 
 | Plugin | Role | Status |
 | :--- | :--- | :--- |

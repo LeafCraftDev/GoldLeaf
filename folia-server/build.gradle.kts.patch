@@ -95,7 +95,7 @@
      implementation("me.lucko:spark-paper:1.10.191")
 +
 +    // GoldLeaf - native .lca LCA-ICD-3.0 region storage codec (ADR-005)
-+    implementation("io.github.leafcraftdev:anvil-api:1.0.7")
++    implementation("io.github.leafcraftdev:anvil-api:1.0.8")
 +
 +    // GoldLeaf - Tier-1 JVM bytecode-to-IR lifter and OpenCL/Vulkan emitter (ADR-004, ADR-029)
 +    implementation("io.github.leafcraftdev:bytecode-api:1.0.6")
@@ -126,7 +126,7 @@
              "Build-Number" to (build ?: ""),
              "Build-Time" to buildTime.toString(),
              "Git-Branch" to gitBranch,
-@@ -240,7 +_,1052 @@
+@@ -240,7 +_,1066 @@
      })
  }
  
@@ -355,6 +355,7 @@
 +val goldLeafTier1NativeCoreSrc = layout.projectDirectory.file("native/goldleaf_native_core.c")
 +val goldLeafTier1NativeRingSrc = layout.projectDirectory.file("native/goldleaf_compute_ring.c")
 +val goldLeafTier1NativePitrAuditSrc = layout.projectDirectory.file("native/goldleaf_pitr_audit_codec.c")
++val goldLeafTier1NativeAesCfb8Src = layout.projectDirectory.file("native/goldleaf_aes_cfb8.c")
 +val goldLeafTier1NativeAvx2Src = layout.projectDirectory.file("native/goldleaf_native_avx2.c")
 +val goldLeafTier1NativeAvx512Src = layout.projectDirectory.file("native/goldleaf_native_avx512.c")
 +val goldLeafTier1NativeNeonSrc = layout.projectDirectory.file("native/goldleaf_native_neon.c")
@@ -363,11 +364,12 @@
 +val compileGoldLeafNative = tasks.register("compileGoldLeafNative") {
 +    group = "build"
 +    description = "Compiles portable C11 baseline + isolated AVX2/AVX-512 or ARM64 NEON TUs into libgoldleaf_native.so / goldleaf_native.dll."
-+    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc)
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAesCfb8Src, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc)
 +    outputs.file(goldLeafTier1NativeLibFile)
 +    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
 +    val ringSrc = goldLeafTier1NativeRingSrc.asFile
 +    val pitrAuditSrc = goldLeafTier1NativePitrAuditSrc.asFile
++    val aesCfb8Src = goldLeafTier1NativeAesCfb8Src.asFile
 +    val avx2Src = goldLeafTier1NativeAvx2Src.asFile
 +    val avx512Src = goldLeafTier1NativeAvx512Src.asFile
 +    val neonSrc = goldLeafTier1NativeNeonSrc.asFile
@@ -391,6 +393,7 @@
 +        val coreObj = outDir.resolve("goldleaf_native_core.o")
 +        val ringObj = outDir.resolve("goldleaf_compute_ring.o")
 +        val pitrAuditObj = outDir.resolve("goldleaf_pitr_audit_codec.o")
++        val aesCfb8Obj = outDir.resolve("goldleaf_aes_cfb8.o")
 +        val avx2Obj = outDir.resolve("goldleaf_native_avx2.o")
 +        val avx512Obj = outDir.resolve("goldleaf_native_avx512.o")
 +        val neonObj = outDir.resolve("goldleaf_native_neon.o")
@@ -413,7 +416,8 @@
 +        runCc(baseFlags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_native_core.c")
 +        runCc(baseFlags + listOf("-c", ringSrc.absolutePath, "-o", ringObj.absolutePath), "compiling goldleaf_compute_ring.c")
 +        runCc(baseFlags + listOf("-c", pitrAuditSrc.absolutePath, "-o", pitrAuditObj.absolutePath), "compiling goldleaf_pitr_audit_codec.c")
-+        val linkObjs = mutableListOf(coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath)
++        runCc(baseFlags + listOf("-c", aesCfb8Src.absolutePath, "-o", aesCfb8Obj.absolutePath), "compiling goldleaf_aes_cfb8.c")
++        val linkObjs = mutableListOf(coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath, aesCfb8Obj.absolutePath)
 +        if (x86Host) {
 +            // Isolated AVX2/BMI2 and AVX-512F/BW/DQ/VL/CD translation units (dispatched only after CPUID+XGETBV check)
 +            runCc(
@@ -455,11 +459,12 @@
 +val compileGoldLeafNativeWindowsCross = tasks.register("compileGoldLeafNativeWindowsCross") {
 +    group = "build"
 +    description = "Cross-compiles goldleaf_native.dll for Windows x86_64 via x86_64-w64-mingw32-gcc when installed."
-+    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src)
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAesCfb8Src, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src)
 +    outputs.file(goldLeafTier1NativeWinDllFile)
 +    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
 +    val ringSrc = goldLeafTier1NativeRingSrc.asFile
 +    val pitrAuditSrc = goldLeafTier1NativePitrAuditSrc.asFile
++    val aesCfb8Src = goldLeafTier1NativeAesCfb8Src.asFile
 +    val avx2Src = goldLeafTier1NativeAvx2Src.asFile
 +    val avx512Src = goldLeafTier1NativeAvx512Src.asFile
 +    val outFileProvider = goldLeafTier1NativeWinDllFile
@@ -474,6 +479,7 @@
 +        val coreObj = outDir.resolve("goldleaf_native_core_win.o")
 +        val ringObj = outDir.resolve("goldleaf_compute_ring_win.o")
 +        val pitrAuditObj = outDir.resolve("goldleaf_pitr_audit_codec_win.o")
++        val aesCfb8Obj = outDir.resolve("goldleaf_aes_cfb8_win.o")
 +        val avx2Obj = outDir.resolve("goldleaf_native_avx2_win.o")
 +        val avx512Obj = outDir.resolve("goldleaf_native_avx512_win.o")
 +        val outFile = outFileProvider.get().asFile
@@ -491,10 +497,11 @@
 +        runMingw(flags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_native_core.c (win64)")
 +        runMingw(flags + listOf("-c", ringSrc.absolutePath, "-o", ringObj.absolutePath), "compiling goldleaf_compute_ring.c (win64)")
 +        runMingw(flags + listOf("-c", pitrAuditSrc.absolutePath, "-o", pitrAuditObj.absolutePath), "compiling goldleaf_pitr_audit_codec.c (win64)")
++        runMingw(flags + listOf("-c", aesCfb8Src.absolutePath, "-o", aesCfb8Obj.absolutePath), "compiling goldleaf_aes_cfb8.c (win64)")
 +        runMingw(flags + listOf("-mavx2", "-mbmi2", "-mfma", "-c", avx2Src.absolutePath, "-o", avx2Obj.absolutePath), "compiling goldleaf_native_avx2.c (win64)")
 +        runMingw(flags + listOf("-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl", "-mavx512cd", "-mbmi2", "-mfma", "-c", avx512Src.absolutePath, "-o", avx512Obj.absolutePath), "compiling goldleaf_native_avx512.c (win64)")
 +        runMingw(
-+            listOf(mingw.absolutePath, "-shared", "-static-libgcc", coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath, avx2Obj.absolutePath, avx512Obj.absolutePath, "-lm", "-o", outFile.absolutePath),
++            listOf(mingw.absolutePath, "-shared", "-static-libgcc", coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath, aesCfb8Obj.absolutePath, avx2Obj.absolutePath, avx512Obj.absolutePath, "-lm", "-o", outFile.absolutePath),
 +            "linking goldleaf_native.dll"
 +        )
 +    }
@@ -589,11 +596,12 @@
 +val compileGoldLeafNativeLinuxAarch64Cross = tasks.register("compileGoldLeafNativeLinuxAarch64Cross") {
 +    group = "build"
 +    description = "Cross-compiles libgoldleaf_native.so for Linux aarch64 (ARM64 NEON) via aarch64-linux-gnu-gcc when installed with a working glibc sysroot."
-+    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeNeonSrc)
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAesCfb8Src, goldLeafTier1NativeNeonSrc)
 +    outputs.file(goldLeafTier1NativeAarch64SoFile)
 +    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
 +    val ringSrc = goldLeafTier1NativeRingSrc.asFile
 +    val pitrAuditSrc = goldLeafTier1NativePitrAuditSrc.asFile
++    val aesCfb8Src = goldLeafTier1NativeAesCfb8Src.asFile
 +    val neonSrc = goldLeafTier1NativeNeonSrc.asFile
 +    val outFileProvider = goldLeafTier1NativeAarch64SoFile
 +    val outDirProvider = goldLeafAarch64NativeOutDir
@@ -618,6 +626,7 @@
 +        val coreObj = outDir.resolve("goldleaf_native_core_aarch64.o")
 +        val ringObj = outDir.resolve("goldleaf_compute_ring_aarch64.o")
 +        val pitrAuditObj = outDir.resolve("goldleaf_pitr_audit_codec_aarch64.o")
++        val aesCfb8Obj = outDir.resolve("goldleaf_aes_cfb8_aarch64.o")
 +        val neonObj = outDir.resolve("goldleaf_native_neon_aarch64.o")
 +
 +        fun runArm64Cc(args: List<String>, label: String) {
@@ -633,9 +642,10 @@
 +        runArm64Cc(flags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "compiling goldleaf_native_core.c (aarch64)")
 +        runArm64Cc(flags + listOf("-c", ringSrc.absolutePath, "-o", ringObj.absolutePath), "compiling goldleaf_compute_ring.c (aarch64)")
 +        runArm64Cc(flags + listOf("-c", pitrAuditSrc.absolutePath, "-o", pitrAuditObj.absolutePath), "compiling goldleaf_pitr_audit_codec.c (aarch64)")
++        runArm64Cc(flags + listOf("-c", aesCfb8Src.absolutePath, "-o", aesCfb8Obj.absolutePath), "compiling goldleaf_aes_cfb8.c (aarch64)")
 +        runArm64Cc(flags + listOf("-c", neonSrc.absolutePath, "-o", neonObj.absolutePath), "compiling goldleaf_native_neon.c (aarch64)")
 +        runArm64Cc(
-+            listOf(aarch64Cc.absolutePath, "-shared", "-fPIC", coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath, neonObj.absolutePath, "-lpthread", "-lm", "-o", outFile.absolutePath),
++            listOf(aarch64Cc.absolutePath, "-shared", "-fPIC", coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath, aesCfb8Obj.absolutePath, neonObj.absolutePath, "-lpthread", "-lm", "-o", outFile.absolutePath),
 +            "linking libgoldleaf_native.so (aarch64)"
 +        )
 +    }
@@ -644,10 +654,11 @@
 +val testGoldLeafNativeSanitizers = tasks.register("testGoldLeafNativeSanitizers") {
 +    group = "verification"
 +    description = "Compiles and executes goldleaf_native_test with ASan + UBSan (goldleaf-ADR-028 §5 Gate 2)."
-+    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc, goldLeafTier1NativeTestSrc)
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAesCfb8Src, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc, goldLeafTier1NativeTestSrc)
 +    val coreSrc = goldLeafTier1NativeCoreSrc.asFile
 +    val ringSrc = goldLeafTier1NativeRingSrc.asFile
 +    val pitrAuditSrc = goldLeafTier1NativePitrAuditSrc.asFile
++    val aesCfb8Src = goldLeafTier1NativeAesCfb8Src.asFile
 +    val avx2Src = goldLeafTier1NativeAvx2Src.asFile
 +    val avx512Src = goldLeafTier1NativeAvx512Src.asFile
 +    val neonSrc = goldLeafTier1NativeNeonSrc.asFile
@@ -672,6 +683,7 @@
 +        val coreObj = outDir.resolve("goldleaf_native_core_asan.o")
 +        val ringObj = outDir.resolve("goldleaf_compute_ring_asan.o")
 +        val pitrAuditObj = outDir.resolve("goldleaf_pitr_audit_codec_asan.o")
++        val aesCfb8Obj = outDir.resolve("goldleaf_aes_cfb8_asan.o")
 +        val avx2Obj = outDir.resolve("goldleaf_native_avx2_asan.o")
 +        val avx512Obj = outDir.resolve("goldleaf_native_avx512_asan.o")
 +        val neonObj = outDir.resolve("goldleaf_native_neon_asan.o")
@@ -691,7 +703,8 @@
 +        runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-c", coreSrc.absolutePath, "-o", coreObj.absolutePath), "ASan compile core")
 +        runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-c", ringSrc.absolutePath, "-o", ringObj.absolutePath), "ASan compile ring")
 +        runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-c", pitrAuditSrc.absolutePath, "-o", pitrAuditObj.absolutePath), "ASan compile pitr_audit")
-+        val objs = mutableListOf(coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath)
++        runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-c", aesCfb8Src.absolutePath, "-o", aesCfb8Obj.absolutePath), "ASan compile aes_cfb8")
++        val objs = mutableListOf(coreObj.absolutePath, ringObj.absolutePath, pitrAuditObj.absolutePath, aesCfb8Obj.absolutePath)
 +        if (x86Host) {
 +            runCmd(listOf(cc.absolutePath) + sanFlags + listOf("-mavx2", "-mbmi2", "-mfma", "-c", avx2Src.absolutePath, "-o", avx2Obj.absolutePath), "ASan compile avx2")
 +            objs += avx2Obj.absolutePath
@@ -970,7 +983,7 @@
 +val generateGoldLeafNativeSourceManifests = tasks.register("generateGoldLeafNativeSourceManifests") {
 +    group = "build"
 +    description = "Generates META-INF/native/src manifests for unrecognized-architecture gcc/clang fallback compilation."
-+    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc, goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc)
++    inputs.files(goldLeafTier1NativeHeader, goldLeafTier1NativeCoreSrc, goldLeafTier1NativeRingSrc, goldLeafTier1NativePitrAuditSrc, goldLeafTier1NativeAesCfb8Src, goldLeafTier1NativeAvx2Src, goldLeafTier1NativeAvx512Src, goldLeafTier1NativeNeonSrc, goldLeafWorldgenVanillaHeader, goldLeafWorldgenVanillaSrc)
 +    inputs.dir(goldLeafWorldgenVanillaDir)
 +    outputs.dir(goldLeafSrcManifestOutDir)
 +    val vanillaDir = goldLeafWorldgenVanillaDir.asFile
@@ -985,6 +998,7 @@
 +            common:goldleaf_native_core.c
 +            common:goldleaf_compute_ring.c
 +            common:goldleaf_pitr_audit_codec.c
++            common:goldleaf_aes_cfb8.c
 +            avx2:goldleaf_native_avx2.c
 +            avx512:goldleaf_native_avx512.c
 +            neon:goldleaf_native_neon.c
@@ -1157,7 +1171,7 @@
 +    }
 +    // Bundle portable C11 sources so unrecognized architectures (arm64, riscv64, macOS) can compile on first launch.
 +    from(layout.projectDirectory.dir("native")) {
-+        include("goldleaf_native.h", "goldleaf_native_core.c", "goldleaf_compute_ring.c", "goldleaf_pitr_audit_codec.c", "goldleaf_native_avx2.c", "goldleaf_native_avx512.c", "goldleaf_native_neon.c")
++        include("goldleaf_native.h", "goldleaf_native_core.c", "goldleaf_compute_ring.c", "goldleaf_pitr_audit_codec.c", "goldleaf_aes_cfb8.c", "goldleaf_native_avx2.c", "goldleaf_native_avx512.c", "goldleaf_native_neon.c")
 +        into("META-INF/native/src/goldleaf_native")
 +    }
 +    from(goldLeafSrcManifestOutDir.map { it.dir("goldleaf_native") }) {

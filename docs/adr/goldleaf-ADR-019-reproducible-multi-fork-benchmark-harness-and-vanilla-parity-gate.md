@@ -1,7 +1,7 @@
 # goldleaf-ADR-019: Reproducible Multi-Fork Benchmark Harness and Automated Vanilla-Parity Verification Gate
 
-**Status:** In Progress
-**Date:** 2026-11-22
+- **Status:** In Progress
+- **Date:** 2026-11-22
 
 ## Context
 

@@ -112,6 +112,61 @@ public interface ColdSectionBackingSpi<T> {
     void forEachMatchingCoordinate(Predicate<T> predicate, IntConsumer pos12Consumer);
 
     /**
+     * Returns whether this backing is a transient pooled off-heap working buffer mounted for the
+     * duration of a single-writer {@code ProtoChunk} generation scope.
+     *
+     * @return true if this backing is a transient feature working buffer
+     */
+    default boolean isFeatureWorkingBacking() {
+        return false;
+    }
+
+    /**
+     * Returns a 64-bit mask of {@code 4x4x4} Hilbert octants that may contain non-majority entries
+     * (combining base minority occupancy and any sparse dirty overlay). Any octant with bit
+     * {@code 0} is guaranteed uniformly equal to {@link #uniformFallback()}.
+     *
+     * @return 64-bit non-uniform octant mask, or {@code -1L} when unindexed/mixed
+     */
+    default long nonUniformOctantMask64() {
+        return -1L;
+    }
+
+    /**
+     * Returns the uniform state covering the inclusive section-local box
+     * {@code [minLx..maxLx] x [minLy..maxLy] x [minLz..maxLz]} in O(1) when every overlapped
+     * {@code 4x4x4} octant is uniformly {@link #uniformFallback()}, or {@code null} if mixed.
+     *
+     * @param minLx minimum local X (0..15)
+     * @param maxLx maximum local X (0..15)
+     * @param minLy minimum local Y (0..15)
+     * @param maxLy maximum local Y (0..15)
+     * @param minLz minimum local Z (0..15)
+     * @param maxLz maximum local Z (0..15)
+     * @return uniform state covering the box, or {@code null} if mixed/unknown
+     */
+    default @Nullable T uniformStateInBox(
+        final int minLx,
+        final int maxLx,
+        final int minLy,
+        final int maxLy,
+        final int minLz,
+        final int maxLz
+    ) {
+        return null;
+    }
+
+    /**
+     * Returns {@code true} in O(1) when every state in this clean section is fully opaque and
+     * non-light-emitting (implying zero air voxels).
+     *
+     * @return {@code true} if provably all-opaque non-emitting
+     */
+    default boolean isAllOpaqueNonEmitting() {
+        return false;
+    }
+
+    /**
      * Returns the number of uncompacted dirty voxels currently held in the sparse overlay.
      *
      * @return dirty voxel count in the sparse overlay
@@ -171,6 +226,37 @@ public interface ColdSectionBackingSpi<T> {
      */
     default boolean shouldCompactActiveDirtyOverlay() {
         return false;
+    }
+
+    /**
+     * Permanently seals an unpublished {@code ProtoChunk} exclusive off-heap flat section so all
+     * subsequent post-publication mutations route through the concurrent dirty overlay
+     * ({@code goldleaf-ADR-045}, {@code F-001}, {@code S-002}).
+     */
+    default void sealExclusiveFlatMutable() {
+    }
+
+    /**
+     * Returns {@code true} when an unpublished {@code ProtoChunk} cold section backing (either
+     * compressed Delta-Roaring or a narrow bit-width flat slice whose palette outgrew its bit
+     * width) should promote synchronously off-heap to an exclusive wider flat bitpack slice
+     * ({@code goldleaf-ADR-045}).
+     *
+     * @return {@code true} if synchronous off-heap flat promotion should run
+     */
+    default boolean shouldPromoteToExclusiveFlatOffHeap() {
+        return false;
+    }
+
+    /**
+     * Promotes this unpublished {@code ProtoChunk} backing directly into an exclusive off-heap
+     * flat bitpack slice (4-bit or 8-bit) containing all base voxels and dirty edits with a clean
+     * overlay, failing closed to {@code null} if unsupported or over off-heap budget ({@code S-004}).
+     *
+     * @return newly allocated exclusive flat off-heap backing, or {@code null} to keep current backing
+     */
+    default @Nullable ColdSectionBackingSpi<T> tryPromoteToExclusiveFlatOffHeap() {
+        return null;
     }
 
     /**

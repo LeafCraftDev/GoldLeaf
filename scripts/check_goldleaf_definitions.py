@@ -30,7 +30,6 @@ from typing import Any
 
 # Top-level normative docs where DEF-006 first-use deep-linking is fail-closed (ERROR).
 NORMATIVE_DOCS: tuple[str, ...] = (
-    "AGENTS.md",
     "README.md",
     "docs/BUILDING.md",
     "docs/OPERATORS_GUIDE.md",

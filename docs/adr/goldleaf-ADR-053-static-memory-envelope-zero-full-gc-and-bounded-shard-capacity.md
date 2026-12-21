@@ -1,8 +1,8 @@
 # goldleaf-ADR-053: Static-Memory Runtime Envelope, Zero-Full-GC Stillness SLO, and Bounded-Shard Capacity Knees
 
-**Status:** Proposed
-**Date:** 2026-12-15
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-012`, `goldleaf-ADR-019`, `goldleaf-ADR-030`, `goldleaf-ADR-033`, `goldleaf-ADR-037`, `goldleaf-ADR-038`, `goldleaf-ADR-040`, `goldleaf-ADR-042`, `goldleaf-ADR-043`, `goldleaf-ADR-045`, `goldleaf-ADR-047`, `goldleaf-ADR-048`, `ADR-115`, `Rule D-011`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
+- **Status:** Proposed
+- **Date:** 2026-12-15
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-012`, `goldleaf-ADR-019`, `goldleaf-ADR-030`, `goldleaf-ADR-033`, `goldleaf-ADR-037`, `goldleaf-ADR-038`, `goldleaf-ADR-040`, `goldleaf-ADR-042`, `goldleaf-ADR-043`, `goldleaf-ADR-045`, `goldleaf-ADR-047`, `goldleaf-ADR-048`, `ADR-115`, `Rule D-011`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
 
 ---
 

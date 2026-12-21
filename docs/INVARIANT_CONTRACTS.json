@@ -363,6 +363,42 @@
       "expected": "true"
     },
     {
+      "id": "CFG-TELEM-KINEMATICS-OFF",
+      "req_id": "REQ-GL-OPS-010",
+      "adr_id": "goldleaf-ADR-056",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Kinematics",
+      "field": "enabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-HIST-CLIPS-OFF",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Clips",
+      "field": "enabled",
+      "expected": "false"
+    },
+    {
+      "id": "CFG-HIST-CLIPS-GOP-TICKS",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Clips",
+      "field": "gopTicks",
+      "expected": "64"
+    },
+    {
+      "id": "CFG-HIST-CLIPS-FLUSH-BATCH-KB",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/config/GoldLeafConfig.java",
+      "nested_class": "Clips",
+      "field": "flushBatchKb",
+      "expected": "1024"
+    },
+    {
       "id": "CFG-SHARD-OFF",
       "req_id": "REQ-GL-SHARD-001",
       "adr_id": "goldleaf-ADR-034",
@@ -491,12 +527,12 @@
   ],
   "source_assertions": [
     {
-      "id": "ABI-NATIVE-V4",
+      "id": "ABI-NATIVE-V5",
       "req_id": "REQ-GL-COMP-004",
       "adr_id": "goldleaf-ADR-028",
       "file": "folia-server/native/goldleaf_native.h",
-      "regex": "#define\\s+GOLDLEAF_NATIVE_ABI_VERSION\\s+4u\\b",
-      "description": "Native FFM ABI version bumped 3u -> 4u for native PITR/audit codecs per goldleaf-ADR-028, goldleaf-ADR-054, and goldleaf-ADR-055"
+      "regex": "#define\\s+GOLDLEAF_NATIVE_ABI_VERSION\\s+5u\\b",
+      "description": "Native FFM ABI version bumped 4u -> 5u for hardware AES-NI single-stream and interleaved 8-way AES-128-CFB8 cipher kernels per goldleaf-ADR-028 and goldleaf-ADR-051"
     },
     {
       "id": "ABI-NATIVE-ERR-CODES",
@@ -713,6 +749,54 @@
       "file": "folia-server/src/main/java/io/papermc/paper/spi/PaperCommandContinuationSpi.java",
       "regex": "MAX_TRACE_LINES\\s*=\\s*250_000\\b",
       "description": "PaperCommandContinuationSpi /debug function trace line cap must remain 250_000"
+    },
+    {
+      "id": "STOR-LCTK-VIRTUAL-ID-MIN",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/audit/GoldLeafClipArchiveService.java",
+      "regex": "VIRTUAL_REPLAY_ENTITY_ID_MIN\\s*=\\s*0x7000_0000\\b",
+      "description": "Reserved virtual replay entity ID lower bound must remain 0x7000_0000 (disjoint from ServerLevel and cross-shard replicas)"
+    },
+    {
+      "id": "STOR-LCTK-VIRTUAL-ID-MAX",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/audit/GoldLeafClipArchiveService.java",
+      "regex": "VIRTUAL_REPLAY_ENTITY_ID_MAX\\s*=\\s*0x7FFF_FFFE\\b",
+      "description": "Reserved virtual replay entity ID upper bound must remain 0x7FFF_FFFE"
+    },
+    {
+      "id": "STOR-LCTK-RPC-CLIP-LIST-OP",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/LshdHistoryRpcCodec.java",
+      "regex": "HQ_OP_CLIP_LIST\\s*=\\s*0x09\\b",
+      "description": "LshdHistoryRpcCodec 0x27 clip list opcode must remain 0x09"
+    },
+    {
+      "id": "STOR-LCTK-RPC-CLIP-SHIP-OP",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-server/src/main/java/dev/leafcraft/goldleaf/sharding/LshdHistoryRpcCodec.java",
+      "regex": "HA_OP_CLIP_FRAGMENT_SHIP\\s*=\\s*0x09\\b",
+      "description": "LshdHistoryRpcCodec 0x28 clip fragment ship opcode must remain 0x09 (disjoint from 0x06 HA_OP_WAL_APPEND)"
+    },
+    {
+      "id": "STOR-LCTK-VIRTUAL-ACTOR-SPI-MIN",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-api/src/main/java/io/papermc/paper/telemetry/VirtualActorPacketService.java",
+      "regex": "VIRTUAL_ENTITY_ID_MIN\\s*=\\s*0x7000_0000\\b",
+      "description": "Layer 1 VirtualActorPacketService lower entity ID bound must remain 0x7000_0000"
+    },
+    {
+      "id": "STOR-LCTK-VIRTUAL-ACTOR-SPI-MAX",
+      "req_id": "REQ-GL-STOR-012",
+      "adr_id": "goldleaf-ADR-057",
+      "file": "folia-api/src/main/java/io/papermc/paper/telemetry/VirtualActorPacketService.java",
+      "regex": "VIRTUAL_ENTITY_ID_MAX\\s*=\\s*0x7FFF_FFFE\\b",
+      "description": "Layer 1 VirtualActorPacketService upper entity ID bound must remain 0x7FFF_FFFE"
     }
   ],
   "forbid_patterns": [
@@ -801,7 +885,7 @@
       "id": "SURFACE-LAYER1-SPI",
       "req_id": "REQ-GL-ARCH-002",
       "adr_id": "goldleaf-ADR-001",
-      "secondary_adrs": ["goldleaf-ADR-044", "goldleaf-ADR-046", "goldleaf-ADR-047", "goldleaf-ADR-048", "goldleaf-ADR-049", "goldleaf-ADR-060"],
+      "secondary_adrs": ["goldleaf-ADR-044", "goldleaf-ADR-046", "goldleaf-ADR-047", "goldleaf-ADR-048", "goldleaf-ADR-049", "goldleaf-ADR-056", "goldleaf-ADR-057", "goldleaf-ADR-060"],
       "globs": [
         "folia-api/src/main/java/io/papermc/paper/**/*.java",
         "folia-server/src/main/java/ca/spottedleaf/moonrise/spi/**/*.java",

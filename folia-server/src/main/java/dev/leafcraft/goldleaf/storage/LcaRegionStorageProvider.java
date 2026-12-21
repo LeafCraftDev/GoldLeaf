@@ -271,6 +271,73 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         );
     }
 
+    /**
+     * Reads current chunk block-state IDs directly from {@code .lca} off-tick without regionizer
+     * hydration ({@code goldleaf-ADR-054}, {@code goldleaf-ADR-058} {@code SUB-06}, {@code S-005}).
+     */
+    public int @Nullable [][] readChunkVoxelsDirectOffTick(final int chunkX, final int chunkZ) throws IOException {
+        if (TickThread.isTickThread()) {
+            throw new IllegalStateException("S-005 violation: readChunkVoxelsDirectOffTick called on tick thread");
+        }
+        if (!this.isRegionVoxelStorage || this.closed.get()) {
+            return null;
+        }
+        final LcaRegionReader.DirectOffHeapChunkView view = this.storage.readDirectOffHeapChunkView(
+            chunkX,
+            chunkZ,
+            LcaDirectSectionSerializer.canonicalToRuntimeStateLookup()
+        );
+        if (view == null || view.sectionCount() <= 0) {
+            return null;
+        }
+        final int sectionCount = view.sectionCount();
+        final int[][] sections = new int[sectionCount][4096];
+        for (int s = 0; s < sectionCount; s++) {
+            final int uniform = view.resolveUniformRuntimeStateId(s);
+            if (uniform >= 0) {
+                if (uniform != 0) {
+                    java.util.Arrays.fill(sections[s], uniform);
+                }
+                continue;
+            }
+            final io.github.dailystruggle.anvil.LcaBlockSection.OffHeapSectionSlice slice =
+                view.trySliceOffHeapSection(s);
+            if (slice != null) {
+                io.github.dailystruggle.anvil.LcaSectionBacking.fromOffHeapSectionSlice(
+                    slice, id -> id != 0, id -> false, id -> false
+                ).materializeEphemeralStateIds(sections[s], null);
+            }
+        }
+        return sections;
+    }
+
+    /**
+     * Captures the pre-mutation chunk baseline once before first {@code .lca} overwrite when
+     * {@code SUB-06} {@code copy-on-first-edit} is active ({@code goldleaf-ADR-058}, {@code S-005}).
+     */
+    private void captureCopyOnFirstEditBaselineBeforeWrite(final int chunkX, final int chunkZ) {
+        if (!this.isRegionVoxelStorage || this.closed.get()) {
+            return;
+        }
+        final GoldLeafPitrService pitr = GoldLeafPitrService.global();
+        if (!pitr.isActive()
+            || !pitr.isCopyOnFirstEditEnabled()
+            || pitr.isChunkEnrolled(this.worldId, chunkX, chunkZ)) {
+            return;
+        }
+        try {
+            final int[][] preMutation = readChunkVoxelsDirectOffTick(chunkX, chunkZ);
+            if (preMutation != null) {
+                pitr.stageCopyOnFirstEditBaselineOffTick(this.worldId, chunkX, chunkZ, preMutation);
+            }
+        } catch (final IOException | RuntimeException ex) {
+            LOGGER.warn(
+                "[GoldLeaf-PITR S-004] Copy-on-first-edit pre-overwrite baseline capture failed for {} ({},{})",
+                this.worldId, chunkX, chunkZ, ex
+            );
+        }
+    }
+
     private void stageChunkForPitrOffTick(
         final GoldLeafPitrService pitr,
         final int chunkX,
@@ -311,24 +378,20 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                     }
                 }
                 pitr.stageChunkVoxelsOffTick(this.worldId, chunkX, chunkZ, sections);
-                // Layer 1 (block entities / containers) PITR staging when chunk has block entities (ADR-054)
-                final LcaRegionReader.DirectOffHeapChunkView bound = view.bind();
-                final LcaDecodedChunkMeta meta = bound != null ? bound.directMeta() : null;
-                if (meta != null && (meta.hasColumnarBlockEntities() || meta.hasResidualNbt())) {
-                    final byte[] rawChunkNbt = readChunkNbtPayload(chunkX, chunkZ);
-                    if (rawChunkNbt != null && rawChunkNbt.length > 0) {
-                        final Map<String, byte[]> blockEntities = extractBlockEntitiesForPitr(rawChunkNbt);
-                        if (!blockEntities.isEmpty()) {
-                            final int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
-                            pitr.stageLayerNbtOffTick(
-                                io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK,
-                                this.worldId,
-                                chunkX >> 5,
-                                chunkZ >> 5,
-                                localIdx,
-                                blockEntities
-                            );
-                        }
+                // Layer 1 (block entities / containers + chunk biomes metadata) PITR staging (ADR-054)
+                final byte[] rawChunkNbt = readChunkNbtPayload(chunkX, chunkZ);
+                if (rawChunkNbt != null && rawChunkNbt.length > 0) {
+                    final Map<String, byte[]> layer1Entries = extractLayer1MetadataForPitr(rawChunkNbt);
+                    if (!layer1Entries.isEmpty()) {
+                        final int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
+                        pitr.stageLayerNbtOffTick(
+                            io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK,
+                            this.worldId,
+                            chunkX >> 5,
+                            chunkZ >> 5,
+                            localIdx,
+                            layer1Entries
+                        );
                     }
                 }
             } else {
@@ -359,6 +422,11 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             new DataInputStream(new ByteArrayInputStream(uncompressedChunkNbt)),
             NbtAccounter.unlimitedHeap()
         );
+        return extractBlockEntitiesForPitr(root);
+    }
+
+    /** Extracts serialized per-block-entity NBT compounds keyed by {@code "x,y,z"} from a parsed chunk NBT root. */
+    public static Map<String, byte[]> extractBlockEntitiesForPitr(final @Nullable CompoundTag root) throws IOException {
         if (root == null || !root.contains("block_entities")) {
             return Map.of();
         }
@@ -382,6 +450,85 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             out.put(bx + "," + by + "," + bz, baos.toByteArray());
         }
         return out;
+    }
+
+    /**
+     * Extracts Layer 1 PITR metadata (per-block-entity NBT compounds plus compact section biome palettes
+     * under {@link io.github.dailystruggle.anvil.pitr.LcaPitrCli#BIOMES_METADATA_KEY}) in a single NBT parse.
+     */
+    public static Map<String, byte[]> extractLayer1MetadataForPitr(final byte[] uncompressedChunkNbt) throws IOException {
+        final CompoundTag root = NbtIo.read(
+            new DataInputStream(new ByteArrayInputStream(uncompressedChunkNbt)),
+            NbtAccounter.unlimitedHeap()
+        );
+        if (root == null) {
+            return Map.of();
+        }
+        final Map<String, byte[]> blockEntities = extractBlockEntitiesForPitr(root);
+        final byte[] biomesPayload = extractBiomesForPitr(root);
+        if (blockEntities.isEmpty() && biomesPayload == null) {
+            return Map.of();
+        }
+        final Map<String, byte[]> out = new java.util.LinkedHashMap<>(blockEntities.size() + 1);
+        out.putAll(blockEntities);
+        if (biomesPayload != null && biomesPayload.length > 0) {
+            out.put(io.github.dailystruggle.anvil.pitr.LcaPitrCli.BIOMES_METADATA_KEY, biomesPayload);
+        }
+        return out;
+    }
+
+    /** Encodes per-section biome palettes and bit-packed indices from chunk NBT for lossless PITR checkout. */
+    public static byte @Nullable [] extractBiomesForPitr(final @Nullable CompoundTag root) throws IOException {
+        if (root == null || !root.contains("sections")) {
+            return null;
+        }
+        final ListTag sections = root.getListOrEmpty("sections");
+        if (sections.isEmpty()) {
+            return null;
+        }
+        final int minSecY = root.getIntOr("yPos", DEFAULT_MIN_SECTION_Y);
+        int maxIdx = -1;
+        for (final Tag t : sections) {
+            if (t instanceof CompoundTag sc && sc.contains("biomes")) {
+                final int idx = sc.getByteOr("Y", (byte) 0) - minSecY;
+                if (idx >= 0 && idx < 64 && idx > maxIdx) {
+                    maxIdx = idx;
+                }
+            }
+        }
+        if (maxIdx < 0) {
+            return null;
+        }
+        final io.github.dailystruggle.anvil.pitr.LcaPitrCli.SectionBiomes[] arr =
+            new io.github.dailystruggle.anvil.pitr.LcaPitrCli.SectionBiomes[maxIdx + 1];
+        for (final Tag t : sections) {
+            if (!(t instanceof CompoundTag sc) || !sc.contains("biomes")) {
+                continue;
+            }
+            final int idx = sc.getByteOr("Y", (byte) 0) - minSecY;
+            if (idx < 0 || idx >= arr.length) {
+                continue;
+            }
+            final CompoundTag biomesTag = sc.getCompoundOrEmpty("biomes");
+            final ListTag paletteTag = biomesTag.getListOrEmpty("palette");
+            if (paletteTag.isEmpty()) {
+                continue;
+            }
+            final java.util.List<String> palette = new java.util.ArrayList<>(paletteTag.size());
+            for (int i = 0; i < paletteTag.size(); i++) {
+                palette.add(paletteTag.getStringOr(i, "minecraft:plains"));
+            }
+            final long[] data = biomesTag.getLongArray("data").orElse(null);
+            arr[idx] = new io.github.dailystruggle.anvil.pitr.LcaPitrCli.SectionBiomes(palette, data);
+        }
+        final java.util.List<io.github.dailystruggle.anvil.pitr.LcaPitrCli.SectionBiomes> out =
+            new java.util.ArrayList<>(arr.length);
+        for (final var sb : arr) {
+            out.add(sb != null ? sb : new io.github.dailystruggle.anvil.pitr.LcaPitrCli.SectionBiomes(
+                java.util.List.of("minecraft:plains"), null
+            ));
+        }
+        return io.github.dailystruggle.anvil.pitr.LcaPitrCli.encodeBiomesMetadata(out);
     }
 
     private void hydrateFromColdStoreIfMissing(final int chunkX, final int chunkZ) throws IOException {
@@ -579,6 +726,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                     boolean ssdTouched = false;
                     try {
                         syncPrioritizedDictionaryIfNeeded();
+                        captureCopyOnFirstEditBaselineBeforeWrite(chunkX, chunkZ);
                         ssdTouched = true;
                         this.storage.writeFreshChunkDirectOffHeap(
                             chunkX,
@@ -637,6 +785,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
                 final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
                 boolean ssdTouched = false;
                 try {
+                    captureCopyOnFirstEditBaselineBeforeWrite(chunkX, chunkZ);
                     ssdTouched = true;
                     this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
                     notifyDirtyRegionForColdSync(chunkX, chunkZ);
@@ -1181,6 +1330,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
             boolean ssdTouched = false;
             try {
                 syncPrioritizedDictionaryIfNeeded();
+                captureCopyOnFirstEditBaselineBeforeWrite(chunkX, chunkZ);
                 ssdTouched = true;
                 this.storage.writeFreshChunkDirectOffHeap(
                     chunkX,
@@ -1232,6 +1382,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
         boolean ssdTouched = false;
         try {
+            captureCopyOnFirstEditBaselineBeforeWrite(chunkX, chunkZ);
             ssdTouched = true;
             this.storage.writeChunkNbtBytes(chunkX, chunkZ, nbtBytes, 0, nbtBytes.length);
             notifyDirtyRegionForColdSync(chunkX, chunkZ);
@@ -1367,6 +1518,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
         boolean ssdTouched = false;
         try {
+            captureCopyOnFirstEditBaselineBeforeWrite(chunkX, chunkZ);
             ssdTouched = true;
             final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
                 chunkX,
@@ -1407,6 +1559,7 @@ public final class LcaRegionStorageProvider implements RegionStorageProvider {
         final long writeToken = vram.beginWrite(this.worldId, chunkX, chunkZ);
         boolean ssdTouched = false;
         try {
+            captureCopyOnFirstEditBaselineBeforeWrite(chunkX, chunkZ);
             ssdTouched = true;
             final byte[] result = this.storage.commitAndGetSplicedChunkFrameCoW(
                 chunkX,

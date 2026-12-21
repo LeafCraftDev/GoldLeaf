@@ -78,6 +78,12 @@ public final class LshdHistoryRpcCodec {
     public static final int HQ_OP_PURGE_PREVIEW = 0x06;
     public static final int HQ_OP_PURGE_PREVIEW_RESP = 0x86;
     public static final int HQ_OP_FRAG_ACK = 0x07;
+    /** Read-only clip listing ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HQ_OP_CLIP_LIST = 0x09;
+    public static final int HQ_OP_CLIP_LIST_RESP = 0x89;
+    /** Read-only clip bytes fetch ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HQ_OP_CLIP_FETCH = 0x0A;
+    public static final int HQ_OP_CLIP_FETCH_RESP = 0x8A;
 
     // 0x28 Lease-fenced Mutating Apply & Maintenance RPC ops
     public static final int HA_OP_REGION_APPLY = 0x01;
@@ -91,6 +97,18 @@ public final class LshdHistoryRpcCodec {
     public static final int HA_OP_STORAGE_MAINT = 0x05;
     public static final int HA_OP_STORAGE_MAINT_RESP = 0x85;
     public static final int HA_OP_FRAG_ACK = 0x07;
+    /** Multi-shard clip GOP fragment shipping into {@code GWAL} {@code 0x04} ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HA_OP_CLIP_FRAGMENT_SHIP = 0x09;
+    public static final int HA_OP_CLIP_FRAGMENT_SHIP_RESP = 0x89;
+    /** Clip pin/unpin/purge/retention maintenance ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HA_OP_CLIP_MAINT = 0x0A;
+    public static final int HA_OP_CLIP_MAINT_RESP = 0x8A;
+
+    // Clip maintenance sub-ops (HA_OP_CLIP_MAINT)
+    public static final int CLIP_MAINT_PIN = 1;
+    public static final int CLIP_MAINT_UNPIN = 2;
+    public static final int CLIP_MAINT_PURGE = 3;
+    public static final int CLIP_MAINT_SWEEP = 4;
 
     // HA_OP_REGION_APPLY source kinds & flags
     public static final int SOURCE_REWIND = 1;
@@ -1047,6 +1065,113 @@ public final class LshdHistoryRpcCodec {
                 throw new IOException("Trailing bytes in ConflictCheckResponse");
             }
             return new ConflictCheckResponse(flags, minEp, maxEp, maxMs, entries);
+        }
+    }
+
+    /** Summary item returned by {@link #HQ_OP_CLIP_LIST_RESP} ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public record ClipListEntry(
+        UUID clipId,
+        boolean pinned,
+        long sizeBytes,
+        long startWallMs,
+        long endWallMs,
+        int fidelityCode,
+        int worldModeCode,
+        int gopCount,
+        int actorCount
+    ) {
+    }
+
+    /** Multi-shard {@link #HA_OP_CLIP_FRAGMENT_SHIP} payload ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public record ClipFragmentShipRequest(
+        UUID txId,
+        UUID clipId,
+        int gopIndex,
+        long leaseEpoch,
+        long startTick,
+        long endTick,
+        byte[] gopPayload
+    ) {
+        public ClipFragmentShipRequest {
+            Objects.requireNonNull(txId, "txId");
+            Objects.requireNonNull(clipId, "clipId");
+            Objects.requireNonNull(gopPayload, "gopPayload");
+            gopPayload = gopPayload.clone();
+        }
+
+        @Override
+        public byte[] gopPayload() {
+            return this.gopPayload.clone();
+        }
+    }
+
+    /** Encodes a {@link ClipFragmentShipRequest} payload for {@link #HA_OP_CLIP_FRAGMENT_SHIP}. */
+    public static byte[] encodeClipFragmentShipRequest(final ClipFragmentShipRequest req) throws IOException {
+        Objects.requireNonNull(req, "req");
+        final byte[] payload = req.gopPayload();
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(64 + payload.length);
+        try (DataOutputStream out = new DataOutputStream(buf)) {
+            out.writeLong(req.txId().getMostSignificantBits());
+            out.writeLong(req.txId().getLeastSignificantBits());
+            out.writeLong(req.clipId().getMostSignificantBits());
+            out.writeLong(req.clipId().getLeastSignificantBits());
+            out.writeInt(req.gopIndex());
+            out.writeLong(req.leaseEpoch());
+            out.writeLong(req.startTick());
+            out.writeLong(req.endTick());
+            out.writeInt(payload.length);
+            out.write(payload);
+        }
+        return buf.toByteArray();
+    }
+
+    /** Decodes a {@link ClipFragmentShipRequest} payload. */
+    public static ClipFragmentShipRequest decodeClipFragmentShipRequest(final byte[] bytes) throws IOException {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            final UUID txId = new UUID(in.readLong(), in.readLong());
+            final UUID clipId = new UUID(in.readLong(), in.readLong());
+            final int gopIndex = in.readInt();
+            final long leaseEpoch = in.readLong();
+            final long startTick = in.readLong();
+            final long endTick = in.readLong();
+            final int len = in.readInt();
+            if (len <= 0 || len > MAX_HISTORY_REASSEMBLED_BYTES) {
+                throw new IOException("ClipFragmentShipRequest payload length out of bounds: " + len);
+            }
+            final byte[] payload = in.readNBytes(len);
+            if (payload.length != len || in.available() != 0) {
+                throw new IOException("Truncated or trailing bytes in ClipFragmentShipRequest");
+            }
+            return new ClipFragmentShipRequest(txId, clipId, gopIndex, leaseEpoch, startTick, endTick, payload);
+        }
+    }
+
+    /** Decodes {@link #HQ_OP_CLIP_LIST_RESP} entries. */
+    public static List<ClipListEntry> decodeClipListResponse(final byte[] bytes) throws IOException {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            in.readUnsignedByte(); // coverage flags
+            final int count = in.readInt();
+            if (count < 0 || count > 16_384) {
+                throw new IOException("ClipListResponse count out of bounds: " + count);
+            }
+            final List<ClipListEntry> out = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                out.add(new ClipListEntry(
+                    new UUID(in.readLong(), in.readLong()),
+                    in.readBoolean(),
+                    in.readLong(),
+                    in.readLong(),
+                    in.readLong(),
+                    in.readUnsignedByte(),
+                    in.readUnsignedByte(),
+                    in.readInt(),
+                    in.readInt()
+                ));
+            }
+            if (in.available() != 0) {
+                throw new IOException("Trailing bytes in ClipListResponse");
+            }
+            return out;
         }
     }
 

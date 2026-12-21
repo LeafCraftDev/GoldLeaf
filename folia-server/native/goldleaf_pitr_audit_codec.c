@@ -1375,6 +1375,160 @@ static int64_t gl_write_piston_osc(GlBitWriter* bw, const GlLcauSoa* s, int32_t 
     return s->ticks[end - 1];
 }
 
+/* ---- 1b. PERIODIC_CYCLE (Multi-Block Redstone Clock, GL_OP_PISTON_OSC sentinel m=0) ---- */
+
+typedef struct GlPeriodicCycleMatch {
+    int32_t cycle_len;
+    int32_t repeat_count;
+    int64_t period_ticks;
+} GlPeriodicCycleMatch;
+
+static inline int32_t gl_same_cycle_event(const GlLcauSoa* s, int32_t a, int32_t b) {
+    return s->xs[a] == s->xs[b]
+        && s->ys[a] == s->ys[b]
+        && s->zs[a] == s->zs[b]
+        && s->actors[a] == s->actors[b]
+        && s->actions[a] == s->actions[b]
+        && s->old_states[a] == s->old_states[b]
+        && s->new_states[a] == s->new_states[b]
+        && s->amounts[a] == s->amounts[b]
+        && s->cause_ids[a] == s->cause_ids[b]
+        && s->meta_ids[a] == s->meta_ids[b]
+        && (s->elide_old[a] != 0u) == (s->elide_old[b] != 0u)
+        && (s->elide_new[a] != 0u) == (s->elide_new[b] != 0u);
+}
+
+static int32_t gl_detect_periodic_cycle(const GlLcauSoa* s, int32_t start, GlPeriodicCycleMatch* out) {
+    const int32_t avail = s->n - start;
+    if (avail < 6) {
+        return 0;
+    }
+    const int32_t max_k = (avail / 2 < 32) ? (avail / 2) : 32;
+    for (int32_t k = 2; k <= max_k; k++) {
+        const int32_t min_rep = (k == 2) ? 3 : 2;
+        if (k * min_rep > avail) {
+            break;
+        }
+        if (!gl_same_cycle_event(s, start, start + k)) {
+            continue;
+        }
+        const int64_t period = gl_sub64(s->ticks[start + k], s->ticks[start]);
+        if (period < 0) {
+            continue;
+        }
+        const int32_t cap_r = 4096 / k;
+        const int32_t avail_r = avail / k;
+        const int32_t max_r = cap_r < avail_r ? cap_r : avail_r;
+        int32_t repeats = 1;
+        for (int32_t r = 1; r < max_r; r++) {
+            const int32_t base = start + r * k;
+            if (gl_sub64(s->ticks[base], s->ticks[base - k]) != period) {
+                break;
+            }
+            int32_t ok = 1;
+            for (int32_t j = 0; j < k; j++) {
+                if (!gl_same_cycle_event(s, start + j, base + j)) {
+                    ok = 0;
+                    break;
+                }
+                if (j > 0) {
+                    const int64_t exp_dt = gl_sub64(s->ticks[start + j], s->ticks[start + j - 1]);
+                    const int64_t act_dt = gl_sub64(s->ticks[base + j], s->ticks[base + j - 1]);
+                    if (act_dt != exp_dt) {
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            repeats = r + 1;
+        }
+        if (repeats >= min_rep && k * repeats >= 6) {
+            out->cycle_len = k;
+            out->repeat_count = repeats;
+            out->period_ticks = period;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int64_t gl_write_periodic_cycle(
+    GlBitWriter* bw,
+    const GlPeriodicCycleMatch* cyc,
+    const GlLcauSoa* s,
+    int32_t start,
+    int64_t prev_tick
+) {
+    const int32_t k = cyc->cycle_len;
+    const int32_t repeats = cyc->repeat_count;
+    gl_bw_bits(bw, 0u, 4);
+    if (s->state_linked) {
+        gl_bw_bits(bw, 0u, 4);
+    }
+    gl_bw_bits(bw, 0u, 4);
+    gl_bw_varint(bw, 0u); /* m == 0 sentinel -> PERIODIC_CYCLE */
+
+    int32_t shared_actor = 1;
+    int32_t shared_action = 1;
+    for (int32_t j = 1; j < k; j++) {
+        if (s->actors[start + j] != s->actors[start]) shared_actor = 0;
+        if (s->actions[start + j] != s->actions[start]) shared_action = 0;
+    }
+    gl_bw_varint(bw, (uint32_t)k);
+    gl_bw_varint(bw, (uint32_t)repeats);
+    gl_bw_signed_rice(bw, gl_sub64(s->ticks[start], prev_tick), 2);
+    gl_bw_signed_rice(bw, cyc->period_ticks, 2);
+    gl_bw_bit(bw, (uint32_t)shared_actor);
+    if (shared_actor) {
+        gl_bw_tiered_idx(bw, s->actor_ranks[start], s->actor_size);
+    }
+    gl_bw_bit(bw, (uint32_t)shared_action);
+    if (shared_action) {
+        gl_bw_bits(bw, (uint64_t)(s->actions[start] & 15u), 4);
+    }
+    for (int32_t j = 0; j < k; j++) {
+        const int32_t idx = start + j;
+        if (j > 0) {
+            gl_bw_signed_rice(bw, gl_sub64(s->ticks[idx], s->ticks[idx - 1]), 1);
+        }
+        gl_bw_bits(bw, (uint64_t)(s->xs[idx] & 15), 4);
+        gl_bw_signed_rice(bw, (int64_t)s->ys[idx] - 64, 5);
+        gl_bw_bits(bw, (uint64_t)(s->zs[idx] & 15), 4);
+        if (!shared_actor) {
+            gl_bw_tiered_idx(bw, s->actor_ranks[idx], s->actor_size);
+        }
+        if (!shared_action) {
+            gl_bw_bits(bw, (uint64_t)(s->actions[idx] & 15u), 4);
+        }
+        if (s->state_linked) {
+            gl_bw_bit(bw, s->elide_old[idx] ? 1u : 0u);
+            gl_bw_bit(bw, s->elide_new[idx] ? 1u : 0u);
+        }
+        if (!s->elide_old[idx]) {
+            gl_bw_tiered_idx(bw, s->old_ranks[idx], s->state_size);
+        }
+        if (!s->elide_new[idx]) {
+            gl_bw_tiered_idx(bw, s->new_ranks[idx], s->state_size);
+        }
+        gl_bw_bit(bw, s->meta_ids[idx] != 0 ? 1u : 0u);
+        if (s->meta_ids[idx] != 0) {
+            gl_bw_tiered_idx(bw, s->meta_ranks[idx], s->meta_size);
+        }
+        gl_bw_bit(bw, s->amounts[idx] != 0 ? 1u : 0u);
+        if (s->amounts[idx] != 0) {
+            gl_bw_signed_rice(bw, (int64_t)s->amounts[idx], 2);
+        }
+        gl_bw_bit(bw, s->cause_ids[idx] != 0 ? 1u : 0u);
+        if (s->cause_ids[idx] != 0) {
+            gl_bw_zz_varlong(bw, s->cause_ids[idx]);
+        }
+    }
+    return s->ticks[start + k * repeats - 1];
+}
+
 /* ---- 2. OP_WATER_MIRROR ---- */
 
 static int32_t gl_matches_mirror(const GlLcauSoa* s, int32_t start, int32_t k, int32_t reverse) {
@@ -2054,6 +2208,15 @@ static int32_t gl_encode_causal_body(
             prev_tick = gl_write_piston_osc(&bw, s, i, osc_end, prev_tick);
             lifted += (osc_end - i);
             i = osc_end;
+            continue;
+        }
+        GlPeriodicCycleMatch cyc;
+        if (gl_detect_periodic_cycle(s, i, &cyc)) {
+            gl_bw_bits(&bw, GL_OP_PISTON_OSC, 3);
+            prev_tick = gl_write_periodic_cycle(&bw, &cyc, s, i, prev_tick);
+            const int32_t cyc_total = cyc.cycle_len * cyc.repeat_count;
+            lifted += cyc_total;
+            i += cyc_total;
             continue;
         }
         const int32_t mirror_half = gl_detect_water_mirror_half(s, i);

@@ -10,6 +10,7 @@ import dev.leafcraft.goldleaf.storage.GoldLeafPitrRestoreCoordinator.RemoteRegio
 import dev.leafcraft.goldleaf.storage.GoldLeafPitrRestoreCoordinator.StateSpecResolver;
 import io.github.dailystruggle.anvil.audit.LcauArchiveEngine;
 import io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedContainerDelta;
+import io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedEntityRevert;
 import io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedVoxelRevert;
 import io.github.dailystruggle.anvil.audit.LcauArchiveEngine.RollbackPlan;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.AuditEvent;
@@ -67,11 +68,65 @@ public final class GoldLeafAuditRollbackCoordinator {
     private record InverseRollbackBatch(
         String worldId,
         List<BlockEditOp> ops,
-        List<PlannedContainerDelta> containerDeltas
+        List<PlannedContainerDelta> containerDeltas,
+        List<PlannedVoxelRevert> blockEntityReverts,
+        List<PlannedEntityRevert> entityReverts
     ) {
         private InverseRollbackBatch(final String worldId, final List<BlockEditOp> ops) {
-            this(worldId, ops, List.of());
+            this(worldId, ops, List.of(), List.of(), List.of());
         }
+
+        private InverseRollbackBatch(
+            final String worldId,
+            final List<BlockEditOp> ops,
+            final List<PlannedContainerDelta> containerDeltas
+        ) {
+            this(worldId, ops, containerDeltas, List.of(), List.of());
+        }
+    }
+
+    /** Result of restoring serialized {@code BlockEntity} NBT on owning Folia region threads. */
+    public record BlockEntityApplyResult(
+        int appliedBlockEntities,
+        int skippedClaimBlockEntities,
+        int quarantinedContainers,
+        List<PlannedVoxelRevert> inverseBlockEntities
+    ) {
+        public static final BlockEntityApplyResult EMPTY = new BlockEntityApplyResult(0, 0, 0, List.of());
+    }
+
+    /** Optional region-safe live {@code BlockEntity} NBT applier invoked after block state reverts. */
+    @FunctionalInterface
+    public interface LiveBlockEntityApplier {
+        CompletableFuture<BlockEntityApplyResult> applyBlockEntities(
+            String worldId,
+            @Nullable UUID actorUuid,
+            List<PlannedVoxelRevert> blockEntities,
+            ContainerPolicy containerPolicy,
+            ClaimVerifier claimVerifier
+        );
+    }
+
+    /** Result of respawning/removing entities on owning Folia region threads. */
+    public record EntityRevertApplyResult(
+        int appliedEntities,
+        int skippedClaimEntities,
+        int quarantinedContainerEntities,
+        List<PlannedEntityRevert> inverseEntityReverts
+    ) {
+        public static final EntityRevertApplyResult EMPTY = new EntityRevertApplyResult(0, 0, 0, List.of());
+    }
+
+    /** Optional region-safe live entity respawn/removal applier for selective audit rollback/undo. */
+    @FunctionalInterface
+    public interface LiveEntityRevertApplier {
+        CompletableFuture<EntityRevertApplyResult> applyEntityReverts(
+            String worldId,
+            @Nullable UUID actorUuid,
+            List<PlannedEntityRevert> entityReverts,
+            ContainerPolicy containerPolicy,
+            ClaimVerifier claimVerifier
+        );
     }
 
     /** Result of applying per-item container deltas on owning Folia region threads ({@code F-001}). */
@@ -127,9 +182,11 @@ public final class GoldLeafAuditRollbackCoordinator {
         boolean coverageComplete,
         List<Long> remoteRegionKeys,
         List<Long> offlineRegionKeys,
-        List<PlannedContainerDelta> containerDeltas
+        List<PlannedContainerDelta> containerDeltas,
+        List<PlannedVoxelRevert> blockEntityReverts,
+        List<PlannedEntityRevert> entityReverts
     ) {
-        /** Backwards-compatible constructor without container replay deltas. */
+        /** Backwards-compatible constructor without container or entity replay deltas. */
         public PreparedRollback(
             final String worldId,
             final @Nullable Integer targetActorId,
@@ -146,7 +203,29 @@ public final class GoldLeafAuditRollbackCoordinator {
             this(
                 worldId, targetActorId, rootCauseId, conflictPolicy, containerPolicy, edits,
                 skippedNewerConflicts, matchedContainerEvents, coverageComplete,
-                remoteRegionKeys, offlineRegionKeys, List.of()
+                remoteRegionKeys, offlineRegionKeys, List.of(), List.of(), List.of()
+            );
+        }
+
+        /** Backwards-compatible constructor without block-entity or entity replay lists. */
+        public PreparedRollback(
+            final String worldId,
+            final @Nullable Integer targetActorId,
+            final @Nullable Long rootCauseId,
+            final ConflictPolicy conflictPolicy,
+            final ContainerPolicy containerPolicy,
+            final List<BlockEditOp> edits,
+            final int skippedNewerConflicts,
+            final int matchedContainerEvents,
+            final boolean coverageComplete,
+            final List<Long> remoteRegionKeys,
+            final List<Long> offlineRegionKeys,
+            final List<PlannedContainerDelta> containerDeltas
+        ) {
+            this(
+                worldId, targetActorId, rootCauseId, conflictPolicy, containerPolicy, edits,
+                skippedNewerConflicts, matchedContainerEvents, coverageComplete,
+                remoteRegionKeys, offlineRegionKeys, containerDeltas, List.of(), List.of()
             );
         }
     }
@@ -190,6 +269,8 @@ public final class GoldLeafAuditRollbackCoordinator {
     private final @Nullable RemoteRegionApplyDispatcher remoteApplyDispatcher;
     private final @Nullable RemoteConflictCheckVerifier remoteConflictVerifier;
     private volatile @Nullable LiveContainerDeltaApplier liveContainerDeltaApplier;
+    private volatile @Nullable LiveBlockEntityApplier liveBlockEntityApplier;
+    private volatile @Nullable LiveEntityRevertApplier liveEntityRevertApplier;
 
     public GoldLeafAuditRollbackCoordinator(
         final GoldLeafAuditService auditService,
@@ -219,6 +300,16 @@ public final class GoldLeafAuditRollbackCoordinator {
     /** Registers the region-safe live container delta applier for selective rollback/undo. */
     public void setLiveContainerDeltaApplier(final @Nullable LiveContainerDeltaApplier applier) {
         this.liveContainerDeltaApplier = applier;
+    }
+
+    /** Registers the region-safe live block-entity NBT applier for broken block-entity rollback/undo. */
+    public void setLiveBlockEntityApplier(final @Nullable LiveBlockEntityApplier applier) {
+        this.liveBlockEntityApplier = applier;
+    }
+
+    /** Registers the region-safe live entity respawn/removal applier for entity/hanging rollback/undo. */
+    public void setLiveEntityRevertApplier(final @Nullable LiveEntityRevertApplier applier) {
+        this.liveEntityRevertApplier = applier;
     }
 
     /** Plans a conflict-aware selective player rollback inside a bounding box off-tick. */
@@ -430,17 +521,53 @@ public final class GoldLeafAuditRollbackCoordinator {
             )
             : CompletableFuture.completedFuture(ContainerApplyResult.EMPTY);
 
-        if (localOps.isEmpty()) {
-            return containerFuture.thenApply((final ContainerApplyResult cRes) -> {
-                final List<PlannedContainerDelta> cInv = cRes != null ? cRes.inverseDeltas() : List.of();
-                if (!capturedInverseOps.isEmpty() || !cInv.isEmpty()) {
-                    rememberUndoBatch(undoId, new InverseRollbackBatch(prepared.worldId(), capturedInverseOps, cInv));
+        final List<PlannedEntityRevert> localEntityReverts = new ArrayList<>();
+        if (!prepared.entityReverts().isEmpty() && this.liveEntityRevertApplier != null) {
+            for (final PlannedEntityRevert er : prepared.entityReverts()) {
+                final int rx = Math.floorDiv(Math.floorDiv(er.x(), 16), 32);
+                final int rz = Math.floorDiv(Math.floorDiv(er.z(), 16), 32);
+                final RegionLocality loc = this.localityResolver.resolve(prepared.worldId(), rx, rz);
+                if (loc.ownership() != RegionOwnership.REMOTE_LEASED) {
+                    localEntityReverts.add(er);
                 }
+            }
+        }
+        final CompletableFuture<EntityRevertApplyResult> entityFuture = (!localEntityReverts.isEmpty())
+            ? this.liveEntityRevertApplier.applyEntityReverts(
+                prepared.worldId(), effectiveActor, List.copyOf(localEntityReverts),
+                prepared.containerPolicy(), claimVerifier
+            )
+            : CompletableFuture.completedFuture(EntityRevertApplyResult.EMPTY);
+
+        final List<PlannedVoxelRevert> localBlockEntities = new ArrayList<>();
+        if (!prepared.blockEntityReverts().isEmpty() && this.liveBlockEntityApplier != null) {
+            for (final PlannedVoxelRevert beRev : prepared.blockEntityReverts()) {
+                final int rx = Math.floorDiv(Math.floorDiv(beRev.x(), 16), 32);
+                final int rz = Math.floorDiv(Math.floorDiv(beRev.z(), 16), 32);
+                final RegionLocality loc = this.localityResolver.resolve(prepared.worldId(), rx, rz);
+                if (loc.ownership() != RegionOwnership.REMOTE_LEASED) {
+                    localBlockEntities.add(beRev);
+                }
+            }
+        }
+
+        if (localOps.isEmpty()) {
+            return containerFuture.thenCombine(entityFuture, (final ContainerApplyResult cRes, final EntityRevertApplyResult eRes) -> {
+                final List<PlannedContainerDelta> cInv = cRes != null ? cRes.inverseDeltas() : List.of();
+                final List<PlannedEntityRevert> eInv = eRes != null ? eRes.inverseEntityReverts() : List.of();
+                if (!capturedInverseOps.isEmpty() || !cInv.isEmpty() || !eInv.isEmpty()) {
+                    rememberUndoBatch(undoId, new InverseRollbackBatch(
+                        prepared.worldId(), capturedInverseOps, cInv, List.of(), eInv
+                    ));
+                }
+                final int qTotal = quarantined + (eRes != null ? eRes.quarantinedContainerEntities() : 0);
                 return new RollbackExecutionReport(
                     LshdHistoryRpcCodec.STATUS_OK,
                     undoId, 0, finalAppliedRemote,
-                    finalSkippedRemoteClaims + (cRes != null ? cRes.skippedClaimDeltas() : 0),
-                    prepared.skippedNewerConflicts(), 0, quarantined,
+                    finalSkippedRemoteClaims
+                        + (cRes != null ? cRes.skippedClaimDeltas() : 0)
+                        + (eRes != null ? eRes.skippedClaimEntities() : 0),
+                    prepared.skippedNewerConflicts(), 0, qTotal,
                     "Rollback completed",
                     cRes != null ? cRes.appliedDeltas() : 0
                 );
@@ -456,20 +583,43 @@ public final class GoldLeafAuditRollbackCoordinator {
         } finally {
             GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(prevSuppress);
         }
-        return bulkFuture.thenCombine(containerFuture, (final BulkEditResult res, final ContainerApplyResult cRes) -> {
+        // Apply BlockEntity NBT AFTER bulk block states are restored so LevelChunk owns the BlockEntity
+        final CompletableFuture<BlockEntityApplyResult> beFuture = (!localBlockEntities.isEmpty())
+            ? bulkFuture.thenCompose(ignored -> this.liveBlockEntityApplier.applyBlockEntities(
+                prepared.worldId(), effectiveActor, List.copyOf(localBlockEntities),
+                prepared.containerPolicy(), claimVerifier
+            ))
+            : CompletableFuture.completedFuture(BlockEntityApplyResult.EMPTY);
+
+        return CompletableFuture.allOf(bulkFuture, containerFuture, beFuture, entityFuture).thenApply(ignored -> {
+            final BulkEditResult res = bulkFuture.join();
+            final ContainerApplyResult cRes = containerFuture.join();
+            final BlockEntityApplyResult bRes = beFuture.join();
+            final EntityRevertApplyResult eRes = entityFuture.join();
             final List<PlannedContainerDelta> cInv = cRes != null ? cRes.inverseDeltas() : List.of();
-            if (!capturedInverseOps.isEmpty() || !cInv.isEmpty()) {
-                rememberUndoBatch(undoId, new InverseRollbackBatch(prepared.worldId(), capturedInverseOps, cInv));
+            final List<PlannedVoxelRevert> bInv = bRes != null ? bRes.inverseBlockEntities() : List.of();
+            final List<PlannedEntityRevert> eInv = eRes != null ? eRes.inverseEntityReverts() : List.of();
+            if (!capturedInverseOps.isEmpty() || !cInv.isEmpty() || !bInv.isEmpty() || !eInv.isEmpty()) {
+                rememberUndoBatch(undoId, new InverseRollbackBatch(
+                    prepared.worldId(), capturedInverseOps, cInv, bInv, eInv
+                ));
             }
+            final int qTotal = quarantined
+                + (bRes != null ? bRes.quarantinedContainers() : 0)
+                + (eRes != null ? eRes.quarantinedContainerEntities() : 0);
             return new RollbackExecutionReport(
                 LshdHistoryRpcCodec.STATUS_OK,
                 undoId,
                 res.appliedBlocks(),
                 finalAppliedRemote,
-                res.claimDeniedBlocks() + finalSkippedRemoteClaims + (cRes != null ? cRes.skippedClaimDeltas() : 0),
+                res.claimDeniedBlocks()
+                    + finalSkippedRemoteClaims
+                    + (cRes != null ? cRes.skippedClaimDeltas() : 0)
+                    + (bRes != null ? bRes.skippedClaimBlockEntities() : 0)
+                    + (eRes != null ? eRes.skippedClaimEntities() : 0),
                 prepared.skippedNewerConflicts(),
                 res.remoteFencedBlocks(),
-                quarantined,
+                qTotal,
                 "Rollback completed",
                 cRes != null ? cRes.appliedDeltas() : 0
             );
@@ -523,6 +673,7 @@ public final class GoldLeafAuditRollbackCoordinator {
 
         final List<BlockEditOp> edits = new ArrayList<>(raw.voxelReverts().size());
         final List<BlockEditOp> inverseOps = new ArrayList<>(raw.voxelReverts().size());
+        final List<PlannedVoxelRevert> blockEntityReverts = new ArrayList<>();
         final Set<Long> remoteRegions = new LinkedHashSet<>();
         final Set<Long> offlineRegions = new LinkedHashSet<>();
         for (final PlannedVoxelRevert rev : raw.voxelReverts()) {
@@ -537,6 +688,9 @@ public final class GoldLeafAuditRollbackCoordinator {
             inverseOps.add(new BlockEditOp(
                 rev.x(), rev.y(), rev.z(), this.stateSpecResolver.resolveBlockStateSpec(rev.expectedCurrentState())
             ));
+            if (rev.restoreBlockEntityNbt() != null && rev.restoreBlockEntityNbt().length > 0) {
+                blockEntityReverts.add(rev);
+            }
             final int rx = Math.floorDiv(rev.x() >> 4, 32);
             final int rz = Math.floorDiv(rev.z() >> 4, 32);
             final RegionLocality loc = this.localityResolver.resolve(worldId, rx, rz);
@@ -569,7 +723,9 @@ public final class GoldLeafAuditRollbackCoordinator {
             coverageComplete,
             List.copyOf(remoteRegions),
             List.copyOf(offlineRegions),
-            List.copyOf(filteredContainerDeltas)
+            List.copyOf(filteredContainerDeltas),
+            List.copyOf(blockEntityReverts),
+            raw.entityReverts() != null ? List.copyOf(raw.entityReverts()) : List.of()
         );
         this.inverseOpsByPlan.put(prepared, List.copyOf(inverseOps));
         return prepared;
@@ -603,14 +759,22 @@ public final class GoldLeafAuditRollbackCoordinator {
                 )
                 : CompletableFuture.completedFuture(ContainerApplyResult.EMPTY);
 
+        final CompletableFuture<EntityRevertApplyResult> entityFuture =
+            (!inverse.entityReverts().isEmpty() && this.liveEntityRevertApplier != null)
+                ? this.liveEntityRevertApplier.applyEntityReverts(
+                    inverse.worldId(), actorUuid, inverse.entityReverts(), ContainerPolicy.FORCE_WITH_AUDIT, claimVerifier
+                )
+                : CompletableFuture.completedFuture(EntityRevertApplyResult.EMPTY);
+
         if (inverse.ops().isEmpty()) {
-            return containerFuture.thenApply((final ContainerApplyResult cRes) ->
+            return containerFuture.thenCombine(entityFuture, (final ContainerApplyResult cRes, final EntityRevertApplyResult eRes) ->
                 new RollbackExecutionReport(
                     LshdHistoryRpcCodec.STATUS_OK,
                     targetUndoId,
                     0,
                     0,
-                    cRes != null ? cRes.skippedClaimDeltas() : 0,
+                    (cRes != null ? cRes.skippedClaimDeltas() : 0)
+                        + (eRes != null ? eRes.skippedClaimEntities() : 0),
                     0,
                     0,
                     0,
@@ -629,20 +793,34 @@ public final class GoldLeafAuditRollbackCoordinator {
         } finally {
             GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(prevSuppress);
         }
-        return bulkFuture.thenCombine(containerFuture, (final BulkEditResult res, final ContainerApplyResult cRes) ->
-            new RollbackExecutionReport(
+        final CompletableFuture<BlockEntityApplyResult> beFuture =
+            (!inverse.blockEntityReverts().isEmpty() && this.liveBlockEntityApplier != null)
+                ? bulkFuture.thenCompose(ignored -> this.liveBlockEntityApplier.applyBlockEntities(
+                    inverse.worldId(), actorUuid, inverse.blockEntityReverts(),
+                    ContainerPolicy.FORCE_WITH_AUDIT, claimVerifier
+                ))
+                : CompletableFuture.completedFuture(BlockEntityApplyResult.EMPTY);
+        return CompletableFuture.allOf(bulkFuture, containerFuture, beFuture, entityFuture).thenApply(ignored -> {
+            final BulkEditResult res = bulkFuture.join();
+            final ContainerApplyResult cRes = containerFuture.join();
+            final BlockEntityApplyResult bRes = beFuture.join();
+            final EntityRevertApplyResult eRes = entityFuture.join();
+            return new RollbackExecutionReport(
                 LshdHistoryRpcCodec.STATUS_OK,
                 targetUndoId,
                 res.appliedBlocks(),
                 0,
-                res.claimDeniedBlocks() + (cRes != null ? cRes.skippedClaimDeltas() : 0),
+                res.claimDeniedBlocks()
+                    + (cRes != null ? cRes.skippedClaimDeltas() : 0)
+                    + (bRes != null ? bRes.skippedClaimBlockEntities() : 0)
+                    + (eRes != null ? eRes.skippedClaimEntities() : 0),
                 0,
                 res.remoteFencedBlocks(),
                 0,
                 "Rollback undo completed by " + actorName,
                 cRes != null ? cRes.appliedDeltas() : 0
-            )
-        );
+            );
+        });
     }
 
     private void rememberUndoBatch(final UUID undoId, final InverseRollbackBatch batch) {
@@ -670,8 +848,91 @@ public final class GoldLeafAuditRollbackCoordinator {
         try {
             final Map<UUID, String> worldById = new LinkedHashMap<>();
             final Map<UUID, List<BlockEditOp>> opsById = new LinkedHashMap<>();
+            final Map<UUID, List<PlannedContainerDelta>> containerDeltasById = new LinkedHashMap<>();
+            final Map<UUID, List<PlannedVoxelRevert>> beRevertsById = new LinkedHashMap<>();
+            final Map<UUID, List<PlannedEntityRevert>> entityRevertsById = new LinkedHashMap<>();
             for (final String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
                 if (line.isBlank() || line.startsWith("#")) {
+                    continue;
+                }
+                if (line.startsWith("C\t")) {
+                    final String[] cols = line.split("\t", 9);
+                    if (cols.length < 8) {
+                        continue;
+                    }
+                    try {
+                        final UUID id = UUID.fromString(cols[1].trim());
+                        worldById.putIfAbsent(id, cols[2].trim());
+                        final byte[] meta = (cols.length >= 9 && !cols[8].isEmpty())
+                            ? java.util.Base64.getDecoder().decode(cols[8].trim())
+                            : null;
+                        containerDeltasById.computeIfAbsent(id, ignored -> new ArrayList<>()).add(
+                            new PlannedContainerDelta(
+                                Integer.parseInt(cols[3].trim()),
+                                Integer.parseInt(cols[4].trim()),
+                                Integer.parseInt(cols[5].trim()),
+                                Integer.parseInt(cols[6].trim()),
+                                Integer.parseInt(cols[7].trim()),
+                                meta
+                            )
+                        );
+                    } catch (final IllegalArgumentException ex) {
+                        LOGGER.warn("[GoldLeaf-Audit S-004] Ignoring malformed container undo line in {}", file, ex);
+                    }
+                    continue;
+                }
+                if (line.startsWith("B\t")) {
+                    final String[] cols = line.split("\t", 9);
+                    if (cols.length < 9) {
+                        continue;
+                    }
+                    try {
+                        final UUID id = UUID.fromString(cols[1].trim());
+                        worldById.putIfAbsent(id, cols[2].trim());
+                        final byte[] nbt = !cols[8].isEmpty()
+                            ? java.util.Base64.getDecoder().decode(cols[8].trim())
+                            : null;
+                        beRevertsById.computeIfAbsent(id, ignored -> new ArrayList<>()).add(
+                            new PlannedVoxelRevert(
+                                Integer.parseInt(cols[3].trim()),
+                                Integer.parseInt(cols[4].trim()),
+                                Integer.parseInt(cols[5].trim()),
+                                Integer.parseInt(cols[6].trim()),
+                                Integer.parseInt(cols[7].trim()),
+                                nbt
+                            )
+                        );
+                    } catch (final IllegalArgumentException ex) {
+                        LOGGER.warn("[GoldLeaf-Audit S-004] Ignoring malformed block-entity undo line in {}", file, ex);
+                    }
+                    continue;
+                }
+                if (line.startsWith("E\t")) {
+                    final String[] cols = line.split("\t", 11);
+                    if (cols.length < 10) {
+                        continue;
+                    }
+                    try {
+                        final UUID id = UUID.fromString(cols[1].trim());
+                        worldById.putIfAbsent(id, cols[2].trim());
+                        final byte[] nbt = (cols.length >= 11 && !cols[10].isEmpty())
+                            ? java.util.Base64.getDecoder().decode(cols[10].trim())
+                            : null;
+                        entityRevertsById.computeIfAbsent(id, ignored -> new ArrayList<>()).add(
+                            new PlannedEntityRevert(
+                                Integer.parseInt(cols[3].trim()),
+                                Integer.parseInt(cols[4].trim()),
+                                Integer.parseInt(cols[5].trim()),
+                                Integer.parseInt(cols[6].trim()),
+                                Integer.parseInt(cols[7].trim()),
+                                cols[8].trim(),
+                                Integer.parseInt(cols[9].trim()),
+                                nbt
+                            )
+                        );
+                    } catch (final IllegalArgumentException ex) {
+                        LOGGER.warn("[GoldLeaf-Audit S-004] Ignoring malformed entity undo line in {}", file, ex);
+                    }
                     continue;
                 }
                 final String[] cols = line.split("\t", 6);
@@ -691,12 +952,19 @@ public final class GoldLeafAuditRollbackCoordinator {
                     LOGGER.warn("[GoldLeaf-Audit S-004] Ignoring malformed undo-batch line in {}", file, ex);
                 }
             }
-            for (final Map.Entry<UUID, List<BlockEditOp>> e : opsById.entrySet()) {
+            for (final Map.Entry<UUID, String> e : worldById.entrySet()) {
+                final UUID id = e.getKey();
                 this.undoBatches.put(
-                    e.getKey(),
-                    new InverseRollbackBatch(worldById.get(e.getKey()), List.copyOf(e.getValue()))
+                    id,
+                    new InverseRollbackBatch(
+                        e.getValue(),
+                        List.copyOf(opsById.getOrDefault(id, List.of())),
+                        List.copyOf(containerDeltasById.getOrDefault(id, List.of())),
+                        List.copyOf(beRevertsById.getOrDefault(id, List.of())),
+                        List.copyOf(entityRevertsById.getOrDefault(id, List.of()))
+                    )
                 );
-                this.undoBatchOrder.add(e.getKey());
+                this.undoBatchOrder.add(id);
             }
         } catch (final IOException ex) {
             LOGGER.warn("[GoldLeaf-Audit S-004] Failed loading persisted undo batches from {}", file, ex);
@@ -720,6 +988,47 @@ public final class GoldLeafAuditRollbackCoordinator {
                         .append(op.y()).append('\t')
                         .append(op.z()).append('\t')
                         .append(op.blockStateSpec().replace('\t', ' ').replace('\n', ' '))
+                        .append('\n');
+                }
+                for (final PlannedContainerDelta c : e.getValue().containerDeltas()) {
+                    sb.append("C\t").append(e.getKey()).append('\t')
+                        .append(world).append('\t')
+                        .append(c.x()).append('\t')
+                        .append(c.y()).append('\t')
+                        .append(c.z()).append('\t')
+                        .append(c.itemStateId()).append('\t')
+                        .append(c.signedDelta()).append('\t')
+                        .append(c.metaBytes() != null && c.metaBytes().length > 0
+                            ? java.util.Base64.getEncoder().encodeToString(c.metaBytes())
+                            : "")
+                        .append('\n');
+                }
+                for (final PlannedVoxelRevert b : e.getValue().blockEntityReverts()) {
+                    sb.append("B\t").append(e.getKey()).append('\t')
+                        .append(world).append('\t')
+                        .append(b.x()).append('\t')
+                        .append(b.y()).append('\t')
+                        .append(b.z()).append('\t')
+                        .append(b.targetState()).append('\t')
+                        .append(b.expectedCurrentState()).append('\t')
+                        .append(b.restoreBlockEntityNbt() != null && b.restoreBlockEntityNbt().length > 0
+                            ? java.util.Base64.getEncoder().encodeToString(b.restoreBlockEntityNbt())
+                            : "")
+                        .append('\n');
+                }
+                for (final PlannedEntityRevert er : e.getValue().entityReverts()) {
+                    sb.append("E\t").append(e.getKey()).append('\t')
+                        .append(world).append('\t')
+                        .append(er.x()).append('\t')
+                        .append(er.y()).append('\t')
+                        .append(er.z()).append('\t')
+                        .append(er.action()).append('\t')
+                        .append(er.entityTypeId()).append('\t')
+                        .append(er.entityTypeSpec().replace('\t', ' ').replace('\n', ' ')).append('\t')
+                        .append(er.count()).append('\t')
+                        .append(er.entityNbt() != null && er.entityNbt().length > 0
+                            ? java.util.Base64.getEncoder().encodeToString(er.entityNbt())
+                            : "")
                         .append('\n');
                 }
             }

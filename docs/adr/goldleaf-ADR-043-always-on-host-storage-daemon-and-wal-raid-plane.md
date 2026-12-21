@@ -1,8 +1,8 @@
 # goldleaf-ADR-043: Always-On Host Storage Daemon, Single-Segment Chunk-Delta WAL, and Decoupled LAN RAID Plane
 
-**Status:** Proposed
-**Date:** 2026-12-11
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:sharding-common`, `:GoldLeaf:storage-daemon`), `api/anvil-api` (`LcaRegionFileStorage`, `LcaRegionWriter`), `GoldLeaf/scripts/goldleaf-wake.py`, `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-042`, `anvil-api-ADR-007`, `S-002`, `S-004`, `S-005`.
+- **Status:** Proposed
+- **Date:** 2026-12-11
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:sharding-common`, `:GoldLeaf:storage-daemon`), `api/anvil-api` (`LcaRegionFileStorage`, `LcaRegionWriter`), `GoldLeaf/scripts/goldleaf-wake.py`, `goldleaf-ADR-034`, `goldleaf-ADR-036`, `goldleaf-ADR-042`, `anvil-api-ADR-007`, `S-002`, `S-004`, `S-005`.
 
 ---
 

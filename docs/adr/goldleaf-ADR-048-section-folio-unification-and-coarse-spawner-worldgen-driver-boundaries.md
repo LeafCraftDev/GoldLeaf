@@ -1,8 +1,8 @@
 # goldleaf-ADR-048: `SectionFolio` Representation Unification and Coarse `NaturalSpawner` / `ChunkStatusTasks` Driver Boundaries
 
-**Status:** Proposed
-**Date:** 2026-12-12
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-001`, `goldleaf-ADR-004`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-019`, `goldleaf-ADR-024`, `goldleaf-ADR-025`, `goldleaf-ADR-029`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `goldleaf-ADR-045`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001`.
+- **Status:** Proposed
+- **Date:** 2026-12-12
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-001`, `goldleaf-ADR-004`, `goldleaf-ADR-013`, `goldleaf-ADR-017`, `goldleaf-ADR-019`, `goldleaf-ADR-024`, `goldleaf-ADR-025`, `goldleaf-ADR-029`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `goldleaf-ADR-045`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001`.
 
 ---
 

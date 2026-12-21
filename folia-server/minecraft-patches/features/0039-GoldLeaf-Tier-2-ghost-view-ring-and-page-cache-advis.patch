@@ -245,7 +245,7 @@ index bc80601b063c3b2eacc3ced7c2c749bcc38ea199..70c9717425ff77ccc6ece2d3b104e6e0
          final long key = CoordinateUtils.getChunkKey(chunkX, chunkZ);
  
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 3f89688ca7026d716cc7bab9b71325db7ee7990e..840a8b74e22feff94d1a200a0f966696db642fce 100644
+index 9a1049dd7670f288fca1095633898660cc43647c..a521b3b0833c6937d2aca4a799c56ba5de9f2f0f 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -335,6 +335,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

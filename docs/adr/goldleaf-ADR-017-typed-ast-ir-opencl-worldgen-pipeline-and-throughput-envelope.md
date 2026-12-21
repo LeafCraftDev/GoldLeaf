@@ -1,7 +1,7 @@
 # goldleaf-ADR-017: Native Typed-AST-to-IR OpenCL Worldgen Pipeline, Kernel Caching, and Chunk-Gen vs. Load Throughput Envelope
 
-**Status:** Accepted (Phases A–D Implemented)
-**Date:** 2026-11-27 *(Originally authored 2026-11-21)*
+- **Status:** Accepted (Phases A–D Implemented)
+- **Date:** 2026-11-27 *(Originally authored 2026-11-21)*
 
 ## Context
 

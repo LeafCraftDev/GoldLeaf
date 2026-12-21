@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:48 -0600
+Subject: [PATCH] Paper-Layer-1: kinematic telemetry hooks
+
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 20e9d161671f712663f38cdc008037a4870be623..ffa3ff6f8ccd085af2b50ff7a26164bc78f9a830 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -726,6 +726,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.chunkDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
+         // Paper end - rewrite chunk system
+         this.getCraftServer().addWorld(this.getWorld()); // CraftBukkit
++        io.papermc.paper.spi.PaperKinematicTelemetrySpi.onWorldLoad(this.dimension().identifier().toString(), this.getMinSectionY()); // Paper - Layer 1 kinematic telemetry world load
+         this.updateTickData(); // Folia - region threading - make sure it is initialised before ticked
+     }
+ 
+@@ -2204,6 +2205,18 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         this.getChunkSource().blockChanged(pos);
+         regionizedWorldData.invalidatePathTypeCache(pos); // Folia - region threading // GoldLeaf - lazy PathTypeCache (ADR-003)
++        if (io.papermc.paper.spi.PaperKinematicTelemetrySpi.isActive()) {
++            io.papermc.paper.spi.PaperKinematicTelemetrySpi.onVoxelDelta(
++                this.dimension().identifier().toString(),
++                this.getGameTime(),
++                pos.getX(),
++                pos.getY(),
++                pos.getZ(),
++                Block.getId(old),
++                Block.getId(current),
++                updateFlags
++            );
++        }
+         if (this.paperConfig().misc.updatePathfindingOnBlockUpdate) { // Paper - option to disable pathfinding updates
+         VoxelShape oldShape = old.getCollisionShape(this, pos);
+         VoxelShape newShape = current.getCollisionShape(this, pos);
+@@ -3290,6 +3303,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             super.close();
+         } finally {
+             io.papermc.paper.spi.PaperThreadingSpi.clearRegionShells(this); // Paper - release pooled RegionizedWorldData shells on world unload (goldleaf-ADR-046, S-002)
++            io.papermc.paper.spi.PaperKinematicTelemetrySpi.onWorldUnload(this.dimension().identifier().toString()); // Paper - Layer 1 kinematic telemetry world unload
+         }
+         //this.entityManager.close(); // Paper - rewrite chunk system
+     }
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 9d910e4765fd0064a472f0d3c34fe0619f41ad96..fd28116495681d3e577708cbeeb6b754ee00495e 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -135,6 +135,16 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+ 
+     @Override
+     public void handlePong(final ServerboundPongPacket serverboundPongPacket) {
++        if (io.papermc.paper.spi.PaperKinematicTelemetrySpi.isActive()
++            && this instanceof ServerGamePacketListenerImpl gameListener) {
++            io.papermc.paper.spi.PaperKinematicTelemetrySpi.onInboundPacketArrival(
++                gameListener.player.getUUID(),
++                System.nanoTime(),
++                serverboundPongPacket.getId(),
++                this.latency * 1_000,
++                -1
++            );
++        }
+     }
+ 
+     // Paper start
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index d5781f72cee6f7023bc2b9870f55a27814e95b8f..e819ea409414568ea020b947bcc23cf6b2baefe5 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1686,6 +1686,43 @@ public class ServerGamePacketListenerImpl
+         double targetZ = clampHorizontal(requestedZ);
+         float targetYRot = Mth.wrapDegrees(requestedYRot);
+         float targetXRot = Mth.wrapDegrees(requestedXRot);
++        if (io.papermc.paper.spi.PaperKinematicTelemetrySpi.isActive()) {
++            final long inputMask = (isOnGround ? 1L : 0L)
++                | (horizontalCollision ? 2L : 0L)
++                | (this.player.isSprinting() ? 4L : 0L)
++                | (this.player.isShiftKeyDown() ? 8L : 0L);
++            final long physMask = (this.player.isInWater() ? 1L : 0L)
++                | (this.player.isInLava() ? 2L : 0L)
++                | (this.player.isFallFlying() ? 4L : 0L);
++            io.papermc.paper.spi.PaperKinematicTelemetrySpi.onPlayerMoveCapture(
++                this.player.getUUID(),
++                this.player.level().getGameTime(),
++                0,
++                targetX,
++                targetY,
++                targetZ,
++                targetYRot,
++                targetXRot,
++                inputMask,
++                (byte) 0,
++                physMask,
++                0,
++                0,
++                0,
++                0
++            );
++            final AABB bb = this.player.getBoundingBox();
++            io.papermc.paper.spi.PaperKinematicTelemetrySpi.onHitboxSample(
++                this.player.getUUID(),
++                System.nanoTime(),
++                bb.minX,
++                bb.minY,
++                bb.minZ,
++                bb.maxX,
++                bb.maxY,
++                bb.maxZ
++            );
++        }
+         if (this.player.isPassenger()) {
+             this.player.absSnapTo(this.player.getX(), this.player.getY(), this.player.getZ(), targetYRot, targetXRot);
+             this.player.level().getChunkSource().move(this.player);
+@@ -2205,6 +2242,19 @@ public class ServerGamePacketListenerImpl
+         this.lastXRot = this.player.getXRot();
+         // CraftBukkit end
+         this.send(ClientboundPlayerPositionPacket.of(this.awaitingTeleport, destination, relatives));
++        if (io.papermc.paper.spi.PaperKinematicTelemetrySpi.isActive()) {
++            io.papermc.paper.spi.PaperKinematicTelemetrySpi.onSetbackOrTeleport(
++                this.player.getUUID(),
++                System.nanoTime(),
++                this.player.level().getGameTime(),
++                0,
++                this.awaitingTeleport,
++                (int) Math.round(this.awaitingPositionFromClient.x * 4096.0),
++                (int) Math.round(this.awaitingPositionFromClient.y * 4096.0),
++                (int) Math.round(this.awaitingPositionFromClient.z * 4096.0),
++                0
++            );
++        }
+     }
+ 
+     @Override
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 67d7f01cb3dab6180d1cf8bc1c8edfefaf3db38c..00b9c1fe81060ad2b2207329a651d711883b22d0 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -303,6 +303,7 @@ public abstract class PlayerList {
+             player.getRecipeBook().sendInitialRecipeBook(player);
+         }
+         this.updateEntireScoreboard(level.getScoreboard(), player); // GoldLeaf - GLF-11 sync concurrent scoreboard to joining player
++        io.papermc.paper.spi.PaperKinematicTelemetrySpi.onPlayerJoin(player.getUUID(), 0, 0); // Paper - Layer 1 kinematic telemetry join hook
+         this.server.invalidateStatus();
+         MutableComponent component;
+         if (player.getGameProfile().name().equalsIgnoreCase(oldName)) {
+@@ -582,6 +583,7 @@ public abstract class PlayerList {
+         this.cserver.getPluginManager().callEvent(playerQuitEvent);
+         player.getBukkitEntity().disconnect();
+         io.papermc.paper.spi.PaperHistorySpi.onPlayerDisconnect(player.getUUID()); // GoldLeaf - ADR-055 inspect wand cleanup
++        io.papermc.paper.spi.PaperKinematicTelemetrySpi.onPlayerDisconnect(player.getUUID()); // Paper - Layer 1 kinematic telemetry disconnect cleanup
+ 
+         // CraftBukkit end
+ 

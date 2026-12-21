@@ -8,16 +8,16 @@ Production operations guide for GoldLeaf (`MC 26.3+`, OpenJDK `25`): `config/gol
 
 ## 1. `config/goldleaf.yml` Reference
 
-GoldLeaf writes **27 operator-facing keys** to `config/goldleaf.yml` on first boot (`REQ-GL-PARITY-002`, `goldleaf-ADR-014`). Every key controls infrastructure, hardware scaling, storage, network offload, or opt-in integrations; vanilla gameplay mechanics remain in upstream Paper and Spigot configs.
+GoldLeaf writes **26 operator-facing keys** to `config/goldleaf.yml` on first boot (`REQ-GL-PARITY-002`, `goldleaf-ADR-014`). Every key controls infrastructure, hardware scaling, storage, network offload, or opt-in integrations; vanilla gameplay mechanics remain in upstream Paper and Spigot configs.
 
 - **Upstream configs untouched:** GoldLeaf does not mutate existing `paper-global.yml`, `paper-world-defaults.yml`, or `spigot.yml` files (`GlobalConfiguration.UnsupportedSettings` defaults remain `false`). Newly generated `paper-global.yml` files raise only `player-max-chunk-send-rate: 250.0` and `player-max-chunk-load-rate: 300.0` (existing configs with caps `< 150` receive a non-mutating `LOW_CHUNK_RATE_CAP` startup advisory).
 - **Paper plugin compatibility:** [`Engine-Managed Locality`](DEFINITIONS.md#engine-managed-locality) (`goldleaf-ADR-044`) is active by default and has no `goldleaf.yml` keys. Pass `-Dgoldleaf.locality.strict=true` on staging servers when auditing upstream stock-Folia plugin portability.
 - **Fail-closed validation ([`S-004`](DEFINITIONS.md#s-004)):** Invalid types, inverted bounds, or unknown enum values abort startup with `ConfigurateException`. Unrecognized YAML keys emit a `WARN` log.
 - **Advanced overrides preserved:** Internal engine knobs (for example `entities.travel-spawn-damping-enter-mspt: 30.0`, `entities.travel-spawn-damping-enter-entities: 400`, or `storage.lca-compact-heap-pressure-ratio: 0.70`) remain automatic in code and are honored, validated, and preserved on save only when written into `config/goldleaf.yml`.
 - **Multi-node sharding split:** Setting `sharding.enabled: true` generates sibling `config/goldleaf-sharding.yml` for cluster topology ([`LSHD`](DEFINITIONS.md#lshd-v1) v1 / `Quicksilver`) so single-host `config/goldleaf.yml` omits cluster topology keys.
-- **History and audit split:** Setting `history.snapshots.enabled: true` or `history.actions.enabled: true` generates sibling `config/goldleaf-history.yml` for retention tiers, disk caps, sidecar index policy, command aliases, and `CoreProtectAPI` compatibility (`goldleaf-ADR-054`, `goldleaf-ADR-055`).
+- **History and audit split:** 4D PITR snapshots (`.lcp`, `goldleaf-ADR-054`, `goldleaf-ADR-058`) are always active as part of GoldLeaf's storage layer (standalone or delegated via `history.storage-daemon.enabled`), and `history.actions.enabled` defaults to `true`, generating sibling `config/goldleaf-history.yml` on first boot for retention tiers, disk caps (`8 GiB` snapshots / `4 GiB` actions), `SUB-06` co-compression, sidecar index policy, command aliases, and `CoreProtectAPI` compatibility (`goldleaf-ADR-055`). Set `history.actions.enabled: false` in `config/goldleaf.yml` to disable causal action audit while retaining built-in 4D storage snapshots.
 
-### Complete Key Table (`27` Keys)
+### Complete Key Table (`26` Keys)
 
 | YAML Path | Default | Purpose & Notes |
 | :--- | :--- | :--- |
@@ -46,8 +46,7 @@ GoldLeaf writes **27 operator-facing keys** to `config/goldleaf.yml` on first bo
 | `bots.enabled` | `false` | Opt-in region-safe `/bot` loopback fake-player SPI (`goldleaf-ADR-015`). |
 | `security.disable-chat-signing` | `false` | Opt-in chat-signing disable (`goldleaf-ADR-018`). |
 | `sharding.enabled` | `false` | Opt-in multi-node `LSHD` v1 + `Quicksilver` sharding (generates `config/goldleaf-sharding.yml`). |
-| `history.snapshots.enabled` | `false` | Opt-in lossless 4D spatiotemporal point-in-time snapshots (`.lcp`, generates `config/goldleaf-history.yml`; `goldleaf-ADR-054`). |
-| `history.actions.enabled` | `false` | Opt-in causal attributed action history and selective rollback (`LCAU-1.0` + `LCAX-1.0`, generates `config/goldleaf-history.yml`; `goldleaf-ADR-055`). |
+| `history.actions.enabled` | `true` | Causal attributed action history and selective rollback (`LCAU-1.0` + `LCAX-1.0`, `4 GiB` default cap, `AUDIT-10` compaction enabled; `goldleaf-ADR-055`). 4D storage snapshots (`.lcp`) remain active in `config/goldleaf-history.yml`. |
 
 ### Default-On Parity Guardrails (`v26.3-beta.1`)
 
@@ -164,27 +163,31 @@ Export a GoldLeaf `.lca` world back to vanilla `.mca`:
 
 ## 4. Native Snapshots, Action Audit & Recovery (`ADR-054` / `ADR-055`)
 
-GoldLeaf provides two opt-in history planes under one command tree (`/goldleaf history`, built-in shorthand `/goldleaf h`) and one offline CLI (`--goldleaf-history`):
-- **4D Point-in-Time Snapshots (`goldleaf-ADR-054`, `.lcp`):** Captures chunk voxels, block entities, entities/POI, and `playerdata/<uuid>.dat` off-tick into content-addressed `4x4x4` Merkle octant archives (`history/snapshots/`) with tiered Hot/Warm/Cold retention and surgical live rewind.
-- **Causal Action Audit (`goldleaf-ADR-055`, `LCAU-1.0` / `LCAX-1.0`):** Captures block breaks, block placements, causal explosion chains, hopper transfers (while keeping Paper's `hopper.disable-move-event: true`), sign edits, and bulk edits into per-region primitive rings (`history/actions/`) with rebuildable external sidecar indexes and conflict-aware selective rollback.
+GoldLeaf provides two history planes under one command tree (`/goldleaf history`, built-in shorthand `/goldleaf h`) and one offline CLI (`--goldleaf-history`):
+- **4D Point-in-Time Snapshots (`goldleaf-ADR-054`, `.lcp`):** Always active as part of GoldLeaf's storage layer (standalone or delegated via `history.storage-daemon.enabled`). Captures chunk voxels, biomes, block entities, entities/POI, `playerdata/<uuid>.dat`, `advancements/<uuid>.json`, `stats/<uuid>.json`, and hash-deduplicated `level.dat` + `data/*.dat` off-tick into content-addressed `4x4x4` Merkle octant archives (`history/snapshots/`) with tiered Hot/Warm/Cold retention, `SUB-06` copy-on-first-edit + Hot strict-audit elision, live region-thread block and entity rewind, and bootable offline `checkout`.
+- **Causal Action Audit (`goldleaf-ADR-055`, `LCAU-1.0` / `LCAX-1.0`):** Enabled by default (`history.actions.enabled: true`). Captures block breaks/placements/explosions/fire (including pre-removal `BlockEntity` NBT), container and hopper transfers (including non-empty item `DataComponentPatch` metadata with repeating plain-item `#hopper` noise exclusion while keeping Paper's `hopper.disable-move-event: true`), Tier 1 high-value entity kills and container minecarts (preserving `Motion` velocity and items), hanging/armor-stand placements and breaks, proximal `4x4x4`-octant collapsed unnamed mob kills, sign edits, and bulk edits into per-region primitive rings (`history/actions/`) with rebuildable external sidecar indexes, `AUDIT-10` tiered compaction, and conflict-aware selective rollback + restart-safe undo.
 
-When both `history.snapshots.enabled` and `history.actions.enabled` are `false`, mutation seams execute a single volatile boolean check.
+When `history.actions.enabled` is set to `false`, action mutation seams execute a single volatile boolean check while built-in 4D storage snapshots remain active.
 
-### Enabling & Configuring (`config/goldleaf-history.yml`)
+### Offsite Backups and Disaster Recovery Scope
 
-1. Enable one or both planes in `config/goldleaf.yml` and restart the server:
+On-host `.lcp` snapshots and `.lcau` action archives cover world chunks, block entities, entities, POI, `playerdata/`, `advancements/`, `stats/`, `level.dat`, and `data/*.dat` for in-server operational recovery (grief rollbacks, surgical box/chunk rewinds, paired playerdata restore, bootable offline checkouts, and single-sector bit-rot healing). They do not replace offsite backups for host-level failure domains:
+- **Replicate offsite** (`restic`, `borg`, `rclone`, or `storage-daemon` LAN/object replication) to protect against SSD failure, host loss, ransomware, or accidental deletion of the server directory.
+- **Include server binaries and plugin state** in offsite backups: `datapacks/`, `plugins/` data folders, `config/`, and external plugin databases.
+
+### Configuring (`config/goldleaf-history.yml`)
+
+1. 4D snapshots are always active (legacy `history.snapshots.enabled: false` logs a warning and is ignored). Control causal action audit in `config/goldleaf.yml`:
    ```yaml
    history:
-     snapshots:
-       enabled: true
      actions:
        enabled: true
    ```
-2. On boot, GoldLeaf generates `config/goldleaf-history.yml` with retention, disk cap, command alias, and policy settings:
+2. On first boot, GoldLeaf generates `config/goldleaf-history.yml` with retention, disk cap, command alias, and policy settings:
    - `commands.aliases`: opt-in top-level shortcuts (for example `["glh"]`); `/goldleaf h` is always registered and zero top-level aliases are claimed by default.
    - `commands.require-preview-above-blocks`: default `4096`; edits above this size (or using `preview`, `r:global`, `conflicts:overwrite-with-audit`, `containers:force-with-audit`, or `purge`) return a preview summary and a 60-second sender-bound confirmation token.
-   - `snapshots.hot-retention-hours` (`24`), `warm-retention-days` (`14`), `cold-retention-days` (`30`), `max-archive-gb` (`32`).
-   - `actions.retention-days` (`30`), `sidecar-mode` (`bloom-full` default; `none`, `bloom-hot`, `exact-full`), `conflict-policy` (`preserve-newer` default), `default-container-policy` (`quarantine-diff` default), `coreprotect-api-compat` (`false` default; set `true` to expose `WorldHistoryService#coreProtectCompat()`).
+   - `snapshots.hot-retention-hours` (`24`), `warm-retention-days` (`14`), `cold-retention-days` (`30`), `max-archive-gb` (`8`), `copy-on-first-edit` (`true`), `hot-elision-with-strict-audit` (`true`).
+   - `actions.retention-days` (`30`), `max-archive-gb` (`4`), `sidecar-mode` (`bloom-full` default; `none`, `bloom-hot`, `exact-full`), `conflict-policy` (`preserve-newer` default), `default-container-policy` (`quarantine-diff` default), `coreprotect-api-compat` (`false` default; set `true` to expose `WorldHistoryService#coreProtectCompat()`).
 
 ### Fine-Grained Permissions (`goldleaf.history.*`)
 

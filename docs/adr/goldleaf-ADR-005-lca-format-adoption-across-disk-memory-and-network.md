@@ -1,7 +1,7 @@
 # goldleaf-ADR-005: Native `.lca` Format (`LCA-ICD-3.0`) Adoption Across Disk, Memory, and Network
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-12-13
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-12-13
 
 ## Context
 

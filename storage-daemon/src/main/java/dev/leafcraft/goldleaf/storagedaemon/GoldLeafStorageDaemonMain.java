@@ -39,6 +39,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
     private final @Nullable DaemonPitrArchiver pitrArchiver;
     private final @Nullable DaemonAuditArchiver auditArchiver;
     private final DaemonClipGopStagingSink clipGopSink;
+    private final @Nullable DaemonClipArchiver clipArchiver;
     private final DaemonHistoryRpcServer rpcServer;
     private final ScheduledExecutorService scheduler;
     private final Object cycleLock = new Object();
@@ -53,6 +54,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
         final @Nullable DaemonPitrArchiver pitrArchiver,
         final @Nullable DaemonAuditArchiver auditArchiver,
         final DaemonClipGopStagingSink clipGopSink,
+        final @Nullable DaemonClipArchiver clipArchiver,
         final DaemonHistoryRpcServer rpcServer
     ) {
         this.config = config;
@@ -63,6 +65,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
         this.pitrArchiver = pitrArchiver;
         this.auditArchiver = auditArchiver;
         this.clipGopSink = clipGopSink;
+        this.clipArchiver = clipArchiver;
         this.rpcServer = rpcServer;
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             final Thread t = new Thread(r, "GoldLeaf-StorageDaemon-Archiver");
@@ -99,6 +102,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
         DaemonPitrArchiver pitr = null;
         DaemonAuditArchiver audit = null;
         DaemonClipGopStagingSink clipSink = null;
+        DaemonClipArchiver clipArchiver = null;
         DaemonHistoryRpcServer rpc = null;
         try {
             lock = StorageDaemonLock.acquire(root);
@@ -115,12 +119,16 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
                 audit = new DaemonAuditArchiver(config, lock, wal, pitr);
             }
             clipSink = new DaemonClipGopStagingSink(config, lock, wal);
-            rpc = new DaemonHistoryRpcServer(config, wal, pitr, audit, compactor, lan);
+            if (config.clips().enabled()) {
+                clipArchiver = new DaemonClipArchiver(config, lock);
+            }
+            rpc = new DaemonHistoryRpcServer(config, wal, pitr, audit, compactor, lan, clipArchiver);
             if (bindUnixSocket) {
                 rpc.startUnixSocketServer(config.resolvedIpcSocketPath());
             }
             final GoldLeafStorageDaemonMain instance =
-                new GoldLeafStorageDaemonMain(config, lock, wal, compactor, lan, pitr, audit, clipSink, rpc);
+                new GoldLeafStorageDaemonMain(
+                    config, lock, wal, compactor, lan, pitr, audit, clipSink, clipArchiver, rpc);
             final long syncSec = Math.max(5L, config.wal().replicaSyncIntervalSec());
             instance.scheduler.scheduleAtFixedRate(
                 instance::runBackgroundCycleSafe,
@@ -131,6 +139,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
             return instance;
         } catch (final Throwable ex) {
             closeQuietly(rpc, ex);
+            closeQuietly(clipArchiver, ex);
             closeQuietly(clipSink, ex);
             closeQuietly(audit, ex);
             closeQuietly(pitr, ex);
@@ -214,6 +223,10 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
         return this.clipGopSink;
     }
 
+    public @Nullable DaemonClipArchiver clipArchiver() {
+        return this.clipArchiver;
+    }
+
     public DaemonHistoryRpcServer rpcServer() {
         return this.rpcServer;
     }
@@ -232,6 +245,7 @@ public final class GoldLeafStorageDaemonMain implements AutoCloseable {
         IOException firstError = null;
         synchronized (this.cycleLock) {
             firstError = closeCapturing(this.rpcServer, firstError);
+            firstError = closeCapturing(this.clipArchiver, firstError);
             firstError = closeCapturing(this.clipGopSink, firstError);
             firstError = closeCapturing(this.auditArchiver, firstError);
             firstError = closeCapturing(this.pitrArchiver, firstError);

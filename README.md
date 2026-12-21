@@ -3,6 +3,8 @@
   <h1>GoldLeaf</h1>
   <p>A multithreaded Minecraft <code>26.3+</code> (Java 25) server built on <a href="https://github.com/PaperMC/Paper">Paper</a> and <a href="https://github.com/PaperMC/Folia">Folia</a> that runs standard Paper and Folia plugins on multiple CPU cores while keeping Paper and Folia gameplay defaults intact.</p>
   <p>
+    <a href="https://leafcraft.net/mc/goldleaf/">Website</a> &middot;
+    <a href="https://docs.leafcraft.net/goldleaf/">Docs</a> &middot;
     <a href="https://github.com/LeafCraftDev/GoldLeaf/releases">Releases</a> &middot;
     <a href="./docs/OVERVIEW.md">Overview</a> &middot;
     <a href="./docs/COMPATIBILITY.md">Plugin Compatibility</a> &middot;
@@ -17,19 +19,19 @@
 
 ---
 
-## What GoldLeaf Does
+## Summary
 
 GoldLeaf uses Folia's region-threaded core to spread a Minecraft world across CPU cores while loading standard Bukkit, Paper, and Folia plugins under one server JAR.
 
 - **Runs Paper and Folia plugins together:** Native Folia plugins run directly on region threads; standard Paper and Bukkit plugins run through GoldLeaf's region router by default ([tested plugins](./docs/COMPATIBILITY_MATRIX.md)).
 - **Scales on standard 4-8+ core hardware:** Sizes region tick threads from the host core count automatically (stock Folia defaults to 1 tick thread on `<= 8` cores).
 - **Leaves existing worlds untouched:** Existing `.mca` worlds are detected and kept in `.mca` format. New worlds use `.lca` (`-53.5%` disk size and `-47.6%` tight-heap RAM vs. stock Folia in benchmarks) and convert back to standard `.mca` via `--goldleaf-migrate`.
-- **Keeps vanilla and Paper gameplay defaults:** Ships no bundled gameplay tweak toggles and no default mob, hopper, or redstone throttling.
+- **Keeps vanilla and Paper gameplay defaults:** Ships no bundled gameplay tweak toggles and no default mob, hopper, or redstone throttling, and restores region-safe vanilla commands, command blocks, and datapack `/function` execution that stock Folia disables.
 - **Faster world generation and restarts:** Includes native CPU world generation (`463.6 cps` vs. `297.4 cps` on tuned CanvasMC `26.3` in Chunky 10k), warm restart caching (`~2.3 s` vs. `~6.8 s`), and region-aware `/spark` profiling.
 
 ---
 
-## Quick Start
+## Running GoldLeaf
 
 Requires **Java 25** (OpenJDK 25) and Minecraft **`26.3+`**. Download `goldleaf-26.3-<build>.jar` from [Releases](https://github.com/LeafCraftDev/GoldLeaf/releases) and start the server:
 
@@ -70,7 +72,6 @@ Full hardware tiers and benchmark methodology: [`docs/OVERVIEW.md`](./docs/OVERV
 ## Compatibility & Current Limits
 
 - **Blocked internal-access plugins:** Plugins that mutate private Minecraft internals via `Unsafe`/NMS reflection or write directly to `region/*.mca` fail closed at load time to protect world and region state. Use standard `WorldEdit` instead of `FAWE`, Folia-native `PacketEvents` instead of legacy `ProtocolLib`, Bukkit `ChunkGenerator` or datapacks instead of `Iris`, and `BlueMap 5` with `bluemap-lca-addon` (or `LeafMap`/`Pl3xMap`) instead of `squaremap`. See [`docs/COMPATIBILITY.md`](./docs/COMPATIBILITY.md) and [`docs/COMPATIBILITY_MATRIX.md`](./docs/COMPATIBILITY_MATRIX.md).
-- **Folia vanilla command gaps:** Like upstream Folia, region-safe support for several vanilla commands, command blocks, and datapack `/function` execution is tracked in [`docs/ROADMAP.md`](./docs/ROADMAP.md#post-ga-track-c-full-vanilla-command-command-block--datapack-parity-glf-11). Region-safe `/save-all` is included.
 - **Platform support (`v26.3-beta.1`):** Runs on OpenJDK 25 with Linux `x86_64` as the primary verified target, plus tested `linux-aarch64`, `windows-x86_64`, and OpenCL/Vulkan GPU offload support (broader physical hardware validation is tracked in `GLF-12`). Multi-node sharding (`sharding.enabled: false`) is experimental. Keep world backups during beta.
 
 ---
@@ -83,7 +84,7 @@ All optional subsystems are disabled by default in `config/goldleaf.yml` (see [`
 - **GPU offload:** OpenCL and Vulkan worldgen and packet offload on GPU-equipped hosts.
 - **Technical SMP client protocols:** Region-safe responders for `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, `XaeroMap`, and `/bot` fake players.
 - **Idle hibernation:** Suspend idle servers and wake on player join ([`packaging/README.md`](./packaging/README.md)).
-- **Companion projects:** `Quicksilver` (multi-node proxy for distributing one world across servers), `goldleaf-lod-client` (Fabric `26.3` client mod for Voxy and Distant Horizons), `bluemap-lca-addon` (BlueMap 5 addon), and `api/anvil-api` (MIT-licensed Java 17 `.lca`/`.mca` library).
+- **Companion projects:** `Quicksilver` (Velocity fork for multi-node world sharding, AES-NI encryption, and pooled Mojang auth), `goldleaf-lod-client` (Fabric `26.3` client mod for Voxy and Distant Horizons), `bluemap-lca-addon` (BlueMap 5 addon), and `api/anvil-api` (MIT-licensed Java 17 `.lca`/`.mca` library).
 
 ---
 
@@ -111,7 +112,7 @@ All optional subsystems are disabled by default in `config/goldleaf.yml` (see [`
 | [`docs/plugins/README.md`](./docs/plugins/README.md) | Plugin developer APIs (`PaperChunkDataReadSpi`, `PaperBulkBlockEditSpi`, `WorldHistoryService`) |
 | [`docs/PLUGIN_SECURITY_CATALOG.md`](./docs/PLUGIN_SECURITY_CATALOG.md) | Opt-in `--audit-plugins --security` CWE and backdoor checks |
 | [`docs/BUILDING.md`](./docs/BUILDING.md) · [`docs/ROADMAP.md`](./docs/ROADMAP.md) | Source build workflow and release exit criteria |
-| [`docs/SUPPORT_POLICY.md`](./docs/SUPPORT_POLICY.md) · [`SECURITY.md`](./SECURITY.md) | Version lifecycle, `26.4` rebase plan, and vulnerability reporting |
+| [`docs/SUPPORT_POLICY.md`](./docs/SUPPORT_POLICY.md) · [`docs/AI_USAGE_POLICY.md`](./docs/AI_USAGE_POLICY.md) · [`SECURITY.md`](./SECURITY.md) | Version lifecycle, `26.4` rebase plan, AI contribution policy, and vulnerability reporting |
 | [`docs/adr/README.md`](./docs/adr/README.md) · [`docs/DEFINITIONS.md`](./docs/DEFINITIONS.md) | Architecture Decision Records (`001`-`060`) and canonical definitions |
 | [`packaging/README.md`](./packaging/README.md) · [`goldleaf-lod-client/README.md`](./goldleaf-lod-client/README.md) | OCI containers, Pterodactyl/Pelican egg, hibernation, and Fabric LOD client |
 

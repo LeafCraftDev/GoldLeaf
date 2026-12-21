@@ -35,7 +35,9 @@ import org.slf4j.Logger;
  */
 public final class GoldLeafNativeBridge {
 
-    public static final int EXPECTED_ABI_VERSION = 4;
+    public static final int EXPECTED_ABI_VERSION = 5;
+    public static final int GL_AES128_CFB8_CTX_BYTES = 192;
+    public static final int GL_AES_CAP_AESNI = 1 << 0;
     public static final int GL_OK = 0;
     public static final int GL_ERR_NULL = -1;
     public static final int GL_ERR_INVALID_ARG = -2;
@@ -167,7 +169,14 @@ public final class GoldLeafNativeBridge {
         MethodHandle lcpUnpackFlatOctant,
         MethodHandle lcpPackRawSection,
         MethodHandle lcpSecDedEncodeBatch,
-        MethodHandle lcpSecDedDecodeBatch
+        MethodHandle lcpSecDedDecodeBatch,
+        MethodHandle aes128Cfb8Caps,
+        MethodHandle aes128Cfb8Init,
+        MethodHandle aes128Cfb8Encrypt1Way,
+        MethodHandle aes128Cfb8Decrypt1Way,
+        MethodHandle aes128Cfb8EncryptBatch,
+        MethodHandle aes128Cfb8EncryptSharedBatch,
+        MethodHandle aes128Cfb8Wipe
     ) {
     }
 
@@ -764,6 +773,209 @@ public final class GoldLeafNativeBridge {
             warnOnce("gl_lcp_secded_decode_batch FFM invocation failed; falling back to Java", t);
             return GL_ERR_UNAVAILABLE;
         }
+    }
+
+    /* =========================================================================
+     * ABI 5u: Hardware AES-NI Single-Stream & Interleaved 8-Way AES-128-CFB8
+     * ========================================================================= */
+
+    /**
+     * Returns hardware AES-128-CFB8 capability bitmask ({@link #GL_AES_CAP_AESNI}), or {@code 0}
+     * when native acceleration is disabled or the host CPU lacks AES-NI + SSE4.1.
+     */
+    public static int aes128Cfb8Caps() {
+        if (!isAvailable()) {
+            return 0;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return 0;
+        }
+        try {
+            return (int) h.aes128Cfb8Caps().invokeExact();
+        } catch (final Throwable t) {
+            warnOnce("gl_aes128_cfb8_caps FFM invocation failed; falling back to OpenSSL/Java", t);
+            return 0;
+        }
+    }
+
+    /** Returns {@code true} when hardware AES-NI AES-128-CFB8 acceleration is available. */
+    public static boolean isAes128Cfb8Available() {
+        return (aes128Cfb8Caps() & GL_AES_CAP_AESNI) != 0;
+    }
+
+    /** Initializes a 192-byte off-heap AES-128-CFB8 cipher context from 16-byte key and IV. */
+    public static int aes128Cfb8Init(final MemorySegment ctx192, final byte[] key16, final byte[] iv16) {
+        if (!isAvailable()) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        if (ctx192 == null || key16 == null || iv16 == null
+            || ctx192.byteSize() < GL_AES128_CFB8_CTX_BYTES
+            || key16.length != 16 || iv16.length != 16) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            final MemorySegment keySeg = tmp.allocate(16L, 16L);
+            final MemorySegment ivSeg = tmp.allocate(16L, 16L);
+            MemorySegment.copy(key16, 0, keySeg, ValueLayout.JAVA_BYTE, 0L, 16);
+            MemorySegment.copy(iv16, 0, ivSeg, ValueLayout.JAVA_BYTE, 0L, 16);
+            try {
+                return (int) h.aes128Cfb8Init().invokeExact(ctx192, keySeg, ivSeg);
+            } finally {
+                keySeg.fill((byte) 0);
+                ivSeg.fill((byte) 0);
+            }
+        } catch (final Throwable t) {
+            warnOnce("gl_aes128_cfb8_init FFM invocation failed", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Encrypts {@code len} bytes at {@code bufAddress} in-place via 1-way AES-NI AES-128-CFB8. */
+    public static int aes128Cfb8Encrypt1Way(final long ctxAddress, final long bufAddress, final int len) {
+        if (len == 0) {
+            return GL_OK;
+        }
+        if (ctxAddress == 0L || bufAddress == 0L || len < 0) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.aes128Cfb8Encrypt1Way().invokeExact(
+                MemorySegment.ofAddress(ctxAddress),
+                MemorySegment.ofAddress(bufAddress),
+                len
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_aes128_cfb8_encrypt_1way FFM invocation failed", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Decrypts {@code len} bytes at {@code bufAddress} in-place via 8-byte parallel AES-NI AES-128-CFB8. */
+    public static int aes128Cfb8Decrypt1Way(final long ctxAddress, final long bufAddress, final int len) {
+        if (len == 0) {
+            return GL_OK;
+        }
+        if (ctxAddress == 0L || bufAddress == 0L || len < 0) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try {
+            return (int) h.aes128Cfb8Decrypt1Way().invokeExact(
+                MemorySegment.ofAddress(ctxAddress),
+                MemorySegment.ofAddress(bufAddress),
+                len
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_aes128_cfb8_decrypt_1way FFM invocation failed", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Encrypts {@code count} independent direct buffers in-place via interleaved 8-way/4-way/1-way
+     * AES-NI rounds (standard non-critical FFM downcall, zero GC safepoint pin).
+     */
+    public static int aes128Cfb8EncryptBatch(
+        final long[] ctxAddresses,
+        final long[] bufAddresses,
+        final int[] lengths,
+        final int count
+    ) {
+        if (count == 0) {
+            return GL_OK;
+        }
+        if (count < 0 || ctxAddresses == null || bufAddresses == null || lengths == null
+            || ctxAddresses.length < count || bufAddresses.length < count || lengths.length < count) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            final long ctxBytes = (long) count * 8L;
+            final long lenBytes = (long) count * 4L;
+            final MemorySegment ctxSeg = tmp.allocate(ctxBytes, 8L);
+            final MemorySegment bufSeg = tmp.allocate(ctxBytes, 8L);
+            final MemorySegment lenSeg = tmp.allocate(lenBytes, 4L);
+            MemorySegment.copy(ctxAddresses, 0, ctxSeg, ValueLayout.JAVA_LONG, 0L, count);
+            MemorySegment.copy(bufAddresses, 0, bufSeg, ValueLayout.JAVA_LONG, 0L, count);
+            MemorySegment.copy(lengths, 0, lenSeg, ValueLayout.JAVA_INT, 0L, count);
+            return (int) h.aes128Cfb8EncryptBatch().invokeExact(ctxSeg, bufSeg, lenSeg, count);
+        } catch (final Throwable t) {
+            warnOnce("gl_aes128_cfb8_encrypt_batch FFM invocation failed", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /**
+     * Encrypts one shared direct plaintext buffer into {@code count} independent direct buffers
+     * via interleaved 8-way/4-way/1-way AES-NI rounds (standard non-critical FFM downcall).
+     */
+    public static int aes128Cfb8EncryptSharedBatch(
+        final long[] ctxAddresses,
+        final long srcAddress,
+        final long[] dstAddresses,
+        final int len,
+        final int count
+    ) {
+        if (count == 0 || len == 0) {
+            return GL_OK;
+        }
+        if (count < 0 || len < 0 || srcAddress == 0L || ctxAddresses == null || dstAddresses == null
+            || ctxAddresses.length < count || dstAddresses.length < count) {
+            return GL_ERR_INVALID_ARG;
+        }
+        final Handles h = ensureInitialized();
+        if (h == null) {
+            return GL_ERR_UNAVAILABLE;
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            final long ptrBytes = (long) count * 8L;
+            final MemorySegment ctxSeg = tmp.allocate(ptrBytes, 8L);
+            final MemorySegment dstSeg = tmp.allocate(ptrBytes, 8L);
+            MemorySegment.copy(ctxAddresses, 0, ctxSeg, ValueLayout.JAVA_LONG, 0L, count);
+            MemorySegment.copy(dstAddresses, 0, dstSeg, ValueLayout.JAVA_LONG, 0L, count);
+            return (int) h.aes128Cfb8EncryptSharedBatch().invokeExact(
+                ctxSeg,
+                MemorySegment.ofAddress(srcAddress),
+                dstSeg,
+                len,
+                count
+            );
+        } catch (final Throwable t) {
+            warnOnce("gl_aes128_cfb8_encrypt_shared_batch FFM invocation failed", t);
+            return GL_ERR_UNAVAILABLE;
+        }
+    }
+
+    /** Securely wipes key schedule and IV state in a 192-byte off-heap AES-128-CFB8 context ({@code S-002}). */
+    public static void aes128Cfb8Wipe(final MemorySegment ctx192) {
+        if (ctx192 == null || ctx192.byteSize() < GL_AES128_CFB8_CTX_BYTES) {
+            return;
+        }
+        final Handles h = ensureInitialized();
+        if (h != null) {
+            try {
+                h.aes128Cfb8Wipe().invokeExact(ctx192);
+                return;
+            } catch (final Throwable t) {
+                warnOnce("gl_aes128_cfb8_wipe FFM invocation failed; using Java fill wipe", t);
+            }
+        }
+        ctx192.fill((byte) 0);
     }
 
     /**
@@ -2357,6 +2569,58 @@ public final class GoldLeafNativeBridge {
                 ),
                 true, criticalHeap
             );
+            // ABI 5u: Standard (non-critical) FFM downcalls for AES-NI single-stream & 8-way interleaved AES-128-CFB8.
+            final MethodHandle aes128Cfb8CapsFn = bindRequired(
+                linker, lookup, "gl_aes128_cfb8_caps",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT),
+                false
+            );
+            final MethodHandle aes128Cfb8InitFn = bindRequired(
+                linker, lookup, "gl_aes128_cfb8_init",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS
+                ),
+                false
+            );
+            final MethodHandle aes128Cfb8Encrypt1WayFn = bindRequired(
+                linker, lookup, "gl_aes128_cfb8_encrypt_1way",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                false
+            );
+            final MethodHandle aes128Cfb8Decrypt1WayFn = bindRequired(
+                linker, lookup, "gl_aes128_cfb8_decrypt_1way",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                false
+            );
+            final MethodHandle aes128Cfb8EncryptBatchFn = bindRequired(
+                linker, lookup, "gl_aes128_cfb8_encrypt_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT
+                ),
+                false
+            );
+            final MethodHandle aes128Cfb8EncryptSharedBatchFn = bindRequired(
+                linker, lookup, "gl_aes128_cfb8_encrypt_shared_batch",
+                FunctionDescriptor.of(
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT
+                ),
+                false
+            );
+            final MethodHandle aes128Cfb8WipeFn = bindRequired(
+                linker, lookup, "gl_aes128_cfb8_wipe",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS),
+                false
+            );
 
             final int detectedIsa = (int) activeIsaFn.invokeExact();
             LOGGER.info(
@@ -2372,7 +2636,9 @@ public final class GoldLeafNativeBridge {
                 deflateAvailableFn, deflateCompressBoundFn, deflateCompressFn, deflateDecompressFn,
                 int8AccelProbeFn, lcaEncodeChunkSectionsDirectFn, computeRingSubmitFn,
                 lcauEncodeChunkSoaFn, lcpPackOctant64Fn, lcpUnpackOctant64Fn, lcpPackFlatSectionFn,
-                lcpUnpackFlatOctantFn, lcpPackRawSectionFn, lcpSecDedEncodeBatchFn, lcpSecDedDecodeBatchFn
+                lcpUnpackFlatOctantFn, lcpPackRawSectionFn, lcpSecDedEncodeBatchFn, lcpSecDedDecodeBatchFn,
+                aes128Cfb8CapsFn, aes128Cfb8InitFn, aes128Cfb8Encrypt1WayFn, aes128Cfb8Decrypt1WayFn,
+                aes128Cfb8EncryptBatchFn, aes128Cfb8EncryptSharedBatchFn, aes128Cfb8WipeFn
             );
         } catch (final Throwable t) {
             warnOnce("Failed to initialize libgoldleaf_native via JDK 25 FFM; using pure-Java fallback", t);

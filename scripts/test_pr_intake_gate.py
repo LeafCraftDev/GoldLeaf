@@ -152,11 +152,11 @@ Benchmark run shows 1.3x speedup with ASan clean.
                 "# Definitions\n\n#### S-004\n\n- **Kind:** `prohibition`\n- **Definition:** Fail closed.\n",
                 encoding="utf-8",
             )
-            (root / "AGENTS.md").write_text("# Agents\n\nBroken: [nope](docs/MISSING.md)\n", encoding="utf-8")
+            (root / "README.md").write_text("# GoldLeaf\n\nBroken: [nope](docs/MISSING.md)\n", encoding="utf-8")
             report = gate.evaluate_pr(
-                changed_paths=["AGENTS.md"],
+                changed_paths=["README.md"],
                 file_diffs=[],
-                commit_messages="Update agents doc",
+                commit_messages="Update readme doc",
                 pr_body=GOOD_BODY,
                 repo_root=root,
             )

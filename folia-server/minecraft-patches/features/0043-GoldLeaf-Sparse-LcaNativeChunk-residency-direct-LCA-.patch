@@ -984,7 +984,7 @@ index f7ad52234ad225ed30714e010e35a070009c3204..190fc6c4e88e72bb7be18e0f36a084f8
              ByteBufCodecs.BYTE,
              ClientboundLevelChunkPacketData.BlockEntityInfo::packedXZ,
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index b6ecfbee90dbbd331b1f9d646c1f5723960125c6..bcdcb633e925677c10dd7b199903c0e9103c66cc 100644
+index 4ec08440337565863e6dd966d0b21b6e2a606fc0..757caa2a2abebbefe57b2df03a11d40f5e53f64a 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -1124,7 +1124,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -1337,10 +1337,10 @@ index a90fa67b68fc8c410f753f787b7c07d8ac6a5476..64969b34cc936fdddf19bd9efc2c86fc
                                  if (((ca.spottedleaf.moonrise.patches.collisions.block.CollisionBlockState)blockData).moonrise$emptyContextCollisionShape()) {
                                      continue;
 diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-index 35b0f92cf6c91bdf4ecb2dda052ccec3a527fc19..d3d67f569a4ca2cc99a1dbfa777ca49d5f6c112a 100644
+index 1cab60da394d9b6cb83c513916d6eb2f36c5eb74..7413f41b0a557925821f5223ac89c7b6a4d07d26 100644
 --- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-@@ -455,11 +455,10 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -452,11 +452,10 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
              return Integer.MIN_VALUE;
          }
          final int sectionIndex = chunk.getSectionIndex(pos.getY());
@@ -1846,7 +1846,7 @@ index 04db1c0b0e33c0789778896b9f0ecab02ed1f1d6..d8d2948085fd9469cc2a699d24e639b0
  
      @Override
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index bbc1362248a87c5e1e486f1665bd11b409f29514..53bb44bc76bafff48a0a6d01adbc59df4aba9723 100644
+index 71e88f17a4bdf1fc1e9a03cf36e23c03d94e65a5..db4f03591ce9d952053db8e97195e3a411d0a7cf 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -231,7 +231,62 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

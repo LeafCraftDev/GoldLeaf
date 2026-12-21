@@ -44,6 +44,9 @@ public final class NetworkBootstrapRegistrar {
     }
 
     public static void register(final @Nullable GoldLeafConfig config) {
+        if (io.papermc.paper.spi.NativeCipherSpi.Holder.get() == null) {
+            io.papermc.paper.spi.NativeCipherSpi.Holder.register(GoldLeafAesCfb8Cipher.createSpiProvider());
+        }
         if (BroadcastPacketEncoder.get() == null) {
             BroadcastPacketEncoder.register(SharedBroadcastPacketEncoder.createDefault());
         }

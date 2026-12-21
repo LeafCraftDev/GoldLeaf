@@ -1,7 +1,7 @@
 # goldleaf-ADR-024: Datapack Worldgen AST Coverage, Dimension Isolation, and Parity Contract
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-11-26
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-11-26
 
 ## Context
 

@@ -1,8 +1,8 @@
 # goldleaf-ADR-058: Consolidated Tier 0 Storage Substrate and Tier 5 Combinatorial Cross-Plane Fault Recovery
 
-**Status:** Accepted
-**Date:** 2026-12-18
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:storage-daemon`, `:GoldLeaf:sharding-common`), `api/anvil-api` (`SUBSTRATE-ICD-1.0`, `anvil-api-ADR-009`, Java 17), `goldleaf-ADR-005`, `goldleaf-ADR-043`, `goldleaf-ADR-054`, `goldleaf-ADR-055`, `goldleaf-ADR-056`, `goldleaf-ADR-057`, `ADR-115`, `ADR-126`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
+- **Status:** Accepted
+- **Date:** 2026-12-18
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:storage-daemon`, `:GoldLeaf:sharding-common`), `api/anvil-api` (`SUBSTRATE-ICD-1.0`, `anvil-api-ADR-009`, Java 17), `goldleaf-ADR-005`, `goldleaf-ADR-043`, `goldleaf-ADR-054`, `goldleaf-ADR-055`, `goldleaf-ADR-056`, `goldleaf-ADR-057`, `ADR-115`, `ADR-126`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
 
 ---
 
@@ -64,8 +64,8 @@ GoldLeaf adopts the **Tier 0 Shared LeafCraft Storage Substrate (`SUBSTRATE-ICD-
 ```yaml
 history:
   snapshots:
-    copy-on-first-edit: false                 # Opt-in SUB-06 0 B baseline anchoring against live .lca
-    hot-elision-with-strict-audit: false      # Opt-in SUB-06 Hot-tier Merkle-slab elision under strict .lcau
+    copy-on-first-edit: true                  # Default-on SUB-06 0 B baseline anchoring against live .lca
+    hot-elision-with-strict-audit: true       # Default-on SUB-06 Hot-tier Merkle-slab elision under strict .lcau (hourly Warm boundary materialized)
     hot-elision-max-voxels-per-section: 16    # Bounded [1, 256] mutated voxels/section elision ceiling
   recovery:
     live-cross-plane-heal: false           # Opt-in off-tick Tier 5 read-through recovery on .lca section rot

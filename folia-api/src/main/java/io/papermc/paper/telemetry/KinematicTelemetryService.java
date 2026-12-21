@@ -1,5 +1,6 @@
 package io.papermc.paper.telemetry;
 
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -812,12 +813,133 @@ public interface KinematicTelemetryService {
     void unregisterEffectiveCollisionResolver(EffectiveCollisionResolver resolver);
 
     /**
+     * Read-only metadata summary of an archived kinematic clip ({@code LCTK-ICD-1.0}).
+     *
+     * @param clipId       clip UUID
+     * @param pinned       whether the clip is pinned against auto-expiration
+     * @param sizeBytes    file size in bytes
+     * @param startWallMs  clip start wall-clock timestamp in epoch milliseconds
+     * @param endWallMs    clip end wall-clock timestamp in epoch milliseconds
+     * @param fidelityMode clip fidelity mode identifier
+     * @param worldMode    clip world-linkage mode identifier
+     * @param gopCount     number of encoded GOP slabs
+     * @param actorCount   number of enrolled actors in the clip manifest
+     */
+    record ClipDataSummary(
+        UUID clipId,
+        boolean pinned,
+        long sizeBytes,
+        long startWallMs,
+        long endWallMs,
+        String fidelityMode,
+        String worldMode,
+        int gopCount,
+        int actorCount
+    ) {
+        /**
+         * Validates required fields on {@link ClipDataSummary}.
+         *
+         * @param clipId       clip UUID
+         * @param pinned       whether the clip is pinned against auto-expiration
+         * @param sizeBytes    file size in bytes
+         * @param startWallMs  clip start wall-clock timestamp in epoch milliseconds
+         * @param endWallMs    clip end wall-clock timestamp in epoch milliseconds
+         * @param fidelityMode clip fidelity mode identifier
+         * @param worldMode    clip world-linkage mode identifier
+         * @param gopCount     number of encoded GOP slabs
+         * @param actorCount   number of enrolled actors in the clip manifest
+         */
+        public ClipDataSummary {
+            Objects.requireNonNull(clipId, "clipId");
+            Objects.requireNonNull(fidelityMode, "fidelityMode");
+            Objects.requireNonNull(worldMode, "worldMode");
+        }
+    }
+
+    /**
+     * Read-only descriptor referencing a persisted clip file for off-tick inspection by plugins.
+     *
+     * @param clipId   clip UUID
+     * @param filePath filesystem path to the read-only {@code .lctk} clip archive
+     * @param summary  clip metadata summary
+     */
+    record ClipDataHandle(
+        UUID clipId,
+        Path filePath,
+        ClipDataSummary summary
+    ) {
+        /**
+         * Validates required fields on {@link ClipDataHandle}.
+         *
+         * @param clipId   clip UUID
+         * @param filePath filesystem path to the read-only {@code .lctk} clip archive
+         * @param summary  clip metadata summary
+         */
+        public ClipDataHandle {
+            Objects.requireNonNull(clipId, "clipId");
+            Objects.requireNonNull(filePath, "filePath");
+            Objects.requireNonNull(summary, "summary");
+        }
+    }
+
+    /**
      * Requests off-tick archival of a kinematic clip matching {@code request}.
      *
      * @param request clip trigger request
      * @return future completing with the trigger result
      */
     CompletableFuture<ClipTriggerResult> requestClip(ClipTriggerRequest request);
+
+    /**
+     * Lists archived kinematic clips off-tick without blocking region tick threads.
+     *
+     * @return future completing with an immutable list of archived clip summaries
+     */
+    default CompletableFuture<List<ClipDataSummary>> listClipsAsync() {
+        return CompletableFuture.completedFuture(List.of());
+    }
+
+    /**
+     * Opens a read-only handle to an archived kinematic clip off-tick.
+     *
+     * @param clipId target clip UUID
+     * @return future completing with the clip handle, or {@code null} if not found or disabled
+     */
+    default CompletableFuture<@Nullable ClipDataHandle> openClipDataAsync(final UUID clipId) {
+        Objects.requireNonNull(clipId, "clipId");
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Pins an archived kinematic clip off-tick (triggering verbatim world bake when supported).
+     *
+     * @param clipId target clip UUID
+     * @return future completing with the updated summary, or {@code null} if not found or disabled
+     */
+    default CompletableFuture<@Nullable ClipDataSummary> pinClipAsync(final UUID clipId) {
+        Objects.requireNonNull(clipId, "clipId");
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Returns the inclusive lower bound of disjoint virtual entity IDs reserved for external
+     * replay playback plugins.
+     *
+     * @return inclusive lower virtual entity ID bound ({@code 0x7000_0000})
+     */
+    default int reservedVirtualReplayEntityIdMin() {
+        return 0x7000_0000;
+    }
+
+    /**
+     * Returns the inclusive upper bound of disjoint virtual entity IDs reserved for external
+     * replay playback plugins.
+     *
+     * @return inclusive upper virtual entity ID bound ({@code 0x7FFF_FFFE})
+     */
+    default int reservedVirtualReplayEntityIdMax() {
+        return 0x7FFF_FFFE;
+    }
 
     /** Global service holder populated by server bootstrap at startup. */
     final class Holder {

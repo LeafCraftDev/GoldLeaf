@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.storagedaemon;
 
+import io.github.dailystruggle.anvil.kinematics.lctk.LctkArchiveEngine;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkClipReader;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkClipWriter;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkFormat;
@@ -52,7 +53,7 @@ public final class DaemonClipArchiver implements AutoCloseable {
 
     private final StorageDaemonConfig config;
     private final Path stagingRoot;
-    private final Path archiveRoot;
+    private final LctkArchiveEngine archiveEngine;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public DaemonClipArchiver(
@@ -67,12 +68,16 @@ public final class DaemonClipArchiver implements AutoCloseable {
             );
         }
         this.stagingRoot = config.resolvedStorageRoot().resolve("history").resolve("clips").resolve("staging");
-        this.archiveRoot = config.resolvedStorageRoot().resolve(config.clips().archiveRoot()).normalize();
-        Files.createDirectories(this.archiveRoot);
+        final Path archiveRoot = config.resolvedStorageRoot().resolve(config.clips().archiveRoot()).normalize();
+        this.archiveEngine = new LctkArchiveEngine(archiveRoot);
     }
 
     public Path archiveRoot() {
-        return this.archiveRoot;
+        return this.archiveEngine.archiveRoot();
+    }
+
+    public LctkArchiveEngine archiveEngine() {
+        return this.archiveEngine;
     }
 
     /**
@@ -121,58 +126,92 @@ public final class DaemonClipArchiver implements AutoCloseable {
             }
         }
 
-        final Path targetPath = this.archiveRoot.resolve(clipId + ".lctk");
-        try (LctkClipWriter writer =
-            LctkClipWriter.create(
-                targetPath,
+        final List<ByteBuffer> directGops = new ArrayList<>(fragments.size());
+        for (final var frag : fragments) {
+            final byte[] payload = frag.gopPayload();
+            final ByteBuffer direct =
+                ByteBuffer.allocateDirect(payload.length).order(ByteOrder.LITTLE_ENDIAN);
+            direct.put(0, payload);
+            direct.position(0).limit(payload.length);
+            // Validates LCGP magic + CRC-32C fail-closed before appending.
+            LctkOffHeapGopView.wrapAndVerify(direct);
+            directGops.add(direct);
+        }
+        final Path targetPath =
+            this.archiveEngine.writeClip(
                 clipId,
                 originNodeId,
                 highestLease,
                 startWallMs,
+                endWallMs,
                 fidelityMode,
                 gopTicks,
                 trackMask64,
                 actors,
                 worldLink,
-                null
-            )) {
-            for (final var frag : fragments) {
-                final byte[] payload = frag.gopPayload();
-                final ByteBuffer direct =
-                    ByteBuffer.allocateDirect(payload.length).order(ByteOrder.LITTLE_ENDIAN);
-                direct.put(0, payload);
-                direct.position(0).limit(payload.length);
-                // Validates LCGP magic + CRC-32C fail-closed before appending.
-                LctkOffHeapGopView.wrapAndVerify(direct);
-                writer.appendGop(direct);
-            }
-            if (markers != null) {
-                for (final LctkClipWriter.ChapterMarker marker : markers) {
-                    writer.addChapterMarker(marker);
-                }
-            }
-            writer.finish(endWallMs, fsync);
-        }
+                directGops,
+                markers,
+                fsync
+            );
 
         return new StitchResult(
             clipId, targetPath, fragments.size(), highestLease, Files.size(targetPath));
     }
 
+    /** Lists full metadata summaries for archived {@code .lctk} clips under {@link #archiveRoot()}. */
+    public List<LctkArchiveEngine.ClipMetadata> listClipMetadata() throws IOException {
+        ensureOpen();
+        return this.archiveEngine.listClips();
+    }
+
+    /** Reads raw verified {@code .lctk} clip bytes for {@code clipId}, or {@code null} if absent. */
+    public byte[] readClipBytes(final UUID clipId) throws IOException {
+        ensureOpen();
+        final Path path = this.archiveEngine.clipPathFor(clipId);
+        if (!Files.isRegularFile(path)) {
+            return null;
+        }
+        return Files.readAllBytes(path);
+    }
+
+    public Path pinClip(
+        final UUID clipId,
+        final byte[] lcpSlabBytes,
+        final byte[] lcauBlockBytes,
+        final boolean fsync
+    ) throws IOException {
+        ensureOpen();
+        return this.archiveEngine.pinAndBake(clipId, lcpSlabBytes, lcauBlockBytes, fsync);
+    }
+
+    public boolean unpinClip(final UUID clipId) throws IOException {
+        ensureOpen();
+        return this.archiveEngine.unpin(clipId);
+    }
+
+    public boolean purgeClip(final UUID clipId) throws IOException {
+        ensureOpen();
+        return this.archiveEngine.purge(clipId);
+    }
+
+    public LctkArchiveEngine.RetentionReport enforceRetentionAndCap(final long nowWallMs) throws IOException {
+        ensureOpen();
+        final long maxBytes = (long) Math.max(1, this.config.clips().maxArchiveGb()) * 1024L * 1024L * 1024L;
+        return this.archiveEngine.enforceRetentionAndCap(
+            nowWallMs,
+            this.config.clips().retentionDays(),
+            this.config.clips().pinnedRetentionDays(),
+            maxBytes
+        );
+    }
+
     /** Lists archived clip UUIDs under {@link #archiveRoot()}. */
     public List<UUID> listArchivedClips() throws IOException {
         ensureOpen();
-        final List<UUID> out = new ArrayList<>();
-        try (Stream<Path> walk = Files.list(this.archiveRoot)) {
-            walk.filter(p -> p.getFileName().toString().endsWith(".lctk"))
-                .sorted(Comparator.comparing(p -> p.getFileName().toString()))
-                .forEach(
-                    p -> {
-                        try (LctkClipReader r = LctkClipReader.open(p)) {
-                            out.add(r.header().clipId());
-                        } catch (final IOException | IllegalStateException ignored) {
-                            // Corrupt or unreadable files excluded from healthy listing.
-                        }
-                    });
+        final List<LctkArchiveEngine.ClipMetadata> clips = this.archiveEngine.listClips();
+        final List<UUID> out = new ArrayList<>(clips.size());
+        for (final LctkArchiveEngine.ClipMetadata clip : clips) {
+            out.add(clip.clipId());
         }
         return out;
     }
@@ -221,6 +260,8 @@ public final class DaemonClipArchiver implements AutoCloseable {
 
     @Override
     public void close() {
-        this.closed.set(true);
+        if (this.closed.compareAndSet(false, true)) {
+            this.archiveEngine.close();
+        }
     }
 }

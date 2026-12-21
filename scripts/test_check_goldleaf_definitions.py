@@ -91,8 +91,8 @@ def _make_clean_repo(root: Path) -> None:
         "- **Definition:** Deviation and sharding codes.\n",
         encoding="utf-8",
     )
-    (root / "AGENTS.md").write_text(
-        "# Agents\n\nAlways obey [`S-004`](docs/DEFINITIONS.md#s-004).\n",
+    (root / "README.md").write_text(
+        "# GoldLeaf\n\nAlways obey [`S-004`](docs/DEFINITIONS.md#s-004).\n",
         encoding="utf-8",
     )
 
@@ -112,8 +112,8 @@ class GoldLeafDefinitionsGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_repo(root)
-            (root / "AGENTS.md").write_text(
-                "# Agents\n\n"
+            (root / "README.md").write_text(
+                "# GoldLeaf\n\n"
                 "Broken file: [missing](docs/NOPE.md)\n"
                 "Broken anchor: [`S-004`](docs/DEFINITIONS.md#nonexistent)\n"
                 "Escape: [outside](../../outside.md)\n",
@@ -186,7 +186,7 @@ class GoldLeafDefinitionsGateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _make_clean_repo(root)
-            (root / "AGENTS.md").write_text("# Agents\n\nAlways obey `S-004`.\n", encoding="utf-8")
+            (root / "README.md").write_text("# GoldLeaf\n\nAlways obey `S-004`.\n", encoding="utf-8")
             findings, summary = gate.evaluate_all(root)
             self.assertEqual(summary["errors"], 1, findings)
             self.assertEqual(findings[0].rule_id, "DEF-006")

@@ -4,6 +4,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -104,6 +105,53 @@ public interface SectionLifecycleSpi {
         return false;
     }
 
+    /**
+     * Allocates a fresh off-heap flat-bitpack section backing initialized to {@code uniformState}
+     * with voxel {@code pos12} set to {@code newState}, keeping uniform/air sections off-heap on
+     * first mutation without materializing a heap container ({@code goldleaf-ADR-045}, {@code S-004}).
+     *
+     * @param uniformState     existing uniform state filling all 4,096 voxels prior to mutation
+     * @param newState         new block state written at {@code pos12}
+     * @param pos12            section-local {@code (y << 8) | (z << 4) | x} voxel index
+     * @param exclusiveMutable true for unpublished single-writer {@code ProtoChunk} sections
+     * @return allocated off-heap backing, or {@code null} fail-closed if disabled or over budget
+     */
+    default @Nullable ColdSectionBackingSpi<BlockState> allocateOffHeapFlatFromUniform(
+        BlockState uniformState,
+        BlockState newState,
+        int pos12,
+        boolean exclusiveMutable
+    ) {
+        return null;
+    }
+
+    /**
+     * Lazily mounts a pooled unpacked off-heap working buffer on an unpublished {@code ProtoChunk}
+     * section during an active {@code FEATURES} working scope ({@code goldleaf-ADR-045},
+     * {@code S-002}, {@code S-004}).
+     *
+     * @param section        target unpublished section
+     * @param currentBacking existing cold backing, or {@code null} when currently uniform
+     * @param uniformState   current uniform block state when {@code currentBacking} is {@code null}
+     * @return mounted working backing, or {@code null} if no working scope is active or pool is full
+     */
+    default @Nullable ColdSectionBackingSpi<BlockState> acquireFeatureWorkingBacking(
+        LevelChunkSection section,
+        @Nullable ColdSectionBackingSpi<BlockState> currentBacking,
+        @Nullable BlockState uniformState
+    ) {
+        return null;
+    }
+
+    /**
+     * Adopts all off-heap section backings currently attached to {@code chunk} into {@code chunk}'s
+     * single chunk-level off-heap lease group ({@code goldleaf-ADR-053}, {@code S-002}).
+     *
+     * @param chunk chunk whose section leases should be consolidated
+     */
+    default void onAdoptChunkSectionLeases(ChunkAccess chunk) {
+    }
+
     static void notifyChunkDowngraded(final ServerLevel world, final LevelChunk chunk) {
         final SectionLifecycleSpi spi = Holder.current;
         if (spi != null && world != null && chunk != null) {
@@ -147,8 +195,11 @@ public interface SectionLifecycleSpi {
     }
 
     static boolean strictActiveLcaEnabled() {
-        final SectionLifecycleSpi spi = Holder.current;
-        return spi != null && spi.isStrictActiveLcaEnabled();
+        return Holder.strictActiveLcaCached;
+    }
+
+    static void refreshStrictActiveLcaCache(final boolean enabled) {
+        Holder.strictActiveLcaCached = Holder.current != null && enabled;
     }
 
     static boolean requestActiveOffHeapRepack(
@@ -166,20 +217,55 @@ public interface SectionLifecycleSpi {
         return spi.enqueueActiveOffHeapRepack(world, chunk, sectionIdx, expectedEpoch, currentBacking, dirtyCompaction);
     }
 
+    static @Nullable ColdSectionBackingSpi<BlockState> tryAllocateOffHeapFlatFromUniform(
+        final BlockState uniformState,
+        final BlockState newState,
+        final int pos12,
+        final boolean exclusiveMutable
+    ) {
+        final SectionLifecycleSpi spi = Holder.current;
+        if (spi == null || uniformState == null || newState == null) {
+            return null;
+        }
+        return spi.allocateOffHeapFlatFromUniform(uniformState, newState, pos12, exclusiveMutable);
+    }
+
+    static @Nullable ColdSectionBackingSpi<BlockState> tryAcquireFeatureWorkingBacking(
+        final LevelChunkSection section,
+        final @Nullable ColdSectionBackingSpi<BlockState> currentBacking,
+        final @Nullable BlockState uniformState
+    ) {
+        final SectionLifecycleSpi spi = Holder.current;
+        if (spi == null || section == null) {
+            return null;
+        }
+        return spi.acquireFeatureWorkingBacking(section, currentBacking, uniformState);
+    }
+
+    static void adoptChunkSectionLeases(final @Nullable ChunkAccess chunk) {
+        final SectionLifecycleSpi spi = Holder.current;
+        if (spi != null && chunk != null) {
+            spi.onAdoptChunkSectionLeases(chunk);
+        }
+    }
+
     static @Nullable SectionLifecycleSpi get() {
         return Holder.current;
     }
 
     static void register(final @Nullable SectionLifecycleSpi spi) {
         Holder.current = spi;
+        Holder.strictActiveLcaCached = spi != null && spi.isStrictActiveLcaEnabled();
     }
 
     static void resetDefault() {
         Holder.current = null;
+        Holder.strictActiveLcaCached = false;
     }
 
     final class Holder {
         private static volatile @Nullable SectionLifecycleSpi current;
+        private static volatile boolean strictActiveLcaCached;
 
         private Holder() {
         }

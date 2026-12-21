@@ -1,0 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:57:20 -0600
+Subject: [PATCH] GoldLeaf: exclude modern VirtualActorPacketService from
+ legacy MaterialReroutingTest
+
+
+diff --git a/src/test/java/org/bukkit/craftbukkit/legacy/MaterialReroutingTest.java b/src/test/java/org/bukkit/craftbukkit/legacy/MaterialReroutingTest.java
+index f6b04513355c0c56d30126faa667e22c9d989818..b79d7d7b449ffbbbb77d916c91535288c062eb5d 100644
+--- a/src/test/java/org/bukkit/craftbukkit/legacy/MaterialReroutingTest.java
++++ b/src/test/java/org/bukkit/craftbukkit/legacy/MaterialReroutingTest.java
+@@ -58,6 +58,7 @@ public class MaterialReroutingTest {
+                 .filter(entry -> !entry.getName().startsWith("org/bukkit/material"))
+                 // Paper start - types that cannot be translated to ItemType/BlockType
+                 .filter(entry -> !entry.getName().equals("com/destroystokyo/paper/MaterialSetTag.class"))
++                .filter(entry -> !entry.getName().equals("io/papermc/paper/telemetry/VirtualActorPacketService.class")) // GoldLeaf - ADR-057 modern 26.3+ virtual replay API (no pre-1.13 legacy Material reroute)
+                 // Paper end - types that cannot be translated to ItemType/BlockType
+                 .map(entry -> {
+                     try {

@@ -1,7 +1,7 @@
 # goldleaf-ADR-060: Region-Safe Vanilla Commands, Command Blocks, and Datapack Continuations (`GLF-11`)
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-12-19
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-12-19
 
 ## Context
 

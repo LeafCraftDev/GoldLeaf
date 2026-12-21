@@ -1,7 +1,7 @@
 # goldleaf-ADR-020: Velocity and Facing-Direction Player Chunk Prioritization
 
-**Status:** Accepted
-**Date:** 2026-11-23
+- **Status:** Accepted
+- **Date:** 2026-11-23
 
 ## Context
 

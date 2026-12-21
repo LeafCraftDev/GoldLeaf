@@ -31,12 +31,20 @@ public final class CompactVanillaSurfaceWritebackApplier {
         byte[] sectionVoxels;
         int[] globalToLocal;
         ByteBuffer flatScratchBuf;
+        ByteBuffer flat8ScratchBuf;
 
         ByteBuffer ensureFlatScratchBuf() {
             if (this.flatScratchBuf == null) {
                 this.flatScratchBuf = ByteBuffer.allocateDirect(2048).order(ByteOrder.LITTLE_ENDIAN);
             }
             return this.flatScratchBuf;
+        }
+
+        ByteBuffer ensureFlat8ScratchBuf() {
+            if (this.flat8ScratchBuf == null) {
+                this.flat8ScratchBuf = ByteBuffer.allocateDirect(4096).order(ByteOrder.LITTLE_ENDIAN);
+            }
+            return this.flat8ScratchBuf;
         }
     }
 
@@ -171,6 +179,7 @@ public final class CompactVanillaSurfaceWritebackApplier {
         final boolean[] localSurfOpaque = scratch.localSurfOpaque;
         final boolean[] localOceanOpaque = scratch.localOceanOpaque;
         final boolean useDirectFlatColdBacking = isDirectFlatColdBackingEnabled();
+        final boolean isProtoChunk = chunk instanceof net.minecraft.world.level.chunk.ProtoChunk;
         final dev.leafcraft.goldleaf.storage.GoldLeafChunkOffHeapLeaseGroup chunkLeaseGroup =
             useDirectFlatColdBacking ? dev.leafcraft.goldleaf.storage.GoldLeafChunkOffHeapLeaseGroup.getOrCreateForChunk(chunk) : null;
 
@@ -717,6 +726,7 @@ public final class CompactVanillaSurfaceWritebackApplier {
                         dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global()
                     );
                 if (offHeapFlat != null) {
+                    offHeapFlat.adoptIntoChunkLeaseGroup(chunkLeaseGroup, chunkSecIdx);
                     bulkInstalled = section.paper$installBulkColdBacking(
                         offHeapFlat,
                         flatPalette,
@@ -724,6 +734,61 @@ public final class CompactVanillaSurfaceWritebackApplier {
                         (short) fluidCount,
                         (short) tickingFluidCnt
                     );
+                }
+            }
+            if (!bulkInstalled && useDirectFlatColdBacking && !fits4Bit) {
+                java.util.Arrays.fill(globalToLocal, -1);
+                localPalette.clear();
+                int ticking8 = 0;
+                long octree8 = 0L;
+                final ByteBuffer flat8Buf = scratch.ensureFlat8ScratchBuf();
+                boolean fits8Bit = true;
+                for (int pos12 = 0; pos12 < 4096; pos12++) {
+                    final int code = sectionVoxels[pos12] & 0xFF;
+                    int localId = globalToLocal[code];
+                    if (localId < 0) {
+                        localId = localPalette.size();
+                        if (localId >= 256) {
+                            fits8Bit = false;
+                            break;
+                        }
+                        globalToLocal[code] = localId;
+                        localPalette.add(code < palLen ? blockPalette[code] : blockPalette[0]);
+                        if (code < palLen && motionDiff[code]) {
+                            chunkHasMotionDiff = true;
+                        }
+                    }
+                    flat8Buf.put(pos12, (byte) localId);
+                    if (localId != 0) {
+                        octree8 |= 1L << dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.octant6ForYzx(pos12);
+                    }
+                    if (hasFluids && code < palLen && isTickingFluidArr[code]) {
+                        ticking8++;
+                    }
+                }
+                if (fits8Bit && localPalette.size() >= 2) {
+                    final BlockState[] flat8Palette = localPalette.toArray(BlockState[]::new);
+                    final dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeap8 =
+                        dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking.fromOffHeapFlatBufferToActiveSlab(
+                            flat8Buf,
+                            0,
+                            8,
+                            flat8Palette,
+                            true,
+                            octree8,
+                            null,
+                            dev.leafcraft.goldleaf.storage.GoldLeafActivePinnedArena.global()
+                        );
+                    if (offHeap8 != null) {
+                        offHeap8.adoptIntoChunkLeaseGroup(chunkLeaseGroup, chunkSecIdx);
+                        bulkInstalled = section.paper$installBulkColdBacking(
+                            offHeap8,
+                            flat8Palette,
+                            (short) nonEmpty,
+                            (short) fluidCount,
+                            (short) ticking8
+                        );
+                    }
                 }
             }
             if (!bulkInstalled && fits4Bit && localPalSize > 0) {

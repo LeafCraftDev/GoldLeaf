@@ -197,6 +197,69 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         return cfg != null && cfg.storage != null && cfg.storage.lcaActiveStrict;
     }
 
+    @Override
+    public @Nullable ColdSectionBackingSpi<BlockState> allocateOffHeapFlatFromUniform(
+        final BlockState uniformState,
+        final BlockState newState,
+        final int pos12,
+        final boolean exclusiveMutable
+    ) {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        if (cfg == null || cfg.storage == null
+            || !cfg.storage.lcaNativeSectionBacking
+            || !cfg.storage.lcaActiveStrict) {
+            return null;
+        }
+        return GoldLeafOffHeapBlockSectionBacking.fromUniformToActiveSlab(
+            uniformState,
+            newState,
+            pos12,
+            exclusiveMutable,
+            null,
+            GoldLeafActivePinnedArena.global()
+        );
+    }
+
+    @Override
+    public @Nullable ColdSectionBackingSpi<BlockState> acquireFeatureWorkingBacking(
+        final LevelChunkSection section,
+        final @Nullable ColdSectionBackingSpi<BlockState> currentBacking,
+        final @Nullable BlockState uniformState
+    ) {
+        if (!dev.leafcraft.goldleaf.worldgen.OffHeapFeatureWorkingArena.isEnabledByConfig()) {
+            return null;
+        }
+        return dev.leafcraft.goldleaf.worldgen.OffHeapFeatureWorkingArena.global()
+            .tryMountForCurrentScope(section, currentBacking, uniformState);
+    }
+
+    @Override
+    public void onAdoptChunkSectionLeases(final net.minecraft.world.level.chunk.ChunkAccess chunk) {
+        if (chunk == null) {
+            return;
+        }
+        final LevelChunkSection[] sections = chunk.getSections();
+        if (sections == null) {
+            return;
+        }
+        GoldLeafChunkOffHeapLeaseGroup group = null;
+        for (int i = 0; i < sections.length; i++) {
+            final LevelChunkSection sec = sections[i];
+            if (sec == null) {
+                continue;
+            }
+            final ColdSectionBackingSpi<BlockState> backing = sec.paper$getColdBackingDirect();
+            if (backing instanceof GoldLeafOffHeapBlockSectionBacking offHeap) {
+                if (group == null) {
+                    group = GoldLeafChunkOffHeapLeaseGroup.getOrCreateForChunk(chunk);
+                }
+                if (group != null) {
+                    offHeap.adoptIntoChunkLeaseGroup(group, i);
+                }
+            }
+        }
+    }
+
     public long activeFlatPromotions() {
         return this.activeFlatPromotions.get();
     }

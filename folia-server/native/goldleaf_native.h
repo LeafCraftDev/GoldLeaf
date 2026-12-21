@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define GOLDLEAF_NATIVE_ABI_VERSION 4u
+#define GOLDLEAF_NATIVE_ABI_VERSION 5u
 #define GOLDLEAF_SECTION_VOXELS 4096
 
 /* Structured error codes (goldleaf-ADR-028 §3.2, S-004). */
@@ -862,6 +862,31 @@ GL_EXPORT int32_t gl_lcp_secded_encode_batch(
 GL_EXPORT int32_t gl_lcp_secded_decode_batch(
     const uint8_t* in_bytes, int32_t in_len, int32_t count,
     int64_t* out_words, int32_t out_cap, int32_t* out_corrected1);
+
+/* =========================================================================
+ * ABI 5u: Hardware AES-NI single-stream & interleaved 8-way AES-128-CFB8
+ * cipher kernels (goldleaf-ADR-028, goldleaf-ADR-051, S-001, S-002, S-004).
+ * Bound as standard (non-critical) FFM downcalls in GoldLeafNativeBridge.
+ * ========================================================================= */
+#define GL_AES128_CFB8_CTX_BYTES 192
+#define GL_AES_CAP_AESNI         (1u << 0)
+
+GL_EXPORT uint32_t gl_aes128_cfb8_caps(void);
+GL_EXPORT int32_t gl_aes128_cfb8_init(uint8_t* ctx192, const uint8_t* key16, const uint8_t* iv16);
+GL_EXPORT int32_t gl_aes128_cfb8_encrypt_1way(uint8_t* ctx192, uint8_t* buf, int32_t len);
+GL_EXPORT int32_t gl_aes128_cfb8_decrypt_1way(uint8_t* ctx192, uint8_t* buf, int32_t len);
+GL_EXPORT int32_t gl_aes128_cfb8_encrypt_batch(
+    const uint64_t* ctx_ptrs,
+    const uint64_t* buf_ptrs,
+    const int32_t* lens,
+    int32_t count);
+GL_EXPORT int32_t gl_aes128_cfb8_encrypt_shared_batch(
+    const uint64_t* ctx_ptrs,
+    const uint8_t* src,
+    const uint64_t* dst_ptrs,
+    int32_t len,
+    int32_t count);
+GL_EXPORT void gl_aes128_cfb8_wipe(uint8_t* ctx192);
 
 #ifdef __cplusplus
 }

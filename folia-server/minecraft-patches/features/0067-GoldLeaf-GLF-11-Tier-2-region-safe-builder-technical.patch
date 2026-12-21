@@ -2392,10 +2392,10 @@ index 51f14da4a05d65d242fc32cabd8236498fa5902c..fac956376153977abd4a9c4df71e57c8
          SlotSelector slotSelector = SlotSelector.tracking(SlotSelector.NON_EMPTY_SLOTS, selectedCount);
          CountingModifier countingModifier = new CountingModifier(applyModifier(source, modifier.value()));
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index d7c7c35cde82a9b8499770bf854cf2cf488ba4d9..0f3592f6bca000188fda7b6e5c24dc01cf7006bb 100644
+index b392da3e156ec02a3f0b96801cc36783532b0f75..20e9d161671f712663f38cdc008037a4870be623 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
-@@ -3452,7 +3452,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -3448,7 +3448,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  ServerLevel.this.getWaypointManager().untrackWaypoint(waypoint);
              }
  

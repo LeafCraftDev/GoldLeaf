@@ -1,7 +1,7 @@
 # goldleaf-ADR-025: Minecraft 26.4 Forward-Port Architecture (Per-Block Biomes, Worldgen GPU Pipeline, and Lifecycle Patches)
 
-**Status:** Accepted (Storage SDK Implemented; Server Rebase Pending Upstream Paper/Folia `26.4`)
-**Date:** 2026-11-26
+- **Status:** Accepted (Storage SDK Implemented; Server Rebase Pending Upstream Paper/Folia `26.4`)
+- **Date:** 2026-11-26
 
 ## Context
 

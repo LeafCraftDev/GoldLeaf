@@ -1,7 +1,7 @@
 # goldleaf-ADR-002: Sub-Tick Interrupt Scheduling and Latency-Tiered Read/Dispatch Routing
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-11-21
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-11-21
 
 ## Context
 

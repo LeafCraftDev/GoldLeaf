@@ -689,7 +689,7 @@ index c4981815de6c3e659f1c6907a84fafd0d12fea68..00bcd8ea55065fc73d5c5cff36290276
      @Deprecated @io.papermc.paper.annotation.DoNotUse // Paper - Anti-Xray
      public ClientboundLevelChunkWithLightPacket(
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 870e5961e64b673d507dd4b352905dce494fb2d0..cfcb3c313d0d915e75a6e9cf4ce9bc41ed27133f 100644
+index 6311c59cc0be918a48583cf14e99f2d2ce668034..4fab1b9bc92f64d775da0577274b32f2fb852d92 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -942,6 +942,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -711,7 +711,7 @@ index 870e5961e64b673d507dd4b352905dce494fb2d0..cfcb3c313d0d915e75a6e9cf4ce9bc41
              } finally { foliaProfiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.ENTITY_TICK); } // Folia - profiler
              if (paperTelemetry) {
                  final long dur = System.nanoTime() - paperEntityStart;
-@@ -2209,6 +2214,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2205,6 +2210,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          Vec3 center = new Vec3(x, y, z);
          ServerExplosion explosion = new ServerExplosion(this, source, damageSource, damageCalculator, center, r, fire, blockInteraction);
          if (configurator != null) configurator.accept(explosion); // Paper - Allow explosions to damage source

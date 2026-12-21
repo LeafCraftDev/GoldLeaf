@@ -1,8 +1,8 @@
 # goldleaf-ADR-047: Two-Axis Player Working-Set Pager (`PlayerWorkingSetPagerSpi`) and Refault-Distance Ghost Eviction
 
-**Status:** Proposed
-**Date:** 2026-12-12
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-020`, `goldleaf-ADR-033`, `goldleaf-ADR-036`, `goldleaf-ADR-038`, `goldleaf-ADR-040`, `goldleaf-ADR-045`, `goldleaf-ADR-046`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
+- **Status:** Proposed
+- **Date:** 2026-12-12
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-020`, `goldleaf-ADR-033`, `goldleaf-ADR-036`, `goldleaf-ADR-038`, `goldleaf-ADR-040`, `goldleaf-ADR-045`, `goldleaf-ADR-046`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
 
 ---
 

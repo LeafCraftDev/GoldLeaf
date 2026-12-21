@@ -171,14 +171,23 @@ public final class WorldgenBootstrapRegistrar {
                 if (glConfig != null && glConfig.worldgen != null && !glConfig.worldgen.sectionBatchedDoFill) {
                     return false;
                 }
-                SectionBatchedTerrainFill.fillChunk(
-                    noiseChunk,
-                    chunk,
-                    densityBuffer,
-                    defaultBlock,
-                    airState,
-                    debugTransform::apply
-                );
+                final OffHeapFeatureWorkingArena.Scope workingScope = OffHeapFeatureWorkingArena.isEnabledByConfig()
+                    ? OffHeapFeatureWorkingArena.global().beginScope(null, true)
+                    : null;
+                try {
+                    SectionBatchedTerrainFill.fillChunk(
+                        noiseChunk,
+                        chunk,
+                        densityBuffer,
+                        defaultBlock,
+                        airState,
+                        debugTransform::apply
+                    );
+                } finally {
+                    if (workingScope != null) {
+                        OffHeapFeatureWorkingArena.global().endScope(workingScope);
+                    }
+                }
                 return true;
             }
 
@@ -356,6 +365,26 @@ public final class WorldgenBootstrapRegistrar {
                     return multi.terrainContinuationExecutor();
                 }
                 return null;
+            }
+
+            @Override
+            public @Nullable Object beginFeaturesWorkingScope(
+                final WorldGenLevel level,
+                final ChunkAccess centerChunk
+            ) {
+                if (!OffHeapFeatureWorkingArena.isEnabledByConfig()) {
+                    return null;
+                }
+                final ServerLevel serverLevel = level != null ? level.getLevel() : null;
+                final String worldId = serverLevel != null ? serverLevel.dimension().identifier().toString() : null;
+                return OffHeapFeatureWorkingArena.global().beginScope(worldId);
+            }
+
+            @Override
+            public void endFeaturesWorkingScope(final @Nullable Object scopeToken) {
+                if (scopeToken instanceof OffHeapFeatureWorkingArena.Scope scope) {
+                    OffHeapFeatureWorkingArena.global().endScope(scope);
+                }
             }
 
             @Override

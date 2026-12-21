@@ -1,8 +1,8 @@
 # goldleaf-ADR-049: Tickless Entity Scheduling (`NO_HZ` + Timer Wheel + Section-Epoch Waitqueues) and Unified `io_uring`-Style Native Compute Ring
 
-**Status:** Accepted (Implemented: Milestones 1 & 2, `TICKLESS-01..07`)
-**Date:** 2026-12-12
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-008`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-027`, `goldleaf-ADR-028`, `goldleaf-ADR-035`, `goldleaf-ADR-038`, `goldleaf-ADR-039`, `goldleaf-ADR-041`, `goldleaf-ADR-045`, `goldleaf-ADR-046`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001`.
+- **Status:** Accepted (Implemented: Milestones 1 & 2, `TICKLESS-01..07`)
+- **Date:** 2026-12-12
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-008`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-027`, `goldleaf-ADR-028`, `goldleaf-ADR-035`, `goldleaf-ADR-038`, `goldleaf-ADR-039`, `goldleaf-ADR-041`, `goldleaf-ADR-045`, `goldleaf-ADR-046`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001`.
 
 ---
 

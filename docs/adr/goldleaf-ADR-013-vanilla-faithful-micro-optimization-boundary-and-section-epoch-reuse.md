@@ -1,7 +1,7 @@
 # goldleaf-ADR-013: Vanilla-Faithful Micro-Optimization Boundary, `sectionEpoch` Reuse, and Scope Guardrails
 
-**Status:** Accepted (v0.1 Scope Implemented)
-**Date:** 2026-11-21
+- **Status:** Accepted (v0.1 Scope Implemented)
+- **Date:** 2026-11-21
 
 ## Context
 

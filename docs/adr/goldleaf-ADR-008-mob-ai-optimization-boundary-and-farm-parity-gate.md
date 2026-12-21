@@ -1,7 +1,7 @@
 # goldleaf-ADR-008: Deferred Mob AI Optimization Boundary and `P1..P4` Technical-Farm Parity Gate
 
-**Status:** Proposed (Deferred Post-`v0.1`)
-**Date:** 2026-11-21
+- **Status:** Proposed (Deferred Post-`v0.1`)
+- **Date:** 2026-11-21
 
 ## Context
 

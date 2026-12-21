@@ -1,20 +1,28 @@
-site_name: GoldLeaf Documentation
-site_url: https://leafcraftdev.github.io/GoldLeaf/
+site_name: GoldLeaf Docs
+site_description: Documentation for GoldLeaf, a multithreaded Minecraft 26.3+ (Java 25) server built on Paper and Folia that runs Paper and Folia plugins together with .lca storage and native worldgen.
+site_url: https://docs.leafcraft.net/goldleaf/
 repo_url: https://github.com/LeafCraftDev/GoldLeaf
 repo_name: LeafCraftDev/GoldLeaf
 docs_dir: docs
 site_dir: site-build
 
+hooks:
+  - mkdocs_hooks.py
+
 theme:
   name: material
+  logo: assets/GoldLeaf_icon.svg
+  favicon: assets/GoldLeaf_icon.svg
   palette:
-    - scheme: default
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
       primary: amber
       accent: green
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
-    - scheme: slate
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
       primary: amber
       accent: green
       toggle:
@@ -24,6 +32,7 @@ theme:
     - navigation.tabs
     - navigation.sections
     - navigation.top
+    - toc.follow
     - search.suggest
     - search.highlight
     - content.code.copy
@@ -37,9 +46,13 @@ markdown_extensions:
       anchor_linenums: true
   - pymdownx.superfences
 
+plugins:
+  - search
+
 nav:
-  - Home:
-      - Overview: OVERVIEW.md
+  - Home: index.md
+  - Overview:
+      - Engine Overview: OVERVIEW.md
       - Support Policy: SUPPORT_POLICY.md
       - Roadmap: ROADMAP.md
   - Operators:
@@ -62,7 +75,7 @@ nav:
       - Automated Suites: testing/AUTOMATED_SUITES.md
       - Portability Audit: testing/BENCHMARK_PORTABILITY_AUDIT.md
       - Public Beta Scope Rules: testing/PUBLIC_BETA_SCOPE_RULES.md
-  - Architecture & Contributing:
+  - Architecture & Specs:
       - Building & Patching: BUILDING.md
       - Upstream PR Candidates: UPSTREAM_CANDIDATES.md
       - Requirements: REQUIREMENTS.md
@@ -70,3 +83,11 @@ nav:
       - Definitions: DEFINITIONS.md
       - References: REFERENCES.md
       - ADR Index: adr/README.md
+
+not_in_nav: |
+  /adr/
+  /AI_USAGE_POLICY.md
+  /CONTRIBUTING_INTERNAL.md
+  /testing/BETA_TEST_CHECKLIST.md
+  /testing/BETA_TEST_PROCEDURES.md
+  /testing/TEST_PROCEDURES_CATALOG.md

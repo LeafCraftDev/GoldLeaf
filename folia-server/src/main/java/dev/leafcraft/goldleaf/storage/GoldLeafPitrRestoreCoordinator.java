@@ -82,6 +82,24 @@ public final class GoldLeafPitrRestoreCoordinator {
         void applyContainers(String worldId, int rx, int rz, int localChunkIdx, Map<String, byte[]> targetContainers);
     }
 
+    /** Restores Layer 2 chunk entities inside a rewind bounding box on the owning Folia region thread ({@code F-001}). */
+    @FunctionalInterface
+    public interface LiveEntityChunkApplier {
+        void applyChunkEntities(
+            String worldId,
+            int rx,
+            int rz,
+            int localChunkIdx,
+            int minX,
+            int minY,
+            int minZ,
+            int maxX,
+            int maxY,
+            int maxZ,
+            Map<String, byte[]> targetLayer2
+        );
+    }
+
     /** Classifies whether a region is locally owned, remotely leased, or unleased/hibernated. */
     @FunctionalInterface
     public interface RegionLocalityResolver {
@@ -181,6 +199,7 @@ public final class GoldLeafPitrRestoreCoordinator {
     private final @Nullable PlayerDataSyncDispatcher playerDataSyncDispatcher;
     private final int minSectionY;
     private volatile @Nullable LiveContainerApplier liveContainerApplier;
+    private volatile @Nullable LiveEntityChunkApplier liveEntityChunkApplier;
 
     public GoldLeafPitrRestoreCoordinator(
         final GoldLeafPitrService pitrService,
@@ -226,6 +245,10 @@ public final class GoldLeafPitrRestoreCoordinator {
 
     public void setLiveContainerApplier(final @Nullable LiveContainerApplier applier) {
         this.liveContainerApplier = applier;
+    }
+
+    public void setLiveEntityChunkApplier(final @Nullable LiveEntityChunkApplier applier) {
+        this.liveEntityChunkApplier = applier;
     }
 
     /**
@@ -277,7 +300,9 @@ public final class GoldLeafPitrRestoreCoordinator {
 
         for (int cz = minCz; cz <= maxCz; cz++) {
             for (int cx = minCx; cx <= maxCx; cx++) {
-                final int[][] targetChunk = this.pitrService.checkoutChunkVoxels(worldId, cx, cz, targetEpochId);
+                final int[][] targetChunk = this.pitrService.checkoutChunkVoxelsResolved(
+                    worldId, cx, cz, targetSnap, this.minSectionY
+                );
                 if (targetChunk == null) {
                     continue;
                 }
@@ -531,20 +556,30 @@ public final class GoldLeafPitrRestoreCoordinator {
             }
         }
 
-        // Handle container anti-dupe policies
+        // Handle container anti-dupe policies (global paired 4-layer rewinds conserve items without quarantine)
         int quarantinedContainers = 0;
         final List<ContainerDiffSummary> quarantineSummaries = new ArrayList<>();
+        final boolean globalConsistentRewind = isGlobalConsistentScope(plan)
+            && plan.containerPolicy() == ContainerPolicy.PAIRED_PLAYERDATA
+            && !fencedPlayers.isEmpty();
         if (plan.containerPolicy() == ContainerPolicy.QUARANTINE_DIFF && !plan.containerDiffs().isEmpty()) {
             quarantinedContainers = plan.containerDiffs().size();
             quarantineSummaries.addAll(plan.containerDiffs());
-        } else if (plan.containerPolicy() == ContainerPolicy.FORCE_WITH_AUDIT && !plan.containerDiffs().isEmpty()) {
-            LOGGER.warn(
-                "[GoldLeaf-PITR AUDIT S-004] containers:force-with-audit executed by {} ({}) across {} container(s) in {} undoId={}",
-                actorName, effectiveActor, plan.containerDiffs().size(), plan.worldId(), undoId
-            );
-            applyTargetContainersIfConfigured(plan);
-        } else if (plan.containerPolicy() == ContainerPolicy.PAIRED_PLAYERDATA && !plan.containerDiffs().isEmpty()) {
-            applyTargetContainersIfConfigured(plan);
+        } else if (plan.containerPolicy() == ContainerPolicy.FORCE_WITH_AUDIT) {
+            if (!plan.containerDiffs().isEmpty()) {
+                LOGGER.warn(
+                    "[GoldLeaf-PITR AUDIT S-004] containers:force-with-audit executed by {} ({}) across {} container(s) in {} undoId={}",
+                    actorName, effectiveActor, plan.containerDiffs().size(), plan.worldId(), undoId
+                );
+                applyTargetContainersIfConfigured(plan);
+            }
+            applyTargetEntitiesIfConfigured(plan);
+        } else if ((plan.containerPolicy() == ContainerPolicy.PAIRED_PLAYERDATA || globalConsistentRewind)
+            && (!plan.containerDiffs().isEmpty() || this.liveEntityChunkApplier != null)) {
+            if (!plan.containerDiffs().isEmpty()) {
+                applyTargetContainersIfConfigured(plan);
+            }
+            applyTargetEntitiesIfConfigured(plan);
         }
 
         // Apply pass for paired-playerdata
@@ -675,6 +710,48 @@ public final class GoldLeafPitrRestoreCoordinator {
             this.undoScopes.remove(oldest);
         }
         persistUndoScopes();
+    }
+
+    static boolean isGlobalConsistentScope(final RewindPlan plan) {
+        return plan.minX() <= -29_999_984 && plan.maxX() >= 29_999_984
+            && plan.minZ() <= -29_999_984 && plan.maxZ() >= 29_999_984;
+    }
+
+    private void applyTargetEntitiesIfConfigured(final RewindPlan plan) {
+        final LiveEntityChunkApplier applier = this.liveEntityChunkApplier;
+        if (applier == null) {
+            return;
+        }
+        final int minCx = Math.floorDiv(plan.minX(), 16);
+        final int maxCx = Math.floorDiv(plan.maxX(), 16);
+        final int minCz = Math.floorDiv(plan.minZ(), 16);
+        final int maxCz = Math.floorDiv(plan.maxZ(), 16);
+        for (int cz = minCz; cz <= maxCz; cz++) {
+            for (int cx = minCx; cx <= maxCx; cx++) {
+                final int rx = Math.floorDiv(cx, 32);
+                final int rz = Math.floorDiv(cz, 32);
+                final int localIdx = ((cz & 31) << 5) | (cx & 31);
+                try {
+                    final Map<String, byte[]> targetEnt = this.pitrService.checkoutLayerNbt(
+                        LcpArchiveFormat.LAYER_ENTITY_POI,
+                        plan.worldId(), rx, rz, localIdx, plan.targetEpochId()
+                    );
+                    if (targetEnt != null && targetEnt.containsKey("entities")) {
+                        applier.applyChunkEntities(
+                            plan.worldId(), rx, rz, localIdx,
+                            plan.minX(), plan.minY(), plan.minZ(),
+                            plan.maxX(), plan.maxY(), plan.maxZ(),
+                            targetEnt
+                        );
+                    }
+                } catch (final IOException ex) {
+                    LOGGER.warn(
+                        "[GoldLeaf-PITR S-004] Failed restoring Layer 2 entities for {} ({},{})",
+                        plan.worldId(), cx, cz, ex
+                    );
+                }
+            }
+        }
     }
 
     private void applyTargetContainersIfConfigured(final RewindPlan plan) {
@@ -849,6 +926,9 @@ public final class GoldLeafPitrRestoreCoordinator {
             keys.addAll(targetBe.keySet());
         }
         for (final String key : keys) {
+            if (io.github.dailystruggle.anvil.pitr.LcaPitrCli.BIOMES_METADATA_KEY.equals(key)) {
+                continue;
+            }
             final byte[] a = liveBe != null ? liveBe.get(key) : null;
             final byte[] b = targetBe != null ? targetBe.get(key) : null;
             if (!java.util.Arrays.equals(a, b)) {

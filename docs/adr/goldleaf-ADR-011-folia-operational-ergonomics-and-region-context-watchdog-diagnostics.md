@@ -1,7 +1,7 @@
 # goldleaf-ADR-011: Folia Operational Ergonomics, Region-Context Watchdog Diagnostics, and Region-Safe Admin Commands
 
-**Status:** Accepted (v0.1 Scope Implemented)
-**Date:** 2026-11-21
+- **Status:** Accepted (v0.1 Scope Implemented)
+- **Date:** 2026-11-21
 
 ## Context
 

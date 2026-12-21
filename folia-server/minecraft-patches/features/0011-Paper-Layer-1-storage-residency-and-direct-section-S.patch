@@ -305,7 +305,7 @@ index f9eb0c985fe67df8acb5a933ed7a66f3af40b5f2..8ff554fb234c36d9e284f1adb4a78fd5
      public CompoundTag(final Map<String, Tag> tags) { // Paper - Optimize NBT reading/writing
          this.tags = tags;
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index b5508c0488ba395ad9eb03baeee01922e2ec3364..b99b788555c35b2fef145c5995090405fdee9287 100644
+index b5508c0488ba395ad9eb03baeee01922e2ec3364..5d915a2b20038614e91246fc74dc7cb41cd5ec15 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -108,6 +108,53 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

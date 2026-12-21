@@ -247,6 +247,27 @@ public final class GoldLeafAuditService implements AutoCloseable {
         return this.archiveRoot;
     }
 
+    /** Returns {@code true} when standalone action capture is active in strict mode ({@code AUDIT-01}). */
+    public boolean isStrictCaptureModeActive() {
+        final GoldLeafConfig.History.Actions cfg = this.activeConfig;
+        return this.active && cfg != null && "strict".equalsIgnoreCase(cfg.captureMode);
+    }
+
+    /**
+     * Returns {@code true} when strict action capture is active and retains strict Hot segments at
+     * least as long as {@code snapshotHotRetentionHours}, preventing Hot-tier {@code SUB-06} elided
+     * epochs from outliving their strict audit window ({@code goldleaf-ADR-058}).
+     */
+    public boolean isStrictHotRetentionCompatibleWith(final int snapshotHotRetentionHours) {
+        final GoldLeafConfig.History.Actions cfg = this.activeConfig;
+        if (!this.active || cfg == null || !"strict".equalsIgnoreCase(cfg.captureMode)) {
+            return false;
+        }
+        return cfg.compaction == null
+            || !cfg.compaction.enabled
+            || cfg.compaction.hotStrictHours >= snapshotHotRetentionHours;
+    }
+
     /** Allocates a monotonic causal root ID (e.g., TNT explosion, WorldEdit fill, hopper burst). */
     public long allocateRootCauseId() {
         return this.nextRootCauseId.getAndIncrement();

@@ -1272,6 +1272,128 @@ public final class NativeCpuWorldgenTest {
         }
     }
 
+    @Test
+    @DisplayName("NativeCpuAotCompiler compiles generated double-parenthesized equality checks under clang and gcc")
+    void aotCompilerAcceptsParenthesizedEqualityInGeneratedC11(@TempDir final Path tempDir) throws Exception {
+        final ConceptExpr bx = new ConceptExpr.Var("bx", ConceptType.I32);
+        final ConceptExpr by = new ConceptExpr.Var("by", ConceptType.I32);
+        final ConceptExpr eqCond = new ConceptExpr.BinaryOp(BinaryOperator.EQ, bx, new ConceptExpr.IntConst(0), ConceptType.BOOL);
+        final ConceptStmt ifEq = new ConceptStmt.If(
+            eqCond,
+            List.of(new ConceptStmt.Return(new ConceptExpr.FloatConst(1.0f))),
+            List.of(new ConceptStmt.Return(new ConceptExpr.Cast(ConceptType.F32, by)))
+        );
+        final ConceptFunction coarseFn = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestParenEq",
+            "gl_coarse_0",
+            "(III)F",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2)
+            ),
+            ConceptType.F32,
+            Map.of(),
+            List.of(ifEq),
+            false
+        );
+        final ConceptFunction entryFn = new ConceptFunction(
+            "dev/leafcraft/goldleaf/worldgen/TestParenEq",
+            "evalDensity",
+            "(IIIF)F",
+            List.of(
+                new ConceptParam("bx", ConceptType.I32, 0),
+                new ConceptParam("by", ConceptType.I32, 1),
+                new ConceptParam("bz", ConceptType.I32, 2),
+                new ConceptParam("c0", ConceptType.F32, 3)
+            ),
+            ConceptType.F32,
+            Map.of(),
+            List.of(new ConceptStmt.Return(new ConceptExpr.Var("c0", ConceptType.F32))),
+            true
+        );
+        final CpuSimdCBackendEmitter emitter = new CpuSimdCBackendEmitter();
+        final TranspiledArtifact irArt = emitter.emitSectionPaletteFillModule(
+            new ConceptModule("test_paren_eq", List.of(), List.of(coarseFn), entryFn, null),
+            new OpenClBackendEmitter.CoarseInterpSpec(4, 8, List.of("gl_coarse_0")),
+            EmitOptions.gpuFp64()
+        );
+        assertTrue(irArt.sourceCode().contains("if ((bx == 0))"), "Expected double-parenthesized equality from emitter");
+
+        final String surfaceLikeSrc = """
+            #include <stdint.h>
+            #include <stddef.h>
+            #if defined(_WIN32)
+            #define GL_EXPORT __declspec(dllexport)
+            #else
+            #define GL_EXPORT __attribute__((visibility("default")))
+            #endif
+            GL_EXPORT int32_t goldleaf_worldgen_abi_version(void) {
+                return 1;
+            }
+            GL_EXPORT int32_t gl_cpu_apply_vanilla_surface_chunk(
+                uint8_t* __restrict__ out_voxels,
+                uint16_t* __restrict__ out_meta,
+                uint8_t* __restrict__ out_chunk_flag,
+                int32_t origin_bx,
+                int32_t origin_by,
+                int32_t origin_bz,
+                const uint8_t* __restrict__ chunk_biomes,
+                const float* __restrict__ prelim_corners4,
+                int32_t section_count,
+                int32_t min_block_y,
+                int64_t biome_zoom_seed,
+                uint16_t* __restrict__ out_heightmaps
+            ) {
+                (void)origin_by; (void)origin_bz; (void)chunk_biomes; (void)prelim_corners4;
+                (void)min_block_y; (void)biome_zoom_seed; (void)out_heightmaps;
+                uint8_t code = 1u;
+                if ((origin_bx == 0)) {
+                    code = 5u;
+                }
+                for (int s = 0; s < section_count; ++s) {
+                    out_voxels[(size_t)s << 12] = code;
+                    out_meta[s * 4 + 0] = 1u;
+                    out_meta[s * 4 + 1] = 0u;
+                    out_meta[s * 4 + 2] = code;
+                    out_meta[s * 4 + 3] = 0u;
+                }
+                *out_chunk_flag = 0u;
+                return 0;
+            }
+            """;
+
+        try (NativeCpuAotCompiler compiler = new NativeCpuAotCompiler(
+            tempDir.resolve("paren_eq_cache"),
+            new NativeCpuAotCompiler.AotConfig(true, 30, 512, 4, null)
+        )) {
+            final Optional<NativeCpuAotCompiler.LoadedAotLibrary> irLib =
+                compiler.compileArtifactAsync(irArt).get(30, TimeUnit.SECONDS);
+            assertTrue(irLib.isPresent(), "IR module with if ((bx == 0)) must compile cleanly under host C11 compiler");
+
+            final Optional<NativeCpuAotCompiler.LoadedAotLibrary> surfLib =
+                compiler.compileSourceAsync(surfaceLikeSrc, OpenClToCpuC11Adapter.SURFACE_CPU_KERNEL_NAME)
+                    .get(30, TimeUnit.SECONDS);
+            assertTrue(surfLib.isPresent(), "Surface C11 with if ((origin_bx == 0)) must compile cleanly under host C11 compiler");
+
+            final CompactVanillaSurfaceWritebackBuffer wb = new CompactVanillaSurfaceWritebackBuffer(1);
+            final ByteBuffer flagBuf = ByteBuffer.allocateDirect(4);
+            final ByteBuffer haloBuf = ByteBuffer.allocateDirect(36 * 4);
+            final ByteBuffer prelimBuf = ByteBuffer.allocateDirect(16);
+            assertTrue(surfLib.get().tryInvokeApplyVanillaSurfaceChunk(
+                MemorySegment.ofBuffer(wb.voxelsDirectBuffer()),
+                MemorySegment.ofBuffer(wb.metaDirectBuffer()),
+                MemorySegment.ofBuffer(flagBuf),
+                0, 0, 0,
+                MemorySegment.ofBuffer(haloBuf),
+                MemorySegment.ofBuffer(prelimBuf),
+                1, 0, 12345L,
+                MemorySegment.ofBuffer(wb.heightmapsDirectBuffer())
+            ));
+            assertEquals(5, wb.voxelsDirectBuffer().get(0) & 0xFF);
+        }
+    }
+
     private static ConceptModule buildSyntheticSeededModule(final String fnName, final double bias) {
         final ConceptExpr x = new ConceptExpr.Var("x", ConceptType.F64);
         final ConceptExpr y = new ConceptExpr.Var("y", ConceptType.F64);

@@ -559,10 +559,10 @@ index d8f08f3b107dd6468629c2c65a81385ea5ff72c4..f200099fac4a1d8357d08db066dc83c8
              // call mid-tick tasks for chunk system
              if ((i & 7) == 0) {
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 334f3ed626724da7fd32915e085f41b949f9179e..e4d8499ccff4e7d898d6d6d9a4f1f37f42afbd3d 100644
+index 2ee3887ae79157047a8cf08d48dff21ad9896643..8e8288fe72b2323106c0b7c8bb8cb1f3da9d81e0 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
-@@ -1821,6 +1821,55 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1817,6 +1817,55 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          this.addPlayer(player);
      }
  
@@ -618,7 +618,7 @@ index 334f3ed626724da7fd32915e085f41b949f9179e..e4d8499ccff4e7d898d6d6d9a4f1f37f
      private void addPlayer(final ServerPlayer player) {
          Entity existing = this.getEntity(player.getUUID());
          if (existing != null) {
-@@ -3309,6 +3358,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -3305,6 +3354,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
          @Override
          public void onTickingStart(final Entity entity) {
@@ -626,7 +626,7 @@ index 334f3ed626724da7fd32915e085f41b949f9179e..e4d8499ccff4e7d898d6d6d9a4f1f37f
              if (entity instanceof net.minecraft.world.entity.Marker && !paperConfig().entities.markers.tick) return; // Paper - Configurable marker ticking
              ServerLevel.this.getCurrentWorldData().addEntityTickingEntity(entity); // Folia - region threading
          }
-@@ -3328,7 +3378,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -3324,7 +3374,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              org.spigotmc.AsyncCatcher.catchOp("entity register"); // Spigot
              ServerLevel.this.getCurrentWorldData().addLoadedEntity(entity); // Folia - region threading
              // ServerLevel.this.getChunkSource().addEntity(entity); // Paper - ignore and warn about illegal addEntity calls instead of crashing server; moved down below valid=true
@@ -1230,7 +1230,7 @@ index f5beb001b938072e78c0ead7e0ad0499784ed1cf..55174de7b5ef04103b8814bf0d9f557a
          this.dirty.addAll(this.stats.keySet());
      }
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 22bfdbba80b8d150cec98dc6aca0ce67fce92eab..8fd90e978f96e4c3cd8c8d19d87b0312b78167d8 100644
+index 549014d6c2220b3fec879d593d35a0d9410220da..6abe58e333116f1ed41ea408757e06005b10682f 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -317,9 +317,18 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

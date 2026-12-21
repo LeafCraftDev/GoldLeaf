@@ -54,6 +54,22 @@ All three tiers hit the same five engine bottlenecks: **storage/save stalls**, *
 | **Hotspot crowds, entity storms & multi-node scaling** | Single-node only | Single-node only | Single-node only | Single-node only (`40.79 ms` @ `150p` `S6`, `2.75 TPS` @ `S4` flight, `0.59 TPS` @ `300p` `S1`) | **Yes (`S6` `150p` PvP/TNT/clocks/hoppers `18.73 ms` [`2.18x` lower MSPT vs. tuned CanvasMC], `S4` `19.51 TPS`, `300p` lossless `S1` `30.53 ms`; plus `GoldLeaf` LSHD v1 + `Quicksilver` stay-in-play swap with `startConfigCount=0`, `2.39x` native `libdeflate`, `75.7x` proxy entity fan-out up to `1,146` bots, `24.40x` GPU tracker; `8/8 PASS` + full CanvasMC head-to-head in [`SCORECARD.md`](testing/SCORECARD.md))** |
 | **Patch & native engine footprint on MC `26.3+`** | Baseline | Hundreds of gameplay & tweak patches | Thin (`21` base patches) | Paper + bundled region-threading & QoL patches | **Hybrid Engine Fork built directly on Paper (`61` Minecraft + `19` Paper + `5` API feature patches including the directly-patched Folia region-threading base + `~827 KiB` handwritten C11/SIMD/OpenCL/Vulkan native sources, split into Layer 1 SPIs and Layer 2 engines)** |
 
+### 4.1 Comparison with Fabric Performance Mods
+
+GoldLeaf is a Paper and Folia server fork that loads Bukkit, Paper, and Folia plugins; it does not load Fabric server mods (`Lithium`, `FerriteCore`, `C2ME`, `VMP`, `Krypton`, or `ScalableLux`). Unmodified and Fabric clients still connect over the standard Minecraft `26.3` protocol, and client-side rendering or LOD mods run on the player's client independently of the server loader.
+
+| Fabric Mod | Execution Side | Primary Target | GoldLeaf Server / Client Equivalent |
+| :--- | :--- | :--- | :--- |
+| **Lithium** | Server / integrated | Vanilla-faithful single-thread simulation micro-optimizations (collisions, AI/POI, hoppers, ticking) | Upstream Paper and Moonrise `26.3+` include `CollisionVoxelShape` and hopper state fast paths; GoldLeaf adds multi-core Folia region threading, `sectionEpoch` invalidation (`goldleaf-ADR-013`), tickless `NO_HZ` entity dormancy (`goldleaf-ADR-049`), `RegionPoiSpatialIndex`, `ConfinedMobEpochFolder`, and zero-allocation collision grids (`goldleaf-ADR-037`, `ADR-038`, `ADR-041`). |
+| **FerriteCore** | Client + Server | Static `BlockState`/`StateHolder` neighbor-table compaction and client baked-model deduplication (largest gains on heavily modded packs) | Targets static registry and client-model RAM; GoldLeaf targets per-chunk and per-player scaling server RAM via off-heap `.lca` residency (`Sparse LcaNativeChunk`, `ActiveSlab`, `goldleaf-ADR-040`, `ADR-045`), non-hydrating outer visual streaming, `Ghost View-Ring` (`goldleaf-ADR-038`), shared copy-on-write `PlayerAdvancements`, lazy entity collections, and JDK 25 `-XX:+UseCompactObjectHeaders` (`goldleaf-ADR-037`, `ADR-053`). |
+| **C2ME** / **Noisium** | Server / integrated | Multithreaded chunk generation, OpenCL density-function compilation, and direct palette writes | Precompiled C11/SIMD CPU worldgen (`AVX2`, `AVX-512`, `NEON`) default-on plus opt-in OpenCL and Vulkan SPIR-V GPU worldgen (`goldleaf-ADR-004`, `ADR-017`, `ADR-029`). |
+| **Starlight** / **ScalableLux** | Server / integrated | Chunk lighting engine | Upstream Moonrise Starlight lighting plus native C11 `NativeCpuLightEngine` and off-heap light slices (`goldleaf-ADR-028`, `ADR-040`). |
+| **Krypton** | Server / integrated | Native packet compression, cipher handling, and flush coalescing | Upstream Velocity native codecs plus `2.39x` native `libdeflate` FFM, `CompressedWireSliceCache`, zero-allocation `ConnectionPacketRing`, Linux `epoll` default (opt-in `io_uring`), and `EventLoopBroadcastWave` (`goldleaf-ADR-028`, `ADR-031`, `ADR-050`, `ADR-051`). |
+| **VMP** *(Very Many Players)* | Server | High-player-count entity tracking, area lookups, natural spawning, and chunk sending | Moonrise `NearbyPlayers` plus `TrackerChunkViewerCache`, `EventLoopBroadcastWave`, `GoldLeafParallelSpawner`, `EntityCollisionGrid`, and `Quicksilver` proxy entity fan-out (`goldleaf-ADR-039`, `ADR-041`, `ADR-051`). |
+| **Sodium** | Client only | OpenGL chunk meshing, culling, and frame rendering | Client-side only; no server equivalent. Recommended on Fabric clients alongside `Voxy` or `Distant Horizons` and `goldleaf-lod-client` (`goldleaf:lod_v1`, `goldleaf-ADR-052`) to render high view-distance (`vd=16-24+`) and `256`-chunk `.lca` LOD streams. |
+
+**Client companion stack:** Players connecting with Fabric `26.3` clients can pair **Sodium** with **Voxy** or **Distant Horizons** plus `goldleaf-lod-client` for distant terrain (`goldleaf-ADR-052`), and technical SMP mods (**Servux**, **Syncmatica**, **Jade**, **AppleSkin**, **XaeroMap**) when enabled under `protocols` in `config/goldleaf.yml` (`goldleaf-ADR-010`).
+
 ---
 
 ## 5. Engine Subsystems
@@ -99,7 +115,7 @@ Operational diagnostics are active by default; technical client protocols and fa
 - **Opt-in technical client protocols and bot SPI (`goldleaf-ADR-010`, `ADR-015`, `ADR-018`):** Region-safe, permission-gated responders for `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, and `XaeroMap` world-ID, plus opt-in loopback NMS `ServerPlayer` fake players (`/bot spawn|action|despawn|list`, `isRealPlayer = false`, `S-002` cleanup) for Carpet-class technical SMP workflows and automated testing (`LeafFuzz`), all defaulting to `false` until enabled.
 - **Adaptive anti-exploit hardening (`goldleaf-ADR-012`, `ADR-021`, `ADR-022`, `ADR-033`):** Per-player tenured-heap and in-flight (`watermark: 256`) chunk-generation backpressure paired with per-region MSPT gating (`RegionChunkPacer`), decode-time packet/NBT guards, and outbound `PacketTooLarge` chunk-ban fallbacks bound overloaded tick regions without stalling independent healthy regions.
 
-### 5.6 Multi-Node Sharding (`LSHD` v1 + `Quicksilver`) and Test Hardware Envelope
+### 5.6 Multi-Node Sharding and Test Hardware Envelope
 
 Companion multi-node stack (`goldleaf-ADR-001`, `ADR-002`, `ADR-034`, `ADR-036`):
 
@@ -114,9 +130,9 @@ Companion multi-node stack (`goldleaf-ADR-001`, `ADR-002`, `ADR-034`, `ADR-036`)
 
 ---
 
-## 6. Configuration Surface (`config/goldleaf.yml`)
+## 6. Configuration Surface
 
-Options in `config/goldleaf.yml` govern **infrastructure, hardware scaling, storage, network offload, and opt-in integrations**; gameplay mechanics remain in upstream Paper and Spigot configs. On disk, GoldLeaf writes **27 operator-facing keys** to `config/goldleaf.yml` (exact key table in [`docs/OPERATORS_GUIDE.md`](OPERATORS_GUIDE.md#complete-key-table-27-keys)). Advanced internal engine keys (such as `diagnostics`, `compute`, `native-accel`, and per-subsystem thresholds listed below) remain automatic in code and are honored only when manually added as overrides. Multi-node cluster settings live in `config/goldleaf-sharding.yml` when `sharding.enabled: true`, history/audit settings live in `config/goldleaf-history.yml` when `history.snapshots.enabled: true` or `history.actions.enabled: true`, and **Paper plugin compatibility (`goldleaf-ADR-044`) has no `goldleaf.yml` keys** (developer strict-Folia QA mode uses `-Dgoldleaf.locality.strict=true`). Invalid config values abort startup with `ConfigurateException`.
+Options in `config/goldleaf.yml` govern **infrastructure, hardware scaling, storage, network offload, and opt-in integrations**; gameplay mechanics remain in upstream Paper and Spigot configs. On disk, GoldLeaf writes **26 operator-facing keys** to `config/goldleaf.yml` (exact key table in [`docs/OPERATORS_GUIDE.md`](OPERATORS_GUIDE.md#complete-key-table-26-keys)). Advanced internal engine keys (such as `diagnostics`, `compute`, `native-accel`, and per-subsystem thresholds listed below) remain automatic in code and are honored only when manually added as overrides. Multi-node cluster settings live in `config/goldleaf-sharding.yml` when `sharding.enabled: true`, history/audit retention and policy settings live in `config/goldleaf-history.yml` (with 4D snapshots always active as part of storage and causal action audit controlled by `history.actions.enabled`), and **Paper plugin compatibility (`goldleaf-ADR-044`) has no `goldleaf.yml` keys** (developer strict-Folia QA mode uses `-Dgoldleaf.locality.strict=true`). Invalid config values abort startup with `ConfigurateException`.
 
 | Section | Purpose | Default Posture |
 | :--- | :--- | :--- |
@@ -133,7 +149,7 @@ Options in `config/goldleaf.yml` govern **infrastructure, hardware scaling, stor
 | `security` | Opt-in chat-signing disable (`disable-chat-signing`) (`ADR-018`) | Disabled (`false`, opt-in) |
 | `native-accel` | Native C11/SIMD accelerator toggles via JDK 25 FFM (`AVX2`, `AVX-512`+`VNNI`/`VPOPCNTDQ`/`VBMI2`, `linux-aarch64` `NEON`/`SDOT`) and Linux cgroup-v2 `page-cache-advisor-enabled: true` (`ADR-028`, `ADR-038`) | Enabled (`true`) with automatic Java fallback |
 | `sharding` | Multi-node Folia region sharding (`config/goldleaf-sharding.yml`) with live MSPT/P95/NVMe `0x1D` heartbeats, `0x1E` crowd offload, and `0x20` automatic rebalancing (`ADR-001`, `ADR-034`, `ADR-036`) | Disabled (`false`, opt-in) |
-| `history` | Opt-in 4D spatiotemporal snapshots (`history.snapshots.enabled`) and causal attributed action history (`history.actions.enabled`), generating `config/goldleaf-history.yml` (`ADR-054`, `ADR-055`) | Disabled (`false`, opt-in) |
+| `history` | Always-on 4D spatiotemporal storage snapshots (`.lcp`, standalone or `storage-daemon`) and causal attributed action history (`history.actions.enabled`), generating `config/goldleaf-history.yml` with `SUB-06` co-compression (`ADR-054`, `ADR-055`, `ADR-058`) | Snapshots always active (`8 GiB`); actions enabled (`true`, `4 GiB`) |
 
 ---
 

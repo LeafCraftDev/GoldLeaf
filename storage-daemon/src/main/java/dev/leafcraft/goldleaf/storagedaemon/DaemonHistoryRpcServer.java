@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.storagedaemon;
 import io.github.dailystruggle.anvil.audit.LcauArchiveEngine;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.AuditEvent;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.SidecarMode;
+import io.github.dailystruggle.anvil.kinematics.lctk.LctkArchiveEngine;
 import io.github.dailystruggle.anvil.pitr.LcpEpochMap.EpochSnapshot;
 import io.github.dailystruggle.anvil.pitr.LcpMerkleDiffEngine.BoxDiffResult;
 import java.io.ByteArrayInputStream;
@@ -54,6 +55,7 @@ public final class DaemonHistoryRpcServer implements AutoCloseable {
     private final @Nullable DaemonAuditArchiver auditArchiver;
     private final @Nullable RegionWalCompactor compactor;
     private final @Nullable LanStorageReplicationService lanReplication;
+    private final @Nullable DaemonClipArchiver clipArchiver;
 
     private final DaemonHistoryWireCodec.FragmentReassembler reassembler =
         new DaemonHistoryWireCodec.FragmentReassembler();
@@ -85,12 +87,25 @@ public final class DaemonHistoryRpcServer implements AutoCloseable {
         final @Nullable RegionWalCompactor compactor,
         final @Nullable LanStorageReplicationService lanReplication
     ) {
+        this(config, wal, pitrArchiver, auditArchiver, compactor, lanReplication, null);
+    }
+
+    public DaemonHistoryRpcServer(
+        final StorageDaemonConfig config,
+        final SingleSegmentChunkWal wal,
+        final @Nullable DaemonPitrArchiver pitrArchiver,
+        final @Nullable DaemonAuditArchiver auditArchiver,
+        final @Nullable RegionWalCompactor compactor,
+        final @Nullable LanStorageReplicationService lanReplication,
+        final @Nullable DaemonClipArchiver clipArchiver
+    ) {
         this.config = Objects.requireNonNull(config, "config");
         this.wal = Objects.requireNonNull(wal, "wal");
         this.pitrArchiver = pitrArchiver;
         this.auditArchiver = auditArchiver;
         this.compactor = compactor;
         this.lanReplication = lanReplication;
+        this.clipArchiver = clipArchiver;
         this.replayGuard = new DaemonHistoryWireCodec.ReplayAndClockGuard(config.daemon().clockSkewMaxMs());
     }
 
@@ -185,6 +200,8 @@ public final class DaemonHistoryRpcServer implements AutoCloseable {
                 case DaemonHistoryWireCodec.HQ_OP_CONFLICT_CHECK -> handleConflictCheck(rpc, respOp, nowMs);
                 case DaemonHistoryWireCodec.HQ_OP_PURGE_PREVIEW -> handlePurgePreview(rpc, respOp, nowMs);
                 case DaemonHistoryWireCodec.HQ_OP_HEALTH -> handleHealth(rpc, respOp, nowMs);
+                case DaemonHistoryWireCodec.HQ_OP_CLIP_LIST -> handleClipList(rpc, respOp, nowMs);
+                case DaemonHistoryWireCodec.HQ_OP_CLIP_FETCH -> handleClipFetch(rpc, respOp, nowMs);
                 default -> encodeResponse(
                     rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
                     DaemonHistoryWireCodec.STATUS_NOT_FOUND, new byte[0], nowMs
@@ -196,6 +213,8 @@ public final class DaemonHistoryRpcServer implements AutoCloseable {
             case DaemonHistoryWireCodec.HA_OP_WAL_APPEND -> handleWalAppend(rpc, respOp, nowMs);
             case DaemonHistoryWireCodec.HA_OP_PROMOTE_REGION -> handlePromoteRegion(rpc, respOp, nowMs);
             case DaemonHistoryWireCodec.HA_OP_DEMOTE_REGION -> handleDemoteRegion(rpc, respOp, nowMs);
+            case DaemonHistoryWireCodec.HA_OP_CLIP_FRAGMENT_SHIP -> handleClipFragmentShip(rpc, respOp, nowMs);
+            case DaemonHistoryWireCodec.HA_OP_CLIP_MAINT -> handleClipMaint(rpc, respOp, nowMs);
             default -> encodeResponse(
                 rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
                 DaemonHistoryWireCodec.STATUS_POLICY_DISABLED, new byte[0], nowMs
@@ -687,6 +706,227 @@ public final class DaemonHistoryRpcServer implements AutoCloseable {
             )
         );
         this.idempotencyCache.record(req.txId(), respBytes, nowMs);
+        return encodeResponse(
+            rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+            DaemonHistoryWireCodec.STATUS_OK, respBytes, nowMs
+        );
+    }
+
+    private List<byte[]> handleClipList(
+        final DaemonHistoryWireCodec.ReassembledRpc rpc,
+        final int respOp,
+        final long nowMs
+    ) throws IOException {
+        if (this.clipArchiver == null) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_POLICY_DISABLED, new byte[0], nowMs
+            );
+        }
+        final List<LctkArchiveEngine.ClipMetadata> clips = this.clipArchiver.listClipMetadata();
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(64 + clips.size() * 72);
+        try (DataOutputStream out = new DataOutputStream(buf)) {
+            out.writeByte(DaemonHistoryWireCodec.COVERAGE_COMPLETE);
+            out.writeInt(clips.size());
+            for (final LctkArchiveEngine.ClipMetadata c : clips) {
+                out.writeLong(c.clipId().getMostSignificantBits());
+                out.writeLong(c.clipId().getLeastSignificantBits());
+                out.writeBoolean(c.pinned());
+                out.writeLong(c.sizeBytes());
+                out.writeLong(c.startWallMs());
+                out.writeLong(c.endWallMs());
+                out.writeByte(c.fidelityMode().code());
+                out.writeByte(c.worldMode().code());
+                out.writeInt(c.gopCount());
+                out.writeInt(c.actorCount());
+            }
+        }
+        return encodeResponse(
+            rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+            DaemonHistoryWireCodec.STATUS_OK, buf.toByteArray(), nowMs
+        );
+    }
+
+    private List<byte[]> handleClipFetch(
+        final DaemonHistoryWireCodec.ReassembledRpc rpc,
+        final int respOp,
+        final long nowMs
+    ) throws IOException {
+        if (this.clipArchiver == null) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_POLICY_DISABLED, new byte[0], nowMs
+            );
+        }
+        if (rpc.payload().length < 16) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_NOT_FOUND, new byte[0], nowMs
+            );
+        }
+        final UUID clipId;
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(rpc.payload()))) {
+            clipId = new UUID(in.readLong(), in.readLong());
+        }
+        final byte[] raw = this.clipArchiver.readClipBytes(clipId);
+        if (raw == null) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_NOT_FOUND, new byte[0], nowMs
+            );
+        }
+        if (raw.length > DaemonHistoryWireCodec.MAX_HISTORY_REASSEMBLED_BYTES - 32) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_BUSY_BACKPRESSURE, new byte[0], nowMs
+            );
+        }
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(20 + raw.length);
+        try (DataOutputStream out = new DataOutputStream(buf)) {
+            out.writeLong(clipId.getMostSignificantBits());
+            out.writeLong(clipId.getLeastSignificantBits());
+            out.writeInt(raw.length);
+            out.write(raw);
+        }
+        return encodeResponse(
+            rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+            DaemonHistoryWireCodec.STATUS_OK, buf.toByteArray(), nowMs
+        );
+    }
+
+    private List<byte[]> handleClipFragmentShip(
+        final DaemonHistoryWireCodec.ReassembledRpc rpc,
+        final int respOp,
+        final long nowMs
+    ) throws IOException {
+        if (this.clipArchiver == null) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_POLICY_DISABLED, new byte[0], nowMs
+            );
+        }
+        final UUID txId;
+        final UUID clipId;
+        final int gopIndex;
+        final long leaseEpoch;
+        final long startTick;
+        final long endTick;
+        final byte[] gopPayload;
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(rpc.payload()))) {
+            txId = new UUID(in.readLong(), in.readLong());
+            clipId = new UUID(in.readLong(), in.readLong());
+            gopIndex = in.readInt();
+            leaseEpoch = in.readLong();
+            startTick = in.readLong();
+            endTick = in.readLong();
+            final int len = in.readInt();
+            if (len <= 0 || len > DaemonHistoryWireCodec.MAX_HISTORY_REASSEMBLED_BYTES) {
+                throw new IOException("Invalid clip GOP fragment length: " + len);
+            }
+            gopPayload = in.readNBytes(len);
+            if (gopPayload.length != len) {
+                throw new IOException("Truncated clip GOP fragment payload");
+            }
+        }
+        final byte[] cached = this.idempotencyCache.lookup(txId, nowMs);
+        if (cached != null) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_DUPLICATE_TX_ALREADY_APPLIED, cached, nowMs
+            );
+        }
+        final byte[] envelope =
+            DaemonClipGopStagingSink.encodeWalClipGopPayload(
+                clipId, gopIndex, rpc.originNodeId(), leaseEpoch, startTick, endTick, gopPayload);
+        final long walSeq =
+            this.wal.appendTyped(
+                SingleSegmentChunkWal.KIND_LCTK_GOP,
+                "minecraft:overworld",
+                SingleSegmentChunkWal.CAT_CLIP_GOP,
+                0,
+                0,
+                SingleSegmentChunkWal.NON_CHUNK_INDEX_SENTINEL,
+                leaseEpoch,
+                envelope,
+                nowMs
+            );
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(32);
+        try (DataOutputStream out = new DataOutputStream(buf)) {
+            out.writeLong(clipId.getMostSignificantBits());
+            out.writeLong(clipId.getLeastSignificantBits());
+            out.writeInt(gopIndex);
+            out.writeLong(walSeq);
+        }
+        final byte[] respBytes = buf.toByteArray();
+        this.idempotencyCache.record(txId, respBytes, nowMs);
+        return encodeResponse(
+            rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+            DaemonHistoryWireCodec.STATUS_OK, respBytes, nowMs
+        );
+    }
+
+    private List<byte[]> handleClipMaint(
+        final DaemonHistoryWireCodec.ReassembledRpc rpc,
+        final int respOp,
+        final long nowMs
+    ) throws IOException {
+        if (this.clipArchiver == null) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_POLICY_DISABLED, new byte[0], nowMs
+            );
+        }
+        final UUID txId;
+        final int maintOp;
+        final UUID clipId;
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(rpc.payload()))) {
+            txId = new UUID(in.readLong(), in.readLong());
+            maintOp = in.readUnsignedByte();
+            clipId = new UUID(in.readLong(), in.readLong());
+        }
+        final byte[] cached = this.idempotencyCache.lookup(txId, nowMs);
+        if (cached != null) {
+            return encodeResponse(
+                rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                DaemonHistoryWireCodec.STATUS_DUPLICATE_TX_ALREADY_APPLIED, cached, nowMs
+            );
+        }
+        int affected = 0;
+        String detail;
+        switch (maintOp) {
+            case DaemonHistoryWireCodec.CLIP_MAINT_PIN -> {
+                this.clipArchiver.pinClip(clipId, null, null, false);
+                affected = 1;
+                detail = "pinned " + clipId;
+            }
+            case DaemonHistoryWireCodec.CLIP_MAINT_UNPIN -> {
+                affected = this.clipArchiver.unpinClip(clipId) ? 1 : 0;
+                detail = affected > 0 ? "unpinned " + clipId : "not pinned";
+            }
+            case DaemonHistoryWireCodec.CLIP_MAINT_PURGE -> {
+                affected = this.clipArchiver.purgeClip(clipId) ? 1 : 0;
+                detail = affected > 0 ? "purged " + clipId : "not found";
+            }
+            case DaemonHistoryWireCodec.CLIP_MAINT_SWEEP -> {
+                final LctkArchiveEngine.RetentionReport rep = this.clipArchiver.enforceRetentionAndCap(nowMs);
+                affected = rep.expiredDeleted() + rep.capEvicted();
+                detail = "expired=" + rep.expiredDeleted() + " evicted=" + rep.capEvicted();
+            }
+            default -> {
+                return encodeResponse(
+                    rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
+                    DaemonHistoryWireCodec.STATUS_NOT_FOUND, new byte[0], nowMs
+                );
+            }
+        }
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(64);
+        try (DataOutputStream out = new DataOutputStream(buf)) {
+            out.writeByte(maintOp);
+            out.writeInt(affected);
+            out.writeUTF(detail);
+        }
+        final byte[] respBytes = buf.toByteArray();
+        this.idempotencyCache.record(txId, respBytes, nowMs);
         return encodeResponse(
             rpc.frameType(), respOp, rpc.requestId(), rpc.originNodeId(),
             DaemonHistoryWireCodec.STATUS_OK, respBytes, nowMs

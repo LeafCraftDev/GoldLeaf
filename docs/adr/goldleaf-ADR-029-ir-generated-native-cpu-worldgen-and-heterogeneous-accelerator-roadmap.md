@@ -1,7 +1,7 @@
 # goldleaf-ADR-029: IR-Generated Native CPU Worldgen Backend (C11/SIMD & ISPC) and Heterogeneous Accelerator Roadmap
 
-**Status:** Accepted (Implemented: Default-On C11/SIMD `AVX2`/`AVX-512`/`NEON` + `Beardifier`/Carvers, Unified-iGPU Zero-Copy, & Vulkan SPIR-V Worldgen Verified)
-**Date:** 2026-11-28
+- **Status:** Accepted (Implemented: Default-On C11/SIMD `AVX2`/`AVX-512`/`NEON` + `Beardifier`/Carvers, Unified-iGPU Zero-Copy, & Vulkan SPIR-V Worldgen Verified)
+- **Date:** 2026-11-28
 
 ## Context
 

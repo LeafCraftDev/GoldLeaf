@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.diagnostics;
 import ca.spottedleaf.moonrise.common.util.TickThread;
 import dev.leafcraft.goldleaf.audit.GoldLeafAuditRollbackCoordinator;
 import dev.leafcraft.goldleaf.audit.GoldLeafAuditService;
+import dev.leafcraft.goldleaf.audit.GoldLeafClipArchiveService;
 import dev.leafcraft.goldleaf.audit.GoldLeafWorldHistoryService;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec;
@@ -14,6 +15,7 @@ import io.github.dailystruggle.anvil.audit.LcauArchiveFormat;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.AuditEvent;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ConflictPolicy;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.SidecarMode;
+import io.github.dailystruggle.anvil.kinematics.lctk.LctkHistoryCli;
 import io.github.dailystruggle.anvil.pitr.LcpArchiveEngine;
 import io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.ContainerPolicy;
 import io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.EpochTier;
@@ -21,7 +23,12 @@ import io.github.dailystruggle.anvil.pitr.LcpCompactor;
 import io.github.dailystruggle.anvil.pitr.LcpEpochMap.EpochSnapshot;
 import io.papermc.paper.history.WorldHistoryService;
 import io.papermc.paper.spi.PaperBulkBlockEditSpi.ClaimVerifier;
+import io.papermc.paper.telemetry.KinematicTelemetryService;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -72,10 +79,13 @@ public final class GoldLeafHistoryCommand {
     public static final String PERM_REWIND = "goldleaf.history.rewind";
     public static final String PERM_OVERRIDE = "goldleaf.history.override";
     public static final String PERM_ADMIN = "goldleaf.history.admin";
+    public static final String PERM_CLIPS_LIST = "goldleaf.history.clips.list";
+    public static final String PERM_CLIPS_RECORD = "goldleaf.history.clips.record";
+    public static final String PERM_CLIPS_MANAGE = "goldleaf.history.clips.manage";
 
     private static final List<String> ALL_VERBS = List.of(
         "inspect", "lookup", "near", "page", "snapshots", "status", "checkpoint", "verify",
-        "rewind", "rollback", "undo", "confirm", "cancel", "purge", "index"
+        "rewind", "rollback", "undo", "confirm", "cancel", "purge", "index", "clips"
     );
 
     private static final GoldLeafHistoryCommand GLOBAL = new GoldLeafHistoryCommand(
@@ -91,6 +101,7 @@ public final class GoldLeafHistoryCommand {
     private volatile @Nullable GoldLeafPitrRestoreCoordinator pitrCoordinator;
     private volatile @Nullable GoldLeafAuditRollbackCoordinator auditCoordinator;
     private volatile @Nullable StorageDaemonHistoryIpcClient storageDaemonClient;
+    private volatile @Nullable GoldLeafClipArchiveService clipArchiveService;
     private volatile Function<Boolean, ClaimVerifier> claimVerifierSupplier =
         hasOverride -> ClaimVerifier.ALLOW_ALL;
     private final LongSupplier clockMillis;
@@ -231,6 +242,10 @@ public final class GoldLeafHistoryCommand {
         this.storageDaemonClient = client;
     }
 
+    public void attachClipArchiveService(final @Nullable GoldLeafClipArchiveService service) {
+        this.clipArchiveService = service;
+    }
+
     public void setClaimVerifierSupplier(final Function<Boolean, ClaimVerifier> supplier) {
         this.claimVerifierSupplier = Objects.requireNonNull(supplier, "supplier");
     }
@@ -250,7 +265,10 @@ public final class GoldLeafHistoryCommand {
             || sender.hasPermission(PERM_ROLLBACK)
             || sender.hasPermission(PERM_REWIND)
             || sender.hasPermission(PERM_OVERRIDE)
-            || sender.hasPermission(PERM_ADMIN);
+            || sender.hasPermission(PERM_ADMIN)
+            || sender.hasPermission(PERM_CLIPS_LIST)
+            || sender.hasPermission(PERM_CLIPS_RECORD)
+            || sender.hasPermission(PERM_CLIPS_MANAGE);
     }
 
     /** Returns whether {@code playerId} currently has the {@code /goldleaf history inspect} wand enabled. */
@@ -316,7 +334,7 @@ public final class GoldLeafHistoryCommand {
     private static boolean requiresOffTickDispatch(final String verb, final String[] rest) {
         return switch (verb) {
             case "status", "snapshots", "lookup", "near", "checkpoint", "verify",
-                 "rewind", "rollback", "undo", "confirm", "purge", "index" -> true;
+                 "rewind", "rollback", "undo", "confirm", "purge", "index", "clips" -> true;
             case "inspect" -> rest.length > 0;
             default -> false;
         };
@@ -345,6 +363,7 @@ public final class GoldLeafHistoryCommand {
                 case "cancel" -> handleCancel(sender, rest);
                 case "purge" -> handlePurge(sender, rest, hist);
                 case "index" -> handleIndex(sender, rest, hist);
+                case "clips" -> handleClips(sender, rest, hist);
                 default -> sendMsg(sender, hist.commands.messages.invalidSyntax.replace("{detail}", "unknown verb '" + verb + "'"));
             }
         } catch (final IllegalArgumentException ex) {
@@ -377,6 +396,7 @@ public final class GoldLeafHistoryCommand {
             case "lookup" -> List.of("u:", "eu:", "cause:", "t:", "r:", "box:", "region:", "w:", "a:", "b:", "i:", "e:");
             case "near" -> List.of("5", "10", "t:", "u:", "a:", "b:", "e:");
             case "index" -> List.of("none", "bloom-hot", "bloom-full", "exact-full", "rebuild");
+            case "clips" -> List.of("list", "info", "record", "pin", "unpin", "export", "purge");
             default -> List.of();
         };
         final List<String> out = new ArrayList<>();
@@ -1150,6 +1170,216 @@ public final class GoldLeafHistoryCommand {
         sender.sendMessage("Rebuilt " + rebuilt + " .lcax sidecar(s) in mode=" + mode.configName() + ".");
     }
 
+    /**
+     * Data-only {@code /goldleaf history clips <list|info|record|pin|unpin|export|purge>} handler
+     * ({@code goldleaf-ADR-057} {@code LCTK-06}, {@code LCTK-07}, {@code S-005}, {@code S-007}).
+     *
+     * <p>Rejects in-game replay verbs ({@code play}/{@code stop}) because replay execution belongs
+     * strictly to external plugins ({@code LCTK-07}).</p>
+     */
+    private void handleClips(
+        final CommandSender sender,
+        final String[] args,
+        final GoldLeafConfig.History hist
+    ) throws IOException {
+        if (args.length == 0) {
+            throw new IllegalArgumentException(
+                "clips requires <list|info|record|pin|unpin|export|purge> (replay playback is plugin-owned)");
+        }
+        final String sub = args[0].toLowerCase(Locale.ROOT);
+        final GoldLeafClipArchiveService localArchive =
+            this.clipArchiveService != null ? this.clipArchiveService : GoldLeafClipArchiveService.global();
+        final StorageDaemonHistoryIpcClient daemon = this.storageDaemonClient;
+
+        switch (sub) {
+            case "list" -> {
+                if (!checkPerm(sender, PERM_CLIPS_LIST, hist)) {
+                    return;
+                }
+                if (localArchive != null && localArchive.isEnabled()) {
+                    final List<GoldLeafClipArchiveService.ClipSummary> clips = localArchive.listClips();
+                    if (clips.isEmpty()) {
+                        sender.sendMessage("No archived kinematic clips found.");
+                        return;
+                    }
+                    sender.sendMessage("Archived clips (" + clips.size() + "):");
+                    for (final GoldLeafClipArchiveService.ClipSummary c : clips) {
+                        sender.sendMessage(
+                            "  " + c.clipId()
+                                + " pinned=" + c.pinned()
+                                + " size=" + c.sizeBytes() + "B"
+                                + " gops=" + c.gopCount()
+                                + " actors=" + c.actorCount()
+                                + " mode=" + c.fidelityMode() + "/" + c.worldMode()
+                        );
+                    }
+                    return;
+                }
+                if (daemon != null) {
+                    final List<LshdHistoryRpcCodec.ClipListEntry> remote = daemon.listClips();
+                    sender.sendMessage("Storage-daemon archived clips (" + remote.size() + "):");
+                    for (final LshdHistoryRpcCodec.ClipListEntry c : remote) {
+                        sender.sendMessage(
+                            "  " + c.clipId()
+                                + " pinned=" + c.pinned()
+                                + " size=" + c.sizeBytes() + "B"
+                                + " gops=" + c.gopCount()
+                                + " actors=" + c.actorCount()
+                        );
+                    }
+                    return;
+                }
+                sender.sendMessage("Clip archival is disabled (enable history.clips.enabled in config/goldleaf.yml).");
+            }
+            case "info" -> {
+                if (!checkPerm(sender, PERM_CLIPS_LIST, hist)) {
+                    return;
+                }
+                if (args.length < 2) {
+                    throw new IllegalArgumentException("clips info requires <clipId>");
+                }
+                final UUID clipId = UUID.fromString(args[1]);
+                if (localArchive == null || !localArchive.isEnabled()) {
+                    sender.sendMessage("Clip archive unavailable.");
+                    return;
+                }
+                final GoldLeafClipArchiveService.ClipSummary s = localArchive.summaryFor(clipId);
+                if (s == null) {
+                    sender.sendMessage("Clip not found: " + clipId);
+                    return;
+                }
+                sender.sendMessage(
+                    "Clip " + s.clipId()
+                        + " pinned=" + s.pinned()
+                        + " bytes=" + s.sizeBytes()
+                        + " start=" + Instant.ofEpochMilli(s.startWallMs())
+                        + " end=" + Instant.ofEpochMilli(s.endWallMs())
+                        + " fidelity=" + s.fidelityMode()
+                        + " worldMode=" + s.worldMode()
+                        + " gops=" + s.gopCount()
+                        + " actors=" + s.actorCount()
+                );
+            }
+            case "record" -> {
+                if (!checkPerm(sender, PERM_CLIPS_RECORD, hist)) {
+                    return;
+                }
+                final KinematicTelemetryService telemetry = KinematicTelemetryService.get();
+                if (telemetry == null || !telemetry.isKinematicTelemetryEnabled()) {
+                    sender.sendMessage("Kinematic telemetry is disabled (enable telemetry.kinematics.enabled).");
+                    return;
+                }
+                final UUID anchorUuid = args.length >= 2
+                    ? UUID.fromString(args[1])
+                    : (sender instanceof Player p ? p.getUniqueId() : new UUID(0L, 0L));
+                final int preSec = args.length >= 3 ? Integer.parseInt(args[2]) : 15;
+                final int postSec = args.length >= 4 ? Integer.parseInt(args[3]) : 15;
+                final KinematicTelemetryService.ClipTriggerResult res =
+                    telemetry
+                        .requestClip(
+                            new KinematicTelemetryService.ClipTriggerRequest(
+                                "admin-record",
+                                "goldleaf-admin:" + sender.getName(),
+                                anchorUuid,
+                                List.of(),
+                                32,
+                                preSec,
+                                postSec,
+                                hist.clips != null ? hist.clips.defaultFidelity : "lossless-forensic",
+                                "admin-command"
+                            )
+                        )
+                        .join();
+                sender.sendMessage(
+                    "Clip trigger " + res.status()
+                        + (res.clipId() != null ? " clipId=" + res.clipId() : "")
+                        + " | " + res.message()
+                );
+            }
+            case "pin", "unpin", "purge" -> {
+                if (!checkPerm(sender, PERM_CLIPS_MANAGE, hist)) {
+                    return;
+                }
+                if (args.length < 2) {
+                    throw new IllegalArgumentException("clips " + sub + " requires <clipId>");
+                }
+                final UUID clipId = UUID.fromString(args[1]);
+                if (localArchive != null && localArchive.isEnabled()) {
+                    switch (sub) {
+                        case "pin" -> {
+                            localArchive.pinClip(clipId, null, null, false);
+                            sender.sendMessage("Pinned clip " + clipId);
+                        }
+                        case "unpin" -> {
+                            final boolean changed = localArchive.unpinClip(clipId);
+                            sender.sendMessage(changed ? "Unpinned clip " + clipId : "Clip was not pinned: " + clipId);
+                        }
+                        case "purge" -> {
+                            final boolean deleted = localArchive.purgeClip(clipId);
+                            sender.sendMessage(deleted ? "Purged clip " + clipId : "Clip not found: " + clipId);
+                        }
+                        default -> { }
+                    }
+                    return;
+                }
+                if (daemon != null) {
+                    final int maintOp = switch (sub) {
+                        case "pin" -> LshdHistoryRpcCodec.CLIP_MAINT_PIN;
+                        case "unpin" -> LshdHistoryRpcCodec.CLIP_MAINT_UNPIN;
+                        default -> LshdHistoryRpcCodec.CLIP_MAINT_PURGE;
+                    };
+                    final StorageDaemonHistoryIpcClient.ClipMaintOutcome out =
+                        daemon.executeClipMaint(UUID.randomUUID(), maintOp, clipId);
+                    sender.sendMessage("Storage-daemon clips " + sub + ": " + out.detail());
+                    return;
+                }
+                sender.sendMessage("Clip archive unavailable.");
+            }
+            case "export" -> {
+                if (!checkPerm(sender, PERM_CLIPS_MANAGE, hist)) {
+                    return;
+                }
+                if (args.length < 2) {
+                    throw new IllegalArgumentException("clips export requires <clipId> [jsonl|csv] [--anonymize]");
+                }
+                if (localArchive == null || !localArchive.isEnabled()) {
+                    sender.sendMessage("Clip archive unavailable.");
+                    return;
+                }
+                final UUID clipId = UUID.fromString(args[1]);
+                final Path clipPath = localArchive.clipPathFor(clipId);
+                final String fmt = args.length >= 3 && !args[2].startsWith("--") ? args[2] : "jsonl";
+                final boolean anonymize = Arrays.asList(args).contains("--anonymize");
+                final Path outPath = localArchive.archiveRoot().resolve(clipId + ".export." + fmt);
+                final List<String> cliArgs = new ArrayList<>();
+                cliArgs.add("export");
+                cliArgs.add(clipPath.toString());
+                cliArgs.add("--format");
+                cliArgs.add(fmt);
+                cliArgs.add("--output");
+                cliArgs.add(outPath.toString());
+                if (anonymize) {
+                    cliArgs.add("--anonymize");
+                }
+                final ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+                final ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+                final int exit = LctkHistoryCli.run(
+                    cliArgs.toArray(new String[0]),
+                    new PrintStream(outBuf, true, StandardCharsets.UTF_8),
+                    new PrintStream(errBuf, true, StandardCharsets.UTF_8)
+                );
+                if (exit != 0) {
+                    sender.sendMessage("Clip export failed: " + errBuf.toString(StandardCharsets.UTF_8).trim());
+                } else {
+                    sender.sendMessage("Exported clip " + clipId + " to " + outPath.getFileName());
+                }
+            }
+            default -> throw new IllegalArgumentException(
+                "Unsupported clips action '" + sub + "' (allowed: list|info|record|pin|unpin|export|purge; replay playback is plugin-owned)"
+            );
+        }
+    }
+
     private void reportRewindOutcome(
         final CommandSender sender,
         final GoldLeafPitrRestoreCoordinator.RewindExecutionReport rep,
@@ -1724,6 +1954,6 @@ public final class GoldLeafHistoryCommand {
     }
 
     private static String usageString() {
-        return "Usage: /goldleaf history <inspect|lookup|near|page|snapshots|checkpoint|verify|status|rewind|rollback|undo|confirm|cancel|purge|index> [...]";
+        return "Usage: /goldleaf history <inspect|lookup|near|page|snapshots|checkpoint|verify|status|rewind|rollback|undo|confirm|cancel|purge|index|clips> [...]";
     }
 }

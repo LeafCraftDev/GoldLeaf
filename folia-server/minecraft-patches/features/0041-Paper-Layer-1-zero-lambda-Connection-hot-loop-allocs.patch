@@ -650,7 +650,7 @@ index 2641e5e210fc02b7c5c99b879e84a7aa5a8303ec..a795404b0816091aa70861c008ad2503
          io.papermc.paper.spi.PaperDiagnosticsSpi.logShutdownSummaryAndAudit(); // GoldLeaf - ADR-016
          this.onServerExit();
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index 86750009d909a807cbdfd5c1790d732beeab985c..7334dd6d057bb15c68b30e796472f3940001dc9b 100644
+index 86750009d909a807cbdfd5c1790d732beeab985c..1a8c24bd4c1a0a31f46f854ac8166902f1c2708f 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
 @@ -672,9 +672,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
@@ -1628,7 +1628,7 @@ index 2f8e682195dee1585a2aad8644a89d0d5f12da37..b886cf52ad8845045f937cd74bc511e1
  
      // Paper start - Add mobcaps commands
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 840a8b74e22feff94d1a200a0f966696db642fce..bbc1362248a87c5e1e486f1665bd11b409f29514 100644
+index a521b3b0833c6937d2aca4a799c56ba5de9f2f0f..71e88f17a4bdf1fc1e9a03cf36e23c03d94e65a5 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -890,6 +890,10 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

@@ -1,7 +1,7 @@
 # goldleaf-ADR-007: Off-Thread Plugin Safety Preflight and Opt-In Runtime Hazard SPI
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-12-13
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-12-13
 
 ## Context
 

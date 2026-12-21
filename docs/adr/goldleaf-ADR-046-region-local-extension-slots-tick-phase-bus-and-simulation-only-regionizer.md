@@ -1,8 +1,8 @@
 # goldleaf-ADR-046: Region-Local `percpu` Extension Slots, Ordered Tick-Phase Hook Bus, and Simulation-Only `ThreadedRegionizer` Domains
 
-**Status:** Accepted (Implemented: Milestones 1–3; Gates 1A, 2A & 3A verified; Gate 3B live multi-player soak pending)
-**Date:** 2026-12-12
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-001`, `goldleaf-ADR-002`, `goldleaf-ADR-003`, `goldleaf-ADR-013`, `goldleaf-ADR-033`, `goldleaf-ADR-037`, `goldleaf-ADR-039`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `goldleaf-ADR-045`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
+- **Status:** Accepted (Implemented: Milestones 1–3; Gates 1A, 2A & 3A verified; Gate 3B live multi-player soak pending)
+- **Date:** 2026-12-12
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, JDK 25), `goldleaf-ADR-001`, `goldleaf-ADR-002`, `goldleaf-ADR-003`, `goldleaf-ADR-013`, `goldleaf-ADR-033`, `goldleaf-ADR-037`, `goldleaf-ADR-039`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `goldleaf-ADR-045`, `ADR-115`, `S-001`, `S-002`, `S-004`, `S-005`, `F-001..F-003`.
 
 ---
 

@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.zip.Deflater;
+import net.minecraft.network.CipherEncoder;
 import net.minecraft.network.CompressionEncoder;
 import net.minecraft.network.Connection;
 import net.minecraft.network.HandlerNames;
@@ -140,6 +141,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
     static final class ChannelBroadcastState {
         @Nullable ChannelHandlerContext encoderCtx;
         @Nullable ChannelHandlerContext prependerCtx;
+        @Nullable ChannelHandlerContext batchEncryptCtx;
         @Nullable ChannelHandlerContext compressCtx;
         @Nullable CompressionEncoder compressEncoder;
         boolean hasInterceptor;
@@ -466,6 +468,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
     private static final class EventLoopBucket {
         Channel[] channels = new Channel[64];
         ChannelHandlerContext[] writeCtxs = new ChannelHandlerContext[64];
+        @Nullable ChannelHandlerContext[] encryptCtxs = new ChannelHandlerContext[64];
+        boolean hasBatchEncryptViewer;
         int[] viewerTotalBytes = new int[64];
         int[] viewerExcludedBytes = new int[64];
         int viewerCount;
@@ -491,17 +495,26 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         long groupDeliveryCount;
         long bucketTotalBytes;
 
-        int registerViewer(final Channel channel, final ChannelHandlerContext prependerCtx) {
+        int registerViewer(
+            final Channel channel,
+            final ChannelHandlerContext prependerCtx,
+            final @Nullable ChannelHandlerContext batchEncryptCtx
+        ) {
             final int id = this.viewerCount;
             if (id >= this.channels.length) {
                 final int next = this.channels.length << 1;
                 this.channels = Arrays.copyOf(this.channels, next);
                 this.writeCtxs = Arrays.copyOf(this.writeCtxs, next);
+                this.encryptCtxs = Arrays.copyOf(this.encryptCtxs, next);
                 this.viewerTotalBytes = Arrays.copyOf(this.viewerTotalBytes, next);
                 this.viewerExcludedBytes = Arrays.copyOf(this.viewerExcludedBytes, next);
             }
             this.channels[id] = channel;
             this.writeCtxs[id] = prependerCtx;
+            this.encryptCtxs[id] = batchEncryptCtx;
+            if (batchEncryptCtx != null) {
+                this.hasBatchEncryptViewer = true;
+            }
             this.viewerTotalBytes[id] = 0;
             this.viewerExcludedBytes[id] = 0;
             this.viewerCount = id + 1;
@@ -606,6 +619,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     immutableSlab,
                     Arrays.copyOf(this.channels, vCount),
                     Arrays.copyOf(this.writeCtxs, vCount),
+                    this.hasBatchEncryptViewer ? Arrays.copyOf(this.encryptCtxs, vCount) : null,
                     Arrays.copyOf(this.viewerTotalBytes, vCount),
                     pCount > 0 ? Arrays.copyOf(this.packetOffsets, pCount) : EventLoopBroadcastWave.EMPTY_INTS,
                     pCount > 0 ? Arrays.copyOf(this.packetLengths, pCount) : EventLoopBroadcastWave.EMPTY_INTS,
@@ -623,7 +637,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             for (int i = 0; i < vCount; i++) {
                 this.channels[i] = null;
                 this.writeCtxs[i] = null;
+                this.encryptCtxs[i] = null;
             }
+            this.hasBatchEncryptViewer = false;
             for (int i = 0; i < gCount; i++) {
                 this.groupMembers[i] = null;
             }
@@ -1584,7 +1600,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             final int localId;
                             if (vStamps[dSlot] != sStamp) {
                                 elSlot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
-                                localId = batch.buckets[elSlot].registerViewer(ch, st.prependerCtx);
+                                localId = batch.buckets[elSlot].registerViewer(ch, st.prependerCtx, st.batchEncryptCtx);
                                 vElSlots[dSlot] = elSlot;
                                 vLocalIds[dSlot] = localId;
                                 vStamps[dSlot] = sStamp;
@@ -1618,7 +1634,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
                                 final EventLoopBucket bucket = batch.buckets[slot];
                                 st.eventLoopSlot = slot;
-                                st.localViewerId = bucket.registerViewer(ch, st.prependerCtx);
+                                st.localViewerId = bucket.registerViewer(ch, st.prependerCtx, st.batchEncryptCtx);
                                 st.waveEpoch = currentEpoch;
                             }
                             batch.buckets[st.eventLoopSlot].appendDeliveryForPacket(
@@ -2304,6 +2320,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             state.activeInEpoch = false;
             state.encoderCtx = null;
             state.prependerCtx = null;
+            state.batchEncryptCtx = null;
             state.compressCtx = null;
             state.compressEncoder = null;
             state.canPreFrame = false;
@@ -2375,11 +2392,13 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final int prevThresh = state.compressionThreshold;
         final ChannelHandlerContext prevEnc = state.encoderCtx;
         final ChannelHandlerContext prevPrep = state.prependerCtx;
+        final ChannelHandlerContext prevBatchEnc = state.batchEncryptCtx;
 
         state.checkedEpoch = currentEpoch;
         state.activeInEpoch = true;
         state.encoderCtx = null;
         state.prependerCtx = null;
+        state.batchEncryptCtx = null;
         state.compressCtx = null;
         state.compressEncoder = null;
         state.canPreFrame = false;
@@ -2392,6 +2411,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         long idSum = 0L;
         int prependerIdx = -1;
         int encoderIdx = -1;
+        int encryptIdx = -1;
         boolean hasInterceptor = false;
         boolean sawCompressBetween = false;
         boolean unexpectedBetween = false;
@@ -2431,6 +2451,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     }
                 }
             } else if (HandlerNames.ENCRYPT.equals(name)) {
+                encryptIdx = idx;
                 encryptCtx = cur;
                 if (prependerIdx >= 0 && encoderIdx < 0) {
                     unexpectedBetween = true;
@@ -2448,14 +2469,14 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         if (encoderCtx == null || encoderCtx.isRemoved()) {
             state.hasInterceptor = true;
             if (wasInitialized) {
-                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep, prevBatchEnc);
             }
             return;
         }
         state.hasInterceptor = hasInterceptor;
         if (hasInterceptor || prependerIdx < 0 || encoderIdx <= prependerIdx || unexpectedBetween) {
             if (wasInitialized) {
-                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep, prevBatchEnc);
             }
             return;
         }
@@ -2463,7 +2484,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             || prependerCtx.isRemoved()
             || !(prependerCtx.handler() instanceof Varint21LengthFieldPrepender)) {
             if (wasInitialized) {
-                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+                bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep, prevBatchEnc);
             }
             return;
         }
@@ -2474,14 +2495,14 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 || compressCtx.isRemoved()
                 || !(compressCtx.handler() instanceof CompressionEncoder ce)) {
                 if (wasInitialized) {
-                    bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+                    bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep, prevBatchEnc);
                 }
                 return;
             }
             threshold = ce.getThreshold();
             if (threshold < 0) {
                 if (wasInitialized) {
-                    bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+                    bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep, prevBatchEnc);
                 }
                 return;
             }
@@ -2492,11 +2513,16 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
 
         state.encrypted = encryptCtx != null && !encryptCtx.isRemoved();
+        state.batchEncryptCtx = (state.encrypted
+            && encryptIdx == prependerIdx - 1
+            && encryptCtx.handler() instanceof CipherEncoder)
+            ? encryptCtx
+            : null;
         state.prependerCtx = prependerCtx;
         state.compressionThreshold = threshold;
         state.canPreFrame = true;
         if (wasInitialized) {
-            bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep);
+            bumpGlobalIfStateChanged(state, prevActive, prevInterceptor, prevCanPreFrame, prevThresh, prevEnc, prevPrep, prevBatchEnc);
         }
     }
 
@@ -2507,14 +2533,16 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final boolean prevCanPreFrame,
         final int prevThresh,
         final @Nullable ChannelHandlerContext prevEnc,
-        final @Nullable ChannelHandlerContext prevPrep
+        final @Nullable ChannelHandlerContext prevPrep,
+        final @Nullable ChannelHandlerContext prevBatchEnc
     ) {
         if (state.activeInEpoch != prevActive
             || state.hasInterceptor != prevInterceptor
             || state.canPreFrame != prevCanPreFrame
             || state.compressionThreshold != prevThresh
             || state.encoderCtx != prevEnc
-            || state.prependerCtx != prevPrep) {
+            || state.prependerCtx != prevPrep
+            || state.batchEncryptCtx != prevBatchEnc) {
             GLOBAL_STATE_CHANGE_EPOCH.incrementAndGet();
         }
     }
@@ -2529,6 +2557,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         state.activeInEpoch = true;
         state.encoderCtx = null;
         state.prependerCtx = null;
+        state.batchEncryptCtx = null;
         state.compressCtx = null;
         state.compressEncoder = null;
         state.canPreFrame = false;
@@ -2603,6 +2632,11 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
 
         final ChannelHandlerContext encryptCtx = pipeline.context(HandlerNames.ENCRYPT);
         state.encrypted = encryptCtx != null && !encryptCtx.isRemoved();
+        state.batchEncryptCtx = (state.encrypted
+            && names.indexOf(HandlerNames.ENCRYPT) == prependerIdx - 1
+            && encryptCtx.handler() instanceof CipherEncoder)
+            ? encryptCtx
+            : null;
         state.prependerCtx = prependerCtx;
         state.compressionThreshold = threshold;
         state.canPreFrame = true;
@@ -3387,7 +3421,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 if (resolved.canPreFrame && resolved.prependerCtx != null && resolved.waveEpoch != currentEpoch) {
                                     final int slot = batch.getOrCreateEventLoopSlot(candidate.eventLoop());
                                     resolved.eventLoopSlot = slot;
-                                    resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx);
+                                    resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx, resolved.batchEncryptCtx);
                                     resolved.waveEpoch = currentEpoch;
                                 }
                             }
@@ -4265,7 +4299,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                         if (resolved.waveEpoch != currentEpoch) {
                                             final int slot = batch.getOrCreateEventLoopSlot(candidate.eventLoop());
                                             resolved.eventLoopSlot = slot;
-                                            resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx);
+                                            resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx, resolved.batchEncryptCtx);
                                             resolved.waveEpoch = currentEpoch;
                                         }
                                         preFrameCount++;
@@ -4458,7 +4492,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     if (st.waveEpoch != currentEpoch) {
                         final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
                         st.eventLoopSlot = slot;
-                        st.localViewerId = batch.buckets[slot].registerViewer(ch, st.prependerCtx);
+                        st.localViewerId = batch.buckets[slot].registerViewer(ch, st.prependerCtx, st.batchEncryptCtx);
                         st.waveEpoch = currentEpoch;
                     }
                     preFrameCount++;

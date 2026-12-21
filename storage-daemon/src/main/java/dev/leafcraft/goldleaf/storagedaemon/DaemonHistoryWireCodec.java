@@ -91,6 +91,12 @@ public final class DaemonHistoryWireCodec {
     /** Loopback IPC health probe for {@code goldleaf-wake.py} and {@code folia-server} ({@code ADR-043}). */
     public static final int HQ_OP_HEALTH = 0x07;
     public static final int HQ_OP_HEALTH_RESP = 0x87;
+    /** Read-only clip listing ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HQ_OP_CLIP_LIST = 0x09;
+    public static final int HQ_OP_CLIP_LIST_RESP = 0x89;
+    /** Read-only clip bytes fetch ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HQ_OP_CLIP_FETCH = 0x0A;
+    public static final int HQ_OP_CLIP_FETCH_RESP = 0x8A;
 
     // 0x28 Mutating Apply & Maintenance RPC ops
     public static final int HA_OP_OFFLINE_PATCH = 0x04;
@@ -106,6 +112,18 @@ public final class DaemonHistoryWireCodec {
     /** Loopback IPC lock-fenced quiesce/hibernate demotion ({@code STORAGE-03}). */
     public static final int HA_OP_DEMOTE_REGION = 0x08;
     public static final int HA_OP_DEMOTE_REGION_RESP = 0x88;
+    /** Multi-shard clip GOP fragment shipping into {@code GWAL} {@code 0x04} ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HA_OP_CLIP_FRAGMENT_SHIP = 0x09;
+    public static final int HA_OP_CLIP_FRAGMENT_SHIP_RESP = 0x89;
+    /** Clip pin/unpin/purge/retention maintenance ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public static final int HA_OP_CLIP_MAINT = 0x0A;
+    public static final int HA_OP_CLIP_MAINT_RESP = 0x8A;
+
+    // Clip maintenance sub-ops
+    public static final int CLIP_MAINT_PIN = 1;
+    public static final int CLIP_MAINT_UNPIN = 2;
+    public static final int CLIP_MAINT_PURGE = 3;
+    public static final int CLIP_MAINT_SWEEP = 4;
 
     // Storage maintenance sub-ops
     public static final int MAINT_PURGE_EXECUTE = 1;

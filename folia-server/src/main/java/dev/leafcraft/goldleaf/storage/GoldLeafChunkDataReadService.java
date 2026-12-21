@@ -264,7 +264,7 @@ public final class GoldLeafChunkDataReadService implements PaperChunkDataReadSpi
                 }
                 pitr.pinEpoch(snap.epochId());
                 pinnedEpochId = snap.epochId();
-                final int[][] sections = pitr.checkoutChunkVoxels(worldId, chunkX, chunkZ, snap);
+                final int[][] sections = pitr.checkoutChunkVoxelsResolved(worldId, chunkX, chunkZ, snap, -4);
                 if (sections == null) {
                     return Optional.empty();
                 }

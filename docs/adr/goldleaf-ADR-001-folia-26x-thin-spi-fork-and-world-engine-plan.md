@@ -1,7 +1,7 @@
 # goldleaf-ADR-001: Folia `26.3.x` Thin-SPI Fork, Barbell Performance Model, and `.lca` / `LeafShard` World-Engine Plan
 
-**Status:** In Progress
-**Date:** 2026-11-20
+- **Status:** In Progress
+- **Date:** 2026-11-20
 
 ## Context
 

@@ -19,7 +19,7 @@ Release lifecycle, Minecraft rebase targets, storage portability commitments, an
 ## 3. World Data Continuity (`.lca` Exit Guarantee)
 
 - **MIT-licensed specification and library:** `LCA-ICD-3.0` and `api/anvil-api` (`io.github.leafcraftdev:anvil-api`) are licensed under MIT and have no dependency on GoldLeaf, Paper, Folia, or Mojang server classes.
-- **Built-in reversible export:** Every `goldleaf-26.3-<build>.jar` release ships `--goldleaf-migrate --from lca --to mca --verify` for lossless chunk-by-chunk export back to vanilla `.mca`.
+- **Reversible export:** Every `goldleaf-26.3-<build>.jar` release ships `--goldleaf-migrate --from lca --to mca --verify` for lossless chunk-by-chunk export back to vanilla `.mca`.
 - **Non-destructive `.mca` default:** Booting GoldLeaf against existing `.mca` worlds leaves `.mca` region files unmodified (`storage.auto-migrate-mca: false`).
 
 ## 4. Security Fixes and Vulnerability Disclosure

@@ -1,7 +1,7 @@
 # goldleaf-ADR-004: Worldgen Patching Boundary, Ecosystem Build-vs-Adopt Matrix, and Native 26.3+ GPU Offload SPI
 
-**Status:** In Progress
-**Date:** 2026-11-21
+- **Status:** In Progress
+- **Date:** 2026-11-21
 
 ## Context
 

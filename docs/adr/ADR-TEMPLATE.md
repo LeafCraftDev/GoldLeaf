@@ -1,7 +1,7 @@
 # goldleaf-ADR-NNN: Title
 
-**Status:** Proposed | Accepted | Deprecated | Superseded by `goldleaf-ADR-NNN-title.md`
-**Date:** YYYY-MM-DD
+- **Status:** Proposed | Accepted | Deprecated | Superseded by `goldleaf-ADR-NNN-title.md`
+- **Date:** YYYY-MM-DD
 
 ## Context
 

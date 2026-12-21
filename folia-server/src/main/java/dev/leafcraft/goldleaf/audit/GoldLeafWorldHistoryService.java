@@ -20,6 +20,8 @@ import io.github.dailystruggle.anvil.LcaBlockSection;
 import io.github.dailystruggle.anvil.LcaRegionReader;
 import io.github.dailystruggle.anvil.LcaSectionBacking;
 import io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedContainerDelta;
+import io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedEntityRevert;
+import io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedVoxelRevert;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.AuditEvent;
 import io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ConflictPolicy;
@@ -44,10 +46,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -69,11 +74,13 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponentPatch;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
@@ -81,6 +88,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.Container;
+import net.minecraft.world.ItemStackWithSlot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -92,6 +100,8 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.TagValueOutput;
+import net.minecraft.world.level.storage.ValueInput;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -110,6 +120,32 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
     private static final Logger LOGGER = LoggerFactory.getLogger(GoldLeafWorldHistoryService.class);
     private static final int WORKER_THREADS = 2;
     private static final int MAX_WORKER_QUEUE = 4_096;
+    private static final long PLAYERDATA_FENCE_TTL_MS = 30_000L;
+    private static final int HOPPER_DEDUP_SLOTS = 2_048;
+    private static final int HOPPER_DEDUP_MASK = HOPPER_DEDUP_SLOTS - 1;
+    private static final long HOPPER_IDLE_RESET_TICKS = 40L;
+    private static final int HOPPER_REPEAT_SUPPRESS_THRESHOLD = 64;
+    private static final int MAX_TIER2_FARM_RESPAWN_PER_GROUP = 32;
+    public static final String PLAYERDATA_WORLD_ID = "global";
+
+    private record PlayerDataFence(UUID txId, long expiresAtMs) {
+    }
+
+    public static int playerDataRx(final UUID playerId) {
+        return (playerId.hashCode() >>> 10) & 255;
+    }
+
+    public static int playerDataRz(final UUID playerId) {
+        return (playerId.hashCode() >>> 18) & 255;
+    }
+
+    public static int playerDataLocalIdx(final UUID playerId) {
+        return playerId.hashCode() & 1023;
+    }
+
+    public static String playerDataEntryKey(final UUID playerId) {
+        return playerId + ".dat";
+    }
 
     private static final GoldLeafWorldHistoryService GLOBAL = new GoldLeafWorldHistoryService(
         GoldLeafPitrService.global(),
@@ -130,6 +166,9 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, CompletableFuture<LshdHistoryRpcCodec.PlayerDataSyncResponse>> pendingPlayerSyncs =
         new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, PlayerDataFence> activePlayerDataFences = new ConcurrentHashMap<>();
+    private final long[] hopperRepeatKeys = new long[HOPPER_DEDUP_SLOTS];
+    private final long[] hopperRepeatState = new long[HOPPER_DEDUP_SLOTS];
     private final LshdHistoryRpcCodec.FragmentReassembler rpcReassembler =
         new LshdHistoryRpcCodec.FragmentReassembler();
     private final java.util.concurrent.atomic.AtomicLong rpcFrameSeq = new java.util.concurrent.atomic.AtomicLong(1L);
@@ -139,6 +178,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
     private volatile @Nullable GoldLeafAuditRollbackCoordinator auditCoordinator;
     private volatile @Nullable StorageDaemonHistoryIpcClient storageDaemonClient;
     private volatile @Nullable GoldLeafShardEngine shardEngine;
+    private volatile @Nullable Path playerDataDirOverrideForTest;
     private volatile BooleanSupplier tickThreadDetector = TickThread::isTickThread;
     private volatile Supplier<PaperCompatStatusSpi.@Nullable Provider> statusProviderSupplier = PaperCompatStatusSpi::get;
 
@@ -158,6 +198,24 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
     /** Overrides the {@link PaperCompatStatusSpi.Provider} lookup (used by unit tests for isolated status rings). */
     public void setStatusProviderSupplierForTest(final @Nullable Supplier<PaperCompatStatusSpi.@Nullable Provider> supplier) {
         this.statusProviderSupplier = supplier != null ? supplier : PaperCompatStatusSpi::get;
+    }
+
+    /** Overrides the {@code playerdata/} directory path (used by unit tests without a running MinecraftServer). */
+    public void setPlayerDataDirForTest(final @Nullable Path dir) {
+        this.playerDataDirOverrideForTest = dir;
+    }
+
+    /** Returns {@code true} if {@code playerId} currently holds a non-expired paired-playerdata 2PC fence. */
+    public boolean isPlayerDataFenced(final UUID playerId) {
+        final PlayerDataFence fence = this.activePlayerDataFences.get(playerId);
+        if (fence == null) {
+            return false;
+        }
+        if (System.currentTimeMillis() > fence.expiresAtMs()) {
+            this.activePlayerDataFences.remove(playerId, fence);
+            return false;
+        }
+        return true;
     }
 
     public GoldLeafWorldHistoryService(
@@ -218,6 +276,11 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             -4
         );
         pitrCoord.setLiveContainerApplier(GoldLeafWorldHistoryService::applyLiveContainersOnRegionThread);
+        pitrCoord.setLiveEntityChunkApplier(GoldLeafWorldHistoryService::applyLiveChunkEntitiesOnRegionThread);
+        this.pitrService.setWorldRootDirSupplier(() -> {
+            final MinecraftServer srv = MinecraftServer.getServer();
+            return srv != null ? srv.storageSource.getLevelPath(net.minecraft.world.level.storage.LevelResource.ROOT) : null;
+        });
 
         final GoldLeafAuditRollbackCoordinator auditCoord = new GoldLeafAuditRollbackCoordinator(
             this.auditService,
@@ -228,10 +291,49 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             daemonClient
         );
         auditCoord.setLiveContainerDeltaApplier(GoldLeafWorldHistoryService::applyLiveContainerDeltasOnRegionThread);
+        auditCoord.setLiveBlockEntityApplier(GoldLeafWorldHistoryService::applyLiveBlockEntitiesOnRegionThread);
+        auditCoord.setLiveEntityRevertApplier(GoldLeafWorldHistoryService::applyLiveEntityRevertsOnRegionThread);
         this.pitrCoordinator = pitrCoord;
         this.auditCoordinator = auditCoord;
         this.pitrService.setEpochCommitListener(
             this.auditService.isActive() ? this.auditService::enqueuePitrEpochCommitted : null
+        );
+        // Wire SUB-06 co-compression hooks: off-tick live .lca base fallback, strict-audit tick
+        // context for Hot-tier elision, and lock-free-handoff elided-epoch resolution (ADR-058).
+        this.pitrService.setLiveBaseChunkProvider(
+            this.pitrService.isActive() ? GoldLeafWorldHistoryService::readLiveBaseChunkVoxelsOffTick : null
+        );
+        this.pitrService.setStrictAuditElisionContext(
+            this.auditService.isActive()
+                ? snapshotHotRetentionHours -> {
+                    if (!this.auditService.isStrictHotRetentionCompatibleWith(snapshotHotRetentionHours)) {
+                        return -1L;
+                    }
+                    final long latestTick = this.auditService.latestRecordedTick();
+                    return latestTick > 0L ? latestTick : -1L;
+                }
+                : null
+        );
+        this.pitrService.setElidedEpochChunkResolver(
+            this.auditService.isActive()
+                ? (pitrEng, worldId, chunkX, chunkZ, snapshot, parentAnchorTick, minSectionY, baseProvider) -> {
+                    final var res = this.auditService.checkoutElidedEpochChunkAtomicOffTick(
+                        new io.github.dailystruggle.anvil.recovery.CrossPlaneRecoveryEngine(),
+                        pitrEng,
+                        worldId,
+                        chunkX,
+                        chunkZ,
+                        snapshot.epochId(),
+                        parentAnchorTick,
+                        minSectionY,
+                        baseProvider
+                    );
+                    if (!res.provenance().allowsAutomaticDiskPersistence() || res.chunkSectionsYzx() == null) {
+                        return null;
+                    }
+                    return res.chunkSectionsYzx();
+                }
+                : null
         );
         dev.leafcraft.goldleaf.storage.GoldLeafCrossPlaneRecoveryService.global().configure(
             config != null && config.history != null ? config.history.recovery : null
@@ -315,6 +417,18 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             final BlockState st = Block.BLOCK_STATE_REGISTRY.byId(id);
             if (st != null) {
                 palette.put(id, formatBlockStateSpec(st));
+            }
+        }
+        final Path pitrRoot = this.pitrService.archiveRoot();
+        final Path auditRoot = this.auditService.archiveRoot();
+        final Path pitrParent = pitrRoot != null ? pitrRoot.getParent() : null;
+        final Path auditParent = auditRoot != null ? auditRoot.getParent() : null;
+        if (pitrParent != null && pitrParent.equals(auditParent)) {
+            try {
+                io.github.dailystruggle.anvil.pitr.LcaPitrCli.writeStatePalette(pitrParent, palette);
+                return;
+            } catch (final IOException ex) {
+                LOGGER.warn("[GoldLeaf-History S-004] Failed writing shared state-palette.tsv under {}", pitrParent, ex);
             }
         }
         this.pitrService.writeStatePaletteManifest(palette);
@@ -419,10 +533,41 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         final BlockState newState,
         final long rootCauseId
     ) {
+        onBlockBreak(level, pos, actorUuid, actorName, oldState, newState, rootCauseId, null);
+    }
+
+    @Override
+    public void onBlockBreak(
+        final ServerLevel level,
+        final BlockPos pos,
+        final @Nullable UUID actorUuid,
+        final String actorName,
+        final BlockState oldState,
+        final BlockState newState,
+        final long rootCauseId,
+        final byte @Nullable [] blockEntityNbt
+    ) {
         if (!this.auditService.isActive()) {
             return;
         }
         final int actorId = this.auditService.resolveOrRegisterActor(actorUuid, actorName);
+        if (blockEntityNbt != null && blockEntityNbt.length > 0) {
+            this.auditService.recordActionWithMetaOnRegionThread(
+                level.dimension().identifier().toString(),
+                level.getGameTime(),
+                pos.getX(),
+                pos.getY(),
+                pos.getZ(),
+                actorId,
+                LcauArchiveFormat.ACTION_BLOCK_BREAK,
+                encodeBlockStateId(oldState),
+                encodeBlockStateId(newState),
+                0,
+                rootCauseId,
+                blockEntityNbt
+            );
+            return;
+        }
         this.auditService.recordActionOnRegionThread(
             level.dimension().identifier().toString(),
             level.getGameTime(),
@@ -448,10 +593,41 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         final BlockState newState,
         final long rootCauseId
     ) {
+        onBlockPlace(level, pos, actorUuid, actorName, oldState, newState, rootCauseId, null);
+    }
+
+    @Override
+    public void onBlockPlace(
+        final ServerLevel level,
+        final BlockPos pos,
+        final @Nullable UUID actorUuid,
+        final String actorName,
+        final BlockState oldState,
+        final BlockState newState,
+        final long rootCauseId,
+        final byte @Nullable [] blockEntityNbt
+    ) {
         if (!this.auditService.isActive()) {
             return;
         }
         final int actorId = this.auditService.resolveOrRegisterActor(actorUuid, actorName);
+        if (blockEntityNbt != null && blockEntityNbt.length > 0) {
+            this.auditService.recordActionWithMetaOnRegionThread(
+                level.dimension().identifier().toString(),
+                level.getGameTime(),
+                pos.getX(),
+                pos.getY(),
+                pos.getZ(),
+                actorId,
+                LcauArchiveFormat.ACTION_BLOCK_PLACE,
+                encodeBlockStateId(oldState),
+                encodeBlockStateId(newState),
+                0,
+                rootCauseId,
+                blockEntityNbt
+            );
+            return;
+        }
         this.auditService.recordActionOnRegionThread(
             level.dimension().identifier().toString(),
             level.getGameTime(),
@@ -477,10 +653,41 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         final BlockState newState,
         final long rootCauseId
     ) {
+        onBlockChange(level, pos, actorUuid, actorName, oldState, newState, rootCauseId, null);
+    }
+
+    @Override
+    public void onBlockChange(
+        final ServerLevel level,
+        final BlockPos pos,
+        final @Nullable UUID actorUuid,
+        final String actorName,
+        final BlockState oldState,
+        final BlockState newState,
+        final long rootCauseId,
+        final byte @Nullable [] blockEntityNbt
+    ) {
         if (!this.auditService.isActive()) {
             return;
         }
         final int actorId = this.auditService.resolveOrRegisterActor(actorUuid, actorName);
+        if (blockEntityNbt != null && blockEntityNbt.length > 0) {
+            this.auditService.recordActionWithMetaOnRegionThread(
+                level.dimension().identifier().toString(),
+                level.getGameTime(),
+                pos.getX(),
+                pos.getY(),
+                pos.getZ(),
+                actorId,
+                LcauArchiveFormat.ACTION_BLOCK_CHANGE,
+                encodeBlockStateId(oldState),
+                encodeBlockStateId(newState),
+                0,
+                rootCauseId,
+                blockEntityNbt
+            );
+            return;
+        }
         this.auditService.recordActionOnRegionThread(
             level.dimension().identifier().toString(),
             level.getGameTime(),
@@ -568,14 +775,28 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         final String entityTypeKey,
         final long rootCauseId
     ) {
-        if (!this.auditService.isActive()) {
+        onEntityKill(level, pos, actorUuid, actorName, entityTypeKey, rootCauseId, null);
+    }
+
+    @Override
+    public void onEntityKill(
+        final ServerLevel level,
+        final BlockPos pos,
+        final @Nullable UUID actorUuid,
+        final String actorName,
+        final String entityTypeKey,
+        final long rootCauseId,
+        final byte @Nullable [] entityNbt
+    ) {
+        if (!this.auditService.isActive()
+            || Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get())) {
             return;
         }
         final int actorId = this.auditService.resolveOrRegisterActor(actorUuid, actorName);
         final String normalizedKey = entityTypeKey != null ? entityTypeKey.trim() : "";
-        final byte[] metaBytes = !normalizedKey.isEmpty()
-            ? normalizedKey.getBytes(StandardCharsets.UTF_8)
-            : null;
+        final byte[] metaBytes = (entityNbt != null && entityNbt.length > 0)
+            ? entityNbt
+            : (!normalizedKey.isEmpty() ? normalizedKey.getBytes(StandardCharsets.UTF_8) : null);
         this.auditService.recordActionWithMetaOnRegionThread(
             level.dimension().identifier().toString(),
             level.getGameTime(),
@@ -586,7 +807,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             LcauArchiveFormat.ACTION_ENTITY_KILL,
             parseNonNegativeIntOrHash(normalizedKey),
             0,
-            0,
+            1,
             rootCauseId,
             metaBytes
         );
@@ -601,14 +822,28 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         final String entityTypeKey,
         final long rootCauseId
     ) {
-        if (!this.auditService.isActive()) {
+        onHangingPlace(level, pos, actorUuid, actorName, entityTypeKey, rootCauseId, null);
+    }
+
+    @Override
+    public void onHangingPlace(
+        final ServerLevel level,
+        final BlockPos pos,
+        final @Nullable UUID actorUuid,
+        final String actorName,
+        final String entityTypeKey,
+        final long rootCauseId,
+        final byte @Nullable [] entityNbt
+    ) {
+        if (!this.auditService.isActive()
+            || Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get())) {
             return;
         }
         final int actorId = this.auditService.resolveOrRegisterActor(actorUuid, actorName);
         final String normalizedKey = entityTypeKey != null ? entityTypeKey.trim() : "";
-        final byte[] metaBytes = !normalizedKey.isEmpty()
-            ? normalizedKey.getBytes(StandardCharsets.UTF_8)
-            : null;
+        final byte[] metaBytes = (entityNbt != null && entityNbt.length > 0)
+            ? entityNbt
+            : (!normalizedKey.isEmpty() ? normalizedKey.getBytes(StandardCharsets.UTF_8) : null);
         this.auditService.recordActionWithMetaOnRegionThread(
             level.dimension().identifier().toString(),
             level.getGameTime(),
@@ -619,7 +854,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             LcauArchiveFormat.ACTION_HANGING_PLACE,
             0,
             parseNonNegativeIntOrHash(normalizedKey),
-            0,
+            1,
             rootCauseId,
             metaBytes
         );
@@ -634,14 +869,28 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         final String entityTypeKey,
         final long rootCauseId
     ) {
-        if (!this.auditService.isActive()) {
+        onHangingBreak(level, pos, actorUuid, actorName, entityTypeKey, rootCauseId, null);
+    }
+
+    @Override
+    public void onHangingBreak(
+        final ServerLevel level,
+        final BlockPos pos,
+        final @Nullable UUID actorUuid,
+        final String actorName,
+        final String entityTypeKey,
+        final long rootCauseId,
+        final byte @Nullable [] entityNbt
+    ) {
+        if (!this.auditService.isActive()
+            || Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get())) {
             return;
         }
         final int actorId = this.auditService.resolveOrRegisterActor(actorUuid, actorName);
         final String normalizedKey = entityTypeKey != null ? entityTypeKey.trim() : "";
-        final byte[] metaBytes = !normalizedKey.isEmpty()
-            ? normalizedKey.getBytes(StandardCharsets.UTF_8)
-            : null;
+        final byte[] metaBytes = (entityNbt != null && entityNbt.length > 0)
+            ? entityNbt
+            : (!normalizedKey.isEmpty() ? normalizedKey.getBytes(StandardCharsets.UTF_8) : null);
         this.auditService.recordActionWithMetaOnRegionThread(
             level.dimension().identifier().toString(),
             level.getGameTime(),
@@ -652,7 +901,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             LcauArchiveFormat.ACTION_HANGING_BREAK,
             parseNonNegativeIntOrHash(normalizedKey),
             0,
-            0,
+            1,
             rootCauseId,
             metaBytes
         );
@@ -740,8 +989,14 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
                 }
                 this.pitrService.stageChunkVoxelsOffTick(normWorld, chunkX, chunkZ, sections);
             }
-            final Map<String, byte[]> blockEntities = LcaRegionStorageProvider.extractBlockEntitiesForPitr(uncompressedChunkNbt);
-            if (!blockEntities.isEmpty()) {
+            final Map<String, byte[]> layer1Entries = new LinkedHashMap<>(
+                LcaRegionStorageProvider.extractBlockEntitiesForPitr(root)
+            );
+            final byte[] biomesPayload = LcaRegionStorageProvider.extractBiomesForPitr(root);
+            if (biomesPayload != null && biomesPayload.length > 0) {
+                layer1Entries.put(io.github.dailystruggle.anvil.pitr.LcaPitrCli.BIOMES_METADATA_KEY, biomesPayload);
+            }
+            if (!layer1Entries.isEmpty()) {
                 final int localIdx = ((chunkZ & 31) << 5) | (chunkX & 31);
                 this.pitrService.stageLayerNbtOffTick(
                     LcpArchiveFormat.LAYER_BLOCK_ENTITY_TICK,
@@ -749,7 +1004,7 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
                     chunkX >> 5,
                     chunkZ >> 5,
                     localIdx,
-                    blockEntities
+                    layer1Entries
                 );
             }
         } catch (final IOException ex) {
@@ -789,15 +1044,54 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         final int signedDelta,
         final long rootCauseId
     ) {
+        onContainerTransfer(level, pos, actorUuid, actorName, itemRegistryId, signedDelta, rootCauseId, null);
+    }
+
+    @Override
+    public void onContainerTransfer(
+        final ServerLevel level,
+        final BlockPos pos,
+        final @Nullable UUID actorUuid,
+        final String actorName,
+        final int itemRegistryId,
+        final int signedDelta,
+        final long rootCauseId,
+        final byte @Nullable [] itemComponentNbt
+    ) {
         if (!this.auditService.isActive()
             || signedDelta == 0
             || Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get())) {
+            return;
+        }
+        // Exclude repeating plain-item transfers in hopper clocks / looped hopper minecart farms
+        // (custom-component items and player clicks are never suppressed).
+        if (actorUuid == null
+            && "#hopper".equals(actorName)
+            && (itemComponentNbt == null || itemComponentNbt.length == 0)
+            && shouldSuppressRepeatingPlainHopper(pos.asLong(), itemRegistryId, level.getGameTime())) {
             return;
         }
         final int actorId = this.auditService.resolveOrRegisterActor(actorUuid, actorName);
         final int action = signedDelta > 0
             ? LcauArchiveFormat.ACTION_CONTAINER_ADD
             : LcauArchiveFormat.ACTION_CONTAINER_REMOVE;
+        if (itemComponentNbt != null && itemComponentNbt.length > 0) {
+            this.auditService.recordActionWithMetaOnRegionThread(
+                level.dimension().identifier().toString(),
+                level.getGameTime(),
+                pos.getX(),
+                pos.getY(),
+                pos.getZ(),
+                actorId,
+                action,
+                itemRegistryId,
+                0,
+                Math.abs(signedDelta),
+                rootCauseId,
+                itemComponentNbt
+            );
+            return;
+        }
         this.auditService.recordActionOnRegionThread(
             level.dimension().identifier().toString(),
             level.getGameTime(),
@@ -886,18 +1180,69 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             return;
         }
         final byte[] copy = compressedNbt.clone();
-        final int hash = playerId.hashCode();
-        final int localIdx = hash & 1023;
-        final int rx = (hash >>> 10) & 255;
-        final int rz = (hash >>> 18) & 255;
+        final int rx = playerDataRx(playerId);
+        final int rz = playerDataRz(playerId);
+        final int localIdx = playerDataLocalIdx(playerId);
+        final String key = playerDataEntryKey(playerId);
         offTickExecutor().execute(() -> this.pitrService.stageLayerNbtOffTick(
             LcpArchiveFormat.LAYER_PLAYERDATA,
-            "global",
+            PLAYERDATA_WORLD_ID,
             rx,
             rz,
             localIdx,
-            Map.of(playerId + ".dat", copy)
+            Map.of(key, GoldLeafPitrService.stripGzipIfPresent(copy))
         ));
+    }
+
+    @Override
+    public void onPlayerAuxDataSaved(final UUID playerId, final String relativePath, final byte[] data) {
+        if (!this.pitrService.isActive()
+            || playerId == null
+            || relativePath == null
+            || relativePath.isBlank()
+            || data == null
+            || data.length == 0) {
+            return;
+        }
+        final byte[] copy = data.clone();
+        final int rx = playerDataRx(playerId);
+        final int rz = playerDataRz(playerId);
+        final int localIdx = playerDataLocalIdx(playerId);
+        offTickExecutor().execute(() -> this.pitrService.stageLayerNbtOffTick(
+            LcpArchiveFormat.LAYER_PLAYERDATA,
+            PLAYERDATA_WORLD_ID,
+            rx,
+            rz,
+            localIdx,
+            Map.of(relativePath, copy)
+        ));
+    }
+
+    /**
+     * Zero-allocation repeating plain-item hopper suppressor ({@code 32 KiB} fixed table): uses an
+     * idle-timeout sliding streak ({@value #HOPPER_IDLE_RESET_TICKS} ticks idle resets) so a normal
+     * single-stack transfer ({@code <= 64} items) is never clipped while continuous looped hopper
+     * and hopper-minecart farm streams ({@code > 64} consecutive transfers) are suppressed.
+     */
+    boolean shouldSuppressRepeatingPlainHopper(
+        final long packedPos,
+        final int itemRegistryId,
+        final long gameTick
+    ) {
+        final long key = (packedPos ^ (((long) itemRegistryId) * 0x9E37_79B9_7F4A_7C15L)) | 1L;
+        final int slot = (int) ((key ^ (key >>> 32)) & HOPPER_DEDUP_MASK);
+        final long prevKey = this.hopperRepeatKeys[slot];
+        final long prevState = this.hopperRepeatState[slot];
+        final long lastTick = prevState >>> 16;
+        final int streak = (int) (prevState & 0xFFFFL);
+        if (prevKey != key || gameTick < lastTick || (gameTick - lastTick) > HOPPER_IDLE_RESET_TICKS) {
+            this.hopperRepeatKeys[slot] = key;
+            this.hopperRepeatState[slot] = (gameTick << 16) | 1L;
+            return false;
+        }
+        final int nextStreak = Math.min(0xFFFF, streak + 1);
+        this.hopperRepeatState[slot] = (gameTick << 16) | (nextStreak & 0xFFFFL);
+        return nextStreak > HOPPER_REPEAT_SUPPRESS_THRESHOLD;
     }
 
     // ---- WorldHistoryService ----
@@ -2081,7 +2426,9 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
             }
             final int chunkX = Math.floorDiv(x, 16);
             final int chunkZ = Math.floorDiv(z, 16);
-            final int[][] sections = this.pitrService.checkoutChunkVoxels(worldId, chunkX, chunkZ, snap);
+            final int[][] sections = this.pitrService.checkoutChunkVoxelsResolved(
+                worldId, chunkX, chunkZ, snap, minSectionY
+            );
             if (sections == null) {
                 return new TemporalBlockResult(
                     TemporalReadOutcome.NOT_FOUND,
@@ -2256,6 +2603,32 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
     }
 
     /**
+     * Off-tick {@link io.github.dailystruggle.anvil.pitr.LcpArchiveEngine.BaseChunkVoxelProvider}
+     * backing {@code SUB-06} copy-on-first-edit untouched-chunk fallback ({@code goldleaf-ADR-058},
+     * {@code S-005}). Rejects tick threads fail-closed.
+     */
+    public static int @Nullable [][] readLiveBaseChunkVoxelsOffTick(
+        final String worldId,
+        final int chunkX,
+        final int chunkZ
+    ) throws IOException {
+        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+            throw new IllegalStateException(
+                "S-005 violation: readLiveBaseChunkVoxelsOffTick called on tick thread"
+            );
+        }
+        final int[][] fromServer = readLiveOrColdChunkVoxels(worldId, chunkX, chunkZ);
+        if (fromServer != null) {
+            return fromServer;
+        }
+        final LcaRegionStorageProvider directProvider = LcaResidencyManager.global().getStorageProvider(worldId);
+        if (directProvider == null || directProvider.isClosed()) {
+            return null;
+        }
+        return directProvider.readChunkVoxelsDirectOffTick(chunkX, chunkZ);
+    }
+
+    /**
      * Reads current chunk block-state IDs for {@link GoldLeafPitrRestoreCoordinator} from either a
      * loaded {@link LevelChunk} or directly off-tick from cold {@code .lca} storage without
      * hydrating unloaded chunks ({@code S-005}).
@@ -2425,6 +2798,9 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
                     return;
                 }
                 for (final Map.Entry<String, byte[]> entry : snapshotCopy.entrySet()) {
+                    if (io.github.dailystruggle.anvil.pitr.LcaPitrCli.BIOMES_METADATA_KEY.equals(entry.getKey())) {
+                        continue;
+                    }
                     try {
                         final CompoundTag tag = NbtIo.read(
                             new DataInputStream(new ByteArrayInputStream(entry.getValue())),
@@ -2542,16 +2918,18 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
                                 skippedUnavailable.incrementAndGet();
                                 continue;
                             }
+                            final ItemStack template = buildItemStackWithComponents(level, item, 1, delta.metaBytes());
                             final int requested = Math.abs(delta.signedDelta());
                             final int appliedCount = delta.signedDelta() > 0
-                                ? addItemsToContainer(container, item, requested)
-                                : removeItemsFromContainer(container, item, requested);
+                                ? addItemsToContainer(container, template, requested)
+                                : removeItemsFromContainer(container, template, requested);
                             if (appliedCount > 0) {
                                 container.setChanged();
                                 applied.incrementAndGet();
                                 inverses.add(new PlannedContainerDelta(
                                     delta.x(), delta.y(), delta.z(), delta.itemStateId(),
-                                    delta.signedDelta() > 0 ? -appliedCount : appliedCount
+                                    delta.signedDelta() > 0 ? -appliedCount : appliedCount,
+                                    delta.metaBytes()
                                 ));
                             } else {
                                 skippedUnavailable.incrementAndGet();
@@ -2587,13 +2965,44 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         );
     }
 
-    private static int addItemsToContainer(final Container container, final Item item, final int amount) {
+    private static ItemStack buildItemStackWithComponents(
+        final ServerLevel level,
+        final Item item,
+        final int count,
+        final byte @Nullable [] metaBytes
+    ) {
+        final ItemStack stack = new ItemStack(item, count);
+        if (metaBytes == null || metaBytes.length == 0) {
+            return stack;
+        }
+        try {
+            final CompoundTag tag = NbtIo.read(
+                new DataInputStream(new ByteArrayInputStream(metaBytes)),
+                NbtAccounter.unlimitedHeap()
+            );
+            if (tag != null && !tag.isEmpty()) {
+                final DataComponentPatch patch = DataComponentPatch.CODEC.parse(
+                    level.registryAccess().createSerializationContext(NbtOps.INSTANCE),
+                    tag
+                ).resultOrPartial(err -> LOGGER.warn("[GoldLeaf-Audit S-004] Failed decoding container item components: {}", err))
+                    .orElse(DataComponentPatch.EMPTY);
+                if (!patch.isEmpty()) {
+                    stack.applyComponentsAndValidate(patch);
+                }
+            }
+        } catch (final IOException | RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-Audit S-004] Failed deserializing container item components; falling back to plain item", ex);
+        }
+        return stack;
+    }
+
+    private static int addItemsToContainer(final Container container, final ItemStack template, final int amount) {
         int remaining = amount;
         final int size = container.getContainerSize();
         final int containerMax = container.getMaxStackSize();
         for (int slot = 0; slot < size && remaining > 0; slot++) {
             final ItemStack existing = container.getItem(slot);
-            if (!existing.isEmpty() && existing.is(item)) {
+            if (!existing.isEmpty() && ItemStack.isSameItemSameComponents(existing, template)) {
                 final int max = Math.min(containerMax, existing.getMaxStackSize());
                 final int space = max - existing.getCount();
                 if (space > 0) {
@@ -2606,25 +3015,429 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         }
         for (int slot = 0; slot < size && remaining > 0; slot++) {
             if (container.getItem(slot).isEmpty()) {
-                final ItemStack probe = new ItemStack(item, 1);
+                final ItemStack probe = template.copyWithCount(1);
                 if (!container.canPlaceItem(slot, probe)) {
                     continue;
                 }
                 final int max = Math.min(containerMax, probe.getMaxStackSize());
                 final int add = Math.min(max, remaining);
-                container.setItem(slot, new ItemStack(item, add));
+                container.setItem(slot, template.copyWithCount(add));
                 remaining -= add;
             }
         }
         return amount - remaining;
     }
 
-    private static int removeItemsFromContainer(final Container container, final Item item, final int amount) {
+    /**
+     * Restores serialized {@link BlockEntity} NBT captured prior to block breaks on owning Folia
+     * region threads ({@code F-001}), gating {@link Container} block entities behind
+     * {@link ContainerPolicy} while restoring non-container block entities (signs, banners,
+     * spawners, beacons, lecterns) directly and capturing pre-op NBT for undo.
+     */
+    public static CompletableFuture<GoldLeafAuditRollbackCoordinator.BlockEntityApplyResult>
+        applyLiveBlockEntitiesOnRegionThread(
+            final String worldId,
+            final @Nullable UUID actorUuid,
+            final List<PlannedVoxelRevert> blockEntities,
+            final ContainerPolicy containerPolicy,
+            final ClaimVerifier claimVerifier
+        ) {
+        if (blockEntities == null || blockEntities.isEmpty()) {
+            return CompletableFuture.completedFuture(GoldLeafAuditRollbackCoordinator.BlockEntityApplyResult.EMPTY);
+        }
+        final ServerLevel level = findServerLevel(worldId);
+        final org.bukkit.Server bukkit = org.bukkit.Bukkit.getServer();
+        if (level == null || level.getWorld() == null || bukkit == null) {
+            return CompletableFuture.completedFuture(GoldLeafAuditRollbackCoordinator.BlockEntityApplyResult.EMPTY);
+        }
+        final Map<Long, List<PlannedVoxelRevert>> byChunk = new LinkedHashMap<>();
+        for (final PlannedVoxelRevert rev : blockEntities) {
+            if (rev.restoreBlockEntityNbt() == null || rev.restoreBlockEntityNbt().length == 0) {
+                continue;
+            }
+            final long ck = (((long) Math.floorDiv(rev.z(), 16)) << 32)
+                | (Math.floorDiv(rev.x(), 16) & 0xFFFF_FFFFL);
+            byChunk.computeIfAbsent(ck, ignored -> new ArrayList<>()).add(rev);
+        }
+        if (byChunk.isEmpty()) {
+            return CompletableFuture.completedFuture(GoldLeafAuditRollbackCoordinator.BlockEntityApplyResult.EMPTY);
+        }
+        final boolean allowContainerNbt = containerPolicy == ContainerPolicy.FORCE_WITH_AUDIT
+            || containerPolicy == ContainerPolicy.PAIRED_PLAYERDATA;
+        final AtomicInteger applied = new AtomicInteger();
+        final AtomicInteger skippedClaims = new AtomicInteger();
+        final AtomicInteger quarantined = new AtomicInteger();
+        final List<PlannedVoxelRevert> inverses = new CopyOnWriteArrayList<>();
+        final List<CompletableFuture<Void>> futures = new ArrayList<>(byChunk.size());
+        final org.bukkit.World bukkitWorld = level.getWorld();
+
+        for (final Map.Entry<Long, List<PlannedVoxelRevert>> entry : byChunk.entrySet()) {
+            final int cx = (int) entry.getKey().longValue();
+            final int cz = (int) (entry.getKey().longValue() >>> 32);
+            final List<PlannedVoxelRevert> chunkOps = List.copyOf(entry.getValue());
+            final CompletableFuture<Void> fut = new CompletableFuture<>();
+            futures.add(fut);
+            bukkit.getRegionScheduler().execute(dummyOwnerPlugin(), bukkitWorld, cx, cz, () -> {
+                final boolean prevSuppress =
+                    Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get());
+                GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(Boolean.TRUE);
+                try {
+                    final ChunkAccess loaded = level.getChunkIfLoadedImmediately(cx, cz);
+                    if (!(loaded instanceof LevelChunk lc)) {
+                        return;
+                    }
+                    for (final PlannedVoxelRevert rev : chunkOps) {
+                        if (claimVerifier != null
+                            && !claimVerifier.canModifyBlock(actorUuid, worldId, rev.x(), rev.y(), rev.z())) {
+                            skippedClaims.incrementAndGet();
+                            continue;
+                        }
+                        final BlockPos pos = new BlockPos(rev.x(), rev.y(), rev.z());
+                        final BlockEntity existing = lc.getBlockEntity(pos);
+                        if (existing == null) {
+                            continue;
+                        }
+                        if (existing instanceof Container && !allowContainerNbt) {
+                            if (containerPolicy == ContainerPolicy.QUARANTINE_DIFF) {
+                                quarantined.incrementAndGet();
+                            }
+                            continue;
+                        }
+                        try {
+                            final ByteArrayOutputStream preOut = new ByteArrayOutputStream(256);
+                            try (DataOutputStream dos = new DataOutputStream(preOut)) {
+                                NbtIo.write(existing.saveWithFullMetadata(level.registryAccess()), dos);
+                            }
+                            final CompoundTag restoreTag = NbtIo.read(
+                                new DataInputStream(new ByteArrayInputStream(rev.restoreBlockEntityNbt())),
+                                NbtAccounter.unlimitedHeap()
+                            );
+                            if (restoreTag != null) {
+                                existing.loadWithComponents(
+                                    TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), restoreTag)
+                                );
+                                existing.setChanged();
+                                applied.incrementAndGet();
+                                inverses.add(new PlannedVoxelRevert(
+                                    rev.x(), rev.y(), rev.z(), rev.expectedCurrentState(), rev.targetState(),
+                                    preOut.toByteArray()
+                                ));
+                            }
+                        } catch (final IOException | RuntimeException ex) {
+                            LOGGER.warn("[GoldLeaf-Audit S-004] Failed restoring BlockEntity NBT at {}", pos, ex);
+                        }
+                    }
+                } finally {
+                    GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(prevSuppress);
+                    fut.complete(null);
+                }
+            });
+        }
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).thenApply(ignored ->
+            new GoldLeafAuditRollbackCoordinator.BlockEntityApplyResult(
+                applied.get(), skippedClaims.get(), quarantined.get(), List.copyOf(inverses)
+            )
+        );
+    }
+
+    /**
+     * Replays selective entity kill/hanging-break respawns (preserving {@code Pos}, {@code Motion}
+     * velocity, {@code Passengers}, and equipment/trades with UUID deduplication) and hanging-place
+     * removals on owning Folia region threads ({@code F-001}, {@code S-003}).
+     */
+    public static CompletableFuture<GoldLeafAuditRollbackCoordinator.EntityRevertApplyResult>
+        applyLiveEntityRevertsOnRegionThread(
+            final String worldId,
+            final @Nullable UUID actorUuid,
+            final List<PlannedEntityRevert> entityReverts,
+            final ContainerPolicy containerPolicy,
+            final ClaimVerifier claimVerifier
+        ) {
+        if (entityReverts == null || entityReverts.isEmpty()) {
+            return CompletableFuture.completedFuture(GoldLeafAuditRollbackCoordinator.EntityRevertApplyResult.EMPTY);
+        }
+        final ServerLevel level = findServerLevel(worldId);
+        final org.bukkit.Server bukkit = org.bukkit.Bukkit.getServer();
+        if (level == null || level.getWorld() == null || bukkit == null) {
+            return CompletableFuture.completedFuture(GoldLeafAuditRollbackCoordinator.EntityRevertApplyResult.EMPTY);
+        }
+        final Map<Long, List<PlannedEntityRevert>> byChunk = new LinkedHashMap<>();
+        for (final PlannedEntityRevert er : entityReverts) {
+            final long ck = (((long) Math.floorDiv(er.z(), 16)) << 32)
+                | (Math.floorDiv(er.x(), 16) & 0xFFFF_FFFFL);
+            byChunk.computeIfAbsent(ck, ignored -> new ArrayList<>()).add(er);
+        }
+        final boolean allowContainerEntities = containerPolicy == ContainerPolicy.FORCE_WITH_AUDIT
+            || containerPolicy == ContainerPolicy.PAIRED_PLAYERDATA;
+        final AtomicInteger applied = new AtomicInteger();
+        final AtomicInteger skippedClaims = new AtomicInteger();
+        final AtomicInteger quarantined = new AtomicInteger();
+        final List<PlannedEntityRevert> inverses = new CopyOnWriteArrayList<>();
+        final List<CompletableFuture<Void>> futures = new ArrayList<>(byChunk.size());
+        final org.bukkit.World bukkitWorld = level.getWorld();
+
+        for (final Map.Entry<Long, List<PlannedEntityRevert>> entry : byChunk.entrySet()) {
+            final int cx = (int) entry.getKey().longValue();
+            final int cz = (int) (entry.getKey().longValue() >>> 32);
+            final List<PlannedEntityRevert> chunkOps = List.copyOf(entry.getValue());
+            final CompletableFuture<Void> fut = new CompletableFuture<>();
+            futures.add(fut);
+            bukkit.getRegionScheduler().execute(dummyOwnerPlugin(), bukkitWorld, cx, cz, () -> {
+                final boolean prevSuppress =
+                    Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get());
+                GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(Boolean.TRUE);
+                try {
+                    if (level.getChunkIfLoadedImmediately(cx, cz) == null) {
+                        return;
+                    }
+                    for (final PlannedEntityRevert er : chunkOps) {
+                        if (claimVerifier != null
+                            && !claimVerifier.canModifyBlock(actorUuid, worldId, er.x(), er.y(), er.z())) {
+                            skippedClaims.incrementAndGet();
+                            continue;
+                        }
+                        if (er.action() == LcauArchiveFormat.ACTION_HANGING_PLACE) {
+                            removePlacedHangingEntity(level, er, applied, inverses);
+                        } else if (er.hasBinaryNbt()) {
+                            respawnTier1EntityFromNbt(level, er, allowContainerEntities, containerPolicy, applied, quarantined, inverses);
+                        } else {
+                            respawnTier2PassiveGroup(level, er, applied);
+                        }
+                    }
+                } finally {
+                    GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(prevSuppress);
+                    fut.complete(null);
+                }
+            });
+        }
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).thenApply(ignored ->
+            new GoldLeafAuditRollbackCoordinator.EntityRevertApplyResult(
+                applied.get(), skippedClaims.get(), quarantined.get(), List.copyOf(inverses)
+            )
+        );
+    }
+
+    private static void respawnTier1EntityFromNbt(
+        final ServerLevel level,
+        final PlannedEntityRevert er,
+        final boolean allowContainerEntities,
+        final ContainerPolicy containerPolicy,
+        final AtomicInteger applied,
+        final AtomicInteger quarantined,
+        final List<PlannedEntityRevert> inverses
+    ) {
+        try {
+            final CompoundTag tag = NbtIo.read(
+                new DataInputStream(new ByteArrayInputStream(er.entityNbt())),
+                NbtAccounter.unlimitedHeap()
+            );
+            if (tag == null || tag.isEmpty()) {
+                return;
+            }
+            // Respect ContainerPolicy for container-carrying entities (chest/hopper minecarts, chest boats, chested mounts)
+            final boolean hasContainerItems = tag.contains("Items") && !tag.getListOrEmpty("Items").isEmpty();
+            if (hasContainerItems && !allowContainerEntities) {
+                if (containerPolicy == ContainerPolicy.QUARANTINE_DIFF) {
+                    quarantined.incrementAndGet();
+                }
+                return;
+            }
+            // Guard against duplicating an entity whose UUID is still alive in the level
+            final net.minecraft.world.entity.Entity spawned = net.minecraft.world.entity.EntityType.loadEntityRecursive(
+                TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), tag),
+                level,
+                net.minecraft.world.entity.EntitySpawnReason.LOAD,
+                e -> {
+                    if (level.getEntity(e.getUUID()) != null) {
+                        e.setUUID(UUID.randomUUID());
+                    }
+                    return e;
+                }
+            );
+            if (spawned != null && level.tryAddFreshEntityWithPassengers(spawned)) {
+                applied.incrementAndGet();
+                final byte[] invNbt = PaperHistorySpi.encodeEntityForRollback(spawned);
+                inverses.add(new PlannedEntityRevert(
+                    er.x(), er.y(), er.z(), LcauArchiveFormat.ACTION_HANGING_PLACE,
+                    er.entityTypeId(), er.entityTypeSpec(), 1, invNbt
+                ));
+            }
+        } catch (final IOException | RuntimeException ex) {
+            LOGGER.warn("[GoldLeaf-Audit S-004] Failed respawning Tier 1 entity at ({},{},{})", er.x(), er.y(), er.z(), ex);
+        }
+    }
+
+    private static void removePlacedHangingEntity(
+        final ServerLevel level,
+        final PlannedEntityRevert er,
+        final AtomicInteger applied,
+        final List<PlannedEntityRevert> inverses
+    ) {
+        UUID targetUuid = null;
+        if (er.hasBinaryNbt()) {
+            try {
+                final CompoundTag tag = NbtIo.read(
+                    new DataInputStream(new ByteArrayInputStream(er.entityNbt())),
+                    NbtAccounter.unlimitedHeap()
+                );
+                if (tag != null) {
+                    final int[] arr = tag.getIntArray("UUID").orElse(null);
+                    if (arr != null && arr.length == 4) {
+                        targetUuid = net.minecraft.core.UUIDUtil.uuidFromIntArray(arr);
+                    }
+                }
+            } catch (final IOException ignored) {
+                // Fall back to bounding-box match below
+            }
+        }
+        final net.minecraft.world.phys.AABB box = new net.minecraft.world.phys.AABB(
+            er.x() - 1.5, er.y() - 1.5, er.z() - 1.5,
+            er.x() + 2.5, er.y() + 2.5, er.z() + 2.5
+        );
+        for (final net.minecraft.world.entity.Entity cand : level.getEntities((net.minecraft.world.entity.Entity) null, box, e ->
+            e instanceof net.minecraft.world.entity.decoration.HangingEntity
+                || e instanceof net.minecraft.world.entity.decoration.ArmorStand
+                || e instanceof net.minecraft.world.entity.vehicle.ContainerEntity)) {
+            if (targetUuid != null && !targetUuid.equals(cand.getUUID())) {
+                continue;
+            }
+            final byte[] savedNbt = PaperHistorySpi.encodeEntityForRollback(cand);
+            cand.discard();
+            applied.incrementAndGet();
+            inverses.add(new PlannedEntityRevert(
+                er.x(), er.y(), er.z(), LcauArchiveFormat.ACTION_HANGING_BREAK,
+                er.entityTypeId(), er.entityTypeSpec(), 1, savedNbt
+            ));
+            return;
+        }
+    }
+
+    private static void respawnTier2PassiveGroup(
+        final ServerLevel level,
+        final PlannedEntityRevert er,
+        final AtomicInteger applied
+    ) {
+        if (er.entityTypeSpec().isEmpty()) {
+            return;
+        }
+        final Identifier id = Identifier.tryParse(er.entityTypeSpec());
+        if (id == null || !BuiltInRegistries.ENTITY_TYPE.containsKey(id)) {
+            return;
+        }
+        final net.minecraft.world.entity.EntityType<?> type = BuiltInRegistries.ENTITY_TYPE.getValue(id);
+        // Skip unnamed hostile mobs by default; cap passive farm-animal group respawns to prevent lag bombs
+        if (type.getCategory() == net.minecraft.world.entity.MobCategory.MONSTER) {
+            return;
+        }
+        final int spawnCount = Math.min(MAX_TIER2_FARM_RESPAWN_PER_GROUP, Math.max(1, er.count()));
+        for (int i = 0; i < spawnCount; i++) {
+            final net.minecraft.world.entity.Entity created = type.create(
+                level, net.minecraft.world.entity.EntitySpawnReason.LOAD
+            );
+            if (created != null) {
+                created.setPos(er.x() + 0.5, er.y(), er.z() + 0.5);
+                if (level.addFreshEntity(created)) {
+                    applied.incrementAndGet();
+                }
+            }
+        }
+    }
+
+    /**
+     * Restores Layer 2 {@code entities/} chunk NBT inside {@code [minX..maxX, minY..maxY, minZ..maxZ]}
+     * on the owning Folia region thread ({@code F-001}), skipping any entity UUID already present
+     * in the level so cross-chunk wanderers are never duplicated.
+     */
+    @SuppressWarnings("java:S2583") // Bukkit.getServer() is @NullMarked but null in unit tests/shutdown
+    public static void applyLiveChunkEntitiesOnRegionThread(
+        final String worldId,
+        final int rx,
+        final int rz,
+        final int localChunkIdx,
+        final int minX,
+        final int minY,
+        final int minZ,
+        final int maxX,
+        final int maxY,
+        final int maxZ,
+        final Map<String, byte[]> targetLayer2
+    ) {
+        if (targetLayer2 == null) {
+            return;
+        }
+        final byte[] rawEntities = targetLayer2.get("entities");
+        if (rawEntities == null || rawEntities.length < 4) {
+            return;
+        }
+        final ServerLevel level = findServerLevel(worldId);
+        final org.bukkit.Server bukkit = org.bukkit.Bukkit.getServer();
+        if (level == null || level.getWorld() == null || bukkit == null) {
+            return;
+        }
+        final int chunkX = (rx << 5) | (localChunkIdx & 31);
+        final int chunkZ = (rz << 5) | ((localChunkIdx >>> 5) & 31);
+        final byte[] copy = rawEntities.clone();
+        bukkit.getRegionScheduler().execute(dummyOwnerPlugin(), level.getWorld(), chunkX, chunkZ, () -> {
+            final boolean prevSuppress =
+                Boolean.TRUE.equals(GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.get());
+            GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(Boolean.TRUE);
+            try {
+                if (level.getChunkIfLoadedImmediately(chunkX, chunkZ) == null) {
+                    return;
+                }
+                final CompoundTag chunkTag = NbtIo.read(
+                    new DataInputStream(new ByteArrayInputStream(copy)),
+                    NbtAccounter.unlimitedHeap()
+                );
+                if (chunkTag == null) {
+                    return;
+                }
+                final ListTag entitiesList = chunkTag.getListOrEmpty("Entities");
+                final double bx0 = Math.max(chunkX << 4, minX);
+                final double bx1 = Math.min((chunkX << 4) + 16, maxX + 1.0);
+                final double bz0 = Math.max(chunkZ << 4, minZ);
+                final double bz1 = Math.min((chunkZ << 4) + 16, maxZ + 1.0);
+                final net.minecraft.world.phys.AABB box = new net.minecraft.world.phys.AABB(
+                    bx0, minY, bz0, bx1, maxY + 1.0, bz1
+                );
+                // Discard post-target non-player entities inside the rewound box before restoring epoch T entities
+                for (final net.minecraft.world.entity.Entity existing : level.getEntities((net.minecraft.world.entity.Entity) null, box, e ->
+                    !(e instanceof ServerPlayer))) {
+                    existing.discard();
+                }
+                for (final Tag t : entitiesList) {
+                    if (!(t instanceof CompoundTag entTag)) {
+                        continue;
+                    }
+                    final net.minecraft.world.entity.Entity restored = net.minecraft.world.entity.EntityType.loadEntityRecursive(
+                        TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), entTag),
+                        level,
+                        net.minecraft.world.entity.EntitySpawnReason.LOAD,
+                        e -> e
+                    );
+                    if (restored == null || !box.contains(restored.position())) {
+                        continue;
+                    }
+                    // Skip if entity already wandered to another chunk and still exists in the level (no cross-chunk dupes)
+                    if (level.getEntity(restored.getUUID()) != null) {
+                        continue;
+                    }
+                    level.tryAddFreshEntityWithPassengers(restored);
+                }
+            } catch (final IOException | RuntimeException ex) {
+                LOGGER.warn("[GoldLeaf-PITR S-004] Failed restoring Layer 2 chunk entities for {} ({},{})", worldId, chunkX, chunkZ, ex);
+            } finally {
+                GoldLeafBulkBlockEditService.SUPPRESS_AUDIT_FOR_RESTORE.set(prevSuppress);
+            }
+        });
+    }
+
+    private static int removeItemsFromContainer(final Container container, final ItemStack template, final int amount) {
         int remaining = amount;
         final int size = container.getContainerSize();
         for (int slot = 0; slot < size && remaining > 0; slot++) {
             final ItemStack existing = container.getItem(slot);
-            if (!existing.isEmpty() && existing.is(item)) {
+            if (!existing.isEmpty() && ItemStack.isSameItemSameComponents(existing, template)) {
                 final int take = Math.min(existing.getCount(), remaining);
                 existing.shrink(take);
                 container.setItem(slot, existing.isEmpty() ? ItemStack.EMPTY : existing);
@@ -2727,60 +3540,350 @@ public final class GoldLeafWorldHistoryService implements WorldHistoryService, P
         });
     }
 
-    private CompletableFuture<GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome> dispatchPlayerDataSync(
+    CompletableFuture<GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome> dispatchPlayerDataSync(
         final LshdHistoryRpcCodec.PlayerDataSyncRequest request
     ) {
         final int phase = request.phase();
-        if (phase == LshdHistoryRpcCodec.PD_PHASE_FENCE_AND_CAPTURE_UNDO
-            || phase == LshdHistoryRpcCodec.PD_PHASE_RELEASE_FENCE_ABORT) {
-            final int state = phase == LshdHistoryRpcCodec.PD_PHASE_FENCE_AND_CAPTURE_UNDO
-                ? LshdHistoryRpcCodec.PD_STATE_ONLINE_FENCED
-                : LshdHistoryRpcCodec.PD_STATE_RELEASED;
+        final UUID playerId = request.targetPlayerUuid();
+        final long now = System.currentTimeMillis();
+        if (phase == LshdHistoryRpcCodec.PD_PHASE_RELEASE_FENCE_ABORT) {
+            this.activePlayerDataFences.remove(playerId);
             return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
                 LshdHistoryRpcCodec.STATUS_OK,
                 new LshdHistoryRpcCodec.PlayerDataSyncResponse(
-                    request.txId(), request.undoId(), request.targetPlayerUuid(), phase, state, 0, "ok"
+                    request.txId(), request.undoId(), playerId, phase, LshdHistoryRpcCodec.PD_STATE_RELEASED, 0, "released"
                 ),
-                "ok"
+                "released"
             ));
         }
-        if (phase == LshdHistoryRpcCodec.PD_PHASE_APPLY_PLAYERDATA && this.pitrService.isActive()) {
+
+        if (phase == LshdHistoryRpcCodec.PD_PHASE_FENCE_AND_CAPTURE_UNDO) {
+            final PlayerDataFence desired = new PlayerDataFence(request.txId(), now + PLAYERDATA_FENCE_TTL_MS);
+            final boolean[] acquired = {false};
+            this.activePlayerDataFences.compute(playerId, (ignored, existing) -> {
+                if (existing != null && existing.expiresAtMs() >= now && !existing.txId().equals(request.txId())) {
+                    return existing;
+                }
+                acquired[0] = true;
+                return desired;
+            });
+            if (!acquired[0]) {
+                return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
+                    LshdHistoryRpcCodec.STATUS_PLAYER_IN_HANDOFF,
+                    new LshdHistoryRpcCodec.PlayerDataSyncResponse(
+                        request.txId(), request.undoId(), playerId, phase,
+                        LshdHistoryRpcCodec.PD_STATE_MID_HANDOFF_ABORT, 0, "player already fenced"
+                    ),
+                    "player already fenced by concurrent paired-playerdata transaction"
+                ));
+            }
             try {
-                final UUID playerId = request.targetPlayerUuid();
-                final int localIdx = Math.floorMod(playerId.hashCode(), 1024);
-                final Map<String, byte[]> layer = this.pitrService.checkoutLayerNbt(
-                    LcpArchiveFormat.LAYER_PLAYERDATA,
-                    "__global__", 0, 0, localIdx, request.targetSnapshotEpochId()
-                );
-                final byte[] dat = layer != null ? layer.get(playerId.toString()) : null;
-                if (dat != null && dat.length > 0) {
-                    final MinecraftServer server = MinecraftServer.getServer();
-                    if (server != null) {
-                        final Path pdDir = server.storageSource.getLevelPath(
-                            net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR
+                final MinecraftServer server = MinecraftServer.getServer();
+                final ServerPlayer online = server != null ? server.getPlayerList().getPlayer(playerId) : null;
+                final byte[] preOpBytes = captureCurrentPlayerDataBytes(playerId, online);
+                int undoEpoch = 0;
+                if (this.pitrService.isActive()) {
+                    final Map<String, byte[]> preOpEntries = new LinkedHashMap<>();
+                    if (preOpBytes != null && preOpBytes.length > 0) {
+                        preOpEntries.put(playerDataEntryKey(playerId), preOpBytes);
+                    }
+                    collectAuxPlayerFilesIfPresent(playerId, preOpEntries);
+                    if (!preOpEntries.isEmpty()) {
+                        this.pitrService.stageLayerNbtOffTick(
+                            LcpArchiveFormat.LAYER_PLAYERDATA,
+                            PLAYERDATA_WORLD_ID,
+                            playerDataRx(playerId),
+                            playerDataRz(playerId),
+                            playerDataLocalIdx(playerId),
+                            preOpEntries
                         );
-                        Files.createDirectories(pdDir);
-                        final Path tmp = pdDir.resolve(playerId + ".dat.pitr.tmp");
-                        final Path dst = pdDir.resolve(playerId + ".dat");
-                        Files.write(tmp, dat);
-                        Files.move(tmp, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                        final EpochSnapshot undoSnap = this.pitrService.flushStagedEpochNow(now, EpochTier.HOT);
+                        if (undoSnap != null) {
+                            undoEpoch = (int) Math.min(Integer.MAX_VALUE, undoSnap.epochId());
+                        }
                     }
                 }
-            } catch (final IOException ex) {
-                LOGGER.warn("[GoldLeaf-PITR S-004] Failed restoring paired playerdata for {}", request.targetPlayerUuid(), ex);
+                final int state = online != null
+                    ? LshdHistoryRpcCodec.PD_STATE_ONLINE_FENCED
+                    : LshdHistoryRpcCodec.PD_STATE_OFFLINE_NOT_HOSTED;
+                return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
+                    LshdHistoryRpcCodec.STATUS_OK,
+                    new LshdHistoryRpcCodec.PlayerDataSyncResponse(
+                        request.txId(), request.undoId(), playerId, phase, state, undoEpoch, "fenced"
+                    ),
+                    "fenced"
+                ));
+            } catch (final IOException | RuntimeException ex) {
+                this.activePlayerDataFences.remove(playerId);
+                LOGGER.warn("[GoldLeaf-PITR S-004] Failed Phase 1 playerdata fence/undo for {}", playerId, ex);
                 return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
                     LshdHistoryRpcCodec.STATUS_INTERNAL_ERROR, null, ex.getMessage()
                 ));
             }
         }
+
+        if (phase == LshdHistoryRpcCodec.PD_PHASE_APPLY_PLAYERDATA && this.pitrService.isActive()) {
+            try {
+                byte[] dat = lookupSavedPlayerDataBytes(playerId, request.targetSnapshotEpochId());
+                if (dat == null || dat.length == 0) {
+                    return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
+                        LshdHistoryRpcCodec.STATUS_NOT_FOUND,
+                        new LshdHistoryRpcCodec.PlayerDataSyncResponse(
+                            request.txId(), request.undoId(), playerId, phase,
+                            LshdHistoryRpcCodec.PD_STATE_OFFLINE_NOT_HOSTED, 0, "no saved playerdata for epoch"
+                        ),
+                        "No saved Layer 3 playerdata found for " + playerId + " at epoch " + request.targetSnapshotEpochId()
+                    ));
+                }
+                final Path pdDir = resolvePlayerDataDirectory();
+                if (pdDir != null) {
+                    writeAtomicWithForce(
+                        pdDir.resolve(playerId + ".dat"),
+                        GoldLeafPitrService.ensureGzipForVanillaDat(dat)
+                    );
+                    restoreAuxPlayerFiles(playerId, request.targetSnapshotEpochId(), pdDir);
+                }
+                final MinecraftServer server = MinecraftServer.getServer();
+                final ServerPlayer online = server != null ? server.getPlayerList().getPlayer(playerId) : null;
+                if (online != null) {
+                    reloadOnlinePlayerInventory(online, dat);
+                }
+                return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
+                    LshdHistoryRpcCodec.STATUS_OK,
+                    new LshdHistoryRpcCodec.PlayerDataSyncResponse(
+                        request.txId(), request.undoId(), playerId, phase,
+                        LshdHistoryRpcCodec.PD_STATE_ONLINE_APPLIED, 0, "applied"
+                    ),
+                    "applied"
+                ));
+            } catch (final IOException | RuntimeException ex) {
+                LOGGER.warn("[GoldLeaf-PITR S-004] Failed restoring paired playerdata for {}", playerId, ex);
+                return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
+                    LshdHistoryRpcCodec.STATUS_INTERNAL_ERROR, null, ex.getMessage()
+                ));
+            } finally {
+                this.activePlayerDataFences.remove(playerId);
+            }
+        }
         return CompletableFuture.completedFuture(new GoldLeafPitrRestoreCoordinator.PlayerDataSyncOutcome(
-            LshdHistoryRpcCodec.STATUS_OK,
+            LshdHistoryRpcCodec.STATUS_POLICY_DISABLED,
             new LshdHistoryRpcCodec.PlayerDataSyncResponse(
-                request.txId(), request.undoId(), request.targetPlayerUuid(),
-                phase, LshdHistoryRpcCodec.PD_STATE_ONLINE_APPLIED, 0, "applied"
+                request.txId(), request.undoId(), playerId, phase, LshdHistoryRpcCodec.PD_STATE_RELEASED, 0, "inactive"
             ),
-            "applied"
+            "PITR snapshots inactive"
         ));
+    }
+
+    private @Nullable Path resolvePlayerDataDirectory() {
+        final Path override = this.playerDataDirOverrideForTest;
+        if (override != null) {
+            return override;
+        }
+        final MinecraftServer server = MinecraftServer.getServer();
+        return server != null
+            ? server.storageSource.getLevelPath(net.minecraft.world.level.storage.LevelResource.PLAYER_DATA_DIR)
+            : null;
+    }
+
+    private byte @Nullable [] lookupSavedPlayerDataBytes(final UUID playerId, final long targetEpochId)
+        throws IOException {
+        final Map<String, byte[]> layer = this.pitrService.checkoutLayerNbt(
+            LcpArchiveFormat.LAYER_PLAYERDATA,
+            PLAYERDATA_WORLD_ID,
+            playerDataRx(playerId),
+            playerDataRz(playerId),
+            playerDataLocalIdx(playerId),
+            targetEpochId
+        );
+        if (layer != null) {
+            final byte[] dat = layer.get(playerDataEntryKey(playerId));
+            if (dat != null && dat.length > 0) {
+                return dat;
+            }
+            final byte[] rawKey = layer.get(playerId.toString());
+            if (rawKey != null && rawKey.length > 0) {
+                return rawKey;
+            }
+        }
+        // Legacy fallback for pre-unification archives written under "__global__" / (0,0)
+        final Map<String, byte[]> legacy = this.pitrService.checkoutLayerNbt(
+            LcpArchiveFormat.LAYER_PLAYERDATA,
+            "__global__",
+            0,
+            0,
+            Math.floorMod(playerId.hashCode(), 1024),
+            targetEpochId
+        );
+        if (legacy != null) {
+            final byte[] dat = legacy.get(playerId.toString());
+            if (dat != null && dat.length > 0) {
+                return dat;
+            }
+            return legacy.get(playerDataEntryKey(playerId));
+        }
+        return null;
+    }
+
+    private void collectAuxPlayerFilesIfPresent(final UUID playerId, final Map<String, byte[]> out)
+        throws IOException {
+        final Path pdDir = resolvePlayerDataDirectory();
+        final Path worldRoot = pdDir != null ? pdDir.getParent() : null;
+        if (worldRoot == null) {
+            return;
+        }
+        final Path advFile = worldRoot.resolve("advancements").resolve(playerId + ".json");
+        if (Files.isRegularFile(advFile)) {
+            out.put("advancements/" + playerId + ".json", Files.readAllBytes(advFile));
+        }
+        final Path statsFile = worldRoot.resolve("stats").resolve(playerId + ".json");
+        if (Files.isRegularFile(statsFile)) {
+            out.put("stats/" + playerId + ".json", Files.readAllBytes(statsFile));
+        }
+    }
+
+    private void restoreAuxPlayerFiles(final UUID playerId, final long targetEpochId, final Path pdDir)
+        throws IOException {
+        final Path worldRoot = pdDir.getParent();
+        if (worldRoot == null) {
+            return;
+        }
+        final Map<String, byte[]> layer = this.pitrService.checkoutLayerNbt(
+            LcpArchiveFormat.LAYER_PLAYERDATA,
+            PLAYERDATA_WORLD_ID,
+            playerDataRx(playerId),
+            playerDataRz(playerId),
+            playerDataLocalIdx(playerId),
+            targetEpochId
+        );
+        if (layer == null) {
+            return;
+        }
+        final byte[] adv = layer.get("advancements/" + playerId + ".json");
+        if (adv != null && adv.length > 0) {
+            writeAtomicWithForce(worldRoot.resolve("advancements").resolve(playerId + ".json"), adv);
+        }
+        final byte[] stats = layer.get("stats/" + playerId + ".json");
+        if (stats != null && stats.length > 0) {
+            writeAtomicWithForce(worldRoot.resolve("stats").resolve(playerId + ".json"), stats);
+        }
+    }
+
+    private static void writeAtomicWithForce(final Path dest, final byte[] bytes) throws IOException {
+        final Path parent = dest.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        final Path tmp = dest.resolveSibling(dest.getFileName() + ".pitr.tmp");
+        try (FileChannel ch = FileChannel.open(
+            tmp,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING
+        )) {
+            final ByteBuffer buf = ByteBuffer.wrap(bytes);
+            while (buf.hasRemaining()) {
+                ch.write(buf);
+            }
+            ch.force(true);
+        }
+        try {
+            Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (final IOException fallback) {
+            Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private byte @Nullable [] captureCurrentPlayerDataBytes(
+        final UUID playerId,
+        final @Nullable ServerPlayer online
+    ) throws IOException {
+        if (online != null) {
+            final CompletableFuture<byte[]> captured = new CompletableFuture<>();
+            final boolean scheduled = online.getBukkitEntity().getScheduler().execute(
+                dummyOwnerPlugin(),
+                () -> {
+                    try {
+                        final TagValueOutput output = TagValueOutput.createWithContext(
+                            ProblemReporter.DISCARDING, online.registryAccess()
+                        );
+                        online.saveWithoutId(output);
+                        final ByteArrayOutputStream baos = new ByteArrayOutputStream(2048);
+                        try (java.io.DataOutputStream dos = new java.io.DataOutputStream(baos)) {
+                            NbtIo.write(output.buildResult(), dos);
+                        }
+                        captured.complete(baos.toByteArray());
+                    } catch (final IOException | RuntimeException ex) {
+                        captured.completeExceptionally(ex);
+                    }
+                },
+                () -> captured.complete(null),
+                1L
+            );
+            if (scheduled) {
+                try {
+                    final byte[] live = captured.get(5L, TimeUnit.SECONDS);
+                    if (live != null && live.length > 0) {
+                        return live;
+                    }
+                } catch (final InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted capturing live playerdata undo snapshot for " + playerId, ie);
+                } catch (final Exception ex) {
+                    LOGGER.warn("[GoldLeaf-PITR S-004] Live playerdata capture failed for {}; falling back to disk", playerId, ex);
+                }
+            }
+        }
+        final Path pdDir = resolvePlayerDataDirectory();
+        if (pdDir != null) {
+            final Path datFile = pdDir.resolve(playerId + ".dat");
+            if (Files.isRegularFile(datFile)) {
+                return GoldLeafPitrService.stripGzipIfPresent(Files.readAllBytes(datFile));
+            }
+        }
+        return null;
+    }
+
+    private static void reloadOnlinePlayerInventory(final ServerPlayer online, final byte[] datBytes)
+        throws IOException {
+        final CompoundTag restoredTag;
+        if (datBytes.length >= 2 && (datBytes[0] & 0xFF) == 0x1F && (datBytes[1] & 0xFF) == 0x8B) {
+            restoredTag = NbtIo.readCompressed(
+                new ByteArrayInputStream(datBytes), NbtAccounter.unlimitedHeap()
+            );
+        } else {
+            try (java.io.DataInputStream dis = new java.io.DataInputStream(new ByteArrayInputStream(datBytes))) {
+                restoredTag = NbtIo.read(dis, NbtAccounter.unlimitedHeap());
+            }
+        }
+        final CompletableFuture<Void> reloaded = new CompletableFuture<>();
+        final boolean scheduled = online.getBukkitEntity().getScheduler().execute(
+            dummyOwnerPlugin(),
+            () -> {
+                try {
+                    final ValueInput input = TagValueInput.create(
+                        ProblemReporter.DISCARDING, online.registryAccess(), restoredTag
+                    );
+                    online.getInventory().load(input.listOrEmpty("Inventory", ItemStackWithSlot.CODEC));
+                    online.getEnderChestInventory().fromSlots(input.listOrEmpty("EnderItems", ItemStackWithSlot.CODEC));
+                    online.containerMenu.broadcastFullState();
+                    reloaded.complete(null);
+                } catch (final RuntimeException ex) {
+                    reloaded.completeExceptionally(ex);
+                }
+            },
+            () -> reloaded.complete(null),
+            1L
+        );
+        if (scheduled) {
+            try {
+                reloaded.get(5L, TimeUnit.SECONDS);
+            } catch (final InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted reloading online inventory for " + online.getUUID(), ie);
+            } catch (final Exception ex) {
+                throw new IOException("Failed reloading online inventory for " + online.getUUID(), ex);
+            }
+        }
     }
 
     private void handleInboundHistoryQueryRpc(final String fromShardId, final byte[] frameBytes) {

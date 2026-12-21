@@ -2835,7 +2835,7 @@ index f3f26db1c7fe6879dedeee470f25a226b32299ef..0d9f1f3e84ec26b697836fe77bf9b090
                      result = player;
                  }
 diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
-index 978667279739bcda6db1e85e3e08071b53e2348c..4886e6dde1f6dc63808a885a9c0d0224abbe59ba 100644
+index 57bf84fab08dd11d11a0a6d5feb0c512976ae53d..4886e6dde1f6dc63808a885a9c0d0224abbe59ba 100644
 --- a/net/minecraft/world/level/NaturalSpawner.java
 +++ b/net/minecraft/world/level/NaturalSpawner.java
 @@ -382,108 +382,87 @@ public final class NaturalSpawner {
@@ -3776,7 +3776,7 @@ index 0ea81fe7225503be0d59e84091653949b57a8170..8d46f1b0507076abd8ffff67c427120d
      public abstract ChunkStatus getPersistedStatus();
  
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 1dab3674a1bb57060a77caa2e485ff79e95fad1e..28d7d1e58f713195256f567ffa4eaef9d5641d47 100644
+index 4f8ca0822bc6c037c50cac7a9fc93b938b2978ec..662b67b9f4717550a240620c8dc646a9606ba453 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -389,7 +389,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

@@ -1,8 +1,8 @@
 # goldleaf-ADR-044: Default-On Lock-Free Paper Plugin Compatibility & Engine-Managed Locality: Global Status Plane, JDK 25 Intake Correction, Configuration-Then-Completion, and Causal Task Ordering
 
-**Status:** Accepted (Implemented: Milestones 1–5; Gates 1A–4A + `devstack/test-paper-compat-acceptance.sh` verified)
-**Date:** 2026-12-12
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:folia-api`, JDK 25), `:bytecode-api` (Java 17 zero-classloading static analysis: `BytecodeCausalGraphScanner`, `BytecodeParityAnalyzers`, `BytecodeCweAnalyzers`), `ADR-113`, `ADR-115`, `goldleaf-ADR-001` (2026-12-09 Hybrid Engine Fork Charter), `goldleaf-ADR-002`, `goldleaf-ADR-003`, `goldleaf-ADR-005`, `goldleaf-ADR-007`, `goldleaf-ADR-009`, `goldleaf-ADR-011`, `goldleaf-ADR-013`, `goldleaf-ADR-015`, `goldleaf-ADR-018`, `goldleaf-ADR-019`, `goldleaf-ADR-024`, `goldleaf-ADR-034`, `goldleaf-ADR-035`, `goldleaf-ADR-036`, `goldleaf-ADR-038`, `goldleaf-ADR-039`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `goldleaf-ADR-042`, `goldleaf-ADR-043`, `S-001..S-007`, `F-001..F-003`.
+- **Status:** Accepted (Implemented: Milestones 1–5; Gates 1A–4A + `devstack/test-paper-compat-acceptance.sh` verified)
+- **Date:** 2026-12-12
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`, `:GoldLeaf:folia-api`, JDK 25), `:bytecode-api` (Java 17 zero-classloading static analysis: `BytecodeCausalGraphScanner`, `BytecodeParityAnalyzers`, `BytecodeCweAnalyzers`), `ADR-113`, `ADR-115`, `goldleaf-ADR-001` (2026-12-09 Hybrid Engine Fork Charter), `goldleaf-ADR-002`, `goldleaf-ADR-003`, `goldleaf-ADR-005`, `goldleaf-ADR-007`, `goldleaf-ADR-009`, `goldleaf-ADR-011`, `goldleaf-ADR-013`, `goldleaf-ADR-015`, `goldleaf-ADR-018`, `goldleaf-ADR-019`, `goldleaf-ADR-024`, `goldleaf-ADR-034`, `goldleaf-ADR-035`, `goldleaf-ADR-036`, `goldleaf-ADR-038`, `goldleaf-ADR-039`, `goldleaf-ADR-040`, `goldleaf-ADR-041`, `goldleaf-ADR-042`, `goldleaf-ADR-043`, `S-001..S-007`, `F-001..F-003`.
 
 ---
 

@@ -1,7 +1,7 @@
 # goldleaf-ADR-006: Native Read-Only Region Phase Telemetry and Cumulative Chunk Activity Counter SPI
 
-**Status:** Accepted (Revised: Read-Only; `ChunkExecutionMask` Removed)
-**Date:** 2026-11-21 (Revised 2026-12-18)
+- **Status:** Accepted (Revised: Read-Only; `ChunkExecutionMask` Removed)
+- **Date:** 2026-11-21 (Revised 2026-12-18)
 
 ## Context
 

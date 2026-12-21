@@ -2675,6 +2675,123 @@ static int test_pitr_audit_codecs_and_secded_bounds(void) {
     return 0;
 }
 
+static int test_aes128_cfb8(void) {
+    ASSERT_EQ_I32(GL_ERR_NULL, gl_aes128_cfb8_init(NULL, NULL, NULL), "aes_init_null");
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_aes128_cfb8_encrypt_1way((uint8_t*)1, (uint8_t*)1, -1), "aes_enc_neg");
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_aes128_cfb8_decrypt_1way((uint8_t*)1, (uint8_t*)1, -1), "aes_dec_neg");
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_aes128_cfb8_encrypt_batch(NULL, NULL, NULL, -1), "aes_batch_neg");
+    ASSERT_EQ_I32(GL_ERR_INVALID_ARG, gl_aes128_cfb8_encrypt_shared_batch(NULL, NULL, NULL, -1, 1), "aes_shared_neg");
+    gl_aes128_cfb8_wipe(NULL);
+
+    if ((gl_aes128_cfb8_caps() & GL_AES_CAP_AESNI) == 0u) {
+        return 0;
+    }
+
+    /* NIST SP 800-38A F.3.13 CFB8-AES128.Encrypt known-answer test vector (18 bytes). */
+    const uint8_t nist_key[16] = {
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+        0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c
+    };
+    const uint8_t nist_iv[16] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+    };
+    const uint8_t nist_pt[18] = {
+        0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+        0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+        0xae, 0x2d
+    };
+    const uint8_t nist_ct[18] = {
+        0x3b, 0x79, 0x42, 0x4c, 0x9c, 0x0d, 0xd4, 0x36,
+        0xba, 0xce, 0x9e, 0x0e, 0xd4, 0x58, 0x6a, 0x4f,
+        0x32, 0xb9
+    };
+
+    uint8_t ctx[GL_AES128_CFB8_CTX_BYTES];
+    uint8_t dctx[GL_AES128_CFB8_CTX_BYTES];
+    uint8_t buf[18];
+    memcpy(buf, nist_pt, sizeof(buf));
+    ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_init(ctx, nist_key, nist_iv), "aes_nist_init");
+    ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_encrypt_1way(ctx, buf, 18), "aes_nist_enc");
+    if (memcmp(buf, nist_ct, sizeof(buf)) != 0) {
+        fprintf(stderr, "FAIL: NIST SP 800-38A CFB8-AES128 encrypt mismatch\n");
+        return 1;
+    }
+    ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_init(dctx, nist_key, nist_iv), "aes_nist_dinit");
+    ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_decrypt_1way(dctx, buf, 18), "aes_nist_dec");
+    if (memcmp(buf, nist_pt, sizeof(buf)) != 0) {
+        fprintf(stderr, "FAIL: NIST SP 800-38A CFB8-AES128 decrypt mismatch\n");
+        return 1;
+    }
+
+    /* Unequal-length 13-stream batch parity vs 1-way + shared-batch parity. */
+    const int32_t lens[13] = {17, 1024, 3, 256, 1, 127, 512, 512, 64, 19, 300, 128, 777};
+    uint8_t ctx_1way[13][GL_AES128_CFB8_CTX_BYTES];
+    uint8_t ctx_batch[13][GL_AES128_CFB8_CTX_BYTES];
+    uint8_t* ref[13];
+    uint8_t* got[13];
+    uint64_t c_ptrs[13];
+    uint64_t b_ptrs[13];
+    for (int i = 0; i < 13; i++) {
+        uint8_t k[16], iv[16];
+        for (int j = 0; j < 16; j++) {
+            k[j] = (uint8_t)(i * 31 + j * 17 + 3);
+            iv[j] = (uint8_t)((i * 53) ^ (j * 23 + 7));
+        }
+        ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_init(ctx_1way[i], k, iv), "aes_1w_init");
+        ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_init(ctx_batch[i], k, iv), "aes_b_init");
+        ref[i] = (uint8_t*)malloc((size_t)lens[i]);
+        got[i] = (uint8_t*)malloc((size_t)lens[i]);
+        for (int j = 0; j < lens[i]; j++) {
+            ref[i][j] = got[i][j] = (uint8_t)((j * 41 + i * 7) ^ 0x5C);
+        }
+        ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_encrypt_1way(ctx_1way[i], ref[i], lens[i]), "aes_1w_enc");
+        c_ptrs[i] = (uint64_t)(uintptr_t)ctx_batch[i];
+        b_ptrs[i] = (uint64_t)(uintptr_t)got[i];
+    }
+    ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_encrypt_batch(c_ptrs, b_ptrs, lens, 13), "aes_batch_enc");
+    int rc = 0;
+    for (int i = 0; i < 13; i++) {
+        if (memcmp(ref[i], got[i], (size_t)lens[i]) != 0) {
+            fprintf(stderr, "FAIL: aes batch mismatch on stream %d\n", i);
+            rc = 1;
+        }
+        free(ref[i]);
+        free(got[i]);
+    }
+
+    uint8_t shared_src[257];
+    uint8_t shared_ref[13][257];
+    uint8_t shared_got[13][257];
+    for (int j = 0; j < 257; j++) {
+        shared_src[j] = (uint8_t)((j * 73) ^ 0xA5);
+    }
+    for (int i = 0; i < 13; i++) {
+        memcpy(shared_ref[i], shared_src, 257u);
+        ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_encrypt_1way(ctx_1way[i], shared_ref[i], 257), "aes_1w_shared");
+        b_ptrs[i] = (uint64_t)(uintptr_t)shared_got[i];
+    }
+    ASSERT_EQ_I32(GL_OK, gl_aes128_cfb8_encrypt_shared_batch(c_ptrs, shared_src, b_ptrs, 257, 13), "aes_shared_enc");
+    for (int i = 0; i < 13; i++) {
+        if (memcmp(shared_ref[i], shared_got[i], 257u) != 0) {
+            fprintf(stderr, "FAIL: aes shared batch mismatch on stream %d\n", i);
+            rc = 1;
+        }
+        gl_aes128_cfb8_wipe(ctx_1way[i]);
+        gl_aes128_cfb8_wipe(ctx_batch[i]);
+    }
+    gl_aes128_cfb8_wipe(ctx);
+    gl_aes128_cfb8_wipe(dctx);
+    for (int j = 0; j < GL_AES128_CFB8_CTX_BYTES; j++) {
+        if (ctx[j] != 0u) {
+            fprintf(stderr, "FAIL: aes wipe left non-zero byte at %d\n", j);
+            rc = 1;
+            break;
+        }
+    }
+    return rc;
+}
+
 int main(void) {
     if (test_abi_and_bounds() != 0) return 1;
     if (test_octree_and_unpack_parity() != 0) return 1;
@@ -2695,6 +2812,7 @@ int main(void) {
     if (test_wire_encode_direct_and_simd_parity() != 0) return 1;
     if (test_compute_ring_submit_and_bounds() != 0) return 1;
     if (test_pitr_audit_codecs_and_secded_bounds() != 0) return 1;
+    if (test_aes128_cfb8() != 0) return 1;
     uint64_t cross_arch_digest = 0ULL;
     if (test_simd_parity_and_cross_arch_digest(&cross_arch_digest) != 0) return 1;
 

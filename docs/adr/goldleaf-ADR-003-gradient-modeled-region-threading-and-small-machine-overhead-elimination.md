@@ -1,7 +1,7 @@
 # goldleaf-ADR-003: Small-Machine Tick-Thread Scaling Curve & Ephemeral Region Allocation Reuse
 
-**Status:** Accepted
-**Date:** 2026-11-21
+- **Status:** Accepted
+- **Date:** 2026-11-21
 
 ## Context
 

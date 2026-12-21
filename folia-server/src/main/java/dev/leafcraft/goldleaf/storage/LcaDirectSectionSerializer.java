@@ -114,6 +114,11 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         new java.util.concurrent.ConcurrentHashMap<>(256);
     private static final java.util.concurrent.ConcurrentHashMap<BlockState, String> CANONICAL_BLOCK_STATE_CACHE =
         new java.util.concurrent.ConcurrentHashMap<>(512);
+    private static final java.util.concurrent.ConcurrentHashMap<Block, String> BLOCK_REGISTRY_ID_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>(128);
+    private static final java.util.concurrent.ConcurrentHashMap<Fluid, String> FLUID_REGISTRY_ID_CACHE =
+        new java.util.concurrent.ConcurrentHashMap<>(16);
+    private static final String[] EMPTY_STRINGS = new String[0];
     private static final String[] SINGLE_AIR_PALETTE = new String[] {"minecraft:air"};
     private static final int[] SINGLE_AIR_DICT_ID = new int[] {0};
     private static final Heightmap.Types[] STANDARD_LCA_HEIGHTMAP_TYPES = {
@@ -293,7 +298,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         if (worldId == null) {
             for (final SerializableChunkData.SectionData section : data.sectionData()) {
                 if (section.chunkSection() != null) {
-                    final var cold = section.chunkSection().getStates().paper$getColdBacking();
+                    final var cold = section.chunkSection().paper$getColdBackingDirect();
                     if (cold instanceof GoldLeafBlockSectionBacking gl && gl.worldId() != null) {
                         worldId = gl.worldId();
                         break;
@@ -358,7 +363,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             if (idx >= 0 && idx < sectionsByIndex.length) {
                 sectionsByIndex[idx] = section;
                 if (section.chunkSection() != null) {
-                    final var cold = section.chunkSection().getStates().paper$getColdBacking();
+                    final var cold = section.chunkSection().paper$getColdBackingDirect();
                     if (cold != null) {
                         if (cold.dirtyCount() > 0) {
                             dirtySectionMask |= (1 << idx);
@@ -367,13 +372,14 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                         final int entry16 = idx < baseSnapshot.sectionCount()
                             ? baseSnapshot.sectionDirectoryEntry16(idx)
                             : -1;
-                        if (section.chunkSection().getStates().bitsPerEntry() == 0 && entry16 >= 0) {
+                        final BlockState fastUniform = section.chunkSection().paper$getUniformStateFast();
+                        if (fastUniform != null && entry16 >= 0) {
                             if (entry16 == 0 && section.chunkSection().hasOnlyAir()) {
                                 // Unchanged empty air section.
                             } else if ((entry16 & 0x8000) != 0) {
                                 final int uniformId = baseSnapshot.resolveInlineUniformRuntimeStateId(idx, runtimeLookup);
                                 final BlockState baseUniform = uniformId >= 0 ? Block.stateById(uniformId) : null;
-                                if (baseUniform == null || baseUniform != section.chunkSection().getStates().get(0, 0, 0)) {
+                                if (baseUniform == null || baseUniform != fastUniform) {
                                     dirtySectionMask |= (1 << idx);
                                 }
                             } else {
@@ -384,7 +390,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                 final BlockState baseUniform = resolveNonInlineUniformState(
                                     baseSnapshot, baseRelStarts, basePalMap, idx
                                 );
-                                if (baseUniform == null || baseUniform != section.chunkSection().getStates().get(0, 0, 0)) {
+                                if (baseUniform == null || baseUniform != fastUniform) {
                                     dirtySectionMask |= (1 << idx);
                                 }
                             }
@@ -776,11 +782,10 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     blockData[idx] = null;
                     this.uniformAirSectionsSkipped.incrementAndGet();
                 } else {
-                    final PalettedContainer<BlockState> states = chunkSection.getStates();
-                    final var coldBacking = states.paper$getColdBacking();
+                    final var coldBacking = chunkSection.paper$getColdBackingDirect();
                     if (coldBacking instanceof GoldLeafOffHeapBlockSectionBacking offHeap) {
                         if (offHeap.dirtyCount() == 0) {
-                            if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
+                            if (!offHeap.isFlatBitpack() && offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
                                 if (!offHeap.isDiskReadBacked()) {
                                     if (pinnedOffHeapSlabs == null) {
                                         pinnedOffHeapSlabs = new ArrayList<>(8);
@@ -795,7 +800,10 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                     blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
                                 }
                             } else {
-                                final LcaBlockSection mat = offHeap.toMaterializedLcaSection();
+                                if (dirtyScratch == null) {
+                                    dirtyScratch = acquireSerializerScratch();
+                                }
+                                final LcaBlockSection mat = offHeap.toMaterializedLcaSection(dirtyScratch.encodeScratch);
                                 if (mat == null) {
                                     return null;
                                 }
@@ -821,7 +829,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             final int[] mergedVoxels = dirtyScratch.mergedVoxels;
                             if (!offHeap.materializeDirtyMergedVoxelsInto(mergedVoxels)) {
                                 // Overlay cleared concurrently before snapshot: fall back cleanly to clean gather-write (S-004).
-                                if (offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
+                                if (!offHeap.isFlatBitpack() && offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
                                     if (!offHeap.isDiskReadBacked()) {
                                         if (pinnedOffHeapSlabs == null) {
                                             pinnedOffHeapSlabs = new ArrayList<>(8);
@@ -836,7 +844,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                         blockPalettes[idx] = canonicalPaletteStrings(offHeap.palette());
                                     }
                                 } else {
-                                    final LcaBlockSection mat = offHeap.toMaterializedLcaSection();
+                                    final LcaBlockSection mat = offHeap.toMaterializedLcaSection(dirtyScratch.encodeScratch);
                                     if (mat == null) {
                                         return null;
                                     }
@@ -943,6 +951,17 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     } else if (coldBacking != null) {
                         return null;
                     } else {
+                        final BlockState fastUniform = chunkSection.paper$getUniformStateFast();
+                        if (fastUniform != null) {
+                            final int did = prioDict.getOrRegisterBlockDictId(Block.getId(fastUniform), fastUniform);
+                            if (did >= 0) {
+                                preResolvedDictIds[idx] = new int[] {did};
+                            } else {
+                                blockPalettes[idx] = new String[] {canonicalBlockStateString(fastUniform)};
+                            }
+                            blockData[idx] = null;
+                        } else {
+                        final PalettedContainer<BlockState> states = chunkSection.getStates();
                         final PalettedContainer.Data<BlockState> bd = states.data;
                         if (bd.configuration() instanceof net.minecraft.world.level.chunk.Configuration.Global) {
                             return null;
@@ -986,6 +1005,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                                     gpuPackInputs.add(hotInput);
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -1417,7 +1437,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             if (sd == null || sd.chunkSection() == null) {
                 continue;
             }
-            final var existingCold = sd.chunkSection().getStates().paper$getColdBacking();
+            final var existingCold = sd.chunkSection().paper$getColdBackingDirect();
             if (existingCold instanceof GoldLeafDirectBlockSectionBacking
                 || existingCold instanceof GoldLeafOffHeapBlockSectionBacking
                 || existingCold instanceof GoldLeafFlatBlockSectionBacking) {
@@ -1564,6 +1584,24 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         return encodeResidualMetadataNbt(data, lowBoundarySections, highBoundarySections, -1, -1);
     }
 
+    private static String blockRegistryId(final Block block) {
+        String id = BLOCK_REGISTRY_ID_CACHE.get(block);
+        if (id == null) {
+            id = BuiltInRegistries.BLOCK.getKey(block).toString();
+            BLOCK_REGISTRY_ID_CACHE.putIfAbsent(block, id);
+        }
+        return id;
+    }
+
+    private static String fluidRegistryId(final Fluid fluid) {
+        String id = FLUID_REGISTRY_ID_CACHE.get(fluid);
+        if (id == null) {
+            id = BuiltInRegistries.FLUID.getKey(fluid).toString();
+            FLUID_REGISTRY_ID_CACHE.putIfAbsent(fluid, id);
+        }
+        return id;
+    }
+
     static byte[] encodeResidualMetadataNbt(
         final SerializableChunkData data,
         final @Nullable ListTag lowBoundarySections,
@@ -1571,16 +1609,25 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         final int lowBoundaryCompactFlags,
         final int highBoundaryCompactFlags
     ) throws IOException {
-        final CompoundTag tag = new CompoundTag();
+        CompoundTag tag = null;
         if (lowBoundarySections != null && !lowBoundarySections.isEmpty()) {
+            tag = new CompoundTag();
             tag.put("_lca_boundary_low", lowBoundarySections);
         }
         if (highBoundarySections != null && !highBoundarySections.isEmpty()) {
+            if (tag == null) tag = new CompoundTag();
             tag.put("_lca_boundary_high", highBoundarySections);
         }
-        tag.storeNullable("blending_data", BlendingData.Packed.CODEC, data.blendingData());
-        tag.storeNullable("below_zero_retrogen", BelowZeroRetrogen.CODEC, data.belowZeroRetrogen());
+        if (data.blendingData() != null) {
+            if (tag == null) tag = new CompoundTag();
+            tag.storeNullable("blending_data", BlendingData.Packed.CODEC, data.blendingData());
+        }
+        if (data.belowZeroRetrogen() != null) {
+            if (tag == null) tag = new CompoundTag();
+            tag.storeNullable("below_zero_retrogen", BelowZeroRetrogen.CODEC, data.belowZeroRetrogen());
+        }
         if (!data.upgradeData().isEmpty()) {
+            if (tag == null) tag = new CompoundTag();
             tag.put("UpgradeData", data.upgradeData().write());
         }
         final boolean hasStarlightVersion = data.lightCorrect() && !data.chunkStatus().isBefore(ChunkStatus.LIGHT);
@@ -1588,11 +1635,13 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
 
         final boolean emptyBlockEntities = data.blockEntities().isEmpty();
         if (!emptyBlockEntities) {
+            if (tag == null) tag = new CompoundTag();
             final ListTag blockEntityTags = new ListTag();
             blockEntityTags.addAll(data.blockEntities());
             tag.put("block_entities", blockEntityTags);
         }
         if (data.chunkStatus().getChunkType() == ChunkType.PROTOCHUNK && !data.entities().isEmpty()) {
+            if (tag == null) tag = new CompoundTag();
             final ListTag entityTags = new ListTag();
             entityTags.addAll(data.entities());
             tag.put("entities", entityTags);
@@ -1607,8 +1656,10 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         int[] ftX = null, ftY = null, ftZ = null, ftT = null, ftP = null;
         if (blockTicks.size() <= 65_536 && fluidTicks.size() <= 65_536) {
             final int btCount = blockTicks.size();
-            btIds = new String[btCount];
-            if (btCount > 0) {
+            if (btCount == 0) {
+                btIds = EMPTY_STRINGS;
+            } else {
+                btIds = new String[btCount];
                 btX = new int[btCount];
                 btY = new int[btCount];
                 btZ = new int[btCount];
@@ -1616,7 +1667,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 btP = new int[btCount];
                 for (int i = 0; i < btCount; i++) {
                     final SavedTick<Block> t = blockTicks.get(i);
-                    btIds[i] = BuiltInRegistries.BLOCK.getKey(t.type()).toString();
+                    btIds[i] = blockRegistryId(t.type());
                     btX[i] = t.pos().getX();
                     btY[i] = t.pos().getY();
                     btZ[i] = t.pos().getZ();
@@ -1625,8 +1676,10 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 }
             }
             final int ftCount = fluidTicks.size();
-            ftIds = new String[ftCount];
-            if (ftCount > 0) {
+            if (ftCount == 0) {
+                ftIds = EMPTY_STRINGS;
+            } else {
+                ftIds = new String[ftCount];
                 ftX = new int[ftCount];
                 ftY = new int[ftCount];
                 ftZ = new int[ftCount];
@@ -1634,7 +1687,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 ftP = new int[ftCount];
                 for (int i = 0; i < ftCount; i++) {
                     final SavedTick<Fluid> t = fluidTicks.get(i);
-                    ftIds[i] = BuiltInRegistries.FLUID.getKey(t.type()).toString();
+                    ftIds[i] = fluidRegistryId(t.type());
                     ftX[i] = t.pos().getX();
                     ftY[i] = t.pos().getY();
                     ftZ[i] = t.pos().getZ();
@@ -1643,6 +1696,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                 }
             }
         } else {
+            if (tag == null) tag = new CompoundTag();
             SerializableChunkData.saveTicks(tag, packedTicks);
         }
 
@@ -1677,10 +1731,12 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             if (canSparse) {
                 sparsePostProcessing = sparse;
             } else {
+                if (tag == null) tag = new CompoundTag();
                 tag.put("PostProcessing", SerializableChunkData.packOffsets(ppSections));
             }
         } else {
             emptyPostProcessingCount = -1;
+            if (tag == null) tag = new CompoundTag();
             tag.put("PostProcessing", SerializableChunkData.packOffsets(ppSections));
         }
 
@@ -1712,11 +1768,12 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             structuresNbtBytes = structOut.toByteArray();
         }
         if (data.persistentDataContainer() != null) {
+            if (tag == null) tag = new CompoundTag();
             tag.put("ChunkBukkitValues", data.persistentDataContainer());
         }
 
         final byte[] remainingNbt;
-        if (tag.isEmpty()) {
+        if (tag == null || tag.isEmpty()) {
             remainingNbt = null;
         } else {
             final ByteArrayOutputStream rawOut = new ByteArrayOutputStream(256);

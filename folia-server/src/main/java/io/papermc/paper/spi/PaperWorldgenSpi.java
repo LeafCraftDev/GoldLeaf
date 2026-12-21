@@ -240,6 +240,13 @@ public final class PaperWorldgenSpi {
             return false;
         }
 
+        default @Nullable Object beginFeaturesWorkingScope(final WorldGenLevel level, final ChunkAccess centerChunk) {
+            return null;
+        }
+
+        default void endFeaturesWorkingScope(final @Nullable Object scope) {
+        }
+
         default @Nullable PrecomputedChunkLight tryComputeChunkLight(
             final ChunkAccess chunk,
             final Boolean[] emptySections,
@@ -452,6 +459,21 @@ public final class PaperWorldgenSpi {
             activeFeatureMask,
             placer
         );
+    }
+
+    public static @Nullable Object beginFeaturesWorkingScope(final WorldGenLevel level, final ChunkAccess centerChunk) {
+        final Provider p = provider;
+        return p != null ? p.beginFeaturesWorkingScope(level, centerChunk) : null;
+    }
+
+    public static void endFeaturesWorkingScope(final @Nullable Object scope) {
+        if (scope == null) {
+            return;
+        }
+        final Provider p = provider;
+        if (p != null) {
+            p.endFeaturesWorkingScope(scope);
+        }
     }
 
     public static @Nullable PrecomputedChunkLight tryComputeChunkLight(

@@ -1,8 +1,8 @@
 # goldleaf-ADR-051: Linux `epoll` Default Transport, Tuned Opt-In `io_uring`, Tick-Coalesced Broadcast Waves, and Per-Chunk Tracker Viewer Caches
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-12-13
-**Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`), `goldleaf-ADR-001`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-019`, `goldleaf-ADR-021`, `goldleaf-ADR-025`, `goldleaf-ADR-039`, `ADR-115`, `S-001..S-005`, `F-001..F-003`.
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-12-13
+- **Governing Context:** `GoldLeaf` (`:GoldLeaf:folia-server`), `goldleaf-ADR-001`, `goldleaf-ADR-009`, `goldleaf-ADR-013`, `goldleaf-ADR-019`, `goldleaf-ADR-021`, `goldleaf-ADR-025`, `goldleaf-ADR-039`, `ADR-115`, `S-001..S-005`, `F-001..F-003`.
 
 ---
 

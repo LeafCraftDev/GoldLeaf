@@ -1,5 +1,6 @@
 package dev.leafcraft.goldleaf.telemetry;
 
+import dev.leafcraft.goldleaf.audit.GoldLeafClipArchiveService;
 import dev.leafcraft.goldleaf.bot.FoliaSyntheticPlayerBridge;
 import dev.leafcraft.goldleaf.bot.SyntheticPlayerService;
 import dev.leafcraft.goldleaf.compute.GoldLeafComputeServiceImpl;
@@ -7,12 +8,17 @@ import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import dev.leafcraft.goldleaf.diagnostics.RegionHealthSnapshot;
 import dev.leafcraft.goldleaf.scheduler.GoldLeafPredictPacer;
 import dev.leafcraft.goldleaf.sharding.GoldLeafShardStateService;
+import dev.leafcraft.goldleaf.storage.LcaResidencyManager;
+import dev.leafcraft.goldleaf.storage.StorageBootstrapRegistrar;
+import dev.leafcraft.goldleaf.storage.StorageDaemonHistoryIpcClient;
 import dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals;
 import io.papermc.paper.compute.ComputeService;
 import io.papermc.paper.sharding.ShardStateService;
+import io.papermc.paper.spi.PaperKinematicTelemetrySpi;
 import io.papermc.paper.spi.PaperTelemetrySpi;
 import io.papermc.paper.telemetry.ChunkTelemetryService;
 import io.papermc.paper.telemetry.KinematicTelemetryService;
+import io.papermc.paper.telemetry.VirtualActorPacketService;
 import io.papermc.paper.threadedregions.RegionizedWorldData;
 import io.papermc.paper.threadedregions.TickRegionScheduler;
 import net.minecraft.network.chat.Component;
@@ -136,7 +142,32 @@ public final class TelemetryAndServicesBootstrapRegistrar {
         if (previousKinematics instanceof GoldLeafKinematicTelemetryService previousImpl) {
             previousImpl.close();
         }
-        KinematicTelemetryService.register(new GoldLeafKinematicTelemetryService(kinematicsCfg));
+        final GoldLeafKinematicTelemetryService kinematicService =
+            new GoldLeafKinematicTelemetryService(kinematicsCfg);
+        final PublishedTier1BlockReader blockReader =
+            new PublishedTier1BlockReader(LcaResidencyManager.global());
+        kinematicService.setPublishedBlockStateProvider(blockReader);
+        final GoldLeafClipArchiveService clipArchive = GoldLeafClipArchiveService.global();
+        kinematicService.setClipArchiveService(clipArchive);
+        final StorageDaemonHistoryIpcClient daemonIpc =
+            StorageBootstrapRegistrar.getStorageDaemonHistoryIpcClient();
+        if (daemonIpc != null) {
+            kinematicService.setClipFragmentShipper(
+                (clipId, gopIndex, leaseEpoch, startTick, endTick, gopBytes) ->
+                    daemonIpc.shipClipFragment(
+                        java.util.UUID.randomUUID(),
+                        clipId,
+                        gopIndex,
+                        leaseEpoch,
+                        startTick,
+                        endTick,
+                        gopBytes
+                    )
+            );
+        }
+        KinematicTelemetryService.register(kinematicService);
+        VirtualActorPacketService.register(GoldLeafVirtualActorPacketService.global());
+        PaperKinematicTelemetrySpi.register(kinematicService.asSpiProvider(blockReader));
         ComputeService.register(GoldLeafComputeServiceImpl.global());
         ShardStateService.register(GoldLeafShardStateService.global());
 

@@ -508,7 +508,7 @@ index 6c8e06f1fce038dd2bc590ace4a2c911eeb85458..8aadede923f5daf4a3fb3951a85a3602
  
          public TrackedEntity(final Entity entity, final int range, final UpdateInterval updateInterval, final boolean trackDelta) {
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index 6dac866e2fb9b8f88f89d514bb575ff426be05fe..c264b3c5c4d523995c32a65448df42ceb508e565 100644
+index 6e1d0c00f1189bf8342cc7b9091e902dcd6e4c49..c2df063ab63fe8ef02a5b7b202702634387cff9f 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
 @@ -673,10 +673,23 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
@@ -827,7 +827,7 @@ index a8aa7ab787bbca0be56353e8d5192c6f4e3d22ef..82e5a665bc066fadf690daa56c7e9231
      public void sendChanges() {
          // Paper start - optimise collisions
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 21bca9a0e750e0052ab3d620cde1ff8001a08bf9..9aea1dced7540713a80ca74ea0322aba94205fcf 100644
+index c2da4f7717342af295325993fac9723655fb589d..d9b9626c0b74ae3f2ce69c8677ca7a58b492bcca 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -969,6 +969,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -858,7 +858,7 @@ index 21bca9a0e750e0052ab3d620cde1ff8001a08bf9..9aea1dced7540713a80ca74ea0322aba
                  dev.leafcraft.goldleaf.compute.GoldLeafExplosionTickBatcher.flushEntityTick(this); // GoldLeaf - ADR-027 disjoint mass explosions
                  dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.endEntityTick(this); // GoldLeaf - release EntityComputeSlab buffer
              }
-@@ -1940,9 +1943,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1936,9 +1939,33 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private void addPlayer(final ServerPlayer player) {
          Entity existing = this.getEntity(player.getUUID());
          if (existing != null) {
@@ -2235,7 +2235,7 @@ index 89a67fa2d9e9939f77b2311f53624c0fb2f2db93..64d17bcb7d6e0dd38104492ec779a3ab
          if (this.piercedAndKilledEntities != null) {
              this.piercedAndKilledEntities.clear();
 diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
-index 5d1b5c4a4a2c03103495c5bc3c1959876c813df8..3655ef1c2cfc0b9b54f768a89b32709dabaa2190 100644
+index ebf137c8efffb2da9a021f15048d3f386cc0dbf5..cb1583f058ce506c8a7f1d3f8052a2e934118dfe 100644
 --- a/net/minecraft/world/level/NaturalSpawner.java
 +++ b/net/minecraft/world/level/NaturalSpawner.java
 @@ -242,6 +242,30 @@ public final class NaturalSpawner {
@@ -2887,7 +2887,7 @@ index d471c4312e8b411aefae9fc13ade5dadb07f7acb..0ea81fe7225503be0d59e84091653949
      protected final LevelChunkSection[] sections;
      // CraftBukkit start - SPIGOT-6814: move to ChunkAccess to account for 1.17 to 1.18 chunk upgrading.
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 53bb44bc76bafff48a0a6d01adbc59df4aba9723..594163b3625342fe379d733166836bc6d363a6d0 100644
+index db4f03591ce9d952053db8e97195e3a411d0a7cf..e201b6e105f4aca22d9430eb9c963c0c1502de50 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -96,7 +96,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

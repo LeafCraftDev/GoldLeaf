@@ -3444,10 +3444,10 @@ class IrOpenClTerrainAcceleratorTest {
                 }
             }
         }
-        // Async postTerrainStage captures surface/carver once each (plus 1 sync-path surface check):
+        // Async postTerrainStage captures surface/carver once each (plus 1 sync-path check each):
         // double-consuming destructive one-shot sets in cpuPost must never recur (goldleaf-ADR-053).
         assertEquals(2, surfaceCalls, "NoiseBasedChunkGenerator must call isSurfaceAlreadyApplied once in async postTerrainStage and once in sync fillFromNoise");
-        assertEquals(1, carverCalls, "NoiseBasedChunkGenerator must call isCarverAlreadyApplied exactly once in async postTerrainStage");
+        assertEquals(2, carverCalls, "NoiseBasedChunkGenerator must call isCarverAlreadyApplied once in async postTerrainStage and once in sync fillFromNoise");
     }
 
     @Test

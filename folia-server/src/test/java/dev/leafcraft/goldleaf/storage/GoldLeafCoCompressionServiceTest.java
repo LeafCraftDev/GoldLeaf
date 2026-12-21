@@ -37,10 +37,14 @@ class GoldLeafCoCompressionServiceTest {
     private static final String WORLD = "minecraft:overworld";
 
     @Test
-    void configDefaultsAreOptInAndEnforceFailClosedBounds() throws ConfigurateException {
+    void configDefaultsEnableCoCompressionAndEnforceFailClosedBounds() throws ConfigurateException {
         final GoldLeafConfig cfg = new GoldLeafConfig();
-        assertFalse(cfg.history.snapshots.copyOnFirstEdit);
-        assertFalse(cfg.history.snapshots.hotElisionWithStrictAudit);
+        assertTrue(cfg.history.snapshots.enabled);
+        assertTrue(cfg.history.actions.enabled);
+        assertTrue(cfg.history.snapshots.copyOnFirstEdit);
+        assertTrue(cfg.history.snapshots.hotElisionWithStrictAudit);
+        assertEquals(8, cfg.history.snapshots.maxArchiveGb);
+        assertEquals(4, cfg.history.actions.maxArchiveGb);
         assertEquals(16, cfg.history.snapshots.hotElisionMaxVoxelsPerSection);
         cfg.validate();
 
@@ -135,6 +139,96 @@ class GoldLeafCoCompressionServiceTest {
             );
             assertEquals(RecoveryProvenance.EXACT_REPLAY, rElided.provenance());
             assertEquals(602, rElided.chunkSectionsYzx()[secIdx][yzx]);
+        }
+    }
+
+    @Test
+    void flushWithAuditContextElidesHotMaterializesAtWarmBoundaryAndResolvesCheckouts(@TempDir final Path tempDir)
+        throws IOException {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "pitr-wired";
+        cfg.history.snapshots.warmEpochIntervalMinutes = 60;
+        cfg.history.actions.archiveDir = "audit-wired";
+        cfg.history.actions.linkSnapshots = false;
+
+        final int[][] untouchedLive = buildChunk(11, 4);
+        final int[][] preEdit = buildChunk(22, 4);
+        final int[][] postEdit1 = copyChunk(preEdit);
+        final int[][] postEdit2 = copyChunk(preEdit);
+
+        final int y = -44; // secIdx = 1
+        final int secIdx = 1;
+        final int yzx = LeafVoxelGeometry.yzx(3, y & 15, 4);
+        final int origState = preEdit[secIdx][yzx];
+        postEdit1[secIdx][yzx] = 701;
+        postEdit2[secIdx][yzx] = 702;
+
+        final Map<String, int[][]> liveLca = Map.of("0:0", untouchedLive, "1:0", postEdit2);
+
+        try (GoldLeafPitrService pitr = new GoldLeafPitrService();
+             GoldLeafAuditService audit = new GoldLeafAuditService()) {
+            pitr.configure(cfg, tempDir, false);
+            audit.configure(cfg, tempDir, pitr, false);
+            pitr.setLiveBaseChunkProvider((w, cx, cz) -> liveLca.get(cx + ":" + cz));
+            pitr.setStrictAuditElisionContext(hotHours -> {
+                if (!audit.isStrictHotRetentionCompatibleWith(hotHours)) {
+                    return -1L;
+                }
+                final long tick = audit.latestRecordedTick();
+                return tick > 0L ? tick : -1L;
+            });
+            pitr.setElidedEpochChunkResolver(
+                (pitrEng, w, cx, cz, snap, parentAnchorTick, minSecY, baseProvider) -> {
+                    final var res = audit.checkoutElidedEpochChunkAtomicOffTick(
+                        new CrossPlaneRecoveryEngine(), pitrEng, w, cx, cz,
+                        snap.epochId(), parentAnchorTick, minSecY, baseProvider
+                    );
+                    return res.provenance().allowsAutomaticDiskPersistence() ? res.chunkSectionsYzx() : null;
+                }
+            );
+
+            assertFalse(pitr.isChunkEnrolled(WORLD, 1, 0));
+            assertTrue(audit.isStrictHotRetentionCompatibleWith(cfg.history.snapshots.hotRetentionHours));
+            assertFalse(audit.isStrictHotRetentionCompatibleWith(cfg.history.actions.compaction.hotStrictHours + 1));
+
+            // 1. Enroll baseline for chunk (1,0)
+            assertTrue(pitr.stageCopyOnFirstEditBaselineOffTick(WORLD, 1, 0, preEdit));
+            assertTrue(pitr.isChunkEnrolled(WORLD, 1, 0));
+            final EpochSnapshot epBase = pitr.flushStagedEpochCoCompressedNow(1_000_000L, EpochTier.HOT, true, 100L);
+            assertNotNull(epBase);
+            assertTrue(pitr.isChunkEnrolled(WORLD, 1, 0));
+            assertFalse(pitr.isChunkEnrolled(WORLD, 0, 0));
+
+            // 2. Record strict audit edit and flush via live audit context -> must elide within Warm window
+            final int actorId = audit.resolveOrRegisterActor(UUID.randomUUID(), "Builder");
+            assertTrue(audit.recordActionOnRegionThread(
+                WORLD, 101L, 19, y, 4, actorId, LcauArchiveFormat.ACTION_BLOCK_PLACE, origState, 701, 1, 20L
+            ));
+            pitr.stageChunkVoxelsOffTick(WORLD, 1, 0, postEdit1);
+            final EpochSnapshot epElided = pitr.flushStagedEpochWithAuditContext(1_300_000L, EpochTier.HOT);
+            assertNotNull(epElided);
+            assertEquals(1L, pitr.hotChunksElidedTotal());
+
+            // Unassisted raw checkout fails closed, while resolved checkout succeeds for both elided & untouched chunks
+            assertThrows(LcpCorruptionException.class, () -> pitr.checkoutChunkVoxels(WORLD, 1, 0, epElided));
+            final int[][] resolvedElided = pitr.checkoutChunkVoxelsResolved(WORLD, 1, 0, epElided, -4);
+            assertNotNull(resolvedElided);
+            assertEquals(701, resolvedElided[secIdx][yzx]);
+            final int[][] resolvedUntouched = pitr.checkoutChunkVoxelsResolved(WORLD, 0, 0, epElided, -4);
+            assertNotNull(resolvedUntouched);
+            assertArrayEquals(untouchedLive[1], resolvedUntouched[1]);
+
+            // 3. Crossing warm-epoch-interval-minutes (60 min) forces a materialized checkpoint for Warm/Cold promotion
+            assertTrue(audit.recordActionOnRegionThread(
+                WORLD, 102L, 19, y, 4, actorId, LcauArchiveFormat.ACTION_BLOCK_CHANGE, 701, 702, 1, 21L
+            ));
+            pitr.stageChunkVoxelsOffTick(WORLD, 1, 0, postEdit2);
+            final EpochSnapshot epWarmBoundary = pitr.flushStagedEpochWithAuditContext(1_000_000L + 3_600_000L, EpochTier.HOT);
+            assertNotNull(epWarmBoundary);
+            assertEquals(1L, pitr.hotChunksElidedTotal());
+            final int[][] materialized = pitr.checkoutChunkVoxels(WORLD, 1, 0, epWarmBoundary);
+            assertNotNull(materialized);
+            assertEquals(702, materialized[secIdx][yzx]);
         }
     }
 

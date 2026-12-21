@@ -1,7 +1,7 @@
 # goldleaf-ADR-016: Boot/Shutdown Telemetry, Leyden AOT Direct-Classpath Launch, and Bounded Plugin I/O Warmup
 
-**Status:** Accepted
-**Date:** 2026-11-21
+- **Status:** Accepted
+- **Date:** 2026-11-21
 
 ## Context
 

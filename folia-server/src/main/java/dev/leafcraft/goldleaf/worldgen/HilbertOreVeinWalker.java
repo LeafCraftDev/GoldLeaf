@@ -1,5 +1,7 @@
 package dev.leafcraft.goldleaf.worldgen;
 
+import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
+import dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.state.BlockState;
@@ -7,6 +9,7 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.feature.OreFeature;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Optional {@code O(size)} 3D Hilbert-curve ore-vein placer ({@code worldgen.hilbert-ore-veins}).
@@ -106,6 +109,11 @@ public final class HilbertOreVeinWalker {
         int cachedChunkIdx = -1;
         int cachedSecIdx = -1;
         LevelChunkSection cachedSection = null;
+        @Nullable ColdSectionBackingSpi<BlockState> cachedBacking = null;
+        @Nullable BlockState cachedMajRepl = null;
+        boolean cachedSecUniformBand = false;
+        boolean cachedMajSolid = false;
+        boolean cachedAllOpaque = false;
 
         final int endIdx = startIdx + count;
         for (int i = startIdx; i < endIdx; i++) {
@@ -134,6 +142,28 @@ public final class HilbertOreVeinWalker {
                 cachedChunkIdx = chunkIdx;
                 cachedSecIdx = secIdx;
                 cachedSection = regionChunks[chunkIdx].getSection(secIdx);
+                cachedBacking = null;
+                cachedMajRepl = null;
+                cachedSecUniformBand = false;
+                cachedMajSolid = false;
+                cachedAllOpaque = false;
+                if (cachedSection != null && !cachedSection.hasOnlyAir()) {
+                    final int secBaseY = (minSectionY + secIdx) << 4;
+                    cachedSecUniformBand = secBaseY + 15 < 0 || secBaseY > 8;
+                    final ColdSectionBackingSpi<BlockState> backing = cachedSection.paper$getColdBackingDirect();
+                    if (backing != null && backing.nonUniformOctantMask64() != -1L) {
+                        cachedBacking = backing;
+                        final BlockState majState = backing.uniformFallback();
+                        cachedAllOpaque = backing.isAllOpaqueNonEmitting();
+                        if (cachedSecUniformBand && majState != null && !majState.isAir()) {
+                            cachedMajRepl = targets.resolve(majState, secBaseY, wx, wz, scratchPos);
+                            cachedMajSolid = cachedMajRepl != null && targets.allTargetsSolidNonTicking
+                                && (majState == targets.stoneState
+                                    || majState == targets.deepslateState
+                                    || GpuOrePlacementEngine.isSolidNonTicking(majState));
+                        }
+                    }
+                }
             }
             if (cachedSection == null || cachedSection.hasOnlyAir()) {
                 continue;
@@ -141,6 +171,29 @@ public final class HilbertOreVeinWalker {
             final int lx = rx & 15;
             final int ly = wy & 15;
             final int lz = rz & 15;
+            if (cachedBacking != null && cachedSecUniformBand) {
+                final int pos12 = (ly << 8) | (lz << 4) | lx;
+                final long oBit = 1L << GoldLeafOffHeapBlockSectionBacking.octant6ForYzx(pos12);
+                if ((cachedBacking.nonUniformOctantMask64() & oBit) == 0L) {
+                    if (cachedMajRepl == null) {
+                        continue;
+                    }
+                    if (hasDiscard && (alwaysBuried || random.nextFloat() < discardChance)) {
+                        final boolean onEdge = lx == 0 || lx == 15 || ly == 0 || ly == 15 || lz == 0 || lz == 15;
+                        if ((!cachedAllOpaque || onEdge)
+                            && GpuOrePlacementEngine.isAdjacentToAirFast(regionChunks, cachedSection, chunkIdx, secIdx, sectionCount, rx, lx, ly, rz, lz)) {
+                            continue;
+                        }
+                    }
+                    if (cachedMajSolid) {
+                        cachedBacking.setByIndex(pos12, cachedMajRepl);
+                        cachedSection.paper$markSolidNonTickingBatchModified();
+                    } else {
+                        cachedSection.setBlockState(lx, ly, lz, cachedMajRepl, false);
+                    }
+                    continue;
+                }
+            }
             final BlockState current = cachedSection.getBlockState(lx, ly, lz);
             if (current.isAir()) {
                 continue;

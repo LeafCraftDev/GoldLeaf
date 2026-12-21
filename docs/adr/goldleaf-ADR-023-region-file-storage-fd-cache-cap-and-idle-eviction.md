@@ -1,7 +1,7 @@
 # goldleaf-ADR-023: Configurable RegionFileStorage FD Cache Cap and Idle Eviction
 
-**Status:** Accepted
-**Date:** 2026-11-25
+- **Status:** Accepted
+- **Date:** 2026-11-25
 
 ## Context
 

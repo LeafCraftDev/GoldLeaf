@@ -17,7 +17,7 @@ We take memory safety, world-data integrity, and server-network security serious
 
 ## Security Scope
 
-Reports in the following subsystems are explicitly in scope:
+Reports in the following subsystems are in scope:
 
 1. **Native C11 / FFM / SIMD / GPU Boundary (`folia-server/native/`):**
    - Out-of-bounds reads/writes, integer overflows, undefined behavior, or ABI mismatches in `libgoldleaf_native` (`AVX2`, `AVX-512`, `ARM64 NEON`), `libgoldleaf_worldgen_vanilla`, `libgoldleaf_opencl`, `libgoldleaf_vulkan`, or the `GlComputeRing` off-heap SQ/CQ ring.
@@ -29,7 +29,7 @@ Reports in the following subsystems are explicitly in scope:
    - Pre-authentication or in-game packet exploits (movement/teleport/NoFall/Phase validation bypasses, decode-time OOM/zip-bomb packets, chunk-gen backpressure bypass).
    - `LSHD` v1 frame spoofing, unauthorized shard handoff, player inventory/XP duplication or loss across shard transitions, or cross-shard trust boundary violations.
 4. **Paper-on-Folia Plugin Compatibility (`goldleaf-ADR-044`):**
-   - Load-time bytecode rewriting or region-intake bypasses that violate Folia region-thread ownership (`F-001`–`F-003`), corrupt region state, or cause an audited plugin to bypass fail-closed guards.
+   - Load-time bytecode rewriting or region-intake bypasses that violate Folia region-thread ownership (`F-001`..`F-003`), corrupt region state, or cause an audited plugin to bypass fail-closed guards.
 5. **Supply Chain & Build Integrity:**
    - Tampered CI artifacts, mismatched native binaries vs. C11 source, or workflow injection vulnerabilities in `.github/workflows/`.
 

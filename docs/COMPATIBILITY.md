@@ -71,7 +71,7 @@ Deploying `Geyser-Spigot` directly on GoldLeaf is not recommended for production
 
 ---
 
-## Public Data-Access APIs (Replacing Direct `.mca` Readers)
+## Public Data-Access APIs
 
 Plugins that previously opened `region/*.mca` files or mutated chunk section arrays for live world data do not need custom `.lca` parsers or format-specific addons. GoldLeaf exposes null-safe public `:folia-api` services that work across both `.lca` and `.mca` worlds while falling back on stock Paper and Folia:
 

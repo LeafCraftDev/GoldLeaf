@@ -55,6 +55,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(GoldLeafPitrService.class);
     private static final String UNDO_EPOCHS_FILE_NAME = "undo-epochs.tsv";
     private static final int MAX_STAGED_CHUNKS = 8_192;
+    private static final int MAX_ENROLLED_CHUNK_CACHE = 262_144;
     private static final GoldLeafPitrService GLOBAL = new GoldLeafPitrService();
 
     /** Snapshot health and telemetry summary surfaced by {@code /goldleaf history status}. */
@@ -100,13 +101,48 @@ public final class GoldLeafPitrService implements AutoCloseable {
         void onEpochCommitted(long previousEpochId, long committedEpochId);
     }
 
+    /**
+     * Lock-free supplier consulted outside {@code engineLock} before periodic Hot-tier flushes to
+     * determine whether {@code SUB-06} strict-audit elision is eligible and obtain the current
+     * strict audit tick ({@code goldleaf-ADR-058}).
+     */
+    @FunctionalInterface
+    public interface StrictAuditElisionContext {
+        /**
+         * Returns the latest strict audit tick ({@code > 0L}) when strict audit is active and
+         * retains strict segments for at least {@code snapshotHotRetentionHours}, or {@code -1L}
+         * when Hot-tier elision must not engage.
+         */
+        long currentStrictAuditTickIfEligible(int snapshotHotRetentionHours);
+    }
+
+    /**
+     * Off-tick resolver invoked outside {@code engineLock} when a Hot-tier chunk entry is elided to
+     * strict {@code .lcau} ({@code goldleaf-ADR-058} {@code SUB-06}, zero AB-BA lock nesting).
+     */
+    @FunctionalInterface
+    public interface ElidedEpochChunkResolver {
+        int @Nullable [][] resolveElidedChunkOffTick(
+            LcpArchiveEngine pitrEngine,
+            String worldId,
+            int chunkX,
+            int chunkZ,
+            EpochSnapshot snapshot,
+            long parentAnchorTick,
+            int minSectionY,
+            LcpArchiveEngine.@Nullable BaseChunkVoxelProvider baseProvider
+        ) throws IOException;
+    }
+
     private final Object engineLock = new Object();
     private final ConcurrentHashMap<ChunkKey, int[][]> stagedVoxels = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<ChunkKey, int[][]> stagedFirstEditBaselines = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ChunkKey, Boolean> enrolledChunks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<LayerKey, Map<String, byte[]>> stagedLayerNbt = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Long> undoEpochIndex = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Long> epochAuditTicks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, AtomicInteger> activeViewPins = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> lastWorldMetaFingerprint = new ConcurrentHashMap<>();
     private final AtomicLong stagedDrops = new AtomicLong();
     private final AtomicLong secDedRepairsTotal = new AtomicLong();
     private final AtomicLong quarantineFaultsTotal = new AtomicLong();
@@ -120,9 +156,13 @@ public final class GoldLeafPitrService implements AutoCloseable {
     private volatile @Nullable LcpArchiveEngine engine;
     private volatile @Nullable ScheduledExecutorService scheduler;
     private volatile long latestCommittedEpochId = 0L;
+    private volatile long lastMaterializedEpochWallMs = 0L;
     private volatile CachedArchiveStats cachedArchiveStats = CachedArchiveStats.EMPTY;
     private volatile @Nullable EpochCommitListener epochCommitListener;
     private volatile LcpArchiveEngine.@Nullable BaseChunkVoxelProvider liveBaseChunkProvider;
+    private volatile @Nullable StrictAuditElisionContext strictAuditElisionContext;
+    private volatile @Nullable ElidedEpochChunkResolver elidedEpochChunkResolver;
+    private volatile java.util.function.@Nullable Supplier<@Nullable Path> worldRootDirSupplier;
 
     public static GoldLeafPitrService global() {
         return GLOBAL;
@@ -155,9 +195,10 @@ public final class GoldLeafPitrService implements AutoCloseable {
     }
 
     /**
-     * Reconfigures this service from {@link GoldLeafConfig}, failing closed if
-     * {@code storageDaemonOwnsArchive} is {@code true} alongside local standalone writing
-     * ({@code PITR-05}, {@code S-004}).
+     * Reconfigures this service from {@link GoldLeafConfig}. 4D PITR snapshots are always active
+     * as part of GoldLeaf's storage layer: when {@code storageDaemonOwnsArchive} is {@code true},
+     * local standalone archival cleanly delegates to {@code storage-daemon} without dual-writer
+     * contention ({@code PITR-05}, {@code S-004}).
      */
     @SuppressWarnings("java:S2095") // opened LcpArchiveEngine ownership transfers to this.engine (closed on shutdown)
     public synchronized void configure(
@@ -168,21 +209,21 @@ public final class GoldLeafPitrService implements AutoCloseable {
         Objects.requireNonNull(baseDir, "baseDir");
         shutdownInternal();
 
-        if (config == null || config.history == null || config.history.snapshots == null
-            || !config.history.snapshots.enabled) {
-            this.activeMode = storageDaemonOwnsArchive ? "storage-daemon" : "disabled";
+        if (storageDaemonOwnsArchive) {
+            this.activeMode = "storage-daemon";
+            this.active = false;
+            io.papermc.paper.spi.PaperHistorySpi.refreshActiveFlags();
+            return;
+        }
+
+        if (config == null || config.history == null || config.history.snapshots == null) {
+            this.activeMode = "disabled";
             this.active = false;
             io.papermc.paper.spi.PaperHistorySpi.refreshActiveFlags();
             return;
         }
 
         final GoldLeafConfig.History.Snapshots snapCfg = config.history.snapshots;
-        if (storageDaemonOwnsArchive) {
-            throw new IllegalStateException(
-                "GoldLeaf PITR dual-writer conflict: storage-daemon owns snapshots while "
-                    + "history.snapshots.enabled=true in standalone JVM (PITR-05, S-004)"
-            );
-        }
 
         final Path resolvedRoot = baseDir.resolve(snapCfg.archiveDir).normalize();
         final PitrConfig pitrConfig = toPitrConfig(snapCfg);
@@ -239,7 +280,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
 
             @Override
             public void beforeHibernate() throws Exception {
-                flushStagedEpochNow(System.currentTimeMillis(), EpochTier.HOT);
+                flushStagedEpochWithAuditContext(System.currentTimeMillis(), EpochTier.HOT);
             }
 
             @Override
@@ -271,7 +312,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
         return true;
     }
 
-    /** Stages Layer 1..3 lossless dictionary-coded NBT payloads (block entities, entities, playerdata). */
+    /** Stages Layer 1..3 lossless dictionary-coded NBT payloads (block entities, entities, poi, playerdata). */
     public boolean stageLayerNbtOffTick(
         final int layerId,
         final String worldId,
@@ -280,11 +321,148 @@ public final class GoldLeafPitrService implements AutoCloseable {
         final int localIdx,
         final Map<String, byte[]> entries
     ) {
-        if (!this.active || worldId == null || entries == null) {
+        if (!this.active || worldId == null || entries == null || entries.isEmpty()) {
             return false;
         }
-        this.stagedLayerNbt.put(new LayerKey(layerId, worldId, rx, rz, localIdx), new LinkedHashMap<>(entries));
+        this.stagedLayerNbt.compute(
+            new LayerKey(layerId, worldId, rx, rz, localIdx),
+            (ignored, existing) -> {
+                final Map<String, byte[]> merged = existing != null
+                    ? new LinkedHashMap<>(existing)
+                    : new LinkedHashMap<>(entries.size());
+                merged.putAll(entries);
+                return merged;
+            }
+        );
         return true;
+    }
+
+    /** Registers an optional off-tick supplier resolving the primary world root for {@code level.dat} and {@code data/*.dat} snapshots. */
+    public void setWorldRootDirSupplier(final java.util.function.@Nullable Supplier<@Nullable Path> supplier) {
+        this.worldRootDirSupplier = supplier;
+    }
+
+    /**
+     * Captures changed {@code level.dat} and {@code data/*.dat} files strictly off-tick ({@code S-005})
+     * using length + {@code CRC-32C} deduplication so unchanged files consume {@code 0 B}, staging
+     * changes into Layer 3 under {@link LcaPitrCli#WORLD_META_WORLD_ID}.
+     */
+    public int captureWorldMetaOffTick(final @Nullable Path worldRoot) {
+        if (!this.active || worldRoot == null || !Files.isDirectory(worldRoot)) {
+            return 0;
+        }
+        final Map<String, byte[]> changed = new LinkedHashMap<>();
+        try {
+            final Path levelDat = worldRoot.resolve("level.dat");
+            if (Files.isRegularFile(levelDat)) {
+                collectWorldMetaIfChanged("level.dat", levelDat, changed);
+            }
+            final Path dataDir = worldRoot.resolve("data");
+            if (Files.isDirectory(dataDir)) {
+                try (java.util.stream.Stream<Path> files = Files.list(dataDir)) {
+                    for (final Path p : files.toList()) {
+                        if (!Files.isRegularFile(p) || p.getFileName() == null) {
+                            continue;
+                        }
+                        final String name = p.getFileName().toString();
+                        if (!name.endsWith(".dat")) {
+                            continue;
+                        }
+                        collectWorldMetaIfChanged("data/" + name, p, changed);
+                    }
+                }
+            }
+        } catch (final IOException ex) {
+            LOGGER.warn("[GoldLeaf-PITR S-004] Failed scanning world-meta files under {}", worldRoot, ex);
+        }
+        if (changed.isEmpty()) {
+            return 0;
+        }
+        stageLayerNbtOffTick(
+            LcpArchiveFormat.LAYER_PLAYERDATA,
+            LcaPitrCli.WORLD_META_WORLD_ID,
+            0,
+            0,
+            0,
+            changed
+        );
+        return changed.size();
+    }
+
+    private void collectWorldMetaIfChanged(
+        final String key,
+        final Path file,
+        final Map<String, byte[]> out
+    ) throws IOException {
+        final long size = Files.size(file);
+        if (size <= 0L || size > 4L * 1024L * 1024L) {
+            return;
+        }
+        final byte[] rawDiskBytes = Files.readAllBytes(file);
+        final byte[] canonicalBytes = stripGzipIfPresent(rawDiskBytes);
+        final int crc = LcpArchiveFormat.crc32c(canonicalBytes, 0, canonicalBytes.length);
+        final long fp = (((long) canonicalBytes.length) << 32) | (crc & 0xFFFF_FFFFL);
+        final Long prev = this.lastWorldMetaFingerprint.get(key);
+        if (prev != null && prev == fp) {
+            return;
+        }
+        this.lastWorldMetaFingerprint.put(key, fp);
+        out.put(key, canonicalBytes);
+    }
+
+    /**
+     * Unwraps vanilla GZIP framing ({@code 0x1F 0x8B}) off-tick so Layer 3 stores canonical
+     * uncompressed NBT for {@code LcpDictNbtCodec} structural diffing (bounded {@code 16 MiB}
+     * guard, {@code S-004}). Returns {@code bytes} unchanged if already uncompressed or non-GZIP.
+     */
+    public static byte[] stripGzipIfPresent(final byte[] bytes) {
+        if (bytes == null || bytes.length < 2
+            || (bytes[0] & 0xFF) != 0x1F || (bytes[1] & 0xFF) != 0x8B) {
+            return bytes;
+        }
+        try (java.util.zip.GZIPInputStream gzin =
+                 new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(bytes.length * 2);
+            final byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = gzin.read(buf)) >= 0) {
+                total += n;
+                if (total > LcpArchiveFormat.MAX_SLAB_BYTES) {
+                    LOGGER.warn("[GoldLeaf-PITR S-004] Refused oversized GZIP Layer 3 blob (>{} bytes); keeping raw",
+                        LcpArchiveFormat.MAX_SLAB_BYTES);
+                    return bytes;
+                }
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } catch (final IOException ex) {
+            LOGGER.warn("[GoldLeaf-PITR S-004] Failed unwrapping GZIP Layer 3 blob; keeping raw bytes", ex);
+            return bytes;
+        }
+    }
+
+    /**
+     * Wraps canonical uncompressed NBT ({@code TAG_Compound} prefix {@code 0x0A}) in vanilla GZIP
+     * framing when exporting {@code .dat} files to disk; passes legacy GZIP or synthetic non-NBT
+     * payloads through unchanged.
+     */
+    public static byte[] ensureGzipForVanillaDat(final byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length < 3) {
+            return bytes;
+        }
+        if ((bytes[0] & 0xFF) == 0x1F && (bytes[1] & 0xFF) == 0x8B) {
+            return bytes;
+        }
+        // Raw named root TAG_Compound starts with 0x0A followed by 2-byte big-endian name length.
+        if (bytes[0] != 0x0A) {
+            return bytes;
+        }
+        final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(Math.min(bytes.length, 4096));
+        try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(baos)) {
+            gz.write(bytes);
+        }
+        return baos.toByteArray();
     }
 
     /** Registers the optional live {@code .lca} voxel provider for {@code SUB-06} copy-on-first-edit fallback. */
@@ -296,6 +474,63 @@ public final class GoldLeafPitrService implements AutoCloseable {
 
     public LcpArchiveEngine.@Nullable BaseChunkVoxelProvider liveBaseChunkProvider() {
         return this.liveBaseChunkProvider;
+    }
+
+    /** Registers the optional strict-audit elision context for periodic Hot-tier flushes ({@code SUB-06}). */
+    public void setStrictAuditElisionContext(final @Nullable StrictAuditElisionContext context) {
+        this.strictAuditElisionContext = context;
+    }
+
+    /** Registers the optional off-tick resolver for Hot-tier elided chunks ({@code SUB-06}). */
+    public void setElidedEpochChunkResolver(final @Nullable ElidedEpochChunkResolver resolver) {
+        this.elidedEpochChunkResolver = resolver;
+    }
+
+    /** Returns {@code true} when copy-on-first-edit baseline anchoring is active ({@code SUB-06}). */
+    public boolean isCopyOnFirstEditEnabled() {
+        final GoldLeafConfig.History.Snapshots cfg = this.activeConfig;
+        return this.active && cfg != null && cfg.copyOnFirstEdit;
+    }
+
+    /**
+     * Returns whether {@code (worldId, chunkX, chunkZ)} already has a baseline enrolled in
+     * {@code .lcp} (or staged for enrollment). Used by {@link LcaRegionStorageProvider} off-tick to
+     * capture pre-mutation voxels strictly once per chunk ({@code SUB-06}).
+     */
+    public boolean isChunkEnrolled(final String worldId, final int chunkX, final int chunkZ) {
+        if (!this.active || worldId == null) {
+            return true;
+        }
+        final ChunkKey key = new ChunkKey(worldId, chunkX, chunkZ);
+        if (this.enrolledChunks.containsKey(key) || this.stagedFirstEditBaselines.containsKey(key)) {
+            return true;
+        }
+        final long latestId = this.latestCommittedEpochId;
+        if (latestId <= 0L) {
+            return false;
+        }
+        synchronized (this.engineLock) {
+            final LcpArchiveEngine eng = this.engine;
+            if (!this.active || eng == null || this.latestCommittedEpochId <= 0L) {
+                return false;
+            }
+            try {
+                final EpochSnapshot latest = eng.loadEpoch(this.latestCommittedEpochId);
+                if (eng.resolveChunkVoxelEntry(latest, worldId, chunkX, chunkZ) != null) {
+                    markChunkEnrolled(key);
+                    return true;
+                }
+            } catch (final IOException ex) {
+                LOGGER.warn("[GoldLeaf-PITR S-004] Failed checking chunk enrollment for {} ({},{})", worldId, chunkX, chunkZ, ex);
+            }
+        }
+        return false;
+    }
+
+    private void markChunkEnrolled(final ChunkKey key) {
+        if (this.enrolledChunks.size() < MAX_ENROLLED_CHUNK_CACHE) {
+            this.enrolledChunks.put(key, Boolean.TRUE);
+        }
     }
 
     public long hotChunksElidedTotal() {
@@ -356,6 +591,24 @@ public final class GoldLeafPitrService implements AutoCloseable {
     }
 
     /**
+     * Commits staged chunks using the attached {@link StrictAuditElisionContext} (queried outside
+     * {@code engineLock} to avoid cross-service lock nesting) so periodic Hot-tier flushes apply
+     * {@code SUB-06} sparse Merkle elision whenever strict audit is active and compatible.
+     */
+    public @Nullable EpochSnapshot flushStagedEpochWithAuditContext(
+        final long wallTimeMillis,
+        final EpochTier tier
+    ) throws IOException {
+        long auditTick = -1L;
+        final GoldLeafConfig.History.Snapshots cfg = this.activeConfig;
+        final StrictAuditElisionContext ctx = this.strictAuditElisionContext;
+        if (tier == EpochTier.HOT && cfg != null && cfg.hotElisionWithStrictAudit && ctx != null) {
+            auditTick = ctx.currentStrictAuditTickIfEligible(cfg.hotRetentionHours);
+        }
+        return flushStagedEpochCoCompressedNow(wallTimeMillis, tier, auditTick > 0L, auditTick);
+    }
+
+    /**
      * Atomically commits staged chunks with optional {@code SUB-06} copy-on-first-edit baseline
      * enrollment and Hot-tier strict-{@code .lcau} Merkle-slab elision ({@code goldleaf-ADR-058}).
      */
@@ -412,11 +665,13 @@ public final class GoldLeafPitrService implements AutoCloseable {
                     if (baseBuilder.putCopyOnFirstEditBaselineIfUnenrolled(
                         e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue()
                     )) {
+                        markChunkEnrolled(e.getKey());
                         enrolledAny = true;
                     }
                 }
                 if (enrolledAny) {
                     final EpochSnapshot baseCommitted = baseBuilder.commit();
+                    this.lastMaterializedEpochWallMs = Math.max(this.lastMaterializedEpochWallMs, baseCommitted.wallTimeMillis());
                     recordCommittedEpochLocked(baseCommitted);
                 }
             }
@@ -425,7 +680,13 @@ public final class GoldLeafPitrService implements AutoCloseable {
                 return this.latestCommittedEpochId > 0L ? eng.loadEpoch(this.latestCommittedEpochId) : null;
             }
 
+            // Materialize at least one full checkpoint per warm-epoch-interval-minutes so sparse
+            // servers always produce materialized Hot epochs eligible for Warm/Cold promotion.
+            final long warmIntervalMs = cfg != null ? cfg.warmEpochIntervalMinutes * 60_000L : 3_600_000L;
+            final boolean warmBoundaryDue = this.lastMaterializedEpochWallMs > 0L
+                && wallTimeMillis - this.lastMaterializedEpochWallMs >= warmIntervalMs;
             final boolean elisionEnabled = tier == EpochTier.HOT
+                && !warmBoundaryDue
                 && cfg != null
                 && cfg.hotElisionWithStrictAudit
                 && strictAuditActive
@@ -441,6 +702,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
             if (currentAuditTick >= 0L) {
                 builder.withAnchorTick(currentAuditTick);
             }
+            int elidedInThisEpoch = 0;
             for (final Map.Entry<ChunkKey, int[][]> e : voxelBatch.entrySet()) {
                 final ChunkKey ck = e.getKey();
                 final int[][] sections = e.getValue();
@@ -454,19 +716,40 @@ public final class GoldLeafPitrService implements AutoCloseable {
                         )) {
                             builder.putChunkVoxelsElidedToAudit(ck.worldId(), ck.chunkX(), ck.chunkZ(), currentAuditTick);
                             this.hotChunksElidedTotal.incrementAndGet();
+                            elidedInThisEpoch++;
                             elided = true;
                         }
                     }
                 }
                 if (!elided) {
                     builder.putChunkVoxels(ck.worldId(), ck.chunkX(), ck.chunkZ(), sections);
+                    markChunkEnrolled(ck);
                 }
             }
+            final EpochSnapshot prevLayerSnap = !nbtBatch.isEmpty() && this.latestCommittedEpochId > 0L
+                ? (prevSnap != null ? prevSnap : eng.loadEpoch(this.latestCommittedEpochId))
+                : null;
             for (final Map.Entry<LayerKey, Map<String, byte[]>> e : nbtBatch.entrySet()) {
                 final LayerKey k = e.getKey();
-                builder.putLayerNbt(k.layerId(), k.worldId(), k.rx(), k.rz(), k.localIdx(), e.getValue());
+                Map<String, byte[]> payload = e.getValue();
+                if (prevLayerSnap != null
+                    && (k.layerId() == LcpArchiveFormat.LAYER_ENTITY_POI
+                        || k.layerId() == LcpArchiveFormat.LAYER_PLAYERDATA)) {
+                    final Map<String, byte[]> prior = eng.checkoutLayerNbt(
+                        k.layerId(), k.worldId(), k.rx(), k.rz(), k.localIdx(), prevLayerSnap
+                    );
+                    if (prior != null && !prior.isEmpty()) {
+                        final Map<String, byte[]> merged = new LinkedHashMap<>(prior);
+                        merged.putAll(payload);
+                        payload = merged;
+                    }
+                }
+                builder.putLayerNbt(k.layerId(), k.worldId(), k.rx(), k.rz(), k.localIdx(), payload);
             }
             final EpochSnapshot committed = builder.commit();
+            if (elidedInThisEpoch == 0 && !voxelBatch.isEmpty()) {
+                this.lastMaterializedEpochWallMs = Math.max(this.lastMaterializedEpochWallMs, wallTimeMillis);
+            }
             if (currentAuditTick >= 0L) {
                 this.epochAuditTicks.put(committed.epochId(), currentAuditTick);
             }
@@ -727,6 +1010,64 @@ public final class GoldLeafPitrService implements AutoCloseable {
         }
     }
 
+    /**
+     * Checks out Layer 0 voxels from {@code snapshot}, resolving materialized {@code .lcp} chunks,
+     * untouched {@code copy-on-first-edit} chunks via {@link #liveBaseChunkProvider()}, and
+     * Hot-tier strict-{@code .lcau} elided chunks via {@link ElidedEpochChunkResolver} outside
+     * {@code engineLock} ({@code goldleaf-ADR-058} {@code SUB-06}, zero AB-BA lock nesting).
+     */
+    public int @Nullable [][] checkoutChunkVoxelsResolved(
+        final String worldId,
+        final int chunkX,
+        final int chunkZ,
+        final EpochSnapshot snapshot,
+        final int minSectionY
+    ) throws IOException {
+        Objects.requireNonNull(snapshot, "snapshot");
+        final LcpArchiveEngine.BaseChunkVoxelProvider baseProvider = this.liveBaseChunkProvider;
+        final LcpArchiveEngine pitrEng;
+        try {
+            synchronized (this.engineLock) {
+                final LcpArchiveEngine eng = requireEngineLocked();
+                return eng.checkoutChunkVoxelsWithBaseFallback(worldId, chunkX, chunkZ, snapshot, baseProvider);
+            }
+        } catch (final LcpArchiveFormat.LcpCorruptionException elidedEx) {
+            final ElidedEpochChunkResolver resolver = this.elidedEpochChunkResolver;
+            pitrEng = this.engine;
+            if (resolver == null || pitrEng == null || !this.active) {
+                throw elidedEx;
+            }
+            final var entry = pitrEng.resolveChunkVoxelEntry(snapshot, worldId, chunkX, chunkZ);
+            if (entry == null || !LcpArchiveEngine.isVoxelEntryElidedToAudit(entry)) {
+                throw elidedEx;
+            }
+            final long parentAnchorTick = auditTickForEpoch(snapshot.parentEpochId());
+            final int[][] resolved = resolver.resolveElidedChunkOffTick(
+                pitrEng, worldId, chunkX, chunkZ, snapshot, parentAnchorTick, minSectionY, baseProvider
+            );
+            if (resolved == null) {
+                throw elidedEx;
+            }
+            return resolved;
+        }
+    }
+
+    /**
+     * Checks out Layer 0 voxels at {@code epochId}, resolving materialized {@code .lcp} chunks,
+     * untouched {@code copy-on-first-edit} chunks, and Hot-tier strict-{@code .lcau} elided chunks
+     * ({@code goldleaf-ADR-058} {@code SUB-06}).
+     */
+    public int @Nullable [][] checkoutChunkVoxelsResolved(
+        final String worldId,
+        final int chunkX,
+        final int chunkZ,
+        final long epochId,
+        final int minSectionY
+    ) throws IOException {
+        final EpochSnapshot snapshot = loadEpoch(epochId);
+        return checkoutChunkVoxelsResolved(worldId, chunkX, chunkZ, snapshot, minSectionY);
+    }
+
     /** Checks out Layer 1..3 dictionary-coded NBT map at {@code epochId}. */
     public @Nullable Map<String, byte[]> checkoutLayerNbt(
         final int layerId,
@@ -918,6 +1259,22 @@ public final class GoldLeafPitrService implements AutoCloseable {
             this.engine = null;
             if (eng != null) {
                 try {
+                    if (!this.stagedFirstEditBaselines.isEmpty()) {
+                        final LcpArchiveEngine.EpochBuilder baseBuilder = eng.beginEpoch(
+                            Math.max(0L, System.currentTimeMillis() - 1L), EpochTier.HOT
+                        );
+                        boolean enrolledAny = false;
+                        for (final Map.Entry<ChunkKey, int[][]> e : this.stagedFirstEditBaselines.entrySet()) {
+                            if (baseBuilder.putCopyOnFirstEditBaselineIfUnenrolled(
+                                e.getKey().worldId(), e.getKey().chunkX(), e.getKey().chunkZ(), e.getValue()
+                            )) {
+                                enrolledAny = true;
+                            }
+                        }
+                        if (enrolledAny) {
+                            baseBuilder.commit();
+                        }
+                    }
                     if (!this.stagedVoxels.isEmpty() || !this.stagedLayerNbt.isEmpty()) {
                         final LcpArchiveEngine.EpochBuilder b = eng.beginEpoch(System.currentTimeMillis(), EpochTier.HOT);
                         for (final Map.Entry<ChunkKey, int[][]> e : this.stagedVoxels.entrySet()) {
@@ -934,8 +1291,10 @@ public final class GoldLeafPitrService implements AutoCloseable {
                 } finally {
                     this.stagedVoxels.clear();
                     this.stagedFirstEditBaselines.clear();
+                    this.enrolledChunks.clear();
                     this.stagedLayerNbt.clear();
                     this.epochAuditTicks.clear();
+                    this.lastWorldMetaFingerprint.clear();
                     try {
                         eng.close();
                     } catch (final IOException ex) {
@@ -947,6 +1306,7 @@ public final class GoldLeafPitrService implements AutoCloseable {
         this.archiveRoot = null;
         this.activeConfig = null;
         this.latestCommittedEpochId = 0L;
+        this.lastMaterializedEpochWallMs = 0L;
         this.cachedArchiveStats = CachedArchiveStats.EMPTY;
         this.activeViewPins.clear();
         io.papermc.paper.spi.PaperHistorySpi.refreshActiveFlags();
@@ -1019,8 +1379,12 @@ public final class GoldLeafPitrService implements AutoCloseable {
             return;
         }
         try {
+            final java.util.function.Supplier<@Nullable Path> rootSup = this.worldRootDirSupplier;
+            if (rootSup != null) {
+                captureWorldMetaOffTick(rootSup.get());
+            }
             final long now = System.currentTimeMillis();
-            flushStagedEpochNow(now, EpochTier.HOT);
+            flushStagedEpochWithAuditContext(now, EpochTier.HOT);
             compactNow(now, Set.of());
         } catch (final Throwable t) {
             LOGGER.warn("[GoldLeaf-PITR S-004] Scheduled snapshot epoch commit/compaction failed", t);

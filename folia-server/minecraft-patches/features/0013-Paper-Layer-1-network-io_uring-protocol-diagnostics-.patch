@@ -642,7 +642,7 @@ index 79eb05b5f7ac2388eaa41c31239cf4594ce37b53..3e323fc1d7db43e54fd21a89bf66d51d
  
          return blockDensity;
 diff --git a/net/minecraft/world/level/block/RedstoneWireBlock.java b/net/minecraft/world/level/block/RedstoneWireBlock.java
-index 92a174eb11521a68a1d2d65f6786ea4eea7438e5..1bc75d582ff5367445511e9275a79221253caca2 100644
+index 92a174eb11521a68a1d2d65f6786ea4eea7438e5..9884842368d141be220e845de5c1fcbdc990cde4 100644
 --- a/net/minecraft/world/level/block/RedstoneWireBlock.java
 +++ b/net/minecraft/world/level/block/RedstoneWireBlock.java
 @@ -268,7 +268,7 @@ public class RedstoneWireBlock extends Block {
@@ -693,7 +693,7 @@ index c2f8479eef826efca3ed2993973b2cfc2c51ed00..3aacc7dc1ee014451834003f75508651
 +    // GoldLeaf end - vanilla-exact container change-count epoch (ADR-013)
  }
 diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-index bdfce5533041d609f6ee94c888a6298a138a4e92..35b0f92cf6c91bdf4ecb2dda052ccec3a527fc19 100644
+index bdfce5533041d609f6ee94c888a6298a138a4e92..1cab60da394d9b6cb83c513916d6eb2f36c5eb74 100644
 --- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
 @@ -127,10 +127,26 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
@@ -738,7 +738,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..35b0f92cf6c91bdf4ecb2dda052ccec3
          entity.cooldownTime--;
          entity.tickedGameTime = level.getRedstoneGameTime(); // Folia - region threading
          if (!entity.isOnCooldown()) {
-@@ -421,18 +448,55 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -421,18 +445,55 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
      private static final java.util.function.BiPredicate<ItemStack, Integer> IS_EMPTY_TEST = (itemStack, _) -> itemStack.isEmpty();
      // Paper end - Perf: Optimize Hoppers
  
@@ -761,19 +761,19 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..35b0f92cf6c91bdf4ecb2dda052ccec3
          Container container = getAttachedContainer(level, blockPos, self);
          if (container == null) {
 +            self.paper$exactCache.invalidatePush(); // GoldLeaf - ADR-013
-+            return false;
-+        }
-+
+             return false;
+         }
+ 
 +        // GoldLeaf start - ADR-013 HopperExactCache push fast-path
 +        final BaseContainerBlockEntity destBe = (container instanceof BaseContainerBlockEntity be
 +            && io.papermc.paper.event.inventory.PrepareHopperTransferEvent.getHandlerList().getRegisteredListeners().length == 0) ? be : null;
 +        final int destSectionEpoch = destBe != null ? goldleaf$getSectionEpoch(level, destBe.getBlockPos()) : Integer.MIN_VALUE;
 +        if (destBe != null && destSectionEpoch != Integer.MIN_VALUE
 +            && self.paper$exactCache.canSkipPushScan(self.paper$getChangeCount(), destBe.paper$getChangeCount(), destSectionEpoch, destBe)) {
-             return false;
-         }
++            return false;
++        }
 +        // GoldLeaf end - ADR-013
- 
++
          Direction direction = self.facing.getOpposite();
          if (isFullContainer(container, direction)) {
 +            if (destBe != null && destSectionEpoch != Integer.MIN_VALUE) {
@@ -795,7 +795,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..35b0f92cf6c91bdf4ecb2dda052ccec3
      }
  
      // Paper start - Add PrepareHopperTransferEvent
-@@ -517,6 +581,17 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -517,6 +578,17 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
          BlockState blockState = level.getBlockState(blockPos);
          Container container = getSourceContainer(level, hopper, blockPos, blockState);
          if (container != null) {
@@ -813,7 +813,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..35b0f92cf6c91bdf4ecb2dda052ccec3
              Direction direction = Direction.DOWN;
              worldData.skipPullModeEventFire = worldData.skipHopperEvents; // Paper - Perf: Optimize Hoppers // Folia - region threading
              final long disallowedSlots = callPrepareTransferEvent(level, container, hopper, false); // Paper - Add PrepareHopperTransferEvent
-@@ -524,10 +599,16 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -524,10 +596,16 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
              for (int slot : getSlots(container, direction)) {
                  if (isSlotDisallowed(disallowedSlots, slot)) continue; // Paper - Add PrepareHopperTransferEvent
                  if (tryTakeInItemFromSlot(hopper, container, slot, direction, level)) { // Spigot
@@ -831,7 +831,7 @@ index bdfce5533041d609f6ee94c888a6298a138a4e92..35b0f92cf6c91bdf4ecb2dda052ccec3
          } else {
              boolean isBlocked = hopper.isGridAligned()
 diff --git a/net/minecraft/world/level/block/piston/PistonBaseBlock.java b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
-index a71916d41a6e02106fd73725dfb180170bed00d6..c5139f5dd5517fbee26c0f2ba65814b478352ad6 100644
+index a71916d41a6e02106fd73725dfb180170bed00d6..1862054dee7cc2c93a151d832f1d0434568bdbd7 100644
 --- a/net/minecraft/world/level/block/piston/PistonBaseBlock.java
 +++ b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
 @@ -92,6 +92,14 @@ public class PistonBaseBlock extends DirectionalBlock {

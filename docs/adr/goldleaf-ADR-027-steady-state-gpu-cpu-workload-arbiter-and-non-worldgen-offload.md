@@ -1,7 +1,7 @@
 # goldleaf-ADR-027: Unified Steady-State GPU/CPU Workload Arbiter and Non-Worldgen Offload Routing
 
-**Status:** Accepted (Implemented: Arbiter, Pacer Lending, Disjoint Explosions, Autosave Mode A & `24.40x` GPU Tracker Broad-Phase Promoted; Fused Fire-and-Forget `GpuChunkWirePipeline` `8.62x-11.40x` vs AVX2+Wire Opt-In, Superseding Standalone Sync Anti-Xray/PathType Kernels)
-**Date:** 2026-11-28
+- **Status:** Accepted (Implemented: Arbiter, Pacer Lending, Disjoint Explosions, Autosave Mode A & `24.40x` GPU Tracker Broad-Phase Promoted; Fused Fire-and-Forget `GpuChunkWirePipeline` `8.62x-11.40x` vs AVX2+Wire Opt-In, Superseding Standalone Sync Anti-Xray/PathType Kernels)
+- **Date:** 2026-11-28
 
 ## Context
 

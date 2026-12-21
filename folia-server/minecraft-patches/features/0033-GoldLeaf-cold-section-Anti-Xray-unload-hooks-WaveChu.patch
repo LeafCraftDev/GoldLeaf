@@ -108,7 +108,7 @@ index 2386da1675f4df3c02d209c7ca09a6576826edf7..7678ce82f8f6a7306b2c7502bdcd45eb
  
      public abstract ChunkStatus getPersistedStatus();
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 8fd90e978f96e4c3cd8c8d19d87b0312b78167d8..3f89688ca7026d716cc7bab9b71325db7ee7990e 100644
+index 6abe58e333116f1ed41ea408757e06005b10682f..9a1049dd7670f288fca1095633898660cc43647c 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -302,6 +302,12 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

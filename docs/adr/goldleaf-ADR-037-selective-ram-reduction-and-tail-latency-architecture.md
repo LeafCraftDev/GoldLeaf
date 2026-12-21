@@ -1,7 +1,7 @@
 # goldleaf-ADR-037: Selective Active-RAM Reduction and Tail-Latency Architecture
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-12-08
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-12-08
 
 ## Context
 

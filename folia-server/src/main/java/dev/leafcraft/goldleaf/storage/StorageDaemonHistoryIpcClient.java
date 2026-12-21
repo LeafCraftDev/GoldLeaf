@@ -529,6 +529,122 @@ public final class StorageDaemonHistoryIpcClient
         }
     }
 
+    /** Decoded {@code HA_OP_CLIP_MAINT} ({@code 0x8A}) response ({@code goldleaf-ADR-057} {@code LCTK-05}). */
+    public record ClipMaintOutcome(int statusCode, int maintOp, int affectedCount, String detail) {
+    }
+
+    /** Lists archived {@code .lctk} clips on {@code :GoldLeaf:storage-daemon} with zero compute wakes ({@code LCTK-05}). */
+    public List<LshdHistoryRpcCodec.ClipListEntry> listClips() throws IOException {
+        final LshdHistoryRpcCodec.ReassembledRpc resp = exchangeSingle(
+            GoldLeafShardPeerTransport.FRAME_HISTORY_QUERY_RPC,
+            LshdHistoryRpcCodec.HQ_OP_CLIP_LIST,
+            new byte[0]
+        );
+        if (resp.status() != LshdHistoryRpcCodec.STATUS_OK) {
+            throw new IOException("Storage daemon HQ_OP_CLIP_LIST failed: status=0x" + Integer.toHexString(resp.status()));
+        }
+        return LshdHistoryRpcCodec.decodeClipListResponse(resp.payload());
+    }
+
+    /** Fetches raw verified {@code .lctk} clip bytes for {@code clipId} via {@code HQ_OP_CLIP_FETCH} ({@code LCTK-05}). */
+    public byte @Nullable [] fetchClipBytes(final UUID clipId) throws IOException {
+        Objects.requireNonNull(clipId, "clipId");
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(16);
+        try (DataOutputStream out = new DataOutputStream(buf)) {
+            out.writeLong(clipId.getMostSignificantBits());
+            out.writeLong(clipId.getLeastSignificantBits());
+        }
+        final LshdHistoryRpcCodec.ReassembledRpc resp = exchangeSingle(
+            GoldLeafShardPeerTransport.FRAME_HISTORY_QUERY_RPC,
+            LshdHistoryRpcCodec.HQ_OP_CLIP_FETCH,
+            buf.toByteArray()
+        );
+        if (resp.status() == LshdHistoryRpcCodec.STATUS_NOT_FOUND) {
+            return null;
+        }
+        if (resp.status() != LshdHistoryRpcCodec.STATUS_OK) {
+            throw new IOException("Storage daemon HQ_OP_CLIP_FETCH failed: status=0x" + Integer.toHexString(resp.status()));
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(resp.payload()))) {
+            in.readLong();
+            in.readLong();
+            final int len = in.readInt();
+            if (len < 0 || len > LshdHistoryRpcCodec.MAX_HISTORY_REASSEMBLED_BYTES) {
+                throw new IOException("Invalid fetched clip length: " + len);
+            }
+            final byte[] raw = in.readNBytes(len);
+            if (raw.length != len) {
+                throw new IOException("Truncated clip payload in HQ_OP_CLIP_FETCH response");
+            }
+            return raw;
+        }
+    }
+
+    /** Ships a sealed {@code "LCGP"} GOP fragment into {@code S_storage} {@code GWAL} {@code 0x04} ({@code LCTK-05}). */
+    public long shipClipFragment(
+        final UUID txId,
+        final UUID clipId,
+        final int gopIndex,
+        final long leaseEpoch,
+        final long startTick,
+        final long endTick,
+        final byte[] gopPayload
+    ) throws IOException {
+        final byte[] payload = LshdHistoryRpcCodec.encodeClipFragmentShipRequest(
+            new LshdHistoryRpcCodec.ClipFragmentShipRequest(
+                txId, clipId, gopIndex, leaseEpoch, startTick, endTick, gopPayload
+            )
+        );
+        final LshdHistoryRpcCodec.ReassembledRpc resp = exchangeSingle(
+            GoldLeafShardPeerTransport.FRAME_HISTORY_APPLY_RPC,
+            LshdHistoryRpcCodec.HA_OP_CLIP_FRAGMENT_SHIP,
+            payload
+        );
+        if (resp.status() != LshdHistoryRpcCodec.STATUS_OK
+            && resp.status() != LshdHistoryRpcCodec.STATUS_DUPLICATE_TX_ALREADY_APPLIED) {
+            throw new IOException("Storage daemon HA_OP_CLIP_FRAGMENT_SHIP failed: status=0x" + Integer.toHexString(resp.status()));
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(resp.payload()))) {
+            in.readLong();
+            in.readLong();
+            in.readInt();
+            return in.readLong();
+        }
+    }
+
+    /** Executes clip pin/unpin/purge/sweep maintenance via {@code HA_OP_CLIP_MAINT} ({@code LCTK-05}). */
+    public ClipMaintOutcome executeClipMaint(
+        final UUID txId,
+        final int maintOp,
+        final UUID clipId
+    ) throws IOException {
+        Objects.requireNonNull(txId, "txId");
+        Objects.requireNonNull(clipId, "clipId");
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(33);
+        try (DataOutputStream out = new DataOutputStream(buf)) {
+            out.writeLong(txId.getMostSignificantBits());
+            out.writeLong(txId.getLeastSignificantBits());
+            out.writeByte(maintOp);
+            out.writeLong(clipId.getMostSignificantBits());
+            out.writeLong(clipId.getLeastSignificantBits());
+        }
+        final LshdHistoryRpcCodec.ReassembledRpc resp = exchangeSingle(
+            GoldLeafShardPeerTransport.FRAME_HISTORY_APPLY_RPC,
+            LshdHistoryRpcCodec.HA_OP_CLIP_MAINT,
+            buf.toByteArray()
+        );
+        if (resp.status() != LshdHistoryRpcCodec.STATUS_OK
+            && resp.status() != LshdHistoryRpcCodec.STATUS_DUPLICATE_TX_ALREADY_APPLIED) {
+            return new ClipMaintOutcome(resp.status(), maintOp, 0, "status=0x" + Integer.toHexString(resp.status()));
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(resp.payload()))) {
+            final int op = in.readUnsignedByte();
+            final int affected = in.readInt();
+            final String detail = in.readUTF();
+            return new ClipMaintOutcome(resp.status(), op, affected, detail);
+        }
+    }
+
     private static void writeLengthPrefixed(final SocketChannel ch, final byte[] frame) throws IOException {
         if (frame.length <= 0 || frame.length > MAX_IPC_FRAME_BYTES) {
             throw new IOException("IPC frame out of bounds: " + frame.length);

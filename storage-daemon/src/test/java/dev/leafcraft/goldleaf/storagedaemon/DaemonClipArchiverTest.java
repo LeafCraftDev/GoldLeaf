@@ -138,6 +138,128 @@ final class DaemonClipArchiverTest {
         }
     }
 
+    @Test
+    void rpcServerHandlesClipFragmentShipListFetchAndMaintWithZeroComputeWakes() throws Exception {
+        final String toml = """
+            [daemon]
+            node-id = "shard-1"
+            cluster-secret = "secret-123"
+            storage-root = "%s"
+            [history.clips]
+            enabled = true
+            """.formatted(tempDir.resolve("rpc-clips").toString().replace("\\", "/"));
+        final StorageDaemonConfig cfg = StorageDaemonConfig.parse(toml, k -> null);
+
+        final UUID clipId = UUID.randomUUID();
+        final byte[] gop0Bytes = encodeSampleGop(0, 0L);
+
+        try (GoldLeafStorageDaemonMain daemon = GoldLeafStorageDaemonMain.start(cfg, false, false)) {
+            final DaemonHistoryRpcServer rpc = daemon.rpcServer();
+            final long nowMs = System.currentTimeMillis();
+
+            // 1. Ship GOP fragment over 0x28 HA_OP_CLIP_FRAGMENT_SHIP (0x09)
+            final var shipPayload = new java.io.ByteArrayOutputStream();
+            final UUID shipTxId = UUID.randomUUID();
+            try (var out = new java.io.DataOutputStream(shipPayload)) {
+                out.writeLong(shipTxId.getMostSignificantBits());
+                out.writeLong(shipTxId.getLeastSignificantBits());
+                out.writeLong(clipId.getMostSignificantBits());
+                out.writeLong(clipId.getLeastSignificantBits());
+                out.writeInt(0);
+                out.writeLong(10L);
+                out.writeLong(0L);
+                out.writeLong(31L);
+                out.writeInt(gop0Bytes.length);
+                out.write(gop0Bytes);
+            }
+            final List<byte[]> shipFrames = DaemonHistoryWireCodec.encodeFragmented(
+                DaemonHistoryWireCodec.FRAME_HISTORY_APPLY_RPC,
+                DaemonHistoryWireCodec.HA_OP_CLIP_FRAGMENT_SHIP,
+                UUID.randomUUID(),
+                "compute-1",
+                "shard-1",
+                1L,
+                nowMs,
+                DaemonHistoryWireCodec.STATUS_OK,
+                shipPayload.toByteArray(),
+                DaemonHistoryWireCodec.LAN_MAX_CHUNK_PAYLOAD_BYTES,
+                "secret-123"
+            );
+            final List<byte[]> shipResp = rpc.handleAuthenticatedFrame(shipFrames.get(0), nowMs);
+            assertEquals(1, shipResp.size());
+            final var shipDecoded = DaemonHistoryWireCodec.decodeFragment(
+                shipResp.get(0), DaemonHistoryWireCodec.FRAME_HISTORY_APPLY_RPC, "compute-1", "secret-123");
+            assertEquals(DaemonHistoryWireCodec.HA_OP_CLIP_FRAGMENT_SHIP_RESP, shipDecoded.op());
+            assertEquals(DaemonHistoryWireCodec.STATUS_OK, shipDecoded.status());
+
+            // Ingest from GWAL 0x04 and stitch into archiveRoot
+            daemon.runArchiveAndReclaimCycleNow(nowMs + 100L);
+            daemon.clipArchiver().stitchStagedClip(
+                clipId,
+                1,
+                nowMs,
+                nowMs + 1600L,
+                LctkFormat.FidelityMode.LOSSLESS_FORENSIC,
+                32,
+                LctkFormat.trackBit(LctkFormat.TRACK_POSE_3D),
+                List.of(new LctkClipWriter.ActorManifestEntry(1, UUID.randomUUID(), 0, "Alice", 770, 0, 0.15f)),
+                new LctkClipWriter.WorldLinkDescriptor("minecraft:overworld", 0, 0, 0, 0, 10L, 0L, 31L, 0L, 0L),
+                List.of(),
+                false
+            );
+
+            // 2. List clips over 0x27 HQ_OP_CLIP_LIST (0x09)
+            final List<byte[]> listFrames = DaemonHistoryWireCodec.encodeFragmented(
+                DaemonHistoryWireCodec.FRAME_HISTORY_QUERY_RPC,
+                DaemonHistoryWireCodec.HQ_OP_CLIP_LIST,
+                UUID.randomUUID(),
+                "compute-1",
+                "shard-1",
+                2L,
+                nowMs + 200L,
+                DaemonHistoryWireCodec.STATUS_OK,
+                new byte[0],
+                DaemonHistoryWireCodec.LAN_MAX_CHUNK_PAYLOAD_BYTES,
+                "secret-123"
+            );
+            final List<byte[]> listResp = rpc.handleAuthenticatedFrame(listFrames.get(0), nowMs + 200L);
+            final var listDecoded = DaemonHistoryWireCodec.decodeFragment(
+                listResp.get(0), DaemonHistoryWireCodec.FRAME_HISTORY_QUERY_RPC, "compute-1", "secret-123");
+            assertEquals(DaemonHistoryWireCodec.HQ_OP_CLIP_LIST_RESP, listDecoded.op());
+            assertEquals(DaemonHistoryWireCodec.STATUS_OK, listDecoded.status());
+
+            // 3. Pin clip over 0x28 HA_OP_CLIP_MAINT (0x0A)
+            final var pinPayload = new java.io.ByteArrayOutputStream();
+            final UUID pinTxId = UUID.randomUUID();
+            try (var out = new java.io.DataOutputStream(pinPayload)) {
+                out.writeLong(pinTxId.getMostSignificantBits());
+                out.writeLong(pinTxId.getLeastSignificantBits());
+                out.writeByte(DaemonHistoryWireCodec.CLIP_MAINT_PIN);
+                out.writeLong(clipId.getMostSignificantBits());
+                out.writeLong(clipId.getLeastSignificantBits());
+            }
+            final List<byte[]> pinFrames = DaemonHistoryWireCodec.encodeFragmented(
+                DaemonHistoryWireCodec.FRAME_HISTORY_APPLY_RPC,
+                DaemonHistoryWireCodec.HA_OP_CLIP_MAINT,
+                UUID.randomUUID(),
+                "compute-1",
+                "shard-1",
+                3L,
+                nowMs + 300L,
+                DaemonHistoryWireCodec.STATUS_OK,
+                pinPayload.toByteArray(),
+                DaemonHistoryWireCodec.LAN_MAX_CHUNK_PAYLOAD_BYTES,
+                "secret-123"
+            );
+            final List<byte[]> pinResp = rpc.handleAuthenticatedFrame(pinFrames.get(0), nowMs + 300L);
+            final var pinDecoded = DaemonHistoryWireCodec.decodeFragment(
+                pinResp.get(0), DaemonHistoryWireCodec.FRAME_HISTORY_APPLY_RPC, "compute-1", "secret-123");
+            assertEquals(DaemonHistoryWireCodec.HA_OP_CLIP_MAINT_RESP, pinDecoded.op());
+            assertEquals(DaemonHistoryWireCodec.STATUS_OK, pinDecoded.status());
+            assertTrue(daemon.clipArchiver().archiveEngine().isPinned(clipId));
+        }
+    }
+
     private static byte[] encodeSampleGop(final int gopIndex, final long startTick) {
         final List<LctkOffHeapGopView.ActorTickInput> ticks = new ArrayList<>();
         for (int i = 0; i < 32; i++) {

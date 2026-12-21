@@ -17,7 +17,7 @@ Every defined entry below uses a stable `####` heading so any document can deep-
 | **`DEF-003`** | Fail-closed (`ERROR`, all `.md`) | Every `goldleaf-ADR-NNN` and `REQ-GL-*` reference exists in `docs/adr/` and `docs/REQUIREMENTS.md`; external monorepo IDs in `Governed by:` are explicitly tagged `external:`. |
 | **`DEF-004`** | Fail-closed (`ERROR`) | Every exported constant in live code registries (`GL_OK`/`GL_ERR_*`, `GL-PATCH-*`, `INTAKE-*`, `DEVIATION_*`, core `COMPAT_*`, `SHARD_*`) is documented in `DEFINITIONS.md`. |
 | **`DEF-005`** | Fail-closed (`ERROR`) | Zero duplicate `####` anchor slugs and zero colliding unqualified `Aliases:` entries without explicit `Disambiguates:` scope. |
-| **`DEF-006`** | Fail-closed on top-level normative docs (`AGENTS.md`, `README.md`, `docs/BUILDING.md`, `docs/OPERATORS_GUIDE.md`, `docs/REQUIREMENTS.md`, `docs/ROADMAP.md`, `docs/testing/README.md`); advisory (`WARN`) on historical ADRs (`001`–`053`) | First prose occurrence of curated defined terms links directly to `DEFINITIONS.md#<slug>`. |
+| **`DEF-006`** | Fail-closed on top-level normative docs (`README.md`, `docs/BUILDING.md`, `docs/OPERATORS_GUIDE.md`, `docs/REQUIREMENTS.md`, `docs/ROADMAP.md`, `docs/testing/README.md`); advisory (`WARN`) on historical ADRs (`001`–`053`) | First prose occurrence of curated defined terms links directly to `DEFINITIONS.md#<slug>`. |
 
 ---
 
@@ -51,7 +51,7 @@ Classify every finding, checklist item, and open task into exactly one work clas
 - **Kind:** `work-class` | **Domain:** `governance`
 - **Aliases:** `PR-Blocker`
 - **Governed by:** `REQ-GL-ARCH-002`, `REQ-GL-ARCH-003`
-- **Definition:** A verified defect on *changed lines* violating blanket rules in [`AGENTS.md`](../AGENTS.md) ([`S-001`](#s-001)–[`S-007`](#s-007), [`F-001`](#f-001)–[`F-003`](#f-003), [`Layer 1 SPI`](#layer-1-spi)/[`Layer 2 Engine`](#layer-2-engine) boundaries, [`INVARIANT_CONTRACTS.json`](INVARIANT_CONTRACTS.json) locks, Checkstyle, C11 sanitizers, or failing tests), backed by `file:line` evidence and a binary clearing condition. Stops **PR merge** only.
+- **Definition:** A verified defect on *changed lines* violating repository engineering rules ([`S-001`](#s-001)–[`S-007`](#s-007), [`F-001`](#f-001)–[`F-003`](#f-003), [`Layer 1 SPI`](#layer-1-spi)/[`Layer 2 Engine`](#layer-2-engine) boundaries, [`INVARIANT_CONTRACTS.json`](INVARIANT_CONTRACTS.json) locks, Checkstyle, C11 sanitizers, or failing tests), backed by `file:line` evidence and a binary clearing condition. Stops **PR merge** only.
 
 #### Release Blocker
 
@@ -299,7 +299,7 @@ Normative Folia region-threading rules (`external: docs/dev/RULES.md`) paired wi
 
 ### 1.8 Engineering & Process Rules (`Rule D-*`)
 
-Engineering governance rules shared with the parent RTP monorepo (`external: docs/dev/RULES.md`) and enforced by [`AGENTS.md`](../AGENTS.md) and [`scripts/pr_intake_gate.py`](../scripts/pr_intake_gate.py).
+Engineering governance rules shared with the parent RTP monorepo (`external: docs/dev/RULES.md`) and enforced by [`scripts/pr_intake_gate.py`](../scripts/pr_intake_gate.py) and [`scripts/check_goldleaf_definitions.py`](../scripts/check_goldleaf_definitions.py).
 
 #### Rule D-002
 
@@ -947,7 +947,7 @@ Every identifier in this section is mechanically verified against live code by `
 - **Aliases:** `GOLDLEAF_NATIVE_ABI_VERSION`, `GL_OK`, `GL_ERR_NULL`, `GL_ERR_INVALID_ARG`, `GL_ERR_BOUNDS`, `GL_ERR_OUTPUT_TOO_SMALL`, `GL_ERR_UNAVAILABLE`, `GL_ERR_CORRUPT`
 - **Governed by:** `goldleaf-ADR-028`, `goldleaf-ADR-049`, `REQ-GL-COMP-004`
 - **Verified symbols:** `folia-server/native/goldleaf_native.h#GOLDLEAF_NATIVE_ABI_VERSION`, `folia-server/native/goldleaf_native.h#GL_OK`, `folia-server/native/goldleaf_native.h#GL_ERR_NULL`, `folia-server/native/goldleaf_native.h#GL_ERR_INVALID_ARG`, `folia-server/native/goldleaf_native.h#GL_ERR_BOUNDS`, `folia-server/native/goldleaf_native.h#GL_ERR_OUTPUT_TOO_SMALL`, `folia-server/native/goldleaf_native.h#GL_ERR_UNAVAILABLE`, `folia-server/native/goldleaf_native.h#GL_ERR_CORRUPT`
-- **Definition:** Frozen C11 FFM ABI contract in [`folia-server/native/goldleaf_native.h`](../folia-server/native/goldleaf_native.h) (`GOLDLEAF_NATIVE_ABI_VERSION = 4u`):
+- **Definition:** Frozen C11 FFM ABI contract in [`folia-server/native/goldleaf_native.h`](../folia-server/native/goldleaf_native.h) (`GOLDLEAF_NATIVE_ABI_VERSION = 5u`):
   - `GL_OK` (`0`): Success.
   - `GL_ERR_NULL` (`-1`): Null pointer argument.
   - `GL_ERR_INVALID_ARG` (`-2`): Invalid parameter, ABI mismatch, or unsupported mode/opcode.

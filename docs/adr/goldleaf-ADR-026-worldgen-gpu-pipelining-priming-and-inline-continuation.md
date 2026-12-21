@@ -1,7 +1,7 @@
 # goldleaf-ADR-026: Worldgen GPU Pipelining, `STRUCTURE_REFERENCES` Biome Priming, and Inline Terrain Continuation
 
-**Status:** Accepted (Implemented)
-**Date:** 2026-11-26
+- **Status:** Accepted (Implemented)
+- **Date:** 2026-11-26
 
 ## Context
 

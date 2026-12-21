@@ -1,7 +1,8 @@
 package dev.leafcraft.goldleaf.audit;
 
+import ca.spottedleaf.moonrise.common.util.TickThread;
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
-import io.github.dailystruggle.anvil.kinematics.lctk.LctkClipBaker;
+import io.github.dailystruggle.anvil.kinematics.lctk.LctkArchiveEngine;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkClipReader;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkClipWriter;
 import io.github.dailystruggle.anvil.kinematics.lctk.LctkFormat;
@@ -10,24 +11,22 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Off-tick server-native archival service for {@code LCTK-ICD-1.0} ({@code .lctk}) kinematic
- * clip data ({@code goldleaf-ADR-057} {@code LCTK-03}, {@code LCTK-04}, {@code LCTK-06},
- * {@code LCTK-07}, {@code REQ-GL-STOR-012}).
+ * clip data backed by pure-Java 17 {@link LctkArchiveEngine} ({@code goldleaf-ADR-057}
+ * {@code LCTK-03..07}, {@code REQ-GL-STOR-012}).
  *
- * <p>Writes sealed {@code 64}-tick off-heap GOP slabs directly via {@link LctkClipWriter},
+ * <p>Writes sealed {@code 64}-tick off-heap GOP slabs directly via {@link LctkArchiveEngine},
  * enforces {@code max-archive-gb}, {@code retention-days} / {@code pinned-retention-days}, and
  * {@code max-write-mbps} write pacing off-tick ({@code S-005}), supports verbatim zero-copy
- * {@code bake-on-pin} via {@link LctkClipBaker}, and reserves disjoint virtual entity IDs
+ * {@code bake-on-pin}, and reserves disjoint virtual entity IDs
  * {@code [0x7000_0000, 0x7FFF_FFFE]} for external replay plugins while excluding all in-game
  * replay playback from server core ({@code LCTK-07}).</p>
  *
@@ -48,7 +47,7 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
     /** Inclusive upper bound of disjoint virtual entity IDs reserved for external replay plugins ({@code LCTK-07}, {@code S-001}). */
     public static final int VIRTUAL_REPLAY_ENTITY_ID_MAX = 0x7FFF_FFFE;
 
-    private static final long MILLIS_PER_DAY = 86_400_000L;
+    private static volatile @Nullable GoldLeafClipArchiveService globalInstance;
 
     /** Read-only summary of an archived {@code .lctk} clip on disk. */
     public record ClipSummary(
@@ -74,7 +73,7 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
     }
 
     private final GoldLeafConfig.History.Clips config;
-    private final Path archiveRoot;
+    private final LctkArchiveEngine engine;
     private final long maxArchiveBytes;
     private final long maxBytesPerSecond;
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -87,7 +86,11 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
         final GoldLeafConfig.History.Clips config,
         final Path archiveRoot
     ) throws IOException {
-        this(config, archiveRoot, (long) Objects.requireNonNull(config, "config").maxArchiveGb * 1024L * 1024L * 1024L);
+        this(
+            config,
+            archiveRoot,
+            (long) Objects.requireNonNull(config, "config").maxArchiveGb * 1024L * 1024L * 1024L
+        );
     }
 
     /** Package-private constructor allowing deterministic small byte-cap tests. */
@@ -97,21 +100,62 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
         final long maxArchiveBytesOverride
     ) throws IOException {
         this.config = Objects.requireNonNull(config, "config");
-        this.archiveRoot = Objects.requireNonNull(archiveRoot, "archiveRoot").toAbsolutePath().normalize();
         if (maxArchiveBytesOverride < 1024L) {
             throw new IllegalArgumentException("maxArchiveBytes must be >= 1024");
         }
+        this.engine = new LctkArchiveEngine(Objects.requireNonNull(archiveRoot, "archiveRoot"));
         this.maxArchiveBytes = maxArchiveBytesOverride;
         this.maxBytesPerSecond = (long) Math.max(1, config.maxWriteMbps) * 1024L * 1024L;
-        Files.createDirectories(this.archiveRoot);
+    }
+
+    /** Returns the globally registered standalone clip archive service, or {@code null} when disabled. */
+    public static @Nullable GoldLeafClipArchiveService global() {
+        return globalInstance;
+    }
+
+    /** Registers or replaces the global clip archive service, closing any previous instance ({@code S-002}). */
+    public static synchronized void registerGlobal(final @Nullable GoldLeafClipArchiveService service) {
+        final GoldLeafClipArchiveService previous = globalInstance;
+        globalInstance = service;
+        if (previous != null && previous != service) {
+            previous.close();
+        }
+    }
+
+    /** Configures the global clip archive service from {@code config} during server bootstrap. */
+    public static synchronized @Nullable GoldLeafClipArchiveService configureGlobal(
+        final @Nullable GoldLeafConfig config,
+        final Path baseDir,
+        final boolean daemonEnabled
+    ) throws IOException {
+        final GoldLeafConfig.History.Clips clipsCfg =
+            config != null && config.history != null && config.history.clips != null
+                ? config.history.clips
+                : new GoldLeafConfig.History.Clips();
+        if (!clipsCfg.enabled || daemonEnabled) {
+            registerGlobal(null);
+            return null;
+        }
+        final Path archiveRoot = baseDir.resolve("goldleaf-history").resolve("clips");
+        final GoldLeafClipArchiveService fresh = new GoldLeafClipArchiveService(clipsCfg, archiveRoot);
+        registerGlobal(fresh);
+        return fresh;
     }
 
     public static boolean isReservedVirtualReplayEntityId(final int entityId) {
         return entityId >= VIRTUAL_REPLAY_ENTITY_ID_MIN && entityId <= VIRTUAL_REPLAY_ENTITY_ID_MAX;
     }
 
+    public boolean isEnabled() {
+        return this.config.enabled && !this.closed.get();
+    }
+
+    public GoldLeafConfig.History.Clips config() {
+        return this.config;
+    }
+
     public Path archiveRoot() {
-        return this.archiveRoot;
+        return this.engine.archiveRoot();
     }
 
     public long totalBytesWritten() {
@@ -153,31 +197,22 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
             throw new IllegalStateException("Clip archive write-rate ceiling (max-write-mbps) exceeded (LCTK-03)");
         }
 
-        final Path clipPath = clipPathFor(clipId);
-        try (LctkClipWriter writer =
-            LctkClipWriter.create(
-                clipPath,
+        final Path clipPath =
+            this.engine.writeClip(
                 clipId,
                 originNodeId,
                 leaseEpoch,
                 startWallMs,
+                endWallMs,
                 fidelityMode,
                 gopTicks,
                 trackMask64,
                 actors,
                 worldLink,
-                null
-            )) {
-            for (final ByteBuffer gop : alignedGops) {
-                writer.appendGop(gop);
-            }
-            if (markers != null) {
-                for (final LctkClipWriter.ChapterMarker marker : markers) {
-                    writer.addChapterMarker(marker);
-                }
-            }
-            writer.finish(endWallMs, fsync);
-        }
+                alignedGops,
+                markers,
+                fsync
+            );
         this.totalBytesWritten.addAndGet(Files.size(clipPath));
         return clipPath;
     }
@@ -193,75 +228,74 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
         final boolean fsync
     ) throws IOException {
         ensureOpen();
-        final Path clipPath = clipPathFor(clipId);
-        if (!Files.isRegularFile(clipPath)) {
-            throw new IllegalArgumentException("Unknown clipId: " + clipId);
-        }
-        if ((lcpSlabBytes != null && lcpSlabBytes.length > 0)
-            || (lcauBlockBytes != null && lcauBlockBytes.length > 0)) {
-            final Path bakedTemp = this.archiveRoot.resolve(clipId + ".baked.lctk");
-            LctkClipBaker.bakeToFile(clipPath, bakedTemp, lcpSlabBytes, lcauBlockBytes, fsync);
-            Files.move(
-                bakedTemp,
-                clipPath,
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE
-            );
-        }
-        final Path pinMarker = pinMarkerFor(clipId);
-        if (!Files.exists(pinMarker)) {
-            Files.writeString(pinMarker, "pinned\n");
-        }
-        return clipPath;
+        return this.engine.pinAndBake(clipId, lcpSlabBytes, lcauBlockBytes, fsync);
     }
 
     public boolean unpinClip(final UUID clipId) throws IOException {
         ensureOpen();
-        return Files.deleteIfExists(pinMarkerFor(clipId));
+        return this.engine.unpin(clipId);
     }
 
     public boolean isPinned(final UUID clipId) {
-        return Files.exists(pinMarkerFor(clipId));
+        return this.engine.isPinned(clipId);
     }
 
     public boolean purgeClip(final UUID clipId) throws IOException {
         ensureOpen();
-        Files.deleteIfExists(pinMarkerFor(clipId));
-        return Files.deleteIfExists(clipPathFor(clipId));
+        return this.engine.purge(clipId);
+    }
+
+    /** Opens a read-only {@link LctkClipReader} for {@code clipId} off-tick. */
+    public LctkClipReader openClipReader(final UUID clipId) throws IOException {
+        ensureOpen();
+        return this.engine.openClip(clipId);
+    }
+
+    /** Returns the metadata summary for {@code clipId}, or {@code null} if not found. */
+    public @Nullable ClipSummary summaryFor(final UUID clipId) throws IOException {
+        ensureOpen();
+        final Path clipPath = clipPathFor(clipId);
+        if (!Files.isRegularFile(clipPath)) {
+            return null;
+        }
+        try (LctkClipReader reader = LctkClipReader.open(clipPath)) {
+            final LctkClipReader.ClipHeader hdr = reader.header();
+            return new ClipSummary(
+                hdr.clipId(),
+                clipPath,
+                isPinned(hdr.clipId()),
+                Files.size(clipPath),
+                hdr.startWallMs(),
+                hdr.endWallMs(),
+                hdr.fidelityMode(),
+                hdr.worldMode(),
+                reader.gopCount(),
+                hdr.actorCount()
+            );
+        }
     }
 
     public List<ClipSummary> listClips() throws IOException {
         ensureOpen();
-        final List<ClipSummary> summaries = new ArrayList<>();
-        try (Stream<Path> walk = Files.list(this.archiveRoot)) {
-            final List<Path> files =
-                walk.filter(p -> p.getFileName().toString().endsWith(".lctk"))
-                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
-                    .toList();
-            for (final Path file : files) {
-                try (LctkClipReader reader = LctkClipReader.open(file)) {
-                    final LctkClipReader.ClipHeader hdr = reader.header();
-                    summaries.add(
-                        new ClipSummary(
-                            hdr.clipId(),
-                            file,
-                            isPinned(hdr.clipId()),
-                            Files.size(file),
-                            hdr.startWallMs(),
-                            hdr.endWallMs(),
-                            hdr.fidelityMode(),
-                            hdr.worldMode(),
-                            reader.gopCount(),
-                            hdr.actorCount()
-                        )
-                    );
-                } catch (final IllegalStateException ignoredCorrupt) {
-                    // Corrupt clips are excluded from healthy listings; offline verify/heal handles them.
-                }
-            }
+        final List<LctkArchiveEngine.ClipMetadata> raw = this.engine.listClips();
+        final List<ClipSummary> out = new ArrayList<>(raw.size());
+        for (final LctkArchiveEngine.ClipMetadata m : raw) {
+            out.add(
+                new ClipSummary(
+                    m.clipId(),
+                    m.path(),
+                    m.pinned(),
+                    m.sizeBytes(),
+                    m.startWallMs(),
+                    m.endWallMs(),
+                    m.fidelityMode(),
+                    m.worldMode(),
+                    m.gopCount(),
+                    m.actorCount()
+                )
+            );
         }
-        summaries.sort(Comparator.comparingLong(ClipSummary::endWallMs));
-        return summaries;
+        return out;
     }
 
     /**
@@ -270,45 +304,18 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
      */
     public RetentionSweepReport enforceRetentionAndCap(final long nowWallMs) throws IOException {
         ensureOpen();
-        final long autoCutoff = nowWallMs - this.config.retentionDays * MILLIS_PER_DAY;
-        final long pinnedCutoff = nowWallMs - this.config.pinnedRetentionDays * MILLIS_PER_DAY;
-
-        int expired = 0;
-        int evicted = 0;
-        final List<ClipSummary> survivingUnpinned = new ArrayList<>();
-        long totalBytes = 0L;
-
-        for (final ClipSummary summary : listClips()) {
-            final long cutoff = summary.pinned() ? pinnedCutoff : autoCutoff;
-            if (summary.endWallMs() < cutoff) {
-                purgeClip(summary.clipId());
-                expired++;
-                continue;
-            }
-            totalBytes += summary.sizeBytes();
-            if (!summary.pinned()) {
-                survivingUnpinned.add(summary);
-            }
-        }
-
-        // Evict oldest unpinned clips until within maxArchiveBytes.
-        for (final ClipSummary unpinned : survivingUnpinned) {
-            if (totalBytes <= this.maxArchiveBytes) {
-                break;
-            }
-            purgeClip(unpinned.clipId());
-            totalBytes -= unpinned.sizeBytes();
-            evicted++;
-        }
-        return new RetentionSweepReport(expired, evicted, Math.max(0L, totalBytes));
+        final LctkArchiveEngine.RetentionReport rep =
+            this.engine.enforceRetentionAndCap(
+                nowWallMs,
+                this.config.retentionDays,
+                this.config.pinnedRetentionDays,
+                this.maxArchiveBytes
+            );
+        return new RetentionSweepReport(rep.expiredDeleted(), rep.capEvicted(), rep.remainingBytes());
     }
 
     public Path clipPathFor(final UUID clipId) {
-        return this.archiveRoot.resolve(Objects.requireNonNull(clipId, "clipId") + ".lctk");
-    }
-
-    private Path pinMarkerFor(final UUID clipId) {
-        return this.archiveRoot.resolve(clipId + ".pin");
+        return this.engine.clipPathFor(clipId);
     }
 
     private boolean tryConsumeWriteBudget(final long bytes, final long nowMs) {
@@ -329,10 +336,17 @@ public final class GoldLeafClipArchiveService implements AutoCloseable {
         if (this.closed.get()) {
             throw new IllegalStateException("GoldLeafClipArchiveService is closed");
         }
+        if (TickThread.isTickThread()) {
+            throw new IllegalStateException(
+                "GoldLeafClipArchiveService blocking disk I/O must run off-tick (goldleaf-ADR-057, S-005)"
+            );
+        }
     }
 
     @Override
     public void close() {
-        this.closed.set(true);
+        if (this.closed.compareAndSet(false, true)) {
+            this.engine.close();
+        }
     }
 }

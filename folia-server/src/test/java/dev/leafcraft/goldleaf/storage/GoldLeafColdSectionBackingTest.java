@@ -1492,4 +1492,93 @@ class GoldLeafColdSectionBackingTest {
         assertEquals(grass, container.get(3, 5, 7));
         assertEquals(grass, container.get(idx));
     }
+
+    @Test
+    void flatBitpackDirectReadAndBulkUnpackMatchBitExactAcrossAllBitWidths() {
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(256 * 1024, 0L, 4);
+        try {
+            // Test palette sizes covering bits = 1 (2), 2 (4), 3 (7), 4 (16), 5 (25), 6 (50), 7 (100), 8 (200), 9 (270)
+            final int[] paletteSizes = {2, 4, 7, 16, 25, 50, 100, 200, 270};
+            final int[] distinctStateIds = new int[300];
+            int found = 0;
+            distinctStateIds[found++] = Block.getId(Blocks.AIR.defaultBlockState());
+            for (int id = 1; id < 3000 && found < distinctStateIds.length; id++) {
+                final BlockState st = Block.stateById(id);
+                if (st != null && st != Blocks.AIR.defaultBlockState()) {
+                    distinctStateIds[found++] = id;
+                }
+            }
+            assertTrue(found >= 270);
+
+            for (final int palSize : paletteSizes) {
+                final int[] expected = new int[4096];
+                // Keep first half of octants majority (AIR) to exercise octreeMask64 bypass,
+                // and populate remaining voxels across all palette ordinals including last voxel 4095.
+                for (int i = 0; i < 4096; i++) {
+                    if ((i & 0x800) == 0 && (i & 0x70) == 0) {
+                        expected[i] = distinctStateIds[0];
+                    } else {
+                        expected[i] = distinctStateIds[(i * 37 + palSize) % palSize];
+                    }
+                }
+                expected[4095] = distinctStateIds[palSize - 1];
+
+                final var res = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                    expected, arena, Block::stateById, Block::getId, "minecraft:overworld"
+                );
+                assertNotNull(res, "encodeFlatBitPackToActiveSlab failed for palSize=" + palSize);
+                final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
+                assertNotNull(backing);
+                assertTrue(backing.isFlatBitpack());
+
+                // 1. Single-voxel getByIndex (DirectByteBuffer + octreeMask64 + LE int fast-path)
+                for (int i = 0; i < 4096; i++) {
+                    assertEquals(Block.stateById(expected[i]), backing.getByIndex(i),
+                        "getByIndex mismatch palSize=" + palSize + " idx=" + i);
+                }
+
+                // 2. Bulk fused unpackRuntimeVoxelsInto (single-pass byte[] unpack -> runtime IDs)
+                final int[] unpacked = new int[4096];
+                backing.unpackRuntimeVoxelsInto(unpacked);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(expected, unpacked,
+                    "unpackRuntimeVoxelsInto mismatch palSize=" + palSize);
+
+                // 3. Bulk countOrdinals parity
+                final int[] expectedCounts = new int[backing.paletteRef().length];
+                final int[] actualCounts = new int[backing.paletteRef().length];
+                for (int i = 0; i < 4096; i++) {
+                    expectedCounts[backing.queryVoxelOrdinal(i)]++;
+                }
+                backing.countOrdinals(actualCounts);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(expectedCounts, actualCounts,
+                    "countOrdinals mismatch palSize=" + palSize);
+
+                // 4. Bulk wire write parity (PalettedContainer.read round-trip)
+                final FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
+                backing.writeVanilla(buf, Block.BLOCK_STATE_REGISTRY);
+                final PalettedContainer<BlockState> decoded = new PalettedContainer<>(
+                    Blocks.AIR.defaultBlockState(), blockStrategy, null
+                );
+                decoded.read(buf);
+                for (int i = 0; i < 4096; i++) {
+                    assertEquals(Block.stateById(expected[i]), decoded.get(i),
+                        "wire round-trip mismatch palSize=" + palSize + " idx=" + i);
+                }
+                buf.release();
+
+                // 5. Bulk unpack with dirty overlay merged
+                backing.setByIndex(17, Blocks.GOLD_BLOCK.defaultBlockState());
+                backing.setByIndex(4094, Blocks.DIAMOND_BLOCK.defaultBlockState());
+                expected[17] = Block.getId(Blocks.GOLD_BLOCK.defaultBlockState());
+                expected[4094] = Block.getId(Blocks.DIAMOND_BLOCK.defaultBlockState());
+                backing.unpackRuntimeVoxelsInto(unpacked);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(expected, unpacked,
+                    "dirty-merged unpackRuntimeVoxelsInto mismatch palSize=" + palSize);
+
+                backing.onDetachedFromContainer();
+            }
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+        }
+    }
 }

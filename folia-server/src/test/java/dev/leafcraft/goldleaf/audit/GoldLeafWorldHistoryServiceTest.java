@@ -221,16 +221,41 @@ public class GoldLeafWorldHistoryServiceTest {
         final Path configFile = configDir.resolve(GoldLeafConfig.FILE_NAME);
         final Path historyFile = configDir.resolve(GoldLeafConfig.HISTORY_FILE_NAME);
 
-        // 1. Default first boot writes master switches to goldleaf.yml without creating goldleaf-history.yml
-        final GoldLeafConfig defaults = GoldLeafConfig.load(configFile);
-        assertFalse(defaults.history.snapshots.enabled);
-        assertFalse(defaults.history.actions.enabled);
-        assertFalse(Files.exists(historyFile));
-        final String defaultYaml = Files.readString(configFile, StandardCharsets.UTF_8);
-        assertTrue(defaultYaml.contains("snapshots:"));
+        // 1. Legacy history.snapshots.enabled=false is ignored (4D snapshots are always-on); actions can still be disabled
+        Files.createDirectories(configDir);
+        Files.writeString(
+            configFile,
+            """
+                history:
+                  snapshots:
+                    enabled: false
+                  actions:
+                    enabled: false
+                """,
+            StandardCharsets.UTF_8
+        );
+        final GoldLeafConfig disabledActions = GoldLeafConfig.load(configFile);
+        assertTrue(disabledActions.history.snapshots.enabled);
+        assertFalse(disabledActions.history.actions.enabled);
+        assertTrue(Files.isRegularFile(historyFile));
+
+        // 2. Default first boot keeps snapshots always active, enables actions, and generates sibling goldleaf-history.yml
+        final Path defaultDir = tempDir.resolve("cfg-defaults");
+        final Path defaultConfigFile = defaultDir.resolve(GoldLeafConfig.FILE_NAME);
+        final Path defaultHistoryFile = defaultDir.resolve(GoldLeafConfig.HISTORY_FILE_NAME);
+        final GoldLeafConfig defaults = GoldLeafConfig.load(defaultConfigFile);
+        assertTrue(defaults.history.snapshots.enabled);
+        assertTrue(defaults.history.actions.enabled);
+        assertTrue(defaults.history.snapshots.copyOnFirstEdit);
+        assertTrue(defaults.history.snapshots.hotElisionWithStrictAudit);
+        assertEquals(8, defaults.history.snapshots.maxArchiveGb);
+        assertEquals(4, defaults.history.actions.maxArchiveGb);
+        assertTrue(Files.isRegularFile(defaultHistoryFile));
+        final String defaultYaml = Files.readString(defaultConfigFile, StandardCharsets.UTF_8);
+        assertFalse(defaultYaml.contains("snapshots:"));
         assertTrue(defaultYaml.contains("actions:"));
 
-        // 2. Enabling actions in goldleaf.yml generates sibling goldleaf-history.yml
+        // 3. Re-enabling actions in goldleaf.yml preserves always-on snapshots and updates goldleaf-history.yml
         Files.writeString(
             configFile,
             """
@@ -243,7 +268,7 @@ public class GoldLeafWorldHistoryServiceTest {
             StandardCharsets.UTF_8
         );
         final GoldLeafConfig enabled = GoldLeafConfig.load(configFile);
-        assertFalse(enabled.history.snapshots.enabled);
+        assertTrue(enabled.history.snapshots.enabled);
         assertTrue(enabled.history.actions.enabled);
         assertTrue(Files.isRegularFile(historyFile));
         final String generatedHistoryYaml = Files.readString(historyFile, StandardCharsets.UTF_8);
@@ -594,6 +619,424 @@ public class GoldLeafWorldHistoryServiceTest {
         }
     }
 
+    @Test
+    void pairedPlayerDataSyncMatchesOnPlayerDataSavedCapturesUndoAndManagesFence(@TempDir final Path tempDir)
+        throws Exception {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "pd-sync/snapshots";
+        cfg.history.actions.enabled = false;
+
+        final Path playerDataDir = tempDir.resolve("playerdata");
+        Files.createDirectories(playerDataDir);
+        final UUID playerId = UUID.fromString("12345678-1234-5678-9abc-def012345678");
+        final byte[] oldDat = "playerdata-epoch-1-diamond-gear".getBytes(StandardCharsets.UTF_8);
+        final byte[] newDat = "playerdata-current-empty-inv".getBytes(StandardCharsets.UTF_8);
+
+        final GoldLeafBulkBlockEditService bulk = new GoldLeafBulkBlockEditService();
+        try (GoldLeafPitrService pitr = new GoldLeafPitrService();
+             GoldLeafAuditService audit = new GoldLeafAuditService()) {
+            final GoldLeafHistoryCommand cmd = new GoldLeafHistoryCommand(
+                pitr, audit, null, null, System::currentTimeMillis
+            );
+            try (GoldLeafWorldHistoryService historySvc = new GoldLeafWorldHistoryService(pitr, audit, bulk, cmd)) {
+                pitr.configure(cfg, tempDir, false);
+                audit.configure(cfg, tempDir, pitr, false);
+                historySvc.setPlayerDataDirForTest(playerDataDir);
+                historySvc.reconfigure(cfg);
+
+                // 1. Save playerdata via SPI hook and commit PITR epoch 1
+                historySvc.onPlayerDataSaved(playerId, oldDat);
+                drainExecutor(historySvc.offTickExecutor());
+                final var ep1 = pitr.flushStagedEpochNow(1_700_000_000_000L, io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.EpochTier.HOT);
+                assertNotNull(ep1);
+
+                // Live disk now holds newer playerdata
+                final Path liveDatFile = playerDataDir.resolve(playerId + ".dat");
+                Files.write(liveDatFile, newDat);
+
+                // 2. Phase 1 fences the player and captures a real pre-op undo epoch
+                final UUID tx1 = UUID.randomUUID();
+                final UUID undoId = UUID.randomUUID();
+                final var phase1 = historySvc.dispatchPlayerDataSync(
+                    new dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PlayerDataSyncRequest(
+                        tx1, undoId, UUID.randomUUID(), "Admin",
+                        dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PD_PHASE_FENCE_AND_CAPTURE_UNDO,
+                        playerId, (int) ep1.epochId(), ep1.wallTimeMillis(), new byte[0]
+                    )
+                ).join();
+                assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_OK, phase1.statusCode());
+                assertNotNull(phase1.response());
+                assertTrue(phase1.response().undoPlayerDataEpochId() > ep1.epochId(), "Phase 1 must commit pre-op undo epoch");
+                assertTrue(historySvc.isPlayerDataFenced(playerId));
+
+                // Concurrent Phase 1 with a different txId must fail closed while fenced
+                final var concurrent = historySvc.dispatchPlayerDataSync(
+                    new dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PlayerDataSyncRequest(
+                        UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "Admin2",
+                        dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PD_PHASE_FENCE_AND_CAPTURE_UNDO,
+                        playerId, (int) ep1.epochId(), ep1.wallTimeMillis(), new byte[0]
+                    )
+                ).join();
+                assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_PLAYER_IN_HANDOFF, concurrent.statusCode());
+
+                // 3. Phase 2 restores epoch 1 bytes to playerdata/<uuid>.dat and releases fence
+                final var phase2 = historySvc.dispatchPlayerDataSync(
+                    new dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PlayerDataSyncRequest(
+                        tx1, undoId, UUID.randomUUID(), "Admin",
+                        dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PD_PHASE_APPLY_PLAYERDATA,
+                        playerId, (int) ep1.epochId(), ep1.wallTimeMillis(), new byte[0]
+                    )
+                ).join();
+                assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_OK, phase2.statusCode());
+                assertFalse(historySvc.isPlayerDataFenced(playerId));
+                org.junit.jupiter.api.Assertions.assertArrayEquals(oldDat, Files.readAllBytes(liveDatFile));
+
+                // Undo epoch captured in Phase 1 holds the pre-op newDat bytes
+                final var undoLayer = pitr.checkoutLayerNbt(
+                    io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.LAYER_PLAYERDATA,
+                    GoldLeafWorldHistoryService.PLAYERDATA_WORLD_ID,
+                    GoldLeafWorldHistoryService.playerDataRx(playerId),
+                    GoldLeafWorldHistoryService.playerDataRz(playerId),
+                    GoldLeafWorldHistoryService.playerDataLocalIdx(playerId),
+                    phase1.response().undoPlayerDataEpochId()
+                );
+                assertNotNull(undoLayer);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(
+                    newDat, undoLayer.get(GoldLeafWorldHistoryService.playerDataEntryKey(playerId))
+                );
+            }
+        }
+    }
+
+    @Test
+    void containerRollbackPreservesDistinctItemMetadataAndUndoSurvivesRestart(@TempDir final Path tempDir)
+        throws Exception {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "cmeta/snapshots";
+        cfg.history.actions.enabled = true;
+        cfg.history.actions.archiveDir = "cmeta/actions";
+
+        final byte[] sharpV = "components:sharpness=5".getBytes(StandardCharsets.UTF_8);
+        final byte[] smiteV = "components:smite=5".getBytes(StandardCharsets.UTF_8);
+        final GoldLeafBulkBlockEditService bulk = new GoldLeafBulkBlockEditService();
+
+        try (GoldLeafPitrService pitr = new GoldLeafPitrService();
+             GoldLeafAuditService audit = new GoldLeafAuditService()) {
+            pitr.configure(cfg, tempDir, false);
+            audit.configure(cfg, tempDir, pitr, false);
+
+            final int thief = audit.resolveOrRegisterActor(UUID.randomUUID(), "Thief");
+            audit.recordActionWithMetaOnRegionThread(
+                "minecraft:overworld", 100L, 10, 64, 10, thief,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_REMOVE,
+                849, 0, 1, 0L, sharpV
+            );
+            audit.recordActionWithMetaOnRegionThread(
+                "minecraft:overworld", 101L, 10, 64, 10, thief,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_CONTAINER_REMOVE,
+                849, 0, 2, 0L, smiteV
+            );
+            assertEquals(2, audit.drainAllRingsNow(0L, 0L));
+
+            final List<io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedContainerDelta> seenApply =
+                new ArrayList<>();
+            final GoldLeafAuditRollbackCoordinator coord = new GoldLeafAuditRollbackCoordinator(
+                audit, bulk, GoldLeafWorldHistoryService::decodeBlockStateSpec
+            );
+            coord.setLiveContainerDeltaApplier((worldId, actorUuid, deltas, verifier) -> {
+                seenApply.addAll(deltas);
+                final List<io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedContainerDelta> inv =
+                    new ArrayList<>(deltas.size());
+                for (final var d : deltas) {
+                    inv.add(new io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedContainerDelta(
+                        d.x(), d.y(), d.z(), d.itemStateId(), -d.signedDelta(), d.metaBytes()
+                    ));
+                }
+                return CompletableFuture.completedFuture(
+                    new GoldLeafAuditRollbackCoordinator.ContainerApplyResult(deltas.size(), 0, 0, inv)
+                );
+            });
+
+            final var plan = coord.planPlayerRollback(
+                "minecraft:overworld", thief, 0, 0, 0, 20, 100, 20, 0L, 200L,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ConflictPolicy.PRESERVE_NEWER,
+                io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.ContainerPolicy.FORCE_WITH_AUDIT,
+                1000
+            );
+            assertEquals(2, plan.containerDeltas().size(), "Distinct item component blobs must not merge");
+            final var rep = coord.executeRollback(
+                plan, UUID.randomUUID(), "Admin",
+                io.papermc.paper.spi.PaperBulkBlockEditSpi.ClaimVerifier.ALLOW_ALL, "reject", true
+            ).join();
+            assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_OK, rep.statusCode());
+            assertEquals(2, rep.appliedContainerDeltas());
+            assertTrue(seenApply.stream().anyMatch(d -> d.signedDelta() == 1 && java.util.Arrays.equals(sharpV, d.metaBytes())));
+            assertTrue(seenApply.stream().anyMatch(d -> d.signedDelta() == 2 && java.util.Arrays.equals(smiteV, d.metaBytes())));
+
+            // Reload coordinator from disk and verify undo replays inverse container deltas WITH metaBytes!
+            final List<io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedContainerDelta> seenUndo =
+                new ArrayList<>();
+            final GoldLeafAuditRollbackCoordinator reloaded = new GoldLeafAuditRollbackCoordinator(
+                audit, bulk, GoldLeafWorldHistoryService::decodeBlockStateSpec
+            );
+            reloaded.setLiveContainerDeltaApplier((worldId, actorUuid, deltas, verifier) -> {
+                seenUndo.addAll(deltas);
+                return CompletableFuture.completedFuture(
+                    new GoldLeafAuditRollbackCoordinator.ContainerApplyResult(deltas.size(), 0, 0, List.of())
+                );
+            });
+            assertTrue(reloaded.hasUndoBatch(rep.undoId()));
+            final var undoRep = reloaded.executeUndo(
+                rep.undoId(), UUID.randomUUID(), "Admin",
+                io.papermc.paper.spi.PaperBulkBlockEditSpi.ClaimVerifier.ALLOW_ALL
+            ).join();
+            assertEquals(2, undoRep.appliedContainerDeltas());
+            assertTrue(seenUndo.stream().anyMatch(d -> d.signedDelta() == -1 && java.util.Arrays.equals(sharpV, d.metaBytes())));
+            assertTrue(seenUndo.stream().anyMatch(d -> d.signedDelta() == -2 && java.util.Arrays.equals(smiteV, d.metaBytes())));
+        }
+    }
+
+    @Test
+    void playerAuxDataAdvancementsAndStatsSyncAndUndoRoundTrip(@TempDir final Path tempDir) throws Exception {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "pd-aux/snapshots";
+        cfg.history.actions.enabled = false;
+
+        final Path playerDataDir = tempDir.resolve("playerdata");
+        final Path advDir = tempDir.resolve("advancements");
+        final Path statsDir = tempDir.resolve("stats");
+        Files.createDirectories(playerDataDir);
+        Files.createDirectories(advDir);
+        Files.createDirectories(statsDir);
+
+        final UUID playerId = UUID.fromString("22345678-1234-5678-9abc-def012345678");
+        final byte[] oldDat = "dat-v1".getBytes(StandardCharsets.UTF_8);
+        final byte[] oldAdv = "{\"minecraft:story/root\":{\"done\":true}}".getBytes(StandardCharsets.UTF_8);
+        final byte[] oldStats = "{\"stats\":{\"minecraft:mined\":{\"minecraft:stone\":5}}}".getBytes(StandardCharsets.UTF_8);
+        final byte[] newDat = "dat-v2".getBytes(StandardCharsets.UTF_8);
+        final byte[] newAdv = "{\"minecraft:story/root\":{\"done\":true},\"minecraft:story/mine_diamond\":{\"done\":true}}".getBytes(StandardCharsets.UTF_8);
+        final byte[] newStats = "{\"stats\":{\"minecraft:mined\":{\"minecraft:stone\":99}}}".getBytes(StandardCharsets.UTF_8);
+
+        final GoldLeafBulkBlockEditService bulk = new GoldLeafBulkBlockEditService();
+        try (GoldLeafPitrService pitr = new GoldLeafPitrService();
+             GoldLeafAuditService audit = new GoldLeafAuditService()) {
+            final GoldLeafHistoryCommand cmd = new GoldLeafHistoryCommand(
+                pitr, audit, null, null, System::currentTimeMillis
+            );
+            try (GoldLeafWorldHistoryService historySvc = new GoldLeafWorldHistoryService(pitr, audit, bulk, cmd)) {
+                pitr.configure(cfg, tempDir, false);
+                audit.configure(cfg, tempDir, pitr, false);
+                historySvc.setPlayerDataDirForTest(playerDataDir);
+                historySvc.reconfigure(cfg);
+
+                historySvc.onPlayerDataSaved(playerId, oldDat);
+                historySvc.onPlayerAuxDataSaved(playerId, "advancements/" + playerId + ".json", oldAdv);
+                historySvc.onPlayerAuxDataSaved(playerId, "stats/" + playerId + ".json", oldStats);
+                drainExecutor(historySvc.offTickExecutor());
+                final var ep1 = pitr.flushStagedEpochNow(1_700_000_000_000L, LcpArchiveFormat.EpochTier.HOT);
+                assertNotNull(ep1);
+
+                Files.write(playerDataDir.resolve(playerId + ".dat"), newDat);
+                Files.write(advDir.resolve(playerId + ".json"), newAdv);
+                Files.write(statsDir.resolve(playerId + ".json"), newStats);
+
+                final UUID txId = UUID.randomUUID();
+                final UUID undoId = UUID.randomUUID();
+                final var p1 = historySvc.dispatchPlayerDataSync(
+                    new dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PlayerDataSyncRequest(
+                        txId, undoId, UUID.randomUUID(), "Admin",
+                        dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PD_PHASE_FENCE_AND_CAPTURE_UNDO,
+                        playerId, (int) ep1.epochId(), ep1.wallTimeMillis(), new byte[0]
+                    )
+                ).join();
+                assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_OK, p1.statusCode());
+                assertNotNull(p1.response());
+
+                final var p2 = historySvc.dispatchPlayerDataSync(
+                    new dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PlayerDataSyncRequest(
+                        txId, undoId, UUID.randomUUID(), "Admin",
+                        dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.PD_PHASE_APPLY_PLAYERDATA,
+                        playerId, (int) ep1.epochId(), ep1.wallTimeMillis(), new byte[0]
+                    )
+                ).join();
+                assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_OK, p2.statusCode());
+
+                org.junit.jupiter.api.Assertions.assertArrayEquals(oldDat, Files.readAllBytes(playerDataDir.resolve(playerId + ".dat")));
+                org.junit.jupiter.api.Assertions.assertArrayEquals(oldAdv, Files.readAllBytes(advDir.resolve(playerId + ".json")));
+                org.junit.jupiter.api.Assertions.assertArrayEquals(oldStats, Files.readAllBytes(statsDir.resolve(playerId + ".json")));
+
+                final Map<String, byte[]> undoLayer = pitr.checkoutLayerNbt(
+                    LcpArchiveFormat.LAYER_PLAYERDATA,
+                    GoldLeafWorldHistoryService.PLAYERDATA_WORLD_ID,
+                    GoldLeafWorldHistoryService.playerDataRx(playerId),
+                    GoldLeafWorldHistoryService.playerDataRz(playerId),
+                    GoldLeafWorldHistoryService.playerDataLocalIdx(playerId),
+                    p1.response().undoPlayerDataEpochId()
+                );
+                assertNotNull(undoLayer);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(newDat, undoLayer.get(GoldLeafWorldHistoryService.playerDataEntryKey(playerId)));
+                org.junit.jupiter.api.Assertions.assertArrayEquals(newAdv, undoLayer.get("advancements/" + playerId + ".json"));
+                org.junit.jupiter.api.Assertions.assertArrayEquals(newStats, undoLayer.get("stats/" + playerId + ".json"));
+            }
+        }
+    }
+
+    @Test
+    void blockEntityAndEntityRollbackPersistUndoAcrossRestartAndSuppressRepeatingPlainHopper(@TempDir final Path tempDir)
+        throws Exception {
+        final GoldLeafConfig cfg = new GoldLeafConfig();
+        cfg.history.snapshots.archiveDir = "be-ent/snapshots";
+        cfg.history.actions.enabled = true;
+        cfg.history.actions.archiveDir = "be-ent/actions";
+
+        final GoldLeafBulkBlockEditService bulk = new GoldLeafBulkBlockEditService(
+            4,
+            (regionKey, ops, relight, notify) -> CompletableFuture.completedFuture(
+                new GoldLeafBulkBlockEditService.PartitionExecutionStats(ops.size(), 1, 0)
+            )
+        );
+
+        final net.minecraft.nbt.CompoundTag signTag = new net.minecraft.nbt.CompoundTag();
+        signTag.putString("id", "minecraft:sign");
+        signTag.putInt("x", 10);
+        signTag.putInt("y", 64);
+        signTag.putInt("z", 10);
+        final java.io.ByteArrayOutputStream signOut = new java.io.ByteArrayOutputStream();
+        try (java.io.DataOutputStream dos = new java.io.DataOutputStream(signOut)) {
+            net.minecraft.nbt.NbtIo.write(signTag, dos);
+        }
+        final byte[] beNbt = signOut.toByteArray();
+
+        final net.minecraft.nbt.CompoundTag cartTag = new net.minecraft.nbt.CompoundTag();
+        cartTag.putString("id", "minecraft:hopper_minecart");
+        final net.minecraft.nbt.ListTag motion = new net.minecraft.nbt.ListTag();
+        motion.add(net.minecraft.nbt.DoubleTag.valueOf(0.4));
+        motion.add(net.minecraft.nbt.DoubleTag.valueOf(0.0));
+        motion.add(net.minecraft.nbt.DoubleTag.valueOf(0.0));
+        cartTag.put("Motion", motion);
+        final java.io.ByteArrayOutputStream cartOut = new java.io.ByteArrayOutputStream();
+        try (java.io.DataOutputStream dos = new java.io.DataOutputStream(cartOut)) {
+            net.minecraft.nbt.NbtIo.write(cartTag, dos);
+        }
+        final byte[] entityNbt = cartOut.toByteArray();
+
+        try (GoldLeafPitrService pitr = new GoldLeafPitrService();
+             GoldLeafAuditService audit = new GoldLeafAuditService()) {
+            pitr.configure(cfg, tempDir, false);
+            audit.configure(cfg, tempDir, pitr, false);
+            final GoldLeafHistoryCommand cmd = new GoldLeafHistoryCommand(
+                pitr, audit, null, null, System::currentTimeMillis
+            );
+            try (GoldLeafWorldHistoryService historySvc = new GoldLeafWorldHistoryService(pitr, audit, bulk, cmd)) {
+                historySvc.reconfigure(cfg);
+
+                // 1. Repeating plain-item hopper suppressor: allows full 64-item stack, suppresses 65+ continuous transfers, resets after >40 idle ticks
+                for (int i = 0; i < 64; i++) {
+                    assertFalse(historySvc.shouldSuppressRepeatingPlainHopper(987654L, 264, 100L + (i * 8L)), "transfer " + (i + 1) + " should pass");
+                }
+                for (int i = 64; i < 80; i++) {
+                    assertTrue(historySvc.shouldSuppressRepeatingPlainHopper(987654L, 264, 100L + (i * 8L)), "transfer " + (i + 1) + " should suppress");
+                }
+                assertFalse(historySvc.shouldSuppressRepeatingPlainHopper(987654L, 264, 100L + (80 * 8L) + 100L), "streak should reset after >40 idle ticks");
+            }
+
+            // 2. Record BlockEntity break, Tier 1 container minecart kill, hanging place, and 20 proximal Tier 2 cow kills
+            final int griefer = audit.resolveOrRegisterActor(UUID.randomUUID(), "Griefer");
+            audit.recordActionWithMetaOnRegionThread(
+                "minecraft:overworld", 100L, 10, 64, 10, griefer,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_BLOCK_BREAK, 42, 0, 0, 0L, beNbt
+            );
+            audit.recordActionWithMetaOnRegionThread(
+                "minecraft:overworld", 101L, 12, 64, 12, griefer,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_ENTITY_KILL, 9001, 0, 1, 0L, entityNbt
+            );
+            audit.recordActionWithMetaOnRegionThread(
+                "minecraft:overworld", 102L, 14, 64, 14, griefer,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_HANGING_PLACE, 0, 9002, 1, 0L, entityNbt
+            );
+            final byte[] cowSpec = "minecraft:cow".getBytes(StandardCharsets.UTF_8);
+            for (int i = 0; i < 20; i++) {
+                audit.recordActionWithMetaOnRegionThread(
+                    "minecraft:overworld", 110L + i, 16 + (i & 3), 64, 16 + ((i >>> 2) & 3), griefer,
+                    io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ACTION_ENTITY_KILL, 555, 0, 1, 0L, cowSpec
+                );
+            }
+            assertEquals(23, audit.drainAllRingsNow(0L, 0L));
+
+            final List<io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedVoxelRevert> seenBe = new ArrayList<>();
+            final List<io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedEntityRevert> seenEnt = new ArrayList<>();
+            final GoldLeafAuditRollbackCoordinator coord = new GoldLeafAuditRollbackCoordinator(
+                audit, bulk, GoldLeafWorldHistoryService::decodeBlockStateSpec
+            );
+            coord.setLiveBlockEntityApplier((worldId, actorUuid, bes, policy, verifier) -> {
+                seenBe.addAll(bes);
+                return CompletableFuture.completedFuture(
+                    new GoldLeafAuditRollbackCoordinator.BlockEntityApplyResult(bes.size(), 0, 0, List.copyOf(bes))
+                );
+            });
+            coord.setLiveEntityRevertApplier((worldId, actorUuid, ents, policy, verifier) -> {
+                seenEnt.addAll(ents);
+                return CompletableFuture.completedFuture(
+                    new GoldLeafAuditRollbackCoordinator.EntityRevertApplyResult(ents.size(), 0, 0, List.copyOf(ents))
+                );
+            });
+
+            final var plan = coord.planPlayerRollback(
+                "minecraft:overworld", griefer, 0, 0, 0, 32, 100, 32, 0L, 300L,
+                io.github.dailystruggle.anvil.audit.LcauArchiveFormat.ConflictPolicy.PRESERVE_NEWER,
+                io.github.dailystruggle.anvil.pitr.LcpArchiveFormat.ContainerPolicy.FORCE_WITH_AUDIT,
+                1000
+            );
+            assertEquals(1, plan.blockEntityReverts().size());
+            assertEquals(3, plan.entityReverts().size());
+            assertTrue(plan.entityReverts().stream().anyMatch(e ->
+                !e.hasBinaryNbt() && "minecraft:cow".equals(e.entityTypeSpec()) && e.count() == 20
+            ));
+
+            final var rep = coord.executeRollback(
+                plan, UUID.randomUUID(), "Admin",
+                io.papermc.paper.spi.PaperBulkBlockEditSpi.ClaimVerifier.ALLOW_ALL, "reject", true
+            ).join();
+            assertEquals(dev.leafcraft.goldleaf.sharding.LshdHistoryRpcCodec.STATUS_OK, rep.statusCode());
+            assertEquals(1, seenBe.size());
+            org.junit.jupiter.api.Assertions.assertArrayEquals(beNbt, seenBe.get(0).restoreBlockEntityNbt());
+            assertEquals(3, seenEnt.size());
+
+            final Path undoFile = tempDir.resolve("be-ent/actions/undo-batches.tsv");
+            assertTrue(Files.isRegularFile(undoFile));
+            final String undoTsv = Files.readString(undoFile, StandardCharsets.UTF_8);
+            assertTrue(undoTsv.contains("\nB\t"), "Expected persisted block-entity undo entry");
+            assertTrue(undoTsv.contains("\nE\t"), "Expected persisted entity-revert undo entry");
+
+            // Reload fresh coordinator from disk and verify undo replays both block entities and entities
+            final List<io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedVoxelRevert> undoBe = new ArrayList<>();
+            final List<io.github.dailystruggle.anvil.audit.LcauArchiveEngine.PlannedEntityRevert> undoEnt = new ArrayList<>();
+            final GoldLeafAuditRollbackCoordinator reloaded = new GoldLeafAuditRollbackCoordinator(
+                audit, bulk, GoldLeafWorldHistoryService::decodeBlockStateSpec
+            );
+            reloaded.setLiveBlockEntityApplier((worldId, actorUuid, bes, policy, verifier) -> {
+                undoBe.addAll(bes);
+                return CompletableFuture.completedFuture(
+                    new GoldLeafAuditRollbackCoordinator.BlockEntityApplyResult(bes.size(), 0, 0, List.of())
+                );
+            });
+            reloaded.setLiveEntityRevertApplier((worldId, actorUuid, ents, policy, verifier) -> {
+                undoEnt.addAll(ents);
+                return CompletableFuture.completedFuture(
+                    new GoldLeafAuditRollbackCoordinator.EntityRevertApplyResult(ents.size(), 0, 0, List.of())
+                );
+            });
+            assertTrue(reloaded.hasUndoBatch(rep.undoId()));
+            reloaded.executeUndo(
+                rep.undoId(), UUID.randomUUID(), "Admin",
+                io.papermc.paper.spi.PaperBulkBlockEditSpi.ClaimVerifier.ALLOW_ALL
+            ).join();
+            assertEquals(1, undoBe.size());
+            org.junit.jupiter.api.Assertions.assertArrayEquals(beNbt, undoBe.get(0).restoreBlockEntityNbt());
+            assertEquals(3, undoEnt.size());
+        }
+    }
+
     private static void drainExecutor(final ExecutorService executor) throws Exception {
         if (executor instanceof ThreadPoolExecutor tpe) {
             tpe.prestartAllCoreThreads();
@@ -649,5 +1092,32 @@ public class GoldLeafWorldHistoryServiceTest {
                 default -> null;
             }
         );
+    }
+
+    @Test
+    void layer3ComputeNbtUnwrapsAndRewrapsVanillaDatCleanly() throws Exception {
+        // Minimal valid named root TAG_Compound (0x0A, u16 nameLen=0, TAG_Int "XpLevel"=42, TAG_End=0x00)
+        final java.io.ByteArrayOutputStream nbtOut = new java.io.ByteArrayOutputStream();
+        try (java.io.DataOutputStream dos = new java.io.DataOutputStream(nbtOut)) {
+            dos.writeByte(0x0A);
+            dos.writeShort(0);
+            dos.writeByte(0x03);
+            dos.writeUTF("XpLevel");
+            dos.writeInt(42);
+            dos.writeByte(0x00);
+        }
+        final byte[] rawNbt = nbtOut.toByteArray();
+
+        // Raw NBT passes through stripGzipIfPresent unchanged and wraps into valid GZIP on vanilla .dat export.
+        org.junit.jupiter.api.Assertions.assertArrayEquals(rawNbt, GoldLeafPitrService.stripGzipIfPresent(rawNbt));
+        final byte[] wrapped = GoldLeafPitrService.ensureGzipForVanillaDat(rawNbt);
+        assertTrue(wrapped.length >= 2 && (wrapped[0] & 0xFF) == 0x1F && (wrapped[1] & 0xFF) == 0x8B);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(rawNbt, GoldLeafPitrService.stripGzipIfPresent(wrapped));
+
+        // Already-GZIP'd and synthetic non-NBT payloads pass through ensureGzipForVanillaDat unchanged.
+        org.junit.jupiter.api.Assertions.assertArrayEquals(wrapped, GoldLeafPitrService.ensureGzipForVanillaDat(wrapped));
+        final byte[] synthetic = "playerdata-test-payload".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(synthetic, GoldLeafPitrService.ensureGzipForVanillaDat(synthetic));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(synthetic, GoldLeafPitrService.stripGzipIfPresent(synthetic));
     }
 }

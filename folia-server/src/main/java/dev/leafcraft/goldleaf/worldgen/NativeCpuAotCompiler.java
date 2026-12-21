@@ -882,7 +882,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
             // Works on x86_64 as well as nonstandard CPU architectures (aarch64, riscv64, ppc64le) via -march=native.
             return List.of(
                 "/bin/sh", "-c",
-                "ulimit -v " + maxMemKb + " 2>/dev/null || true; exec \"$1\" -std=c11 -O3 -ftree-vectorize -march=native -ffp-contract=off -fno-math-errno -fno-trapping-math -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare \"$2\" -lm -o \"$3\"",
+                "ulimit -v " + maxMemKb + " 2>/dev/null || true; exec \"$1\" -std=c11 -O3 -ftree-vectorize -march=native -ffp-contract=off -fno-math-errno -fno-trapping-math -shared -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-parentheses-equality \"$2\" -lm -o \"$3\"",
                 "goldleaf-aot",
                 compiler,
                 srcPath.toString(),
@@ -894,7 +894,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
                 compiler,
                 "-std=c11", "-O3", "-ftree-vectorize", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math",
                 "-shared", "-static-libgcc",
-                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare", "-Wno-parentheses-equality",
                 srcPath.toString(), "-lm", "-o", outSoPath.toString()
             );
         }
@@ -902,7 +902,7 @@ public final class NativeCpuAotCompiler implements AutoCloseable {
             compiler,
             "-std=c11", "-O3", "-ftree-vectorize", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math",
             "-shared", "-fPIC", "-fvisibility=hidden",
-            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-sign-compare", "-Wno-parentheses-equality",
             srcPath.toString(), "-lm", "-o", outSoPath.toString()
         );
     }

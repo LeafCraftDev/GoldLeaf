@@ -193,7 +193,7 @@ index 08e957e5605561f00de81e20646e132bff42996f..34292310f71dc35609d8146a34b2d3b5
      public ScheduledTask run(final Plugin plugin, final World world, final int chunkX, final int chunkZ, final Consumer<ScheduledTask> task) {
          return this.runDelayed(plugin, world, chunkX, chunkZ, task, 1);
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 3dd41f79b62af2eb0c0cbb6552a613984d459109..30c5e1810cf4d3e3edb4e54cb45a3105cc1c2611 100644
+index 3dd41f79b62af2eb0c0cbb6552a613984d459109..e358dd3898e5d58562f38ed6104231847f63ce10 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -819,6 +819,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -301,8 +301,7 @@ index 3dd41f79b62af2eb0c0cbb6552a613984d459109..30c5e1810cf4d3e3edb4e54cb45a3105
  
          profiler.push("entityManagement");
          // Paper - rewrite chunk system
-@@ -1500,7 +1530,15 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
-         profiler.push(entity.typeHolder()::getRegisteredName);
+@@ -1501,6 +1531,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          profiler.incrementCounter("tickNonPassenger");
          entity.commonTick();
          final boolean isActive = io.papermc.paper.entity.activation.ActivationRange.checkIfActive(entity); // Paper - EAR 2

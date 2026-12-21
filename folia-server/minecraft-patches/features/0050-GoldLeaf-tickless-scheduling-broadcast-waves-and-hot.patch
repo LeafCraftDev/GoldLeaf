@@ -4180,7 +4180,7 @@ index 8aadede923f5daf4a3fb3951a85a3602252d8357..02cd40a9bb931886b881c364e3528375
  
          @Override
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index c264b3c5c4d523995c32a65448df42ceb508e565..e0d8ad6c99db472dc45a887b6da8747cd171e17f 100644
+index c2df063ab63fe8ef02a5b7b202702634387cff9f..a72ecbb2011fc6df53a08db45e5711c8ab85bc7d 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
 @@ -922,7 +922,14 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
@@ -4218,7 +4218,7 @@ index c264b3c5c4d523995c32a65448df42ceb508e565..e0d8ad6c99db472dc45a887b6da8747c
          return NaturalSpawner.paper$canSpawnForCategoryLocal(spawnCookie, mobCategory, chunk.getPos()) ? Integer.MAX_VALUE : 0;
      }
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 9aea1dced7540713a80ca74ea0322aba94205fcf..b2b7bb937b962e17ed8bb7a66c44cfd52bc74c8a 100644
+index d9b9626c0b74ae3f2ce69c8677ca7a58b492bcca..6aa0421aadde85afac9bdf89d77a50eaef4726fe 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -841,6 +841,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -4374,7 +4374,7 @@ index 9aea1dced7540713a80ca74ea0322aba94205fcf..b2b7bb937b962e17ed8bb7a66c44cfd5
          //this.chunkSource.randomState().garbageCollect(); // Folia - region threading - moved to global tick
      }
  
-@@ -3289,7 +3290,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -3285,7 +3286,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      @Override
      public void close() throws IOException {
@@ -5259,7 +5259,7 @@ index 64969b34cc936fdddf19bd9efc2c86fc5575c78a..d05c1b3c9877a88a1811ddd47209cf4f
      }
      // Paper end - allocation-free pushable entity query into TickThread scratch list
 diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
-index 3655ef1c2cfc0b9b54f768a89b32709dabaa2190..25b2f7ce0e8d803ba6ccb2bb2400686e311728bc 100644
+index cb1583f058ce506c8a7f1d3f8052a2e934118dfe..1ebb4f888933742547b644f19945d587085b4ea6 100644
 --- a/net/minecraft/world/level/NaturalSpawner.java
 +++ b/net/minecraft/world/level/NaturalSpawner.java
 @@ -81,7 +81,7 @@ public final class NaturalSpawner {
@@ -5318,10 +5318,10 @@ index 3655ef1c2cfc0b9b54f768a89b32709dabaa2190..25b2f7ce0e8d803ba6ccb2bb2400686e
                  maxSpawns = (minDiff == Integer.MAX_VALUE) ? 0 : minDiff;
                  canSpawn = maxSpawns > 0;
 diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-index d3d67f569a4ca2cc99a1dbfa777ca49d5f6c112a..6c509554015fa25eebc174450f7dff0b8ec7e75a 100644
+index 7413f41b0a557925821f5223ac89c7b6a4d07d26..20c32ed6112f7855888306425df4b18aa765f178 100644
 --- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-@@ -614,6 +614,11 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -611,6 +611,11 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
                  && blockState.isCollisionShapeFullBlock(level, blockPos)
                  && !blockState.is(BlockTags.DOES_NOT_BLOCK_HOPPERS);
              if (!isBlocked) {
@@ -5334,7 +5334,7 @@ index d3d67f569a4ca2cc99a1dbfa777ca49d5f6c112a..6c509554015fa25eebc174450f7dff0b
                      if (addItem(hopper, entity)) {
                          return true;
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 594163b3625342fe379d733166836bc6d363a6d0..943cc666f98cfd1860776f23f05d2776d733c94e 100644
+index e201b6e105f4aca22d9430eb9c963c0c1502de50..39afe0d402386c839e8f28acae1c6bba93d83e60 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -391,7 +391,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot

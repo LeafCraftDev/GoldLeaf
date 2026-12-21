@@ -189,9 +189,9 @@ public class GoldLeafAuditRuntimeTest {
     }
 
     @Test
-    void storageBootstrapRegistersWorldHistoryServiceAndShutdownDrainsCleanly() {
+    void storageBootstrapRegistersWorldHistoryServiceAndShutdownDrainsCleanly(@TempDir final Path tempDir) {
         final GoldLeafConfig cfg = new GoldLeafConfig();
-        cfg.history.snapshots.enabled = false;
+        cfg.history.snapshots.archiveDir = tempDir.resolve("snapshots").toString();
         cfg.history.actions.enabled = false;
         try {
             WorldHistoryService.register(null);
@@ -199,7 +199,7 @@ public class GoldLeafAuditRuntimeTest {
             StorageBootstrapRegistrar.registerStorageProviders(cfg);
             assertSame(GoldLeafWorldHistoryService.global(), WorldHistoryService.get());
             assertSame(GoldLeafWorldHistoryService.global(), PaperHistorySpi.get());
-            assertFalse(WorldHistoryService.get().isSnapshotsEnabled());
+            assertTrue(WorldHistoryService.get().isSnapshotsEnabled());
             assertFalse(WorldHistoryService.get().isActionsEnabled());
         } finally {
             GoldLeafBootstrap.shutdown();
