@@ -374,6 +374,20 @@ class JavaBlockSectionHeapTripwireTest {
         slabOcc[0] = 0.90D;
         assertEquals(0L, bp.evaluate(playerId, 0, 10L, 12, 10.0D, 4_000_000L).maxGenerationsThisTick());
         assertEquals(0L, bp.evaluateLoadCap(playerId, 20L, 4_000_000L));
+
+        // In-flight pending-gen burst cap (Option A): unbounded below 65%, capped at 256 in [65%, 75%),
+        // tapering 256 -> 64 across [75%, 85%), and 0 at >= 85%.
+        assertEquals(Integer.MAX_VALUE, RegionChunkPacer.computeOffHeapMaxPendingGen(0.64D));
+        assertEquals(256, RegionChunkPacer.computeOffHeapMaxPendingGen(0.70D));
+        assertEquals(160, RegionChunkPacer.computeOffHeapMaxPendingGen(0.80D));
+        assertEquals(0, RegionChunkPacer.computeOffHeapMaxPendingGen(0.85D));
+
+        slabOcc[0] = 0.70D;
+        assertEquals(10L, bp.evaluate(playerId, 255, 10L, 12, 10.0D, 5_000_000L).maxGenerationsThisTick());
+        assertEquals(0L, bp.evaluate(playerId, 256, 10L, 12, 10.0D, 5_000_000L).maxGenerationsThisTick());
+        slabOcc[0] = 0.80D;
+        assertEquals(5L, bp.evaluate(playerId, 100, 10L, 12, 10.0D, 6_000_000L).maxGenerationsThisTick());
+        assertEquals(0L, bp.evaluate(playerId, 160, 10L, 12, 10.0D, 6_000_000L).maxGenerationsThisTick());
     }
 
     private static final class StubColdBacking implements ColdSectionBackingSpi<BlockState> {

@@ -37,6 +37,9 @@ public final class RegionChunkPacer {
     public static final double DEFAULT_GEN_MSPT_SOFT_THRESHOLD_MS = 30.0D;
     public static final double DEFAULT_GEN_MSPT_HARD_THRESHOLD_MS = 42.0D;
     public static final double MIN_GEN_MSPT_SOFT_SCALE = 0.02D;
+    public static final double DEFAULT_OFFHEAP_SLAB_PENDING_GEN_SOFT_OCCUPANCY = 0.65D;
+    public static final int DEFAULT_OFFHEAP_MAX_PENDING_GEN_SOFT = 256;
+    public static final int DEFAULT_OFFHEAP_MAX_PENDING_GEN_TIGHT = 64;
     public static final double DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY = 0.75D;
     public static final double DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY = 0.85D;
     public static final double DEFAULT_OFFHEAP_SLAB_LOAD_SOFT_OCCUPANCY = 0.82D;
@@ -388,6 +391,31 @@ public final class RegionChunkPacer {
         final double span = DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY;
         final double progress = (slabOccupancyRatio - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY) / span;
         return Math.max(0.0D, Math.min(1.0D, 1.0D - progress));
+    }
+
+    /**
+     * Computes the maximum aggregate in-flight chunk-generation queue depth permitted under
+     * unified off-heap slab occupancy ({@code goldleaf-ADR-012}, {@code goldleaf-ADR-045},
+     * {@code S-002}, {@code S-004}): returns {@link Integer#MAX_VALUE} below {@code 65%},
+     * {@code 256} across {@code [65%, 75%)}, tapers linearly {@code 256 -> 64} across
+     * {@code [75%, 85%)}, and returns {@code 0} at {@code >= 85%} so simultaneous join bursts
+     * cannot queue more in-flight terrain work than fits inside the remaining off-heap runway.
+     */
+    public static int computeOffHeapMaxPendingGen(final double slabOccupancyRatio) {
+        if (!Double.isFinite(slabOccupancyRatio) || slabOccupancyRatio < DEFAULT_OFFHEAP_SLAB_PENDING_GEN_SOFT_OCCUPANCY) {
+            return Integer.MAX_VALUE;
+        }
+        if (slabOccupancyRatio >= DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY) {
+            return 0;
+        }
+        if (slabOccupancyRatio < DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY) {
+            return DEFAULT_OFFHEAP_MAX_PENDING_GEN_SOFT;
+        }
+        final double span = DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY;
+        final double progress = (slabOccupancyRatio - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY) / span;
+        final double cap = DEFAULT_OFFHEAP_MAX_PENDING_GEN_SOFT
+            - progress * (DEFAULT_OFFHEAP_MAX_PENDING_GEN_SOFT - DEFAULT_OFFHEAP_MAX_PENDING_GEN_TIGHT);
+        return Math.max(DEFAULT_OFFHEAP_MAX_PENDING_GEN_TIGHT, (int) Math.round(cap));
     }
 
     /**

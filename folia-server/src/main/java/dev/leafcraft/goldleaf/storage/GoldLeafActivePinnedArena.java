@@ -245,7 +245,7 @@ public final class GoldLeafActivePinnedArena {
         if (maxHeapBytes > 0L && maxHeapBytes <= 4L * GIB) {
             return 384L * MIB;
         }
-        return 768L * MIB;
+        return 1280L * MIB;
     }
 
     private static final org.slf4j.Logger LOGGER =
@@ -300,10 +300,10 @@ public final class GoldLeafActivePinnedArena {
             defaultFloorMb = zgcActive ? 384 : 512;
         } else if (totalRamLimitMb <= 8192) {
             jvmOverheadMb = zgcActive ? 2432 : 1600;
-            defaultFloorMb = zgcActive ? 384 : 768;
+            defaultFloorMb = zgcActive ? 384 : 1280;
         } else {
             jvmOverheadMb = zgcActive ? 2816 : 1920;
-            defaultFloorMb = zgcActive ? 512 : 1024;
+            defaultFloorMb = zgcActive ? 512 : 1536;
         }
         final long totalBytes = (long) totalRamLimitMb * MIB;
         final long fixedOverheadBytes = ((long) jvmOverheadMb + (gpuHost ? 384L : 0L)) * MIB;

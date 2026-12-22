@@ -221,12 +221,16 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
             heapPaced = true;
         }
 
-        // Unified off-heap ActiveSlab occupancy gate: tapers fresh chunk generation across [75%, 85%)
-        // and pauses at >= 85% so in-flight terrain/features waves land without saturating off-heap slabs
-        // or spilling block sections onto Java heap (goldleaf-ADR-012, goldleaf-ADR-045, S-002, S-004).
-        final double slabGenScale = RegionChunkPacer.computeOffHeapSlabGenScale(
-            this.offHeapSlabOccupancySupplier.getAsDouble()
-        );
+        // Unified off-heap ActiveSlab occupancy + in-flight burst gate: caps aggregate in-flight
+        // pending generation depth starting at 65% (256 -> 64 chunks), tapers rate across [75%, 85%),
+        // and pauses at >= 85% so simultaneous explorer join bursts cannot overrun off-heap runway
+        // (goldleaf-ADR-012, goldleaf-ADR-045, S-002, S-004).
+        final double slabOcc = this.offHeapSlabOccupancySupplier.getAsDouble();
+        final int maxPendingGen = RegionChunkPacer.computeOffHeapMaxPendingGen(slabOcc);
+        if (maxPendingGen <= 0 || pendingGlobalGenQueue >= maxPendingGen) {
+            return new PacingDecision(0L, baseSendDistance, true);
+        }
+        final double slabGenScale = RegionChunkPacer.computeOffHeapSlabGenScale(slabOcc);
         if (slabGenScale <= 0.0D) {
             return new PacingDecision(0L, baseSendDistance, true);
         }

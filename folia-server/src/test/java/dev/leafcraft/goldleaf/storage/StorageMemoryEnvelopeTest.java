@@ -61,24 +61,24 @@ final class StorageMemoryEnvelopeTest {
 
         assertEquals(8 * 1024 * 1024, GoldLeafActivePinnedArena.resolveDefaultSlabBytesForHeap(8L * GIB));
         assertEquals(8, GoldLeafActivePinnedArena.resolveDefaultMaxPooledSlabsForHeap(8L * GIB));
-        assertEquals(768L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 8L * GIB));
+        assertEquals(1280L * MIB, GoldLeafActivePinnedArena.resolveMaxTotalOffHeapBytesForConfig(-1, 8L * GIB));
 
         // Unified total-RAM dynamic C budget (goldleaf-ADR-053): expands when Java heap is uncommitted,
         // contracts cleanly as committed Java heap rises, and honors configured floor & 2048 MiB cap.
         assertEquals(
             2048L * MIB,
-            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 5440L * MIB, 1024L * MIB, true, false),
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 4928L * MIB, 1024L * MIB, true, false),
             "8G GPU G1 with 1G committed heap should expand C cap up to the 2048 MiB dynamic ceiling"
         );
         assertEquals(
-            1208L * MIB,
-            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 5440L * MIB, 5000L * MIB, true, false),
-            "8G GPU G1 with 5G committed heap should contract C cap dynamically to remaining headroom"
+            1708L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 4928L * MIB, 4500L * MIB, true, false),
+            "8G GPU G1 with 4.5G committed heap should contract C cap dynamically to remaining headroom"
         );
         assertEquals(
-            768L * MIB,
-            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 5440L * MIB, 5440L * MIB, true, false),
-            "8G GPU G1 at full -Xmx commit must retain its 768 MiB floor"
+            1280L * MIB,
+            GoldLeafActivePinnedArena.resolveDynamicOffHeapBudgetBytes(-1, 8192, 4928L * MIB, 4928L * MIB, true, false),
+            "8G GPU G1 at full -Xmx commit must retain its 1280 MiB floor"
         );
         assertEquals(
             1216L * MIB,
