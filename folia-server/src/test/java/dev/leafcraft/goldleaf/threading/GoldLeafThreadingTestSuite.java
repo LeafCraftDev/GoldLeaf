@@ -24,7 +24,8 @@ import org.junit.platform.suite.api.Suite;
     BorrowedEdfWorkStealTest.class,
     SingleThreadHotPathParityTest.class,
     SingleThreadHotPathRound2Test.class,
-    VirtualSeamAndMinCutSplitTest.class
+    VirtualSeamAndMinCutSplitTest.class,
+    dev.leafcraft.goldleaf.scheduler.DynamicSimulationDistanceControllerTest.class
 })
 public class GoldLeafThreadingTestSuite {
 }

@@ -539,6 +539,9 @@ public final class GhostViewRingTracker {
         if (stored == INVALIDATED_SENTINEL) {
             return true;
         }
+        if (!this.hasAnyInvalidated()) {
+            return false;
+        }
         return this.invalidationRegistry != null
             && this.invalidationRegistry.isInvalidated(this.viewerId, chunkKey);
     }

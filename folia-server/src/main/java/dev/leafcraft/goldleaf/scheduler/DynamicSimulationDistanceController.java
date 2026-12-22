@@ -283,6 +283,21 @@ public final class DynamicSimulationDistanceController {
         return this.effectiveSimDistance;
     }
 
+    /**
+     * Returns the currently active clamped effective simulation distance in
+     * {@code [min(minSimDistance, configuredMaxSim), configuredMaxSim]} without advancing
+     * pressure or calm hysteresis streaks ({@code goldleaf-ADR-038}).
+     */
+    public int currentEffectiveSimulationDistance(final int configuredMaxSim) {
+        final int safeMaxSim = Math.max(0, configuredMaxSim);
+        final Config cfg = currentConfig();
+        if (!cfg.enabled() || !this.initialized || safeMaxSim <= cfg.minSimDistance()) {
+            return safeMaxSim;
+        }
+        final int floorSim = Math.min(cfg.minSimDistance(), safeMaxSim);
+        return Math.min(safeMaxSim, Math.max(floorSim, this.effectiveSimDistance));
+    }
+
     public boolean isInitialized() {
         return this.initialized;
     }

@@ -975,4 +975,71 @@ class ConnectionPacketRingTest {
             channel.finishAndReleaseAll();
         }
     }
+
+    @Test
+    @DisplayName("Bounded drainReady(consumer, maxItems) yields cleanly across ring and overflow in strict FIFO")
+    void boundedDrainReadyYieldsAcrossRingAndOverflowInStrictFifo() {
+        final ConnectionPacketRing ring = new ConnectionPacketRing(16);
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ring.drainReady(new ConnectionPacketRing.DrainConsumer() {
+                @Override
+                public void onPacket(final Packet<?> packet, final ChannelFutureListener listener, final boolean flush) {
+                }
+
+                @Override
+                public void onConsumerBarrier(final Consumer<Connection> barrier) {
+                }
+
+                @Override
+                public void onTaskBarrier(final Runnable task) {
+                }
+
+                @Override
+                public void onFlushBarrier() {
+                }
+            }, 0),
+            "maxItems < 1 must fail closed"
+        );
+
+        final List<Integer> observed = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            ring.enqueuePacket(new SyntheticPacket(0, i), null, true);
+        }
+        assertTrue(ring.overflowSize() > 0, "40 entries must spill past 16-slot ring into overflow");
+
+        final ConnectionPacketRing.DrainConsumer consumer = new ConnectionPacketRing.DrainConsumer() {
+            @Override
+            public void onPacket(final Packet<?> packet, final ChannelFutureListener listener, final boolean flush) {
+                observed.add(((SyntheticPacket) packet).sequence);
+            }
+
+            @Override
+            public void onConsumerBarrier(final Consumer<Connection> barrier) {
+            }
+
+            @Override
+            public void onTaskBarrier(final Runnable task) {
+            }
+
+            @Override
+            public void onFlushBarrier() {
+            }
+        };
+
+        assertEquals(10, ring.drainReady(consumer, 10));
+        assertFalse(ring.isEmpty(), "Remaining entries must stay queued after bounded turn");
+        assertEquals(10, ring.drainReady(consumer, 10));
+        assertEquals(10, ring.drainReady(consumer, 10));
+        assertEquals(10, ring.drainReady(consumer, 10));
+        assertEquals(0, ring.drainReady(consumer, 10));
+        assertTrue(ring.isEmpty(), "Ring must be empty after final bounded turn");
+        assertEquals(0, ring.overflowSize(), "Overflow must be empty after final bounded turn");
+
+        final List<Integer> expected = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            expected.add(i);
+        }
+        assertEquals(expected, observed, "Bounded drain slices must preserve exact FIFO order");
+    }
 }

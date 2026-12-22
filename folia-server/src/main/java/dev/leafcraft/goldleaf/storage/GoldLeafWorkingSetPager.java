@@ -27,6 +27,7 @@ import org.jspecify.annotations.Nullable;
 public final class GoldLeafWorkingSetPager implements PlayerWorkingSetPagerSpi {
 
     private static final GoldLeafWorkingSetPager GLOBAL = new GoldLeafWorkingSetPager();
+    private static volatile GhostViewRingTracker.@Nullable Config cachedGhostConfig;
 
     public static GoldLeafWorkingSetPager global() {
         return GLOBAL;
@@ -37,13 +38,30 @@ public final class GoldLeafWorkingSetPager implements PlayerWorkingSetPagerSpi {
         if (cfg == null || cfg.storage == null) {
             return GhostViewRingTracker.Config.defaults();
         }
-        return new GhostViewRingTracker.Config(
-            cfg.storage.ghostViewRingEnabled,
-            Math.max(1, cfg.storage.ghostViewRingEvictMarginBeyondSim),
-            Math.max(1, cfg.storage.ghostViewRingRecallHysteresis),
-            Math.max(1, cfg.storage.ghostViewRingMaxEvictionsPerTick),
-            Math.max(0.0D, Math.min(1.0D, cfg.storage.ghostViewRingTriggerHeapRatio))
+        final GoldLeafConfig.Storage s = cfg.storage;
+        final boolean enabled = s.ghostViewRingEnabled;
+        final int evictMargin = Math.max(1, s.ghostViewRingEvictMarginBeyondSim);
+        final int recallHysteresis = Math.max(1, s.ghostViewRingRecallHysteresis);
+        final int maxEvictions = Math.max(1, s.ghostViewRingMaxEvictionsPerTick);
+        final double triggerRatio = Math.max(0.0D, Math.min(1.0D, s.ghostViewRingTriggerHeapRatio));
+        final GhostViewRingTracker.Config cached = cachedGhostConfig;
+        if (cached != null
+            && cached.enabled() == enabled
+            && cached.evictMarginBeyondSim() == evictMargin
+            && cached.recallHysteresis() == recallHysteresis
+            && cached.maxEvictionsPerTick() == maxEvictions
+            && Double.doubleToRawLongBits(cached.triggerHeapRatio()) == Double.doubleToRawLongBits(triggerRatio)) {
+            return cached;
+        }
+        final GhostViewRingTracker.Config fresh = new GhostViewRingTracker.Config(
+            enabled,
+            evictMargin,
+            recallHysteresis,
+            maxEvictions,
+            triggerRatio
         );
+        cachedGhostConfig = fresh;
+        return fresh;
     }
 
     private static String dimensionKeyOf(final @Nullable ServerLevel level) {

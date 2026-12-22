@@ -430,7 +430,25 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
      * @return number of entries drained in this pass
      */
     public int drainReady(final DrainConsumer consumer) {
+        return this.drainReady(consumer, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Drains up to {@code maxItems} ready packets and barriers in strict FIFO order on the Netty
+     * event loop, stopping early at the first {@link Packet#isReady() non-ready} packet or once
+     * {@code maxItems} entries have been dispatched so sibling channels sharing the event loop
+     * never starve ({@code goldleaf-ADR-050}, {@code S-004}, {@code S-005}).
+     *
+     * @param consumer single-consumer drain callback
+     * @param maxItems positive maximum entries to drain in this turn
+     * @return number of entries drained in this pass
+     * @throws IllegalArgumentException if {@code maxItems < 1}
+     */
+    public int drainReady(final DrainConsumer consumer, final int maxItems) {
         Objects.requireNonNull(consumer, "consumer");
+        if (maxItems < 1) {
+            throw new IllegalArgumentException("maxItems must be >= 1, got " + maxItems);
+        }
         final long[] seqs = this.sequences;
         final Object[] payloadsArr = this.payloads;
         final ChannelFutureListener[] listenersArr = this.listeners;
@@ -440,6 +458,9 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
         int drained = 0;
 
         for (;;) {
+            if (drained >= maxItems) {
+                return drained;
+            }
             long c = this.consumerIndex;
             final long pState = this.getProducerStateAcquire();
             final long p = pState & SEQ_MASK;

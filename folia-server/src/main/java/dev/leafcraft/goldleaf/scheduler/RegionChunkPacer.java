@@ -308,6 +308,14 @@ public final class RegionChunkPacer {
     }
 
     /**
+     * Returns the currently active dynamic simulation distance without advancing hysteresis streaks,
+     * for read-only callers such as player movement updates ({@code goldleaf-ADR-038}).
+     */
+    public int currentEffectiveSimulationDistance(final int configuredMaxSim) {
+        return this.dynamicSimController.currentEffectiveSimulationDistance(configuredMaxSim);
+    }
+
+    /**
      * Returns the current published AIMD scale in {@code [minScale, 1.0]} ({@code 1.0} when healthy or disabled).
      */
     public double aimdScale() {

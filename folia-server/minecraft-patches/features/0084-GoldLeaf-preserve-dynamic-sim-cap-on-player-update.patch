@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LeafCraftDev <dev@leafcraft.dev>
+Date: Tue, 22 Dec 2026 16:45:00 -0600
+Subject: [PATCH] GoldLeaf: preserve active dynamicSimCap on player chunk loader update
+
+Resolve the owning region pacer currentEffectiveSimulationDistance in
+0-arg PlayerChunkLoaderData#update() instead of passing Integer.MAX_VALUE
+so movement-triggered updatePlayer() calls do not oscillate tickViewDistance
+between dynamicSimCap and configuredTickDistance at 40 Hz.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -1572,7 +1572,27 @@
+         }
+ 
+         void update() {
+-            this.update(Integer.MAX_VALUE, null);
++            int dynamicSimCap = Integer.MAX_VALUE;
++            dev.leafcraft.goldleaf.scheduler.RegionChunkPacer pacer = null;
++            if (dev.leafcraft.goldleaf.config.GoldLeafConfig.get().threading.dynamicSimulationDistanceEnabled) {
++                final io.papermc.paper.threadedregions.ThreadedRegionizer.ThreadedRegion<
++                    io.papermc.paper.threadedregions.TickRegions.TickRegionData,
++                    io.papermc.paper.threadedregions.TickRegions.TickRegionSectionData
++                > currentRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
++                if (currentRegion != null) {
++                    pacer = currentRegion.getData().getRegionChunkPacer();
++                    if (pacer != null) {
++                        final ViewDistances worldDistances =
++                            ((ChunkSystemServerLevel) this.world).moonrise$getViewDistanceHolder().getViewDistances();
++                        final int apiTickDistance = getTickDistance(
++                            -1, worldDistances.tickViewDistance,
++                            -1, worldDistances.loadViewDistance
++                        );
++                        dynamicSimCap = pacer.currentEffectiveSimulationDistance(apiTickDistance);
++                    }
++                }
++            }
++            this.update(dynamicSimCap, pacer);
+         }
+ 
+         void update(final int dynamicSimCap, final dev.leafcraft.goldleaf.scheduler.@org.jspecify.annotations.Nullable RegionChunkPacer pacer) {

@@ -423,4 +423,36 @@ public final class DynamicSimulationDistanceControllerTest {
         );
         assertEquals(6L, controller.stepDownCount());
     }
+
+    @Test
+    void currentEffectiveSimulationDistanceIsReadOnlyAndPreservesSteppedDownCap() {
+        final DynamicSimulationDistanceController controller =
+            new DynamicSimulationDistanceController(enabledDefaults());
+
+        // Before first tick sample, read-only query falls back to configuredMaxSim
+        assertEquals(8, controller.currentEffectiveSimulationDistance(8));
+        assertFalse(controller.isInitialized());
+
+        // Step down twice (8 -> 6)
+        for (int i = 0; i < 80; i++) {
+            controller.tickRegionSample(8, 45.0D, 0.50D, 0.50D);
+        }
+        assertEquals(6, controller.effectiveSimDistance());
+        final int streakBefore = controller.pressureStreak();
+        final long downsBefore = controller.stepDownCount();
+
+        // Repeated read-only queries (e.g., player move packets) return 6 without mutating streaks or counts
+        for (int i = 0; i < 50; i++) {
+            assertEquals(6, controller.currentEffectiveSimulationDistance(8));
+        }
+        assertEquals(streakBefore, controller.pressureStreak());
+        assertEquals(downsBefore, controller.stepDownCount());
+
+        // Clamps safely if configuredMaxSim drops below current effectiveSimDistance
+        assertEquals(5, controller.currentEffectiveSimulationDistance(5));
+
+        // Disabled controller always returns configuredMaxSim
+        final DynamicSimulationDistanceController disabled = new DynamicSimulationDistanceController();
+        assertEquals(8, disabled.currentEffectiveSimulationDistance(8));
+    }
 }
