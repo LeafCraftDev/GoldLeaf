@@ -210,6 +210,8 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     airBlockStates.put("palette", airPalette);
                     sectionTag.put("block_states", airBlockStates);
                     this.uniformAirSectionsSkipped.incrementAndGet();
+                } else if (!chunkSection.paper$hasMaterializedStates()) {
+                    sectionTag.put("block_states", encodeBlockStatesNbtDirect(chunkSection));
                 } else {
                     sectionTag.store("block_states", blockStatesCodec, chunkSection.getStates());
                 }
@@ -1825,6 +1827,59 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
         return refs != null && refs.isEmpty() && starts != null && starts.isEmpty();
     }
 
+    /**
+     * Serializes a direct-backed or uniform {@link LevelChunkSection} straight to vanilla
+     * {@code block_states} NBT ({@code palette} + optional {@code data} {@link LongArrayTag})
+     * without materializing a Java-heap {@link PalettedContainer} ({@code goldleaf-ADR-045},
+     * {@code S-001}, {@code S-004}).
+     */
+    static CompoundTag encodeBlockStatesNbtDirect(final LevelChunkSection chunkSection) {
+        final BlockState fastUniform = chunkSection.paper$getUniformStateFast();
+        if (fastUniform != null) {
+            final CompoundTag blockStatesTag = new CompoundTag();
+            final ListTag paletteTag = new ListTag();
+            paletteTag.add(BlockState.CODEC.encodeStart(NbtOps.INSTANCE, fastUniform).getOrThrow());
+            blockStatesTag.put("palette", paletteTag);
+            return blockStatesTag;
+        }
+        final it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<BlockState> stateToIndex =
+            new it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap<>(32);
+        stateToIndex.defaultReturnValue(-1);
+        final ArrayList<BlockState> palette = new ArrayList<>(32);
+        final int[] indices = new int[4096];
+        for (int y = 0; y < 16; y++) {
+            final int yBase = y << 8;
+            for (int z = 0; z < 16; z++) {
+                final int yzBase = yBase | (z << 4);
+                for (int x = 0; x < 16; x++) {
+                    final BlockState state = chunkSection.getBlockState(x, y, z);
+                    int palIdx = stateToIndex.getInt(state);
+                    if (palIdx < 0) {
+                        palIdx = palette.size();
+                        palette.add(state);
+                        stateToIndex.put(state, palIdx);
+                    }
+                    indices[yzBase | x] = palIdx;
+                }
+            }
+        }
+        final CompoundTag blockStatesTag = new CompoundTag();
+        final ListTag paletteTag = new ListTag();
+        for (int i = 0, len = palette.size(); i < len; i++) {
+            paletteTag.add(BlockState.CODEC.encodeStart(NbtOps.INSTANCE, palette.get(i)).getOrThrow());
+        }
+        blockStatesTag.put("palette", paletteTag);
+        if (palette.size() > 1) {
+            final int bits = Math.max(4, net.minecraft.util.Mth.ceillog2(palette.size()));
+            final net.minecraft.util.SimpleBitStorage storage = new net.minecraft.util.SimpleBitStorage(bits, 4096);
+            for (int i = 0; i < 4096; i++) {
+                storage.set(i, indices[i]);
+            }
+            blockStatesTag.putLongArray("data", storage.getRaw());
+        }
+        return blockStatesTag;
+    }
+
     private static int[] extractSectionRegionVoxels(
         final LevelChunkSection section,
         final LcaRegionStorageProvider provider,
@@ -1839,8 +1894,17 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             }
             return voxels;
         }
-        final PalettedContainer<BlockState> states = section.getStates();
-        final var cold = states.paper$getColdBacking();
+        final BlockState fastUniform = section.paper$getUniformStateFast();
+        if (fastUniform != null) {
+            final int uniformId = provider.delegate().registerBlockStateInRegion(
+                regionX, regionZ, canonicalBlockStateString(fastUniform)
+            );
+            if (uniformId != 0) {
+                java.util.Arrays.fill(voxels, uniformId);
+            }
+            return voxels;
+        }
+        final var cold = section.paper$getColdBackingDirect();
         if (cold instanceof GoldLeafOffHeapBlockSectionBacking offHeap && offHeap.dirtyCount() == 0) {
             final BlockState[] pal = offHeap.palette();
             final int[] palDictIds = new int[pal.length];
@@ -1886,7 +1950,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
             for (int z = 0; z < 16; z++) {
                 final int yzBase = yBase | (z << 4);
                 for (int x = 0; x < 16; x++) {
-                    final BlockState state = states.get(x, y, z);
+                    final BlockState state = section.getBlockState(x, y, z);
                     Integer dictId = localStateCache.get(state);
                     if (dictId == null) {
                         dictId = provider.delegate().registerBlockStateInRegion(

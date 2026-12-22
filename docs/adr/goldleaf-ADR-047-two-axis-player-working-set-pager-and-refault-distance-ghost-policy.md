@@ -160,6 +160,24 @@ All modifications remain strictly inside `:GoldLeaf:folia-server`:
 
 ---
 
+## Amendment (2026-12-22): Cross-Seam Watch Epoch Guard, Clean Disk-Reload Ghost Skip, and Read-Only Dynamic-Sim Preservation (`0082`, `0084`)
+
+Live `bamboo` opt-in runs (`dynamic-simulation-distance-enabled: true`, `vd=12`, `sd=8`, `15%` explorers) exposed three runtime defects across `RegionizedPlayerChunkLoader`, `GhostViewRingTracker`, and `GoldLeafWorkingSetPager`:
+
+1. **Cross-Seam Async Watch Race (`Already sent chunk`):** Stale async `addReceivedChunk` tasks scheduled from cross-seam halo sends could execute after `sendUnloadChunkRaw` or ghost eviction and re-register the player, throwing `IllegalStateException: Already sent chunk`; cross-region ghost eviction also mutated `vanillaChunkHolder` directly off the owning region thread (`F-001`).
+2. **Ghost View-Ring Resend Storm on Reload & Cross-Seam Sends:** Cross-seam halo sends bypassed `paper$workingSetPager.canSkipChunkPacketResend`, and chunks cleanly reloaded from `.lca` had in-memory section epochs reset to `0`, failing strict digest equality even when `GhostChunkInvalidationRegistry` confirmed zero mutations while ghosted.
+3. **40 Hz `dynamicSimCap` Oscillation on Player Movement (`probeA_single200_dynsim.jfr`):** `RegionizedPlayerChunkLoader#updatePlayer(ServerPlayer)` (`417` JFR samples) and `add()` called 0-arg `PlayerChunkLoaderData#update()` -> `update(Integer.MAX_VALUE, null)`, snapping `tickViewDistance` back to `configuredTickDistance` on every move packet and back down on `tick()`, causing `3,923 ch/s` resend churn and `18.7%` server CPU in `update()` (including `170` samples in `GhostViewRingTracker#isInvalidated` querying `GhostChunkInvalidationRegistry` when `pendingInvalidations == 0`).
+
+**Decisions (`0082`, `0084`):**
+- Add per-chunk `paper$crossSeamWatchEpochs` CAS guards canceling stale async `addReceivedChunk` completions on unload, ghost eviction, `sendChunk`, and `remove()`, route cross-region ghost-eviction `moonrise$removeReceivedChunk` through `queueTickTaskQueue` (`F-001`), add defensive duplicate-tracking heal with `WARN` logging (`S-004`), and stagger `periodicDynamicSimRefresh` per player (`(gameTime + id) % 20 == 0`).
+- Wire `canSkipChunkPacketResend` and `onServerChunkSent` into the cross-seam halo send path (`0082`), and add `GhostViewRingTracker#areAllSectionEpochsZero(LevelChunk)` plus a 3-argument `canSkipChunkPacketResend(recalledDigest, currentDigest, cleanDiskReloadWithZeroEpochs)` so clean disk-reloaded chunks (`!isUnsaved && !generatedFresh && allSectionEpochsZero`) skip redundant wire packets when not invalidated.
+- Add read-only `currentEffectiveSimulationDistance(int configuredMaxSim)` on `DynamicSimulationDistanceController` and `RegionChunkPacer` (never advancing hysteresis streaks) and resolve it inside 0-arg `PlayerChunkLoaderData#update()` (`0084`).
+- Short-circuit `GhostViewRingTracker#isInvalidated(long)` on `!hasAnyInvalidated()` (`AtomicInteger.get() == 0`, zero `Long` boxing) and cache the immutable `GhostViewRingTracker.Config` snapshot in `GoldLeafWorkingSetPager#ghostConfigFromGoldLeaf()`.
+
+**Verification:** `WorkingSetPagerIntegrationTest`, `GhostViewRingTrackerTest`, `DynamicSimulationDistanceControllerTest#currentEffectiveSimulationDistanceIsReadOnlyAndPreservesSteppedDownCap`, and live `bamboo` re-verification (`m2gc3i_single_optins.md` and `m2gc3i_dispersed_optins.md`: `0` `Already sent chunk` crashes, `0` healed WARNs, `-58.8%..-61.5% ch/s`, `smp-single` opt-in healthy ceiling lifted `100p -> 300p` at `19.89 TPS / 40.7 ms`).
+
+---
+
 ## References
 
 - Related ADRs:

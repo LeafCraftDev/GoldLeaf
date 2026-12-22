@@ -156,6 +156,21 @@ This ADR spans two modules cleanly along `ADR-115` / `ADR-126` boundaries (stand
 
 ---
 
+## Amendment (2026-12-22): Non-Blocking FIFO Protocol Switches and Bounded EventLoop Ring Drain (`0083`)
+
+Live `bamboo` profiling (`probeA_single200_dynsim.jfr`, `probeB_latest.log`) during `400p-1000p` survival runs exposed two coupled stalls on `Connection.java` and `ConnectionPacketRing.java`:
+
+1. **EventLoop Drain Starvation:** `Connection#paper$runEventLoopDrain()` and `ConnectionPacketRing#drainReady(DrainConsumer)` previously looped without an item cap (`639` JFR samples; `~20,000` packets / `10 s` per dense-settlement player), monopolizing shared Netty `Epoll` EventLoop threads and starving sibling channels, reads, and login tasks.
+2. **Blocking `GlobalRegion` Protocol Switches (`S-005`):** `Connection#setupOutboundProtocol` and `#setupInboundProtocol` invoked `syncAfterConfigurationChange(channel.writeAndFlush(configMessage))` -> `future.syncUninterruptibly()`, parking `Folia Region Scheduler` threads running `GlobalRegion` (`ServerLoginPacketListenerImpl#handleLoginAcknowledgement`, `ServerConfigurationPacketListenerImpl#handleConfigurationFinished`) for `5.09-5.96 s` and triggering `UNRESPONSIVE_FREEZE` at `400p` `smp-single` (`vd=8`, `sd=4`).
+
+**Decisions (`0083`, strictly Layer 1, zero `dev.leafcraft.goldleaf.*` imports):**
+- Add `ConnectionPacketRing#drainReady(DrainConsumer, int maxItems)` (rejecting `maxItems < 1` per `S-004`; 1-arg `drainReady` delegates to `Integer.MAX_VALUE`). In `Connection#paper$runEventLoopDrain()` and `processQueue()`, drain at most `EVENT_LOOP_DRAIN_BUDGET = 256` entries per turn, flush the pending batch, and if `canWritePackets()` remains true, re-enqueue the pre-allocated `paper$drainRingTask` at the tail of `channel.eventLoop()` (`!set` contention returns `false` to prevent re-entrant loop spins on `EmbeddedChannel`).
+- Replace `syncAfterConfigurationChange` in `setupInboundProtocol` and `setupOutboundProtocol` with `paper$applyProtocolConfig(Object)`: execute inline when already on `channel.eventLoop().inEventLoop()` with either `paper$flushingOwnerThread == Thread.currentThread()` or `packetRing.isEmpty()` (preserving `ServerHandshakePacketListenerImpl` and `initiateServerboundConnection`), and otherwise enqueue `() -> paper$writeProtocolConfigOnEventLoop(configMessage)` via `scheduleNettyTask` (`KIND_TASK_BARRIER` in `ConnectionPacketRing`). This preserves strict FIFO ordering after prior packets (including `ClientboundStartConfigurationPacket`) and before subsequent sends (`startConfiguration`, `ClientboundLoginPacket`), handles `ClosedChannelException` at `INFO` and unexpected failures with `ERROR` log + `disconnect` (`S-004`), and removes all blocking `syncUninterruptibly()` waits from Folia tick threads (`S-005`).
+
+**Verification:** `ConnectionPacketRingTest#boundedDrainReadyYieldsAcrossRingAndOverflowInStrictFifo`, `ConnectionPacketRingTestSuite`, and live `bamboo` re-run (`m2gc3i_single_vd8_sd4.md`: `500p` healthy at `19.93 TPS` / `30.8 ms`, `0` GlobalRegion watchdog stalls, `0` errors across `500p` single and `1,000p` dispersed).
+
+---
+
 ## References
 
 - Related ADRs & Bug Tracker:

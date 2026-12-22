@@ -1,6 +1,6 @@
 # goldleaf-ADR-061: Virtual Player Bubbles and Load-Gated Causal Region Merging
 
-- **Status:** Accepted (Milestones 1 & 3 Active; Milestone 2 Cross-Seam `VirtualPlayerPresence` Entity Tracking Follow-On)
+- **Status:** Accepted (Milestones 1 & 3 Implemented; Milestone 2 Cross-Seam `VirtualPlayerPresence` Entity Tracking Follow-On)
 - **Date:** 2026-12-21
 - **Supersedes / Amends:** Extends `goldleaf-ADR-041` (`ContextualRegionSplitSpi` and `GoldLeafContextualRegionSplitPolicy`), `goldleaf-ADR-044` (`EngineManagedLocalityRouter`), `goldleaf-ADR-046` (`RegionLocal<T>` and simulation-only `ThreadedRegionizer` admission), and `goldleaf-ADR-050` (`ConnectionPacketRing`).
 
@@ -64,6 +64,8 @@ Stock Folia's `ThreadedRegionizer` partitions a world into `16x16`-chunk (`256x2
 
 - `VirtualSeamSpi` (Layer 1 SPI) + `VirtualSeamFenceRegistry` (`MAX_SEAM_EDGES_PER_WORLD = 1024`, `60 s` TTL, `volatile boolean hasAnyActiveSeam` fast guard, causal auto-dissolution at `>= 4`) + `LoadWeightedMinCutPartitioner` (clean-room deterministic Edmonds-Karp max-flow/min-cut on `6 <= V <= 512` section graphs, `seed distance >= max(3, 2 * mergeRadius + 1)`, `INF` capacity on causal-flux edges, `>= 20%` load-balance gate) prevent Pass 1/Pass 2 explorer bridge welds in `ThreadedRegionizer#addChunk` and split already-merged multi-cluster blobs in `ThreadedRegionizer#onRegionRelease`.
 - Cross-seam player movement, collision, chunk streaming, block edits, neighbor updates, entity queries, and POI reads reuse GoldLeaf's existing `TELEPORT_FLAG_SILENT_HALO_TRANSFER`, `CollisionUtil` halo reads, `RegionizedPlayerChunkLoader` cross-seam sends/unloads, `clampCrossSeamEntityQueryBox`, and `queueTickTaskQueue` hooks while keeping both sides authoritative local Folia regions (`isRemoteLeasedSection == false`). Sustained causal flux (`>= 4`) dissolves the virtual seam and invokes `ThreadedRegionizer#mergeSectionsIfUnfenced` to restore synchronous locality (`goldleaf-ADR-008`).
+- **Retired-Region `NearbyPlayers` Detach (`0079`, `S-002`):** On region retirement and split cleanup, detach `NearbyPlayers` tracking entries deterministically so retired regions do not retain stale player references across virtual-seam splits.
+- **Milestone 3 Gate:** `VirtualSeamAndMinCutSplitTest` (registered in `GoldLeafThreadingTestSuite`) verifies seam fencing, causal dissolution, min-cut partition balance, and retired-region `NearbyPlayers` cleanup.
 
 ---
 

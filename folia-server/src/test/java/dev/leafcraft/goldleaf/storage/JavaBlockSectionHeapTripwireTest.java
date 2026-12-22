@@ -390,6 +390,114 @@ class JavaBlockSectionHeapTripwireTest {
         assertEquals(0L, bp.evaluate(playerId, 160, 10L, 12, 10.0D, 6_000_000L).maxGenerationsThisTick());
     }
 
+    @Test
+    void encodeBlockStatesNbtDirectPreservesExactVanillaParityUnderStrictOffHeap() {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+        final BlockState dirt = Blocks.DIRT.defaultBlockState();
+        final net.minecraft.core.Registry<Biome> biomeRegistry = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
+        final Holder<Biome> plainsHolder = net.minecraft.core.Registry.registerForHolder(
+            biomeRegistry,
+            Identifier.withDefaultNamespace("plains"),
+            new Biome.BiomeBuilder()
+                .hasPrecipitation(false)
+                .temperature(0.8f)
+                .downfall(0.4f)
+                .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+                .mobSpawnSettings(MobSpawnSettings.EMPTY)
+                .generationSettings(BiomeGenerationSettings.EMPTY)
+                .build()
+        );
+        final PalettedContainerFactory factory = new PalettedContainerFactory(
+            Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+            air,
+            PalettedContainer.codecRW(
+                BlockState.CODEC,
+                Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+                air
+            ),
+            Strategy.createForBiomes(biomeRegistry.asHolderIdMap()),
+            plainsHolder,
+            PalettedContainer.codecRO(
+                biomeRegistry.holderByNameCodec(),
+                Strategy.createForBiomes(biomeRegistry.asHolderIdMap()),
+                plainsHolder
+            ),
+            PalettedContainer.codecRW(
+                biomeRegistry.holderByNameCodec(),
+                Strategy.createForBiomes(biomeRegistry.asHolderIdMap()),
+                plainsHolder
+            )
+        );
+
+        final int slabBytes = 128 * 1024;
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, 0L, 4, 2L * slabBytes);
+        final int[] voxels = new int[4096];
+        for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    final int idx = (y << 8) | (z << 4) | x;
+                    voxels[idx] = ((x + y + z) % 3 == 0)
+                        ? Block.getId(stone)
+                        : (((x + y + z) % 3 == 1) ? Block.getId(dirt) : Block.getId(air));
+                }
+            }
+        }
+        final var encoded = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+            voxels, arena, Block::stateById, Block::getId, "test"
+        );
+        assertTrue(encoded != null && encoded.compactedBacking() != null);
+        final GoldLeafOffHeapBlockSectionBacking backing = encoded.compactedBacking();
+
+        try {
+            System.setProperty(SectionLifecycleSpi.DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP, "true");
+            SectionLifecycleSpi.refreshJavaBlockSectionHeapDisallowedCache(false);
+            assertTrue(SectionLifecycleSpi.disallowJavaBlockSectionHeapEnabled());
+
+            final LevelChunkSection uniformSec = LevelChunkSection.paper$createDirectBackedLazy(
+                factory, null, new ChunkPos(0, 0), 0, factory.createForBiomes(),
+                null, stone, (short) 4096, (short) 0, (short) 0, (short) 0, (short) 0,
+                LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING, null, 0
+            );
+            final net.minecraft.nbt.CompoundTag uniformTag =
+                LcaDirectSectionSerializer.encodeBlockStatesNbtDirect(uniformSec);
+            assertFalse(uniformTag.contains("data"));
+
+            final LevelChunkSection multiSec = LevelChunkSection.paper$createDirectBackedLazy(
+                factory, null, new ChunkPos(0, 0), 0, factory.createForBiomes(),
+                backing, air, (short) 2731, (short) 0, (short) 0, (short) 0, (short) 0,
+                LevelChunkSection.LIGHT_OPACITY_HINT_MIXED, null, 0
+            );
+            final net.minecraft.nbt.CompoundTag multiTag =
+                LcaDirectSectionSerializer.encodeBlockStatesNbtDirect(multiSec);
+            assertTrue(multiTag.contains("data"));
+            assertFalse(multiSec.paper$hasMaterializedStates(), "Direct NBT serialization must not materialize states");
+
+            // Decode with vanilla blockStatesContainerCodec after disabling tripwire and assert 100% voxel parity
+            System.clearProperty(SectionLifecycleSpi.DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP);
+            SectionLifecycleSpi.refreshJavaBlockSectionHeapDisallowedCache(false);
+
+            final PalettedContainer<BlockState> decodedUniform = factory.blockStatesContainerCodec()
+                .parse(net.minecraft.nbt.NbtOps.INSTANCE, uniformTag)
+                .getOrThrow();
+            assertEquals(stone, decodedUniform.get(7, 8, 9));
+
+            final PalettedContainer<BlockState> decodedMulti = factory.blockStatesContainerCodec()
+                .parse(net.minecraft.nbt.NbtOps.INSTANCE, multiTag)
+                .getOrThrow();
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        assertEquals(multiSec.getBlockState(x, y, z), decodedMulti.get(x, y, z));
+                    }
+                }
+            }
+        } finally {
+            backing.releaseSnapshotLease();
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+        }
+    }
+
     private static final class StubColdBacking implements ColdSectionBackingSpi<BlockState> {
         private final BlockState state;
 
