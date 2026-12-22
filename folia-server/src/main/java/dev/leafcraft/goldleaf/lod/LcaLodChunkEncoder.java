@@ -537,7 +537,19 @@ public final class LcaLodChunkEncoder {
             final ByteBuf tmp = Unpooled.buffer(2048);
             try {
                 final FriendlyByteBuf fbuf = new FriendlyByteBuf(tmp);
-                sec.getStates().write(fbuf, null, secIdx);
+                if (sec.paper$hasMaterializedStates()) {
+                    sec.getStates().write(fbuf, null, secIdx);
+                } else {
+                    final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> cold = sec.paper$getDirectBacking();
+                    if (cold != null) {
+                        cold.writeVanilla(fbuf, net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY);
+                    } else {
+                        final BlockState u = sec.paper$getUniformState();
+                        final BlockState eff = u != null ? u : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+                        fbuf.writeByte(0);
+                        fbuf.writeVarInt(net.minecraft.world.level.block.Block.BLOCK_STATE_REGISTRY.getId(eff));
+                    }
+                }
                 final byte[] vanillaBytes = new byte[fbuf.readableBytes()];
                 fbuf.getBytes(0, vanillaBytes);
                 sections.add(new GoldLeafLodWireCodec.SectionLodPayload(

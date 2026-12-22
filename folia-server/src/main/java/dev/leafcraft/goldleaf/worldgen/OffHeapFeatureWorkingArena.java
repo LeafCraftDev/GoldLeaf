@@ -54,6 +54,10 @@ public final class OffHeapFeatureWorkingArena {
 
     private static final OffHeapFeatureWorkingArena GLOBAL =
         new OffHeapFeatureWorkingArena(GoldLeafActivePinnedArena.global());
+    private static final org.slf4j.Logger LOGGER =
+        org.slf4j.LoggerFactory.getLogger(OffHeapFeatureWorkingArena.class);
+    private static final java.util.concurrent.atomic.AtomicInteger SATURATION_LOG_COUNT =
+        new java.util.concurrent.atomic.AtomicInteger();
 
     private final GoldLeafActivePinnedArena slabArena;
     private final CopyOnWriteArrayList<WorkerPool> allPools = new CopyOnWriteArrayList<>();
@@ -299,6 +303,25 @@ public final class OffHeapFeatureWorkingArena {
                         origBacking.onDetachedFromContainer();
                     }
                 } else {
+                    if (SATURATION_LOG_COUNT.getAndIncrement() < 5) {
+                        LOGGER.warn(
+                            "[OffHeapSaturationDiag] encodeFlatBitPackToActiveSlab returned null: "
+                                + "globalReservedMiB={} globalLiveAllocMiB={} globalBudgetMiB={} budgetSpills={} "
+                                + "arenaLiveMiB={} arenaPooledMiB={} retiredSlabs={} slabsAlloc={} slabsRecycled={} "
+                                + "idleEvicted={} slicesEvacuated={}",
+                            NativeOffHeapAllocator.totalReservedOffHeapBytes() / (1024L * 1024L),
+                            NativeOffHeapAllocator.liveAllocatedBytes() / (1024L * 1024L),
+                            NativeOffHeapAllocator.effectiveGlobalOffHeapBudgetBytes() / (1024L * 1024L),
+                            NativeOffHeapAllocator.budgetSpills(),
+                            this.slabArena.liveOffHeapBytes() / (1024L * 1024L),
+                            this.slabArena.pooledOffHeapBytes() / (1024L * 1024L),
+                            this.slabArena.retiredLiveSlabCount(),
+                            this.slabArena.totalSlabsAllocated(),
+                            this.slabArena.totalSlabsRecycled(),
+                            this.slabArena.totalIdleSlabsEvicted(),
+                            this.slabArena.totalSlicesEvacuated()
+                        );
+                    }
                     // Fail closed to PalettedContainer if ActiveSlab is saturated so zero mutations are lost (S-004).
                     section.paper$restoreUniformWithoutDetachingPrev(Blocks.AIR.defaultBlockState());
                     final PalettedContainer<BlockState> states = section.getStates();

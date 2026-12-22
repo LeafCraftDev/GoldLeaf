@@ -778,10 +778,9 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
                 slices.add(LcaRemoteStreamCodec.SectionWireSlice.uniform(i, 15, 0, 0));
                 continue;
             }
-            final PalettedContainer<BlockState> states = sec.getStates();
             // Fast path 1: already-compressed `.lca` cold backing -> direct byte copy + sparse dirty overlay
-            // (zero voxel decompression, zero Hilbert/Delta-Roaring re-encode).
-            final var coldBacking = states.paper$getColdBacking();
+            // (zero voxel decompression, zero Hilbert/Delta-Roaring re-encode, zero PalettedContainer materialization).
+            final var coldBacking = sec.paper$getColdBackingDirect();
             if (coldBacking instanceof dev.leafcraft.goldleaf.storage.GoldLeafOffHeapBlockSectionBacking offHeapBacking) {
                 final byte[] lcaWire = offHeapBacking.toWireSectionFrameBytes();
                 if (lcaWire.length > 0 && lcaWire.length <= 0x7FFF) {
@@ -806,7 +805,17 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
                     continue;
                 }
             }
-            // Fast path 2: uniform SingleValuePalette / ZeroBitStorage -> O(1) 2-byte uniform slice.
+            // Fast path 2: uniform direct section -> O(1) 2-byte uniform slice without materializing states.
+            final BlockState fastUniform = sec.paper$getUniformStateFast();
+            if (fastUniform != null) {
+                final int singleId = Block.getId(fastUniform);
+                if (singleId < 0 || singleId > 0x1FFF) {
+                    return null;
+                }
+                slices.add(LcaRemoteStreamCodec.SectionWireSlice.uniform(i, 15, 0, singleId));
+                continue;
+            }
+            final PalettedContainer<BlockState> states = sec.getStates();
             final PalettedContainer.Data<BlockState> data = states.data;
             final BitStorage storage = data.storage();
             final Palette<BlockState> palette = data.palette();

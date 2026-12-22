@@ -198,6 +198,12 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     }
 
     @Override
+    public boolean isJavaBlockSectionHeapDisallowed() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        return cfg != null && cfg.storage != null && cfg.storage.disallowJavaBlockSectionHeap;
+    }
+
+    @Override
     public @Nullable ColdSectionBackingSpi<BlockState> allocateOffHeapFlatFromUniform(
         final BlockState uniformState,
         final BlockState newState,
@@ -1049,17 +1055,17 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         if (attachSec == null
                             || !isChunkStillLoaded(world, attachChunk)
                             || attachSec.paper$getSectionEpoch() != observedEpoch
-                            || attachSec.getStates().paper$getColdBacking() != liveLca) {
+                            || attachSec.paper$getColdBackingDirect() != liveLca) {
                             this.epochFenceAborts.incrementAndGet();
                             return;
                         }
                         if (result.compactedBacking() == null) {
-                            attachSec.getStates().paper$installUniform(result.uniformFallback());
+                            installUniformWithoutMaterializing(attachSec, result.uniformFallback());
                         } else {
                             if (attachChunk != null && !attachChunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
                                 result.compactedBacking().setOuterRingReadOnly(true);
                             }
-                            attachSec.getStates().paper$attachColdBacking(result.compactedBacking(), result.uniformFallback());
+                            attachSec.paper$swapDirectBacking(result.compactedBacking());
                         }
                         this.dirtyCompactions.incrementAndGet();
                     },
@@ -1140,17 +1146,17 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         if (attachSec == null
                             || !isChunkStillLoaded(world, attachChunk)
                             || attachSec.paper$getSectionEpoch() != observedEpoch
-                            || attachSec.getStates().paper$getColdBacking() != liveFlat) {
+                            || attachSec.paper$getColdBackingDirect() != liveFlat) {
                             this.epochFenceAborts.incrementAndGet();
                             return;
                         }
                         if (compacted == null) {
-                            attachSec.getStates().paper$installUniform(uniformFallback);
+                            installUniformWithoutMaterializing(attachSec, uniformFallback);
                         } else {
                             if (attachChunk != null && !attachChunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
                                 compacted.setOuterRingReadOnly(true);
                             }
-                            attachSec.getStates().paper$attachColdBacking(compacted, uniformFallback);
+                            attachSec.paper$swapDirectBacking(compacted);
                         }
                         this.dirtyCompactions.incrementAndGet();
                     },
@@ -1242,7 +1248,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                         if (curSec == null
                             || !isChunkStillLoaded(world, chunkRef.get())
                             || curSec.paper$getSectionEpoch() != observedEpoch
-                            || curSec.getStates().paper$getColdBacking() != null) {
+                            || curSec.paper$getColdBackingDirect() != null) {
                             this.epochFenceAborts.incrementAndGet();
                             return;
                         }
@@ -1378,26 +1384,47 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
         if (section.paper$getSectionEpoch() != expectedEpoch) {
             return false;
         }
-        final PalettedContainer<BlockState> states = section.getStates();
-        if (states.paper$getColdBacking() != null) {
+        if (section.paper$getColdBackingDirect() != null) {
             return false;
         }
         if (coldBacking == null) {
-            states.paper$installUniform(uniformFallback);
+            installUniformWithoutMaterializing(section, uniformFallback);
         } else {
             if (chunk != null && !chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
                 coldBacking.setOuterRingReadOnly(true);
             }
-            states.paper$attachColdBacking(coldBacking, uniformFallback);
+            section.paper$swapDirectBacking(coldBacking);
         }
         return true;
+    }
+
+    private static void installUniformWithoutMaterializing(
+        final LevelChunkSection section,
+        final BlockState uniformState
+    ) {
+        if (section.paper$hasMaterializedStates()) {
+            section.getStates().paper$installUniform(uniformState);
+        } else {
+            final ColdSectionBackingSpi<BlockState> prev = section.paper$getDirectBacking();
+            section.paper$restoreUniformWithoutDetachingPrev(uniformState);
+            if (prev != null) {
+                prev.onDetachedFromContainer();
+            }
+        }
     }
 
     /**
      * Captures a 4,096-voxel YZX runtime block-state ID snapshot from a live {@link LevelChunkSection}.
      */
     public static int[] snapshotSectionVoxels(final LevelChunkSection section) {
-        return snapshotContainerVoxels(section.getStates());
+        if (section.paper$hasMaterializedStates()) {
+            return snapshotContainerVoxels(section.getStates());
+        }
+        final int[] voxels = new int[SECTION_VOXELS];
+        for (int pos12 = 0; pos12 < SECTION_VOXELS; pos12++) {
+            voxels[pos12] = Block.getId(section.paper$getBlockStateByIndex(pos12));
+        }
+        return voxels;
     }
 
     private static int[] snapshotContainerVoxels(final PalettedContainer<BlockState> states) {
@@ -1734,8 +1761,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 this.epochFenceAborts.incrementAndGet();
                 continue;
             }
-            final PalettedContainer<BlockState> states = sec.getStates();
-            final ColdSectionBackingSpi<BlockState> currentCold = states.paper$getColdBacking();
+            final ColdSectionBackingSpi<BlockState> currentCold = sec.paper$getColdBackingDirect();
             if (entry.expectedNullColdBacking) {
                 if (currentCold != null) {
                     releaseAbortedBacking(entry.backing);
@@ -1753,7 +1779,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 }
             }
             if (entry.backing == null) {
-                states.paper$installUniform(entry.uniformState);
+                installUniformWithoutMaterializing(sec, entry.uniformState);
             } else {
                 if (chunk != null && !chunk.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING)) {
                     entry.backing.setOuterRingReadOnly(true);
@@ -1761,7 +1787,7 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
                 if (entry.backing instanceof GoldLeafOffHeapBlockSectionBacking oh && chunk != null) {
                     adoptBackingIntoChunk(chunk, sec, oh);
                 }
-                states.paper$attachColdBacking(entry.backing, entry.uniformState);
+                sec.paper$swapDirectBacking(entry.backing);
             }
             switch (entry.kind) {
                 case DIRTY -> this.dirtyCompactions.incrementAndGet();

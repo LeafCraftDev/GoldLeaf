@@ -1,6 +1,6 @@
 # goldleaf-ADR-061: Virtual Player Bubbles and Load-Gated Causal Region Merging
 
-- **Status:** Accepted (Milestone 1 Implemented; Milestones 2-3 Planned)
+- **Status:** Accepted (Milestones 1 & 3 Active; Milestone 2 Cross-Seam `VirtualPlayerPresence` Entity Tracking Follow-On)
 - **Date:** 2026-12-21
 - **Supersedes / Amends:** Extends `goldleaf-ADR-041` (`ContextualRegionSplitSpi` and `GoldLeafContextualRegionSplitPolicy`), `goldleaf-ADR-044` (`EngineManagedLocalityRouter`), `goldleaf-ADR-046` (`RegionLocal<T>` and simulation-only `ThreadedRegionizer` admission), and `goldleaf-ADR-050` (`ConnectionPacketRing`).
 
@@ -60,9 +60,10 @@ Stock Folia's `ThreadedRegionizer` partitions a world into `16x16`-chunk (`256x2
 - Decouple a player's observation and simulation bubble (`view-distance`, `simulation-distance`, entity tracking, mob sightlines) from single-region ownership.
 - Home region owns the player's physical chunk and immediate reach core. Neighbor regions intersecting the player's virtual bubble across a fenced seam subscribe to an immutable, tick-published `VirtualPlayerPresence` snapshot (reusing the in-JVM presence semantics of `CrossShardPlayerReplicaManager`, `goldleaf-ADR-034`/`036`) and emit chunks, block deltas, and tracked-entity packets directly into the player's thread-safe `ConnectionPacketRing` (`goldleaf-ADR-050`), while routing cross-seam interactions and plugin API calls via `EngineManagedLocalityRouter` (`goldleaf-ADR-044`).
 
-### 2.3 Milestone 3: Load-Weighted Min-Cut Splitting Across Virtual Seams (`REQ-GL-SCHED-009`, Planned)
+### 2.3 Milestone 3: Virtual Seam Fence & Load-Weighted Min-Cut Splitting (`REQ-GL-SCHED-009`, Active)
 
-- When a merged region exceeds `35.0 ms` with idle tick threads and `>= 6` sections, run a bounded load-weighted min-cut in `ThreadedRegionizer#onRegionRelease` along the minimum causal-flux section seam (zero redstone flux preferred) and install an in-JVM `VirtualSeamRegionFence` through `RegionShardFence`, with hysteresis cooldown and automatic re-merge if sustained redstone/combat flux later crosses the seam.
+- `VirtualSeamSpi` (Layer 1 SPI) + `VirtualSeamFenceRegistry` (`MAX_SEAM_EDGES_PER_WORLD = 1024`, `60 s` TTL, `volatile boolean hasAnyActiveSeam` fast guard, causal auto-dissolution at `>= 4`) + `LoadWeightedMinCutPartitioner` (clean-room deterministic Edmonds-Karp max-flow/min-cut on `6 <= V <= 512` section graphs, `seed distance >= max(3, 2 * mergeRadius + 1)`, `INF` capacity on causal-flux edges, `>= 20%` load-balance gate) prevent Pass 1/Pass 2 explorer bridge welds in `ThreadedRegionizer#addChunk` and split already-merged multi-cluster blobs in `ThreadedRegionizer#onRegionRelease`.
+- Cross-seam player movement, collision, chunk streaming, block edits, neighbor updates, entity queries, and POI reads reuse GoldLeaf's existing `TELEPORT_FLAG_SILENT_HALO_TRANSFER`, `CollisionUtil` halo reads, `RegionizedPlayerChunkLoader` cross-seam sends/unloads, `clampCrossSeamEntityQueryBox`, and `queueTickTaskQueue` hooks while keeping both sides authoritative local Folia regions (`isRemoteLeasedSection == false`). Sustained causal flux (`>= 4`) dissolves the virtual seam and invokes `ThreadedRegionizer#mergeSectionsIfUnfenced` to restore synchronous locality (`goldleaf-ADR-008`).
 
 ---
 

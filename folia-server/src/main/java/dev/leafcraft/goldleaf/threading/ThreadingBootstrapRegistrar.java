@@ -21,6 +21,7 @@ import io.papermc.paper.threadedregions.spi.RegionReadFanOutSpi;
 import io.papermc.paper.threadedregions.spi.RegionTickPhaseSpi;
 import io.papermc.paper.threadedregions.spi.TickThreadQuiescentSpi;
 import io.papermc.paper.threadedregions.spi.TickThreadScratchPool;
+import io.papermc.paper.threadedregions.spi.VirtualSeamSpi;
 import net.minecraft.server.level.ServerLevel;
 import org.jspecify.annotations.Nullable;
 
@@ -135,8 +136,15 @@ public final class ThreadingBootstrapRegistrar {
                         config.threading.contextualRegionSplitCooldownSeconds
                     ));
                 }
+                final VirtualSeamSpi.Provider existingSeams = VirtualSeamSpi.get();
+                if (existingSeams instanceof VirtualSeamFenceRegistry seamRegistry) {
+                    seamRegistry.setEnabled(true);
+                } else {
+                    VirtualSeamSpi.register(new VirtualSeamFenceRegistry());
+                }
             } else {
                 ContextualRegionSplitSpi.resetDefault();
+                VirtualSeamSpi.resetDefault();
             }
         }
         if (config != null && config.entities != null) {
@@ -215,6 +223,7 @@ public final class ThreadingBootstrapRegistrar {
             @Override
             public void clearRegionShells(final ServerLevel world) {
                 RegionShellPool.clearWorld(world);
+                VirtualSeamSpi.clearWorld(world);
             }
 
             @Override

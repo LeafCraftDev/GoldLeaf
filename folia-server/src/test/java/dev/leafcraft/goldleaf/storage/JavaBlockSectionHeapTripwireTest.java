@@ -1,0 +1,322 @@
+package dev.leafcraft.goldleaf.storage;
+
+import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
+import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
+import com.mojang.serialization.Lifecycle;
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
+import java.util.function.Predicate;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.Holder;
+import net.minecraft.core.IdMap;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeGenerationSettings;
+import net.minecraft.world.level.biome.BiomeSpecialEffects;
+import net.minecraft.world.level.biome.MobSpawnSettings;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.Strategy;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Gate 1 verification for the fail-closed Java-heap block-section tripwire
+ * ({@code storage.disallow-java-block-section-heap}, {@code goldleaf-ADR-040},
+ * {@code goldleaf-ADR-045}, {@code S-004}).
+ */
+class JavaBlockSectionHeapTripwireTest {
+
+    private static PalettedContainerFactory containerFactory;
+    private static Holder<Biome> plainsHolder;
+    private static Holder<Biome> desertHolder;
+
+    @BeforeAll
+    static void initRegistries() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        final MappedRegistry<Biome> biomeRegistry = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
+        final Biome dummy = new Biome.BiomeBuilder()
+            .hasPrecipitation(true)
+            .temperature(0.8f)
+            .downfall(0.4f)
+            .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+            .mobSpawnSettings(MobSpawnSettings.EMPTY)
+            .generationSettings(BiomeGenerationSettings.EMPTY)
+            .build();
+        final ResourceKey<Biome> plainsKey = ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("plains"));
+        final ResourceKey<Biome> desertKey = ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("desert"));
+        plainsHolder = biomeRegistry.register(plainsKey, dummy, RegistrationInfo.BUILT_IN);
+        desertHolder = biomeRegistry.register(desertKey, dummy, RegistrationInfo.BUILT_IN);
+        biomeRegistry.freeze();
+        containerFactory = new PalettedContainerFactory(
+            Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
+            Blocks.AIR.defaultBlockState(),
+            null,
+            Strategy.createForBiomes(biomeRegistry.asHolderIdMap()),
+            plainsHolder,
+            null,
+            null
+        );
+    }
+
+    @AfterEach
+    void restoreDefaultSpi() {
+        System.clearProperty(SectionLifecycleSpi.DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP);
+        SectionLifecycleSpi.resetDefault();
+    }
+
+    @Test
+    void tripwireThrowsOnAllBlockSectionJavaHeapPathsWhileAllowingBiomesAndOffHeapReads() {
+        final BlockState air = Blocks.AIR.defaultBlockState();
+        final BlockState stone = Blocks.STONE.defaultBlockState();
+
+        // 1. Disabled by default -> standard Java PalettedContainer paths work without throwing
+        assertFalse(SectionLifecycleSpi.disallowJavaBlockSectionHeapEnabled());
+        final PalettedContainer<BlockState> preAllocated = new PalettedContainer<>(
+            air, Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY), null
+        );
+        preAllocated.set(0, 0, 0, stone);
+        assertEquals(stone, preAllocated.get(0, 0, 0));
+
+        // 2. Enable fail-closed tripwire via SPI
+        SectionLifecycleSpi.register(new SectionLifecycleSpi() {
+            @Override
+            public void onChunkDowngraded(final ServerLevel world, final LevelChunk chunk) {
+            }
+
+            @Override
+            public void onGeneratedChunkFull(final ServerLevel world, final LevelChunk chunk) {
+            }
+
+            @Override
+            public boolean isStrictActiveLcaEnabled() {
+                return true;
+            }
+
+            @Override
+            public boolean isJavaBlockSectionHeapDisallowed() {
+                return true;
+            }
+        });
+        assertTrue(SectionLifecycleSpi.disallowJavaBlockSectionHeapEnabled());
+
+        // 2a. Eager LevelChunkSection(PalettedContainerFactory, ...) constructor throws
+        final IllegalStateException eagerEx = assertThrows(
+            IllegalStateException.class,
+            () -> new LevelChunkSection(containerFactory, null, new ChunkPos(0, 0), 0)
+        );
+        assertTrue(eagerEx.getMessage().contains("GoldLeaf Strict Off-Heap Violation"));
+
+        // 2b. Lazy direct-backed LevelChunkSection succeeds, reads off-heap without throwing,
+        //     and throws on getStates() materialization
+        final LevelChunkSection lazySec = LevelChunkSection.paper$createDirectBackedLazy(
+            containerFactory,
+            null,
+            new ChunkPos(0, 0),
+            0,
+            containerFactory.createForBiomes(),
+            null,
+            stone,
+            (short) 4096,
+            (short) 0,
+            (short) 0,
+            (short) 0,
+            (short) 0,
+            LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING,
+            null,
+            0
+        );
+        assertEquals(stone, lazySec.getBlockState(0, 0, 0));
+        final IllegalStateException matEx = assertThrows(IllegalStateException.class, lazySec::getStates);
+        assertTrue(matEx.getMessage().contains("paper$materializeStates"));
+
+        // 2c. PalettedContainer resize from ZeroBitStorage to SimpleBitStorage throws on 4096 block entries
+        final PalettedContainer<BlockState> uniformContainer = new PalettedContainer<>(
+            air, Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY), null
+        );
+        final IllegalStateException resizeEx = assertThrows(
+            IllegalStateException.class,
+            () -> uniformContainer.set(1, 2, 3, stone)
+        );
+        assertTrue(resizeEx.getMessage().contains("createOrReuseData"));
+
+        // 2d. PalettedContainer#paper$installLinear4Bit throws
+        final IllegalStateException linEx = assertThrows(
+            IllegalStateException.class,
+            () -> uniformContainer.paper$installLinear4Bit(List.of(air, stone), new long[256])
+        );
+        assertTrue(linEx.getMessage().contains("paper$installLinear4Bit"));
+
+        // 2e. PalettedContainer#copy of an existing SimpleBitStorage throws
+        final IllegalStateException copyEx = assertThrows(IllegalStateException.class, preAllocated::copy);
+        assertTrue(copyEx.getMessage().contains("copy(SimpleBitStorage)"));
+
+        // 2f. PalettedContainer#paper$promoteColdBackingToMutable throws
+        uniformContainer.paper$attachColdBacking(new StubColdBacking(stone), stone);
+        final IllegalStateException promoEx = assertThrows(
+            IllegalStateException.class,
+            uniformContainer::paper$promoteColdBackingToMutable
+        );
+        assertTrue(promoEx.getMessage().contains("paper$promoteColdBackingToMutable"));
+
+        // 3. 64-entry Biome PalettedContainer remains allowed (exempt from 4096 block-section tripwire)
+        final PalettedContainer<Holder<Biome>> biomes = containerFactory.createForBiomes();
+        assertDoesNotThrow(() -> {
+            biomes.set(0, 0, 0, plainsHolder);
+            biomes.set(1, 1, 1, desertHolder);
+            biomes.copy();
+        });
+        assertEquals(desertHolder, biomes.get(1, 1, 1));
+    }
+
+    @Test
+    void systemPropertyOverrideActivatesTripwireWithoutSpi() {
+        SectionLifecycleSpi.resetDefault();
+        assertFalse(SectionLifecycleSpi.disallowJavaBlockSectionHeapEnabled());
+        System.setProperty(SectionLifecycleSpi.DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP, "true");
+        SectionLifecycleSpi.refreshJavaBlockSectionHeapDisallowedCache(false);
+        assertTrue(SectionLifecycleSpi.disallowJavaBlockSectionHeapEnabled());
+        assertThrows(
+            IllegalStateException.class,
+            () -> SectionLifecycleSpi.assertJavaBlockSectionHeapAllowed("unit-test")
+        );
+    }
+
+    @Test
+    void encodeFlatBitPackReusesExistingWriterSlabEvenWhenAtBudgetCeiling() {
+        // Gate 1 regression guard (M2-GC3c): when liveOffHeapBytes == budget, tryCheckoutWriterSlab
+        // must still reuse existing writer slabs (0 new bytes) instead of prematurely returning null.
+        final int slabBytes = 64 * 1024;
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, 0L, 4, slabBytes);
+        try {
+            final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+            final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+            final int[] voxels = new int[4096];
+            for (int i = 0; i < 4096; i++) {
+                voxels[i] = (i & 1) == 0 ? airId : stoneId;
+            }
+            final var first = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                voxels, arena, Block::stateById, Block::getId, "test"
+            );
+            assertTrue(first != null && first.compactedBacking() != null);
+            assertTrue(arena.isOverOffHeapBudget(), "Single 64 KiB slab should saturate 64 KiB budget");
+            final var second = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                voxels, arena, Block::stateById, Block::getId, "test"
+            );
+            assertTrue(
+                second != null && second.compactedBacking() != null,
+                "Second encode must reuse free bump space in existing writer slab instead of spilling to heap"
+            );
+            assertEquals(1L, arena.totalSlabsAllocated());
+            first.compactedBacking().releaseSnapshotLease();
+            second.compactedBacking().releaseSnapshotLease();
+        } finally {
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+        }
+    }
+
+    private static final class StubColdBacking implements ColdSectionBackingSpi<BlockState> {
+        private final BlockState state;
+
+        private StubColdBacking(final BlockState state) {
+            this.state = state;
+        }
+
+        @Override
+        public BlockState get(final int x, final int y, final int z) {
+            return this.state;
+        }
+
+        @Override
+        public BlockState getByIndex(final int index) {
+            return this.state;
+        }
+
+        @Override
+        public BlockState getAndSet(final int x, final int y, final int z, final BlockState value) {
+            return this.state;
+        }
+
+        @Override
+        public void set(final int x, final int y, final int z, final BlockState value) {
+        }
+
+        @Override
+        public void setByIndex(final int index, final BlockState value) {
+        }
+
+        @Override
+        public boolean maybeHas(final Predicate<BlockState> predicate) {
+            return predicate.test(this.state);
+        }
+
+        @Override
+        public void count(final PalettedContainer.CountConsumer<BlockState> output) {
+            output.accept(this.state, 4096);
+        }
+
+        @Override
+        public void forEachDistinct(final Consumer<BlockState> consumer) {
+            consumer.accept(this.state);
+        }
+
+        @Override
+        public int getSerializedSize(final IdMap<BlockState> globalMap) {
+            return 2;
+        }
+
+        @Override
+        public void writeVanilla(final FriendlyByteBuf buffer, final IdMap<BlockState> globalMap) {
+        }
+
+        @Override
+        public boolean isCleanUniform() {
+            return true;
+        }
+
+        @Override
+        public BlockState uniformFallback() {
+            return this.state;
+        }
+
+        @Override
+        public void copyInto(final PalettedContainer<BlockState> destination) {
+        }
+
+        @Override
+        public boolean shouldPromoteToHotMutable() {
+            return true;
+        }
+
+        @Override
+        public int dirtyCount() {
+            return 0;
+        }
+
+        @Override
+        public void forEachMatchingCoordinate(final Predicate<BlockState> predicate, final IntConsumer pos12Consumer) {
+        }
+    }
+}

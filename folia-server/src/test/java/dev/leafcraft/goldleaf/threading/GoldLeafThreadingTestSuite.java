@@ -23,7 +23,8 @@ import org.junit.platform.suite.api.Suite;
     CoalescedWaypointAndNonBlockingClipTest.class,
     BorrowedEdfWorkStealTest.class,
     SingleThreadHotPathParityTest.class,
-    SingleThreadHotPathRound2Test.class
+    SingleThreadHotPathRound2Test.class,
+    VirtualSeamAndMinCutSplitTest.class
 })
 public class GoldLeafThreadingTestSuite {
 }

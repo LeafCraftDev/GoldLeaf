@@ -1497,7 +1497,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
         final @Nullable String worldId,
         final GoldLeafActivePinnedArena arena
     ) {
-        if (slice == null || arena == null || arena.isOverOffHeapBudget()) {
+        if (slice == null || arena == null) {
             return null;
         }
         final int payloadLen = slice.payloadLength();
@@ -3573,9 +3573,6 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
             final BlockState st = stateById.apply(firstId);
             return new OffHeapCompactionResult(null, st != null ? st : Blocks.AIR.defaultBlockState());
         }
-        if (arena.isOverOffHeapBudget()) {
-            return null;
-        }
 
         // Build compact distinct palette + 4,096 YZX ordinals using reusable epoch-stamped BackingScratch
         final int[] ordinals = ws.ordinals;
@@ -3796,7 +3793,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
     ) {
         if (words256 == null || words256.length != 256
             || palette == null || palette.length < 2 || palette.length > 4
-            || arena == null || arena.isOverOffHeapBudget()) {
+            || arena == null) {
             return null;
         }
         final int[] runtimeIds = resolvePaletteRuntimeIds(palette);
@@ -3866,7 +3863,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
     ) {
         if (longs256 == null || longs256.length != 256
             || palette == null || palette.length < 2 || palette.length > 16
-            || arena == null || arena.isOverOffHeapBudget()) {
+            || arena == null) {
             return null;
         }
         final int[] runtimeIds = resolvePaletteRuntimeIds(palette);
@@ -3967,7 +3964,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
     ) {
         if (srcBuf == null || palette == null || palette.length < 2
             || flatBits < 1 || flatBits > 12
-            || arena == null || arena.isOverOffHeapBudget()) {
+            || arena == null) {
             return null;
         }
         final int requiredBytes = (SECTION_VOXELS * flatBits + 7) >>> 3;
@@ -4041,7 +4038,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
         final GoldLeafActivePinnedArena arena
     ) {
         if (uniformState == null || newState == null || uniformState == newState
-            || arena == null || arena.isOverOffHeapBudget()) {
+            || arena == null) {
             return null;
         }
         final int idx = pos12 & 0xFFF;
@@ -4144,7 +4141,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
             || encoded.payloadOffset < 0
             || encoded.payloadOffset + encoded.payloadLength > encoded.payloadBuf.length
             || encoded.paletteRuntimeIds == null || encoded.paletteRuntimeIds.length < 2
-            || arena == null || arena.isOverOffHeapBudget()) {
+            || arena == null) {
             return null;
         }
         final int[] runtimeIds = encoded.paletteRuntimeIds;
@@ -4235,7 +4232,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
         if (srcBuf == null || payloadLength <= 0 || srcOffset < 0 || srcOffset + payloadLength > srcBuf.capacity()
             || palette == null || paletteRuntimeIds == null
             || palette.length < 2 || palette.length != paletteRuntimeIds.length
-            || arena == null || arena.isOverOffHeapBudget()) {
+            || arena == null) {
             return null;
         }
         final GoldLeafActivePinnedArena.ActiveSlab slab = arena.tryCheckoutWriterSlab(-1, payloadLength);
@@ -5766,7 +5763,7 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
     public @Nullable GoldLeafOffHeapBlockSectionBacking promoteToExclusiveFlatOffHeap(
         final GoldLeafActivePinnedArena arena
     ) {
-        if (arena == null || arena.isOverOffHeapBudget() || this.leaseReleased.get()) {
+        if (arena == null || this.leaseReleased.get()) {
             return null;
         }
         final BackingScratch ws = acquireBackingScratch();

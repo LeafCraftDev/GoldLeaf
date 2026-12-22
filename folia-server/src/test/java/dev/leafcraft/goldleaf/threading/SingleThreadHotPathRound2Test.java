@@ -66,6 +66,49 @@ class SingleThreadHotPathRound2Test {
     }
 
     @Test
+    void nearbyPlayersDetachAllForRetirementClearsMapsAndLazyDeltaArraysStayNullForNonViewChunks() throws Exception {
+        final ServerLevel level = mock(ServerLevel.class);
+        final NearbyPlayers np = new NearbyPlayers(level);
+        final ServerPlayer player = mock(ServerPlayer.class);
+        final long key = 99L;
+        final NearbyPlayers.TrackedChunk chunk = new NearbyPlayers.TrackedChunk(key, np);
+
+        final Field deltaPlayersField = NearbyPlayers.TrackedChunk.class.getDeclaredField("goldleaf$deltaPlayers");
+        deltaPlayersField.setAccessible(true);
+        final Field deltaOpsField = NearbyPlayers.TrackedChunk.class.getDeclaredField("goldleaf$deltaOps");
+        deltaOpsField.setAccessible(true);
+        final Field ownerField = NearbyPlayers.TrackedChunk.class.getDeclaredField("nearbyPlayers");
+        ownerField.setAccessible(true);
+
+        // Non-VIEW_DISTANCE chunks must not allocate delta arrays eagerly
+        chunk.addPlayer(player, NearbyPlayers.NearbyMapType.GENERAL);
+        assertNull(deltaPlayersField.get(chunk));
+        assertNull(deltaOpsField.get(chunk));
+        assertEquals(0, chunk.goldleaf$getDeltaPlayersRaw().length);
+        assertEquals(0, chunk.goldleaf$getDeltaOpsRaw().length);
+
+        // VIEW_DISTANCE delta allocates lazily
+        chunk.addPlayer(player, NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
+        assertNotNull(deltaPlayersField.get(chunk));
+        assertNotNull(deltaOpsField.get(chunk));
+
+        // Put into np.byChunk via reflection and verify goldleaf$detachAllForRetirement detaches everything cleanly (S-002)
+        final Field byChunkField = NearbyPlayers.class.getDeclaredField("byChunk");
+        byChunkField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap<NearbyPlayers.TrackedChunk> byChunk =
+            (it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap<NearbyPlayers.TrackedChunk>) byChunkField.get(np);
+        byChunk.put(key, chunk);
+
+        np.goldleaf$detachAllForRetirement(true);
+        assertTrue(byChunk.isEmpty());
+        assertNull(ownerField.get(chunk), "Retirement detach must clear TrackedChunk.nearbyPlayers");
+        assertNull(deltaPlayersField.get(chunk), "Retirement detach must clear lazy deltaPlayers");
+        assertNull(deltaOpsField.get(chunk), "Retirement detach must clear lazy deltaOps");
+        assertFalse(chunk.goldleaf$isCurrentFor(np, key));
+    }
+
+    @Test
     void zeroAllocAzimuthAngleAndIsReallyFarMatchVanillaExactly() {
         final double[][] pairs = {
             {0.0, 0.0, 400.0, 0.0},

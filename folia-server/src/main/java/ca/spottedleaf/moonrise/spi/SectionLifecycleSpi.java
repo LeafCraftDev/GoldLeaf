@@ -20,6 +20,14 @@ import org.jspecify.annotations.Nullable;
 public interface SectionLifecycleSpi {
 
     /**
+     * JVM system property override forcing fail-closed {@link IllegalStateException} throws on
+     * any Java-heap 4,096-entry {@code PalettedContainer<BlockState>} / {@code SimpleBitStorage}
+     * allocation or cold-to-mutable promotion ({@code goldleaf-ADR-040}, {@code goldleaf-ADR-045},
+     * {@code S-004}).
+     */
+    String DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP = "goldleaf.storage.disallowJavaBlockSectionHeap";
+
+    /**
      * Invoked on the owning region tick thread when a chunk downgrades out of
      * {@code ENTITY_TICKING} (or {@code BLOCK_TICKING}) into a colder full status.
      *
@@ -77,6 +85,18 @@ public interface SectionLifecycleSpi {
      * @return {@code true} if strict active `.lca` residency is enabled
      */
     default boolean isStrictActiveLcaEnabled() {
+        return false;
+    }
+
+    /**
+     * Returns {@code true} when Java-heap 4,096-entry {@code PalettedContainer<BlockState>} /
+     * {@code SimpleBitStorage} allocation and cold-to-mutable promotion are disallowed by
+     * configuration ({@code storage.disallow-java-block-section-heap}, {@code goldleaf-ADR-040},
+     * {@code goldleaf-ADR-045}, {@code S-004}).
+     *
+     * @return {@code true} if Java-heap block section allocation or promotion must throw
+     */
+    default boolean isJavaBlockSectionHeapDisallowed() {
         return false;
     }
 
@@ -202,6 +222,25 @@ public interface SectionLifecycleSpi {
         Holder.strictActiveLcaCached = Holder.current != null && enabled;
     }
 
+    static boolean disallowJavaBlockSectionHeapEnabled() {
+        return Holder.disallowJavaBlockSectionHeapCached;
+    }
+
+    static void refreshJavaBlockSectionHeapDisallowedCache(final boolean enabled) {
+        Holder.disallowJavaBlockSectionHeapCached =
+            Boolean.getBoolean(DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP)
+                || (Holder.current != null && enabled);
+    }
+
+    static void assertJavaBlockSectionHeapAllowed(final String operation) {
+        if (Holder.disallowJavaBlockSectionHeapCached) {
+            throw new IllegalStateException(
+                "[GoldLeaf Strict Off-Heap Violation] Java-heap block section allocation/promotion "
+                    + "disallowed by storage.disallow-java-block-section-heap (op=" + operation + ")"
+            );
+        }
+    }
+
     static boolean requestActiveOffHeapRepack(
         final @Nullable ServerLevel world,
         final @Nullable ChunkAccess chunk,
@@ -256,16 +295,23 @@ public interface SectionLifecycleSpi {
     static void register(final @Nullable SectionLifecycleSpi spi) {
         Holder.current = spi;
         Holder.strictActiveLcaCached = spi != null && spi.isStrictActiveLcaEnabled();
+        Holder.disallowJavaBlockSectionHeapCached =
+            Boolean.getBoolean(DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP)
+                || (spi != null && spi.isJavaBlockSectionHeapDisallowed());
     }
 
     static void resetDefault() {
         Holder.current = null;
         Holder.strictActiveLcaCached = false;
+        Holder.disallowJavaBlockSectionHeapCached =
+            Boolean.getBoolean(DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP);
     }
 
     final class Holder {
         private static volatile @Nullable SectionLifecycleSpi current;
         private static volatile boolean strictActiveLcaCached;
+        private static volatile boolean disallowJavaBlockSectionHeapCached =
+            Boolean.getBoolean(DISALLOW_JAVA_BLOCK_SECTION_HEAP_PROP);
 
         private Holder() {
         }

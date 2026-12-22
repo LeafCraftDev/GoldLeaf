@@ -603,9 +603,8 @@ public final class GpuLightEngine implements AutoCloseable {
                 Arrays.fill(dstVoxelInfo, secBase, secBase + 4096, (byte) 0);
                 continue;
             }
-            final PalettedContainer<BlockState> states = section.getStates();
             final ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi<BlockState> coldBacking =
-                states.paper$getColdBacking();
+                section.paper$getColdBackingDirect();
             if (coldBacking != null) {
                 final byte hint = coldBacking.lightOpacityHint();
                 if (hint == LevelChunkSection.LIGHT_OPACITY_HINT_ALL_OPAQUE_NON_EMITTING) {
@@ -640,6 +639,21 @@ public final class GpuLightEngine implements AutoCloseable {
                 }
                 continue;
             }
+            final BlockState fastUniform = section.paper$getUniformStateFast();
+            if (fastUniform != null) {
+                if (((StarlightAbstractBlockState) fastUniform).starlight$isConditionallyFullOpaque()) {
+                    return false;
+                }
+                final int op = fastUniform.getLightDampening() & 0x0F;
+                final int em = fastUniform.getLightEmission() & 0x0F;
+                if (em > 0) {
+                    hasBlockEmission = true;
+                }
+                final byte packed = (byte) ((em << 4) | op);
+                Arrays.fill(dstVoxelInfo, secBase, secBase + 4096, packed);
+                continue;
+            }
+            final PalettedContainer<BlockState> states = section.getStates();
             final PalettedContainer.Data<BlockState> data = states.data;
             final Palette<BlockState> palette = data.palette();
 

@@ -488,22 +488,23 @@ public final class SectionVoxelTileArena implements PaperVoxelArenaSpi.Provider,
         }
         cache.clear();
         cache.defaultReturnValue((byte) -1);
-        final PalettedContainer<BlockState> states = section.getStates();
         boolean anyNonAir = false;
         boolean anyFluid = false;
         boolean anySpecial = false;
 
         int byteIdx = 0;
         for (int y = 0; y < 16; y++) {
+            final int yBase = y << 8;
             for (int z = 0; z < 16; z++) {
+                final int yzBase = yBase | (z << 4);
                 for (int x = 0; x < 16; x += 2) {
-                    final BlockState s0 = states.get(x, y, z);
+                    final BlockState s0 = section.paper$getBlockStateByIndex(yzBase | x);
                     byte n0 = cache.getByte(s0);
                     if (n0 == -1) {
                         n0 = classifyBlockState(s0);
                         cache.put(s0, n0);
                     }
-                    final BlockState s1 = states.get(x + 1, y, z);
+                    final BlockState s1 = section.paper$getBlockStateByIndex(yzBase | (x + 1));
                     byte n1 = cache.getByte(s1);
                     if (n1 == -1) {
                         n1 = classifyBlockState(s1);

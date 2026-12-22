@@ -133,8 +133,8 @@ public final class GoldLeafConfig {
     public Sharding sharding = new Sharding();
 
     @Setting("history")
-    @Comment("Opt-in native structured 4D spatiotemporal snapshots and Causal Action DAG action history;\n"
-        + "both default false.")
+    @Comment("Built-in 4D spatiotemporal snapshots (always active) and Causal Action DAG action history\n"
+        + "(history.actions.enabled defaults true).")
     public History history = new History();
 
     @Setting("telemetry")
@@ -1798,6 +1798,12 @@ public final class GoldLeafConfig {
             + "unpacking to Java-heap SimpleBitStorage (default true).")
         public boolean lcaActiveStrict = true;
 
+        @Setting("disallow-java-block-section-heap")
+        @Comment("Fail-closed tripwire (S-004): when true (or -Dgoldleaf.storage.disallowJavaBlockSectionHeap=true),\n"
+            + "throws IllegalStateException on any Java-heap 4,096-entry PalettedContainer<BlockState> / SimpleBitStorage\n"
+            + "allocation or off-heap-to-Java promotion so block voxel storage cannot silently bleed back onto the Java heap.")
+        public boolean disallowJavaBlockSectionHeap = false;
+
         @Setting("direct-lca-visual-streaming")
         @Comment("Direct-from-disk outer visual-horizon streamer serving clean persisted chunks (>\n"
             + "simulation-distance) straight from .lca storage to Netty without hydrating\n"
@@ -2655,6 +2661,9 @@ public final class GoldLeafConfig {
         instance = loaded;
         ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.refreshStrictActiveLcaCache(
             loaded.storage != null && loaded.storage.lcaActiveStrict
+        );
+        ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.refreshJavaBlockSectionHeapDisallowedCache(
+            loaded.storage != null && loaded.storage.disallowJavaBlockSectionHeap
         );
         dev.leafcraft.goldleaf.diagnostics.TickHazardMonitor.refreshFromConfig();
         dev.leafcraft.goldleaf.compute.GoldLeafWorkloadArbiter.invalidateGlobalPolicyCache();
