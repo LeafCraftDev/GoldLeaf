@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.security;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import dev.leafcraft.goldleaf.scheduler.RegionChunkPacer;
 import dev.leafcraft.goldleaf.telemetry.PostGcHeapOccupancyProbe;
 import java.util.Objects;
@@ -37,16 +38,18 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
 
     private final DoubleSupplier heapOccupancySupplier;
     private final DoubleSupplier tenuredHeapOccupancySupplier;
+    private final DoubleSupplier offHeapSlabOccupancySupplier;
 
     public AdaptiveChunkGenBackpressure() {
         this(
             AdaptiveChunkGenBackpressure::currentJvmHeapOccupancy,
-            AdaptiveChunkGenBackpressure::currentTenuredHeapOccupancy
+            AdaptiveChunkGenBackpressure::currentTenuredHeapOccupancy,
+            NativeOffHeapAllocator::globalBudgetOccupancyRatio
         );
     }
 
     AdaptiveChunkGenBackpressure(final DoubleSupplier heapOccupancySupplier) {
-        this(heapOccupancySupplier, heapOccupancySupplier);
+        this(heapOccupancySupplier, heapOccupancySupplier, () -> 0.0D);
     }
 
     /**
@@ -54,15 +57,40 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
      * deterministic testing independent of live JUnit worker JVM heap usage.
      */
     public static AdaptiveChunkGenBackpressure withHeapOccupancySupplier(final DoubleSupplier heapOccupancySupplier) {
-        return new AdaptiveChunkGenBackpressure(heapOccupancySupplier, heapOccupancySupplier);
+        return new AdaptiveChunkGenBackpressure(heapOccupancySupplier, heapOccupancySupplier, () -> 0.0D);
+    }
+
+    /**
+     * Creates an isolated instance backed by caller-supplied heap and off-heap slab occupancy
+     * probes for deterministic testing ({@code goldleaf-ADR-012}, {@code goldleaf-ADR-045}).
+     */
+    public static AdaptiveChunkGenBackpressure withOccupancySuppliers(
+        final DoubleSupplier heapOccupancySupplier,
+        final DoubleSupplier tenuredHeapOccupancySupplier,
+        final DoubleSupplier offHeapSlabOccupancySupplier
+    ) {
+        return new AdaptiveChunkGenBackpressure(
+            heapOccupancySupplier,
+            tenuredHeapOccupancySupplier,
+            offHeapSlabOccupancySupplier
+        );
     }
 
     AdaptiveChunkGenBackpressure(
         final DoubleSupplier heapOccupancySupplier,
         final DoubleSupplier tenuredHeapOccupancySupplier
     ) {
+        this(heapOccupancySupplier, tenuredHeapOccupancySupplier, () -> 0.0D);
+    }
+
+    AdaptiveChunkGenBackpressure(
+        final DoubleSupplier heapOccupancySupplier,
+        final DoubleSupplier tenuredHeapOccupancySupplier,
+        final DoubleSupplier offHeapSlabOccupancySupplier
+    ) {
         this.heapOccupancySupplier = Objects.requireNonNull(heapOccupancySupplier, "heapOccupancySupplier");
         this.tenuredHeapOccupancySupplier = Objects.requireNonNull(tenuredHeapOccupancySupplier, "tenuredHeapOccupancySupplier");
+        this.offHeapSlabOccupancySupplier = Objects.requireNonNull(offHeapSlabOccupancySupplier, "offHeapSlabOccupancySupplier");
     }
 
     /**
@@ -193,6 +221,23 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
             heapPaced = true;
         }
 
+        // Unified off-heap ActiveSlab occupancy gate: tapers fresh chunk generation across [75%, 85%)
+        // and pauses at >= 85% so in-flight terrain/features waves land without saturating off-heap slabs
+        // or spilling block sections onto Java heap (goldleaf-ADR-012, goldleaf-ADR-045, S-002, S-004).
+        final double slabGenScale = RegionChunkPacer.computeOffHeapSlabGenScale(
+            this.offHeapSlabOccupancySupplier.getAsDouble()
+        );
+        if (slabGenScale <= 0.0D) {
+            return new PacingDecision(0L, baseSendDistance, true);
+        }
+        if (slabGenScale < 1.0D && baseMaxGenerations > 0L) {
+            final long slabMaxGens = Math.max(1L, Math.round(baseMaxGenerations * slabGenScale));
+            if (slabMaxGens < heapMaxGens) {
+                heapMaxGens = slabMaxGens;
+                heapPaced = true;
+            }
+        }
+
         // Strictly per-region EWMA MSPT gate (zero cross-region global peak): scales down fresh
         // chunk generation inside an overloaded region [30, 42) ms and pauses at >= 42 ms while
         // keeping disk loads and independent healthy regions unthrottled (goldleaf-ADR-012, ADR-033).
@@ -261,12 +306,26 @@ public final class AdaptiveChunkGenBackpressure implements ChunkLoadBackpressure
         if (tenuredRatio >= cfg.chunkGenHeapHardRatio) {
             return 0L;
         }
+        long cappedLoads = baseMaxLoads;
         if (tenuredRatio >= cfg.chunkGenHeapSoftRatio) {
             final double span = Math.max(0.01, cfg.chunkGenHeapHardRatio - cfg.chunkGenHeapSoftRatio);
             final double remainingFraction = Math.max(0.0, Math.min(1.0, (cfg.chunkGenHeapHardRatio - tenuredRatio) / span));
-            return Math.max(1L, Math.round(baseMaxLoads * remainingFraction));
+            cappedLoads = Math.max(1L, Math.round(baseMaxLoads * remainingFraction));
         }
-        return baseMaxLoads;
+        // Gate loadQueue disk reloads on unified off-heap slab occupancy ([82%, 90%]) so disk reads
+        // keep priority over fresh terrain generation ([75%, 85%]) while pausing before slab saturation
+        // (goldleaf-ADR-012, goldleaf-ADR-045, S-002, S-004).
+        final double slabLoadScale = RegionChunkPacer.computeOffHeapSlabLoadScale(
+            this.offHeapSlabOccupancySupplier.getAsDouble()
+        );
+        if (slabLoadScale <= 0.0D) {
+            return 0L;
+        }
+        if (slabLoadScale < 1.0D) {
+            final long slabMaxLoads = Math.max(1L, Math.round(baseMaxLoads * slabLoadScale));
+            cappedLoads = Math.min(cappedLoads, slabMaxLoads);
+        }
+        return cappedLoads;
     }
 
     /**

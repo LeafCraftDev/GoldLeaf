@@ -348,6 +348,7 @@ class ActiveSlabUnifiedResidencyTest {
 
     @Test
     void tryCheckoutWriterSlabEnforcesHardCapAndAccountsWithoutDoubleCounting() {
+        QsbrReclaimer.drainQuiescentForTests();
         final long baselineReserved = NativeOffHeapAllocator.totalReservedOffHeapBytes();
         final long baselineLive = NativeOffHeapAllocator.liveAllocatedBytes();
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(

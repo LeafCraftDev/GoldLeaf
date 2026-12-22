@@ -37,8 +37,10 @@ public final class RegionChunkPacer {
     public static final double DEFAULT_GEN_MSPT_SOFT_THRESHOLD_MS = 30.0D;
     public static final double DEFAULT_GEN_MSPT_HARD_THRESHOLD_MS = 42.0D;
     public static final double MIN_GEN_MSPT_SOFT_SCALE = 0.02D;
-    public static final double DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY = 0.85D;
-    public static final double DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY = 0.92D;
+    public static final double DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY = 0.75D;
+    public static final double DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY = 0.85D;
+    public static final double DEFAULT_OFFHEAP_SLAB_LOAD_SOFT_OCCUPANCY = 0.82D;
+    public static final double DEFAULT_OFFHEAP_SLAB_LOAD_HARD_OCCUPANCY = 0.90D;
 
     /**
      * Per-region fresh chunk-generation budget computed strictly from the owning region's AIMD
@@ -357,7 +359,7 @@ public final class RegionChunkPacer {
 
     /**
      * Returns {@code true} when pacing is enabled and either this region's effective MSPT
-     * ({@code >= 30.0 ms}) or unified off-heap slab occupancy ({@code >= 85%}) is actively gating
+     * ({@code >= 30.0 ms}) or unified off-heap slab occupancy ({@code >= 75%}) is actively gating
      * fresh chunk generation ({@code goldleaf-ADR-033}, {@code goldleaf-ADR-045}).
      */
     public boolean isGenMsptGatingActive() {
@@ -372,9 +374,9 @@ public final class RegionChunkPacer {
     /**
      * Computes a fresh chunk-generation backpressure multiplier in {@code [0.0, 1.0]} from unified
      * off-heap slab occupancy ({@code goldleaf-ADR-033}, {@code goldleaf-ADR-045}, {@code goldleaf-ADR-053}):
-     * returns {@code 1.0} below {@code 85%}, tapers linearly across {@code [85%, 92%)}, and returns
-     * {@code 0.0} at {@code >= 92%} so explorer chunk generation pauses until unloads and sparse-slab
-     * evacuation reclaim off-heap headroom rather than spilling block sections onto Java heap.
+     * returns {@code 1.0} below {@code 75%}, tapers linearly across {@code [75%, 85%)}, and returns
+     * {@code 0.0} at {@code >= 85%} so in-flight {@code ChunkTaskScheduler} terrain/features waves
+     * retain sufficient landing runway while unloads and sparse-slab evacuation reclaim headroom.
      */
     public static double computeOffHeapSlabGenScale(final double slabOccupancyRatio) {
         if (!Double.isFinite(slabOccupancyRatio) || slabOccupancyRatio < DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY) {
@@ -385,6 +387,25 @@ public final class RegionChunkPacer {
         }
         final double span = DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY;
         final double progress = (slabOccupancyRatio - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY) / span;
+        return Math.max(0.0D, Math.min(1.0D, 1.0D - progress));
+    }
+
+    /**
+     * Computes a disk-chunk load-admission backpressure multiplier in {@code [0.0, 1.0]} from unified
+     * off-heap slab occupancy ({@code goldleaf-ADR-012}, {@code goldleaf-ADR-045}, {@code goldleaf-ADR-053}):
+     * returns {@code 1.0} below {@code 82%}, tapers linearly across {@code [82%, 90%)}, and returns
+     * {@code 0.0} at {@code >= 90%} so disk reloads keep priority over fresh terrain generation while
+     * pausing before saturating the off-heap slab ceiling.
+     */
+    public static double computeOffHeapSlabLoadScale(final double slabOccupancyRatio) {
+        if (!Double.isFinite(slabOccupancyRatio) || slabOccupancyRatio < DEFAULT_OFFHEAP_SLAB_LOAD_SOFT_OCCUPANCY) {
+            return 1.0D;
+        }
+        if (slabOccupancyRatio >= DEFAULT_OFFHEAP_SLAB_LOAD_HARD_OCCUPANCY) {
+            return 0.0D;
+        }
+        final double span = DEFAULT_OFFHEAP_SLAB_LOAD_HARD_OCCUPANCY - DEFAULT_OFFHEAP_SLAB_LOAD_SOFT_OCCUPANCY;
+        final double progress = (slabOccupancyRatio - DEFAULT_OFFHEAP_SLAB_LOAD_SOFT_OCCUPANCY) / span;
         return Math.max(0.0D, Math.min(1.0D, 1.0D - progress));
     }
 

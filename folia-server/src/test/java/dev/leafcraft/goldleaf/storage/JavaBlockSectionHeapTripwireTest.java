@@ -5,8 +5,10 @@ import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
 import com.mojang.serialization.Lifecycle;
 import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
 import dev.leafcraft.goldleaf.scheduler.RegionChunkPacer;
+import dev.leafcraft.goldleaf.security.AdaptiveChunkGenBackpressure;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.Predicate;
@@ -326,13 +328,52 @@ class JavaBlockSectionHeapTripwireTest {
 
     @Test
     void regionChunkPacerOffHeapSlabGenScaleTapersToZero() {
+        // Fresh generation runway: [0.75, 0.85]
         assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.0D), 1e-9);
-        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.849D), 1e-9);
-        final double mid = RegionChunkPacer.computeOffHeapSlabGenScale(0.885D);
-        assertTrue(mid > 0.45D && mid < 0.55D, "Expected ~0.50 midpoint taper, got " + mid);
-        assertEquals(0.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.92D), 1e-9);
+        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.749D), 1e-9);
+        final double genMid = RegionChunkPacer.computeOffHeapSlabGenScale(0.80D);
+        assertTrue(genMid > 0.45D && genMid < 0.55D, "Expected ~0.50 gen midpoint taper, got " + genMid);
+        assertEquals(0.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.85D), 1e-9);
         assertEquals(0.0D, RegionChunkPacer.computeOffHeapSlabGenScale(1.0D), 1e-9);
         assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabGenScale(Double.NaN), 1e-9);
+
+        // Disk loadQueue runway: [0.82, 0.90] (prioritizes disk reloads over fresh generation)
+        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabLoadScale(0.0D), 1e-9);
+        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabLoadScale(0.819D), 1e-9);
+        final double loadMid = RegionChunkPacer.computeOffHeapSlabLoadScale(0.86D);
+        assertTrue(loadMid > 0.45D && loadMid < 0.55D, "Expected ~0.50 load midpoint taper, got " + loadMid);
+        assertEquals(0.0D, RegionChunkPacer.computeOffHeapSlabLoadScale(0.90D), 1e-9);
+        assertEquals(0.0D, RegionChunkPacer.computeOffHeapSlabLoadScale(1.0D), 1e-9);
+        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabLoadScale(Double.NaN), 1e-9);
+    }
+
+    @Test
+    void adaptiveBackpressureGatesLoadAndGenOnOffHeapSlabOccupancy() {
+        final UUID playerId = UUID.randomUUID();
+        final double[] slabOcc = {0.50D};
+        final AdaptiveChunkGenBackpressure bp = AdaptiveChunkGenBackpressure.withOccupancySuppliers(
+            () -> 0.30D,
+            () -> 0.30D,
+            () -> slabOcc[0]
+        );
+        // Below 75%: unthrottled gen and load
+        assertEquals(10L, bp.evaluate(playerId, 0, 10L, 12, 10.0D, 1_000_000L).maxGenerationsThisTick());
+        assertEquals(20L, bp.evaluateLoadCap(playerId, 20L, 1_000_000L));
+
+        // 80%: gen tapered (~50%), load still full
+        slabOcc[0] = 0.80D;
+        assertEquals(5L, bp.evaluate(playerId, 0, 10L, 12, 10.0D, 2_000_000L).maxGenerationsThisTick());
+        assertEquals(20L, bp.evaluateLoadCap(playerId, 20L, 2_000_000L));
+
+        // 86%: gen paused (0), load tapered (~50%)
+        slabOcc[0] = 0.86D;
+        assertEquals(0L, bp.evaluate(playerId, 0, 10L, 12, 10.0D, 3_000_000L).maxGenerationsThisTick());
+        assertEquals(10L, bp.evaluateLoadCap(playerId, 20L, 3_000_000L));
+
+        // 90%: both gen and load paused (0) before slab saturation
+        slabOcc[0] = 0.90D;
+        assertEquals(0L, bp.evaluate(playerId, 0, 10L, 12, 10.0D, 4_000_000L).maxGenerationsThisTick());
+        assertEquals(0L, bp.evaluateLoadCap(playerId, 20L, 4_000_000L));
     }
 
     private static final class StubColdBacking implements ColdSectionBackingSpi<BlockState> {
