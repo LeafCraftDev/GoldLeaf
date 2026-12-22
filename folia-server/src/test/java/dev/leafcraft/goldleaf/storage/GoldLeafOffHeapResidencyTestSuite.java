@@ -18,6 +18,8 @@ import org.junit.platform.suite.api.Suite;
         ActiveSlabUnifiedResidencyTest.class,
         StorageMemoryEnvelopeTest.class,
         JavaBlockSectionHeapTripwireTest.class,
+        GhostViewRingTrackerTest.class,
+        WorkingSetPagerIntegrationTest.class,
         RegionChunkPacerTest.class
     },
     names = {

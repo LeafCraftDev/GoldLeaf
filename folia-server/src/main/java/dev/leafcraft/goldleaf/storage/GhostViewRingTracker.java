@@ -228,6 +228,40 @@ public final class GhostViewRingTracker {
     }
 
     /**
+     * Returns {@code true} when {@code chunk} is non-null and every section's in-memory mutation
+     * epoch ({@link LevelChunkSection#paper$getSectionEpoch()}) is {@code 0} — the signature of a
+     * chunk freshly reloaded from disk with zero post-load mutations ({@code goldleaf-ADR-047}).
+     */
+    public static boolean areAllSectionEpochsZero(final @Nullable LevelChunk chunk) {
+        if (chunk == null) {
+            return false;
+        }
+        if (chunk.paper$getSparseDescriptor() != null) {
+            final int count = chunk.paper$getSectionCountRaw();
+            if (count <= 0) {
+                return false;
+            }
+            for (int i = 0; i < count; i++) {
+                if (chunk.paper$getSectionEpoch(i) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        final LevelChunkSection[] sections = chunk.getSections();
+        if (sections == null || sections.length == 0) {
+            return false;
+        }
+        for (int i = 0; i < sections.length; i++) {
+            final LevelChunkSection section = sections[i];
+            if (section != null && section.paper$getSectionEpoch() != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Computes a deterministic, zero-allocation 64-bit SplitMix64 digest over all section epochs
      * ({@link LevelChunkSection#paper$getSectionEpoch()}) in {@code chunk}.
      *
@@ -786,10 +820,27 @@ public final class GhostViewRingTracker {
      * {@link #resendSkippedCount()} on a match.
      */
     public boolean canSkipChunkPacketResend(final long recalledDigest, final long currentSectionEpochDigest) {
+        return canSkipChunkPacketResend(recalledDigest, currentSectionEpochDigest, false);
+    }
+
+    /**
+     * Returns {@code true} if {@code recalledDigest} is valid (not invalidated while ghosted in
+     * {@link GhostChunkInvalidationRegistry}) and either matches
+     * {@link #normalizeDigest(long) normalizeDigest(currentSectionEpochDigest)} directly or the
+     * recalled chunk is a clean disk-reloaded chunk with all-zero post-load section epochs
+     * ({@code cleanDiskReloadWithZeroEpochs == true}, since in-memory section epochs reset to 0 on
+     * `.lca` reload while {@link GhostChunkInvalidationRegistry} already tracks every mutation
+     * while ghosted; {@code goldleaf-ADR-047}, {@code S-001}, {@code S-004}).
+     */
+    public boolean canSkipChunkPacketResend(
+        final long recalledDigest,
+        final long currentSectionEpochDigest,
+        final boolean cleanDiskReloadWithZeroEpochs
+    ) {
         if (recalledDigest == INVALIDATED_OR_ABSENT || recalledDigest == INVALIDATED_SENTINEL) {
             return false;
         }
-        if (recalledDigest == normalizeDigest(currentSectionEpochDigest)) {
+        if (recalledDigest == normalizeDigest(currentSectionEpochDigest) || cleanDiskReloadWithZeroEpochs) {
             this.resendSkippedCount++;
             return true;
         }

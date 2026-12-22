@@ -69,7 +69,21 @@ final class WorkingSetPagerIntegrationTest {
             assertEquals(1, session.transferPreservedTo(dst, k -> k == 9001L));
             assertEquals(4242L, dst.stateMachine().clientDigestOf(9001L));
 
-            // 6. Disconnect leaves zero tracked chunks or registry entries (S-002)
+            // 6. Clean disk-reloaded ghost skips resend despite zeroed post-reload section epochs,
+            //    while invalidated or dirty reloads force resend (M2-GC3h / PAGER-05)
+            final long chunkKey3 = 7777L;
+            final GhostViewRingTracker tracker = session.ghostTracker();
+            final long preUnloadDigest = GhostViewRingTracker.computeSectionEpochDigest(new int[] {42, 17, 9, 0});
+            final long zeroReloadDigest = GhostViewRingTracker.computeSectionEpochDigest(new int[] {0, 0, 0, 0});
+            assertTrue(tracker.markGhosted(chunkKey3, preUnloadDigest));
+            final long recalledClean = tracker.pollRecallDigest(chunkKey3);
+            assertEquals(preUnloadDigest, recalledClean);
+            assertFalse(tracker.canSkipChunkPacketResend(recalledClean, zeroReloadDigest, false));
+            assertTrue(tracker.canSkipChunkPacketResend(recalledClean, zeroReloadDigest, true));
+            assertFalse(tracker.canSkipChunkPacketResend(GhostViewRingTracker.INVALIDATED_OR_ABSENT, zeroReloadDigest, true));
+            assertFalse(tracker.canSkipChunkPacketResend(GhostViewRingTracker.INVALIDATED_SENTINEL, zeroReloadDigest, true));
+
+            // 7. Disconnect leaves zero tracked chunks or registry entries (S-002)
             session.onPlayerDisconnect();
             dst.onPlayerDisconnect();
             assertEquals(0, session.ghostedCount());

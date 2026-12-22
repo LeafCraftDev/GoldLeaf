@@ -349,13 +349,22 @@ public final class GoldLeafWorkingSetPager implements PlayerWorkingSetPagerSpi {
                 return false;
             }
             final long currentDigest = GhostViewRingTracker.computeSectionEpochDigest(chunk);
-            final boolean skip = this.ghostTracker.canSkipChunkPacketResend(recalledDigest, currentDigest);
+            final boolean cleanDiskReload = chunk != null
+                && !chunk.isUnsaved()
+                && !chunk.goldleaf$isGeneratedFresh()
+                && GhostViewRingTracker.areAllSectionEpochsZero(chunk);
+            final boolean skip = this.ghostTracker.canSkipChunkPacketResend(
+                recalledDigest,
+                currentDigest,
+                cleanDiskReload
+            );
+            final long effectiveCurrentDigest = skip ? recalledDigest : currentDigest;
             this.stateMachine.apply(
                 chunkKey,
                 PlayerWorkingSetStateMachine.Event.RECALL_OR_GEN_COMPLETE,
                 this.stateMachine.currentSessionGen(),
                 recalledDigest,
-                currentDigest
+                effectiveCurrentDigest
             );
             return skip;
         }
