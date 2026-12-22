@@ -3,6 +3,9 @@ package dev.leafcraft.goldleaf.storage;
 import ca.spottedleaf.moonrise.spi.ColdSectionBackingSpi;
 import ca.spottedleaf.moonrise.spi.SectionLifecycleSpi;
 import com.mojang.serialization.Lifecycle;
+import dev.leafcraft.goldleaf.nativeaccel.QsbrReclaimer;
+import dev.leafcraft.goldleaf.scheduler.RegionChunkPacer;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
@@ -57,7 +60,7 @@ class JavaBlockSectionHeapTripwireTest {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         final MappedRegistry<Biome> biomeRegistry = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
-        final Biome dummy = new Biome.BiomeBuilder()
+        final Biome dummyPlains = new Biome.BiomeBuilder()
             .hasPrecipitation(true)
             .temperature(0.8f)
             .downfall(0.4f)
@@ -65,10 +68,18 @@ class JavaBlockSectionHeapTripwireTest {
             .mobSpawnSettings(MobSpawnSettings.EMPTY)
             .generationSettings(BiomeGenerationSettings.EMPTY)
             .build();
+        final Biome dummyDesert = new Biome.BiomeBuilder()
+            .hasPrecipitation(false)
+            .temperature(2.0f)
+            .downfall(0.0f)
+            .specialEffects(new BiomeSpecialEffects.Builder().waterColor(0x3F76E4).build())
+            .mobSpawnSettings(MobSpawnSettings.EMPTY)
+            .generationSettings(BiomeGenerationSettings.EMPTY)
+            .build();
         final ResourceKey<Biome> plainsKey = ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("plains"));
         final ResourceKey<Biome> desertKey = ResourceKey.create(Registries.BIOME, Identifier.withDefaultNamespace("desert"));
-        plainsHolder = biomeRegistry.register(plainsKey, dummy, RegistrationInfo.BUILT_IN);
-        desertHolder = biomeRegistry.register(desertKey, dummy, RegistrationInfo.BUILT_IN);
+        plainsHolder = biomeRegistry.register(plainsKey, dummyPlains, RegistrationInfo.BUILT_IN);
+        desertHolder = biomeRegistry.register(desertKey, dummyDesert, RegistrationInfo.BUILT_IN);
         biomeRegistry.freeze();
         containerFactory = new PalettedContainerFactory(
             Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),
@@ -208,7 +219,7 @@ class JavaBlockSectionHeapTripwireTest {
     void encodeFlatBitPackReusesExistingWriterSlabEvenWhenAtBudgetCeiling() {
         // Gate 1 regression guard (M2-GC3c): when liveOffHeapBytes == budget, tryCheckoutWriterSlab
         // must still reuse existing writer slabs (0 new bytes) instead of prematurely returning null.
-        final int slabBytes = 64 * 1024;
+        final int slabBytes = 128 * 1024;
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, 0L, 4, slabBytes);
         try {
             final int airId = Block.getId(Blocks.AIR.defaultBlockState());
@@ -235,6 +246,93 @@ class JavaBlockSectionHeapTripwireTest {
         } finally {
             arena.trimPooledSlabs(Long.MAX_VALUE);
         }
+    }
+
+    @Test
+    void evacuateSparseSlabsAtBudgetCeilingRecyclesFragmentedSlabsWithoutDeadlock() {
+        // Gate 1 verification: 3 retired sparse slabs saturating a 3-slab budget (100% full) must
+        // compact via the bounded 1-slab evacuation checkout and recycle sparse slabs back under budget.
+        final int slabBytes = 128 * 1024;
+        final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, 0L, 4, 3L * slabBytes);
+        final List<GoldLeafOffHeapBlockSectionBacking> survivors = new ArrayList<>();
+        final List<GoldLeafOffHeapBlockSectionBacking> released = new ArrayList<>();
+        try {
+            final int airId = Block.getId(Blocks.AIR.defaultBlockState());
+            final int stoneId = Block.getId(Blocks.STONE.defaultBlockState());
+            final int[] voxels = new int[4096];
+            for (int i = 0; i < 4096; i++) {
+                voxels[i] = (i & 1) == 0 ? airId : stoneId;
+            }
+            // Fill 3 slabs to retirement, keeping only 2 surviving sections per slab (< 10% occupancy).
+            for (int s = 0; s < 3; s++) {
+                GoldLeafActivePinnedArena.ActiveSlab currentSlab = null;
+                int kept = 0;
+                for (int i = 0; i < 120; i++) {
+                    final var enc = GoldLeafOffHeapBlockSectionBacking.encodeFlatBitPackToActiveSlab(
+                        voxels, arena, Block::stateById, Block::getId, "test"
+                    );
+                    if (enc == null || enc.compactedBacking() == null) {
+                        break;
+                    }
+                    final GoldLeafOffHeapBlockSectionBacking b = enc.compactedBacking();
+                    if (currentSlab == null) {
+                        currentSlab = b.activeSlab();
+                    }
+                    if (b.activeSlab() != currentSlab) {
+                        b.releaseSnapshotLease();
+                        break;
+                    }
+                    if (kept < 2) {
+                        survivors.add(b);
+                        kept++;
+                    } else {
+                        released.add(b);
+                    }
+                }
+                if (currentSlab != null && !currentSlab.isRetired()) {
+                    currentSlab.retire();
+                }
+            }
+            for (final GoldLeafOffHeapBlockSectionBacking b : released) {
+                b.releaseSnapshotLease();
+            }
+            QsbrReclaimer.tryAdvanceAndDrain(8192);
+            assertTrue(arena.isOverOffHeapBudget(), "3 retired sparse slabs must saturate 3-slab budget");
+            assertEquals(0L, arena.totalSlabsRecycled());
+
+            final int moved = arena.evacuateSparseSlabs(0.50D, 0L, 256, System.nanoTime());
+            QsbrReclaimer.tryAdvanceAndDrain(8192);
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+
+            assertTrue(moved >= survivors.size(), "Expected all survivors to evacuate, moved=" + moved);
+            assertTrue(arena.totalSlicesEvacuated() >= survivors.size());
+            assertTrue(arena.totalSlabsRecycled() >= 2L, "Expected sparse slabs to recycle, got " + arena.totalSlabsRecycled());
+            assertTrue(
+                arena.liveOffHeapBytes() <= slabBytes,
+                "Expected post-defrag live bytes <= 1 slab, got " + arena.liveOffHeapBytes()
+            );
+            for (final GoldLeafOffHeapBlockSectionBacking b : survivors) {
+                assertEquals(Blocks.AIR.defaultBlockState(), b.getByIndex(0));
+                assertEquals(Blocks.STONE.defaultBlockState(), b.getByIndex(1));
+            }
+        } finally {
+            for (final GoldLeafOffHeapBlockSectionBacking b : survivors) {
+                b.releaseSnapshotLease();
+            }
+            QsbrReclaimer.tryAdvanceAndDrain(8192);
+            arena.trimPooledSlabs(Long.MAX_VALUE);
+        }
+    }
+
+    @Test
+    void regionChunkPacerOffHeapSlabGenScaleTapersToZero() {
+        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.0D), 1e-9);
+        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.849D), 1e-9);
+        final double mid = RegionChunkPacer.computeOffHeapSlabGenScale(0.885D);
+        assertTrue(mid > 0.45D && mid < 0.55D, "Expected ~0.50 midpoint taper, got " + mid);
+        assertEquals(0.0D, RegionChunkPacer.computeOffHeapSlabGenScale(0.92D), 1e-9);
+        assertEquals(0.0D, RegionChunkPacer.computeOffHeapSlabGenScale(1.0D), 1e-9);
+        assertEquals(1.0D, RegionChunkPacer.computeOffHeapSlabGenScale(Double.NaN), 1e-9);
     }
 
     private static final class StubColdBacking implements ColdSectionBackingSpi<BlockState> {

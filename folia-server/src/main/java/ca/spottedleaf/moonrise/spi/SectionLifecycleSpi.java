@@ -101,6 +101,17 @@ public interface SectionLifecycleSpi {
     }
 
     /**
+     * Returns the current unified off-heap slab budget occupancy ratio in {@code [0.0, 1.0]},
+     * used by Layer 1 chunk unload draining to accelerate retirement before off-heap slabs
+     * saturate ({@code goldleaf-ADR-045}, {@code goldleaf-ADR-053}, {@code S-002}).
+     *
+     * @return unified off-heap slab occupancy ratio in {@code [0.0, 1.0]}
+     */
+    default double offHeapSlabOccupancyRatio() {
+        return 0.0d;
+    }
+
+    /**
      * Enqueues a non-blocking off-tick repack of an active section (either a hot-read
      * {@code Delta-Roaring} section or a dirty-threshold active section) into an off-heap
      * {@code ActiveSlab} {@code BLOCK_MODE_FLAT_BITPACK} slice ({@code goldleaf-ADR-040},
@@ -224,6 +235,11 @@ public interface SectionLifecycleSpi {
 
     static boolean disallowJavaBlockSectionHeapEnabled() {
         return Holder.disallowJavaBlockSectionHeapCached;
+    }
+
+    static double currentOffHeapSlabOccupancyRatio() {
+        final SectionLifecycleSpi spi = Holder.current;
+        return spi != null ? spi.offHeapSlabOccupancyRatio() : 0.0d;
     }
 
     static void refreshJavaBlockSectionHeapDisallowedCache(final boolean enabled) {

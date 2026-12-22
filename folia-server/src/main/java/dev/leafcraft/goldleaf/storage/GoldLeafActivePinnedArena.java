@@ -44,6 +44,7 @@ import org.jspecify.annotations.Nullable;
 public final class GoldLeafActivePinnedArena {
 
     public static final int DEFAULT_SLAB_BYTES = resolveDefaultSlabBytes();
+    private static final int CPU_RESIDENCY_SLAB_BYTES = 2 * 1024 * 1024;
     public static final long DEFAULT_MAX_PINNED_BYTES = Long.getLong("goldleaf.pinnedArenaMaxBytes", 512L * 1024L * 1024L);
     public static final int DEFAULT_MAX_POOLED_SLABS_PER_DEVICE = resolveDefaultMaxPooledSlabs();
     private static final long MIB = 1024L * 1024L;
@@ -377,8 +378,14 @@ public final class GoldLeafActivePinnedArena {
         NativeOffHeapAllocator.setDefaultGlobalBudgetSupplier(GLOBAL::effectiveMaxTotalOffHeapBytes);
         NativeOffHeapAllocator.setDefaultGpuWriterHeadroomSupplier(GLOBAL::effectiveGpuWriterHeadroomBytes);
         NativeOffHeapAllocator.registerReclaimHook(targetBytes -> {
-            QsbrReclaimer.tryAdvanceAndDrain(2048);
-            GLOBAL.trimPooledSlabs(targetBytes, NativeOffHeapAllocator.isCurrentReclaimForGpuWriter());
+            QsbrReclaimer.tryAdvanceAndDrain(8192);
+            final boolean forGpu = NativeOffHeapAllocator.isCurrentReclaimForGpuWriter();
+            final long freed = GLOBAL.trimPooledSlabs(targetBytes, forGpu);
+            if (freed < targetBytes && !forGpu) {
+                GLOBAL.evacuateSparseSlabs(0.75D, 0L, 4096, System.nanoTime());
+                QsbrReclaimer.tryAdvanceAndDrain(8192);
+                GLOBAL.trimPooledSlabs(targetBytes - freed, false);
+            }
         });
     }
 
@@ -485,6 +492,7 @@ public final class GoldLeafActivePinnedArena {
     private final AtomicLong totalDmaBytesTransferred = new AtomicLong();
     private final AtomicLong totalUncompactedSlotBytes = new AtomicLong();
     private final AtomicLong totalZeroCopySectionsActivated = new AtomicLong();
+    private final AtomicBoolean inEvacuation = new AtomicBoolean(false);
 
     public GoldLeafActivePinnedArena(
         final int defaultSlabBytes,
@@ -848,61 +856,137 @@ public final class GoldLeafActivePinnedArena {
         if (maxOccupancyRatio <= 0.0 || maxSectionsPerPass <= 0) {
             return 0;
         }
+        if (!this.inEvacuation.compareAndSet(false, true)) {
+            return 0;
+        }
         int evacuated = 0;
-        for (final ActiveSlab sparse : this.retiredLiveSlabs) {
-            if (evacuated >= maxSectionsPerPass) {
-                break;
-            }
-            if (!sparse.isRetiredOnly() || sparse.liveRefCount() <= 0) {
-                this.retiredLiveSlabs.remove(sparse);
-                continue;
-            }
-            if (sparse.gatherWritePinCount() > 0) {
-                continue;
-            }
-            if (minRetiredAgeNanos > 0L && (nowNanos - sparse.retiredAtNanos()) < minRetiredAgeNanos) {
-                continue;
-            }
-            if (sparse.liveOccupancyRatio() >= maxOccupancyRatio) {
-                continue;
-            }
-            final List<GoldLeafOffHeapBlockSectionBacking> candidates = sparse.snapshotEvacuableBackings();
-            if (candidates.isEmpty()) {
-                continue;
-            }
-            int estimatedBytes = 0;
-            for (final GoldLeafOffHeapBlockSectionBacking b : candidates) {
-                estimatedBytes += align16(b.payloadLength());
-            }
-            if (estimatedBytes <= 0) {
-                continue;
-            }
-            final ActiveSlab dest = tryCheckoutWriterSlab(sparse.deviceIndex(), Math.max(4096, estimatedBytes));
-            if (dest == null) {
-                break;
-            }
-            try {
-                if (dest == sparse) {
+        ActiveSlab dest = null;
+        boolean usedEmergencySlab = false;
+        try {
+            for (final ActiveSlab sparse : this.retiredLiveSlabs) {
+                if (evacuated >= maxSectionsPerPass) {
+                    break;
+                }
+                if (!sparse.isRetiredOnly() || sparse.liveRefCount() <= 0) {
+                    this.retiredLiveSlabs.remove(sparse);
                     continue;
                 }
+                if (sparse.gatherWritePinCount() > 0) {
+                    continue;
+                }
+                if (minRetiredAgeNanos > 0L && (nowNanos - sparse.retiredAtNanos()) < minRetiredAgeNanos) {
+                    continue;
+                }
+                if (sparse.liveOccupancyRatio() >= maxOccupancyRatio) {
+                    continue;
+                }
+                final List<GoldLeafOffHeapBlockSectionBacking> candidates = sparse.snapshotEvacuableBackings();
+                if (candidates.isEmpty()) {
+                    continue;
+                }
+                // Surviving slices live on CPU; evacuate into CPU residency slabs (-1) so pinned GPU
+                // slabs return directly to DMA pools and a single bounded 2 MiB destination slab can
+                // pack multiple sparse retired slabs without deadlocking at the off-heap ceiling.
+                final int destDevice = -1;
+                if (dest != null && (dest.deviceIndex() != destDevice || dest == sparse)) {
+                    returnWriterSlab(dest);
+                    dest = null;
+                }
+                int evacuatedFromSlab = 0;
                 for (final GoldLeafOffHeapBlockSectionBacking backing : candidates) {
                     if (evacuated >= maxSectionsPerPass) {
                         break;
                     }
                     final int needed = align16(backing.payloadLength());
-                    if (dest.remaining() < needed) {
-                        break;
+                    if (needed <= 0) {
+                        continue;
+                    }
+                    if (dest == null || dest.remaining() < needed) {
+                        if (dest != null) {
+                            returnWriterSlab(dest);
+                            dest = null;
+                            QsbrReclaimer.tryAdvanceAndDrain(8192);
+                        }
+                        final boolean allowEmergency = !usedEmergencySlab;
+                        final long allocsBefore = this.totalSlabsAllocated.get();
+                        dest = tryCheckoutEvacuationDestSlab(destDevice, Math.max(4096, needed), allowEmergency);
+                        if (dest == null) {
+                            break;
+                        }
+                        if (allowEmergency && this.totalSlabsAllocated.get() > allocsBefore && isOverOffHeapBudget()) {
+                            usedEmergencySlab = true;
+                        }
+                        if (dest == sparse) {
+                            returnWriterSlab(dest);
+                            dest = null;
+                            break;
+                        }
                     }
                     if (backing.tryEvacuateFromSlab(sparse, dest)) {
                         evacuated++;
+                        evacuatedFromSlab++;
                         this.totalSlicesEvacuated.incrementAndGet();
                     }
                 }
-            } finally {
+                if (evacuatedFromSlab > 0) {
+                    QsbrReclaimer.tryAdvanceAndDrain(8192);
+                }
+                if (dest == null) {
+                    break;
+                }
+            }
+        } finally {
+            if (dest != null) {
                 returnWriterSlab(dest);
             }
+            this.inEvacuation.set(false);
         }
         return evacuated;
+    }
+
+    private @Nullable ActiveSlab tryCheckoutEvacuationDestSlab(
+        final int deviceIndex,
+        final int minRequiredBytes,
+        final boolean allowEmergencyOverCeiling
+    ) {
+        final DeviceWriterPool writers = this.writerSlabsByDevice.computeIfAbsent(
+            deviceIndex, ignored -> new DeviceWriterPool()
+        );
+        final ActiveSlab existing = writers.pollEligible(minRequiredBytes);
+        if (existing != null) {
+            return existing;
+        }
+        final ActiveSlab reused = pollReusablePooledSlab(deviceIndex, minRequiredBytes);
+        if (reused != null) {
+            return reused;
+        }
+        if (!isOverOffHeapBudget()) {
+            final ActiveSlab fresh = tryAcquireFreshSlab(deviceIndex, minRequiredBytes);
+            if (fresh != null) {
+                return fresh;
+            }
+        }
+        if (!allowEmergencyOverCeiling || deviceIndex >= 0) {
+            return null;
+        }
+        // Bounded 1-slab emergency evacuation checkout breaks ceiling deadlock so sparse retired
+        // slabs can be compacted and immediately recycled back under budget (S-002, S-004).
+        final int allocBytes = Math.max(targetSlabBytesForDevice(deviceIndex), align4K(minRequiredBytes));
+        final NativeOffHeapAllocator.NativeBlock nativeBlock =
+            NativeOffHeapAllocator.allocateZeroed(allocBytes, 4096L, true);
+        boolean blockCommitted = false;
+        try {
+            final ByteBuffer directBuf = nativeBlock.asByteBuffer();
+            final ActiveSlab slab = new ActiveSlab(this, deviceIndex, directBuf, 0L, nativeBlock, null);
+            this.liveOffHeapBytes.addAndGet(allocBytes);
+            this.totalSlabsAllocated.incrementAndGet();
+            blockCommitted = true;
+            return slab;
+        } finally {
+            if (!blockCommitted) {
+                nativeBlock.freeNow();
+            }
+        }
     }
 
     public long totalDmaBytesTransferred() {
@@ -929,8 +1013,8 @@ public final class GoldLeafActivePinnedArena {
             return reused;
         }
 
-        final int allocBytes = Math.max(this.defaultSlabBytes, align4K(minRequiredBytes));
         final boolean gpuWriter = deviceIndex >= 0;
+        final int allocBytes = Math.max(targetSlabBytesForDevice(deviceIndex), align4K(minRequiredBytes));
         final boolean arenaLocalCapped = this.maxTotalOffHeapBytesOverride > 0L;
         if (arenaLocalCapped && !tryReserveArenaLocalOffHeapBytes(allocBytes, gpuWriter)) {
             return null;
@@ -1057,7 +1141,7 @@ public final class GoldLeafActivePinnedArena {
             return reused;
         }
 
-        final int allocBytes = Math.max(this.defaultSlabBytes, align4K(minRequiredBytes));
+        final int allocBytes = Math.max(targetSlabBytesForDevice(deviceIndex), align4K(minRequiredBytes));
         final long maxTotalBytes = effectiveMaxTotalOffHeapBytes();
         if (this.liveOffHeapBytes.get() + allocBytes > maxTotalBytes) {
             trimPooledSlabs(allocBytes);
@@ -1120,6 +1204,12 @@ public final class GoldLeafActivePinnedArena {
         }
     }
 
+    private int targetSlabBytesForDevice(final int deviceIndex) {
+        return deviceIndex >= 0
+            ? this.defaultSlabBytes
+            : Math.min(this.defaultSlabBytes, CPU_RESIDENCY_SLAB_BYTES);
+    }
+
     private void onSlabReclaimable(final ActiveSlab slab) {
         if (!slab.tryClaimForReclaim()) {
             return;
@@ -1128,7 +1218,7 @@ public final class GoldLeafActivePinnedArena {
         final ConcurrentLinkedDeque<ActiveSlab> freePool = this.freeSlabsByDevice.computeIfAbsent(
             slab.deviceIndex(), ignored -> new ConcurrentLinkedDeque<>()
         );
-        if (slab.capacity() == this.defaultSlabBytes && this.maxPooledSlabsPerDevice > 0) {
+        if (slab.capacity() == targetSlabBytesForDevice(slab.deviceIndex()) && this.maxPooledSlabsPerDevice > 0) {
             final long nowNanos = System.nanoTime();
             slab.markPooled(nowNanos);
             this.pooledOffHeapBytes.addAndGet(slab.capacity());

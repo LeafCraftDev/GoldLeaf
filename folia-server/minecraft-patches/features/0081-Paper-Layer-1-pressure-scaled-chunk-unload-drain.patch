@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LeafCraftDev <dev@leafcraft.dev>
+Date: Mon, 22 Dec 2026 14:00:00 -0600
+Subject: [PATCH] Paper: Layer 1 pressure-scaled chunk unload drain
+
+Scale ChunkHolderManager#processUnloads and processUnownedStubUnloads drain
+rates using SectionLifecycleSpi#currentOffHeapSlabOccupancyRatio() and a lower
+per-region tentative backlog threshold (>200) so split Folia regions retire
+chunks before off-heap ActiveSlabs saturate.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -1696,7 +1696,8 @@
+         }
+ 
+         final int sectionShift = this.unloadQueue.coordinateShift;
+-        final int maxSectionsPerTick = 256;
++        final double slabOcc = ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.currentOffHeapSlabOccupancyRatio();
++        final int maxSectionsPerTick = slabOcc >= 0.70D ? 1024 : 256;
+         int removedCount = 0;
+         int processedSections = 0;
+ 
+@@ -1810,11 +1811,14 @@
+         this.processTicketUpdates();
+ 
+         final double baseUnloadFraction = Math.clamp(PlatformHooks.get().configMinChunkUnloadFraction(this.world), 0.0, 1.0);
+-        // GoldLeaf - scale unload drain when fast travel / GPU worldgen builds a backlog so clean/no-save
+-        // chunks drop while still in young gen instead of snowballing into G1 Old Gen.
+-        final double effectiveUnloadFraction = unloadCountTentative > 2000
+-            ? Math.max(baseUnloadFraction, 0.50)
+-            : (unloadCountTentative > 500 ? Math.max(baseUnloadFraction, 0.25) : baseUnloadFraction);
++        // GoldLeaf - scale unload drain when fast travel / GPU worldgen or off-heap slab occupancy builds
++        // pressure so clean/no-save chunks drop before saturating off-heap slabs or snowballing into G1 Old Gen.
++        final double slabOcc = ca.spottedleaf.moonrise.spi.SectionLifecycleSpi.currentOffHeapSlabOccupancyRatio();
++        final double effectiveUnloadFraction = slabOcc >= 0.85D
++            ? Math.max(baseUnloadFraction, 0.75)
++            : (slabOcc >= 0.70D || unloadCountTentative > 2000
++                ? Math.max(baseUnloadFraction, 0.50)
++                : (unloadCountTentative > 200 ? Math.max(baseUnloadFraction, 0.25) : baseUnloadFraction));
+         final int toUnloadCount = Math.max(
+             PlatformHooks.get().configMinChunkUnloadCount(this.world),
+             (int)Math.round(unloadCountTentative * effectiveUnloadFraction)

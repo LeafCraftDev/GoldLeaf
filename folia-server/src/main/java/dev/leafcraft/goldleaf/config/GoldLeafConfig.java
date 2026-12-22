@@ -1730,8 +1730,8 @@ public final class GoldLeafConfig {
 
         @Setting("slab-defrag-occupancy-threshold")
         @Comment("Retired ActiveSlab live-slice occupancy ratio below which surviving slices are evacuated\n"
-            + "lock-free to reclaim fragmented slabs (0.0 disables, else in (0.0, 0.75], default 0.25).")
-        public double slabDefragOccupancyThreshold = 0.25;
+            + "lock-free to reclaim fragmented slabs (0.0 disables, else in (0.0, 0.75], default 0.50).")
+        public double slabDefragOccupancyThreshold = 0.50;
 
         @Setting("residency-cache-max-mb")
         @Comment("Byte budget in MiB per world for LcaChunkResidencyCache (-1 auto-scales to JVM max heap\n"

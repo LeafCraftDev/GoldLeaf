@@ -56,9 +56,9 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     private static final int SECTION_VOXELS = LcaSectionBacking.BULK_4096_CAPACITY;
     private static final long OUTER_RING_COLD_DEMOTE_DELAY_MS = 1_000L;
     private static final long GPU_COALESCE_FLUSH_DELAY_MS = 50L;
-    private static final long ARENA_MAINTENANCE_INTERVAL_SECONDS = 10L;
-    private static final long DEFRAG_MIN_RETIRED_AGE_SECONDS = 10L;
-    private static final int DEFRAG_MAX_SECTIONS_PER_PASS = 256;
+    private static final long ARENA_MAINTENANCE_INTERVAL_SECONDS = 2L;
+    private static final long DEFRAG_MIN_RETIRED_AGE_SECONDS = 2L;
+    private static final int DEFRAG_MAX_SECTIONS_PER_PASS = 2048;
     private static final int MAINTENANCE_QSBR_DRAIN_BUDGET = 8192;
     private static final long NATIVE_TRIM_MIN_FREED_BYTES = 4L * 1024L * 1024L;
     private static final long NATIVE_TRIM_MIN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5L);
@@ -201,6 +201,11 @@ public final class GoldLeafSectionLifecycleManager implements SectionLifecycleSp
     public boolean isJavaBlockSectionHeapDisallowed() {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         return cfg != null && cfg.storage != null && cfg.storage.disallowJavaBlockSectionHeap;
+    }
+
+    @Override
+    public double offHeapSlabOccupancyRatio() {
+        return NativeOffHeapAllocator.globalBudgetOccupancyRatio();
     }
 
     @Override

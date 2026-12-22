@@ -1,6 +1,7 @@
 package dev.leafcraft.goldleaf.scheduler;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
+import dev.leafcraft.goldleaf.nativeaccel.NativeOffHeapAllocator;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -36,6 +37,8 @@ public final class RegionChunkPacer {
     public static final double DEFAULT_GEN_MSPT_SOFT_THRESHOLD_MS = 30.0D;
     public static final double DEFAULT_GEN_MSPT_HARD_THRESHOLD_MS = 42.0D;
     public static final double MIN_GEN_MSPT_SOFT_SCALE = 0.02D;
+    public static final double DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY = 0.85D;
+    public static final double DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY = 0.92D;
 
     /**
      * Per-region fresh chunk-generation budget computed strictly from the owning region's AIMD
@@ -353,17 +356,42 @@ public final class RegionChunkPacer {
     }
 
     /**
-     * Returns {@code true} when pacing is enabled and this region's effective MSPT is actively
-     * gating fresh chunk generation ({@code >= 30.0 ms}), independent of any other Folia region.
+     * Returns {@code true} when pacing is enabled and either this region's effective MSPT
+     * ({@code >= 30.0 ms}) or unified off-heap slab occupancy ({@code >= 85%}) is actively gating
+     * fresh chunk generation ({@code goldleaf-ADR-033}, {@code goldleaf-ADR-045}).
      */
     public boolean isGenMsptGatingActive() {
         final Config cfg = currentConfig();
-        return cfg.enabled() && computeRegionGenMsptScale(effectiveRegionMsptMs()) < 0.999D;
+        if (!cfg.enabled()) {
+            return false;
+        }
+        return computeRegionGenMsptScale(effectiveRegionMsptMs()) < 0.999D
+            || computeOffHeapSlabGenScale(NativeOffHeapAllocator.globalBudgetOccupancyRatio()) < 0.999D;
+    }
+
+    /**
+     * Computes a fresh chunk-generation backpressure multiplier in {@code [0.0, 1.0]} from unified
+     * off-heap slab occupancy ({@code goldleaf-ADR-033}, {@code goldleaf-ADR-045}, {@code goldleaf-ADR-053}):
+     * returns {@code 1.0} below {@code 85%}, tapers linearly across {@code [85%, 92%)}, and returns
+     * {@code 0.0} at {@code >= 92%} so explorer chunk generation pauses until unloads and sparse-slab
+     * evacuation reclaim off-heap headroom rather than spilling block sections onto Java heap.
+     */
+    public static double computeOffHeapSlabGenScale(final double slabOccupancyRatio) {
+        if (!Double.isFinite(slabOccupancyRatio) || slabOccupancyRatio < DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY) {
+            return 1.0D;
+        }
+        if (slabOccupancyRatio >= DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY) {
+            return 0.0D;
+        }
+        final double span = DEFAULT_OFFHEAP_SLAB_GEN_HARD_OCCUPANCY - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY;
+        final double progress = (slabOccupancyRatio - DEFAULT_OFFHEAP_SLAB_GEN_SOFT_OCCUPANCY) / span;
+        return Math.max(0.0D, Math.min(1.0D, 1.0D - progress));
     }
 
     /**
      * Computes the owning region's fresh chunk-generation budget and per-player floor strictly
-     * from that region's {@code aimdScale} and {@code regionEwmaMsptMs}.
+     * from that region's {@code aimdScale}, {@code regionEwmaMsptMs}, and unified off-heap slab
+     * occupancy backpressure ({@code goldleaf-ADR-033}, {@code goldleaf-ADR-045}).
      */
     public static RegionGenBudget computeRegionGenBudget(
         final long sumBaseGenCaps,
@@ -378,13 +406,15 @@ public final class RegionChunkPacer {
             ? Math.max(0.0D, Math.min(1.0D, aimdScale))
             : 1.0D;
         final double msptScale = computeRegionGenMsptScale(regionEwmaMsptMs);
-        if (msptScale <= 0.0D) {
+        final double slabScale = computeOffHeapSlabGenScale(NativeOffHeapAllocator.globalBudgetOccupancyRatio());
+        final double combinedScale = msptScale * slabScale;
+        if (combinedScale <= 0.0D) {
             return new RegionGenBudget(0, 0);
         }
-        if (msptScale < 1.0D) {
+        if (combinedScale < 1.0D) {
             final int budget = Math.max(
                 1,
-                (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * clampedAimd * msptScale))
+                (int) Math.min(Integer.MAX_VALUE, Math.round(sumBaseGenCaps * clampedAimd * combinedScale))
             );
             return new RegionGenBudget(budget, 0);
         }

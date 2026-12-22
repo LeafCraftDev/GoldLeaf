@@ -205,26 +205,32 @@ class ActiveSlabUnifiedResidencyTest {
 
     @Test
     void overOffHeapBudgetFailsClosedOnAllActiveSlabFactories() {
-        // Tiny budget (1 byte) forces isOverOffHeapBudget() == true after a single slab allocation.
+        // Tiny budget (1 byte) forces isOverOffHeapBudget() == true after a single pinned retired slab.
         final GoldLeafActivePinnedArena tightArena = new GoldLeafActivePinnedArena(65536, 0L, 1, 1L);
         final GoldLeafActivePinnedArena.ActiveSlab first = tightArena.checkoutWriterSlab(-1, 64);
-        tightArena.returnWriterSlab(first);
-        assertTrue(tightArena.isOverOffHeapBudget(), "Arena must report over off-heap budget");
+        first.beginWaveRead();
+        first.retire();
+        try {
+            assertTrue(tightArena.isOverOffHeapBudget(), "Arena must report over off-heap budget");
 
-        final BlockState[] pal2 = new BlockState[] {
-            Blocks.AIR.defaultBlockState(),
-            Blocks.STONE.defaultBlockState()
-        };
-        assertNull(GoldLeafOffHeapBlockSectionBacking.fromPacked2BitWordsToActiveSlab(new int[256], pal2, null, tightArena));
-        assertNull(GoldLeafOffHeapBlockSectionBacking.fromPacked4BitLongsToActiveSlab(new long[256], pal2, null, tightArena));
-        assertNull(GoldLeafOffHeapBlockSectionBacking.fromOffHeapFlatBufferToActiveSlab(
-            ByteBuffer.allocateDirect(512), 0, 1, pal2, -1L, null, tightArena
-        ));
-        assertNull(GoldLeafOffHeapBlockSectionBacking.fromOffHeapDeltaRoaringToActiveSlab(
-            ByteBuffer.allocateDirect(64), 0, 16, 0,
-            GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_DELTA_ROARING, 1L,
-            pal2, new int[] {Block.getId(pal2[0]), Block.getId(pal2[1])}, null, tightArena
-        ));
+            final BlockState[] pal2 = new BlockState[] {
+                Blocks.AIR.defaultBlockState(),
+                Blocks.STONE.defaultBlockState()
+            };
+            assertNull(GoldLeafOffHeapBlockSectionBacking.fromPacked2BitWordsToActiveSlab(new int[256], pal2, null, tightArena));
+            assertNull(GoldLeafOffHeapBlockSectionBacking.fromPacked4BitLongsToActiveSlab(new long[256], pal2, null, tightArena));
+            assertNull(GoldLeafOffHeapBlockSectionBacking.fromOffHeapFlatBufferToActiveSlab(
+                ByteBuffer.allocateDirect(512), 0, 1, pal2, -1L, null, tightArena
+            ));
+            assertNull(GoldLeafOffHeapBlockSectionBacking.fromOffHeapDeltaRoaringToActiveSlab(
+                ByteBuffer.allocateDirect(64), 0, 16, 0,
+                GoldLeafOffHeapBlockSectionBacking.BLOCK_MODE_DELTA_ROARING, 1L,
+                pal2, new int[] {Block.getId(pal2[0]), Block.getId(pal2[1])}, null, tightArena
+            ));
+        } finally {
+            first.endWaveRead();
+            tightArena.trimPooledSlabs(Long.MAX_VALUE);
+        }
     }
 
     @Test
@@ -585,8 +591,10 @@ class ActiveSlabUnifiedResidencyTest {
                 assertEquals(Block.stateById(voxels[pos]), activated.getByIndex(pos));
             }
 
-            // Over-budget fail-closed check (S-004): ActiveSlab copy returns null, while zero-off-heap
+            // Over-budget fail-closed check (S-004): retire the active writer slab so the next activation
+            // requires a fresh slab allocation; ActiveSlab copy returns null, while zero-off-heap
             // disk-slice and compact-heap fallbacks still succeed with 0 native bytes and O(K) counts
+            activated.activeSlab().retire();
             final long saturated = Math.max(1L, NativeOffHeapAllocator.totalReservedOffHeapBytes());
             NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(saturated);
             try {
@@ -603,10 +611,12 @@ class ActiveSlabUnifiedResidencyTest {
                 assertNotNull(compactHeap.computePrecomputedSectionBlockCounts());
                 assertEquals(expectedNonEmpty, compactHeap.computePrecomputedSectionBlockCounts().nonEmptyBlockCount());
                 assertEquals(Block.stateById(voxels[0]), compactHeap.getByIndex(0));
+                final long beforeDiskSlice = NativeOffHeapAllocator.totalReservedOffHeapBytes();
+                assertTrue(beforeDiskSlice <= saturated);
                 final GoldLeafOffHeapBlockSectionBacking diskSlice =
                     GoldLeafOffHeapBlockSectionBacking.fromDiskOffHeapSlice(slice, "minecraft:overworld");
                 assertNotNull(diskSlice, "fromDiskOffHeapSlice allocates 0 native bytes and must stay active over budget");
-                assertEquals(saturated, NativeOffHeapAllocator.totalReservedOffHeapBytes());
+                assertEquals(beforeDiskSlice, NativeOffHeapAllocator.totalReservedOffHeapBytes());
             } finally {
                 NativeOffHeapAllocator.setGlobalBudgetOverrideBytes(-1L);
             }
