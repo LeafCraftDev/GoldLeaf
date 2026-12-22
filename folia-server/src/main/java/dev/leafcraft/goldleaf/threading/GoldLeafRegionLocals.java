@@ -262,6 +262,18 @@ public final class GoldLeafRegionLocals {
             GoldLeafPredictPacer::reset
         );
 
+    public static final RegionLocal<RegionSeamFluxTracker> SEAM_FLUX_TRACKER =
+        RegionLocalRegistry.register(
+            "goldleaf:seam_flux_tracker",
+            ignored -> new RegionSeamFluxTracker(),
+            RegionLocal.MergePolicy.DISCARD_FROM,
+            RegionLocal.MergeHandler.discardSource(RegionSeamFluxTracker::reset),
+            RegionLocal.SplitPolicy.RESET_TARGET,
+            RegionLocal.SplitHandler.resetTargets(RegionSeamFluxTracker::reset),
+            RegionSeamFluxTracker::reset,
+            RegionSeamFluxTracker::reset
+        );
+
     private GoldLeafRegionLocals() {
     }
 

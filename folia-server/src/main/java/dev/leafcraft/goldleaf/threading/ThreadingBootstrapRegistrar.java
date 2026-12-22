@@ -341,6 +341,18 @@ public final class ThreadingBootstrapRegistrar {
         );
         RegionTickPhaseSpi.register(
             RegionTickPhaseSpi.Phase.ON_TICK_END,
+            250,
+            "goldleaf:seam_flux_decay",
+            false,
+            (level, region, worldData, startNanos) -> {
+                final RegionSeamFluxTracker tracker = GoldLeafRegionLocals.SEAM_FLUX_TRACKER.get(worldData);
+                if (tracker != null) {
+                    tracker.onTickEnd();
+                }
+            }
+        );
+        RegionTickPhaseSpi.register(
+            RegionTickPhaseSpi.Phase.ON_TICK_END,
             300,
             "goldleaf:region_chunk_pacer_end",
             false,

@@ -1,0 +1,555 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:28:00 -0600
+Subject: [PATCH] Paper-Layer-1: profiler-driven single-thread hot-path caches
+
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 78369046..26af3cc6 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -715,12 +715,22 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     // Paper start - optimise chunk tick iteration
+     private boolean isChunkNearPlayer(
+         final ChunkMap chunkMap,
+-        final ChunkPos chunkPos,
++        final LevelChunk levelChunk,
+         final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers
+     ) {
++        final ChunkPos chunkPos = levelChunk.getPos();
++        final long coordKey = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkPos);
++        ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk trackedChunk = levelChunk.paper$lastTrackedChunk;
++        if (trackedChunk == null || !trackedChunk.goldleaf$isCurrentFor(nearbyPlayers, coordKey)) {
++            trackedChunk = nearbyPlayers.getChunk(chunkPos);
++            levelChunk.paper$lastTrackedChunk = trackedChunk;
++        }
++        if (trackedChunk == null) {
++            return false;
++        }
+         // Note: cannot use narrow on Paper due to custom spawn range
+         final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> players =
+-            nearbyPlayers.getPlayers(chunkPos, ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
++            trackedChunk.getPlayers(ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.SPAWN_RANGE);
+ 
+         if (players == null) {
+             return false;
+@@ -760,7 +770,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         for (int i = 0; i < size; ++i) {
+             final LevelChunk levelChunk = raw[i];
+ 
+-            if (!this.isChunkNearPlayer((ChunkMap)(Object)this, levelChunk.getPos(), nearbyPlayers)) {
++            if (!this.isChunkNearPlayer((ChunkMap)(Object)this, levelChunk, nearbyPlayers)) {
+                 continue;
+             }
+ 
+diff --git a/net/minecraft/world/entity/EntityEquipment.java b/net/minecraft/world/entity/EntityEquipment.java
+index 2868b3ce..677b686a 100644
+--- a/net/minecraft/world/entity/EntityEquipment.java
++++ b/net/minecraft/world/entity/EntityEquipment.java
+@@ -26,15 +26,35 @@ public class EntityEquipment {
+         return items;
+     });
+     private @Nullable EnumMap<EquipmentSlot, ItemStack> items; // Paper - lazy equipment EnumMap
++    private boolean paper$hasNonEmptySlot;
+ 
+     private EntityEquipment(final @Nullable EnumMap<EquipmentSlot, ItemStack> items) {
+         this.items = items;
++        this.paper$recomputeNonEmpty();
+     }
+ 
+     public EntityEquipment() {
+         this(null);
+     }
+ 
++    private void paper$recomputeNonEmpty() {
++        if (this.items == null || this.items.isEmpty()) {
++            this.paper$hasNonEmptySlot = false;
++            return;
++        }
++        for (final ItemStack stack : this.items.values()) {
++            if (!stack.isEmpty()) {
++                this.paper$hasNonEmptySlot = true;
++                return;
++            }
++        }
++        this.paper$hasNonEmptySlot = false;
++    }
++
++    public boolean paper$hasAnyEquippedItem() {
++        return this.paper$hasNonEmptySlot;
++    }
++
+     public ItemStack set(final EquipmentSlot slot, final ItemStack itemStack) {
+         if (this.items == null) {
+             if (itemStack.isEmpty()) {
+@@ -42,7 +62,13 @@ public class EntityEquipment {
+             }
+             this.items = new EnumMap<>(EquipmentSlot.class);
+         }
+-        return Objects.requireNonNullElse(this.items.put(slot, itemStack), ItemStack.EMPTY);
++        final ItemStack prev = Objects.requireNonNullElse(this.items.put(slot, itemStack), ItemStack.EMPTY);
++        if (!itemStack.isEmpty()) {
++            this.paper$hasNonEmptySlot = true;
++        } else if (this.paper$hasNonEmptySlot) {
++            this.paper$recomputeNonEmpty();
++        }
++        return prev;
+     }
+ 
+     public ItemStack get(final EquipmentSlot slot) {
+@@ -50,20 +76,11 @@ public class EntityEquipment {
+     }
+ 
+     public boolean isEmpty() {
+-        if (this.items == null || this.items.isEmpty()) {
+-            return true;
+-        }
+-        for (ItemStack item : this.items.values()) {
+-            if (!item.isEmpty()) {
+-                return false;
+-            }
+-        }
+-
+-        return true;
++        return !this.paper$hasNonEmptySlot;
+     }
+ 
+     public void tick(final Entity owner) {
+-        if (this.items == null || this.items.isEmpty()) {
++        if (!this.paper$hasNonEmptySlot || this.items == null || this.items.isEmpty()) {
+             return;
+         }
+         for (Entry<EquipmentSlot, ItemStack> entry : this.items.entrySet()) {
+@@ -79,6 +96,7 @@ public class EntityEquipment {
+             if (this.items != null) {
+                 this.items.clear();
+             }
++            this.paper$hasNonEmptySlot = false;
+             return;
+         }
+         if (this.items == null) {
+@@ -87,10 +105,11 @@ public class EntityEquipment {
+             this.items.clear();
+             this.items.putAll(equipment.items);
+         }
++        this.paper$recomputeNonEmpty();
+     }
+ 
+     public void dropAll(final LivingEntity dropper) {
+-        if (this.items == null || this.items.isEmpty()) {
++        if (!this.paper$hasNonEmptySlot || this.items == null || this.items.isEmpty()) {
+             return;
+         }
+         for (ItemStack item : this.items.values()) {
+@@ -107,6 +126,27 @@ public class EntityEquipment {
+         if (this.items != null) {
+             this.items.replaceAll((s, v) -> ItemStack.EMPTY);
+         }
++        this.paper$hasNonEmptySlot = false;
++    }
++
++    public double paper$multiplyMobVisibility(final net.minecraft.world.entity.Entity targetingEntity, double visibilityPercent) {
++        if (!this.paper$hasNonEmptySlot || this.items == null) {
++            return visibilityPercent;
++        }
++        for (final Entry<EquipmentSlot, ItemStack> entry : this.items.entrySet()) {
++            final ItemStack item = entry.getValue();
++            if (item.isEmpty()) {
++                continue;
++            }
++            final net.minecraft.world.item.component.MobVisibility mobVisibility = item.get(net.minecraft.core.component.DataComponents.MOB_VISIBILITY);
++            if (mobVisibility != null) {
++                final net.minecraft.world.item.equipment.Equippable equippable = item.get(net.minecraft.core.component.DataComponents.EQUIPPABLE);
++                if (equippable != null && entry.getKey() == equippable.slot() && mobVisibility.targetingEntityTypes().contains(targetingEntity.typeHolder())) {
++                    visibilityPercent *= mobVisibility.visibility();
++                }
++            }
++        }
++        return visibilityPercent;
+     }
+ 
+     // Paper start - EntityDeathEvent
+diff --git a/net/minecraft/world/entity/InsideBlockEffectApplier.java b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+index c2f12438..d992de1f 100644
+--- a/net/minecraft/world/entity/InsideBlockEffectApplier.java
++++ b/net/minecraft/world/entity/InsideBlockEffectApplier.java
+@@ -32,68 +32,101 @@ public interface InsideBlockEffectApplier {
+     class StepBasedCollector implements InsideBlockEffectApplier {
+         private static final InsideBlockEffectType[] APPLY_ORDER = InsideBlockEffectType.values();
+         private static final int NO_STEP = -1;
+-        private final Map<InsideBlockEffectType, Consumer<Entity>> effectsInStep = new java.util.EnumMap<>(InsideBlockEffectType.class); // Paper - track position inside effect was triggered on
+-        private final Map<InsideBlockEffectType, List<Consumer<Entity>>> beforeEffectsInStep = Util.makeEnumMap(
+-            InsideBlockEffectType.class, type -> new ArrayList<>()
+-        );
+-        private final Map<InsideBlockEffectType, List<Consumer<Entity>>> afterEffectsInStep = Util.makeEnumMap(
+-            InsideBlockEffectType.class, type -> new ArrayList<>()
+-        );
+-        private final List<Consumer<Entity>> finalEffects = new ArrayList<>();
++        // Paper start - lazy allocation & O(1) empty-step skip for StepBasedCollector
++        private @org.jspecify.annotations.Nullable Map<InsideBlockEffectType, Consumer<Entity>> effectsInStep;
++        private @org.jspecify.annotations.Nullable Map<InsideBlockEffectType, List<Consumer<Entity>>> beforeEffectsInStep;
++        private @org.jspecify.annotations.Nullable Map<InsideBlockEffectType, List<Consumer<Entity>>> afterEffectsInStep;
++        private @org.jspecify.annotations.Nullable List<Consumer<Entity>> finalEffects;
++        private boolean hasEffectsInStep;
+         private int lastStep = -1;
+ 
+         public void advanceStep(final int step, net.minecraft.core.BlockPos pos) { // Paper - track position inside effect was triggered on
+             this.currentBlockPos = pos; // Paper - track position inside effect was triggered on
+             if (this.lastStep != step) {
+                 this.lastStep = step;
+-                this.flushStep();
++                if (this.hasEffectsInStep) {
++                    this.flushStep();
++                }
+             }
+         }
+ 
+         public void applyAndClear(final Entity entity) {
+-            this.flushStep();
++            if (this.hasEffectsInStep) {
++                this.flushStep();
++            }
+ 
+-            for (Consumer<Entity> effect : this.finalEffects) {
+-                if (!entity.isAlive()) {
+-                    break;
++            final List<Consumer<Entity>> effects = this.finalEffects;
++            if (effects != null && !effects.isEmpty()) {
++                for (int i = 0, len = effects.size(); i < len; ++i) {
++                    if (!entity.isAlive()) {
++                        break;
++                    }
++                    effects.get(i).accept(entity);
+                 }
+-
+-                effect.accept(entity);
++                effects.clear();
+             }
+-
+-            this.finalEffects.clear();
+             this.lastStep = -1;
+         }
+ 
+         private void flushStep() {
+-            for (InsideBlockEffectType type : APPLY_ORDER) {
+-                List<Consumer<Entity>> beforeEffects = this.beforeEffectsInStep.get(type);
+-                this.finalEffects.addAll(beforeEffects);
+-                beforeEffects.clear();
+-                if (this.effectsInStep.remove(type) instanceof final Consumer<Entity> recordedEffect) { // Paper - track position inside effect was triggered on - better than null check to avoid diff.
+-                    this.finalEffects.add(recordedEffect); // Paper - track position inside effect was triggered on
++            this.hasEffectsInStep = false;
++            List<Consumer<Entity>> target = this.finalEffects;
++            if (target == null) {
++                target = new ArrayList<>();
++                this.finalEffects = target;
++            }
++            final Map<InsideBlockEffectType, List<Consumer<Entity>>> beforeMap = this.beforeEffectsInStep;
++            final Map<InsideBlockEffectType, Consumer<Entity>> mainMap = this.effectsInStep;
++            final Map<InsideBlockEffectType, List<Consumer<Entity>>> afterMap = this.afterEffectsInStep;
++            for (int i = 0; i < APPLY_ORDER.length; ++i) {
++                final InsideBlockEffectType type = APPLY_ORDER[i];
++                if (beforeMap != null) {
++                    final List<Consumer<Entity>> beforeEffects = beforeMap.get(type);
++                    if (beforeEffects != null && !beforeEffects.isEmpty()) {
++                        target.addAll(beforeEffects);
++                        beforeEffects.clear();
++                    }
++                }
++                if (mainMap != null && mainMap.remove(type) instanceof final Consumer<Entity> recordedEffect) {
++                    target.add(recordedEffect);
++                }
++                if (afterMap != null) {
++                    final List<Consumer<Entity>> afterEffects = afterMap.get(type);
++                    if (afterEffects != null && !afterEffects.isEmpty()) {
++                        target.addAll(afterEffects);
++                        afterEffects.clear();
++                    }
+                 }
+-
+-                List<Consumer<Entity>> afterEffects = this.afterEffectsInStep.get(type);
+-                this.finalEffects.addAll(afterEffects);
+-                afterEffects.clear();
+             }
+         }
+ 
+         @Override
+         public void apply(final InsideBlockEffectType type) {
++            if (this.effectsInStep == null) {
++                this.effectsInStep = new java.util.EnumMap<>(InsideBlockEffectType.class);
++            }
+             this.effectsInStep.put(type, recorded(type)); // Paper - track position inside effect was triggered on
++            this.hasEffectsInStep = true;
+         }
+ 
+         @Override
+         public void runBefore(final InsideBlockEffectType type, final Consumer<Entity> effect) {
+-            this.beforeEffectsInStep.get(type).add(effect);
++            if (this.beforeEffectsInStep == null) {
++                this.beforeEffectsInStep = new java.util.EnumMap<>(InsideBlockEffectType.class);
++            }
++            this.beforeEffectsInStep.computeIfAbsent(type, ignored -> new ArrayList<>()).add(effect);
++            this.hasEffectsInStep = true;
+         }
+ 
+         @Override
+         public void runAfter(final InsideBlockEffectType type, final Consumer<Entity> effect) {
+-            this.afterEffectsInStep.get(type).add(effect);
++            if (this.afterEffectsInStep == null) {
++                this.afterEffectsInStep = new java.util.EnumMap<>(InsideBlockEffectType.class);
++            }
++            this.afterEffectsInStep.computeIfAbsent(type, ignored -> new ArrayList<>()).add(effect);
++            this.hasEffectsInStep = true;
+         }
++        // Paper end - lazy allocation & O(1) empty-step skip for StepBasedCollector
+ 
+         // Paper start - track position inside effect was triggered on
+         private net.minecraft.core.@org.jspecify.annotations.Nullable BlockPos currentBlockPos = null;
+diff --git a/net/minecraft/world/entity/Mob.java b/net/minecraft/world/entity/Mob.java
+index 8df21f1e..2feadbd6 100644
+--- a/net/minecraft/world/entity/Mob.java
++++ b/net/minecraft/world/entity/Mob.java
+@@ -827,7 +827,7 @@ public abstract class Mob extends LivingEntity implements Targeting, EquipmentUs
+             boolean isPersistent = this.isPersistenceRequired() || this.requiresCustomPersistence();
+             final float goldleafDist2 = dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.lookupNearestPlayerDist2(this);
+             if (goldleafDist2 >= 0.0F) {
+-                final io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair despawnRangePair = this.level().paperConfig().entities.spawning.despawnRanges.get(this.getType().getCategory());
++                final io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair despawnRangePair = this.level().paper$getDespawnRange(this.getType().getCategory());
+                 final io.papermc.paper.configuration.type.DespawnRange.Shape shape = this.level().paperConfig().entities.spawning.despawnRangeShape;
+                 final int zone = dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.classifyK3aDespawnZone(goldleafDist2, despawnRangePair, shape);
+                 if (zone == dev.leafcraft.goldleaf.compute.EntitySlabTickCoordinator.K3A_DESPAWN_INSIDE_SOFT) {
+diff --git a/net/minecraft/world/entity/player/PlayerEquipment.java b/net/minecraft/world/entity/player/PlayerEquipment.java
+index e59787c1..19666574 100644
+--- a/net/minecraft/world/entity/player/PlayerEquipment.java
++++ b/net/minecraft/world/entity/player/PlayerEquipment.java
+@@ -25,4 +25,19 @@ public class PlayerEquipment extends EntityEquipment {
+     public boolean isEmpty() {
+         return this.player.getInventory().getSelectedItem().isEmpty() && super.isEmpty();
+     }
++
++    @Override
++    public double paper$multiplyMobVisibility(final net.minecraft.world.entity.Entity targetingEntity, double visibilityPercent) {
++        final ItemStack selected = this.player.getInventory().getSelectedItem();
++        if (!selected.isEmpty()) {
++            final net.minecraft.world.item.component.MobVisibility mobVisibility = selected.get(net.minecraft.core.component.DataComponents.MOB_VISIBILITY);
++            if (mobVisibility != null) {
++                final net.minecraft.world.item.equipment.Equippable equippable = selected.get(net.minecraft.core.component.DataComponents.EQUIPPABLE);
++                if (equippable != null && EquipmentSlot.MAINHAND == equippable.slot() && mobVisibility.targetingEntityTypes().contains(targetingEntity.typeHolder())) {
++                    visibilityPercent *= mobVisibility.visibility();
++                }
++            }
++        }
++        return super.paper$multiplyMobVisibility(targetingEntity, visibilityPercent);
++    }
+ }
+diff --git a/net/minecraft/world/level/block/entity/TickingBlockEntity.java b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+index c8facee2..52f18fde 100644
+--- a/net/minecraft/world/level/block/entity/TickingBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+@@ -12,4 +12,10 @@ public interface TickingBlockEntity {
+     String getType();
+ 
+     BlockEntity getTileEntity(); // Folia - region threading
++
++    // Paper start - direct chunk tickable check avoiding ChunkHolderManager hash lookups
++    default boolean paper$isChunkTicking(final net.minecraft.world.level.Level level) {
++        return level.shouldTickBlocksAt(this.getPos());
++    }
++    // Paper end - direct chunk tickable check avoiding ChunkHolderManager hash lookups
+ }
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 6985b5aa..74f4b990 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -129,6 +129,25 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     protected final PalettedContainerFactory paper$containerFactory;
+     private volatile boolean paper$allSectionsMaterialized;
+     private final Object paper$sparseMaterializeLock = new Object();
++    // Paper start - cached ticking section bitmask avoiding per-tick 24-section scans
++    private volatile int paper$cachedTickingSectionMask;
++    private volatile boolean paper$tickingSectionMaskValid;
++
++    public final void paper$invalidateTickingSectionBitmask() {
++        this.paper$tickingSectionMaskValid = false;
++    }
++
++    public final void paper$updateSectionTickingBit(final int sectionIdx, final boolean ticking) {
++        if (sectionIdx >= 0 && sectionIdx < 32 && this.paper$tickingSectionMaskValid) {
++            final int bit = 1 << sectionIdx;
++            if (ticking) {
++                this.paper$cachedTickingSectionMask |= bit;
++            } else {
++                this.paper$cachedTickingSectionMask &= ~bit;
++            }
++        }
++    }
++    // Paper end - cached ticking section bitmask avoiding per-tick 24-section scans
+ 
+     public ca.spottedleaf.moonrise.spi.@Nullable SparseLcaChunkDescriptorSpi paper$getSparseDescriptor() {
+         return this.paper$sparseDescriptor;
+@@ -218,23 +237,16 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+     }
+ 
+     public int paper$getTickingSectionBitmask() {
+-        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
+-        if (desc == null) {
+-            int mask = 0;
+-            final int lim = Math.min(this.sections.length, 32);
+-            for (int i = 0; i < lim; i++) {
+-                final LevelChunkSection s = this.sections[i];
+-                if (s != null && s.isRandomlyTickingBlocks()) {
+-                    mask |= (1 << i);
+-                }
+-            }
+-            return mask;
++        if (this.paper$tickingSectionMaskValid) {
++            return this.paper$cachedTickingSectionMask;
+         }
+-        int mask = desc.tickingSectionBitmask();
++        final ca.spottedleaf.moonrise.spi.SparseLcaChunkDescriptorSpi desc = this.paper$sparseDescriptor;
+         final int lim = Math.min(this.sections.length, 32);
++        int mask = desc != null ? desc.tickingSectionBitmask() : 0;
+         for (int i = 0; i < lim; i++) {
+             final LevelChunkSection s = this.sections[i];
+             if (s != null) {
++                s.paper$bindTickingOwner(this, i);
+                 if (s.isRandomlyTickingBlocks()) {
+                     mask |= (1 << i);
+                 } else {
+@@ -242,6 +254,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+                 }
+             }
+         }
++        this.paper$cachedTickingSectionMask = mask;
++        this.paper$tickingSectionMaskValid = true;
+         return mask;
+     }
+ 
+@@ -294,6 +308,8 @@ public abstract class ChunkAccess implements LightChunk, StructureAccess, BiomeR
+                 section = new LevelChunkSection(this.paper$containerFactory, lvl, this.chunkPos, sectionY);
+             }
+             this.sections[sectionIndex] = section;
++            section.paper$bindTickingOwner(this, sectionIndex);
++            this.paper$tickingSectionMaskValid = false;
+             return section;
+         }
+     }
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 46e080ca..2f1b5907 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -108,6 +108,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     // Paper start
+     boolean loadedTicketLevel;
++    public ca.spottedleaf.moonrise.common.misc.NearbyPlayers.@Nullable TrackedChunk paper$lastTrackedChunk;
+     // Paper end
+     // GoldLeaf start - chunk telemetry & execution mask SPI (ADR-006)
+     private int paper$executionMask = 0;
+@@ -1395,6 +1396,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+         // Folia end - region threading
+ 
++        @Override
++        public boolean paper$isChunkTicking(final Level level) {
++            return LevelChunk.this.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING);
++        }
++
+         @Override
+         public void tick() {
+             if (!this.blockEntity.isRemoved() && this.blockEntity.hasLevel()) {
+@@ -1490,6 +1496,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         }
+         // Folia end - region threading
+ 
++        @Override
++        public boolean paper$isChunkTicking(final Level level) {
++            return this.ticker != null && this.ticker.paper$isChunkTicking(level);
++        }
++
+         @Override
+         public void tick() {
+             this.ticker.tick();
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index f93e4f7a..0f4270d6 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -13,6 +13,20 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+     short nonEmptyBlockCount; // Paper - package private
+     private short fluidCount;
+     private short tickingBlockCount;
++    private @org.jspecify.annotations.Nullable ChunkAccess paper$tickingOwnerChunk;
++    private int paper$tickingOwnerSectionIdx = -1;
++
++    public final void paper$bindTickingOwner(final ChunkAccess owner, final int sectionIdx) {
++        this.paper$tickingOwnerChunk = owner;
++        this.paper$tickingOwnerSectionIdx = sectionIdx;
++    }
++
++    private void paper$notifyTickingStateChanged() {
++        final ChunkAccess owner = this.paper$tickingOwnerChunk;
++        if (owner != null) {
++            owner.paper$updateSectionTickingBit(this.paper$tickingOwnerSectionIdx, this.tickingBlockCount > 0);
++        }
++    }
+     private short tickingFluidCount;
+     private volatile @org.jspecify.annotations.Nullable PalettedContainer<BlockState> states;
+     private volatile ca.spottedleaf.moonrise.spi.@org.jspecify.annotations.Nullable ColdSectionBackingSpi<BlockState> paper$directBacking;
+@@ -992,6 +1006,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+         }
+ 
++        final boolean wasTickingBlocks = this.tickingBlockCount > 0;
+         if (!previous.isAir()) {
+             this.nonEmptyBlockCount--;
+             if (previous.isRandomlyTicking()) {
+@@ -1022,6 +1037,10 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+         }
+ 
++        if (wasTickingBlocks != (this.tickingBlockCount > 0)) {
++            this.paper$notifyTickingStateChanged();
++        }
++
+         this.updateBlockCallback(sectionX, sectionY, sectionZ, state, previous); // Paper - block counting
+         if (state != previous) {
+             this.goldleaf$lightOpacityHint = LIGHT_OPACITY_HINT_MIXED;
+@@ -1172,6 +1191,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+             }
+         }
+         // Paper end - block counting
++        this.paper$notifyTickingStateChanged();
+     }
+ 
+     public PalettedContainer<BlockState> getStates() {
+@@ -1227,6 +1247,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         // force has special colliding blocks to be true
+         this.specialCollidingBlocks = this.nonEmptyBlockCount != (short)0 && this.maybeHas(ca.spottedleaf.moonrise.patches.collisions.CollisionUtil::isSpecialCollidingBlock) ? CLIENT_FORCED_SPECIAL_COLLIDING_BLOCKS : (short)0;
+         // Paper end - block counting
++        this.paper$notifyTickingStateChanged();
+     }
+ 
+     public void readBiomes(final FriendlyByteBuf buffer) {
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index f72ce415..dc77dd6a 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1134,17 +1134,8 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             visibilityPercent *= 0.7 * coverPercentage;
+         }
+ 
+-        if (targetingEntity != null) {
+-            for (EquipmentSlot slot : EquipmentSlot.VALUES) {
+-                ItemStack item = this.getItemBySlot(slot);
+-                MobVisibility mobVisibility = item.get(DataComponents.MOB_VISIBILITY);
+-                if (mobVisibility != null) {
+-                    Equippable equippable = item.get(DataComponents.EQUIPPABLE);
+-                    if (equippable != null && slot == equippable.slot() && mobVisibility.targetingEntityTypes().contains(targetingEntity.typeHolder())) {
+-                        visibilityPercent *= mobVisibility.visibility();
+-                    }
+-                }
+-            }
++        if (targetingEntity != null && this.equipment != null) {
++            visibilityPercent = this.equipment.paper$multiplyMobVisibility(targetingEntity, visibilityPercent);
+         }
+ 
+         return Mth.clamp(visibilityPercent, 0.0, 10.0);

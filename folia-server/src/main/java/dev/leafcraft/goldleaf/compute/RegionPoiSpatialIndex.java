@@ -588,15 +588,28 @@ public final class RegionPoiSpatialIndex {
 
         @Override
         public @Nullable ChunkPoiBucket loadChunkBucket(final int chunkX, final int chunkZ, final boolean load) {
-            PoiChunk poiChunk = this.holderManager.getPoiChunkIfLoaded(chunkX, chunkZ, true);
+            PoiChunk poiChunk = this.holderManager.getPoiChunkIfLoaded(chunkX, chunkZ, false);
+            if (poiChunk != null) {
+                if (!poiChunk.isLoaded()) {
+                    poiChunk.load();
+                }
+                final PoiChunk resolved = poiChunk;
+                return buildBucketFromSections(this.minSecY, this.maxSecY, resolved::getSection);
+            }
+            if (!load) {
+                return null;
+            }
+            if (TickThread.isTickThread()) {
+                // S-005: never park a Folia tick thread on blocking disk POI I/O.
+                // If the block chunk is loaded, kick off an async POI load so subsequent ticks see it.
+                if (this.world.getChunkIfLoadedImmediately(chunkX, chunkZ) != null) {
+                    this.holderManager.schedulePoiChunkLoadAsync(chunkX, chunkZ);
+                }
+                return null;
+            }
+            poiChunk = this.holderManager.loadPoiChunk(chunkX, chunkZ);
             if (poiChunk == null) {
-                if (!load) {
-                    return null;
-                }
-                poiChunk = this.holderManager.loadPoiChunk(chunkX, chunkZ);
-                if (poiChunk == null) {
-                    return EMPTY_BUCKET;
-                }
+                return EMPTY_BUCKET;
             }
             final PoiChunk resolved = poiChunk;
             return buildBucketFromSections(this.minSecY, this.maxSecY, resolved::getSection);

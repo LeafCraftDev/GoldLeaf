@@ -72,6 +72,7 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
     private final AtomicInteger activeFanOutWorkers = new AtomicInteger();
 
     private final AtomicLong parallelDispatches = new AtomicLong();
+    private final AtomicLong borrowedEdfDispatches = new AtomicLong();
     private final AtomicLong workerExceptionFallbacks = new AtomicLong();
 
     public RegionReadOnlyFanOut(
@@ -221,17 +222,67 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
             return false;
         }
 
+        final int activeParticipants = workerSlices + 1;
+        final int chunkSize = Math.max(effectiveMin, Math.max(1, totalItems / Math.max(1, activeParticipants * 4)));
+        final AtomicInteger nextIndex = new AtomicInteger(0);
+        final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+
+        // Prefer borrowing idle threads from Folia's existing EDFSchedulerThreadPool (zero extra daemon pool)
+        if (TickRegionScheduler.canBorrowIdleRegionWorkers()) {
+            final Runnable stealLoop = () -> {
+                QsbrReclaimer.enterOnline();
+                try {
+                    while (firstFailure.get() == null) {
+                        final int start = nextIndex.getAndAdd(chunkSize);
+                        if (start >= totalItems) {
+                            break;
+                        }
+                        final int end = Math.min(totalItems, start + chunkSize);
+                        rangeAction.accept(start, end);
+                    }
+                } catch (final Throwable t) {
+                    firstFailure.compareAndSet(null, t);
+                } finally {
+                    QsbrReclaimer.exitToQuiescent();
+                }
+            };
+            final boolean completed = TickRegionScheduler.tryDispatchBorrowedWorkSteal(
+                workerSlices,
+                stealLoop,
+                this.activeFanOutWorkers::decrementAndGet,
+                this.dispatchTimeoutNanos
+            );
+            if (!completed) {
+                this.workerExceptionFallbacks.incrementAndGet();
+                LOGGER.warn(
+                    "[GoldLeaf-ReadFanOut S-004] Borrowed EDF work-steal timed out or was interrupted after {} ms (helpers={}); falling back to serial execution",
+                    TimeUnit.NANOSECONDS.toMillis(this.dispatchTimeoutNanos),
+                    workerSlices
+                );
+                return false;
+            }
+            final Throwable failure = firstFailure.get();
+            if (failure != null) {
+                this.workerExceptionFallbacks.incrementAndGet();
+                LOGGER.warn(
+                    "[GoldLeaf-ReadFanOut S-004] Borrowed EDF work-steal worker failed (helpers={}); falling back to serial execution",
+                    workerSlices,
+                    failure
+                );
+                return false;
+            }
+            this.borrowedEdfDispatches.incrementAndGet();
+            this.parallelDispatches.incrementAndGet();
+            return true;
+        }
+
         final ExecutorService pool = this.ensurePool(effectiveMax);
         if (pool == null || pool.isShutdown()) {
             this.activeFanOutWorkers.addAndGet(-workerSlices);
             return false;
         }
 
-        final int activeParticipants = workerSlices + 1;
-        final int chunkSize = Math.max(effectiveMin, Math.max(1, totalItems / Math.max(1, activeParticipants * 4)));
-        final AtomicInteger nextIndex = new AtomicInteger(0);
         final CountDownLatch latch = new CountDownLatch(workerSlices);
-        final AtomicReference<Throwable> firstFailure = new AtomicReference<>();
 
         int submitted = 0;
         for (int s = 0; s < workerSlices; s++) {
@@ -406,6 +457,10 @@ public final class RegionReadOnlyFanOut implements RegionReadFanOutSpi.Provider 
 
     public long parallelDispatches() {
         return this.parallelDispatches.get();
+    }
+
+    public long borrowedEdfDispatches() {
+        return this.borrowedEdfDispatches.get();
     }
 
     public long workerExceptionFallbacks() {

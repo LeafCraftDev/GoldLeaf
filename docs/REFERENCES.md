@@ -87,6 +87,7 @@ Primary external research papers, technical specifications, upstream projects, a
 GoldLeaf implements clean-room server-side engines and protocol adapters without copying incompatible upstream source code; the following projects represent credited prior art or unmodified client ecosystems with which GoldLeaf interoperates:
 
 - **[RelativityMC/C2ME-fabric](https://github.com/RelativityMC/C2ME-fabric)** (including `c2me-opts-accel-opencl` / Density Function Compiler): Prior art for Minecraft density-function compilation and OpenCL worldgen acceleration (`ADR-004`, `ADR-017`).
+- **[CaffeineMC/lithium](https://github.com/CaffeineMC/lithium)**: Prior art for vanilla-equivalent single-threaded server optimization categories (clean-room reimplementations derived from JFR profiling in `ADR-061`).
 - **[Steveplays28/noisium](https://github.com/Steveplays28/noisium)** (archived): Prior art for direct palette writes during terrain noise population (`ADR-004`).
 - **Technical Client Protocol Interoperability (`ADR-010`):**
   - **Servux:** [maruohon/servux](https://github.com/maruohon/servux) (masa) & modern `26.x` maintenance [sakura-ryoko/servux](https://github.com/sakura-ryoko/servux)

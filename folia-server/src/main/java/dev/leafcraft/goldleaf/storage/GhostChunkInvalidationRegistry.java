@@ -96,8 +96,18 @@ public final class GhostChunkInvalidationRegistry {
      * Re-registering an existing pair resets its invalidation flag to {@code false}.
      */
     public void registerGhost(final long viewerId, final long chunkKey) {
+        registerGhostAndGetCounter(viewerId, chunkKey);
+    }
+
+    /**
+     * Registers {@code (viewerId, chunkKey)} and returns the viewer's lock-free
+     * {@code pendingInvalidations} counter for direct {@code O(1)} polling without boxing or
+     * map lookups ({@code S-005}).
+     */
+    public AtomicInteger registerGhostAndGetCounter(final long viewerId, final long chunkKey) {
         final Long viewerBox = Long.valueOf(viewerId);
         final Long chunkBox = Long.valueOf(chunkKey);
+        final AtomicInteger[] counterRef = new AtomicInteger[1];
         // Lock hierarchy: trackedViewers -> trackedChunks (never reversed) to prevent deadlock and orphans.
         this.trackedViewers.compute(viewerBox, (v, existingViewer) -> {
             final ViewerGhostState viewerState;
@@ -107,6 +117,7 @@ public final class GhostChunkInvalidationRegistry {
                 viewerState = new ViewerGhostState();
                 this.trackedViewerEntries.incrementAndGet();
             }
+            counterRef[0] = viewerState.pendingInvalidations;
             viewerState.chunks.add(chunkBox);
             this.trackedChunks.compute(chunkBox, (k, state) -> {
                 final ChunkGhostState target;
@@ -124,6 +135,7 @@ public final class GhostChunkInvalidationRegistry {
             });
             return viewerState;
         });
+        return counterRef[0];
     }
 
     /**

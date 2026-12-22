@@ -66,6 +66,7 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-058](goldleaf-ADR-058-consolidated-tier0-storage-substrate-and-combinatorial-fault-recovery.md) | Consolidated Tier 0 Storage Substrate (`SUBSTRATE-ICD-1.0`) and Tier 5 Combinatorial Cross-Plane Fault Recovery (`SUB-01..06`) | Accepted |
 | [goldleaf-ADR-059](goldleaf-ADR-059-multi-axis-compact-sharding-and-storage-balanced-raid.md) | Multi-Axis Capability-Weighted Compact Sharding, Telemetry-Driven Redundancy, and Storage-Balanced RAID-6 (`BAL-01..08`, Laguerre-Voronoi + Lloyd Compactness, `AUTO` Consolidation, `1G WAN / 2.5G LAN` Budgets) | Proposed |
 | [goldleaf-ADR-060](goldleaf-ADR-060-region-safe-vanilla-commands-command-blocks-and-datapack-continuations.md) | Region-Safe Vanilla Commands, Command Blocks, and Datapack Continuations (`GLF-11`, Tier 1.5/2/3, `PaperCommandContinuationSpi`) | Accepted (Implemented) |
+| [goldleaf-ADR-061](goldleaf-ADR-061-virtual-player-bubbles-and-load-gated-causal-region-merging.md) | Virtual Player Bubbles and Load-Gated Causal Region Merging (`REQ-GL-SCHED-008..009`, `RegionSeamFluxTracker`, Spatial `ServerEntityGetter`) | Accepted (Milestone 1 Implemented; Milestones 2-3 Planned) |
 
 ## Template & External Attribution
 

@@ -140,6 +140,7 @@ public final class GhostViewRingTracker {
     private final Supplier<Config> configSupplier;
     private final @Nullable GhostChunkInvalidationRegistry invalidationRegistry;
     private final long viewerId;
+    private java.util.concurrent.atomic.@Nullable AtomicInteger cachedPendingInvalidations;
     private final Long2LongOpenHashMap ghostDigests;
     private final Long2LongOpenHashMap ghostEvictSeqs;
     private final long[] shadowRingKeys = new long[SHADOW_RING_CAPACITY];
@@ -479,7 +480,7 @@ public final class GhostViewRingTracker {
             this.ghostEvictSeqs.put(chunkKey, NEVER_EVICTED);
         }
         if (this.invalidationRegistry != null) {
-            this.invalidationRegistry.registerGhost(this.viewerId, chunkKey);
+            this.cachedPendingInvalidations = this.invalidationRegistry.registerGhostAndGetCounter(this.viewerId, chunkKey);
         }
         return newlyGhosted;
     }
@@ -513,9 +514,14 @@ public final class GhostViewRingTracker {
      * invalidated by a cross-region mutation and needs immediate recall ({@code S-005}).
      */
     public boolean hasAnyInvalidated() {
-        return !this.ghostDigests.isEmpty()
-            && this.invalidationRegistry != null
-            && this.invalidationRegistry.hasAnyInvalidated(this.viewerId);
+        if (this.ghostDigests.isEmpty() || this.invalidationRegistry == null) {
+            return false;
+        }
+        final java.util.concurrent.atomic.AtomicInteger counter = this.cachedPendingInvalidations;
+        if (counter != null) {
+            return counter.get() > 0;
+        }
+        return this.invalidationRegistry.hasAnyInvalidated(this.viewerId);
     }
 
     /**
@@ -559,6 +565,9 @@ public final class GhostViewRingTracker {
         }
         final boolean externallyInvalidated = this.invalidationRegistry != null
             && this.invalidationRegistry.unregisterGhostAndPollInvalidated(this.viewerId, chunkKey);
+        if (this.ghostDigests.isEmpty()) {
+            this.cachedPendingInvalidations = null;
+        }
         if (stored == INVALIDATED_SENTINEL) {
             return INVALIDATED_OR_ABSENT;
         }
@@ -824,6 +833,9 @@ public final class GhostViewRingTracker {
         }
         if (this.invalidationRegistry != null) {
             this.invalidationRegistry.unregisterGhost(this.viewerId, chunkKey);
+            if (this.ghostDigests.isEmpty()) {
+                this.cachedPendingInvalidations = null;
+            }
         }
         return true;
     }
@@ -864,6 +876,7 @@ public final class GhostViewRingTracker {
         if (this.invalidationRegistry != null) {
             this.invalidationRegistry.unregisterViewer(this.viewerId);
         }
+        this.cachedPendingInvalidations = null;
         return cleared;
     }
 

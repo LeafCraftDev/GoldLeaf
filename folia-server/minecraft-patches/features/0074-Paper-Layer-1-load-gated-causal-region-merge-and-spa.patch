@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:10:00 -0600
+Subject: [PATCH] Paper-Layer-1: load-gated causal region merge and spatial
+ getNearestPlayer
+
+
+diff --git a/io/papermc/paper/threadedregions/ThreadedRegionizer.java b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+index da745a11..5abfc8a7 100644
+--- a/io/papermc/paper/threadedregions/ThreadedRegionizer.java
++++ b/io/papermc/paper/threadedregions/ThreadedRegionizer.java
+@@ -337,48 +337,45 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+             final io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi.Provider contextualSplitPolicy =
+                 io.papermc.paper.threadedregions.spi.ContextualRegionSplitSpi.get();
+             final long contextualNowNanos = contextualSplitPolicy != null ? System.nanoTime() : 0L;
+-            for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
+-                for (int dz = -searchRadius; dz <= searchRadius; ++dz) {
++            double maxCollectedMspt = 0.0D;
++            long primarySourceRegionId = -1L;
++            if (nearbyRegions != null) {
++                for (final ThreadedRegion<R, S> existingNear : nearbyRegions) {
++                    if (existingNear != null) {
++                        final double existingMspt = extractRollingMspt5s(existingNear);
++                        if (primarySourceRegionId < 0L || existingMspt > maxCollectedMspt) {
++                            maxCollectedMspt = existingMspt;
++                            primarySourceRegionId = existingNear.id;
++                        }
++                    }
++                }
++            }
++            // Pass 1: mandatory create-range neighbors (<= createRadius) so combined-load evaluation
++            // on outer empty-halo neighbors is independent of iteration direction (goldleaf-ADR-061).
++            for (int dx = -createRadius; dx <= createRadius; ++dx) {
++                for (int dz = -createRadius; dz <= createRadius; ++dz) {
+                     if ((dx | dz) == 0) {
+                         continue;
+                     }
+-                    final int squareDistance = Math.max(Math.abs(dx), Math.abs(dz));
+-                    final boolean inCreateRange = squareDistance <= createRadius;
+-
+                     final int neighbourX = dx + sectionX;
+                     final int neighbourZ = dz + sectionZ;
+                     if (shardFence != null && shardFence.isMergeFenced(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
+                         continue;
+                     }
+                     final long neighbourKey = CoordinateUtils.getChunkKey(neighbourX, neighbourZ);
+-
+                     ThreadedRegionSection<R, S> neighbourSection = this.sections.get(neighbourKey);
+-
+                     if (neighbourSection != null) {
+                         final ThreadedRegion<R, S> neighbourRegion = neighbourSection.getRegionPlain();
+-                        // Paper start - contextual Empty-Halo Seam Split (goldleaf-ADR-041): only skip empty neighbors beyond createRadius
+-                        if (!inCreateRange
+-                            && contextualSplitPolicy != null
+-                            && neighbourSection.isEmpty()
+-                            && neighbourRegion != null
+-                            && contextualSplitPolicy.shouldSkipEmptyHaloMerge(
+-                                this.world, neighbourRegion.id, extractRollingMspt5s(neighbourRegion), contextualNowNanos)) {
+-                            continue;
+-                        }
+-                        // Paper end - contextual Empty-Halo Seam Split
+                         if (nearbyRegions == null) {
+                             nearbyRegions = new ReferenceOpenHashSet<>(((searchRadius * 2 + 1) * (searchRadius * 2 + 1)) >> 1);
+                         }
+-                        nearbyRegions.add(neighbourRegion);
+-                    }
+-
+-                    if (!inCreateRange) {
+-                        continue;
+-                    }
+-
+-                    // we need to ensure the section exists
+-                    if (neighbourSection != null) {
+-                        // nothing else to do
++                        if (nearbyRegions.add(neighbourRegion) && contextualSplitPolicy != null && neighbourRegion != null) {
++                            final double nrMspt = extractRollingMspt5s(neighbourRegion);
++                            if (primarySourceRegionId < 0L || nrMspt > maxCollectedMspt) {
++                                maxCollectedMspt = nrMspt;
++                                primarySourceRegionId = neighbourRegion.id;
++                            }
++                        }
+                         neighbourSection.incrementNonEmptyNeighbours(-dx, -dz);
+                         continue;
+                     }
+@@ -389,6 +386,55 @@ public final class ThreadedRegionizer<R extends ThreadedRegionizer.ThreadedRegio
+                     newSections.add(neighbourSection);
+                 }
+             }
++            // Pass 2: outer merge-range ring (> createRadius, <= searchRadius) with load-gated causal merge guard (goldleaf-ADR-041, ADR-061).
++            for (int dx = -searchRadius; dx <= searchRadius; ++dx) {
++                for (int dz = -searchRadius; dz <= searchRadius; ++dz) {
++                    if (Math.max(Math.abs(dx), Math.abs(dz)) <= createRadius) {
++                        continue;
++                    }
++                    final int neighbourX = dx + sectionX;
++                    final int neighbourZ = dz + sectionZ;
++                    if (shardFence != null && shardFence.isMergeFenced(this.world, sectionX, sectionZ, neighbourX, neighbourZ)) {
++                        continue;
++                    }
++                    final long neighbourKey = CoordinateUtils.getChunkKey(neighbourX, neighbourZ);
++                    final ThreadedRegionSection<R, S> neighbourSection = this.sections.get(neighbourKey);
++                    if (neighbourSection == null) {
++                        continue;
++                    }
++                    final ThreadedRegion<R, S> neighbourRegion = neighbourSection.getRegionPlain();
++                    if (contextualSplitPolicy != null
++                        && neighbourSection.isEmpty()
++                        && neighbourRegion != null
++                        && (nearbyRegions == null || !nearbyRegions.contains(neighbourRegion))) {
++                        final double neighbourMspt = extractRollingMspt5s(neighbourRegion);
++                        final int seamFlux = contextualSplitPolicy.querySeamFluxScore(
++                            this.world, sectionX, sectionZ, neighbourX, neighbourZ
++                        );
++                        if (contextualSplitPolicy.shouldSkipEmptyHaloMerge(
++                            this.world,
++                            primarySourceRegionId,
++                            maxCollectedMspt,
++                            neighbourRegion.id,
++                            neighbourMspt,
++                            seamFlux,
++                            contextualNowNanos
++                        )) {
++                            continue;
++                        }
++                    }
++                    if (nearbyRegions == null) {
++                        nearbyRegions = new ReferenceOpenHashSet<>(((searchRadius * 2 + 1) * (searchRadius * 2 + 1)) >> 1);
++                    }
++                    if (nearbyRegions.add(neighbourRegion) && contextualSplitPolicy != null && neighbourRegion != null) {
++                        final double nrMspt = extractRollingMspt5s(neighbourRegion);
++                        if (primarySourceRegionId < 0L || nrMspt > maxCollectedMspt) {
++                            maxCollectedMspt = nrMspt;
++                            primarySourceRegionId = neighbourRegion.id;
++                        }
++                    }
++                }
++            }
+ 
+             if (newSections.isEmpty() && (nearbyRegions == null || nearbyRegions.size() <= 1)) {
+                 // if we didn't add any sections and only touch at most one region, no merge or create is needed
+diff --git a/net/minecraft/server/level/ServerEntityGetter.java b/net/minecraft/server/level/ServerEntityGetter.java
+index 7316c756..0dbd19c9 100644
+--- a/net/minecraft/server/level/ServerEntityGetter.java
++++ b/net/minecraft/server/level/ServerEntityGetter.java
+@@ -15,13 +15,66 @@ import org.jspecify.annotations.Nullable;
+ public interface ServerEntityGetter extends EntityGetter {
+     ServerLevel getLevel();
+ 
++    // Paper start - spatial NearbyPlayers bounded lookup (goldleaf-ADR-061)
++    double PAPER_SPATIAL_REALLY_SMALL_MAX_RANGE = 24.0D;
++    double PAPER_SPATIAL_SMALL_MAX_RANGE = 128.0D;
++
++    static ca.spottedleaf.moonrise.common.misc.NearbyPlayers.@Nullable NearbyMapType paper$selectSpatialPlayerMap(final double maxRange) {
++        if (maxRange <= 0.0D) {
++            return null;
++        }
++        if (maxRange <= PAPER_SPATIAL_REALLY_SMALL_MAX_RANGE) {
++            return ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.GENERAL_REALLY_SMALL;
++        }
++        if (maxRange <= PAPER_SPATIAL_SMALL_MAX_RANGE) {
++            return ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.GENERAL_SMALL;
++        }
++        return null;
++    }
++    // Paper end - spatial NearbyPlayers bounded lookup
++
+     default @Nullable Player getNearestPlayer(final TargetingConditions targetConditions, final LivingEntity source) {
+-        return this.getNearestEntity(this.getLocalPlayers(), targetConditions, source, source.getX(), source.getY(), source.getZ()); // Folia - region threading
++        return this.getNearestPlayer(targetConditions, source, source.getX(), source.getY(), source.getZ()); // Folia - region threading
+     }
+ 
+     default @Nullable Player getNearestPlayer(
+         final TargetingConditions targetConditions, final LivingEntity source, final double x, final double y, final double z
+     ) {
++        // Paper start - spatial NearbyPlayers fast path for bounded-range mob targeting (goldleaf-ADR-061)
++        if (source != null && source.distanceToSqr(x, y, z) == 0.0D) {
++            final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType mapType =
++                paper$selectSpatialPlayerMap(targetConditions.paper$getRange());
++            if (mapType != null) {
++                final ServerLevel level = this.getLevel();
++                final io.papermc.paper.threadedregions.RegionizedWorldData worldData = level != null ? level.getCurrentWorldData() : null;
++                if (worldData != null) {
++                    final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> bucket =
++                        worldData.getNearbyPlayers().getPlayersByBlock(
++                            net.minecraft.util.Mth.floor(x),
++                            net.minecraft.util.Mth.floor(z),
++                            mapType
++                        );
++                    if (bucket == null || bucket.size() == 0) {
++                        return null;
++                    }
++                    final ServerPlayer[] raw = bucket.getRawDataUnchecked();
++                    double best = -1.0D;
++                    Player result = null;
++                    for (int i = 0, len = bucket.size(); i < len; ++i) {
++                        final ServerPlayer player = raw[i];
++                        if (targetConditions.test(level, source, player)) {
++                            final double dist = player.distanceToSqr(x, y, z);
++                            if (best == -1.0D || dist < best) {
++                                best = dist;
++                                result = player;
++                            }
++                        }
++                    }
++                    return result;
++                }
++            }
++        }
++        // Paper end - spatial NearbyPlayers fast path
+         return this.getNearestEntity(this.getLocalPlayers(), targetConditions, source, x, y, z); // Folia - region threading
+     }
+ 
+@@ -106,6 +159,35 @@ public interface ServerEntityGetter extends EntityGetter {
+     }
+ 
+     default List<Player> getNearbyPlayers(final TargetingConditions targetConditions, final LivingEntity source, final AABB bb) {
++        // Paper start - spatial NearbyPlayers fast path for bounded AABB player queries (goldleaf-ADR-061)
++        final double halfExtent = Math.max(bb.getXsize(), bb.getZsize()) * 0.5D;
++        final ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType mapType =
++            paper$selectSpatialPlayerMap(Math.max(1.0D, halfExtent));
++        if (mapType != null) {
++            final ServerLevel level = this.getLevel();
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = level != null ? level.getCurrentWorldData() : null;
++            if (worldData != null) {
++                final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> bucket =
++                    worldData.getNearbyPlayers().getPlayersByBlock(
++                        net.minecraft.util.Mth.floor((bb.minX + bb.maxX) * 0.5D),
++                        net.minecraft.util.Mth.floor((bb.minZ + bb.maxZ) * 0.5D),
++                        mapType
++                    );
++                if (bucket == null || bucket.size() == 0) {
++                    return List.of();
++                }
++                final List<Player> foundPlayers = new ArrayList<>();
++                final ServerPlayer[] raw = bucket.getRawDataUnchecked();
++                for (int i = 0, len = bucket.size(); i < len; ++i) {
++                    final ServerPlayer player = raw[i];
++                    if (bb.contains(player.getX(), player.getY(), player.getZ()) && targetConditions.test(level, source, player)) {
++                        foundPlayers.add(player);
++                    }
++                }
++                return foundPlayers;
++            }
++        }
++        // Paper end - spatial NearbyPlayers fast path
+         List<Player> foundPlayers = new ArrayList<>();
+ 
+         for (Player player : this.getLocalPlayers()) { // Folia - region threading
+diff --git a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+index bd6d9fde..3fec8aec 100644
+--- a/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
++++ b/net/minecraft/world/entity/ai/targeting/TargetingConditions.java
+@@ -41,6 +41,12 @@ public class TargetingConditions {
+         return this;
+     }
+ 
++    // Paper start - spatial NearbyPlayers lookup accessor (goldleaf-ADR-061)
++    public double paper$getRange() {
++        return this.range;
++    }
++    // Paper end - spatial NearbyPlayers lookup accessor
++
+     public TargetingConditions ignoreLineOfSight() {
+         this.checkLineOfSight = false;
+         return this;

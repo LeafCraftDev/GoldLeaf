@@ -1,0 +1,938 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: leaf26 <28832622+DailyStruggle@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:25:00 -0600
+Subject: [PATCH] Paper-Layer-1: coalesced waypoints, borrowed EDF work-steal,
+ and non-blocking clip/POI
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index 3498cbf5..fbab61cf 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -1509,6 +1509,40 @@ public final class ChunkHolderManager {
+         return null;
+     }
+ 
++    // Paper start - non-blocking async POI load scheduling for tick-thread callers (S-002, S-005)
++    public void schedulePoiChunkLoadAsync(final int chunkX, final int chunkZ) {
++        final NewChunkHolder existing = this.getChunkHolder(chunkX, chunkZ);
++        if (existing == null || existing.isPoiChunkLoaded() || existing.getPoiDataLoadTask() != null) {
++            return;
++        }
++        final Long poiLoadId = ChunkTaskScheduler.getNextPoiLoadId();
++        NewChunkHolder.GenericDataLoadTaskCallback loadTask = null;
++        final ReentrantAreaLock.Node ticketLock = this.ticketLockArea.lock(chunkX, chunkZ);
++        try {
++            this.addTicketAtLevel(ChunkTaskScheduler.POI_LOAD, chunkX, chunkZ, MAX_TICKET_LEVEL, poiLoadId);
++            final ReentrantAreaLock.Node schedulingLock = this.taskScheduler.schedulingLockArea.lock(chunkX, chunkZ);
++            try {
++                final NewChunkHolder current = this.getChunkHolder(chunkX, chunkZ);
++                if (current != null && !current.isPoiChunkLoaded() && current.getPoiDataLoadTask() == null) {
++                    loadTask = current.getOrLoadPoiData((final GenericDataLoadTask.TaskResult<PoiChunk, Throwable> ignored) -> {
++                        this.removeTicketAtLevel(ChunkTaskScheduler.POI_LOAD, chunkX, chunkZ, MAX_TICKET_LEVEL, poiLoadId);
++                    });
++                }
++            } finally {
++                this.taskScheduler.schedulingLockArea.unlock(schedulingLock);
++            }
++        } finally {
++            this.ticketLockArea.unlock(ticketLock);
++        }
++
++        if (loadTask != null) {
++            loadTask.schedule();
++        } else {
++            this.removeTicketAtLevel(ChunkTaskScheduler.POI_LOAD, chunkX, chunkZ, MAX_TICKET_LEVEL, poiLoadId);
++        }
++    }
++    // Paper end - non-blocking async POI load scheduling for tick-thread callers (S-002, S-005)
++
+     public PoiChunk loadPoiChunk(final int chunkX, final int chunkZ) {
+         TickThread.ensureTickThread(this.world, chunkX, chunkZ, "Cannot create poi chunk off-main");
+         PoiChunk ret;
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index 264a27a7..cef75332 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -67,6 +67,7 @@ public final class TickRegionScheduler {
+     // Folia end - watchdog
+ 
+     private final Scheduler scheduler;
++    private volatile int configuredThreadCount;
+     // Paper start - live active region counter & rolling MSPT for opt-in read-only intra-region fan-out (goldleaf-ADR-039)
+     private static final AtomicInteger ACTIVE_TICKING_REGIONS = new AtomicInteger();
+     private static volatile TickRegionScheduler ACTIVE_SCHEDULER;
+@@ -96,6 +97,7 @@ public final class TickRegionScheduler {
+         switch (schedulerType) {
+             case EDF: {
+                 this.scheduler = new EDFSchedulerThreadPool(initialThreads, threadFactory);
++                this.configuredThreadCount = Math.max(1, initialThreads);
+                 break;
+             }
+             case WORK_STEALING: {
+@@ -103,6 +105,7 @@ public final class TickRegionScheduler {
+                         threadFactory, MoonriseConstants.NUMA_ENABLE ? OSNuma.getNativeInstance() : OSNuma.NoOp.INSTANCE
+                 );
+                 ((StealingScheduledThreadPool)this.scheduler).setFlags(StealingScheduledThreadPool.FLAG_SCHEDULE_EVENLY);
++                this.configuredThreadCount = Math.max(1, initialThreads);
+                 break;
+             }
+             default: {
+@@ -119,6 +122,7 @@ public final class TickRegionScheduler {
+     }
+ 
+     public void setThreads(final int threads) {
++        this.configuredThreadCount = Math.max(1, threads);
+         if (this.scheduler instanceof StealingScheduledThreadPool stealingScheduledThreadPool) {
+             final Int2IntLinkedOpenHashMap threadAllocation;
+             final long stealThresholdNS = TimeUnit.MILLISECONDS.toNanos(3L);
+@@ -161,7 +165,7 @@ public final class TickRegionScheduler {
+ 
+     public static int getConfiguredTickThreads() {
+         final TickRegionScheduler sched = ACTIVE_SCHEDULER;
+-        return sched != null ? Math.max(1, sched.getTotalThreadCount()) : 1;
++        return sched != null ? sched.configuredThreadCount : 1;
+     }
+ 
+     public static int getAvailableIdleTickThreads(final int maxWorkers) {
+@@ -181,6 +185,154 @@ public final class TickRegionScheduler {
+         }
+         return 0.0D;
+     }
++
++    // Paper start - borrow idle EDFSchedulerThreadPool threads for bounded read-only work-stealing (goldleaf-ADR-039, ADR-061)
++    private static final int HELPER_STATE_PENDING = 0;
++    private static final int HELPER_STATE_RUNNING = 1;
++    private static final int HELPER_STATE_DONE = 2;
++    private static final int HELPER_STATE_CANCELLED = 3;
++
++    public static boolean canBorrowIdleRegionWorkers() {
++        return ACTIVE_SCHEDULER != null && Thread.currentThread() instanceof TickThreadRunner;
++    }
++
++    public static boolean tryDispatchBorrowedWorkSteal(
++        final int helperCount,
++        final Runnable stealLoop,
++        final @org.jspecify.annotations.Nullable Runnable onHelperFinished,
++        final long timeoutNanos
++    ) {
++        final TickRegionScheduler active = ACTIVE_SCHEDULER;
++        if (active == null || !(Thread.currentThread() instanceof TickThreadRunner)) {
++            return false;
++        }
++        return tryDispatchBorrowedWorkStealOnScheduler(active.scheduler, helperCount, stealLoop, onHelperFinished, timeoutNanos);
++    }
++
++    public static boolean tryDispatchBorrowedWorkStealOnScheduler(
++        final Scheduler targetScheduler,
++        final int helperCount,
++        final Runnable stealLoop,
++        final @org.jspecify.annotations.Nullable Runnable onHelperFinished,
++        final long timeoutNanos
++    ) {
++        if (targetScheduler == null || helperCount <= 0 || stealLoop == null) {
++            return false;
++        }
++        final Thread ownerThread = Thread.currentThread();
++        final long nowNanos = System.nanoTime();
++        final WorkStealHelperTick[] helpers = new WorkStealHelperTick[helperCount];
++
++        for (int i = 0; i < helperCount; ++i) {
++            final WorkStealHelperTick helper = new WorkStealHelperTick(ownerThread, stealLoop, onHelperFinished, nowNanos);
++            helpers[i] = helper;
++            try {
++                targetScheduler.schedule(helper);
++            } catch (final Throwable t) {
++                if (helper.state.compareAndSet(HELPER_STATE_PENDING, HELPER_STATE_CANCELLED) && onHelperFinished != null) {
++                    onHelperFinished.run();
++                }
++            }
++        }
++
++        // Owning TickThread immediately steals slices alongside any idle Folia workers that wake up
++        try {
++            stealLoop.run();
++        } finally {
++            // Mark unstarted helpers CANCELLED atomically without calling targetScheduler.cancel(helper):
++            // concurrentutil 1.3.3 EDFSchedulerThreadPool#cancel races with takeTask on awaitingLink,
++            // whereas returning false from runTick() unschedules cleanly through EDF's normal returnTask path.
++            for (int i = 0; i < helperCount; ++i) {
++                final WorkStealHelperTick helper = helpers[i];
++                if (helper != null && helper.state.compareAndSet(HELPER_STATE_PENDING, HELPER_STATE_CANCELLED)) {
++                    if (onHelperFinished != null) {
++                        onHelperFinished.run();
++                    }
++                }
++            }
++        }
++
++        // Only await helpers that actually entered RUNNING state
++        final long deadlineNanos = System.nanoTime() + Math.max(1_000_000L, timeoutNanos);
++        boolean interrupted = false;
++        boolean completed = true;
++        while (hasAnyRunningHelper(helpers)) {
++            final long remaining = deadlineNanos - System.nanoTime();
++            if (remaining <= 0L) {
++                completed = !hasAnyRunningHelper(helpers);
++                break;
++            }
++            java.util.concurrent.locks.LockSupport.parkNanos(Math.min(remaining, 1_000_000L));
++            if (Thread.interrupted()) {
++                interrupted = true;
++            }
++        }
++        if (interrupted) {
++            Thread.currentThread().interrupt();
++            return false;
++        }
++        return completed;
++    }
++
++    private static boolean hasAnyRunningHelper(final WorkStealHelperTick[] helpers) {
++        for (int i = 0; i < helpers.length; ++i) {
++            final WorkStealHelperTick h = helpers[i];
++            if (h != null && h.state.get() == HELPER_STATE_RUNNING) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private static final class WorkStealHelperTick extends SchedulableTick {
++        private final AtomicInteger state = new AtomicInteger(HELPER_STATE_PENDING);
++        private final Thread ownerThread;
++        private final Runnable stealLoop;
++        private final @org.jspecify.annotations.Nullable Runnable onHelperFinished;
++
++        private WorkStealHelperTick(
++            final Thread ownerThread,
++            final Runnable stealLoop,
++            final @org.jspecify.annotations.Nullable Runnable onHelperFinished,
++            final long scheduledStartNanos
++        ) {
++            this.ownerThread = ownerThread;
++            this.stealLoop = stealLoop;
++            this.onHelperFinished = onHelperFinished;
++            this.setScheduledStart(scheduledStartNanos);
++        }
++
++        @Override
++        public boolean runTick() {
++            if (!this.state.compareAndSet(HELPER_STATE_PENDING, HELPER_STATE_RUNNING)) {
++                return false;
++            }
++            try {
++                this.stealLoop.run();
++            } finally {
++                try {
++                    if (this.onHelperFinished != null) {
++                        this.onHelperFinished.run();
++                    }
++                } finally {
++                    this.state.set(HELPER_STATE_DONE);
++                    java.util.concurrent.locks.LockSupport.unpark(this.ownerThread);
++                }
++            }
++            return false;
++        }
++
++        @Override
++        public boolean hasTasks() {
++            return false;
++        }
++
++        @Override
++        public boolean runTasks(final BooleanSupplier canContinue) {
++            return false;
++        }
++    }
++    // Paper end - borrow idle EDFSchedulerThreadPool threads for bounded read-only work-stealing
+     // Paper end - live active region & idle tick-thread telemetry
+ 
+     private static void setTickingRegion(final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region) {
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index a2f8c2c7..64f31290 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1991,6 +1991,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         profiler.popPush("connection");
+         foliaProfiler.startTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.CONNECTION_TICK); try { // Folia - profiler
+         regionizedWorldData.tickConnections(); // Folia - region threading
++        region.world.getWaypointManager().flushDirtyForRegion(regionizedWorldData); // Paper - flush coalesced per-tick locator-bar waypoints
+         } finally { foliaProfiler.stopTimer(ca.spottedleaf.leafprofiler.LProfilerRegistry.CONNECTION_TICK); } // Folia - profiler
+         profiler.popPush("players");
+         //this.playerList.tick(); // Folia - region threading
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 6049514b..9ba55672 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -1329,8 +1329,8 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public void move(final ServerPlayer player) {
+         if (!player.isRemoved()) {
+             this.chunkMap.move(player);
+-            if (player.isReceivingWaypoints()) {
+-                this.level.getWaypointManager().updatePlayer(player);
++            if (player.isReceivingWaypoints() && this.level.getWaypointManager().locatorBarEnabled) {
++                player.paper$waypointDirty = true; // Paper - coalesce waypoint updates once per region tick
+             }
+         }
+     }
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 34e2c664..2f7f7258 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -260,6 +260,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     private @Nullable Vec3 levitationStartPos;
+     private int levitationStartTime;
+     private boolean disconnected;
++    public boolean paper$waypointDirty; // Paper - coalesced per-tick locator-bar waypoint dirty flag
+     private int requestedViewDistance = 2;
+     public String language = null; // Paper - default to null
+     public java.util.Locale adventure$locale = java.util.Locale.US; // Paper
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index e5f7e6bc..77a01f16 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -18,6 +18,7 @@ import net.minecraft.world.waypoints.WaypointTransmitter;
+ public class ServerWaypointManager implements WaypointManager<WaypointTransmitter> {
+     // GoldLeaf start - GLF-11 lock-free concurrent waypoint manager & owning-region per-player connections (F-001)
+     private final Set<WaypointTransmitter> waypoints = java.util.concurrent.ConcurrentHashMap.newKeySet();
++    private final Set<WaypointTransmitter> dirtyNonPlayerWaypoints = java.util.concurrent.ConcurrentHashMap.newKeySet();
+     private final Set<ServerPlayer> players = java.util.concurrent.ConcurrentHashMap.newKeySet();
+     private final Map<ServerPlayer, Map<WaypointTransmitter, WaypointTransmitter.Connection>> connections = new java.util.concurrent.ConcurrentHashMap<>();
+     private final Map<java.util.UUID, io.papermc.paper.spi.PaperCommandContinuationSpi.WaypointSnapshot> snapshots = new java.util.concurrent.ConcurrentHashMap<>();
+@@ -51,6 +52,263 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         return entityId == null ? null : this.snapshots.get(entityId);
+     }
+ 
++    public void markNonPlayerWaypointDirty(final WaypointTransmitter waypoint) {
++        if (this.locatorBarEnabled && this.waypoints.contains(waypoint)) {
++            this.dirtyNonPlayerWaypoints.add(waypoint);
++        }
++    }
++
++    /**
++     * Flushes all coalesced dirty locator-bar waypoints and receivers owned by the current region
++     * once per tick ({@code goldleaf-ADR-061}). Precomputes per-player transmit/receive attribute
++     * bounds once ({@code O(N)} instead of {@code O(N^2)}), avoids lambda allocation on same-region
++     * pairs, and deduplicates {@code (src, dst)} updates when both players moved in the same tick.
++     */
++    public void flushDirtyForRegion(final io.papermc.paper.threadedregions.RegionizedWorldData regionData) {
++        if (!this.locatorBarEnabled) {
++            return;
++        }
++        final java.util.List<ServerPlayer> localPlayers = regionData.getLocalPlayers();
++        final int localCount = localPlayers.size();
++
++        java.util.ArrayList<WaypointTransmitter> localDirtyNonPlayers = null;
++        if (!this.dirtyNonPlayerWaypoints.isEmpty()) {
++            for (final WaypointTransmitter wp : this.dirtyNonPlayerWaypoints) {
++                if (wp instanceof net.minecraft.world.entity.Entity e && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(e)) {
++                    continue;
++                }
++                if (this.dirtyNonPlayerWaypoints.remove(wp) && this.waypoints.contains(wp)) {
++                    if (localDirtyNonPlayers == null) {
++                        localDirtyNonPlayers = new java.util.ArrayList<>(4);
++                    }
++                    localDirtyNonPlayers.add(wp);
++                    this.publishSnapshot(wp);
++                }
++            }
++        }
++
++        if (localCount == 0 && localDirtyNonPlayers == null) {
++            return;
++        }
++
++        int dirtyPlayerCount = 0;
++        for (int i = 0; i < localCount; ++i) {
++            if (localPlayers.get(i).paper$waypointDirty) {
++                dirtyPlayerCount++;
++            }
++        }
++        if (dirtyPlayerCount == 0 && localDirtyNonPlayers == null) {
++            return;
++        }
++
++        final ServerPlayer[] localArr = new ServerPlayer[localCount];
++        final boolean[] dirtyFlags = new boolean[localCount];
++        final boolean[] transmitting = new boolean[localCount];
++        final boolean[] receiving = new boolean[localCount];
++        final boolean[] isSpec = new boolean[localCount];
++        final double[] txRanges = new double[localCount];
++        final double[] rxRanges = new double[localCount];
++        final ServerPlayer[] dirtyLocalTransmitters = new ServerPlayer[dirtyPlayerCount];
++        final int[] dirtyLocalIndices = new int[dirtyPlayerCount];
++        final double[] dirtyLocalTxRanges = new double[dirtyPlayerCount];
++        int dirtyTxIdx = 0;
++
++        for (int i = 0; i < localCount; ++i) {
++            final ServerPlayer sp = localPlayers.get(i);
++            localArr[i] = sp;
++            final boolean isDirty = sp.paper$waypointDirty;
++            sp.paper$waypointDirty = false;
++            dirtyFlags[i] = isDirty;
++            if (sp.isRemoved() || sp.connection == null) {
++                continue;
++            }
++            isSpec[i] = sp.isSpectator();
++            final double tx = sp.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_TRANSMIT_RANGE);
++            final double rx = sp.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.WAYPOINT_RECEIVE_RANGE);
++            txRanges[i] = tx;
++            rxRanges[i] = rx;
++            final boolean canTx = tx > 0.0D && this.waypoints.contains(sp);
++            transmitting[i] = canTx;
++            receiving[i] = rx > 0.0D && this.players.contains(sp);
++            if (isDirty && canTx) {
++                this.publishSnapshot(sp);
++                dirtyLocalTransmitters[dirtyTxIdx] = sp;
++                dirtyLocalIndices[dirtyTxIdx] = i;
++                dirtyLocalTxRanges[dirtyTxIdx] = tx;
++                dirtyTxIdx++;
++            }
++        }
++
++        final int nonPlayerDirtyCount = localDirtyNonPlayers == null ? 0 : localDirtyNonPlayers.size();
++        final boolean hasNonPlayerTransmitters = this.waypoints.size() > localCount || nonPlayerDirtyCount > 0;
++        final int finalDirtyTxCount = dirtyTxIdx;
++
++        // 1. Same-region receivers: zero lambdas, zero TickThread checks, O(1) stationary-source
++        //    EntityBlockConnection skip, pre-resolved perPlayer map, and pair deduplication.
++        for (int d = 0; d < localCount; ++d) {
++            if (!receiving[d]) {
++                continue;
++            }
++            final ServerPlayer dst = localArr[d];
++            final double dstRx = rxRanges[d];
++            final boolean dstSpec = isSpec[d];
++            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.getOrCreatePerPlayerMap(dst);
++
++            if (dirtyFlags[d]) {
++                for (int s = 0; s < localCount; ++s) {
++                    if (s == d || !transmitting[s]) {
++                        continue;
++                    }
++                    this.updateOrCreateConnectionFast(dst, perPlayer, localArr[s], txRanges[s], dstRx, isSpec[s], dstSpec, dirtyFlags[s]);
++                }
++            } else {
++                for (int k = 0; k < finalDirtyTxCount; ++k) {
++                    final int s = dirtyLocalIndices[k];
++                    if (s == d) {
++                        continue;
++                    }
++                    this.updateOrCreateConnectionFast(dst, perPlayer, dirtyLocalTransmitters[k], dirtyLocalTxRanges[k], dstRx, isSpec[s], dstSpec, true);
++                }
++            }
++            this.flushNonPlayerWaypointsForReceiver(dst, perPlayer, dirtyFlags[d], hasNonPlayerTransmitters, localDirtyNonPlayers, nonPlayerDirtyCount);
++        }
++
++        // 2. Cross-region receivers (only when other regions actually hold players)
++        if ((finalDirtyTxCount > 0 || nonPlayerDirtyCount > 0) && this.players.size() > localCount) {
++            for (final ServerPlayer other : this.players) {
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(other)) {
++                    continue;
++                }
++                for (int k = 0; k < finalDirtyTxCount; ++k) {
++                    final ServerPlayer src = dirtyLocalTransmitters[k];
++                    this.scheduleForPlayer(other, sp -> this.updateSinglePairOnOwnerThread(sp, src));
++                }
++                if (localDirtyNonPlayers != null) {
++                    for (int k = 0; k < nonPlayerDirtyCount; ++k) {
++                        final WaypointTransmitter wp = localDirtyNonPlayers.get(k);
++                        this.scheduleForPlayer(other, sp -> this.updateSinglePairOnOwnerThread(sp, wp));
++                    }
++                }
++            }
++        }
++    }
++
++    private void flushNonPlayerWaypointsForReceiver(
++        final ServerPlayer dst,
++        final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer,
++        final boolean dstDirty,
++        final boolean hasNonPlayerTransmitters,
++        final java.util.@org.jspecify.annotations.Nullable ArrayList<WaypointTransmitter> localDirtyNonPlayers,
++        final int nonPlayerDirtyCount
++    ) {
++        if (dstDirty) {
++            if (hasNonPlayerTransmitters) {
++                for (final WaypointTransmitter wp : this.waypoints) {
++                    if (wp instanceof ServerPlayer) {
++                        continue;
++                    }
++                    if (wp instanceof net.minecraft.world.entity.Entity e && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(e)) {
++                        continue;
++                    }
++                    final WaypointTransmitter.Connection existing = perPlayer.get(wp);
++                    if (existing != null) {
++                        this.updateConnectionWithMap(dst, perPlayer, wp, existing);
++                    } else {
++                        this.createConnectionWithMap(dst, perPlayer, wp);
++                    }
++                }
++            }
++        } else if (localDirtyNonPlayers != null) {
++            for (int k = 0; k < nonPlayerDirtyCount; ++k) {
++                final WaypointTransmitter wp = localDirtyNonPlayers.get(k);
++                final WaypointTransmitter.Connection existing = perPlayer.get(wp);
++                if (existing != null) {
++                    this.updateConnectionWithMap(dst, perPlayer, wp, existing);
++                } else {
++                    this.createConnectionWithMap(dst, perPlayer, wp);
++                }
++            }
++        }
++    }
++
++    private static boolean isStationaryBlockConnectionUnchanged(
++        final WaypointTransmitter.Connection existing,
++        final ServerPlayer src,
++        final ServerPlayer dst,
++        final double txRange,
++        final double rxRange,
++        final boolean srcSpec,
++        final boolean dstSpec,
++        final boolean srcDirty
++    ) {
++        return !srcDirty
++            && existing instanceof WaypointTransmitter.EntityBlockConnection
++            && !dstSpec
++            && !srcSpec
++            && txRange >= 60_000_000.0D
++            && rxRange >= 60_000_000.0D
++            && dst.getBukkitEntity().canSee(src.getBukkitEntity())
++            && !src.hasIndirectPassenger(dst);
++    }
++
++    private Map<WaypointTransmitter, WaypointTransmitter.Connection> getOrCreatePerPlayerMap(final ServerPlayer player) {
++        Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.connections.get(player);
++        if (perPlayer == null) {
++            perPlayer = this.connections.computeIfAbsent(
++                player,
++                ignored -> new it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap<>()
++            );
++        }
++        return perPlayer;
++    }
++
++    private void updateOrCreateConnectionFast(
++        final ServerPlayer receiver,
++        final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer,
++        final ServerPlayer transmitter,
++        final double sourceTransmitRange,
++        final double receiverReceiveRange,
++        final boolean srcSpec,
++        final boolean dstSpec,
++        final boolean srcDirty
++    ) {
++        final WaypointTransmitter.Connection existing = perPlayer.get(transmitter);
++        if (existing != null) {
++            if (isStationaryBlockConnectionUnchanged(existing, transmitter, receiver, sourceTransmitRange, receiverReceiveRange, srcSpec, dstSpec, srcDirty)) {
++                return;
++            }
++            if (!existing.isBroken(sourceTransmitRange, receiverReceiveRange)) {
++                existing.update();
++            } else {
++                transmitter.makeWaypointConnectionWith(receiver).ifPresentOrElse(newConnection -> {
++                    newConnection.connect();
++                    perPlayer.put(transmitter, newConnection);
++                }, () -> {
++                    existing.disconnect();
++                    perPlayer.remove(transmitter);
++                });
++            }
++        } else {
++            transmitter.makeWaypointConnectionWith(receiver).ifPresent(connection -> {
++                perPlayer.put(transmitter, connection);
++                connection.connect();
++            });
++        }
++    }
++
++    private void updateSinglePairOnOwnerThread(final ServerPlayer receiver, final WaypointTransmitter waypoint) {
++        if (!this.locatorBarEnabled || receiver == waypoint || receiver.isRemoved() || receiver.connection == null) {
++            return;
++        }
++        final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.getOrCreatePerPlayerMap(receiver);
++        final WaypointTransmitter.Connection existing = perPlayer.get(waypoint);
++        if (existing != null) {
++            this.updateConnectionWithMap(receiver, perPlayer, waypoint, existing);
++        } else {
++            this.createConnectionWithMap(receiver, perPlayer, waypoint);
++        }
++    }
++
+     @Override
+     public void trackWaypoint(final WaypointTransmitter waypoint) {
+         this.waypoints.add(waypoint);
+@@ -59,7 +317,11 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+             return;
+         }
+         for (final ServerPlayer player : this.players) {
+-            this.scheduleForPlayer(player, sp -> this.createConnection(sp, waypoint));
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                this.createConnection(player, waypoint);
++            } else {
++                this.scheduleForPlayer(player, sp -> this.createConnection(sp, waypoint));
++            }
+         }
+     }
+ 
+@@ -73,34 +335,41 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+             return;
+         }
+         for (final ServerPlayer player : this.players) {
+-            this.scheduleForPlayer(player, sp -> {
+-                final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.connections.get(sp);
+-                final WaypointTransmitter.Connection existing = perPlayer != null ? perPlayer.get(waypoint) : null;
+-                if (existing != null) {
+-                    this.updateConnection(sp, waypoint, existing);
+-                } else {
+-                    this.createConnection(sp, waypoint);
+-                }
+-            });
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                this.updateSinglePairOnOwnerThread(player, waypoint);
++            } else {
++                this.scheduleForPlayer(player, sp -> this.updateSinglePairOnOwnerThread(sp, waypoint));
++            }
+         }
+     }
+ 
+     @Override
+     public void untrackWaypoint(final WaypointTransmitter waypoint) {
+         this.waypoints.remove(waypoint);
++        this.dirtyNonPlayerWaypoints.remove(waypoint);
+         if (waypoint instanceof net.minecraft.world.entity.LivingEntity living) {
+             this.snapshots.remove(living.getUUID());
+         }
+         for (final ServerPlayer player : this.players) {
+-            this.scheduleForPlayer(player, sp -> {
+-                final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.connections.get(sp);
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.connections.get(player);
+                 if (perPlayer != null) {
+                     final WaypointTransmitter.Connection removed = perPlayer.remove(waypoint);
+                     if (removed != null) {
+                         removed.disconnect();
+                     }
+                 }
+-            });
++            } else {
++                this.scheduleForPlayer(player, sp -> {
++                    final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.connections.get(sp);
++                    if (perPlayer != null) {
++                        final WaypointTransmitter.Connection removed = perPlayer.remove(waypoint);
++                        if (removed != null) {
++                            removed.disconnect();
++                        }
++                    }
++                });
++            }
+         }
+     }
+ 
+@@ -109,32 +378,52 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         if (!this.locatorBarEnabled) {
+             return;
+         }
+-        this.scheduleForPlayer(player, sp -> {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.getOrCreatePerPlayerMap(player);
+             for (final WaypointTransmitter waypoint : this.waypoints) {
+-                this.createConnection(sp, waypoint);
++                this.createConnectionWithMap(player, perPlayer, waypoint);
+             }
+-        });
++        } else {
++            this.scheduleForPlayer(player, sp -> {
++                final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.getOrCreatePerPlayerMap(sp);
++                for (final WaypointTransmitter waypoint : this.waypoints) {
++                    this.createConnectionWithMap(sp, perPlayer, waypoint);
++                }
++            });
++        }
+     }
+ 
+     public void updatePlayer(final ServerPlayer player) {
+         if (!this.locatorBarEnabled) {
+             return;
+         }
+-        this.scheduleForPlayer(player, sp -> {
+-            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer =
+-                this.connections.computeIfAbsent(sp, ignored -> new java.util.concurrent.ConcurrentHashMap<>());
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.getOrCreatePerPlayerMap(player);
+             for (final WaypointTransmitter waypoint : this.waypoints) {
+                 final WaypointTransmitter.Connection existing = perPlayer.get(waypoint);
+                 if (existing != null) {
+-                    this.updateConnection(sp, waypoint, existing);
++                    this.updateConnectionWithMap(player, perPlayer, waypoint, existing);
+                 } else {
+-                    this.createConnection(sp, waypoint);
++                    this.createConnectionWithMap(player, perPlayer, waypoint);
+                 }
+             }
+-        });
++        } else {
++            this.scheduleForPlayer(player, sp -> {
++                final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer = this.getOrCreatePerPlayerMap(sp);
++                for (final WaypointTransmitter waypoint : this.waypoints) {
++                    final WaypointTransmitter.Connection existing = perPlayer.get(waypoint);
++                    if (existing != null) {
++                        this.updateConnectionWithMap(sp, perPlayer, waypoint, existing);
++                    } else {
++                        this.createConnectionWithMap(sp, perPlayer, waypoint);
++                    }
++                }
++            });
++        }
+     }
+ 
+     public void removePlayer(final ServerPlayer player) {
++        player.paper$waypointDirty = false;
+         this.players.remove(player);
+         final Map<WaypointTransmitter, WaypointTransmitter.Connection> removed = this.connections.remove(player);
+         if (removed != null) {
+@@ -143,7 +432,9 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     public void breakAllConnections() {
++        this.dirtyNonPlayerWaypoints.clear();
+         for (final ServerPlayer player : this.players) {
++            player.paper$waypointDirty = false;
+             final Map<WaypointTransmitter, WaypointTransmitter.Connection> removed = this.connections.remove(player);
+             if (removed != null) {
+                 this.scheduleForPlayer(player, sp -> removed.values().forEach(WaypointTransmitter.Connection::disconnect));
+@@ -158,7 +449,11 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+             return;
+         }
+         for (final ServerPlayer player : this.players) {
+-            this.scheduleForPlayer(player, sp -> this.createConnection(sp, waypoint));
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
++                this.createConnection(player, waypoint);
++            } else {
++                this.scheduleForPlayer(player, sp -> this.createConnection(sp, waypoint));
++            }
+         }
+     }
+ 
+@@ -182,12 +477,20 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     private void createConnection(final ServerPlayer player, final WaypointTransmitter waypoint) {
++        if (player != waypoint && this.isLocatorBarEnabledFor(player)) {
++            this.createConnectionWithMap(player, this.getOrCreatePerPlayerMap(player), waypoint);
++        }
++    }
++
++    private void createConnectionWithMap(
++        final ServerPlayer player,
++        final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer,
++        final WaypointTransmitter waypoint
++    ) {
+         if (player != waypoint && this.isLocatorBarEnabledFor(player)) {
+             if (waypoint instanceof net.minecraft.world.entity.Entity e && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(e)) {
+                 return;
+             }
+-            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer =
+-                this.connections.computeIfAbsent(player, ignored -> new java.util.concurrent.ConcurrentHashMap<>());
+             waypoint.makeWaypointConnectionWith(player).ifPresentOrElse(connection -> {
+                 perPlayer.put(waypoint, connection);
+                 connection.connect();
+@@ -201,12 +504,21 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+     }
+ 
+     private void updateConnection(final ServerPlayer player, final WaypointTransmitter waypoint, final WaypointTransmitter.Connection connection) {
++        if (player != waypoint && this.isLocatorBarEnabledFor(player)) {
++            this.updateConnectionWithMap(player, this.getOrCreatePerPlayerMap(player), waypoint, connection);
++        }
++    }
++
++    private void updateConnectionWithMap(
++        final ServerPlayer player,
++        final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer,
++        final WaypointTransmitter waypoint,
++        final WaypointTransmitter.Connection connection
++    ) {
+         if (player != waypoint && this.isLocatorBarEnabledFor(player)) {
+             if (waypoint instanceof net.minecraft.world.entity.Entity e && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(e)) {
+                 return;
+             }
+-            final Map<WaypointTransmitter, WaypointTransmitter.Connection> perPlayer =
+-                this.connections.computeIfAbsent(player, ignored -> new java.util.concurrent.ConcurrentHashMap<>());
+             if (!connection.isBroken()) {
+                 connection.update();
+             } else {
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 23e51312..8f452544 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -6517,7 +6517,8 @@ public abstract class Entity
+             int fx = Mth.floor(x);
+             int fy = Mth.floor(y);
+             int fz = Mth.floor(z);
+-            if (fx != this.blockPosition.getX() || fy != this.blockPosition.getY() || fz != this.blockPosition.getZ()) {
++            final boolean blockChanged = fx != this.blockPosition.getX() || fy != this.blockPosition.getY() || fz != this.blockPosition.getZ();
++            if (blockChanged) {
+                 this.blockPosition = new BlockPos(fx, fy, fz);
+                 this.inBlockState = null;
+                 if (SectionPos.blockToSectionCoord(fx) != this.chunkPosition.x() || SectionPos.blockToSectionCoord(fz) != this.chunkPosition.z()) {
+@@ -6537,14 +6538,17 @@ public abstract class Entity
+                 this.inBlockState = oldInBlockState;
+                 throw throwable;
+             }
+-            if (!this.firstTick && this.level instanceof ServerLevel serverLevel && !this.isRemoved()) {
+-                if (this instanceof WaypointTransmitter waypoint && waypoint.isTransmittingWaypoint()) {
+-                    serverLevel.getWaypointManager().updateWaypoint(waypoint);
+-                }
+-
+-                if (this instanceof ServerPlayer player && player.isReceivingWaypoints() && player.connection != null) {
+-                    serverLevel.getWaypointManager().updatePlayer(player);
++            if (blockChanged && !this.firstTick && this.level instanceof ServerLevel serverLevel && !this.isRemoved()) {
++                // Paper start - coalesce locator-bar waypoint updates once per region tick on block changes
++                final net.minecraft.server.waypoints.ServerWaypointManager waypointManager = serverLevel.getWaypointManager();
++                if (waypointManager.locatorBarEnabled) {
++                    if (this instanceof ServerPlayer player) {
++                        player.paper$waypointDirty = true;
++                    } else if (this instanceof WaypointTransmitter waypoint && waypoint.isTransmittingWaypoint()) {
++                        waypointManager.markNonPlayerWaypointDirty(waypoint);
++                    }
+                 }
++                // Paper end - coalesce locator-bar waypoint updates once per region tick on block changes
+             }
+             // Paper start - Fix MC-44654
+             if (!this.getType().hasUpdateInterval()) {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 3b6867ab..180bf8cb 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -429,7 +429,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+             if ((chunkDiff | chunkYDiff) != 0) {
+                 if (chunkDiff != 0) {
+-                    lastChunkObj = level.getChunk(newChunkX, newChunkZ);
++                    lastChunkObj = level.getChunkIfLoadedImmediately(newChunkX, newChunkZ); // Paper - avoid tick-thread sync chunk load in fastClip (S-005)
+                 }
+                 final int sectionY = newChunkY - minSection;
+                 lastSectionIdx = sectionY;
+@@ -1652,7 +1652,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         // Paper end - Fix MC-117075 use removeAll
+             if (ticker.isRemoved()) {
+                 toRemove.add(ticker); // Paper - Fix MC-117075 use removeAll
+-            } else if (tickBlockEntities && this.shouldTickBlocksAt(ticker.getPos())) {
++            } else if (tickBlockEntities && ticker.paper$isChunkTicking(this)) {
+                 ticker.tick();
+                 // Paper start - rewrite chunk system
+                 if ((++tickedEntities & 7) == 0) {
+@@ -1710,6 +1710,27 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         return this.shouldTickBlocksAt(ChunkPos.pack(pos));
+     }
+ 
++    // Paper start - ordinal-indexed DespawnRangePair[] cache avoiding HashMap.get in Mob#checkDespawn
++    private io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair @Nullable [] paper$despawnRangeByCategory;
++
++    public io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair paper$getDespawnRange(
++        final net.minecraft.world.entity.MobCategory category
++    ) {
++        io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair[] arr = this.paper$despawnRangeByCategory;
++        if (arr == null) {
++            final net.minecraft.world.entity.MobCategory[] vals = net.minecraft.world.entity.MobCategory.values();
++            final java.util.Map<net.minecraft.world.entity.MobCategory, io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair> map =
++                this.paperConfig().entities.spawning.despawnRanges;
++            arr = new io.papermc.paper.configuration.WorldConfiguration.Entities.Spawning.DespawnRangePair[vals.length];
++            for (int i = 0; i < vals.length; ++i) {
++                arr[i] = map.get(vals[i]);
++            }
++            this.paper$despawnRangeByCategory = arr;
++        }
++        return arr[category.ordinal()];
++    }
++    // Paper end - ordinal-indexed DespawnRangePair[] cache avoiding HashMap.get in Mob#checkDespawn
++
+     public void explode(
+         final @Nullable Entity source, final double x, final double y, final double z, final float r, final Level.ExplosionInteraction blockInteraction
+     ) {
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 07af9231..e911099b 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -33,6 +33,27 @@ public interface WaypointTransmitter extends Waypoint {
+         }
+     }
+ 
++    // Paper start - precomputed transmit/receive range overload avoiding O(N^2) AttributeMap lookups
++    static boolean doesSourceIgnoreReceiver(
++        final LivingEntity source,
++        final ServerPlayer receiver,
++        final double sourceTransmitRange,
++        final double receiverReceiveRange
++    ) {
++        if (!receiver.getBukkitEntity().canSee(source.getBukkitEntity())) {
++            return true;
++        }
++        if (receiver.isSpectator()) {
++            return false;
++        }
++        if (!source.isSpectator() && !source.hasIndirectPassenger(receiver)) {
++            final double broadcastRange = Math.min(sourceTransmitRange, receiverReceiveRange);
++            return source.distanceToSqr(receiver) >= Mth.square(broadcastRange);
++        }
++        return true;
++    }
++    // Paper end - precomputed transmit/receive range overload avoiding O(N^2) AttributeMap lookups
++
+     static boolean isChunkVisible(final ChunkPos chunkPos, final ServerPlayer receiver) {
+         // Paper start - rewrite chunk system
+         final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.PlayerChunkLoaderData playerChunkLoader = ((ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer)receiver).moonrise$getChunkLoader();
+@@ -70,6 +91,10 @@ public interface WaypointTransmitter extends Waypoint {
+         void update();
+ 
+         boolean isBroken();
++
++        default boolean isBroken(final double sourceTransmitRange, final double receiverReceiveRange) {
++            return this.isBroken();
++        }
+     }
+ 
+     class EntityAzimuthConnection implements WaypointTransmitter.Connection {
+@@ -93,6 +118,13 @@ public interface WaypointTransmitter extends Waypoint {
+                 || !WaypointTransmitter.isReallyFar(this.source, this.receiver);
+         }
+ 
++        @Override
++        public boolean isBroken(final double sourceTransmitRange, final double receiverReceiveRange) {
++            return WaypointTransmitter.doesSourceIgnoreReceiver(this.source, this.receiver, sourceTransmitRange, receiverReceiveRange)
++                || WaypointTransmitter.isChunkVisible(this.source.chunkPosition(), this.receiver)
++                || !WaypointTransmitter.isReallyFar(this.source, this.receiver);
++        }
++
+         @Override
+         public void connect() {
+             this.receiver.connection.send(ClientboundTrackedWaypointPacket.addWaypointAzimuth(this.source.getUUID(), this.icon, this.lastAngle));
+@@ -155,6 +187,12 @@ public interface WaypointTransmitter extends Waypoint {
+         public boolean isBroken() {
+             return WaypointTransmitter.BlockConnection.super.isBroken() || WaypointTransmitter.doesSourceIgnoreReceiver(this.source, this.receiver);
+         }
++
++        @Override
++        public boolean isBroken(final double sourceTransmitRange, final double receiverReceiveRange) {
++            return WaypointTransmitter.BlockConnection.super.isBroken()
++                || WaypointTransmitter.doesSourceIgnoreReceiver(this.source, this.receiver, sourceTransmitRange, receiverReceiveRange);
++        }
+     }
+ 
+     class EntityChunkConnection implements WaypointTransmitter.ChunkConnection {
+@@ -200,5 +238,12 @@ public interface WaypointTransmitter extends Waypoint {
+                 || WaypointTransmitter.doesSourceIgnoreReceiver(this.source, this.receiver)
+                 || WaypointTransmitter.isChunkVisible(this.lastPosition, this.receiver);
+         }
++
++        @Override
++        public boolean isBroken(final double sourceTransmitRange, final double receiverReceiveRange) {
++            return WaypointTransmitter.ChunkConnection.super.isBroken()
++                || WaypointTransmitter.doesSourceIgnoreReceiver(this.source, this.receiver, sourceTransmitRange, receiverReceiveRange)
++                || WaypointTransmitter.isChunkVisible(this.lastPosition, this.receiver);
++        }
+     }
+ }

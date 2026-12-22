@@ -15,7 +15,15 @@ import org.junit.platform.suite.api.Suite;
     SimulationOnlyRegionizerTest.class,
     CrossRegionFlightAndDisconnectSafetyTest.class,
     RegionShellPoolTest.class,
-    LevelTicksSplitSafetyTest.class
+    LevelTicksSplitSafetyTest.class,
+    ContextualRegionSplitTest.class,
+    RegionLocalLifecycleTest.class,
+    LoadGatedCausalMergeTest.class,
+    SpatialNearestPlayerParityTest.class,
+    CoalescedWaypointAndNonBlockingClipTest.class,
+    BorrowedEdfWorkStealTest.class,
+    SingleThreadHotPathParityTest.class,
+    SingleThreadHotPathRound2Test.class
 })
 public class GoldLeafThreadingTestSuite {
 }
