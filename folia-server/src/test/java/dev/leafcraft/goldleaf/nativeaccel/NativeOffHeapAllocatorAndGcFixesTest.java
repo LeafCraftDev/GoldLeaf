@@ -189,19 +189,20 @@ class NativeOffHeapAllocatorAndGcFixesTest {
         final long nativeBefore = NativeOffHeapAllocator.liveAllocatedBytes();
 
         final int slabBytes = 4 * 1024 * 1024;
+        final int expectedCpuSlabBytes = 2 * 1024 * 1024; // ADR-062: CPU residency slabs cap at 2 MiB
         final GoldLeafActivePinnedArena arena = new GoldLeafActivePinnedArena(slabBytes, 16L * 1024L * 1024L, 2);
         final GoldLeafActivePinnedArena.ActiveSlab slab = arena.checkoutWriterSlab(-1, 4096);
         try {
             assertFalse(slab.isPinned());
             assertTrue(slab.buffer().isDirect());
-            assertEquals(slabBytes, slab.capacity());
+            assertEquals(expectedCpuSlabBytes, slab.capacity());
             assertEquals(
                 directBefore,
                 directPoolUsedBytes(),
                 "CPU-fallback ActiveSlab must not reserve JVM DirectByteBuffer Bits memory"
             );
             assertTrue(
-                NativeOffHeapAllocator.liveAllocatedBytes() >= nativeBefore + slabBytes,
+                NativeOffHeapAllocator.liveAllocatedBytes() >= nativeBefore + expectedCpuSlabBytes,
                 "CPU-fallback ActiveSlab must allocate via NativeOffHeapAllocator"
             );
         } finally {

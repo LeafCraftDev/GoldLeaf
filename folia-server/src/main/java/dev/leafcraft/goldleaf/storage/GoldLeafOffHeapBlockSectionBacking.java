@@ -6026,13 +6026,13 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
                 return 0;
             }
         }
-        if (!SectionLifecycleSpi.strictActiveLcaEnabled()) {
-            final int readThresh = this.hotPromoteReadThreshold;
-            if (readThresh > 0 && !this.outerRingReadOnly && !this.hotReadPromoteReady) {
-                final int hits = ++this.deltaRoaringReadHits;
-                if (hits >= readThresh) {
-                    this.hotReadPromoteReady = true;
-                }
+        // Track hot Delta-Roaring reads for off-heap FLAT_BITPACK promotion even in strict Mode A
+        // (legacy Java-heap promotion remains disabled by shouldPromoteOnHotRead()).
+        final int readThresh = this.hotPromoteReadThreshold;
+        if (readThresh > 0 && !this.outerRingReadOnly && !this.hotReadPromoteReady) {
+            final int hits = ++this.deltaRoaringReadHits;
+            if (hits >= readThresh) {
+                this.hotReadPromoteReady = true;
             }
         }
         LcaDeltaRoaringReadIndex idx = this.readIndex;

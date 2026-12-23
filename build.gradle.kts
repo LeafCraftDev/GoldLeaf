@@ -530,6 +530,7 @@ project(":folia-server") {
     afterEvaluate {
         val unitTestTask = tasks.named<Test>("test")
         unitTestTask.configure {
+            maxHeapSize = "3g"
             finalizedBy(writeInvariantTestReceipt)
             useJUnitPlatform {
                 excludeTags("Slow", "Canary")

@@ -379,6 +379,10 @@ class ParallelMobEngineParityTest {
             final int y = inv.getArgument(1);
             return y == 0 ? Blocks.STONE.defaultBlockState() : Blocks.AIR.defaultBlockState();
         });
+        when(floorSec.paper$getBlockStateByIndex(anyInt())).thenAnswer(inv -> {
+            final int idx = inv.getArgument(0);
+            return floorStates.get(idx & 15, (idx >>> 8) & 15, (idx >>> 4) & 15);
+        });
         final LevelChunk chunk = mock(LevelChunk.class);
         when(chunk.getSectionIndexFromSectionY(anyInt())).thenAnswer(inv -> inv.getArgument(0));
         when(chunk.paper$getSectionCountRaw()).thenReturn(8);
@@ -744,6 +748,10 @@ class ParallelMobEngineParityTest {
         when(sec.getBlockState(anyInt(), anyInt(), anyInt())).thenAnswer(inv ->
             states.get(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2))
         );
+        when(sec.paper$getBlockStateByIndex(anyInt())).thenAnswer(inv -> {
+            final int idx = inv.getArgument(0);
+            return states.get(idx & 15, (idx >>> 8) & 15, (idx >>> 4) & 15);
+        });
 
         final LevelChunk chunk = mock(LevelChunk.class);
         when(chunk.getSectionIndexFromSectionY(anyInt())).thenAnswer(inv -> inv.getArgument(0));

@@ -196,7 +196,7 @@ Live `bamboo` `CCD0` (`8c/8G`) survival runs at `1000p-1600p` dispersed and `500
 2. **Blocking `closeFuture.awaitUninterruptibly()` on Folia `TickThread`s (`S-005`):** During a mass keepalive timeout cohort at `1000p` dispersed, `Connection#disconnect(DisconnectionDetails)` parked `Folia Region Scheduler Thread #3` in `DefaultChannelPromise#awaitUninterruptibly` waiting on saturated Netty EventLoop threads (`5.97s-15.97s` watchdog stalls), cascading into further timeouts.
 
 **Decisions (`0086`, `GoldLeafConfig`):**
-- Raise default `network.connection-packet-ring-size` from `256` to `1024` (power-of-two in `[16, 4096]`, keeping `ConnectionPacketRing.DEFAULT_RING_CAPACITY = 256` for raw SPI defaults).
+- Raise default `network.connection-packet-ring-size` from `256` to `1024` (power-of-two in `[16, 4096]`, updating `docs/INVARIANT_CONTRACTS.json` `CFG-NET-PACKET-RING-SIZE` from `256` to `1024` while keeping `ConnectionPacketRing.DEFAULT_RING_CAPACITY = 256` for raw SPI defaults).
 - Skip `closeFuture.awaitUninterruptibly()` inside `Connection#disconnect(DisconnectionDetails)` when `this.channel.isRegistered()` and the caller is on `channel.eventLoop().inEventLoop()` or `TickThread.isTickThread()` (`S-005`), firing `channel.close()` asynchronously while preserving synchronous `awaitUninterruptibly()` for non-tick shutdown callers.
 
 **Verification:** `ConnectionPacketRingTest`, `:patchStaticAudit` PASS (`2269` hunks), `critique_diff` `CLEAR`, and live `bamboo` `CCD0` re-run (`m2gc3l3_dispersed_vd8_sd4.json`, `m2gc3l3_single_vd8_sd4.json`: `ArrayDeque.addLast` dropped `87 -> 4` dispersed and `61 -> 1` single, `0` watchdogs, `0` timeouts, `0` Full GCs across `400..1600p` dispersed and `300..700p` single).
