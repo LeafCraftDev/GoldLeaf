@@ -132,10 +132,10 @@ index d641bb45..9f39574d 100644
              for (final ServerPlayer player : this.players) {
              // Folia start - region threading
              if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
-diff --git anet/minecraft/server/waypoints/ServerWaypointManager.java bnet/minecraft/server/waypoints/ServerWaypointManager.java
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
 index 41b2e9731..1dfed1031 100644
---- anet/minecraft/server/waypoints/ServerWaypointManager.java
-+++ bnet/minecraft/server/waypoints/ServerWaypointManager.java
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
 @@ -28,6 +28,7 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
          private WaypointTransmitter @org.jspecify.annotations.Nullable [] byPlayerKeys;
          private WaypointTransmitter.Connection @org.jspecify.annotations.Nullable [] byPlayerValues;

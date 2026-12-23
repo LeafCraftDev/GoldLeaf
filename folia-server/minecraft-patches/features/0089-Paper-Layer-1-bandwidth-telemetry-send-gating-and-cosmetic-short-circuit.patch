@@ -4,10 +4,10 @@ Date: Tue, 22 Dec 2026 22:00:00 -0600
 Subject: [PATCH] Paper Layer 1 bandwidth telemetry, RAM-pull holdback, send gating, and cosmetic short-circuit (goldleaf-ADR-063)
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
-index 858927a0..aa737744 100644
+index 64da95b..e12b6a5 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
-@@ -1158,6 +1184,18 @@ public final class RegionizedPlayerChunkLoader {
+@@ -1184,6 +1184,18 @@ public final class RegionizedPlayerChunkLoader {
              if (maxLoadsThisTick > 0) {
                  final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
                  for (int i = 0; i < maxLoadsThisTick; ++i) {
@@ -26,7 +26,50 @@ index 858927a0..aa737744 100644
                      final long chunk = this.loadQueue.dequeueLong();
                      final byte prev = this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_LOADING);
                      if (prev != CHUNK_TICKET_STAGE_NONE) {
-@@ -1275,6 +1318,15 @@ public final class RegionizedPlayerChunkLoader {
+@@ -1197,14 +1209,19 @@ public final class RegionizedPlayerChunkLoader {
+                     chunks.add(chunk);
+                     this.loadingQueue.enqueue(chunk);
+                 }
+-
+-                // here we need to flush tickets, as scheduleChunkLoad requires tickets to be propagated with addTicket = false
+-                this.flushDelayedTicketOps();
+-                // we only need to call scheduleChunkLoad because the loaded ticket level is not enough to start the chunk
+-                // load - only generate ticket levels start anything, but they start generation...
+-                // propagate levels
+-                // Note: this CAN call plugin logic, so it is VITAL that our bookkeeping logic is completely done by the time this is invoked
+-                ((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager.processTicketUpdates();
++                final int actualLoadsThisTick = chunks.size();
++                if (actualLoadsThisTick < maxLoadsThisTick) {
++                    this.chunkLoadTicketLimiter.returnUnused(maxLoadsThisTick - actualLoadsThisTick);
++                }
++                if (actualLoadsThisTick > 0) {
++                    // here we need to flush tickets, as scheduleChunkLoad requires tickets to be propagated with addTicket = false
++                    this.flushDelayedTicketOps();
++                    // we only need to call scheduleChunkLoad because the loaded ticket level is not enough to start the chunk
++                    // load - only generate ticket levels start anything, but they start generation...
++                    // propagate levels
++                    // Note: this CAN call plugin logic, so it is VITAL that our bookkeeping logic is completely done by the time this is invoked
++                    ((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager.processTicketUpdates();
++                }
+ 
+                 if (this.removed) {
+                     // process ticket updates may invoke plugin logic, which may remove this player
+@@ -1212,12 +1229,12 @@ public final class RegionizedPlayerChunkLoader {
+                 }
+ 
+                 // GoldLeaf start - priority-anchored region batch sorting for chunk loads and ghost recalls (ADR-038)
+-                if (regionBatchSortEnabled && maxLoadsThisTick > 1) {
++                if (regionBatchSortEnabled && actualLoadsThisTick > 1) {
+                     dev.leafcraft.goldleaf.storage.RegionRecallBatchSorter.sortPriorityAnchoredByRegion(chunks);
+                 }
+                 // GoldLeaf end - priority-anchored region batch sorting for chunk loads and ghost recalls (ADR-038)
+ 
+-                for (int i = 0; i < maxLoadsThisTick; ++i) {
++                for (int i = 0; i < actualLoadsThisTick; ++i) {
+                     final long queuedLoadChunk = chunks.getLong(i);
+                     final int queuedChunkX = CoordinateUtils.getChunkX(queuedLoadChunk);
+                     final int queuedChunkZ = CoordinateUtils.getChunkZ(queuedLoadChunk);
+@@ -1301,6 +1318,15 @@ public final class RegionizedPlayerChunkLoader {
                  final long chunkKey = this.genQueue.firstLong();
                  final int chunkX = CoordinateUtils.getChunkX(chunkKey);
                  final int chunkZ = CoordinateUtils.getChunkZ(chunkKey);
@@ -42,7 +85,7 @@ index 858927a0..aa737744 100644
                  final ChunkAccess chunk = ((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ);
                  if (chunk.getPersistedStatus() != ChunkStatus.FULL) {
                      // only rate limit actual generations
-@@ -1353,6 +1405,15 @@ public final class RegionizedPlayerChunkLoader {
+@@ -1379,6 +1405,15 @@ public final class RegionizedPlayerChunkLoader {
                  final long pendingSend = this.sendQueue.firstLong();
                  final int pendingSendX = CoordinateUtils.getChunkX(pendingSend);
                  final int pendingSendZ = CoordinateUtils.getChunkZ(pendingSend);
@@ -58,7 +101,7 @@ index 858927a0..aa737744 100644
                  final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(pendingSendX, pendingSendZ);
                  if (!this.areNeighboursGeneratedForSend(pendingSendX, pendingSendZ, 1)) {
                      break;
-@@ -1436,6 +1520,7 @@ public final class RegionizedPlayerChunkLoader {
+@@ -1485,6 +1520,7 @@ public final class RegionizedPlayerChunkLoader {
                  this.sendQueue.dequeueLong();
  
                  this.sendChunk(pendingSendX, pendingSendZ);
@@ -67,7 +110,7 @@ index 858927a0..aa737744 100644
                  if (this.removed) {
                      // sendChunk may invoke plugin logic
 diff --git a/net/minecraft/network/Varint21LengthFieldPrepender.java b/net/minecraft/network/Varint21LengthFieldPrepender.java
-index a3f3684a..632ce81e 100644
+index a3f3684..632ce81 100644
 --- a/net/minecraft/network/Varint21LengthFieldPrepender.java
 +++ b/net/minecraft/network/Varint21LengthFieldPrepender.java
 @@ -21,5 +21,9 @@ public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf>
@@ -81,7 +124,7 @@ index a3f3684a..632ce81e 100644
      }
  }
 diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
-index 82e5a665..154dc0fd 100644
+index eafe7e4..154dc0f 100644
 --- a/net/minecraft/server/level/ServerEntity.java
 +++ b/net/minecraft/server/level/ServerEntity.java
 @@ -279,7 +279,7 @@ public class ServerEntity {
@@ -107,13 +150,15 @@ index 82e5a665..154dc0fd 100644
  
              this.entity.needsSync = false;
 diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
-index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111 100644
+index 1dfed10..0874182 100644
 --- a/net/minecraft/server/waypoints/ServerWaypointManager.java
 +++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
-@@ -180,9 +180,15 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+@@ -179,10 +179,16 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         }
  
          // Coalesce steady-state player movement flushes in dense crowds (>=64 players in one region)
--        // to 10 Hz (64-127p), 6.7 Hz (128-191p), 5 Hz (192-255p), or 4 Hz (256+p) (goldleaf-ADR-051).
+-        // to 10 Hz (64-127p), 6.7 Hz (128-191p), 5 Hz (192-255p), or 4 Hz (256+p), keeping dirty
+-        // flags armed across skipped ticks so zero updates are dropped (goldleaf-ADR-051, ADR-061).
 +        // to 10 Hz (64-127p), 6.7 Hz (128-191p), 5 Hz (192-255p), or 4 Hz (256+p), scaling further
 +        // when send-driven uplink pressure lowers globalSendHeadroom (goldleaf-ADR-051, ADR-063).
          if (localCount >= 64 && localDirtyNonPlayers == null) {
@@ -125,6 +170,6 @@ index 0000000000000000000000000000000000000000..11111111111111111111111111111111
 +            } else if (sendHeadroom < 0.75D) {
 +                stride = Math.min(10, stride * 2);
 +            }
+             final long tick = regionData.world != null ? regionData.world.getGameTime() : 0L;
              if ((tick % stride) != 0L) {
                  return;
-             }
