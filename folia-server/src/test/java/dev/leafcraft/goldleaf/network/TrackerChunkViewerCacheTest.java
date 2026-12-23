@@ -494,6 +494,27 @@ class TrackerChunkViewerCacheTest {
         assertFalse(chunk.goldleaf$isCachedAllTracked());
         assertFalse(out[initialCount + 1]);
         assertEquals(initialCount + (initialCount + 2), fullProbes.get());
+
+        // Monotonic sentChunksAdded invalidates partial cache (!cachedAllTracked),
+        // then becomes a no-op once cachedAllTracked == true (S-001).
+        final long epochBeforePartialAdd = chunk.goldleaf$getSentChunksEpoch();
+        chunk.goldleaf$markSentChunksAdded();
+        assertEquals(epochBeforePartialAdd + 1L, chunk.goldleaf$getSentChunksEpoch());
+
+        assertFalse(TrackerChunkViewerCache.resolveTrackedStatusWithChunkCache(
+            chunk, initialCount + 2, i -> false, i -> true, i -> true, out
+        ));
+        assertTrue(chunk.goldleaf$isCachedAllTracked());
+        final long epochAtAllTracked = chunk.goldleaf$getSentChunksEpoch();
+        chunk.goldleaf$markSentChunksAdded();
+        assertEquals(epochAtAllTracked, chunk.goldleaf$getSentChunksEpoch(),
+            "Monotonic sentChunks.add must not invalidate an already-proven cachedAllTracked==true chunk");
+        assertTrue(chunk.goldleaf$isTrackedCacheValid(initialCount + 2));
+
+        // Unload (markSentChunksChanged) must ALWAYS invalidate even when cachedAllTracked == true.
+        chunk.goldleaf$markSentChunksChanged();
+        assertEquals(epochAtAllTracked + 1L, chunk.goldleaf$getSentChunksEpoch());
+        assertFalse(chunk.goldleaf$isTrackedCacheValid(initialCount + 2));
     }
 
     @Test

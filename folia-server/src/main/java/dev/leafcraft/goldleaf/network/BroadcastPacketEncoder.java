@@ -3,6 +3,7 @@ package dev.leafcraft.goldleaf.network;
 import java.util.Set;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerPlayerConnection;
 import net.minecraft.world.entity.Entity;
 import org.jspecify.annotations.Nullable;
@@ -28,6 +29,24 @@ public interface BroadcastPacketEncoder {
         Set<ServerPlayerConnection> seenBy,
         Packet<? super ClientGamePacketListener> packet
     );
+
+    /**
+     * Attempts to broadcast {@code packet} for {@code entity} to {@code receivers[0..receiverCount)}.
+     *
+     * @param entity        source entity for the broadcast
+     * @param receivers     array of target receivers
+     * @param receiverCount number of valid elements in {@code receivers}
+     * @param packet        packet to serialize once and fan out
+     * @return {@code true} if all receivers were handled, or {@code false} to fall back per-player
+     */
+    default boolean tryBroadcastToPlayers(
+        final Entity entity,
+        final ServerPlayer[] receivers,
+        final int receiverCount,
+        final Packet<? super ClientGamePacketListener> packet
+    ) {
+        return false;
+    }
 
     /**
      * Marks the start of a region-thread entity-tracker tick so implementations can coalesce

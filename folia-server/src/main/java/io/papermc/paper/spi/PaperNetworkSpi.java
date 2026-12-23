@@ -41,6 +41,15 @@ public final class PaperNetworkSpi {
             return false;
         }
 
+        default boolean tryBroadcastToPlayers(
+            final Entity entity,
+            final ServerPlayer[] receivers,
+            final int receiverCount,
+            final Packet<? super ClientGamePacketListener> packet
+        ) {
+            return false;
+        }
+
         default void beginTrackerTickBroadcastBatch() {
         }
 
@@ -162,6 +171,16 @@ public final class PaperNetworkSpi {
     ) {
         final Provider p = provider;
         return p != null && p.tryBroadcast(entity, seenBy, packet);
+    }
+
+    public static boolean tryBroadcastToPlayers(
+        final Entity entity,
+        final ServerPlayer[] receivers,
+        final int receiverCount,
+        final Packet<? super ClientGamePacketListener> packet
+    ) {
+        final Provider p = provider;
+        return p != null && p.tryBroadcastToPlayers(entity, receivers, receiverCount, packet);
     }
 
     public static void beginTrackerTickBroadcastBatch() {

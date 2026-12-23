@@ -278,6 +278,7 @@ class BroadcastPacketEncoderTest {
             org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket.class),
             org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket.class),
             org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundDamageEventPacket.class),
+            org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket.class),
             org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket.class)
         )) {
             assertTrue(SharedBroadcastPacketEncoder.isEligiblePacket(survivalPkt),

@@ -46,6 +46,7 @@ import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerPlayer;
@@ -2140,6 +2141,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             || packet instanceof ClientboundSwingAnimationPacket
             || packet instanceof ClientboundHurtAnimationPacket
             || packet instanceof ClientboundDamageEventPacket
+            || packet instanceof ClientboundTrackedWaypointPacket
             || packet instanceof ClientboundUpdateAttributesPacket;
     }
 
@@ -2690,6 +2692,117 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
             LOGGER.warn("Falling back to per-player packet send after interceptor inspection error", t);
             return true;
+        }
+    }
+
+    @Override
+    public boolean tryBroadcastToPlayers(
+        final Entity entity,
+        final ServerPlayer[] receivers,
+        final int receiverCount,
+        final Packet<? super ClientGamePacketListener> packet
+    ) {
+        final int threshold = GoldLeafConfig.get().network.entityTrackerSharedBroadcastThreshold;
+        if (threshold <= 0
+            || receiverCount < threshold
+            || !this.useDefaultChannelFastPath
+            || this.cachedPlayProtocol == null
+            || !isEligiblePacket(packet)) {
+            return false;
+        }
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        if (batch.depth <= 0) {
+            return false;
+        }
+        final long currentEpoch = batch.batchEpoch;
+        batch.ensureViewerCapacity(receiverCount);
+        final ServerPlayerConnection[] viewers = batch.viewerScratch;
+        final Channel[] channels = batch.channelScratch;
+        final ChannelBroadcastState[] states = batch.stateScratch;
+        int count = 0;
+        int eligibleCount = 0;
+        int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+        int preFrameCount = 0;
+        try {
+            for (int i = 0; i < receiverCount; i++) {
+                final ServerPlayer sp = receivers[i];
+                if (sp == null || sp.isShardReplica || sp.connection == null) {
+                    continue;
+                }
+                final ServerPlayerConnection viewer = sp.connection;
+                final Connection conn = sp.connection.connection;
+                Channel ch = null;
+                ChannelBroadcastState st = null;
+                if (conn != null && conn.channel != null) {
+                    try {
+                        final Object rawState = conn.goldleaf$broadcastState;
+                        final ChannelBroadcastState resolved = (rawState instanceof ChannelBroadcastState existing
+                            && existing.checkedEpoch == currentEpoch)
+                            ? existing
+                            : resolveConnectionState(conn, conn.channel, currentEpoch);
+                        if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
+                            ch = conn.channel;
+                            st = resolved;
+                            eligibleCount++;
+                            if (resolved.canPreFrame && resolved.prependerCtx != null) {
+                                if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
+                                    primaryThreshold = resolved.compressionThreshold;
+                                }
+                                if (resolved.compressionThreshold == primaryThreshold) {
+                                    preFrameCount++;
+                                }
+                            }
+                        }
+                    } catch (final Throwable t) {
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
+                        LOGGER.warn("Falling back to per-player packet send after channel inspection error", t);
+                    }
+                }
+                viewers[count] = viewer;
+                channels[count] = ch;
+                states[count] = st;
+                count++;
+            }
+            if (eligibleCount == 0
+                || !serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+                this.fallbackCount.incrementAndGet();
+                return false;
+            }
+            try {
+                final int slabOffset = batch.framedSlabLen;
+                final int framedLen = preFrameCount > 0
+                    ? frameWirePacketIntoBatch(batch.serializeScratch, primaryThreshold, batch)
+                    : -1;
+                final boolean canUsePreFramed = framedLen > 0;
+                final boolean needsEncoderFallback = eligibleCount > (canUsePreFramed ? preFrameCount : 0);
+                dispatchPreFramedOrFallback(
+                    batch.serializeScratch,
+                    channels,
+                    states,
+                    count,
+                    viewers,
+                    packet,
+                    batch,
+                    currentEpoch,
+                    primaryThreshold,
+                    slabOffset,
+                    framedLen,
+                    canUsePreFramed,
+                    needsEncoderFallback
+                );
+            } finally {
+                batch.serializeScratch.clear();
+            }
+            this.sharedBroadcastCount.incrementAndGet();
+            return true;
+        } finally {
+            for (int i = 0; i < count; i++) {
+                viewers[i] = null;
+                channels[i] = null;
+                states[i] = null;
+            }
         }
     }
 

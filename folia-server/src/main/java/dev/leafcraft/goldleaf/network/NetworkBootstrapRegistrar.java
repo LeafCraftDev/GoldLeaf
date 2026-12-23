@@ -175,6 +175,17 @@ public final class NetworkBootstrapRegistrar {
             }
 
             @Override
+            public boolean tryBroadcastToPlayers(
+                final Entity entity,
+                final ServerPlayer[] receivers,
+                final int receiverCount,
+                final Packet<? super ClientGamePacketListener> packet
+            ) {
+                final BroadcastPacketEncoder encoder = BroadcastPacketEncoder.get();
+                return encoder != null && encoder.tryBroadcastToPlayers(entity, receivers, receiverCount, packet);
+            }
+
+            @Override
             public void beginTrackerTickBroadcastBatch() {
                 final BroadcastPacketEncoder encoder = BroadcastPacketEncoder.get();
                 if (encoder != null) {

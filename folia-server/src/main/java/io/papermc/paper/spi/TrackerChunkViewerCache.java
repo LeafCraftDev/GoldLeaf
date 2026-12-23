@@ -564,6 +564,14 @@ public final class TrackerChunkViewerCache {
         return this.spatialMaxCellZ;
     }
 
+    public int regionTableTotalPlayers() {
+        return this.regionTableTotalPlayers;
+    }
+
+    public int regionTableEligibleCount() {
+        return this.regionTableEligibleCount;
+    }
+
     public int spatialGridW() {
         return this.spatialGridW;
     }
@@ -788,6 +796,59 @@ public final class TrackerChunkViewerCache {
 
     public long totalFullScans() {
         return this.totalFullScans;
+    }
+
+    /**
+     * Checks whether {@code trackedChunk} already has a valid {@code cachedAllTracked == true}
+     * entry for {@code playerCount}, or advances it in {@code O(delta_P)} by probing only
+     * {@code GOLDLEAF_DELTA_ENTER} viewers before callers allocate or populate a
+     * {@link ChunkViewerSnapshot} ({@code goldleaf-ADR-051}, {@code S-001}, {@code S-004}).
+     *
+     * @param trackedChunk     owning chunk carrying cached bitset and delta log
+     * @param chunkX           chunk X coordinate
+     * @param chunkZ           chunk Z coordinate
+     * @param playerCount      current viewer count in {@code VIEW_DISTANCE}
+     * @param chunkMap         owning {@link ChunkMap} for live entering-viewer checks
+     * @param currentWorldData owning region world data for fast tick-thread checks, or {@code null}
+     * @return {@code true} if every non-skip viewer in {@code trackedChunk} is proven tracked on this tick thread
+     */
+    public boolean ensureAllTrackedOrDeltaAdvance(
+        final NearbyPlayers.@Nullable TrackedChunk trackedChunk,
+        final int chunkX,
+        final int chunkZ,
+        final int playerCount,
+        final ChunkMap chunkMap,
+        final @Nullable RegionizedWorldData currentWorldData
+    ) {
+        if (trackedChunk == null) {
+            return false;
+        }
+        if (trackedChunk.goldleaf$isTrackedCacheValid(playerCount)) {
+            return trackedChunk.goldleaf$isCachedAllTracked();
+        }
+        if (!trackedChunk.goldleaf$canDeltaAdvanceAllTracked()) {
+            return false;
+        }
+        final ServerPlayer[] dPlayers = trackedChunk.goldleaf$getDeltaPlayersRaw();
+        final byte[] dOps = trackedChunk.goldleaf$getDeltaOpsRaw();
+        final int dCount = trackedChunk.goldleaf$getDeltaCount();
+        for (int di = 0; di < dCount; di++) {
+            if (dOps[di] != NearbyPlayers.TrackedChunk.GOLDLEAF_DELTA_ENTER) {
+                continue;
+            }
+            final ServerPlayer dp = dPlayers[di];
+            if (dp == null || dp.isShardReplica || dp.connection == null) {
+                continue;
+            }
+            final boolean dpOnTickThread = currentWorldData != null
+                ? (dp.goldleaf$owningWorldData == currentWorldData)
+                : TickThread.isTickThreadFor(dp);
+            if (!dpOnTickThread || !chunkMap.isChunkTracked(dp, chunkX, chunkZ)) {
+                return false;
+            }
+        }
+        trackedChunk.goldleaf$storeTrackedCache(playerCount, true, null);
+        return true;
     }
 
     /**

@@ -280,4 +280,49 @@ class CoalescedWaypointAndNonBlockingClipTest {
         assertEquals(null, localB.paper$waypointConnections);
         verify(mockScheduler, times(1)).scheduleOrExecute(any());
     }
+
+    @Test
+    void entityBlockConnectionSilentAdvanceRespectsBoundsAndCrowdCadenceRetainsDirtyFlags() {
+        final LivingEntity src = mock(LivingEntity.class);
+        final ServerPlayer dst = mock(ServerPlayer.class);
+        final net.minecraft.core.BlockPos start = new net.minecraft.core.BlockPos(10, 64, 10);
+        when(src.blockPosition()).thenReturn(start);
+        final WaypointTransmitter.EntityBlockConnection conn =
+            new WaypointTransmitter.EntityBlockConnection(src, new Waypoint.Icon(), dst);
+
+        // Same position -> no-op (false)
+        assertFalse(conn.tryAdvancePositionSilently(start, 16));
+        // 3-block move within stride bound -> advances lastPosition (true) and subsequent check is no-op
+        final net.minecraft.core.BlockPos near = new net.minecraft.core.BlockPos(12, 64, 11);
+        assertTrue(conn.isWithinManhattan(near, 16));
+        assertTrue(conn.tryAdvancePositionSilently(near, 16));
+        assertFalse(conn.tryAdvancePositionSilently(near, 16));
+        // Teleport > 16 blocks -> rejected without mutating lastPosition (falls back to recreate)
+        final net.minecraft.core.BlockPos far = new net.minecraft.core.BlockPos(100, 64, 100);
+        assertFalse(conn.isWithinManhattan(far, 16));
+        assertFalse(conn.tryAdvancePositionSilently(far, 16));
+
+        // Crowd cadence: 64 players -> stride = 1? Wait: 64 >> 6 = 1; 128 >> 6 = 2 -> odd tick skips while keeping dirty armed.
+        final ServerWaypointManager manager = newEnabledManager();
+        final java.util.ArrayList<ServerPlayer> crowd = new java.util.ArrayList<>(128);
+        for (int i = 0; i < 128; i++) {
+            final ServerPlayer p = mock(ServerPlayer.class);
+            p.paper$waypointDirty = (i == 0);
+            crowd.add(p);
+        }
+        final RegionizedWorldData regionData = mock(RegionizedWorldData.class);
+        final ServerLevel level = mock(ServerLevel.class);
+        when(regionData.getLocalPlayers()).thenReturn(crowd);
+        when(level.getGameTime()).thenReturn(1L); // odd tick with stride=2 -> skipped
+        try {
+            final java.lang.reflect.Field wf = RegionizedWorldData.class.getDeclaredField("world");
+            wf.setAccessible(true);
+            wf.set(regionData, level);
+        } catch (final Exception e) {
+            throw new AssertionError(e);
+        }
+        manager.flushDirtyForRegion(regionData);
+        assertTrue(crowd.get(0).paper$waypointDirty,
+            "Skipped crowd-cadence tick must keep paper$waypointDirty armed for next flush tick");
+    }
 }

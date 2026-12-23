@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GoldLeaf Maintainers <dev@leafcraft.dev>
+Date: Tue, 22 Dec 2026 20:00:00 -0600
+Subject: [PATCH] Paper Layer 1 spatial tracker grid, monotonic sentChunksAdded, and shared waypoint broadcast
+
+diff --git a/home/leaf26/.gemini/antigravity-cli/brain/109345d2-eedc-4f61-8c66-40f1cc57e69d/scratch/m2gc3m-orig/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java b/home/leaf26/RTP/GoldLeaf/folia-server/src/minecraft/java/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+index e9585a4f0..12f72bd38 100644
+--- a/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
++++ b/ca/spottedleaf/moonrise/common/misc/NearbyPlayers.java
+@@ -282,6 +282,13 @@ public final class NearbyPlayers {
+             chunk.goldleaf$markSentChunksChanged();
+         }
+     }
++
++    public void goldleaf$markSentChunksAdded(final long chunkKey) {
++        final TrackedChunk chunk = this.byChunk.get(chunkKey);
++        if (chunk != null) {
++            chunk.goldleaf$markSentChunksAdded();
++        }
++    }
+     // GoldLeaf end - per-chunk sentChunks invalidation hook for cached isChunkTracked (ADR-009, ADR-039)
+ 
+     public static final class TrackedChunk {
+@@ -329,6 +336,13 @@ public final class NearbyPlayers {
+             ++this.goldleaf$sentChunksEpoch;
+         }
+ 
++        public void goldleaf$markSentChunksAdded() {
++            // Monotonic sentChunks.add cannot falsify an already-proven cachedAllTracked==true state (S-001).
++            if (!this.goldleaf$cachedAllTracked) {
++                ++this.goldleaf$sentChunksEpoch;
++            }
++        }
++
+         public long goldleaf$getSentChunksEpoch() {
+             return this.goldleaf$sentChunksEpoch;
+         }
+diff --git a/home/leaf26/.gemini/antigravity-cli/brain/109345d2-eedc-4f61-8c66-40f1cc57e69d/scratch/m2gc3m-orig/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/home/leaf26/RTP/GoldLeaf/folia-server/src/minecraft/java/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 7333862b4..64da95baf 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -642,13 +642,20 @@ public final class RegionizedPlayerChunkLoader {
+                 worldData.getNearbyPlayers().goldleaf$markSentChunksChanged(chunkKey);
+             }
+         }
++
++        private void goldleaf$notifyNearbySentChunksAdded(final long chunkKey) {
++            final io.papermc.paper.threadedregions.RegionizedWorldData worldData = this.world.getCurrentWorldData();
++            if (worldData != null) {
++                worldData.getNearbyPlayers().goldleaf$markSentChunksAdded(chunkKey);
++            }
++        }
+         // GoldLeaf end - notify per-chunk isChunkTracked cache on sentChunks mutation (ADR-009, ADR-039, S-001)
+ 
+         private void sendChunk(final int chunkX, final int chunkZ) {
+             final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+             if (this.sentChunks.add(chunkKey)) {
+                 this.paper$crossSeamWatchEpochs.remove(chunkKey);
+-                this.goldleaf$notifyNearbySentChunksChanged(chunkKey); // GoldLeaf - invalidate chunk isChunkTracked cache
++                this.goldleaf$notifyNearbySentChunksAdded(chunkKey); // GoldLeaf - monotonic sentChunks.add notification
+                 final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder realHolder =
+                     ((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                         .getChunkHolder(chunkX, chunkZ);
+@@ -1400,7 +1407,7 @@ public final class RegionizedPlayerChunkLoader {
+                         // never head-of-line stalls and dispatch post-process + send to the chunk's region thread (F-001).
+                         this.sendQueue.dequeueLong();
+                         if (this.sentChunks.add(pendingSend)) {
+-                            this.goldleaf$notifyNearbySentChunksChanged(pendingSend); // GoldLeaf - invalidate chunk isChunkTracked cache
++                            this.goldleaf$notifyNearbySentChunksAdded(pendingSend); // GoldLeaf - monotonic sentChunks.add notification
+                             final int targetX = pendingSendX;
+                             final int targetZ = pendingSendZ;
+                             boolean sentPacket = true;
+diff --git a/home/leaf26/.gemini/antigravity-cli/brain/109345d2-eedc-4f61-8c66-40f1cc57e69d/scratch/m2gc3m-orig/net/minecraft/server/level/ChunkMap.java b/home/leaf26/RTP/GoldLeaf/folia-server/src/minecraft/java/net/minecraft/server/level/ChunkMap.java
+index 9cce1cdd9..4da43b81b 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1973,6 +1973,10 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                     final boolean viewUnchanged = chunk == lastTrackedChunk
+                         && this.goldleaf$verifiedChunk == chunk
+                         && this.goldleaf$verifiedChunkUpdate == currViewUpdate;
++                    final io.papermc.paper.threadedregions.RegionizedWorldData curWd = ChunkMap.this.level.getCurrentWorldData();
++                    final boolean chunkAllTracked = viewerCache.ensureAllTrackedOrDeltaAdvance(
++                        chunk, entityChunkX, entityChunkZ, playerCount, ChunkMap.this, curWd
++                    );
+ 
+                     // O(1) region-box unchanged-crowd fast path: skips building per-chunk ChunkViewerSnapshot completely (ADR-051).
+                     if (viewUnchanged
+@@ -1982,8 +1986,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         && visibleByDefault
+                         && !entityDeadPlayer
+                         && entityBroadcastAlwaysTrue
+-                        && chunk.goldleaf$isTrackedCacheValid(playerCount)
+-                        && chunk.goldleaf$isCachedAllTracked()
++                        && chunkAllTracked
+                         && viewerCache.isEntityWithinRegionSimpleBox(playerCount, ex, ey, ez, effectiveRange, rangeYSq)) {
+                         this.lastChunkUpdate = currChunkUpdate;
+                         this.goldleaf$lastViewUpdate = currViewUpdate;
+@@ -2009,7 +2012,6 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         final ServerPlayer[] dPlayers = chunk.goldleaf$getDeltaPlayersRaw();
+                         final byte[] dOps = chunk.goldleaf$getDeltaOpsRaw();
+                         final int dCount = chunk.goldleaf$getDeltaCount();
+-                        final io.papermc.paper.threadedregions.RegionizedWorldData curWd = ChunkMap.this.level.getCurrentWorldData();
+                         boolean allEntersReady = true;
+                         for (int di = 0; di < dCount; ++di) {
+                             if (dOps[di] == ca.spottedleaf.moonrise.common.misc.NearbyPlayers.TrackedChunk.GOLDLEAF_DELTA_ENTER) {
+@@ -2034,9 +2036,129 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+                         }
+                     }
+ 
++                    // O(local_cells) 2D spatial grid fast path BEFORE viewerCache.getOrBuild (ADR-051, S-001):
++                    // Provably exact bijection between chunk VIEW_DISTANCE viewers and spatial grid when
++                    // chunkAllTracked && playerCount == regionTableTotalPlayers == regionTableEligibleCount.
++                    if (chunkAllTracked
++                        && viewerCache.isSpatialGridActive()
++                        && visibleByDefault
++                        && !entityDeadPlayer
++                        && (entityAsPlayer == null || !entityAsPlayer.isShardReplica)
++                        && entityBroadcastAlwaysTrue
++                        && !stormActive
++                        && playerCount == viewerCache.regionTableTotalPlayers()
++                        && playerCount == viewerCache.regionTableEligibleCount()
++                        && io.papermc.paper.event.player.PlayerTrackEntityEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                        final ChunkMap.VersionedSeenBySet vSeenBySpatial = this.goldleaf$versionedSeenBy;
++                        final long[] prevSeenBits = vSeenBySpatial.goldleaf$getDenseBitsRaw();
++                        if (viewerCache.allSeenBitsInEligibleTable(prevSeenBits, vSeenBySpatial.size())) {
++                            org.spigotmc.AsyncCatcher.catchOp("player tracker update"); // Spigot
++                            final int cMinX = viewerCache.spatialMinCellX();
++                            final int cMaxX = viewerCache.spatialMaxCellX();
++                            final int cMinZ = viewerCache.spatialMinCellZ();
++                            final int cMaxZ = viewerCache.spatialMaxCellZ();
++                            final int qMinX = Math.max(cMinX, Math.floorDiv((int) Math.floor(ex - effectiveRange), io.papermc.paper.spi.TrackerChunkViewerCache.SPATIAL_CELL_SIZE));
++                            final int qMaxX = Math.min(cMaxX, Math.floorDiv((int) Math.floor(ex + effectiveRange), io.papermc.paper.spi.TrackerChunkViewerCache.SPATIAL_CELL_SIZE));
++                            final int qMinZ = Math.max(cMinZ, Math.floorDiv((int) Math.floor(ez - effectiveRange), io.papermc.paper.spi.TrackerChunkViewerCache.SPATIAL_CELL_SIZE));
++                            final int qMaxZ = Math.min(cMaxZ, Math.floorDiv((int) Math.floor(ez + effectiveRange), io.papermc.paper.spi.TrackerChunkViewerCache.SPATIAL_CELL_SIZE));
++                            final long[] inRangeBits = viewerCache.acquireZeroedScratchInRangeBits();
++                            final int gridW = viewerCache.spatialGridW();
++                            final int[] cellOffsets = viewerCache.spatialCellOffsets();
++                            final int[] gSlots = viewerCache.gridSlots();
++                            final double[] gX = viewerCache.gridX();
++                            final double[] gY = viewerCache.gridY();
++                            final double[] gZ = viewerCache.gridZ();
++                            final int[] gVd = viewerCache.gridVdBlocks();
++                            final ServerPlayer[] gPlayers = viewerCache.gridPlayers();
++                            int inRangeCount = 0;
++                            if (qMinX <= qMaxX && qMinZ <= qMaxZ) {
++                                for (int cz = qMinZ; cz <= qMaxZ; ++cz) {
++                                    final int rowBase = (cz - cMinZ) * gridW;
++                                    for (int cx = qMinX; cx <= qMaxX; ++cx) {
++                                        final int cellIdx = rowBase + (cx - cMinX);
++                                        final int start = cellOffsets[cellIdx];
++                                        final int end = cellOffsets[cellIdx + 1];
++                                        for (int gi = start; gi < end; ++gi) {
++                                            if (gPlayers[gi] == this.entity) {
++                                                continue;
++                                            }
++                                            final double dx = gX[gi] - ex;
++                                            final double dz = gZ[gi] - ez;
++                                            final double visibleRange = Math.min(effectiveRange, gVd[gi]);
++                                            if ((dx * dx + dz * dz) > (visibleRange * visibleRange)) {
++                                                continue;
++                                            }
++                                            if (rangeYSq >= 0.0D) {
++                                                final double dy = gY[gi] - ey;
++                                                if ((dy * dy) > rangeYSq) {
++                                                    continue;
++                                                }
++                                            }
++                                            final int slot = gSlots[gi];
++                                            inRangeBits[slot >>> 6] |= (1L << slot);
++                                            inRangeCount++;
++                                        }
++                                    }
++                                }
++                            }
++                            final int words = viewerCache.eligibleSlotWords();
++                            final ServerPlayer[] pBySlot = viewerCache.playerBySlot();
++                            final ServerPlayerConnection[] cBySlot = viewerCache.connBySlot();
++                            final int prevLen = prevSeenBits != null ? prevSeenBits.length : 0;
++                            for (int w = 0; w < words; ++w) {
++                                final long want = inRangeBits[w];
++                                final long have = w < prevLen ? prevSeenBits[w] : 0L;
++                                long toAdd = want & ~have;
++                                long toRem = have & ~want;
++                                final int base = w << 6;
++                                while (toAdd != 0L) {
++                                    final int bit = Long.numberOfTrailingZeros(toAdd);
++                                    toAdd &= toAdd - 1L;
++                                    final int slot = base + bit;
++                                    final ServerPlayer vp = pBySlot[slot];
++                                    final ServerPlayerConnection vc = cBySlot[slot];
++                                    if (vp != null && vc != null && vSeenBySpatial.add(vc)) {
++                                        this.serverEntity.addPairing(vp);
++                                        if (this.seenBy.size() == 1) {
++                                            ChunkMap.this.level.debugSynchronizers().registerEntity(this.entity);
++                                        }
++                                        ChunkMap.this.level.debugSynchronizers().startTrackingEntity(vp, this.entity);
++                                        this.serverEntity.onPlayerAdd();
++                                    }
++                                }
++                                while (toRem != 0L) {
++                                    final int bit = Long.numberOfTrailingZeros(toRem);
++                                    toRem &= toRem - 1L;
++                                    final int slot = base + bit;
++                                    final ServerPlayer vp = pBySlot[slot];
++                                    if (vp != null) {
++                                        this.removePlayer(vp);
++                                    }
++                                }
++                            }
++                            this.goldleaf$hasDeferredPairing = false;
++                            this.goldleaf$lastViewUpdate = currViewUpdate;
++                            this.goldleaf$lastViewLeaveCount = currViewLeaveCount;
++                            final int expectedNonSelf = entityIsPlayer ? Math.max(0, playerCount - 1) : playerCount;
++                            if (inRangeCount == expectedNonSelf && vSeenBySpatial.size() == expectedNonSelf) {
++                                final long verifiedViewUpdate = chunk.goldleaf$getViewDistanceUpdateCount();
++                                this.goldleaf$verifiedSeenByEpoch = vSeenBySpatial.mutationEpoch();
++                                this.goldleaf$verifiedSeenBySize = expectedNonSelf;
++                                this.goldleaf$verifiedChunk = chunk;
++                                this.goldleaf$verifiedChunkUpdate = verifiedViewUpdate;
++                                vSeenBySpatial.goldleaf$markVerifiedChunk(chunk, verifiedViewUpdate);
++                            } else {
++                                this.goldleaf$verifiedChunk = null;
++                                vSeenBySpatial.goldleaf$clearVerifiedChunk();
++                            }
++                            viewerCache.recordSpatialScan();
++                            return;
++                        }
++                    }
++
+                     final io.papermc.paper.spi.TrackerChunkViewerCache.ChunkViewerSnapshot snap = viewerCache.getOrBuild(
+                         entityChunkPos.pack(), entityChunkX, entityChunkZ, chunk, playersRaw, playerCount, ChunkMap.this,
+-                        ChunkMap.this.level.getCurrentWorldData()
++                        curWd
+                     );
+ 
+                     // O(1) unchanged-crowd fast path: provably zero visibility deltas, zero events, zero seenBy mutations.
+diff --git a/home/leaf26/.gemini/antigravity-cli/brain/109345d2-eedc-4f61-8c66-40f1cc57e69d/scratch/m2gc3m-orig/net/minecraft/server/waypoints/ServerWaypointManager.java b/home/leaf26/RTP/GoldLeaf/folia-server/src/minecraft/java/net/minecraft/server/waypoints/ServerWaypointManager.java
+index a9ea053ae..41b2e9731 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -175,6 +175,17 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+             return;
+         }
+ 
++        // Coalesce steady-state player movement flushes in dense crowds (>=64 players in one region)
++        // to 10 Hz (64-127p), 6.7 Hz (128-191p), 5 Hz (192-255p), or 4 Hz (256+p), keeping dirty
++        // flags armed across skipped ticks so zero updates are dropped (goldleaf-ADR-051, ADR-061).
++        if (localCount >= 64 && localDirtyNonPlayers == null) {
++            final int stride = Math.min(5, (localCount >> 6) + 1);
++            final long tick = regionData.world != null ? regionData.world.getGameTime() : 0L;
++            if ((tick % stride) != 0L) {
++                return;
++            }
++        }
++
+         int txDirtyPlayerCount = 0;
+         int anyDirtyPlayerCount = 0;
+         for (int i = 0; i < localCount; ++i) {
+@@ -270,8 +281,61 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<ServerPlayer> dirtyLocalSet = null;
+         WaypointTransmitter[] nonBlockScratch = null;
+ 
+-        // 1. Same-region receivers: zero lambdas, zero TickThread checks, O(1) stationary-source
+-        //    EntityBlockConnection skip, precomputed visibility/range fast path, and pair deduplication.
++        final ReceiverConnections[] receiverConns = new ReceiverConnections[localCount];
++        for (int d = 0; d < localCount; ++d) {
++            if (receiving[d]) {
++                receiverConns[d] = this.getOrCreatePerPlayerMap(localArr[d]);
++            }
++        }
++
++        // 1a. Encode-once shared ClientboundTrackedWaypointPacket broadcast for standard dirty
++        //     transmitters moving <= 16 blocks across verified EntityBlockConnections (ADR-051).
++        final boolean[] txBatchHandled = finalDirtyTxCount > 0 ? new boolean[finalDirtyTxCount] : null;
++        if (finalDirtyTxCount > 0 && localCount >= 4) {
++            final ServerPlayer[] batchReceivers = new ServerPlayer[localCount];
++            for (int k = 0; k < finalDirtyTxCount; ++k) {
++                final int s = dirtyLocalIndices[k];
++                if (!standardTx[s]) {
++                    continue;
++                }
++                final ServerPlayer src = dirtyLocalTransmitters[k];
++                final net.minecraft.core.BlockPos srcPos = src.blockPosition();
++                int batchCount = 0;
++                for (int d = 0; d < localCount; ++d) {
++                    if (d == s || !receiving[d] || !standardRx[d]) {
++                        continue;
++                    }
++                    final ReceiverConnections rc = receiverConns[d];
++                    final WaypointTransmitter.Connection existing = rc.get(src);
++                    if (existing instanceof WaypointTransmitter.EntityBlockConnection blockConn
++                        && blockConn.isWithinManhattan(srcPos, 16)) {
++                        if (blockConn.tryAdvancePositionSilently(srcPos, 16)) {
++                            batchReceivers[batchCount++] = localArr[d];
++                        }
++                    } else {
++                        this.updateOrCreateConnectionFast(
++                            localArr[d], rc, src, dirtyLocalTxRanges[k], rxRanges[d], false, false, true, true
++                        );
++                    }
++                }
++                if (batchCount > 0) {
++                    final net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket pkt =
++                        net.minecraft.network.protocol.game.ClientboundTrackedWaypointPacket.updateWaypointPosition(
++                            src.getUUID(), src.waypointIcon(), srcPos
++                        );
++                    if (!io.papermc.paper.spi.PaperNetworkSpi.tryBroadcastToPlayers(src, batchReceivers, batchCount, pkt)) {
++                        for (int j = 0; j < batchCount; ++j) {
++                            batchReceivers[j].connection.send(pkt);
++                        }
++                    }
++                    java.util.Arrays.fill(batchReceivers, 0, batchCount, null);
++                }
++                txBatchHandled[k] = true;
++            }
++        }
++
++        // 1b. Same-region receivers: remaining non-standard transmitters, rxDirty nonBlock/unverified
++        //     checks, and non-player waypoints.
+         for (int d = 0; d < localCount; ++d) {
+             if (!receiving[d]) {
+                 continue;
+@@ -280,13 +344,16 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+             final double dstRx = rxRanges[d];
+             final boolean dstSpec = isSpec[d];
+             final boolean dstStandard = standardRx[d];
+-            final ReceiverConnections rc = this.getOrCreatePerPlayerMap(dst);
++            final ReceiverConnections rc = receiverConns[d];
+ 
+             if (rxDirtyFlags[d]) {
+                 if (dstStandard && allLocalStandardTx && rc.verifiedRegionSignature == regionTxSignature) {
+                     // All stationary local transmitters outside rc.nonBlock are active EntityBlockConnections
+                     // with default 60M range and no vanish/spectator overrides; they cannot break or update.
+                     for (int k = 0; k < finalDirtyTxCount; ++k) {
++                        if (txBatchHandled != null && txBatchHandled[k]) {
++                            continue;
++                        }
+                         final int s = dirtyLocalIndices[k];
+                         if (s == d) {
+                             continue;
+@@ -329,6 +396,13 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+                             continue;
+                         }
+                         final boolean skipIgnore = dstStandard && standardTx[s];
++                        if (skipIgnore && txDirtyFlags[s] && localCount >= 4) {
++                            // Already updated in Pass 1a above; just verify connection exists for regionTxSignature.
++                            if (rc.get(localArr[s]) == null) {
++                                allConnected = false;
++                            }
++                            continue;
++                        }
+                         final boolean connected = this.updateOrCreateConnectionFast(
+                             dst, rc, localArr[s], txRanges[s], dstRx, isSpec[s], dstSpec, txDirtyFlags[s], skipIgnore
+                         );
+@@ -340,6 +414,9 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+                 }
+             } else {
+                 for (int k = 0; k < finalDirtyTxCount; ++k) {
++                    if (dstStandard && txBatchHandled != null && txBatchHandled[k]) {
++                        continue;
++                    }
+                     final int s = dirtyLocalIndices[k];
+                     if (s == d) {
+                         continue;
+diff --git a/home/leaf26/.gemini/antigravity-cli/brain/109345d2-eedc-4f61-8c66-40f1cc57e69d/scratch/m2gc3m-orig/net/minecraft/world/waypoints/WaypointTransmitter.java b/home/leaf26/RTP/GoldLeaf/folia-server/src/minecraft/java/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 0edf4d7fb..20f69679e 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -196,6 +196,19 @@ public interface WaypointTransmitter extends Waypoint {
+             }
+         }
+ 
++        public boolean tryAdvancePositionSilently(final BlockPos currentPosition, final int maxManhattan) {
++            final int dist = currentPosition.distManhattan(this.lastPosition);
++            if (dist > 0 && dist <= maxManhattan) {
++                this.lastPosition = currentPosition;
++                return true;
++            }
++            return false;
++        }
++
++        public boolean isWithinManhattan(final BlockPos currentPosition, final int maxManhattan) {
++            return currentPosition.distManhattan(this.lastPosition) <= maxManhattan;
++        }
++
+         @Override
+         public int distanceManhattan() {
+             return this.lastPosition.distManhattan(this.source.blockPosition());
