@@ -203,6 +203,22 @@ Live `bamboo` `CCD0` (`8c/8G`) survival runs at `1000p-1600p` dispersed and `500
 
 ---
 
+## Amendment (2026-12-22): Per-Channel `PooledByteBufAllocator` SPI and `O(N_region)` `PlayerList` Scaling (`0088`)
+
+Live `bamboo` `24c/48t` (`0-23,32-55`, `12` settlements, `24 GiB`, `1,200p-4,200p`) JFR profiling (`jfr_24c_3000p.jfr`, `11,361` samples) exposed multi-CCD Netty allocator contention and world-global `O(N_world)` scans in `PlayerList`:
+
+1. **Netty `4.2.16` `AdaptiveByteBufAllocator` Cross-CCD Contention:** Accepted channels in `ServerConnectionListener` inherited Netty 4.2's `AdaptiveByteBufAllocator`, whose shared magazines contended on `StampedLock` and `MpmcAtomicArrayQueue` across `16` Epoll I/O threads spanning `3` CCDs (`1,900` / `11,361` samples = `16.7%` of total 24-core server CPU).
+2. **`O(N_world)` Scans in `PlayerList#broadcast` and `PlayerList#saveAll`:** `PlayerList#broadcast` iterated all `3,000` global players on every local sound/event and invoked `CraftPlayer#canSee` (`UUID.equals`) before checking `dimension` or distance (`129` JFR samples). `PlayerList#saveAll(int)` scanned all `3,000` global players calling `TickThread#isTickThreadFor` on every region tick (`19` samples).
+
+**Decisions (`0088`, `PaperNetworkSpi`, `NetworkBootstrapRegistrar`, `GoldLeafConfig`):**
+- Add `PaperNetworkSpi#channelAllocator()` (Layer 1) wired to `GoldLeafConfig.Network#nettyPooledAllocator` (default `true`, ignored when `-Dio.netty.allocator.type` is explicitly set) so `ServerConnectionListener#startTcpServerListener` configures `ChannelOption.ALLOCATOR` to `PooledByteBufAllocator.DEFAULT` (per-thread `PoolThreadCache`).
+- Reorder `PlayerList#broadcast` to evaluate `player != except`, `dimension`, and `distSq < rangeSq` before `canSee`, and use `ServerLevel#moonrise$getNearbyPlayers().getPlayersByChunk(cx, cz, mapType)` (`GENERAL_REALLY_SMALL` `<= 32b`, `GENERAL_SMALL` `<= 144b`, `GENERAL` `<= 512b`) when called on the chunk's owning tick thread (`F-001`, preserving cross-border players within range regardless of client view distance).
+- Iterate `currentRegion.getData().world.getCurrentWorldData().getLocalPlayers()` inside `PlayerList#saveAll(int)` when called from a Folia region tick (`currentRegion != null`).
+
+**Verification:** `:patchStaticAudit` PASS (`2294` hunks, `0` errors, `0` warnings), `:folia-server:checkstyleMain` PASS, `CrossPlayWireGuardTestSuite` + `ConnectionPacketRingTestSuite` + `GoldLeafThreadingTestSuite` PASS (`68` test classes), `critique_diff` `CLEAR`, and live `bamboo` `24c/48t` re-run (`m2gc3n_24c_12s_vd8_sd4.json`, `jfr_24c_3000p.jfr`): `AdaptivePoolingAllocator` dropped `1,900 -> 0` samples (replaced by `PooledByteBufAllocator` at `361` samples = `3.3%`, `-13.4%` total CPU), `PlayerList.saveAll` dropped `19 -> 0`, `2,400p` CPU dropped `18.40c -> 15.67c` (`-14.8%`) at `19.80 TPS`, `3,000p` CPU dropped `24.63c -> 22.75c` with `11/12` regions at `19.53-19.87 TPS`, and `4,195/4,200` players survived with `0` errors and `0` Full GCs.
+
+---
+
 ## References
 
 - Related ADRs & Bug Tracker:

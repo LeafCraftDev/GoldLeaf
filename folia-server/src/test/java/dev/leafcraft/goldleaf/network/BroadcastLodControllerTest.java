@@ -247,4 +247,56 @@ class BroadcastLodControllerTest {
         assertEquals(0, park.totalParkedCount());
         assertEquals(4, worldData.trackerEntities.size());
     }
+
+    @Test
+    void uplinkBudgetHysteresisCombatPinRadiusAndSevereSwingDecimation() {
+        final dev.leafcraft.goldleaf.config.GoldLeafConfig defaults =
+            dev.leafcraft.goldleaf.config.GoldLeafConfig.defaults();
+        assertTrue(defaults.network.nettyPooledAllocator);
+        assertEquals(24, defaults.network.broadcastLodCombatPinRadius);
+        assertEquals(0, defaults.network.uplinkBudgetMbps);
+
+        final BroadcastLodController ctrl = new BroadcastLodController();
+        // Below 75% of 850 Mbps (637.5 Mbps) with low viewers/MSPT stays NORMAL
+        ctrl.beginTrackerTickWithBandwidth(100, 12.0D, true, 512, 384, 30.0D, 22.0D, 24, 64, 24, 850, 500.0D);
+        assertEquals(BroadcastLodController.Mode.NORMAL, ctrl.mode());
+        assertFalse(ctrl.isSevereLoad());
+        assertEquals(
+            BroadcastLodController.PACKET_CRITICAL,
+            ctrl.classifyPacketForCurrentLoad(mock(net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket.class))
+        );
+
+        // Crossing 75% (640 Mbps) engages CROWD_LOD (moderate) even with low CPU MSPT
+        ctrl.beginTrackerTickWithBandwidth(100, 12.0D, true, 512, 384, 30.0D, 22.0D, 24, 64, 24, 850, 640.0D);
+        assertEquals(BroadcastLodController.Mode.CROWD_LOD, ctrl.mode());
+        assertFalse(ctrl.isSevereLoad());
+        // With combatPinRadius=24, 40b combat entity stays in Ring 2 while <=24b stays Ring 1 lossless
+        assertEquals(BroadcastLodController.RING_1, ctrl.ringForDistanceSq(20.0D * 20.0D, true));
+        assertEquals(BroadcastLodController.RING_2, ctrl.ringForDistanceSq(40.0D * 40.0D, true));
+
+        // Crossing 90% (770 Mbps) engages severeLoad -> distant swings/animations decimate while hurt stays critical
+        ctrl.beginTrackerTickWithBandwidth(100, 12.0D, true, 512, 384, 30.0D, 22.0D, 24, 64, 24, 850, 770.0D);
+        assertTrue(ctrl.isSevereLoad());
+        assertEquals(
+            BroadcastLodController.PACKET_COSMETIC_STATELESS,
+            ctrl.classifyPacketForCurrentLoad(mock(net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket.class))
+        );
+        assertEquals(
+            BroadcastLodController.PACKET_COSMETIC_STATELESS,
+            ctrl.classifyPacketForCurrentLoad(mock(ClientboundAnimatePacket.class))
+        );
+        assertEquals(
+            BroadcastLodController.PACKET_CRITICAL,
+            ctrl.classifyPacketForCurrentLoad(mock(ClientboundHurtAnimationPacket.class))
+        );
+
+        // Deadband (65% = 552.5 Mbps): stays in CROWD_LOD without flapping
+        ctrl.beginTrackerTickWithBandwidth(100, 12.0D, true, 512, 384, 30.0D, 22.0D, 24, 64, 24, 850, 552.5D);
+        assertEquals(BroadcastLodController.Mode.CROWD_LOD, ctrl.mode());
+        assertFalse(ctrl.isSevereLoad());
+
+        // Dropping <= 60% (500 Mbps) returns cleanly to NORMAL
+        ctrl.beginTrackerTickWithBandwidth(100, 12.0D, true, 512, 384, 30.0D, 22.0D, 24, 64, 24, 850, 500.0D);
+        assertEquals(BroadcastLodController.Mode.NORMAL, ctrl.mode());
+    }
 }

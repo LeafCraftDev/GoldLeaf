@@ -1,5 +1,6 @@
 package io.papermc.paper.spi;
 
+import io.netty.buffer.ByteBufAllocator;
 import io.papermc.paper.network.ConnectionPacketRing;
 import java.util.List;
 import java.util.Set;
@@ -134,6 +135,17 @@ public final class PaperNetworkSpi {
          */
         default int resolveNettyEventLoopThreads(final int configuredThreads) {
             return configuredThreads;
+        }
+
+        /**
+         * Optional Netty {@link ByteBufAllocator} applied to accepted server channels
+         * (e.g. {@code PooledByteBufAllocator.DEFAULT} to avoid Netty 4.2 {@code AdaptiveByteBufAllocator}
+         * cross-CCD magazine contention).
+         *
+         * @return configured allocator, or {@code null} to keep Netty's default allocator
+         */
+        default @Nullable ByteBufAllocator channelAllocator() {
+            return null;
         }
     }
 
@@ -289,5 +301,10 @@ public final class PaperNetworkSpi {
     public static int resolveNettyEventLoopThreadsOrDefault(final int configuredThreads) {
         final Provider p = provider;
         return p != null ? p.resolveNettyEventLoopThreads(configuredThreads) : configuredThreads;
+    }
+
+    public static @Nullable ByteBufAllocator channelAllocator() {
+        final Provider p = provider;
+        return p != null ? p.channelAllocator() : null;
     }
 }

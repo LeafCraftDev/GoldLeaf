@@ -2,9 +2,11 @@ package dev.leafcraft.goldleaf.network;
 
 import dev.leafcraft.goldleaf.config.GoldLeafConfig;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundAnimatePacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 
@@ -45,6 +47,7 @@ public final class BroadcastLodController {
     private static final int RING2_MODERATE_STRIDE = 2; // 10 Hz
     private static final int RING2_SEVERE_STRIDE = 4;   // 5 Hz
     private static final int RING3_STRIDE = 10;         // 2 Hz
+    private static final long BANDWIDTH_SAMPLE_INTERVAL_NANOS = 250_000_000L;
 
     private Mode mode = Mode.NORMAL;
     private boolean severeLoad;
@@ -55,10 +58,15 @@ public final class BroadcastLodController {
     private double exitMspt = 22.0D;
     private double ring1RadiusSq = 24.0D * 24.0D;
     private double ring2RadiusSq = 64.0D * 64.0D;
+    private double combatPinRadiusSq = 24.0D * 24.0D;
+    private int uplinkBudgetMbps;
 
     private int peakViewersInTick;
     private double lastEwmaMspt;
     private int msptOverloadTicks;
+    private long lastBandwidthSampleNanos;
+    private long lastBandwidthSampleBytes;
+    private double recentBroadcastMbps;
 
     /**
      * Classifies a broadcast-eligible packet as critical (never decimated), cosmetic relative
@@ -73,6 +81,20 @@ public final class BroadcastLodController {
             return PACKET_COSMETIC_STATELESS;
         }
         return PACKET_CRITICAL;
+    }
+
+    /**
+     * Load-aware packet classification: under {@link #isSevereLoad()}, pure-visual arm-swing and
+     * animation packets beyond Ring 1 ({@code >24b}) are classified as stateless cosmetic so close
+     * interactions remain lossless {@code 20 Hz} while distant crowd swings decimate cleanly.
+     */
+    public byte classifyPacketForCurrentLoad(final Packet<?> packet) {
+        if (this.severeLoad
+            && (packet instanceof ClientboundSwingAnimationPacket
+                || packet instanceof ClientboundAnimatePacket)) {
+            return PACKET_COSMETIC_STATELESS;
+        }
+        return classifyPacket(packet);
     }
 
     /**
@@ -118,6 +140,7 @@ public final class BroadcastLodController {
      */
     public void beginTrackerTick(final int regionPlayerCount, final double ewmaMspt) {
         final GoldLeafConfig.Network net = GoldLeafConfig.get().network;
+        final double observedMbps = net.uplinkBudgetMbps > 0 ? this.sampleOutboundBroadcastMbps() : 0.0D;
         this.beginTrackerTickInternal(
             regionPlayerCount,
             ewmaMspt,
@@ -128,8 +151,32 @@ public final class BroadcastLodController {
             net.broadcastLodExitMspt,
             net.broadcastLodRing1Radius,
             net.broadcastLodRing2Radius,
+            net.broadcastLodCombatPinRadius,
+            net.uplinkBudgetMbps,
+            observedMbps,
             MSPT_ENTER_DEBOUNCE_TICKS
         );
+    }
+
+    private double sampleOutboundBroadcastMbps() {
+        final long now = System.nanoTime();
+        final long bytes = SharedBroadcastPacketEncoder.totalWaveOutboundBytes();
+        if (this.lastBandwidthSampleNanos == 0L) {
+            this.lastBandwidthSampleNanos = now;
+            this.lastBandwidthSampleBytes = bytes;
+            return this.recentBroadcastMbps;
+        }
+        final long deltaNanos = now - this.lastBandwidthSampleNanos;
+        if (deltaNanos >= BANDWIDTH_SAMPLE_INTERVAL_NANOS) {
+            final long deltaBytes = Math.max(0L, bytes - this.lastBandwidthSampleBytes);
+            final double instantMbps = (deltaBytes * 8.0D) / (deltaNanos * 1.0E-3D);
+            this.recentBroadcastMbps = this.recentBroadcastMbps <= 0.0D
+                ? instantMbps
+                : (0.5D * this.recentBroadcastMbps + 0.5D * instantMbps);
+            this.lastBandwidthSampleNanos = now;
+            this.lastBandwidthSampleBytes = bytes;
+        }
+        return this.recentBroadcastMbps;
     }
 
     /**
@@ -156,6 +203,45 @@ public final class BroadcastLodController {
             exitMspt,
             ring1Radius,
             ring2Radius,
+            ring2Radius,
+            0,
+            0.0D,
+            1
+        );
+    }
+
+    /**
+     * Deterministic config-parameterized hysteresis update including combat-pin radius and
+     * uplink bandwidth budget feedback for unit tests and telemetry probes.
+     */
+    public void beginTrackerTickWithBandwidth(
+        final int observedViewers,
+        final double ewmaMspt,
+        final boolean enabled,
+        final int enterViewers,
+        final int exitViewers,
+        final double enterMspt,
+        final double exitMspt,
+        final int ring1Radius,
+        final int ring2Radius,
+        final int combatPinRadius,
+        final int uplinkBudgetMbps,
+        final double observedBroadcastMbps
+    ) {
+        this.recentBroadcastMbps = Math.max(0.0D, observedBroadcastMbps);
+        this.beginTrackerTickInternal(
+            observedViewers,
+            ewmaMspt,
+            enabled,
+            enterViewers,
+            exitViewers,
+            enterMspt,
+            exitMspt,
+            ring1Radius,
+            ring2Radius,
+            combatPinRadius,
+            uplinkBudgetMbps,
+            this.recentBroadcastMbps,
             1
         );
     }
@@ -170,6 +256,9 @@ public final class BroadcastLodController {
         final double exitMspt,
         final int ring1Radius,
         final int ring2Radius,
+        final int combatPinRadius,
+        final int uplinkBudgetMbps,
+        final double observedBroadcastMbps,
         final int msptEnterDebounceTicks
     ) {
         this.enabled = enabled;
@@ -179,8 +268,11 @@ public final class BroadcastLodController {
         this.exitMspt = Math.max(1.0D, Math.min(exitMspt, this.enterMspt));
         final double r1 = Math.max(8.0D, ring1Radius);
         final double r2 = Math.max(r1 + 8.0D, ring2Radius);
+        final double rCombat = Math.max(r1, Math.min(r2, combatPinRadius));
         this.ring1RadiusSq = r1 * r1;
         this.ring2RadiusSq = r2 * r2;
+        this.combatPinRadiusSq = rCombat * rCombat;
+        this.uplinkBudgetMbps = Math.max(0, uplinkBudgetMbps);
         this.lastEwmaMspt = ewmaMspt;
 
         final int effectiveViewers = Math.max(observedViewers, this.peakViewersInTick);
@@ -199,19 +291,29 @@ public final class BroadcastLodController {
             this.msptOverloadTicks = 0;
         }
 
+        final boolean uplinkEnter = this.uplinkBudgetMbps > 0
+            && observedBroadcastMbps >= (this.uplinkBudgetMbps * 0.75D);
+        final boolean uplinkSevere = this.uplinkBudgetMbps > 0
+            && observedBroadcastMbps >= (this.uplinkBudgetMbps * 0.90D);
+        final boolean uplinkClear = this.uplinkBudgetMbps <= 0
+            || observedBroadcastMbps <= (this.uplinkBudgetMbps * 0.60D);
+
         if (this.mode == Mode.NORMAL) {
             if (effectiveViewers >= this.enterViewers
-                || this.msptOverloadTicks >= Math.max(1, msptEnterDebounceTicks)) {
+                || this.msptOverloadTicks >= Math.max(1, msptEnterDebounceTicks)
+                || uplinkEnter) {
                 this.mode = Mode.CROWD_LOD;
             }
         } else {
-            if (effectiveViewers <= this.exitViewers && ewmaMspt <= this.exitMspt) {
+            if (effectiveViewers <= this.exitViewers && ewmaMspt <= this.exitMspt && uplinkClear) {
                 this.mode = Mode.NORMAL;
                 this.msptOverloadTicks = 0;
             }
         }
         this.severeLoad = this.mode == Mode.CROWD_LOD
-            && (effectiveViewers >= (this.enterViewers << 1) || ewmaMspt >= (this.enterMspt + 10.0D));
+            && (effectiveViewers >= (this.enterViewers << 1)
+                || ewmaMspt >= (this.enterMspt + 10.0D)
+                || uplinkSevere);
     }
 
     /**
@@ -257,18 +359,29 @@ public final class BroadcastLodController {
         return this.ring1RadiusSq;
     }
 
-    /** Returns the squared horizontal radius in blocks² for Ring 2 (also combat-pinned Ring 1). */
+    /** Returns the squared horizontal radius in blocks² for Ring 2. */
     public double ring2RadiusSq() {
         return this.ring2RadiusSq;
     }
 
+    /** Returns the squared horizontal radius in blocks² for combat-pinned lossless Ring 1 ({@code 20 Hz}). */
+    public double combatPinRadiusSq() {
+        return this.combatPinRadiusSq;
+    }
+
+    /** Returns the most recently sampled EWMA outbound broadcast rate in Mbps. */
+    public double recentBroadcastMbps() {
+        return this.recentBroadcastMbps;
+    }
+
     /** Classifies horizontal squared distance into Ring 1, Ring 2, or Ring 3. */
     public int ringForDistanceSq(final double horizontalDistSq, final boolean combatPinned) {
-        if (horizontalDistSq <= this.ring1RadiusSq) {
+        final double losslessSq = combatPinned ? this.combatPinRadiusSq : this.ring1RadiusSq;
+        if (horizontalDistSq <= losslessSq) {
             return RING_1;
         }
         if (horizontalDistSq <= this.ring2RadiusSq) {
-            return combatPinned ? RING_1 : RING_2;
+            return RING_2;
         }
         return combatPinned ? RING_2 : RING_3;
     }
@@ -295,5 +408,8 @@ public final class BroadcastLodController {
         this.peakViewersInTick = 0;
         this.lastEwmaMspt = 0.0D;
         this.msptOverloadTicks = 0;
+        this.lastBandwidthSampleNanos = 0L;
+        this.lastBandwidthSampleBytes = 0L;
+        this.recentBroadcastMbps = 0.0D;
     }
 }

@@ -1430,6 +1430,184 @@ class BroadcastPacketEncoderTest {
         }
     }
 
+    @Test
+    void concurrentRegionBatchesSharingChannelBroadcastStateNeverCorruptWaveViewerIds() throws Exception {
+        final int totalViewers = 70; // >64 on one EventLoop so localViewerId crosses initial EventLoopBucket capacity (64)
+        final int smallRegionCount = 12; // matches 12-viewer bucket length observed in 4200p AIOOBE
+        final int ticks = 80;
+        final int packetsPerTick = 8;
+
+        final IoHandlerFactory ioFactory = NioIoHandler.newFactory();
+        final EventLoopGroup serverBoss = new MultiThreadIoEventLoopGroup(1, ioFactory);
+        final EventLoopGroup serverWorkers = new MultiThreadIoEventLoopGroup(1, ioFactory);
+        final EventLoopGroup clientGroup = new MultiThreadIoEventLoopGroup(2, ioFactory);
+
+        final List<Channel> serverChannels = new CopyOnWriteArrayList<>();
+        final List<Channel> clientChannels = new ArrayList<>(totalViewers);
+        final CountDownLatch connected = new CountDownLatch(totalViewers);
+        final AtomicInteger[] receivedCounts = new AtomicInteger[totalViewers];
+        final int[] expectedCounts = new int[totalViewers];
+        final CountDownLatch allReceived = new CountDownLatch(totalViewers);
+
+        for (int i = 0; i < totalViewers; i++) {
+            receivedCounts[i] = new AtomicInteger();
+            // Viewers 0..9, 16, and 64 are dispatched by BOTH regions; all 0..69 by Region A.
+            final boolean inSmallRegion = (i < smallRegionCount - 2) || i == 16 || i == 64;
+            expectedCounts[i] = ticks * packetsPerTick * (inSmallRegion ? 2 : 1);
+        }
+
+        Channel serverBind = null;
+        try {
+            final ServerBootstrap sb = new ServerBootstrap()
+                .group(serverBoss, serverWorkers)
+                .channel(NioServerSocketChannel.class)
+                .childOption(ChannelOption.TCP_NODELAY, true)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(final SocketChannel ch) {
+                        ch.pipeline().addLast(HandlerNames.PREPENDER, new Varint21LengthFieldPrepender());
+                        ch.pipeline().addLast(HandlerNames.ENCODER, new ChannelDuplexHandler());
+                        serverChannels.add(ch);
+                        connected.countDown();
+                    }
+                });
+            serverBind = sb.bind("127.0.0.1", 0).sync().channel();
+            final int port = ((InetSocketAddress) serverBind.localAddress()).getPort();
+
+            final AtomicInteger clientIdxGen = new AtomicInteger();
+            final Bootstrap cb = new Bootstrap()
+                .group(clientGroup)
+                .channel(NioSocketChannel.class)
+                .option(ChannelOption.TCP_NODELAY, true)
+                .handler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(final SocketChannel ch) {
+                        final int myIdx = clientIdxGen.getAndIncrement();
+                        final AtomicInteger counter = receivedCounts[myIdx];
+                        final int target = expectedCounts[myIdx];
+                        ch.pipeline().addLast(new Varint21FrameDecoder(null));
+                        ch.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                            @Override
+                            public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
+                                try {
+                                    if (counter.incrementAndGet() == target) {
+                                        allReceived.countDown();
+                                    }
+                                } finally {
+                                    ReferenceCountUtil.safeRelease(msg);
+                                }
+                            }
+                        });
+                    }
+                });
+
+            for (int i = 0; i < totalViewers; i++) {
+                clientChannels.add(cb.connect("127.0.0.1", port).sync().channel());
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (serverChannels.size() <= i && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+            }
+            assertTrue(connected.await(10, TimeUnit.SECONDS));
+
+            final Channel[] regionACh = serverChannels.toArray(new Channel[0]);
+            final SharedBroadcastPacketEncoder.ChannelBroadcastState[] regionASt =
+                new SharedBroadcastPacketEncoder.ChannelBroadcastState[totalViewers];
+            final SharedBroadcastPacketEncoder encoder = SharedBroadcastPacketEncoder.createDefault();
+            encoder.beginTrackerTickBatch();
+            try {
+                final long initEpoch = SharedBroadcastPacketEncoder.currentBatchEpoch();
+                for (int i = 0; i < totalViewers; i++) {
+                    regionASt[i] = SharedBroadcastPacketEncoder.resolveChannelState(regionACh[i], initEpoch);
+                }
+            } finally {
+                encoder.endTrackerTickBatch();
+            }
+
+            final Channel[] regionBCh = new Channel[smallRegionCount];
+            final SharedBroadcastPacketEncoder.ChannelBroadcastState[] regionBSt =
+                new SharedBroadcastPacketEncoder.ChannelBroadcastState[smallRegionCount];
+            for (int i = 0; i < smallRegionCount - 2; i++) {
+                regionBCh[i] = regionACh[i];
+                regionBSt[i] = regionASt[i];
+            }
+            regionBCh[smallRegionCount - 2] = regionACh[16];
+            regionBSt[smallRegionCount - 2] = regionASt[16];
+            regionBCh[smallRegionCount - 1] = regionACh[64];
+            regionBSt[smallRegionCount - 1] = regionASt[64];
+
+            final CountDownLatch startGate = new CountDownLatch(1);
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+            final Thread regionAThread = new Thread(() -> {
+                try {
+                    startGate.await();
+                    final byte[] payload = new byte[] {0x2B, 0x0A, 0x01, 0x02, 0x03};
+                    for (int t = 0; t < ticks && failure.get() == null; t++) {
+                        encoder.beginTrackerTickBatch();
+                        try {
+                            for (int p = 0; p < packetsPerTick; p++) {
+                                SharedBroadcastPacketEncoder.dispatchPayloadToChannels(
+                                    Unpooled.wrappedBuffer(payload), regionACh, regionASt, regionACh.length, null, null
+                                );
+                            }
+                        } finally {
+                            encoder.endTrackerTickBatch();
+                        }
+                    }
+                } catch (final Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }, "region-A-wave-race");
+
+            final Thread regionBThread = new Thread(() -> {
+                try {
+                    startGate.await();
+                    final byte[] payload = new byte[] {0x2B, 0x0B, 0x04, 0x05, 0x06};
+                    for (int t = 0; t < ticks && failure.get() == null; t++) {
+                        encoder.beginTrackerTickBatch();
+                        try {
+                            for (int p = 0; p < packetsPerTick; p++) {
+                                SharedBroadcastPacketEncoder.dispatchPayloadToChannels(
+                                    Unpooled.wrappedBuffer(payload), regionBCh, regionBSt, regionBCh.length, null, null
+                                );
+                            }
+                        } finally {
+                            encoder.endTrackerTickBatch();
+                        }
+                    }
+                } catch (final Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }, "region-B-wave-race");
+
+            regionAThread.start();
+            regionBThread.start();
+            startGate.countDown();
+            regionAThread.join(15_000L);
+            regionBThread.join(15_000L);
+
+            assertNull(failure.get(), () -> "Concurrent region batches threw: " + failure.get());
+            assertTrue(
+                allReceived.await(10, TimeUnit.SECONDS),
+                "All viewers must receive every wave packet without EventLoopBroadcastWave AIOOBE"
+            );
+            for (int i = 0; i < totalViewers; i++) {
+                assertEquals(expectedCounts[i], receivedCounts[i].get(), "Viewer " + i + " delivery count mismatch");
+            }
+        } finally {
+            for (final Channel ch : clientChannels) {
+                ch.close().syncUninterruptibly();
+            }
+            if (serverBind != null) {
+                serverBind.close().syncUninterruptibly();
+            }
+            clientGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+            serverWorkers.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+            serverBoss.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
     private static final class StubPlayerConnection implements ServerPlayerConnection {
         @Override
         public net.minecraft.server.level.ServerPlayer getPlayer() {

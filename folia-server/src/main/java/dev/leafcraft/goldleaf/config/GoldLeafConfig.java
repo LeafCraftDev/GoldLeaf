@@ -1983,6 +1983,22 @@ public final class GoldLeafConfig {
         @Comment("Ring 2 outer radius in blocks ([16, 256], > ring1, default 64).")
         public int broadcastLodRing2Radius = 64;
 
+        @Setting("broadcast-lod-combat-pin-radius")
+        @Comment("Lossless 20 Hz radius in blocks for combat/vehicle-pinned entities under CROWD_LOD\n"
+            + "([ring1, ring2], default 24; keeps close PvP/PvE lossless without pinning 64b towns).")
+        public int broadcastLodCombatPinRadius = 24;
+
+        @Setting("uplink-budget-mbps")
+        @Comment("Optional server outbound broadcast bandwidth budget in Mbps (0 = disabled; e.g. 850 for a\n"
+            + "1 Gbps NIC). Engages CROWD_LOD at 75% and severe distant cosmetic stride at 90%.")
+        public int uplinkBudgetMbps = 0;
+
+        @Setting("netty-pooled-allocator")
+        @Comment("Uses Netty PooledByteBufAllocator on accepted channels instead of Netty 4.2\n"
+            + "AdaptiveByteBufAllocator to avoid cross-CCD magazine contention (default true; ignored\n"
+            + "if -Dio.netty.allocator.type is set).")
+        public boolean nettyPooledAllocator = true;
+
         @Setting("quicksilver-entity-fanout-enabled")
         @Comment("Enables capability-negotiated quicksilver:entity_fanout shard-to-proxy O(N) entity broadcast\n"
             + "waves for Quicksilver proxies (default true; transparent per-viewer fallback on\n"
@@ -4776,6 +4792,19 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml network.broadcast-lod-ring2-radius must be in (ring1, 256], got "
                     + this.network.broadcastLodRing2Radius
+            );
+        }
+        if (this.network.broadcastLodCombatPinRadius < this.network.broadcastLodRing1Radius
+            || this.network.broadcastLodCombatPinRadius > this.network.broadcastLodRing2Radius) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.broadcast-lod-combat-pin-radius must be in [ring1, ring2], got "
+                    + this.network.broadcastLodCombatPinRadius
+            );
+        }
+        if (this.network.uplinkBudgetMbps < 0 || this.network.uplinkBudgetMbps > 100_000) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.uplink-budget-mbps must be in [0, 100000], got "
+                    + this.network.uplinkBudgetMbps
             );
         }
         if (this.network.quicksilverEntityFanoutMinViewers < 2) {

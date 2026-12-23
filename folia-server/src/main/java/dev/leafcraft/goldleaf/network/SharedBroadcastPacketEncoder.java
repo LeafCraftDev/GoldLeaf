@@ -21,8 +21,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.zip.Deflater;
@@ -85,8 +87,10 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
     private static final AttributeKey<ChannelBroadcastState> BROADCAST_STATE_KEY =
         AttributeKey.valueOf("goldleaf.sharedBroadcastState");
     private static final AtomicLong NEXT_BATCH_EPOCH = new AtomicLong();
+    private static final AtomicInteger NEXT_BROADCAST_STATE_HASH = new AtomicInteger();
     private static final AtomicLong GLOBAL_STATE_CHANGE_EPOCH = new AtomicLong(1L);
     private static final AtomicLong TOTAL_FRAMED_SLAB_BYTES = new AtomicLong();
+    private static final LongAdder TOTAL_WAVE_OUTBOUND_BYTES = new LongAdder();
     private static final AtomicLong TOTAL_LOD_DROPPED_DELIVERIES = new AtomicLong();
     private static final ThreadLocal<TrackerBatchState> TRACKER_BATCH =
         ThreadLocal.withInitial(TrackerBatchState::new);
@@ -120,6 +124,10 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         return TOTAL_FRAMED_SLAB_BYTES.get();
     }
 
+    public static long totalWaveOutboundBytes() {
+        return TOTAL_WAVE_OUTBOUND_BYTES.sum();
+    }
+
     public static long totalLodDroppedDeliveries() {
         return TOTAL_LOD_DROPPED_DELIVERIES.get();
     }
@@ -141,11 +149,15 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
     private static final int MAX_RETAINED_DELIVERY_IDS = 262_144;
 
     /**
-     * Per-channel cached Netty pipeline context, pre-framing eligibility, and wave slot stored
-     * directly on {@link Connection#goldleaf$broadcastState} (with {@link Channel#attr} fallback
-     * for raw-channel callers; automatically GC'd on disconnect, {@code S-002}).
+     * Per-channel cached Netty pipeline context and pre-framing eligibility stored directly on
+     * {@link Connection#goldleaf$broadcastState} (with {@link Channel#attr} fallback for
+     * raw-channel callers; automatically GC'd on disconnect, {@code S-002}). Per-tick wave
+     * registration ({@code eventLoopSlot}, {@code localViewerId}) is strictly thread-confined
+     * inside {@link TrackerBatchState} so concurrent region ticks touching a transitioning
+     * connection can never corrupt each other's {@link EventLoopBucket} indices.
      */
     static final class ChannelBroadcastState {
+        final int stateHash = mixStateHash(NEXT_BROADCAST_STATE_HASH.incrementAndGet());
         @Nullable ChannelHandlerContext encoderCtx;
         @Nullable ChannelHandlerContext prependerCtx;
         @Nullable ChannelHandlerContext batchEncryptCtx;
@@ -162,9 +174,15 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         long pipelineIdentitySum;
         long checkedEpoch = Long.MIN_VALUE;
         long lastFlushedBatchEpoch;
-        long waveEpoch;
-        int localViewerId;
-        int eventLoopSlot;
+
+        private static int mixStateHash(int x) {
+            x ^= x >>> 16;
+            x *= 0x7FEB352D;
+            x ^= x >>> 15;
+            x *= 0x846CA68B;
+            x ^= x >>> 16;
+            return x;
+        }
 
         @Nullable ChannelHandlerContext encoderCtx() {
             return this.encoderCtx;
@@ -583,6 +601,11 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
 
         void appendDeliveryForPacket(final int localViewerId, final int slabOffset, final int framedLen) {
+            if (localViewerId < 0 || localViewerId >= this.viewerCount) {
+                throw new IllegalStateException(
+                    "EventLoopBucket localViewerId out of bounds: id=" + localViewerId + ", viewerCount=" + this.viewerCount
+                );
+            }
             if (this.currentPacketOffset != slabOffset) {
                 final int pIdx = this.packetCount;
                 if (pIdx >= this.packetOffsets.length) {
@@ -685,9 +708,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         ServerPlayerConnection[] ring2ViewerScratch = new ServerPlayerConnection[64];
         Channel[] ring2ChannelScratch = new Channel[64];
         ChannelBroadcastState[] ring2StateScratch = new ChannelBroadcastState[64];
-        int[] slotScratch = new int[64];
-        int[] ring2SlotScratch = new int[64];
-        int @Nullable [] activeSlotScratch;
+        long[] groupPackedScratch = new long[64];
         java.util.UUID[] fanOutUuidScratch = new java.util.UUID[64];
         final QuicksilverEntityFanOutSender.TickBatch entityFanOutBatch =
             new QuicksilverEntityFanOutSender.TickBatch(QuicksilverEntityFanOutSender.global());
@@ -731,12 +752,13 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         // GoldLeaf - Region-local parallel broadcast deferral & isolated worker slices (ADR-039, ADR-009, DSN-2)
         private static final int MAX_PARALLEL_SLICES = 8;
         private static final int MIN_DEFERRED_JOBS_FOR_PARALLEL = 32;
+        private static final int INITIAL_WAVE_TABLE_CAPACITY = 128;
+        private static final int MAX_RETAINED_WAVE_TABLE_CAPACITY = 2048;
         boolean parallelDeferEnabled;
         boolean workerSliceMode;
-        int sliceStamp;
-        int[] sliceViewerStamp = new int[64];
-        int[] sliceEventLoopSlot = new int[64];
-        int[] sliceLocalViewerId = new int[64];
+        @Nullable ChannelBroadcastState[] waveKeys = new ChannelBroadcastState[INITIAL_WAVE_TABLE_CAPACITY];
+        long[] waveValues = new long[INITIAL_WAVE_TABLE_CAPACITY];
+        int waveSize;
         ServerPlayerConnection[] fallbackViewers = new ServerPlayerConnection[16];
         @SuppressWarnings("unchecked")
         Packet<? super ClientGamePacketListener>[] fallbackPackets = new Packet[16];
@@ -752,15 +774,85 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         boolean[] deferredUseLod = new boolean[128];
         TrackerBatchState @Nullable [] parallelSlices;
 
-        void ensureSliceViewerCapacity(final int maxSlot) {
-            if (maxSlot >= this.sliceViewerStamp.length) {
-                final int next = Math.min(
-                    MAX_DENSE_BROADCAST_SLOT,
-                    Math.max(maxSlot + 1, this.sliceViewerStamp.length << 1)
-                );
-                this.sliceViewerStamp = Arrays.copyOf(this.sliceViewerStamp, next);
-                this.sliceEventLoopSlot = Arrays.copyOf(this.sliceEventLoopSlot, next);
-                this.sliceLocalViewerId = Arrays.copyOf(this.sliceLocalViewerId, next);
+        long findWaveViewer(final ChannelBroadcastState st) {
+            if (this.waveSize == 0) {
+                return -1L;
+            }
+            final ChannelBroadcastState[] keys = this.waveKeys;
+            final int mask = keys.length - 1;
+            int idx = st.stateHash & mask;
+            while (true) {
+                final ChannelBroadcastState k = keys[idx];
+                if (k == st) {
+                    return this.waveValues[idx];
+                }
+                if (k == null) {
+                    return -1L;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        long getOrRegisterWaveViewer(
+            final ChannelBroadcastState st,
+            final Channel ch,
+            final ChannelHandlerContext prependerCtx,
+            final @Nullable ChannelHandlerContext batchEncryptCtx
+        ) {
+            final ChannelBroadcastState[] keys = this.waveKeys;
+            final int mask = keys.length - 1;
+            int idx = st.stateHash & mask;
+            while (true) {
+                final ChannelBroadcastState k = keys[idx];
+                if (k == st) {
+                    return this.waveValues[idx];
+                }
+                if (k == null) {
+                    final int slot = this.getOrCreateEventLoopSlot(ch.eventLoop());
+                    final int localId = this.buckets[slot].registerViewer(ch, prependerCtx, batchEncryptCtx);
+                    final long packed = (((long) slot) << 32) | (localId & 0xFFFFFFFFL);
+                    keys[idx] = st;
+                    this.waveValues[idx] = packed;
+                    if (++this.waveSize * 2 >= keys.length) {
+                        this.rehashWaveTable();
+                    }
+                    return packed;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        private void rehashWaveTable() {
+            final ChannelBroadcastState[] oldKeys = this.waveKeys;
+            final long[] oldVals = this.waveValues;
+            final int newCap = oldKeys.length << 1;
+            final int newMask = newCap - 1;
+            final ChannelBroadcastState[] newKeys = new ChannelBroadcastState[newCap];
+            final long[] newVals = new long[newCap];
+            for (int i = 0; i < oldKeys.length; i++) {
+                final ChannelBroadcastState k = oldKeys[i];
+                if (k != null) {
+                    int idx = k.stateHash & newMask;
+                    while (newKeys[idx] != null) {
+                        idx = (idx + 1) & newMask;
+                    }
+                    newKeys[idx] = k;
+                    newVals[idx] = oldVals[i];
+                }
+            }
+            this.waveKeys = newKeys;
+            this.waveValues = newVals;
+        }
+
+        void clearWaveTable() {
+            if (this.waveSize > 0) {
+                if (this.waveKeys.length > MAX_RETAINED_WAVE_TABLE_CAPACITY) {
+                    this.waveKeys = new ChannelBroadcastState[INITIAL_WAVE_TABLE_CAPACITY];
+                    this.waveValues = new long[INITIAL_WAVE_TABLE_CAPACITY];
+                } else {
+                    Arrays.fill(this.waveKeys, null);
+                }
+                this.waveSize = 0;
             }
         }
 
@@ -860,18 +952,11 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.bucketCount = 0;
             this.touchedCount = 0;
             this.fallbackCount = 0;
-            if (parent.denseTableMaxSlot >= 0) {
-                this.ensureSliceViewerCapacity(parent.denseTableMaxSlot);
-            }
-            if (++this.sliceStamp == 0) {
-                Arrays.fill(this.sliceViewerStamp, 0);
-                this.sliceStamp = 1;
-            }
+            this.clearWaveTable();
         }
 
         void unbindWorkerSlice() {
             this.activeLod = null;
-            this.activeSlotScratch = null;
             this.denseTableCount = 0;
             this.denseTableMaxSlot = -1;
             this.denseTableGlobalEpoch = Long.MIN_VALUE;
@@ -882,6 +967,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.densePlayerZ = null;
             this.densePresentBits = null;
             this.clearDeferredFallbacks();
+            this.clearWaveTable();
             final int bCount = this.bucketCount;
             for (int i = 0; i < bCount; i++) {
                 this.eventLoops[i] = null;
@@ -1103,8 +1189,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 this.ring2ViewerScratch = new ServerPlayerConnection[next];
                 this.ring2ChannelScratch = new Channel[next];
                 this.ring2StateScratch = new ChannelBroadcastState[next];
-                this.slotScratch = new int[next];
-                this.ring2SlotScratch = new int[next];
+                this.groupPackedScratch = new long[next];
                 this.fanOutUuidScratch = new java.util.UUID[next];
             }
         }
@@ -1584,11 +1669,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
 
             if (batch.depth > 0) {
                 if (batch.workerSliceMode) {
-                    final int[] activeSlots = batch.activeSlotScratch;
-                    final int[] vStamps = batch.sliceViewerStamp;
-                    final int[] vElSlots = batch.sliceEventLoopSlot;
-                    final int[] vLocalIds = batch.sliceLocalViewerId;
-                    final int sStamp = batch.sliceStamp;
                     for (int i = 0; i < count; i++) {
                         final Channel ch = channels[i];
                         final ChannelBroadcastState st = states[i];
@@ -1598,25 +1678,16 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             }
                             continue;
                         }
+                        final ChannelHandlerContext prependerCtx = st.prependerCtx;
+                        final ChannelHandlerContext batchEncryptCtx = st.batchEncryptCtx;
                         if (canUsePreFramed
                             && st.canPreFrame
                             && st.compressionThreshold == primaryThreshold
-                            && st.prependerCtx != null
-                            && activeSlots != null) {
-                            final int dSlot = activeSlots[i];
-                            final int elSlot;
-                            final int localId;
-                            if (vStamps[dSlot] != sStamp) {
-                                elSlot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
-                                localId = batch.buckets[elSlot].registerViewer(ch, st.prependerCtx, st.batchEncryptCtx);
-                                vElSlots[dSlot] = elSlot;
-                                vLocalIds[dSlot] = localId;
-                                vStamps[dSlot] = sStamp;
-                            } else {
-                                elSlot = vElSlots[dSlot];
-                                localId = vLocalIds[dSlot];
-                            }
-                            batch.buckets[elSlot].appendDeliveryForPacket(localId, slabOffset, framedLen);
+                            && prependerCtx != null) {
+                            final long packed = batch.getOrRegisterWaveViewer(st, ch, prependerCtx, batchEncryptCtx);
+                            batch.buckets[(int) (packed >>> 32)].appendDeliveryForPacket(
+                                (int) packed, slabOffset, framedLen
+                            );
                         } else if (viewers != null && i < viewers.length) {
                             batch.recordDeferredFallback(viewers[i], fallbackPacket);
                         }
@@ -1634,19 +1705,15 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             sendFallbackIfPresent(viewers, i, fallbackPacket);
                             continue;
                         }
+                        final ChannelHandlerContext prependerCtx = st.prependerCtx;
+                        final ChannelHandlerContext batchEncryptCtx = st.batchEncryptCtx;
                         if (canUsePreFramed
                             && st.canPreFrame
                             && st.compressionThreshold == primaryThreshold
-                            && st.prependerCtx != null) {
-                            if (st.waveEpoch != currentEpoch) {
-                                final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
-                                final EventLoopBucket bucket = batch.buckets[slot];
-                                st.eventLoopSlot = slot;
-                                st.localViewerId = bucket.registerViewer(ch, st.prependerCtx, st.batchEncryptCtx);
-                                st.waveEpoch = currentEpoch;
-                            }
-                            batch.buckets[st.eventLoopSlot].appendDeliveryForPacket(
-                                st.localViewerId, slabOffset, framedLen
+                            && prependerCtx != null) {
+                            final long packed = batch.getOrRegisterWaveViewer(st, ch, prependerCtx, batchEncryptCtx);
+                            batch.buckets[(int) (packed >>> 32)].appendDeliveryForPacket(
+                                (int) packed, slabOffset, framedLen
                             );
                         } else if (fallbackSharedBuf != null) {
                             writeFallbackSlice(ch, st, fallbackSharedBuf, viewers, i, fallbackPacket);
@@ -1783,6 +1850,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             batch.bucketCount = 0;
             batch.deferredJobCount = 0;
             batch.parallelDeferEnabled = false;
+            batch.clearWaveTable();
         }
     }
 
@@ -1896,7 +1964,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final ServerPlayerConnection[] viewers = batch.viewerScratch;
         final Channel[] channels = batch.channelScratch;
         final ChannelBroadcastState[] states = batch.stateScratch;
-        final int[] slots = batch.slotScratch;
         final long[] seenBits = versionedSeenBy.goldleaf$getDenseBitsRaw();
         final ServerPlayerConnection[] dViewers = batch.denseViewers;
         final Channel[] dChannels = batch.denseEligibleChannels;
@@ -1918,7 +1985,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                         viewers[count] = dViewers[slot];
                         channels[count] = ch;
                         states[count] = st;
-                        slots[count] = slot;
                         count++;
                         if (st != null) {
                             eligibleCount++;
@@ -1952,7 +2018,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     : -1;
                 final boolean canUsePreFramed = framedLen > 0;
                 final boolean needsEncoderFallback = !batch.workerSliceMode && eligibleCount > (canUsePreFramed ? preFrameCount : 0);
-                batch.activeSlotScratch = slots;
                 dispatchPreFramedOrFallback(
                     batch.serializeScratch,
                     channels,
@@ -1969,7 +2034,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     needsEncoderFallback
                 );
             } finally {
-                batch.activeSlotScratch = null;
                 batch.serializeScratch.clear();
             }
             this.sharedBroadcastCount.incrementAndGet();
@@ -2044,6 +2108,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     }
                 }
             }
+            if (tickBytes > 0L) {
+                TOTAL_WAVE_OUTBOUND_BYTES.add(tickBytes);
+            }
             if (regionPlayers > 0) {
                 final var currentRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
                 if (currentRegion != null) {
@@ -2074,6 +2141,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             batch.parallelDeferEnabled = false;
             batch.clearDeferredJobs();
             batch.clearGroups();
+            batch.clearWaveTable();
             for (int i = 0; i < bCount; i++) {
                 batch.eventLoops[i] = null;
                 if (batch.buckets[i] != null) {
@@ -2874,14 +2942,16 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             && this.cachedPlayProtocol != null
             && seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy
             && canUseDenseBroadcastTable(versionedSeenBy, viewerCount, batch)) {
-            final byte pktKind = BroadcastLodController.classifyPacket(packet);
+            final byte pktKind = lod != null
+                ? lod.classifyPacketForCurrentLoad(packet)
+                : BroadcastLodController.classifyPacket(packet);
             final boolean useLod = lod != null
                 && lod.isLodActiveForViewerCount(viewerCount)
                 && pktKind != BroadcastLodController.PACKET_CRITICAL;
             batch.enqueueDeferredJob(entity, versionedSeenBy, viewerCount, packet, pktKind, useLod);
             return true;
         }
-        final byte pktKind = lod != null ? BroadcastLodController.classifyPacket(packet) : BroadcastLodController.PACKET_CRITICAL;
+        final byte pktKind = lod != null ? lod.classifyPacketForCurrentLoad(packet) : BroadcastLodController.PACKET_CRITICAL;
         final boolean lodActive = lod != null
             && pktKind != BroadcastLodController.PACKET_CRITICAL
             && lod.isLodActiveForViewerCount(viewerCount);
@@ -2896,7 +2966,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     final WaveViewerGroup group = resolveOrBuildVerifiedGroup(verifiedChunk, batch, currentEpoch);
                     if (group != null) {
                         final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
-                        final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+                        final double losslessRadiusSq = combatPinned ? lod.combatPinRadiusSq() : lod.ring1RadiusSq();
                         final double ex = entity.getX();
                         final double ez = entity.getZ();
                         boolean canBypassLod = group.isWithinHorizontalRadiusSq(ex, ez, losslessRadiusSq);
@@ -3396,12 +3466,17 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 && selfSt.activeInEpoch
                 && !selfSt.hasInterceptor
                 && selfSt.encoderCtx != null) {
-                if (selfSt.waveEpoch == currentEpoch
-                    && group.containsMember(selfSt.eventLoopSlot, selfSt.localViewerId)) {
-                    excludeSlot = selfSt.eventLoopSlot;
-                    excludeLocalViewerId = selfSt.localViewerId;
-                    excludeIsEligible = true;
-                } else if (group.fallbackCount > 0 && group.fallbackViewers != null) {
+                final long selfPacked = batch.findWaveViewer(selfSt);
+                if (selfPacked >= 0L) {
+                    final int selfSlot = (int) (selfPacked >>> 32);
+                    final int selfLocalId = (int) selfPacked;
+                    if (group.containsMember(selfSlot, selfLocalId)) {
+                        excludeSlot = selfSlot;
+                        excludeLocalViewerId = selfLocalId;
+                        excludeIsEligible = true;
+                    }
+                }
+                if (!excludeIsEligible && group.fallbackCount > 0 && group.fallbackViewers != null) {
                     for (int i = 0; i < group.fallbackCount; i++) {
                         if (group.fallbackViewers[i] == excludeSelfConn && group.fallbackStates != null && group.fallbackStates[i] != null) {
                             excludeIsEligible = true;
@@ -3507,7 +3582,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final TrackerBatchState batch,
         final long currentEpoch
     ) {
-        final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+        final double losslessRadiusSq = combatPinned ? lod.combatPinRadiusSq() : lod.ring1RadiusSq();
         final double ring2RadiusSq = lod.ring2RadiusSq();
         final ChunkLodPartition existing = batch.findLodPartitionForChunk(verifiedChunk, combatPinned);
         if (existing != null
@@ -3552,11 +3627,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             if (resolved.activeInEpoch && !resolved.hasInterceptor && resolved.encoderCtx != null) {
                                 ch = candidate;
                                 st = resolved;
-                                if (resolved.canPreFrame && resolved.prependerCtx != null && resolved.waveEpoch != currentEpoch) {
-                                    final int slot = batch.getOrCreateEventLoopSlot(candidate.eventLoop());
-                                    resolved.eventLoopSlot = slot;
-                                    resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx, resolved.batchEncryptCtx);
-                                    resolved.waveEpoch = currentEpoch;
+                                final ChannelHandlerContext prependerCtx = resolved.prependerCtx;
+                                if (resolved.canPreFrame && prependerCtx != null) {
+                                    batch.getOrRegisterWaveViewer(resolved, candidate, prependerCtx, resolved.batchEncryptCtx);
                                 }
                             }
                         } catch (final Throwable t) {
@@ -3731,7 +3804,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 final ChannelBroadcastState[] dStates = batch.denseEligibleStates;
                 final double[] dPlayerX = batch.densePlayerX;
                 final double[] dPlayerZ = batch.densePlayerZ;
-                final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+                final double losslessRadiusSq = combatPinned ? lod.combatPinRadiusSq() : lod.ring1RadiusSq();
                 final boolean omitEligibleViewers = this.cachedPlayProtocol != null;
                 if (!ring2Due && !ring3Due) {
                     for (int w = 0, wLen = seenBits.length; w < wLen; w++) {
@@ -3756,7 +3829,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             }
                             r1Channels[r1Count] = ch;
                             r1States[r1Count] = st;
-                            batch.slotScratch[r1Count] = slot;
                             r1Count++;
                             if (st != null) {
                                 r1Eligible++;
@@ -3799,7 +3871,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 }
                                 r2Channels[r2Count] = ch;
                                 r2States[r2Count] = st;
-                                batch.ring2SlotScratch[r2Count] = slot;
                                 r2Count++;
                                 if (st != null) {
                                     r2Eligible++;
@@ -3819,7 +3890,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 }
                                 r1Channels[r1Count] = ch;
                                 r1States[r1Count] = st;
-                                batch.slotScratch[r1Count] = slot;
                                 r1Count++;
                                 if (st != null) {
                                     r1Eligible++;
@@ -3840,7 +3910,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
                 cached.ensureStatesResolved(currentEpoch, batch.refreshedPlayersEpoch);
                 final int cachedCount = Math.min(cached.count, r1Viewers.length);
-                final double losslessRadiusSq = combatPinned ? lod.ring2RadiusSq() : lod.ring1RadiusSq();
+                final double losslessRadiusSq = combatPinned ? lod.combatPinRadiusSq() : lod.ring1RadiusSq();
                 final boolean omitEligibleViewers = this.cachedPlayProtocol != null;
                 if (!ring2Due && !ring3Due) {
                     for (int i = 0; i < cachedCount; i++) {
@@ -4016,13 +4086,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
 
             if (r1Count > 0) {
-                batch.activeSlotScratch = batch.slotScratch;
-                final boolean r1Ok;
-                try {
-                    r1Ok = this.dispatchLodSubset(packet, r1Viewers, r1Channels, r1States, r1Count, r1Eligible, r1PrimaryThresh, r1PreFrame, batch, currentEpoch, r1WroteViewers);
-                } finally {
-                    batch.activeSlotScratch = null;
-                }
+                final boolean r1Ok = this.dispatchLodSubset(packet, r1Viewers, r1Channels, r1States, r1Count, r1Eligible, r1PrimaryThresh, r1PreFrame, batch, currentEpoch, r1WroteViewers);
                 if (!r1Ok) {
                     for (final ServerPlayerConnection viewer : seenBy) {
                         if (viewer != null) {
@@ -4037,13 +4101,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
             if (r2Count > 0) {
                 final Packet<? super ClientGamePacketListener> syncPkt = ClientboundEntityPositionSyncPacket.of(entity);
-                batch.activeSlotScratch = batch.ring2SlotScratch;
-                final boolean r2Ok;
-                try {
-                    r2Ok = this.dispatchLodSubset(syncPkt, r2Viewers, r2Channels, r2States, r2Count, r2Eligible, r2PrimaryThresh, r2PreFrame, batch, currentEpoch, r2WroteViewers);
-                } finally {
-                    batch.activeSlotScratch = null;
-                }
+                final boolean r2Ok = this.dispatchLodSubset(syncPkt, r2Viewers, r2Channels, r2States, r2Count, r2Eligible, r2PrimaryThresh, r2PreFrame, batch, currentEpoch, r2WroteViewers);
                 if (!r2Ok) {
                     for (final ServerPlayerConnection viewer : seenBy) {
                         if (viewer != null) {
@@ -4270,12 +4328,17 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 && selfSt.activeInEpoch
                 && !selfSt.hasInterceptor
                 && selfSt.encoderCtx != null) {
-                if (selfSt.waveEpoch == currentEpoch
-                    && group.containsMember(selfSt.eventLoopSlot, selfSt.localViewerId)) {
-                    excludeSlot = selfSt.eventLoopSlot;
-                    excludeLocalViewerId = selfSt.localViewerId;
-                    excludeIsEligible = true;
-                } else if (group.fallbackCount > 0 && group.fallbackViewers != null) {
+                final long selfPacked = batch.findWaveViewer(selfSt);
+                if (selfPacked >= 0L) {
+                    final int selfSlot = (int) (selfPacked >>> 32);
+                    final int selfLocalId = (int) selfPacked;
+                    if (group.containsMember(selfSlot, selfLocalId)) {
+                        excludeSlot = selfSlot;
+                        excludeLocalViewerId = selfLocalId;
+                        excludeIsEligible = true;
+                    }
+                }
+                if (!excludeIsEligible && group.fallbackCount > 0 && group.fallbackViewers != null) {
                     for (int i = 0; i < group.fallbackCount; i++) {
                         if (group.fallbackViewers[i] == excludeSelfConn && group.fallbackStates != null && group.fallbackStates[i] != null) {
                             excludeIsEligible = true;
@@ -4425,17 +4488,13 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 ch = candidate;
                                 st = resolved;
                                 totalEligible++;
-                                if (resolved.canPreFrame && resolved.prependerCtx != null) {
+                                final ChannelHandlerContext prependerCtx = resolved.prependerCtx;
+                                if (resolved.canPreFrame && prependerCtx != null) {
                                     if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
                                         primaryThreshold = resolved.compressionThreshold;
                                     }
                                     if (resolved.compressionThreshold == primaryThreshold) {
-                                        if (resolved.waveEpoch != currentEpoch) {
-                                            final int slot = batch.getOrCreateEventLoopSlot(candidate.eventLoop());
-                                            resolved.eventLoopSlot = slot;
-                                            resolved.localViewerId = batch.buckets[slot].registerViewer(candidate, resolved.prependerCtx, resolved.batchEncryptCtx);
-                                            resolved.waveEpoch = currentEpoch;
-                                        }
+                                        batch.getOrRegisterWaveViewer(resolved, candidate, prependerCtx, resolved.batchEncryptCtx);
                                         preFrameCount++;
                                     }
                                 }
@@ -4489,20 +4548,31 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final int preFrameCount,
         final TrackerBatchState batch
     ) {
-        final int fallbackCount = resolvedCount - preFrameCount;
+        batch.ensureViewerCapacity(resolvedCount);
+        final long[] packedPerViewer = batch.groupPackedScratch;
         final int totalBuckets = batch.bucketCount;
         final int[] countsPerSlot = new int[totalBuckets];
+        int actualPreFrameCount = 0;
         long fpXor = 0L;
         long fpSum = 0L;
         for (int i = 0; i < resolvedCount; i++) {
             final ChannelBroadcastState st = states[i];
+            long packed = -1L;
             if (st != null && st.canPreFrame && st.compressionThreshold == primaryThreshold && st.prependerCtx != null) {
-                countsPerSlot[st.eventLoopSlot]++;
-                final long mix = mixViewerKey(st.eventLoopSlot, st.localViewerId);
+                packed = batch.findWaveViewer(st);
+            }
+            packedPerViewer[i] = packed;
+            if (packed >= 0L) {
+                final int s = (int) (packed >>> 32);
+                final int localId = (int) packed;
+                countsPerSlot[s]++;
+                actualPreFrameCount++;
+                final long mix = mixViewerKey(s, localId);
                 fpXor ^= mix;
                 fpSum += mix;
             }
         }
+        final int fallbackCount = resolvedCount - actualPreFrameCount;
 
         int activeSlots = 0;
         for (int s = 0; s < totalBuckets; s++) {
@@ -4531,15 +4601,15 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         ChannelBroadcastState[] fbStates = fallbackCount > 0 ? new ChannelBroadcastState[fallbackCount] : null;
         int fbPos = 0;
         for (int i = 0; i < resolvedCount; i++) {
-            final ChannelBroadcastState st = states[i];
-            if (st != null && st.canPreFrame && st.compressionThreshold == primaryThreshold && st.prependerCtx != null) {
-                final int s = st.eventLoopSlot;
+            final long packed = packedPerViewer[i];
+            if (packed >= 0L) {
+                final int s = (int) (packed >>> 32);
                 final int idx = slotToIdx[s];
-                members[idx][countsPerSlot[s]++] = st.localViewerId;
+                members[idx][countsPerSlot[s]++] = (int) packed;
             } else if (fbViewers != null) {
                 fbViewers[fbPos] = viewers != null ? viewers[i] : null;
                 fbChannels[fbPos] = channels[i];
-                fbStates[fbPos] = st;
+                fbStates[fbPos] = states[i];
                 fbPos++;
             }
         }
@@ -4618,17 +4688,13 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 continue;
             }
             totalEligible++;
-            if (st.canPreFrame && st.prependerCtx != null) {
+            final ChannelHandlerContext prependerCtx = st.prependerCtx;
+            if (st.canPreFrame && prependerCtx != null) {
                 if (primaryThreshold == INELIGIBLE_COMPRESSION_THRESHOLD) {
                     primaryThreshold = st.compressionThreshold;
                 }
                 if (st.compressionThreshold == primaryThreshold) {
-                    if (st.waveEpoch != currentEpoch) {
-                        final int slot = batch.getOrCreateEventLoopSlot(ch.eventLoop());
-                        st.eventLoopSlot = slot;
-                        st.localViewerId = batch.buckets[slot].registerViewer(ch, st.prependerCtx, st.batchEncryptCtx);
-                        st.waveEpoch = currentEpoch;
-                    }
+                    batch.getOrRegisterWaveViewer(st, ch, prependerCtx, st.batchEncryptCtx);
                     preFrameCount++;
                 }
             }
@@ -4654,11 +4720,16 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
         int excludeSlot = -1;
         int excludeId = -1;
-        if (excludeState != null
-            && excludeState.waveEpoch == batch.batchEpoch
-            && group.containsMember(excludeState.eventLoopSlot, excludeState.localViewerId)) {
-            excludeSlot = excludeState.eventLoopSlot;
-            excludeId = excludeState.localViewerId;
+        if (excludeState != null) {
+            final long excludePacked = batch.findWaveViewer(excludeState);
+            if (excludePacked >= 0L) {
+                final int s = (int) (excludePacked >>> 32);
+                final int id = (int) excludePacked;
+                if (group.containsMember(s, id)) {
+                    excludeSlot = s;
+                    excludeId = id;
+                }
+            }
         }
         for (int s = 0; s < group.bucketCount; s++) {
             final int slot = group.eventLoopSlots[s];

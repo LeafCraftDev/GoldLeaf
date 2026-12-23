@@ -377,6 +377,19 @@ public final class NetworkBootstrapRegistrar {
                     dev.leafcraft.goldleaf.config.HardwareEnvelope.detect()
                 );
             }
+
+            @Override
+            public io.netty.buffer.@Nullable ByteBufAllocator channelAllocator() {
+                final GoldLeafConfig cfg = GoldLeafConfig.get();
+                if (cfg == null || cfg.network == null || !cfg.network.nettyPooledAllocator) {
+                    return null;
+                }
+                final String explicit = System.getProperty("io.netty.allocator.type");
+                if (explicit != null && !explicit.isBlank()) {
+                    return null;
+                }
+                return io.netty.buffer.PooledByteBufAllocator.DEFAULT;
+            }
         });
     }
 }
