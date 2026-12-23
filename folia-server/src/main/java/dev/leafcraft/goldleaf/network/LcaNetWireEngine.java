@@ -87,6 +87,7 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
     public static final int CAP_PROXY_SAFE_STORED_ZLIB = 1 << 4;
     public static final int CAP_ORDERLESS_DICT_AND_MULTICAST = 1 << 5;
     public static final int CAP_LCA_V3_SECTIONS = 1 << 6;
+    public static final int CAP_DICT_ENTITY_WAVE_V1 = 1 << 7;
 
     public static final int ALL_CAPABILITIES =
         CAP_LCA_SECTION_STREAM
@@ -95,7 +96,8 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
             | CAP_DELTA_REVISIT_CACHE
             | CAP_PROXY_SAFE_STORED_ZLIB
             | CAP_ORDERLESS_DICT_AND_MULTICAST
-            | CAP_LCA_V3_SECTIONS;
+            | CAP_LCA_V3_SECTIONS
+            | CAP_DICT_ENTITY_WAVE_V1;
 
     /**
      * Pluggable anti-xray / occlusion sanitizer applied to {@link LcaRemoteStreamCodec.SectionWireSlice}
@@ -489,6 +491,9 @@ public final class LcaNetWireEngine implements ChunkStreamInterceptor, Closeable
             return NegotiatedSession.VANILLA_FALLBACK;
         }
         this.sessions.put(playerId, new PlayerWireSession(negotiated, this.maxSessionCacheChunks));
+        if ((negotiated.activeCapabilities() & CAP_DICT_ENTITY_WAVE_V1) != 0 && DictEntityWaveCodec.isEnabled()) {
+            DictEntityWaveCodec.markNegotiated(playerId, DictEntityWaveCodec.DEFAULT_MAX_RECORDS_PER_WAVE);
+        }
         this.handshakesAccepted.incrementAndGet();
         return negotiated;
     }

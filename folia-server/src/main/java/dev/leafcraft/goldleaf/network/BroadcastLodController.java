@@ -44,13 +44,17 @@ public final class BroadcastLodController {
 
     private static final int COMBAT_PIN_WINDOW_TICKS = 100;
     private static final int MSPT_ENTER_DEBOUNCE_TICKS = 40; // 2 s sustained overload before MSPT-only LOD entry
-    private static final int RING2_MODERATE_STRIDE = 2; // 10 Hz
-    private static final int RING2_SEVERE_STRIDE = 4;   // 5 Hz
-    private static final int RING3_STRIDE = 10;         // 2 Hz
+    private static final int RING2_MODERATE_STRIDE = 2;     // 10 Hz stateless
+    private static final int RING2_SEVERE_STRIDE = 4;       // 5 Hz stateless
+    private static final int RING2_POS_MODERATE_STRIDE = 4; // 5 Hz (41B sync / 4 = 10.2B < 13B delta)
+    private static final int RING2_POS_SEVERE_STRIDE = 6;   // 3.3 Hz (41B sync / 6 = 6.8B, -48% wire)
+    private static final int RING2_POS_UPLINK_STRIDE = 8;   // 2.5 Hz under >=90% WAN pressure (5.1B, -61%)
+    private static final int RING3_STRIDE = 10;             // 2 Hz
     private static final long BANDWIDTH_SAMPLE_INTERVAL_NANOS = 250_000_000L;
 
     private Mode mode = Mode.NORMAL;
     private boolean severeLoad;
+    private boolean uplinkSevereActive;
     private boolean enabled = true;
     private int enterViewers = 128;
     private int exitViewers = 96;
@@ -140,7 +144,14 @@ public final class BroadcastLodController {
      */
     public void beginTrackerTick(final int regionPlayerCount, final double ewmaMspt) {
         final GoldLeafConfig.Network net = GoldLeafConfig.get().network;
-        final double observedMbps = net.uplinkBudgetMbps > 0 ? this.sampleOutboundBroadcastMbps() : 0.0D;
+        final OutboundBandwidthTelemetry.UplinkSnapshot snap = OutboundBandwidthTelemetry.global().snapshot();
+        final int effBudget = snap.effectiveWanBudgetMbps() > 0.0D
+            ? (int) Math.round(snap.effectiveWanBudgetMbps())
+            : (snap.effectiveLanBudgetMbps() > 0.0D ? (int) Math.round(snap.effectiveLanBudgetMbps()) : net.uplinkBudgetMbps);
+        final double observedMbps = snap.isBudgetConstrained()
+            ? Math.max(snap.effectiveWanMbps(), snap.effectiveLanMbps())
+            : (net.uplinkBudgetMbps > 0 ? this.sampleOutboundBroadcastMbps() : 0.0D);
+        this.recentBroadcastMbps = observedMbps;
         this.beginTrackerTickInternal(
             regionPlayerCount,
             ewmaMspt,
@@ -152,7 +163,7 @@ public final class BroadcastLodController {
             net.broadcastLodRing1Radius,
             net.broadcastLodRing2Radius,
             net.broadcastLodCombatPinRadius,
-            net.uplinkBudgetMbps,
+            effBudget,
             observedMbps,
             MSPT_ENTER_DEBOUNCE_TICKS
         );
@@ -298,6 +309,11 @@ public final class BroadcastLodController {
         final boolean uplinkClear = this.uplinkBudgetMbps <= 0
             || observedBroadcastMbps <= (this.uplinkBudgetMbps * 0.60D);
 
+        if (uplinkSevere) {
+            final double tightenedR1 = Math.max(14.0D, Math.min(r1, r1 * 0.70D));
+            this.ring1RadiusSq = tightenedR1 * tightenedR1;
+        }
+
         if (this.mode == Mode.NORMAL) {
             if (effectiveViewers >= this.enterViewers
                 || this.msptOverloadTicks >= Math.max(1, msptEnterDebounceTicks)
@@ -310,6 +326,7 @@ public final class BroadcastLodController {
                 this.msptOverloadTicks = 0;
             }
         }
+        this.uplinkSevereActive = uplinkSevere;
         this.severeLoad = this.mode == Mode.CROWD_LOD
             && (effectiveViewers >= (this.enterViewers << 1)
                 || ewmaMspt >= (this.enterMspt + 10.0D)
@@ -354,6 +371,19 @@ public final class BroadcastLodController {
         return this.severeLoad ? RING2_SEVERE_STRIDE : RING2_MODERATE_STRIDE;
     }
 
+    /**
+     * Returns the Ring 2 tick stride for {@link #PACKET_COSMETIC_POS} updates where skipped delta
+     * moves are replaced by a {@code 41 B} {@code ClientboundEntityPositionSyncPacket}
+     * ({@code goldleaf-ADR-063}): keeps {@code stride >= 4} so decimation strictly reduces wire bytes
+     * instead of amplifying {@code 13 B} move packets into {@code 41 B} sync packets.
+     */
+    public int ring2PosStride() {
+        if (this.uplinkSevereActive) {
+            return RING2_POS_UPLINK_STRIDE;
+        }
+        return this.severeLoad ? RING2_POS_SEVERE_STRIDE : RING2_POS_MODERATE_STRIDE;
+    }
+
     /** Returns the squared horizontal radius in blocks² for lossless Ring 1 ({@code 20 Hz}). */
     public double ring1RadiusSq() {
         return this.ring1RadiusSq;
@@ -391,20 +421,67 @@ public final class BroadcastLodController {
      * rather than synchronizing into periodic burst spikes.
      */
     public boolean shouldDeliverToRing(final int ring, final int entityId, final long gameTime) {
+        return this.shouldDeliverToRing(ring, entityId, gameTime, PACKET_COSMETIC_STATELESS);
+    }
+
+    /**
+     * Packet-kind-aware Ring 1/2/3 stride decision: uses {@link #ring2PosStride()} for
+     * {@link #PACKET_COSMETIC_POS} so {@code 41 B} {@code EntityPositionSyncPacket} catch-ups
+     * strictly reduce outbound wire bandwidth ({@code goldleaf-ADR-063}).
+     */
+    public boolean shouldDeliverToRing(final int ring, final int entityId, final long gameTime, final byte pktKind) {
         if (ring <= RING_1) {
             return true;
         }
-        final long phase = Math.floorMod(gameTime + (long) entityId, 20L);
         if (ring == RING_2) {
-            return (phase % this.ring2Stride()) == 0L;
+            final int stride = pktKind == PACKET_COSMETIC_POS ? this.ring2PosStride() : this.ring2Stride();
+            final long phase = Math.floorMod(gameTime + (long) entityId, (long) stride);
+            return phase == 0L;
         }
-        return (phase % RING3_STRIDE) == 0L;
+        final long phase = Math.floorMod(gameTime + (long) entityId, (long) RING3_STRIDE);
+        return phase == 0L;
+    }
+
+    /**
+     * Returns the progressive recipient cap for dense ambient broadcasts ({@code BLOCK_DESTRUCTION},
+     * ambient {@code SOUND} within {@code <= 32b}; {@code goldleaf-ADR-063}). Listeners within
+     * {@code <= 8b} always bypass this cap ({@code S-001}).
+     */
+    public static int ambientBroadcastMaxRecipients(final int nearbyCount, final double uplinkHeadroom) {
+        if (nearbyCount > 160 || uplinkHeadroom < 0.25D) {
+            return 12;
+        }
+        if (nearbyCount > 96 || uplinkHeadroom < 0.45D) {
+            return 20;
+        }
+        if (nearbyCount > 32 || uplinkHeadroom < 0.75D) {
+            return 32;
+        }
+        return Integer.MAX_VALUE;
+    }
+
+    /**
+     * Returns the progressive radius scale in {@code (0.0, 1.0]} for dense ambient broadcasts
+     * ({@code goldleaf-ADR-063}). Callers clamp effective range to at least {@code 8b} ({@code S-001}).
+     */
+    public static double ambientBroadcastRadiusScale(final int nearbyCount, final double uplinkHeadroom) {
+        if (nearbyCount > 160 || uplinkHeadroom < 0.25D) {
+            return 0.3125D;
+        }
+        if (nearbyCount > 96 || uplinkHeadroom < 0.45D) {
+            return 0.4375D;
+        }
+        if (nearbyCount > 32 || uplinkHeadroom < 0.75D) {
+            return 0.625D;
+        }
+        return 1.0D;
     }
 
     /** Resets hysteresis state on region merge/split/reset ({@code S-002}). */
     public void reset() {
         this.mode = Mode.NORMAL;
         this.severeLoad = false;
+        this.uplinkSevereActive = false;
         this.peakViewersInTick = 0;
         this.lastEwmaMspt = 0.0D;
         this.msptOverloadTicks = 0;

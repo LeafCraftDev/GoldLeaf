@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GoldLeaf <goldleaf@leafcraft.dev>
+Date: Tue, 22 Dec 2026 22:00:00 -0600
+Subject: [PATCH] Paper Layer 1 bandwidth telemetry, RAM-pull holdback, send gating, and cosmetic short-circuit (goldleaf-ADR-063)
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 858927a0..aa737744 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -1158,6 +1184,18 @@ public final class RegionizedPlayerChunkLoader {
+             if (maxLoadsThisTick > 0) {
+                 final LongArrayList chunks = new LongArrayList(maxLoadsThisTick);
+                 for (int i = 0; i < maxLoadsThisTick; ++i) {
++                    // GoldLeaf start - goldleaf-ADR-063 RAM-pull holdback: do not load outer chunks into RAM if send credit is exhausted
++                    final long peekChunk = this.loadQueue.firstLong();
++                    if (this.lastChunkX != Integer.MIN_VALUE && this.lastTickDistance >= 0) {
++                        final int peekX = CoordinateUtils.getChunkX(peekChunk);
++                        final int peekZ = CoordinateUtils.getChunkZ(peekChunk);
++                        final int distCheb = Math.max(Math.abs(peekX - this.lastChunkX), Math.abs(peekZ - this.lastChunkZ));
++                        if (distCheb > this.lastTickDistance + 1
++                            && !io.papermc.paper.spi.PaperNetworkSpi.hasChunkSendCredit(this.player)) {
++                            break;
++                        }
++                    }
++                    // GoldLeaf end
+                     final long chunk = this.loadQueue.dequeueLong();
+                     final byte prev = this.chunkTicketStage.put(chunk, CHUNK_TICKET_STAGE_LOADING);
+                     if (prev != CHUNK_TICKET_STAGE_NONE) {
+@@ -1275,6 +1318,15 @@ public final class RegionizedPlayerChunkLoader {
+                 final long chunkKey = this.genQueue.firstLong();
+                 final int chunkX = CoordinateUtils.getChunkX(chunkKey);
+                 final int chunkZ = CoordinateUtils.getChunkZ(chunkKey);
++                // GoldLeaf start - goldleaf-ADR-063 RAM-pull holdback: defer outer chunk generation when send credit exhausted
++                if (this.lastChunkX != Integer.MIN_VALUE && this.lastTickDistance >= 0) {
++                    final int distCheb = Math.max(Math.abs(chunkX - this.lastChunkX), Math.abs(chunkZ - this.lastChunkZ));
++                    if (distCheb > this.lastTickDistance + 1
++                        && !io.papermc.paper.spi.PaperNetworkSpi.hasChunkSendCredit(this.player)) {
++                        break;
++                    }
++                }
++                // GoldLeaf end
+                 final ChunkAccess chunk = ((ChunkSystemLevel)this.world).moonrise$getAnyChunkIfLoaded(chunkX, chunkZ);
+                 if (chunk.getPersistedStatus() != ChunkStatus.FULL) {
+                     // only rate limit actual generations
+@@ -1353,6 +1405,15 @@ public final class RegionizedPlayerChunkLoader {
+                 final long pendingSend = this.sendQueue.firstLong();
+                 final int pendingSendX = CoordinateUtils.getChunkX(pendingSend);
+                 final int pendingSendZ = CoordinateUtils.getChunkZ(pendingSend);
++                // GoldLeaf start - goldleaf-ADR-063 send-driven compute gating (defer outer-ring post-process/encode/send when bandwidth credit exhausted)
++                if (this.lastChunkX != Integer.MIN_VALUE && this.lastTickDistance >= 0) {
++                    final int distCheb = Math.max(Math.abs(pendingSendX - this.lastChunkX), Math.abs(pendingSendZ - this.lastChunkZ));
++                    if (distCheb > this.lastTickDistance + 1
++                        && !io.papermc.paper.spi.PaperNetworkSpi.hasChunkSendCredit(this.player)) {
++                        break;
++                    }
++                }
++                // GoldLeaf end
+                 final LevelChunk chunk = ((ChunkSystemLevel)this.world).moonrise$getFullChunkIfLoaded(pendingSendX, pendingSendZ);
+                 if (!this.areNeighboursGeneratedForSend(pendingSendX, pendingSendZ, 1)) {
+                     break;
+@@ -1436,6 +1520,7 @@ public final class RegionizedPlayerChunkLoader {
+                 this.sendQueue.dequeueLong();
+ 
+                 this.sendChunk(pendingSendX, pendingSendZ);
++                io.papermc.paper.spi.PaperNetworkSpi.consumeChunkSendCredit(this.player); // GoldLeaf - goldleaf-ADR-063
+ 
+                 if (this.removed) {
+                     // sendChunk may invoke plugin logic
+diff --git a/net/minecraft/network/Varint21LengthFieldPrepender.java b/net/minecraft/network/Varint21LengthFieldPrepender.java
+index a3f3684a..632ce81e 100644
+--- a/net/minecraft/network/Varint21LengthFieldPrepender.java
++++ b/net/minecraft/network/Varint21LengthFieldPrepender.java
+@@ -21,5 +21,9 @@ public class Varint21LengthFieldPrepender extends MessageToByteEncoder<ByteBuf>
+         out.ensureWritable(headerLength + bodyLength);
+         VarInt.write(out, bodyLength);
+         out.writeBytes(msg, msg.readerIndex(), bodyLength);
++        io.papermc.paper.spi.PaperNetworkSpi.recordOutboundWireBytes(
++            io.papermc.paper.spi.PaperNetworkSpi.TRAFFIC_CLASS_INTERACTIVE,
++            headerLength + bodyLength
++        ); // GoldLeaf - goldleaf-ADR-063 exact framed wire byte accounting
+     }
+ }
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 82e5a665..154dc0fd 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -279,7 +279,7 @@ public class ServerEntity {
+                                         )
+                                     )
+                                 );
+-                        } else {
++                        } else if (!io.papermc.paper.spi.PaperNetworkSpi.shouldSkipCosmeticEntitySend(this.entity)) {
+                             this.synchronizer.sendToTrackingPlayers(new ClientboundSetEntityMotionPacket(this.entity.getId(), this.lastSentMovement));
+                         }
+                     }
+@@ -305,8 +305,10 @@ public class ServerEntity {
+ 
+             byte yHeadRot = Mth.packDegrees(this.entity.getYHeadRot());
+             if (Math.abs(yHeadRot - this.lastSentYHeadRot) >= 1) {
+-                this.synchronizer.sendToTrackingPlayers(new ClientboundRotateHeadPacket(this.entity, yHeadRot));
+-                this.lastSentYHeadRot = yHeadRot;
++                if (!io.papermc.paper.spi.PaperNetworkSpi.shouldSkipCosmeticEntitySend(this.entity)) {
++                    this.synchronizer.sendToTrackingPlayers(new ClientboundRotateHeadPacket(this.entity, yHeadRot));
++                    this.lastSentYHeadRot = yHeadRot;
++                }
+             }
+ 
+             this.entity.needsSync = false;
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -180,9 +180,15 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+ 
+         // Coalesce steady-state player movement flushes in dense crowds (>=64 players in one region)
+-        // to 10 Hz (64-127p), 6.7 Hz (128-191p), 5 Hz (192-255p), or 4 Hz (256+p) (goldleaf-ADR-051).
++        // to 10 Hz (64-127p), 6.7 Hz (128-191p), 5 Hz (192-255p), or 4 Hz (256+p), scaling further
++        // when send-driven uplink pressure lowers globalSendHeadroom (goldleaf-ADR-051, ADR-063).
+         if (localCount >= 64 && localDirtyNonPlayers == null) {
+-            final int stride = Math.min(5, (localCount >> 6) + 1);
++            int stride = Math.min(5, (localCount >> 6) + 1);
++            final double sendHeadroom = io.papermc.paper.spi.PaperNetworkSpi.globalSendHeadroom();
++            if (sendHeadroom < 0.25D) {
++                stride = Math.min(20, stride * 4);
++            } else if (sendHeadroom < 0.75D) {
++                stride = Math.min(10, stride * 2);
++            }
+             if ((tick % stride) != 0L) {
+                 return;
+             }

@@ -122,6 +122,8 @@ public final class RegionChunkPacer {
     private DynamicSimulationDistanceController dynamicSimController;
     private ChunkFarmPinEvaluator farmPinEvaluator;
     private final RegionGracefulDegradationController degradationController = new RegionGracefulDegradationController();
+    private final dev.leafcraft.goldleaf.network.RegionBandwidthLimiter bandwidthLimiter =
+        new dev.leafcraft.goldleaf.network.RegionBandwidthLimiter();
     private double regionEwmaMsptMs = Double.NaN;
     private double regionSpikeEnvelopeMsptMs = Double.NaN;
     private long currentTickStartNanos = Long.MIN_VALUE;
@@ -294,6 +296,10 @@ public final class RegionChunkPacer {
         return this.degradationController;
     }
 
+    public dev.leafcraft.goldleaf.network.RegionBandwidthLimiter bandwidthLimiter() {
+        return this.bandwidthLimiter;
+    }
+
     public int sampleEffectiveSimulationDistance(
         final int configuredMaxSim,
         final double heapUsedRatio,
@@ -464,7 +470,11 @@ public final class RegionChunkPacer {
             : 1.0D;
         final double msptScale = computeRegionGenMsptScale(regionEwmaMsptMs);
         final double slabScale = computeOffHeapSlabGenScale(NativeOffHeapAllocator.globalBudgetOccupancyRatio());
-        final double combinedScale = msptScale * slabScale;
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        final double sendScale = (cfg != null && cfg.network != null && cfg.network.sendDrivenComputeGating)
+            ? dev.leafcraft.goldleaf.network.OutboundBandwidthTelemetry.global().snapshot().globalSendHeadroom()
+            : 1.0D;
+        final double combinedScale = msptScale * slabScale * sendScale;
         if (combinedScale <= 0.0D) {
             return new RegionGenBudget(0, 0);
         }

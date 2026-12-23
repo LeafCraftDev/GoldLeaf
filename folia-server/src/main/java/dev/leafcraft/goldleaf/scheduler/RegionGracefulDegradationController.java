@@ -45,6 +45,9 @@ public final class RegionGracefulDegradationController {
     private int netTier;
     private int netEnterDebounceCount;
     private int netPendingTargetTier;
+    private int uplinkGatingTier;
+    private int uplinkEnterDebounceCount;
+    private int uplinkPendingTargetTier;
     private double ewmaBroadcastDeliveries = Double.NaN;
     private double ewmaBroadcastBytes = Double.NaN;
     private long tier0Ticks;
@@ -118,6 +121,10 @@ public final class RegionGracefulDegradationController {
         return this.netTier;
     }
 
+    public int currentUplinkGatingTier() {
+        return this.uplinkGatingTier;
+    }
+
     public double ewmaBroadcastDeliveries() {
         return Double.isFinite(this.ewmaBroadcastDeliveries) ? this.ewmaBroadcastDeliveries : 0.0D;
     }
@@ -160,6 +167,9 @@ public final class RegionGracefulDegradationController {
             this.netTier = 0;
             this.netEnterDebounceCount = 0;
             this.netPendingTargetTier = 0;
+            this.uplinkGatingTier = 0;
+            this.uplinkEnterDebounceCount = 0;
+            this.uplinkPendingTargetTier = 0;
             return;
         }
         final int activeCap = this.playerCrowdVisibilityCap();
@@ -183,9 +193,57 @@ public final class RegionGracefulDegradationController {
         final double projectedDeliveries = this.ewmaBroadcastDeliveries;
         final double projectedBytes = this.ewmaBroadcastBytes;
 
+        final dev.leafcraft.goldleaf.network.OutboundBandwidthTelemetry.UplinkSnapshot uplinkSnap =
+            dev.leafcraft.goldleaf.network.OutboundBandwidthTelemetry.global().snapshot();
+        final boolean sendGatingEnabled =
+            dev.leafcraft.goldleaf.config.GoldLeafConfig.get().network.sendDrivenComputeGating;
+        final int uplinkDesiredUp;
+        final boolean uplinkClearTier2;
+        final boolean uplinkClearTier1;
+        if (uplinkSnap.isBudgetConstrained()) {
+            final double p = uplinkSnap.peakPressureRatio();
+            uplinkDesiredUp = p >= 0.90D ? 2 : (p >= 0.75D ? 1 : 0);
+            uplinkClearTier2 = p < 0.75D;
+            uplinkClearTier1 = p < 0.60D;
+        } else {
+            uplinkDesiredUp = 0;
+            uplinkClearTier2 = true;
+            uplinkClearTier1 = true;
+        }
+
+        if (sendGatingEnabled && uplinkSnap.isBudgetConstrained()) {
+            if (uplinkDesiredUp > this.uplinkGatingTier) {
+                if (this.uplinkEnterDebounceCount == 0) {
+                    this.uplinkPendingTargetTier = uplinkDesiredUp;
+                    this.uplinkEnterDebounceCount = 1;
+                } else {
+                    this.uplinkPendingTargetTier = Math.min(this.uplinkPendingTargetTier, uplinkDesiredUp);
+                    this.uplinkEnterDebounceCount++;
+                }
+                if (this.uplinkEnterDebounceCount >= ENTER_DEBOUNCE_TICKS) {
+                    this.uplinkGatingTier = this.uplinkPendingTargetTier;
+                    this.uplinkEnterDebounceCount = 0;
+                    this.uplinkPendingTargetTier = 0;
+                }
+            } else {
+                this.uplinkEnterDebounceCount = 0;
+                this.uplinkPendingTargetTier = 0;
+                if (this.uplinkGatingTier == 2 && uplinkClearTier2) {
+                    this.uplinkGatingTier = 1;
+                }
+                if (this.uplinkGatingTier == 1 && uplinkClearTier1) {
+                    this.uplinkGatingTier = 0;
+                }
+            }
+        } else {
+            this.uplinkGatingTier = 0;
+            this.uplinkEnterDebounceCount = 0;
+            this.uplinkPendingTargetTier = 0;
+        }
+
         final int desiredUp = Math.max(
-            desiredNetTierUp(projectedDeliveries),
-            desiredNetBytesTierUp(projectedBytes)
+            uplinkDesiredUp,
+            Math.max(desiredNetTierUp(projectedDeliveries), desiredNetBytesTierUp(projectedBytes))
         );
         if (desiredUp > this.netTier) {
             if (this.netEnterDebounceCount == 0) {
@@ -204,11 +262,13 @@ public final class RegionGracefulDegradationController {
             this.netEnterDebounceCount = 0;
             this.netPendingTargetTier = 0;
             if (this.netTier == 2
+                && uplinkClearTier2
                 && projectedDeliveries < NET_TIER_2_EXIT_DELIVERIES
                 && projectedBytes < NET_TIER_2_EXIT_BYTES) {
                 this.netTier = 1;
             }
             if (this.netTier == 1
+                && uplinkClearTier1
                 && projectedDeliveries < NET_TIER_1_EXIT_DELIVERIES
                 && projectedBytes < NET_TIER_1_EXIT_BYTES) {
                 this.netTier = 0;
@@ -237,7 +297,8 @@ public final class RegionGracefulDegradationController {
     }
 
     public int chunkLoaderStride() {
-        return switch (this.tier) {
+        final int effective = Math.max(this.tier, this.uplinkGatingTier);
+        return switch (effective) {
             case RegionGracefulDegradationSpi.TIER_1_BACKGROUND -> 2;
             case RegionGracefulDegradationSpi.TIER_2_SMOOTHING,
                  RegionGracefulDegradationSpi.TIER_3_SURVIVAL -> 4;
@@ -266,7 +327,8 @@ public final class RegionGracefulDegradationController {
     }
 
     public int idleMobTargetStride() {
-        return switch (this.tier) {
+        final int effective = Math.max(this.tier, this.uplinkGatingTier);
+        return switch (effective) {
             case RegionGracefulDegradationSpi.TIER_1_BACKGROUND -> 2;
             case RegionGracefulDegradationSpi.TIER_2_SMOOTHING -> 4;
             case RegionGracefulDegradationSpi.TIER_3_SURVIVAL -> 8;

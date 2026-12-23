@@ -25,6 +25,11 @@ import org.jspecify.annotations.Nullable;
  */
 public final class PaperNetworkSpi {
 
+    public static final int TRAFFIC_CLASS_CONTROL = 0;
+    public static final int TRAFFIC_CLASS_INTERACTIVE = 1;
+    public static final int TRAFFIC_CLASS_COSMETIC = 2;
+    public static final int TRAFFIC_CLASS_LAN_REPLICATION = 3;
+
     public interface Provider {
         default @Nullable NbtAccounter createServerboundNbtAccounter() {
             return null;
@@ -146,6 +151,78 @@ public final class PaperNetworkSpi {
          */
         default @Nullable ByteBufAllocator channelAllocator() {
             return null;
+        }
+
+        /**
+         * Records framed outbound wire bytes into lock-free telemetry ({@code goldleaf-ADR-063}).
+         *
+         * @param trafficClass one of {@code TRAFFIC_CLASS_*}
+         * @param bytes        positive byte count
+         */
+        default void recordOutboundWireBytes(final int trafficClass, final long bytes) {
+        }
+
+        /**
+         * Returns the lock-free global send headroom in {@code [0.0, 1.0]} ({@code 1.0} when
+         * unconstrained or below 65% of WAN/LAN uplink budget).
+         *
+         * @return headroom scale in {@code [0.0, 1.0]}
+         */
+        default double globalSendHeadroom() {
+            return 1.0d;
+        }
+
+        /**
+         * Checks whether {@code player} has outbound chunk-send credit on their owning region.
+         *
+         * @param player region-owned player
+         * @return {@code true} if chunk loading/encoding/sending may proceed
+         */
+        default boolean hasChunkSendCredit(final ServerPlayer player) {
+            return true;
+        }
+
+        /**
+         * Debits an estimated chunk send against {@code player}'s region-local send bucket.
+         *
+         * @param player region-owned player
+         */
+        default void consumeChunkSendCredit(final ServerPlayer player) {
+        }
+
+        /**
+         * Fast pre-send check allowing {@code ServerEntity#sendChanges} to skip allocating
+         * stateless cosmetic packets when {@code BroadcastLodController} confirms no viewers are
+         * due this tick.
+         *
+         * @param entity tracked entity
+         * @return {@code true} if stateless cosmetic packets should skip allocation this tick
+         */
+        default boolean shouldSkipCosmeticEntitySend(final Entity entity) {
+            return false;
+        }
+
+        /**
+         * Returns the progressive maximum recipient cap for dense ambient broadcasts
+         * ({@code ClientboundBlockDestructionPacket}, ambient {@code ClientboundSoundPacket},
+         * {@code goldleaf-ADR-063}). Close-range personal listeners ({@code <= 8b}) are always lossless.
+         *
+         * @param nearbyCount number of players in the nearby broadcast bucket
+         * @return positive recipient cap, or {@link Integer#MAX_VALUE} when uncapped
+         */
+        default int ambientBroadcastMaxRecipients(final int nearbyCount) {
+            return Integer.MAX_VALUE;
+        }
+
+        /**
+         * Returns the progressive horizontal/3D radius multiplier in {@code (0.0, 1.0]} for dense
+         * ambient broadcasts ({@code goldleaf-ADR-063}).
+         *
+         * @param nearbyCount number of players in the nearby broadcast bucket
+         * @return radius multiplier in {@code (0.0, 1.0]}
+         */
+        default double ambientBroadcastRadiusScale(final int nearbyCount) {
+            return 1.0d;
         }
     }
 
@@ -306,5 +383,44 @@ public final class PaperNetworkSpi {
     public static @Nullable ByteBufAllocator channelAllocator() {
         final Provider p = provider;
         return p != null ? p.channelAllocator() : null;
+    }
+
+    public static void recordOutboundWireBytes(final int trafficClass, final long bytes) {
+        final Provider p = provider;
+        if (p != null && bytes > 0L) {
+            p.recordOutboundWireBytes(trafficClass, bytes);
+        }
+    }
+
+    public static double globalSendHeadroom() {
+        final Provider p = provider;
+        return p != null ? p.globalSendHeadroom() : 1.0d;
+    }
+
+    public static boolean hasChunkSendCredit(final ServerPlayer player) {
+        final Provider p = provider;
+        return p == null || p.hasChunkSendCredit(player);
+    }
+
+    public static void consumeChunkSendCredit(final ServerPlayer player) {
+        final Provider p = provider;
+        if (p != null) {
+            p.consumeChunkSendCredit(player);
+        }
+    }
+
+    public static boolean shouldSkipCosmeticEntitySend(final Entity entity) {
+        final Provider p = provider;
+        return p != null && p.shouldSkipCosmeticEntitySend(entity);
+    }
+
+    public static int ambientBroadcastMaxRecipients(final int nearbyCount) {
+        final Provider p = provider;
+        return p != null ? p.ambientBroadcastMaxRecipients(nearbyCount) : Integer.MAX_VALUE;
+    }
+
+    public static double ambientBroadcastRadiusScale(final int nearbyCount) {
+        final Provider p = provider;
+        return p != null ? p.ambientBroadcastRadiusScale(nearbyCount) : 1.0d;
     }
 }

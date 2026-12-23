@@ -2455,6 +2455,9 @@ public final class TicklessEntityScheduler {
 
         @Override
         public void onEntityRemoved(final RegionizedWorldData worldData, final Entity entity) {
+            if (entity != null) {
+                dev.leafcraft.goldleaf.network.DictEntityWaveCodec.onEntityRemoved(entity.getId());
+            }
             if (worldData.paper$extensions != null) {
                 final dev.leafcraft.goldleaf.network.DormantTrackerPark park =
                     dev.leafcraft.goldleaf.threading.GoldLeafRegionLocals.DORMANT_TRACKER_PARK.get(worldData);

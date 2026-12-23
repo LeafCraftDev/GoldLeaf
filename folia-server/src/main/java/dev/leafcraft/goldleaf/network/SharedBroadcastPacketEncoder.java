@@ -36,6 +36,8 @@ import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.VarInt;
 import net.minecraft.network.Varint21LengthFieldPrepender;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.custom.DiscardedPayload;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundAnimatePacket;
 import net.minecraft.network.protocol.game.ClientboundDamageEventPacket;
@@ -138,6 +140,51 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         batch.activeGameTime = gameTime;
     }
 
+    /**
+     * Fast pre-send short-circuit allowing {@code ServerEntity#sendChanges} to skip allocating
+     * stateless cosmetic packets when {@link BroadcastLodController} proves zero viewers are due
+     * this tick (all viewers in a verified group outside lossless Ring 1, zero fallback/interceptor
+     * viewers, off-stride for Ring 2 and Ring 3; {@code goldleaf-ADR-063}, {@code S-001}, {@code S-004}).
+     */
+    public static boolean canSkipStatelessCosmeticForEntity(final Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        final TrackerBatchState batch = TRACKER_BATCH.get();
+        final BroadcastLodController lod = batch.activeLod;
+        if (batch.depth <= 0 || lod == null || lod.mode() != BroadcastLodController.Mode.CROWD_LOD) {
+            return false;
+        }
+        final int entityId = entity.getId();
+        final long gameTime = batch.activeGameTime;
+        if (lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime)
+            || lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime)) {
+            return false;
+        }
+        final ChunkMap.TrackedEntity tracker =
+            ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity) entity).moonrise$getTrackedEntity();
+        if (tracker == null || !(tracker.seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy)) {
+            return false;
+        }
+        final NearbyPlayers.TrackedChunk verifiedChunk = versionedSeenBy.goldleaf$getVerifiedChunkIfCurrent();
+        if (verifiedChunk == null) {
+            return false;
+        }
+        final WaveViewerGroup group = batch.findGroupForChunk(verifiedChunk);
+        if (group == null || !group.hasZeroFallbackViewers()) {
+            return false;
+        }
+        final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
+        final double losslessRadiusSq = combatPinned ? lod.combatPinRadiusSq() : lod.ring1RadiusSq();
+        if (!group.isOutsideHorizontalRadiusSq(entity.getX(), entity.getZ(), losslessRadiusSq)) {
+            return false;
+        }
+        if (group.totalEligibleCount > 0) {
+            TOTAL_LOD_DROPPED_DELIVERIES.addAndGet(group.totalEligibleCount);
+        }
+        return true;
+    }
+
     static final int INELIGIBLE_COMPRESSION_THRESHOLD = -2;
     static final int UNCOMPRESSED_THRESHOLD = -1;
     static final int MAX_UNCOMPRESSED_PACKET_BYTES = 8_388_608;
@@ -229,6 +276,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         int eligibleCount;
         int primaryThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
         int preFrameCount;
+        long dictResolvedBatchEpoch = Long.MIN_VALUE;
+        boolean dictAllNegotiated;
+        boolean dictAnyNegotiated;
 
         SeenByBroadcastCache(
             final int seenByEpoch,
@@ -490,7 +540,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
      * thread. All {@link Channel} and {@link ChannelHandlerContext} references are nulled in
      * {@link #snapshotAndReset(byte[])} before returning from {@code endTrackerTickBatch()}.
      */
-    private static final class EventLoopBucket {
+    static final class EventLoopBucket {
         Channel[] channels = new Channel[64];
         ChannelHandlerContext[] writeCtxs = new ChannelHandlerContext[64];
         @Nullable ChannelHandlerContext[] encryptCtxs = new ChannelHandlerContext[64];
@@ -607,6 +657,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 );
             }
             if (this.currentPacketOffset != slabOffset) {
+                if (this.packetCount > 0) {
+                    this.packetViewerEnd[this.packetCount - 1] = this.deliveryCount;
+                }
                 final int pIdx = this.packetCount;
                 if (pIdx >= this.packetOffsets.length) {
                     final int next = this.packetOffsets.length << 1;
@@ -712,6 +765,9 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         java.util.UUID[] fanOutUuidScratch = new java.util.UUID[64];
         final QuicksilverEntityFanOutSender.TickBatch entityFanOutBatch =
             new QuicksilverEntityFanOutSender.TickBatch(QuicksilverEntityFanOutSender.global());
+        final DictEntityWaveCodec.TickWaveBuilder dictWaveBatch = new DictEntityWaveCodec.TickWaveBuilder();
+        NearbyPlayers.@Nullable TrackedChunk lastDictChunk;
+        boolean lastDictChunkEligible;
         @Nullable BroadcastLodController activeLod;
         long activeGameTime;
 
@@ -1165,6 +1221,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             this.uniqueGroupCount = 0;
             this.lastFanOutChunk = null;
             this.lastFanOutGroup = null;
+            this.lastDictChunk = null;
+            this.lastDictChunkEligible = false;
             for (int i = 0; i < this.fanOutChunkCount; i++) {
                 this.fanOutChunkKeys[i] = null;
                 this.fanOutChunkValues[i] = null;
@@ -1510,6 +1568,84 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         int pos = writeVarInt(batch.framedSlab, base, bodyLen);
         pos = writeVarInt(batch.framedSlab, pos, payloadLen);
         System.arraycopy(outArr, 0, batch.framedSlab, pos, compressedLen);
+        batch.framedSlabLen = base + totalLen;
+        return totalLen;
+    }
+
+    /**
+     * Zero-LZ wire framer for already-dense {@code GL_ENT_V2} custom payload frames
+     * ({@code goldleaf-ADR-063}, {@code leafanvil-ADR-003}): emits raw {@code [VarInt(len)][payload]}
+     * when compression is disabled, {@code dataLength = 0} bypass when direct-bypass is negotiated,
+     * or RFC 1950/1951 stored-block Zlib ({@code Deflater.NO_COMPRESSION}, zero LZ77/Huffman CPU)
+     * when {@code useStoredZlib} is true for Velocity/BungeeCord compatibility.
+     */
+    private static int frameZeroLzWirePacketIntoBatch(
+        final ByteBuf payload,
+        final int compressionThreshold,
+        final boolean useStoredZlib,
+        final TrackerBatchState batch
+    ) {
+        final int payloadLen = payload.readableBytes();
+        if (payloadLen < 0
+            || payloadLen > MAX_UNCOMPRESSED_PACKET_BYTES
+            || compressionThreshold <= INELIGIBLE_COMPRESSION_THRESHOLD) {
+            return -1;
+        }
+        final int readerIdx = payload.readerIndex();
+        final int base = batch.framedSlabLen;
+
+        if (compressionThreshold < 0) {
+            final int headerLen = VarInt.getByteSize(payloadLen);
+            if (headerLen > MAX_VARINT21_BYTES) {
+                return -1;
+            }
+            final int totalLen = headerLen + payloadLen;
+            batch.ensureFramedSlabCapacity(base + totalLen);
+            final int pos = writeVarInt(batch.framedSlab, base, payloadLen);
+            payload.getBytes(readerIdx, batch.framedSlab, pos, payloadLen);
+            batch.framedSlabLen = base + totalLen;
+            return totalLen;
+        }
+
+        if (!useStoredZlib || payloadLen < compressionThreshold) {
+            // Direct zero-LZ bypass: [VarInt(1 + payloadLen)][0x00][payload]
+            final int bodyLen = 1 + payloadLen;
+            final int headerLen = VarInt.getByteSize(bodyLen);
+            if (headerLen > MAX_VARINT21_BYTES) {
+                return -1;
+            }
+            final int totalLen = headerLen + bodyLen;
+            batch.ensureFramedSlabCapacity(base + totalLen);
+            int pos = writeVarInt(batch.framedSlab, base, bodyLen);
+            batch.framedSlab[pos++] = 0;
+            payload.getBytes(readerIdx, batch.framedSlab, pos, payloadLen);
+            batch.framedSlabLen = base + totalLen;
+            return totalLen;
+        }
+
+        // Proxy-safe stored-block Zlib (Deflater.NO_COMPRESSION): zero LZ77/Huffman CPU
+        final byte[] rawArr;
+        final int rawOff;
+        if (payload.hasArray()) {
+            rawArr = payload.array();
+            rawOff = payload.arrayOffset() + readerIdx;
+        } else {
+            rawArr = batch.ensureDeflateInCapacity(payloadLen);
+            payload.getBytes(readerIdx, rawArr, 0, payloadLen);
+            rawOff = 0;
+        }
+        final byte[] storedZlib = DictEntityWaveCodec.encodeStoredZlibBlocks(rawArr, rawOff, payloadLen);
+        final int uncompVarIntLen = VarInt.getByteSize(payloadLen);
+        final int bodyLen = uncompVarIntLen + storedZlib.length;
+        final int headerLen = VarInt.getByteSize(bodyLen);
+        if (headerLen > MAX_VARINT21_BYTES) {
+            return -1;
+        }
+        final int totalLen = headerLen + bodyLen;
+        batch.ensureFramedSlabCapacity(base + totalLen);
+        int pos = writeVarInt(batch.framedSlab, base, bodyLen);
+        pos = writeVarInt(batch.framedSlab, pos, payloadLen);
+        System.arraycopy(storedZlib, 0, batch.framedSlab, pos, storedZlib.length);
         batch.framedSlabLen = base + totalLen;
         return totalLen;
     }
@@ -2070,6 +2206,11 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             return;
         }
 
+        // Flush GL_ENT_V2 dense waves into the shared pre-framed slab BEFORE snapshotting buckets
+        // so all negotiated viewers receive a single zero-LZ pre-framed copy via EventLoopBucket
+        // (preserving online-mode batch CipherEncoder and avoiding per-viewer CompressionEncoder CPU).
+        this.flushDictEntityWaveIntoBatch(batch, batch.batchEpoch);
+
         final int bCount = batch.bucketCount;
         final int slabLen = batch.framedSlabLen;
         final int savedTouched = batch.touchedCount;
@@ -2110,6 +2251,10 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
             if (tickBytes > 0L) {
                 TOTAL_WAVE_OUTBOUND_BYTES.add(tickBytes);
+                OutboundBandwidthTelemetry.global().recordOutboundBytes(
+                    OutboundBandwidthTelemetry.TRAFFIC_CLASS_COSMETIC,
+                    tickBytes
+                );
             }
             if (regionPlayers > 0) {
                 final var currentRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
@@ -2139,6 +2284,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         } finally {
             batch.activeLod = null;
             batch.parallelDeferEnabled = false;
+            batch.dictWaveBatch.resetTick();
             batch.clearDeferredJobs();
             batch.clearGroups();
             batch.clearWaveTable();
@@ -2783,6 +2929,14 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             return false;
         }
         final long currentEpoch = batch.batchEpoch;
+        if (!batch.workerSliceMode
+            && DictEntityWaveCodec.isEnabled()
+            && DictEntityWaveCodec.hasAnyNegotiatedClient()
+            && DictEntityWaveCodec.isWaypointPacket(packet)
+            && this.tryBroadcastDictWaypointWave(entity, receivers, receiverCount, packet, batch, currentEpoch)) {
+            this.sharedBroadcastCount.incrementAndGet();
+            return true;
+        }
         batch.ensureViewerCapacity(receiverCount);
         final ServerPlayerConnection[] viewers = batch.viewerScratch;
         final Channel[] channels = batch.channelScratch;
@@ -2935,6 +3089,28 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
         }
 
+        // GL_ENT_V4 zero-decompression dictionary-encoded entity & body-dict wave fast path for negotiated
+        // clients and edge-translating proxies (goldleaf-ADR-063, leafanvil-ADR-003, S-004).
+        // Handles both verified full-chunk crowds AND partial seenBy sets (such as 48b player tracking).
+        if (batch.depth > 0
+            && !batch.workerSliceMode
+            && DictEntityWaveCodec.isEnabled()
+            && DictEntityWaveCodec.hasAnyNegotiatedClient()
+            && DictEntityWaveCodec.isCompactOrBodyDictPacket(packet)) {
+            if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+                final NearbyPlayers.TrackedChunk verifiedChunk = versionedSeenBy.goldleaf$getVerifiedChunkIfCurrent();
+                if (verifiedChunk != null
+                    && this.tryBroadcastDictEntityWave(entity, verifiedChunk, packet, batch, currentEpoch)) {
+                    this.sharedBroadcastCount.incrementAndGet();
+                    return true;
+                }
+            }
+            if (this.tryBroadcastDictEntityWaveFromSeenBy(entity, seenBy, packet, batch, currentEpoch)) {
+                this.sharedBroadcastCount.incrementAndGet();
+                return true;
+            }
+        }
+
         final BroadcastLodController lod = batch.activeLod;
         if (batch.parallelDeferEnabled
             && !batch.workerSliceMode
@@ -2972,8 +3148,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                         boolean canBypassLod = group.isWithinHorizontalRadiusSq(ex, ez, losslessRadiusSq);
                         final int entityId = entity.getId();
                         final long gameTime = batch.activeGameTime;
-                        final boolean ring2Due = !canBypassLod && lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime);
-                        final boolean ring3Due = !canBypassLod && lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime);
+                        final boolean ring2Due = !canBypassLod && lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime, pktKind);
+                        final boolean ring3Due = !canBypassLod && lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime, pktKind);
                         if (!canBypassLod) {
                             // O(1) full-crowd drop when no viewer lies in Ring 1, no fallback/interceptor viewer exists,
                             // and neither Ring 2 nor Ring 3 is due on this tick (ADR-051, S-001).
@@ -3233,11 +3409,535 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
     }
 
+    private boolean recordDictPacketOrBody(
+        final Entity entity,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch
+    ) {
+        if (DictEntityWaveCodec.isCompactWavePacket(packet)) {
+            return batch.dictWaveBatch.recordPacket(entity, packet);
+        }
+        final int bodyKind = DictEntityWaveCodec.bodyDictKindOf(packet);
+        if (bodyKind < 0 || this.cachedPlayProtocol == null) {
+            return false;
+        }
+        if (!serializePlayPacketIntoScratch(this.cachedPlayProtocol, packet, batch.serializeScratch)) {
+            return false;
+        }
+        try {
+            final ByteBuf scratch = batch.serializeScratch;
+            if (!scratch.isReadable()) {
+                return false;
+            }
+            // Strip [packetId:VarInt][entityId:VarInt] and verify entityId matches (fail-closed S-004).
+            VarInt.read(scratch);
+            if (!scratch.isReadable()) {
+                return false;
+            }
+            final int wireEntityId = VarInt.read(scratch);
+            if (wireEntityId != entity.getId()) {
+                return false;
+            }
+            final int bodyLen = scratch.readableBytes();
+            if (bodyLen <= 0 || bodyLen > DictEntityWaveCodec.MAX_BODY_DICT_PAYLOAD_BYTES) {
+                return false;
+            }
+            final byte[] rawArr;
+            final int rawOff;
+            if (scratch.hasArray()) {
+                rawArr = scratch.array();
+                rawOff = scratch.arrayOffset() + scratch.readerIndex();
+            } else {
+                rawArr = batch.ensureDeflateInCapacity(bodyLen);
+                scratch.getBytes(scratch.readerIndex(), rawArr, 0, bodyLen);
+                rawOff = 0;
+            }
+            return batch.dictWaveBatch.recordBodyDictPacket(entity, bodyKind, rawArr, rawOff, bodyLen);
+        } catch (final Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
+            LOGGER.warn("Falling back to vanilla packet after body-dict extraction failure for {}", packet.getClass().getSimpleName(), t);
+            return false;
+        } finally {
+            batch.serializeScratch.clear();
+        }
+    }
+
     /**
-     * Coalesces a verified full-chunk crowd packet onto {@link QuicksilverEntityFanOutSender.TickBatch}
-     * using one stable {@code groupId} per chunk (with per-packet {@code excludeUuid} for player entities),
-     * falling back transparently to per-viewer delivery for any non-capable or intercepted viewer ({@code S-004}).
+     * Intercepts {@code ClientboundTrackedWaypointPacket} for negotiated {@code GL_ENT_V4} clients,
+     * coalescing into a region-wide {@code OP_WAYPOINT_WAVE} (6 B/waypoint vs 48.7 B vanilla, {@code S-004}).
      */
+    private boolean tryBroadcastDictWaypointWave(
+        final Entity entity,
+        final ServerPlayer[] receivers,
+        final int receiverCount,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        if (entity == null || receivers == null || receiverCount <= 0) {
+            return false;
+        }
+        int negCount = 0;
+        int vanillaCount = 0;
+        for (int i = 0; i < receiverCount; i++) {
+            final ServerPlayer sp = receivers[i];
+            if (sp == null || sp.isShardReplica || sp.connection == null) {
+                continue;
+            }
+            final Connection conn = sp.connection.connection;
+            final Channel ch = conn != null ? conn.channel : null;
+            if (conn != null && ch != null && DictEntityWaveCodec.isNegotiated(sp.getUUID())) {
+                final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                if (st.activeInEpoch && !st.hasInterceptor) {
+                    negCount++;
+                    continue;
+                }
+            }
+            vanillaCount++;
+        }
+        if (negCount == 0 || !batch.dictWaveBatch.recordWaypoint(entity)) {
+            return false;
+        }
+        if (vanillaCount == 0) {
+            for (int i = 0; i < receiverCount; i++) {
+                final ServerPlayer sp = receivers[i];
+                if (sp != null && !sp.isShardReplica && sp.connection != null) {
+                    batch.dictWaveBatch.registerWaypointTarget(sp.connection);
+                }
+            }
+            return true;
+        }
+        for (int i = 0; i < receiverCount; i++) {
+            final ServerPlayer sp = receivers[i];
+            if (sp == null || sp.isShardReplica || sp.connection == null) {
+                continue;
+            }
+            boolean handled = false;
+            final Connection conn = sp.connection.connection;
+            final Channel ch = conn != null ? conn.channel : null;
+            if (conn != null && ch != null && DictEntityWaveCodec.isNegotiated(sp.getUUID())) {
+                final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                if (st.activeInEpoch && !st.hasInterceptor) {
+                    batch.dictWaveBatch.registerWaypointTarget(sp.connection);
+                    handled = true;
+                }
+            }
+            if (!handled) {
+                sp.connection.send(packet);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Coalesces a verified full-chunk crowd packet onto {@link DictEntityWaveCodec.TickWaveBuilder}
+     * ({@code GL_ENT_V4}), falling back transparently to vanilla for non-negotiated or intercepted viewers ({@code S-004}).
+     */
+    private boolean tryBroadcastDictEntityWave(
+        final Entity entity,
+        final NearbyPlayers.TrackedChunk verifiedChunk,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        if (entity == null) {
+            return false;
+        }
+        final boolean eligible;
+        if (batch.lastDictChunk == verifiedChunk) {
+            eligible = batch.lastDictChunkEligible;
+        } else {
+            final ReferenceList<ServerPlayer> chunkPlayers =
+                verifiedChunk.getPlayers(NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
+            if (chunkPlayers == null || chunkPlayers.size() == 0) {
+                eligible = false;
+            } else {
+                final ServerPlayer[] raw = chunkPlayers.getRawDataUnchecked();
+                final int len = chunkPlayers.size();
+                boolean allNegotiated = true;
+                int negCount = 0;
+                for (int i = 0; i < len; i++) {
+                    final ServerPlayer p = raw[i];
+                    if (p == null || p.isShardReplica || p.connection == null) {
+                        continue;
+                    }
+                    final Connection conn = p.connection.connection;
+                    final Channel ch = conn != null ? conn.channel : null;
+                    if (conn == null || ch == null || !DictEntityWaveCodec.isNegotiated(p.getUUID())) {
+                        allNegotiated = false;
+                        break;
+                    }
+                    final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                    if (!st.activeInEpoch || st.hasInterceptor) {
+                        allNegotiated = false;
+                        break;
+                    }
+                    negCount++;
+                }
+                eligible = allNegotiated && negCount > 0;
+                if (eligible) {
+                    for (int i = 0; i < len; i++) {
+                        final ServerPlayer p = raw[i];
+                        if (p != null && !p.isShardReplica && p.connection != null) {
+                            batch.dictWaveBatch.registerTarget(p.connection);
+                        }
+                    }
+                }
+            }
+            batch.lastDictChunk = verifiedChunk;
+            batch.lastDictChunkEligible = eligible;
+        }
+        return eligible && this.recordDictPacketOrBody(entity, packet, batch);
+    }
+
+    /**
+     * Handles partial {@code seenBy} viewer sets (e.g., 48b player-to-player tracking or capped
+     * crowds) and mixed vanilla/negotiated sets using {@link SeenByBroadcastCache} {@code O(1)}
+     * per-batch-epoch caching so entities sending multiple packets per tick resolve viewers once.
+     */
+    private boolean tryBroadcastDictEntityWaveFromSeenBy(
+        final Entity entity,
+        final Set<ServerPlayerConnection> seenBy,
+        final Packet<? super ClientGamePacketListener> packet,
+        final TrackerBatchState batch,
+        final long currentEpoch
+    ) {
+        if (entity == null || seenBy == null || seenBy.isEmpty()) {
+            return false;
+        }
+        if (seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+            final SeenByBroadcastCache cached = getOrBuildSeenByCache(versionedSeenBy);
+            if (cached.dictResolvedBatchEpoch != currentEpoch) {
+                int negCount = 0;
+                int vanillaCount = 0;
+                final int n = cached.count;
+                for (int i = 0; i < n; i++) {
+                    final ServerPlayer p = cached.players[i];
+                    final Connection conn = cached.connections[i];
+                    final Channel ch = cached.channels[i];
+                    if (p != null && !p.isShardReplica && conn != null && ch != null
+                        && DictEntityWaveCodec.isNegotiated(p.getUUID())) {
+                        final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                        if (st.activeInEpoch && !st.hasInterceptor) {
+                            batch.dictWaveBatch.registerTarget(cached.viewers[i]);
+                            negCount++;
+                            continue;
+                        }
+                    }
+                    vanillaCount++;
+                }
+                cached.dictResolvedBatchEpoch = currentEpoch;
+                cached.dictAllNegotiated = (negCount > 0 && vanillaCount == 0);
+                cached.dictAnyNegotiated = (negCount > 0);
+            }
+            if (!cached.dictAnyNegotiated) {
+                return false;
+            }
+            if (!this.recordDictPacketOrBody(entity, packet, batch)) {
+                return false;
+            }
+            if (cached.dictAllNegotiated) {
+                return true;
+            }
+            // Mixed crowd: deliver vanilla only to non-negotiated or intercepted viewers.
+            final int n = cached.count;
+            for (int i = 0; i < n; i++) {
+                final ServerPlayer p = cached.players[i];
+                final Connection conn = cached.connections[i];
+                final Channel ch = cached.channels[i];
+                boolean handled = false;
+                if (p != null && !p.isShardReplica && conn != null && ch != null
+                    && DictEntityWaveCodec.isNegotiated(p.getUUID())) {
+                    final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                    if (st.activeInEpoch && !st.hasInterceptor) {
+                        handled = true;
+                    }
+                }
+                if (!handled && cached.viewers[i] != null) {
+                    cached.viewers[i].send(packet);
+                }
+            }
+            return true;
+        }
+        int negCount = 0;
+        int vanillaCount = 0;
+        for (final ServerPlayerConnection viewer : seenBy) {
+            if (viewer == null) {
+                continue;
+            }
+            final ServerPlayer p = viewer.getPlayer();
+            if (p != null && !p.isShardReplica && p.connection != null
+                && DictEntityWaveCodec.isNegotiated(p.getUUID())) {
+                final Connection conn = p.connection.connection;
+                final Channel ch = conn != null ? conn.channel : null;
+                if (conn != null && ch != null) {
+                    final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                    if (st.activeInEpoch && !st.hasInterceptor) {
+                        negCount++;
+                        continue;
+                    }
+                }
+            }
+            vanillaCount++;
+        }
+        if (negCount == 0) {
+            return false;
+        }
+        if (!this.recordDictPacketOrBody(entity, packet, batch)) {
+            return false;
+        }
+        if (vanillaCount == 0) {
+            for (final ServerPlayerConnection viewer : seenBy) {
+                if (viewer != null) {
+                    batch.dictWaveBatch.registerTarget(viewer);
+                }
+            }
+            return true;
+        }
+        for (final ServerPlayerConnection viewer : seenBy) {
+            if (viewer == null) {
+                continue;
+            }
+            final ServerPlayer p = viewer.getPlayer();
+            boolean handledByDict = false;
+            if (p != null && !p.isShardReplica && p.connection != null
+                && DictEntityWaveCodec.isNegotiated(p.getUUID())) {
+                final Connection conn = p.connection.connection;
+                final Channel ch = conn != null ? conn.channel : null;
+                if (conn != null && ch != null) {
+                    final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                    if (st.activeInEpoch && !st.hasInterceptor) {
+                        batch.dictWaveBatch.registerTarget(viewer);
+                        handledByDict = true;
+                    }
+                }
+            }
+            if (!handledByDict) {
+                viewer.send(packet);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 2-Pass Cubic-Cell SoA + Body-Dict + Compact Waypoint flush ({@code GL_ENT_V4}, {@code goldleaf-ADR-063}):
+     * Pass 1 encodes each active {@code 32x32x32} entity cell ONCE into {@code cellSlab};
+     * Pass 2 gathers only cubic-range visible cells per occupied viewer cell (with cell-level LOD),
+     * pre-frames ONE zero-LZ {@code OP_WAVE_CUBIC} packet per viewer cell and ONE {@code OP_WAYPOINT_WAVE}
+     * per region into {@code batch.framedSlab}, and fans out zero-copy slices via {@link EventLoopBucket}.
+     */
+    private void flushDictEntityWaveIntoBatch(final TrackerBatchState batch, final long currentEpoch) {
+        final DictEntityWaveCodec.TickWaveBuilder dictBatch = batch.dictWaveBatch;
+        final boolean hasEntityWork = dictBatch.targetCount() > 0
+            && (dictBatch.recordCount() > 0 || dictBatch.bodyRefCount() > 0);
+        final boolean hasWaypointWork = dictBatch.waypointTargetCount() > 0 && dictBatch.waypointCount() > 0;
+        if (!hasEntityWork && !hasWaypointWork) {
+            dictBatch.resetTick();
+            return;
+        }
+        try {
+            final int tickId = (int) batch.activeGameTime;
+            final int localCrowdSize = Math.max(dictBatch.targetCount(), batch.lastTrackerRegionPlayers);
+            final double uplinkHeadroom = OutboundBandwidthTelemetry.global().snapshot().globalSendHeadroom();
+            final BroadcastLodController lod = batch.activeLod;
+            final int loadTier = (lod != null && lod.mode() == BroadcastLodController.Mode.CROWD_LOD)
+                ? (lod.isSevereLoad() ? 2 : 1)
+                : (uplinkHeadroom < 0.25D ? 3 : (uplinkHeadroom < 0.50D ? 2 : (uplinkHeadroom < 0.80D ? 1 : 0)));
+            int deliveredCount = 0;
+            long totalDeliveredBytes = 0L;
+
+            if (hasEntityWork) {
+                // Pass 1: encode each active 32x32x32 entity cell ONCE into reused cellSlab
+                dictBatch.prepareEntityCells(tickId, localCrowdSize, uplinkHeadroom, loadTier);
+
+                final int outerCellStride = (lod != null && lod.mode() == BroadcastLodController.Mode.CROWD_LOD)
+                    ? (lod.isSevereLoad() ? 4 : 2)
+                    : 1;
+                final int viewerCellCount = dictBatch.viewerCellCount();
+
+                // Pass 2: one shared pre-framed OP_WAVE_CUBIC per occupied viewer cell
+                for (int vc = 0; vc < viewerCellCount; vc++) {
+                    final byte[] waveFrame = dictBatch.buildCubicWaveForViewerCell(
+                        vc, tickId, outerCellStride, localCrowdSize, uplinkHeadroom, loadTier
+                    );
+                    if (waveFrame == null) {
+                        continue;
+                    }
+                    final ClientboundCustomPayloadPacket wavePkt =
+                        new ClientboundCustomPayloadPacket(new DiscardedPayload(DictEntityWaveCodec.CHANNEL_ID, waveFrame));
+
+                    final boolean serialized = this.cachedPlayProtocol != null
+                        && serializePlayPacketIntoScratch(this.cachedPlayProtocol, wavePkt, batch.serializeScratch);
+                    if (!serialized) {
+                        for (int t = dictBatch.viewerCellHead(vc); t >= 0; t = dictBatch.targetNext(t)) {
+                            final ServerPlayerConnection viewer = dictBatch.targetAt(t);
+                            if (viewer != null) {
+                                viewer.send(wavePkt);
+                                deliveredCount++;
+                                totalDeliveredBytes += waveFrame.length;
+                            }
+                        }
+                        continue;
+                    }
+
+                    int directThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+                    int directSlabOff = -1;
+                    int directFramedLen = -1;
+                    int storedThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+                    int storedSlabOff = -1;
+                    int storedFramedLen = -1;
+
+                    try {
+                        for (int t = dictBatch.viewerCellHead(vc); t >= 0; t = dictBatch.targetNext(t)) {
+                            final ServerPlayerConnection viewer = dictBatch.targetAt(t);
+                            if (viewer == null) {
+                                continue;
+                            }
+                            final ServerPlayer p = viewer.getPlayer();
+                            final Connection conn = (p != null && p.connection != null) ? p.connection.connection : null;
+                            final Channel ch = conn != null ? conn.channel : null;
+                            if (conn == null || ch == null) {
+                                continue;
+                            }
+                            final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                            if (!st.activeInEpoch || !st.canPreFrame || st.prependerCtx == null || st.hasInterceptor) {
+                                viewer.send(wavePkt);
+                                deliveredCount++;
+                                totalDeliveredBytes += waveFrame.length;
+                                continue;
+                            }
+                            final DictEntityWaveCodec.ClientSession session = DictEntityWaveCodec.getClientSession(p.getUUID());
+                            final boolean useStoredZlib = session != null && session.prefersStoredZlib() && !session.allowsVarIntZeroBypass();
+                            final int threshold = st.compressionThreshold;
+                            final int slabOff;
+                            final int framedLen;
+                            if (useStoredZlib) {
+                                if (storedFramedLen < 0 || storedThreshold != threshold) {
+                                    storedSlabOff = batch.framedSlabLen;
+                                    storedFramedLen = frameZeroLzWirePacketIntoBatch(batch.serializeScratch, threshold, true, batch);
+                                    storedThreshold = threshold;
+                                }
+                                slabOff = storedSlabOff;
+                                framedLen = storedFramedLen;
+                            } else {
+                                if (directFramedLen < 0 || directThreshold != threshold) {
+                                    directSlabOff = batch.framedSlabLen;
+                                    directFramedLen = frameZeroLzWirePacketIntoBatch(batch.serializeScratch, threshold, false, batch);
+                                    directThreshold = threshold;
+                                }
+                                slabOff = directSlabOff;
+                                framedLen = directFramedLen;
+                            }
+                            if (framedLen <= 0) {
+                                viewer.send(wavePkt);
+                                deliveredCount++;
+                                totalDeliveredBytes += waveFrame.length;
+                                continue;
+                            }
+                            final long packed = batch.getOrRegisterWaveViewer(st, ch, st.prependerCtx, st.batchEncryptCtx);
+                            final EventLoopBucket bucket = batch.buckets[(int) (packed >>> 32)];
+                            bucket.appendDeliveryForPacket((int) packed, slabOff, framedLen);
+                            deliveredCount++;
+                            totalDeliveredBytes += framedLen;
+                        }
+                    } finally {
+                        batch.serializeScratch.clear();
+                    }
+                }
+            }
+
+            if (hasWaypointWork) {
+                final byte[] wpFrame = dictBatch.buildWaypointWave(tickId, localCrowdSize, uplinkHeadroom, loadTier);
+                if (wpFrame != null) {
+                    final ClientboundCustomPayloadPacket wpPkt =
+                        new ClientboundCustomPayloadPacket(new DiscardedPayload(DictEntityWaveCodec.CHANNEL_ID, wpFrame));
+                    final int wpTargetCount = dictBatch.waypointTargetCount();
+                    final boolean serialized = this.cachedPlayProtocol != null
+                        && serializePlayPacketIntoScratch(this.cachedPlayProtocol, wpPkt, batch.serializeScratch);
+                    if (!serialized) {
+                        for (int i = 0; i < wpTargetCount; i++) {
+                            final ServerPlayerConnection viewer = dictBatch.waypointTargetAt(i);
+                            if (viewer != null) {
+                                viewer.send(wpPkt);
+                                deliveredCount++;
+                                totalDeliveredBytes += wpFrame.length;
+                            }
+                        }
+                    } else {
+                        int directThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+                        int directSlabOff = -1;
+                        int directFramedLen = -1;
+                        int storedThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
+                        int storedSlabOff = -1;
+                        int storedFramedLen = -1;
+                        try {
+                            for (int i = 0; i < wpTargetCount; i++) {
+                                final ServerPlayerConnection viewer = dictBatch.waypointTargetAt(i);
+                                if (viewer == null) {
+                                    continue;
+                                }
+                                final ServerPlayer p = viewer.getPlayer();
+                                final Connection conn = (p != null && p.connection != null) ? p.connection.connection : null;
+                                final Channel ch = conn != null ? conn.channel : null;
+                                if (conn == null || ch == null) {
+                                    continue;
+                                }
+                                final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
+                                if (!st.activeInEpoch || !st.canPreFrame || st.prependerCtx == null || st.hasInterceptor) {
+                                    viewer.send(wpPkt);
+                                    deliveredCount++;
+                                    totalDeliveredBytes += wpFrame.length;
+                                    continue;
+                                }
+                                final DictEntityWaveCodec.ClientSession session = DictEntityWaveCodec.getClientSession(p.getUUID());
+                                final boolean useStoredZlib = session != null && session.prefersStoredZlib() && !session.allowsVarIntZeroBypass();
+                                final int threshold = st.compressionThreshold;
+                                final int slabOff;
+                                final int framedLen;
+                                if (useStoredZlib) {
+                                    if (storedFramedLen < 0 || storedThreshold != threshold) {
+                                        storedSlabOff = batch.framedSlabLen;
+                                        storedFramedLen = frameZeroLzWirePacketIntoBatch(batch.serializeScratch, threshold, true, batch);
+                                        storedThreshold = threshold;
+                                    }
+                                    slabOff = storedSlabOff;
+                                    framedLen = storedFramedLen;
+                                } else {
+                                    if (directFramedLen < 0 || directThreshold != threshold) {
+                                        directSlabOff = batch.framedSlabLen;
+                                        directFramedLen = frameZeroLzWirePacketIntoBatch(batch.serializeScratch, threshold, false, batch);
+                                        directThreshold = threshold;
+                                    }
+                                    slabOff = directSlabOff;
+                                    framedLen = directFramedLen;
+                                }
+                                if (framedLen <= 0) {
+                                    viewer.send(wpPkt);
+                                    deliveredCount++;
+                                    totalDeliveredBytes += wpFrame.length;
+                                    continue;
+                                }
+                                final long packed = batch.getOrRegisterWaveViewer(st, ch, st.prependerCtx, st.batchEncryptCtx);
+                                final EventLoopBucket bucket = batch.buckets[(int) (packed >>> 32)];
+                                bucket.appendDeliveryForPacket((int) packed, slabOff, framedLen);
+                                deliveredCount++;
+                                totalDeliveredBytes += framedLen;
+                            }
+                        } finally {
+                            batch.serializeScratch.clear();
+                        }
+                    }
+                }
+            }
+
+            dictBatch.recordWaveMetrics(deliveredCount, totalDeliveredBytes);
+        } finally {
+            dictBatch.resetTick();
+        }
+    }
+
     private boolean tryBroadcastChunkProxyFanOut(
         final Entity entity,
         final NearbyPlayers.TrackedChunk verifiedChunk,
@@ -3774,8 +4474,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
         final int entityId = entity.getId();
         final long gameTime = batch.activeGameTime;
-        final boolean ring2Due = lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime);
-        final boolean ring3Due = lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime);
+        final boolean ring2Due = lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime, pktKind);
+        final boolean ring3Due = lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime, pktKind);
         final double ex = entity.getX();
         final double ez = entity.getZ();
         final boolean splitPosSync = pktKind == BroadcastLodController.PACKET_COSMETIC_POS;

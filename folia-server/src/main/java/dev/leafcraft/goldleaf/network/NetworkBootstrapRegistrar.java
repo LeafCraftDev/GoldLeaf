@@ -258,6 +258,9 @@ public final class NetworkBootstrapRegistrar {
                 if (QuicksilverEntityFanOutSender.CHANNEL.equals(channel)) {
                     return QuicksilverEntityFanOutSender.global().handleCustomPayload(connection, data);
                 }
+                if (DictEntityWaveCodec.CHANNEL.equals(channel)) {
+                    return DictEntityWaveCodec.handleCustomPayload(connection, data);
+                }
                 final ChunkStreamInterceptor interceptor = ChunkStreamInterceptor.get();
                 if (!(interceptor instanceof LcaNetWireEngine engine)) {
                     return false;
@@ -322,6 +325,7 @@ public final class NetworkBootstrapRegistrar {
                 }
                 QuicksilverChunkRefSender.global().onPlayerQuit(playerId);
                 QuicksilverEntityFanOutSender.global().onPlayerQuit(playerId);
+                DictEntityWaveCodec.onPlayerQuit(playerId);
                 TechnicalProtocolRegistry.global().onPlayerQuit(playerId);
                 ChunkLoadBackpressurePolicy.get().onPlayerQuit(playerId);
                 DecodeTimePacketGuard.global().onPlayerQuit(playerId);
@@ -389,6 +393,92 @@ public final class NetworkBootstrapRegistrar {
                     return null;
                 }
                 return io.netty.buffer.PooledByteBufAllocator.DEFAULT;
+            }
+
+            @Override
+            public void recordOutboundWireBytes(final int trafficClass, final long bytes) {
+                OutboundBandwidthTelemetry.global().recordOutboundBytes(trafficClass, bytes);
+            }
+
+            @Override
+            public double globalSendHeadroom() {
+                final GoldLeafConfig cfg = GoldLeafConfig.get();
+                if (cfg == null || cfg.network == null || !cfg.network.sendDrivenComputeGating) {
+                    return 1.0D;
+                }
+                return OutboundBandwidthTelemetry.global().snapshot().globalSendHeadroom();
+            }
+
+            @Override
+            public boolean hasChunkSendCredit(final ServerPlayer player) {
+                if (player == null
+                    || player.connection == null
+                    || player.connection.connection == null
+                    || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+                    return true;
+                }
+                final var curRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+                if (curRegion == null) {
+                    return true;
+                }
+                final var pacer = curRegion.getData().getRegionChunkPacer();
+                if (pacer == null) {
+                    return true;
+                }
+                final ChunkStreamInterceptor streamInterceptor = ChunkStreamInterceptor.get();
+                final boolean negotiated = (streamInterceptor instanceof LcaNetWireEngine engine
+                    && engine.isNegotiated(player.getUUID()))
+                    || DictEntityWaveCodec.isNegotiated(player.getUUID());
+                final int totalPlayers = player.level().getServer() != null
+                    ? player.level().getServer().getPlayerCount()
+                    : 1;
+                return pacer.bandwidthLimiter().hasChunkSendCredit(
+                    player,
+                    player.connection.connection.channel,
+                    negotiated,
+                    totalPlayers
+                );
+            }
+
+            @Override
+            public void consumeChunkSendCredit(final ServerPlayer player) {
+                if (player == null || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
+                    return;
+                }
+                final var curRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+                if (curRegion == null) {
+                    return;
+                }
+                final var pacer = curRegion.getData().getRegionChunkPacer();
+                if (pacer == null) {
+                    return;
+                }
+                final ChunkStreamInterceptor streamInterceptor = ChunkStreamInterceptor.get();
+                final boolean negotiated = (streamInterceptor instanceof LcaNetWireEngine engine
+                    && engine.isNegotiated(player.getUUID()))
+                    || DictEntityWaveCodec.isNegotiated(player.getUUID());
+                pacer.bandwidthLimiter().consumeEstimatedChunkSend(player, negotiated);
+            }
+
+            @Override
+            public boolean shouldSkipCosmeticEntitySend(final Entity entity) {
+                return SharedBroadcastPacketEncoder.canSkipStatelessCosmeticForEntity(entity);
+            }
+
+            @Override
+            public int ambientBroadcastMaxRecipients(final int nearbyCount) {
+                return BroadcastLodController.ambientBroadcastMaxRecipients(
+                    nearbyCount,
+                    OutboundBandwidthTelemetry.global().snapshot().globalSendHeadroom()
+                );
+            }
+
+            @Override
+            public double ambientBroadcastRadiusScale(final int nearbyCount) {
+                return BroadcastLodController.ambientBroadcastRadiusScale(
+                    nearbyCount,
+                    OutboundBandwidthTelemetry.global().snapshot().globalSendHeadroom()
+                );
             }
         });
     }

@@ -1989,9 +1989,40 @@ public final class GoldLeafConfig {
         public int broadcastLodCombatPinRadius = 24;
 
         @Setting("uplink-budget-mbps")
-        @Comment("Optional server outbound broadcast bandwidth budget in Mbps (0 = disabled; e.g. 850 for a\n"
+        @Comment("Optional server outbound WAN broadcast bandwidth budget in Mbps (0 = disabled; e.g. 850 for a\n"
             + "1 Gbps NIC). Engages CROWD_LOD at 75% and severe distant cosmetic stride at 90%.")
         public int uplinkBudgetMbps = 0;
+
+        @Setting("lan-budget-mbps")
+        @Comment("Optional internal LAN / inter-shard replication bandwidth budget in Mbps (0 = disabled;\n"
+            + "reserves inter-machine headroom for shard handoffs and proxy fan-out waves).")
+        public int lanBudgetMbps = 0;
+
+        @Setting("per-player-max-kbps")
+        @Comment("Optional hard per-player chunk-stream rate ceiling in kbps (0 = auto fair-share from\n"
+            + "uplink-budget-mbps; prevents single explorers from starving sibling players).")
+        public int perPlayerMaxKbps = 0;
+
+        @Setting("uplink-control-reserve-pct")
+        @Comment("Percentage of uplink-budget-mbps reserved exclusively for Class 0 control and close-range\n"
+            + "combat/block traffic ([5, 50], default 15).")
+        public int uplinkControlReservePct = 15;
+
+        @Setting("negotiated-client-uplink-weight")
+        @Comment("Effective uplink weight of clients that negotiate GL_ENT_V1 / LCA_NET_V1 compact wire\n"
+            + "codecs relative to vanilla clients ([0.05, 1.0], default 0.20).")
+        public double negotiatedClientUplinkWeight = 0.20D;
+
+        @Setting("send-driven-compute-gating")
+        @Comment("Holds off chunk generation, off-tick chunk encoding, and distant visual compute whose\n"
+            + "output cannot be transmitted within uplink/per-player send credit (default true; inert\n"
+            + "when uplink-budget-mbps and per-player-max-kbps are both 0 and no proxy hint is active).")
+        public boolean sendDrivenComputeGating = true;
+
+        @Setting("dict-entity-wire-enabled")
+        @Comment("Enables capability-negotiated GL_ENT_V1 zero-decompression dictionary-encoded entity\n"
+            + "waves for companion clients and Quicksilver/Velocity edge proxies (default true).")
+        public boolean dictEntityWireEnabled = true;
 
         @Setting("netty-pooled-allocator")
         @Comment("Uses Netty PooledByteBufAllocator on accepted channels instead of Netty 4.2\n"
@@ -4805,6 +4836,32 @@ public final class GoldLeafConfig {
             throw new ConfigurateException(
                 "goldleaf.yml network.uplink-budget-mbps must be in [0, 100000], got "
                     + this.network.uplinkBudgetMbps
+            );
+        }
+        if (this.network.lanBudgetMbps < 0 || this.network.lanBudgetMbps > 100_000) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.lan-budget-mbps must be in [0, 100000], got "
+                    + this.network.lanBudgetMbps
+            );
+        }
+        if (this.network.perPlayerMaxKbps < 0 || this.network.perPlayerMaxKbps > 1_000_000) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.per-player-max-kbps must be in [0, 1000000], got "
+                    + this.network.perPlayerMaxKbps
+            );
+        }
+        if (this.network.uplinkControlReservePct < 5 || this.network.uplinkControlReservePct > 50) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.uplink-control-reserve-pct must be in [5, 50], got "
+                    + this.network.uplinkControlReservePct
+            );
+        }
+        if (!Double.isFinite(this.network.negotiatedClientUplinkWeight)
+            || this.network.negotiatedClientUplinkWeight < 0.05D
+            || this.network.negotiatedClientUplinkWeight > 1.0D) {
+            throw new ConfigurateException(
+                "goldleaf.yml network.negotiated-client-uplink-weight must be in [0.05, 1.0], got "
+                    + this.network.negotiatedClientUplinkWeight
             );
         }
         if (this.network.quicksilverEntityFanoutMinViewers < 2) {

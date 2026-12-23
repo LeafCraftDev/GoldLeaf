@@ -51,6 +51,8 @@ public final class QuicksilverEntityFanOutSender {
     public static final byte OP_FANOUT_WAVE = 0x04;
     public static final byte OP_GROUP_REMOVE = 0x05;
     public static final byte OP_FANOUT_BATCH = 0x06;
+    public static final byte OP_UPLINK_HINT = 0x07;
+    public static final int UPLINK_HINT_WIRE_BYTES = 18; // [ver:1][op:1][wanTxKbps:4][wanBudgetKbps:4][lanTxKbps:4][negRatioPpm:4]
 
     public static final int DEFAULT_MAX_WAVE_BYTES = 262_144;
     public static final int MAX_ALLOWED_WAVE_BYTES = 900_000;
@@ -115,6 +117,11 @@ public final class QuicksilverEntityFanOutSender {
         if (connection == null || connection.player == null || data == null) {
             return false;
         }
+        if (data.length == UPLINK_HINT_WIRE_BYTES
+            && data[0] == PROTOCOL_VERSION
+            && data[1] == OP_UPLINK_HINT) {
+            return handleProxyUplinkHint(data, System.nanoTime());
+        }
         final int maxBytes = decodeCapabilityHelloMaxBytes(data);
         if (maxBytes <= 0) {
             LOGGER.warn(
@@ -126,6 +133,52 @@ public final class QuicksilverEntityFanOutSender {
         }
         this.markCapable(connection.player.getUUID(), maxBytes);
         return true;
+    }
+
+    /**
+     * Decodes a {@code Proxy -> Shard} {@link #OP_UPLINK_HINT} frame and publishes it to
+     * {@link OutboundBandwidthTelemetry} ({@code goldleaf-ADR-063}, {@code S-004}).
+     */
+    public static boolean handleProxyUplinkHint(final byte @Nullable [] data, final long nowNanos) {
+        if (data == null || data.length != UPLINK_HINT_WIRE_BYTES
+            || data[0] != PROTOCOL_VERSION || data[1] != OP_UPLINK_HINT) {
+            return false;
+        }
+        final ByteBuffer buf = ByteBuffer.wrap(data);
+        buf.position(2);
+        final long wanTxKbps = Integer.toUnsignedLong(buf.getInt());
+        final long wanBudgetKbps = Integer.toUnsignedLong(buf.getInt());
+        final long lanTxKbps = Integer.toUnsignedLong(buf.getInt());
+        final int negPpm = buf.getInt();
+        if (negPpm < 0 || negPpm > 1_000_000) {
+            return false;
+        }
+        OutboundBandwidthTelemetry.global().publishProxyUplinkHint(
+            wanTxKbps / 1000.0D,
+            wanBudgetKbps / 1000.0D,
+            lanTxKbps / 1000.0D,
+            negPpm / 1_000_000.0D,
+            nowNanos
+        );
+        return true;
+    }
+
+    /** Encodes a {@code Proxy -> Shard} {@link #OP_UPLINK_HINT} payload. */
+    public static byte[] encodeUplinkHint(
+        final int wanTxKbps,
+        final int wanBudgetKbps,
+        final int lanTxKbps,
+        final double negotiatedClientFraction
+    ) {
+        final int negPpm = (int) Math.round(Math.max(0.0D, Math.min(1.0D, negotiatedClientFraction)) * 1_000_000.0D);
+        final ByteBuffer buf = ByteBuffer.allocate(UPLINK_HINT_WIRE_BYTES);
+        buf.put(PROTOCOL_VERSION);
+        buf.put(OP_UPLINK_HINT);
+        buf.putInt(Math.max(0, wanTxKbps));
+        buf.putInt(Math.max(0, wanBudgetKbps));
+        buf.putInt(Math.max(0, lanTxKbps));
+        buf.putInt(negPpm);
+        return buf.array();
     }
 
     /**
@@ -279,6 +332,10 @@ public final class QuicksilverEntityFanOutSender {
     }
 
     public static void sendPluginPayload(final ServerPlayerConnection carrier, final byte[] payload) {
+        OutboundBandwidthTelemetry.global().recordOutboundBytes(
+            OutboundBandwidthTelemetry.TRAFFIC_CLASS_LAN_REPLICATION,
+            payload.length
+        );
         carrier.send(new ClientboundCustomPayloadPacket(new DiscardedPayload(CHANNEL_ID, payload)));
     }
 

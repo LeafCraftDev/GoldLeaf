@@ -13,7 +13,8 @@ import org.junit.platform.suite.api.Suite;
     QuicksilverChunkRefSenderTest.class,
     BroadcastPipelineEpochTest.class,
     BroadcastPacketEncoderTest.class,
-    BroadcastLodControllerTest.class
+    BroadcastLodControllerTest.class,
+    OutboundBandwidthAndDictWaveTest.class
 })
 public class CrossPlayWireGuardTestSuite {
 }

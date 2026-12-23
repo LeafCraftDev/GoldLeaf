@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GoldLeaf <goldleaf@leafcraft.dev>
+Date: Wed, 23 Dec 2026 01:20:00 -0600
+Subject: [PATCH] Paper Layer 1 density-adaptive ambient broadcast capping for block destruction and sounds (goldleaf-ADR-063)
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 00000000..11111111 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -2083,6 +2083,47 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             new io.papermc.paper.event.block.BlockBreakProgressUpdateEvent(bukkitBlock, progressFloat, entity.getBukkitEntity())
+                 .callEvent();
+         }
+         // Paper end - Add BlockBreakProgressUpdateEvent
++        // GoldLeaf start - O(local_crowd) NearbyPlayers fast path & density-adaptive ambient broadcast cap (goldleaf-ADR-063)
++        final int bCx = blockPos.getX() >> 4;
++        final int bCz = blockPos.getZ() >> 4;
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this, bCx, bCz)) {
++            final ca.spottedleaf.moonrise.common.list.ReferenceList<ServerPlayer> nearby =
++                this.moonrise$getNearbyPlayers().getPlayersByChunk(
++                    bCx, bCz, ca.spottedleaf.moonrise.common.misc.NearbyPlayers.NearbyMapType.GENERAL_REALLY_SMALL
++                );
++            if (nearby == null) {
++                return;
++            }
++            final int nearbyLen = nearby.size();
++            final int maxRecipients = io.papermc.paper.spi.PaperNetworkSpi.ambientBroadcastMaxRecipients(nearbyLen);
++            final double radiusScale = io.papermc.paper.spi.PaperNetworkSpi.ambientBroadcastRadiusScale(nearbyLen);
++            final double effRangeSq = Math.max(64.0D, 1024.0D * radiusScale * radiusScale);
++            final ServerPlayer[] raw = nearby.getRawDataUnchecked();
++            final ClientboundBlockDestructionPacket sharedPkt = new ClientboundBlockDestructionPacket(id, blockPos, progress);
++            int sentCount = 0;
++            for (int i = 0; i < nearbyLen; ++i) {
++                final ServerPlayer player = raw[i];
++                if (player == null || player.getId() == id) {
++                    continue;
++                }
++                final double xd = blockPos.getX() - player.getX();
++                final double yd = blockPos.getY() - player.getY();
++                final double zd = blockPos.getZ() - player.getZ();
++                final double distSq = xd * xd + yd * yd + zd * zd;
++                if (distSq < effRangeSq) {
++                    if (distSq > 64.0D && sentCount >= maxRecipients) {
++                        continue;
++                    }
++                    if (breakerPlayer != null && !player.getBukkitEntity().canSee(breakerPlayer.getBukkitEntity())) {
++                        continue;
++                    }
++                    player.connection.send(sharedPkt);
++                    sentCount++;
++                }
++            }
++            return;
++        }
++        // GoldLeaf end
+         for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
+             if (player.level() == this && player.getId() != id) {
+                 double xd = blockPos.getX() - player.getX();
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 00000000..11111111 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -1125,17 +1125,36 @@ public abstract class PlayerList {
+                         return;
+                     }
+                     final ServerPlayer[] raw = nearby.getRawDataUnchecked();
+-                    for (int i = 0, len = nearby.size(); i < len; ++i) {
++                    final int nearbyLen = nearby.size();
++                    final boolean ambientSound = range <= 32.0D
++                        && packet instanceof net.minecraft.network.protocol.game.ClientboundSoundPacket;
++                    final int maxRecipients = ambientSound
++                        ? io.papermc.paper.spi.PaperNetworkSpi.ambientBroadcastMaxRecipients(nearbyLen)
++                        : Integer.MAX_VALUE;
++                    final double effectiveRangeSq;
++                    if (ambientSound && maxRecipients < Integer.MAX_VALUE) {
++                        final double rScale = io.papermc.paper.spi.PaperNetworkSpi.ambientBroadcastRadiusScale(nearbyLen);
++                        effectiveRangeSq = Math.max(64.0D, rangeSq * rScale * rScale);
++                    } else {
++                        effectiveRangeSq = rangeSq;
++                    }
++                    int sentCount = 0;
++                    for (int i = 0; i < nearbyLen; ++i) {
+                         final ServerPlayer player = raw[i];
+                         if (player == null || player == except) {
+                             continue;
+                         }
+                         final double xd = x - player.getX();
+                         final double yd = y - player.getY();
+                         final double zd = z - player.getZ();
+-                        if (xd * xd + yd * yd + zd * zd < rangeSq) {
++                        final double distSq = xd * xd + yd * yd + zd * zd;
++                        if (distSq < effectiveRangeSq) {
++                            if (ambientSound && distSq > 64.0D && sentCount >= maxRecipients) {
++                                continue;
++                            }
+                             if (exceptBukkit != null && !player.getBukkitEntity().canSee(exceptBukkit)) {
+                                 continue;
+                             }
+                             player.connection.send(packet);
++                            sentCount++;
+                         }
+                     }
+                     return;
