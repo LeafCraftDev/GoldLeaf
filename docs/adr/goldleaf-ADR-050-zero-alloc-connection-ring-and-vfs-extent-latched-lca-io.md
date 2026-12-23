@@ -188,6 +188,21 @@ Live `bamboo` `CCD0` (`8c/16t`) profiling at `300p-1000p` revealed three remaini
 
 ---
 
+## Amendment (2026-12-22): `1024`-Slot Default Packet Ring and Non-Blocking Tick-Thread Disconnect (`0086`)
+
+Live `bamboo` `CCD0` (`8c/8G`) survival runs at `1000p-1600p` dispersed and `500p-700p` single exposed two remaining `Connection` / `ConnectionPacketRing` bottlenecks:
+
+1. **`256`-Slot Ring Spill Under Dense Survival Bursts:** `GoldLeafConfig.Network#connectionPacketRingSize` defaulted to `256` slots, overflowing every tick into `synchronized (overflowLock)` `ArrayDeque.addLast` (`87` JFR samples in `1200p` dispersed, `61` in `700p` single).
+2. **Blocking `closeFuture.awaitUninterruptibly()` on Folia `TickThread`s (`S-005`):** During a mass keepalive timeout cohort at `1000p` dispersed, `Connection#disconnect(DisconnectionDetails)` parked `Folia Region Scheduler Thread #3` in `DefaultChannelPromise#awaitUninterruptibly` waiting on saturated Netty EventLoop threads (`5.97s-15.97s` watchdog stalls), cascading into further timeouts.
+
+**Decisions (`0086`, `GoldLeafConfig`):**
+- Raise default `network.connection-packet-ring-size` from `256` to `1024` (power-of-two in `[16, 4096]`, keeping `ConnectionPacketRing.DEFAULT_RING_CAPACITY = 256` for raw SPI defaults).
+- Skip `closeFuture.awaitUninterruptibly()` inside `Connection#disconnect(DisconnectionDetails)` when `this.channel.isRegistered()` and the caller is on `channel.eventLoop().inEventLoop()` or `TickThread.isTickThread()` (`S-005`), firing `channel.close()` asynchronously while preserving synchronous `awaitUninterruptibly()` for non-tick shutdown callers.
+
+**Verification:** `ConnectionPacketRingTest`, `:patchStaticAudit` PASS (`2269` hunks), `critique_diff` `CLEAR`, and live `bamboo` `CCD0` re-run (`m2gc3l3_dispersed_vd8_sd4.json`, `m2gc3l3_single_vd8_sd4.json`: `ArrayDeque.addLast` dropped `87 -> 4` dispersed and `61 -> 1` single, `0` watchdogs, `0` timeouts, `0` Full GCs across `400..1600p` dispersed and `300..700p` single).
+
+---
+
 ## References
 
 - Related ADRs & Bug Tracker:

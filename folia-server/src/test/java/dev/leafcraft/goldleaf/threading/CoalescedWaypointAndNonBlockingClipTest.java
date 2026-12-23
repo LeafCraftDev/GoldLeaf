@@ -193,4 +193,91 @@ class CoalescedWaypointAndNonBlockingClipTest {
         manager.breakAllConnections();
         assertEquals(16.0D, GoldLeafContextualRegionSplitPolicy.COMBINED_MERGE_BUDGET_MSPT);
     }
+
+    @Test
+    void denseSlotLookupIdentitySafetyAndZeroCrossRegionEntityScheduling() throws Exception {
+        final ServerWaypointManager manager = newEnabledManager();
+        final ServerPlayer localA = mock(ServerPlayer.class);
+        final ServerPlayer localB = mock(ServerPlayer.class);
+        final ServerPlayer remote = mock(ServerPlayer.class);
+        localA.connection = mock(ServerGamePacketListenerImpl.class);
+        localB.connection = mock(ServerGamePacketListenerImpl.class);
+        remote.connection = mock(ServerGamePacketListenerImpl.class);
+        // Simulate same dense slot across two players (e.g. recycled slot or foreign region collision).
+        localA.goldleaf$trackerDenseSlot = 3;
+        localB.goldleaf$trackerDenseSlot = 3;
+        remote.goldleaf$trackerDenseSlot = 3;
+
+        for (final ServerPlayer p : List.of(localA, localB, remote)) {
+            when(p.getUUID()).thenReturn(UUID.randomUUID());
+            when(p.waypointIcon()).thenReturn(new Waypoint.Icon());
+            when(p.isRemoved()).thenReturn(false);
+            when(p.getAttributeValue(Attributes.WAYPOINT_TRANSMIT_RANGE)).thenReturn(60_000_000.0D);
+            when(p.getAttributeValue(Attributes.WAYPOINT_RECEIVE_RANGE)).thenReturn(60_000_000.0D);
+        }
+
+        final AtomicInteger updatesAtoB = new AtomicInteger();
+        final WaypointTransmitter.Connection connAB = new WaypointTransmitter.Connection() {
+            @Override
+            public void connect() {}
+
+            @Override
+            public void disconnect() {}
+
+            @Override
+            public void update() {
+                updatesAtoB.incrementAndGet();
+            }
+
+            @Override
+            public boolean isBroken() {
+                return false;
+            }
+        };
+        when(localA.makeWaypointConnectionWith(localB)).thenReturn(Optional.of(connAB));
+        when(localB.makeWaypointConnectionWith(localA)).thenReturn(Optional.of(mock(WaypointTransmitter.Connection.class)));
+
+        manager.locatorBarEnabled = false;
+        manager.trackWaypoint(localA);
+        manager.trackWaypoint(localB);
+        manager.addPlayer(localA);
+        manager.addPlayer(localB);
+        manager.addPlayer(remote);
+        manager.locatorBarEnabled = true;
+
+        final RegionizedWorldData regionData = mock(RegionizedWorldData.class);
+        when(regionData.getLocalPlayers()).thenReturn(List.of(localA, localB));
+
+        // Transmitter dirty on localA must update localB and MUST NOT call remote.getBukkitEntity()
+        // (zero cross-region EntityScheduler.schedule calls for Entity transmitters).
+        localA.paper$waypointDirty = true;
+        manager.flushDirtyForRegion(regionData);
+        assertFalse(localA.paper$waypointDirty);
+        assertTrue(localB.paper$waypointConnections != null);
+        verify(remote, times(0)).getBukkitEntity();
+
+        // Second tick: dense-slot lookup finds connAB without collision even when localA & localB share slot 3.
+        localA.paper$waypointDirty = true;
+        manager.flushDirtyForRegion(regionData);
+        assertEquals(1, updatesAtoB.get());
+
+        // Receiver-only dirty flag (paper$waypointRxDirty) updates localB without putting localB in dirty transmitters.
+        localB.paper$waypointRxDirty = true;
+        manager.flushDirtyForRegion(regionData);
+        assertFalse(localB.paper$waypointRxDirty);
+        assertEquals(2, updatesAtoB.get());
+
+        // removePlayer clears direct paper$waypointConnections cache and schedules disconnect+clear (S-002).
+        final CraftPlayer localBBukkit = mock(CraftPlayer.class);
+        final io.papermc.paper.threadedregions.EntityScheduler mockScheduler =
+            mock(io.papermc.paper.threadedregions.EntityScheduler.class);
+        final java.lang.reflect.Field schedField =
+            org.bukkit.craftbukkit.entity.CraftEntity.class.getDeclaredField("taskScheduler");
+        schedField.setAccessible(true);
+        schedField.set(localBBukkit, mockScheduler);
+        when(localB.getBukkitEntity()).thenReturn(localBBukkit);
+        manager.removePlayer(localB);
+        assertEquals(null, localB.paper$waypointConnections);
+        verify(mockScheduler, times(1)).scheduleOrExecute(any());
+    }
 }

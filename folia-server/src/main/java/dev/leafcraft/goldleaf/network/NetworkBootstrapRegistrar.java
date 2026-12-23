@@ -183,6 +183,11 @@ public final class NetworkBootstrapRegistrar {
             }
 
             @Override
+            public void refreshLocalPlayersForBroadcastBatch(final List<ServerPlayer> localPlayers) {
+                SharedBroadcastPacketEncoder.refreshLocalPlayersForBatch(localPlayers);
+            }
+
+            @Override
             public void endTrackerTickBroadcastBatch() {
                 final BroadcastPacketEncoder encoder = BroadcastPacketEncoder.get();
                 if (encoder != null) {

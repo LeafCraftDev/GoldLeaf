@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.IntPredicate;
+import java.util.function.Predicate;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerPlayerConnection;
@@ -862,8 +863,35 @@ public final class TrackerChunkViewerCache {
             return snap;
         }
 
-        final boolean trackedCacheHit = trackedChunk != null && trackedChunk.goldleaf$isTrackedCacheValid(playerCount);
-        final boolean cachedAllTracked = trackedCacheHit && trackedChunk.goldleaf$isCachedAllTracked();
+        boolean trackedCacheHit = trackedChunk != null && trackedChunk.goldleaf$isTrackedCacheValid(playerCount);
+        boolean cachedAllTracked = trackedCacheHit && trackedChunk.goldleaf$isCachedAllTracked();
+        if (!trackedCacheHit && trackedChunk != null && trackedChunk.goldleaf$canDeltaAdvanceAllTracked()) {
+            final ServerPlayer[] dPlayers = trackedChunk.goldleaf$getDeltaPlayersRaw();
+            final byte[] dOps = trackedChunk.goldleaf$getDeltaOpsRaw();
+            final int dCount = trackedChunk.goldleaf$getDeltaCount();
+            boolean deltaAllTracked = true;
+            for (int di = 0; di < dCount; di++) {
+                if (dOps[di] != NearbyPlayers.TrackedChunk.GOLDLEAF_DELTA_ENTER) {
+                    continue;
+                }
+                final ServerPlayer dp = dPlayers[di];
+                if (dp == null || dp.isShardReplica || dp.connection == null) {
+                    continue;
+                }
+                final boolean dpOnTickThread = currentWorldData != null
+                    ? (dp.goldleaf$owningWorldData == currentWorldData)
+                    : TickThread.isTickThreadFor(dp);
+                if (!dpOnTickThread || !chunkMap.isChunkTracked(dp, chunkX, chunkZ)) {
+                    deltaAllTracked = false;
+                    break;
+                }
+            }
+            if (deltaAllTracked) {
+                trackedChunk.goldleaf$storeTrackedCache(playerCount, true, null);
+                trackedCacheHit = true;
+                cachedAllTracked = true;
+            }
+        }
         boolean canStoreCache = !trackedCacheHit && trackedChunk != null;
         boolean allTracked = true;
         long[] trackedBits = null;
@@ -1017,6 +1045,61 @@ public final class TrackerChunkViewerCache {
             trackedChunk.goldleaf$storeTrackedCache(playerCount, allTracked, trackedBits);
         }
         return trackedCacheHit;
+    }
+
+    /**
+     * Headless helper exercising {@link NearbyPlayers.TrackedChunk#goldleaf$canDeltaAdvanceAllTracked()}
+     * so {@code Gate 1} unit tests verify {@code O(delta_P)} cache advancement and fail-closed
+     * fallback when entering viewers are untracked or off-tick-thread ({@code S-001}, {@code S-004}).
+     *
+     * @param trackedChunk          owning chunk carrying cached bitset and delta log
+     * @param playerCount           current viewer count in the chunk's {@code VIEW_DISTANCE} list
+     * @param isSkipped             returns {@code true} for {@link #FLAG_SKIP} entering viewers
+     * @param isOnTickThread        returns {@code true} when entering viewer belongs to this region's tick thread
+     * @param liveChunkTracked      evaluates live {@code isChunkTracked} for entering viewers
+     * @param fullIndexSkipped      index predicate returning {@code true} for skipped viewers on full scan
+     * @param fullIndexOnTickThread index predicate returning {@code true} for tick-thread viewers on full scan
+     * @param fullIndexLiveTracked  index predicate evaluating live {@code isChunkTracked} on full scan
+     * @param outTracked            output array (length {@code >= playerCount}) populated with tracked status
+     * @return {@code true} if the cache hit directly or advanced via {@code O(delta_P)} delta check
+     */
+    public static boolean resolveTrackedStatusWithDeltaChunkCache(
+        final NearbyPlayers.TrackedChunk trackedChunk,
+        final int playerCount,
+        final Predicate<ServerPlayer> isSkipped,
+        final Predicate<ServerPlayer> isOnTickThread,
+        final Predicate<ServerPlayer> liveChunkTracked,
+        final IntPredicate fullIndexSkipped,
+        final IntPredicate fullIndexOnTickThread,
+        final IntPredicate fullIndexLiveTracked,
+        final boolean[] outTracked
+    ) {
+        if (!trackedChunk.goldleaf$isTrackedCacheValid(playerCount)
+            && trackedChunk.goldleaf$canDeltaAdvanceAllTracked()) {
+            final ServerPlayer[] dPlayers = trackedChunk.goldleaf$getDeltaPlayersRaw();
+            final byte[] dOps = trackedChunk.goldleaf$getDeltaOpsRaw();
+            final int dCount = trackedChunk.goldleaf$getDeltaCount();
+            boolean deltaAllTracked = true;
+            for (int di = 0; di < dCount; di++) {
+                if (dOps[di] != NearbyPlayers.TrackedChunk.GOLDLEAF_DELTA_ENTER) {
+                    continue;
+                }
+                final ServerPlayer dp = dPlayers[di];
+                if (dp == null || isSkipped.test(dp)) {
+                    continue;
+                }
+                if (!isOnTickThread.test(dp) || !liveChunkTracked.test(dp)) {
+                    deltaAllTracked = false;
+                    break;
+                }
+            }
+            if (deltaAllTracked) {
+                trackedChunk.goldleaf$storeTrackedCache(playerCount, true, null);
+            }
+        }
+        return resolveTrackedStatusWithChunkCache(
+            trackedChunk, playerCount, fullIndexSkipped, fullIndexOnTickThread, fullIndexLiveTracked, outTracked
+        );
     }
 
     private static void setPrefixBits(final long[] bits, final int count) {

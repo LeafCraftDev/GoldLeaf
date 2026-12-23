@@ -9,6 +9,7 @@ import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.network.ServerPlayerConnection;
 import net.minecraft.world.entity.Entity;
@@ -41,6 +42,9 @@ public final class PaperNetworkSpi {
         }
 
         default void beginTrackerTickBroadcastBatch() {
+        }
+
+        default void refreshLocalPlayersForBroadcastBatch(final List<ServerPlayer> localPlayers) {
         }
 
         default void endTrackerTickBroadcastBatch() {
@@ -171,6 +175,13 @@ public final class PaperNetworkSpi {
         final Provider p = provider;
         if (p != null) {
             p.endTrackerTickBroadcastBatch();
+        }
+    }
+
+    public static void refreshLocalPlayersForBroadcastBatch(final List<ServerPlayer> localPlayers) {
+        final Provider p = provider;
+        if (p != null) {
+            p.refreshLocalPlayersForBroadcastBatch(localPlayers);
         }
     }
 

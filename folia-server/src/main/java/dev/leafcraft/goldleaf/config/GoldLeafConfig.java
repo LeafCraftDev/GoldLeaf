@@ -1934,8 +1934,8 @@ public final class GoldLeafConfig {
         public int gpuChunkWireMinSections = 16;
 
         @Setting("connection-packet-ring-size")
-        @Comment("Pre-allocated power-of-two per-connection MPSC packet ring slots ([16, 4096], default 256).")
-        public int connectionPacketRingSize = 256;
+        @Comment("Pre-allocated power-of-two per-connection MPSC packet ring slots ([16, 4096], default 1024).")
+        public int connectionPacketRingSize = 1024;
 
         @Setting("tracker-entity-storm-threshold")
         @Comment("Per-chunk non-player tracked entity count above which TrackerEntityStormGovernor auto-engages\n"

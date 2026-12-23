@@ -35,12 +35,18 @@ import net.minecraft.network.VarInt;
 import net.minecraft.network.Varint21LengthFieldPrepender;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundAnimatePacket;
+import net.minecraft.network.protocol.game.ClientboundDamageEventPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
+import net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerPlayerConnection;
@@ -711,6 +717,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         // GoldLeaf - O(N) per-tick dense-slot broadcast SoA table (ADR-009, ADR-051)
         private static final int MAX_DENSE_BROADCAST_SLOT = 65536;
         int denseTableCount;
+        int lastTrackerRegionPlayers;
         int denseTableMaxSlot = -1;
         long denseTableGlobalEpoch = Long.MIN_VALUE;
         ServerPlayerConnection[] denseViewers = new ServerPlayerConnection[64];
@@ -1770,6 +1777,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             batch.touchedCount = 0;
             batch.tickBroadcastDeliveries = 0L;
             batch.tickBroadcastBytes = 0L;
+            batch.lastTrackerRegionPlayers = 0;
             batch.framedSlabLen = 0;
             batch.bucketCount = 0;
             batch.deferredJobCount = 0;
@@ -1980,7 +1988,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             batch.depth = 0;
             return;
         }
-        if (batch.depth == 1 && batch.deferredJobCount > 0) {
+        if (batch.deferredJobCount > 0) {
             try {
                 this.flushDeferredBroadcastJobs(batch);
             } finally {
@@ -1988,6 +1996,12 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             }
         }
         if (--batch.depth > 0) {
+            if (batch.denseTableCount > batch.lastTrackerRegionPlayers) {
+                batch.lastTrackerRegionPlayers = batch.denseTableCount;
+            }
+            batch.activeLod = null;
+            batch.parallelDeferEnabled = false;
+            batch.clearGroups();
             return;
         }
 
@@ -1996,7 +2010,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final int savedTouched = batch.touchedCount;
         long tickDeliveries = batch.tickBroadcastDeliveries;
         long tickBytes = batch.tickBroadcastBytes;
-        final int regionPlayers = batch.denseTableCount;
+        final int regionPlayers = Math.max(batch.denseTableCount, batch.lastTrackerRegionPlayers);
+        batch.lastTrackerRegionPlayers = 0;
         batch.bucketCount = 0;
         batch.framedSlabLen = 0;
         batch.touchedCount = 0;
@@ -2119,7 +2134,13 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             || packet instanceof ClientboundSetEntityDataPacket
             || packet instanceof ClientboundRotateHeadPacket
             || packet instanceof ClientboundTeleportEntityPacket
-            || packet instanceof ClientboundSetEntityMotionPacket;
+            || packet instanceof ClientboundSetEntityMotionPacket
+            || packet instanceof ClientboundSetEquipmentPacket
+            || packet instanceof ClientboundAnimatePacket
+            || packet instanceof ClientboundSwingAnimationPacket
+            || packet instanceof ClientboundHurtAnimationPacket
+            || packet instanceof ClientboundDamageEventPacket
+            || packet instanceof ClientboundUpdateAttributesPacket;
     }
 
     private static boolean containsIgnoreCaseAscii(final String haystack, final String needleLower) {

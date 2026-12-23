@@ -784,10 +784,10 @@ class ConnectionPacketRingTest {
     }
 
     @Test
-    @DisplayName("network.connection-packet-ring-size defaults to 256, enforces power-of-two [16, 4096], and wires through PaperNetworkSpi")
+    @DisplayName("network.connection-packet-ring-size defaults to 1024, enforces power-of-two [16, 4096], and wires through PaperNetworkSpi")
     void configValidationAndSpiWiring(@TempDir final Path tempDir) throws Exception {
         final GoldLeafConfig defaults = new GoldLeafConfig();
-        assertEquals(256, defaults.network.connectionPacketRingSize);
+        assertEquals(1024, defaults.network.connectionPacketRingSize);
         defaults.validate();
 
         // Valid powers of two

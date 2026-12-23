@@ -430,6 +430,73 @@ class TrackerChunkViewerCacheTest {
     }
 
     @Test
+    void deltaMaintainedAllTrackedCacheProbesOnlyEnteringViewersAndFailsClosed() {
+        final NearbyPlayers nearby = new NearbyPlayers(null);
+        final NearbyPlayers.TrackedChunk chunk = new NearbyPlayers.TrackedChunk(88L, nearby);
+        final int initialCount = 128;
+        final boolean[] out = new boolean[initialCount + 2];
+        final AtomicInteger fullProbes = new AtomicInteger();
+
+        // Warm allTracked cache at initialCount.
+        assertFalse(TrackerChunkViewerCache.resolveTrackedStatusWithChunkCache(
+            chunk, initialCount, i -> false, i -> true, i -> {
+                fullProbes.incrementAndGet();
+                return true;
+            }, out
+        ));
+        assertEquals(initialCount, fullProbes.get());
+        assertTrue(chunk.goldleaf$isCachedAllTracked());
+
+        // 1 entering player: O(delta_P) advances cache with 1 live probe and zero full-scan probes.
+        final ServerPlayer enterTracked = mock(ServerPlayer.class);
+        chunk.addPlayer(enterTracked, NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
+        assertTrue(chunk.goldleaf$canDeltaAdvanceAllTracked());
+        final AtomicInteger deltaProbes = new AtomicInteger();
+        assertTrue(TrackerChunkViewerCache.resolveTrackedStatusWithDeltaChunkCache(
+            chunk,
+            initialCount + 1,
+            p -> false,
+            p -> true,
+            p -> {
+                deltaProbes.incrementAndGet();
+                return true;
+            },
+            i -> false,
+            i -> true,
+            i -> {
+                fullProbes.incrementAndGet();
+                return true;
+            },
+            out
+        ));
+        assertEquals(1, deltaProbes.get(), "Delta advance must probe only the single entering viewer");
+        assertEquals(initialCount, fullProbes.get(), "Delta advance must skip O(P) full probes");
+        assertTrue(chunk.goldleaf$isTrackedCacheValid(initialCount + 1));
+
+        // 1 entering player whose chunk is NOT tracked yet: must fail closed and fall back to full scan (S-001).
+        chunk.goldleaf$clearViewerDeltas();
+        final ServerPlayer enterUntracked = mock(ServerPlayer.class);
+        chunk.addPlayer(enterUntracked, NearbyPlayers.NearbyMapType.VIEW_DISTANCE);
+        assertFalse(TrackerChunkViewerCache.resolveTrackedStatusWithDeltaChunkCache(
+            chunk,
+            initialCount + 2,
+            p -> false,
+            p -> true,
+            p -> false,
+            i -> false,
+            i -> true,
+            i -> {
+                fullProbes.incrementAndGet();
+                return i != (initialCount + 1);
+            },
+            out
+        ));
+        assertFalse(chunk.goldleaf$isCachedAllTracked());
+        assertFalse(out[initialCount + 1]);
+        assertEquals(initialCount + (initialCount + 2), fullProbes.get());
+    }
+
+    @Test
     void regionSimpleBoxShortCircuitsAndFailsClosedOnNonSimpleOrOutOfRange() {
         final TrackerChunkViewerCache cache = new TrackerChunkViewerCache();
         assertFalse(cache.isEntityWithinRegionSimpleBox(10, 0.0D, 64.0D, 0.0D, 48, -1.0D));

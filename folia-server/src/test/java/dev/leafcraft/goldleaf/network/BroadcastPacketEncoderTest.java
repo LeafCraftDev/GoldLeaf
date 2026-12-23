@@ -269,6 +269,22 @@ class BroadcastPacketEncoderTest {
         );
         assertTrue(SharedBroadcastPacketEncoder.isEligiblePacket(syncPkt),
             "MC 26.3 ClientboundEntityPositionSyncPacket must be eligible for shared broadcast");
+
+        // Survival action/combat packets are viewer-independent and must encode once into the shared slab
+        // while staying PACKET_CRITICAL in BroadcastLodController (never LOD-dropped).
+        for (final Packet<?> survivalPkt : List.of(
+            org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket.class),
+            org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundAnimatePacket.class),
+            org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket.class),
+            org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundHurtAnimationPacket.class),
+            org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundDamageEventPacket.class),
+            org.mockito.Mockito.mock(net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket.class)
+        )) {
+            assertTrue(SharedBroadcastPacketEncoder.isEligiblePacket(survivalPkt),
+                survivalPkt.getClass().getSimpleName() + " must be eligible for shared broadcast");
+            assertEquals(BroadcastLodController.PACKET_CRITICAL, BroadcastLodController.classifyPacket(survivalPkt),
+                survivalPkt.getClass().getSimpleName() + " must remain PACKET_CRITICAL under BroadcastLodController");
+        }
     }
 
     @Test
