@@ -112,6 +112,16 @@ public final class PaperNetworkSpi {
         default int connectionPacketRingSize() {
             return ConnectionPacketRing.DEFAULT_RING_CAPACITY;
         }
+
+        /**
+         * Resolves the Netty I/O event-loop thread count for a remote server transport.
+         *
+         * @param configuredThreads thread count from {@code io.netty.eventLoopThreads} ({@code <= 0} if unset)
+         * @return resolved positive thread count, or {@code <= 0} to defer to Netty defaults
+         */
+        default int resolveNettyEventLoopThreads(final int configuredThreads) {
+            return configuredThreads;
+        }
     }
 
     private static volatile @Nullable Provider provider;
@@ -244,5 +254,10 @@ public final class PaperNetworkSpi {
         return ConnectionPacketRing.isValidCapacity(configured)
             ? configured
             : ConnectionPacketRing.DEFAULT_RING_CAPACITY;
+    }
+
+    public static int resolveNettyEventLoopThreadsOrDefault(final int configuredThreads) {
+        final Provider p = provider;
+        return p != null ? p.resolveNettyEventLoopThreads(configuredThreads) : configuredThreads;
     }
 }

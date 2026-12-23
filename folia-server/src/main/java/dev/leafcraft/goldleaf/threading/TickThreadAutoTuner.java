@@ -62,4 +62,37 @@ public final class TickThreadAutoTuner {
         }
         return Math.max(4, totalCores / 4);
     }
+
+    /**
+     * Resolves Netty I/O event-loop threads for workstation and multi-CCD servers.
+     *
+     * <p>Preserves any explicit non-default {@code spigot.yml} {@code settings.netty-threads}
+     * override ({@code != 4}) verbatim. When {@code threading.auto-tune-workstation} is enabled
+     * and the Spigot default ({@code 4}) or unset ({@code <= 0}) value is active, scales to
+     * {@code clamp(logicalCores / 2, 4, 16)} so dense broadcasts do not saturate 4 Netty threads
+     * on 16–64 thread machines ({@code goldleaf-ADR-050}).</p>
+     *
+     * @param configuredThreads thread count from {@code io.netty.eventLoopThreads} ({@code <= 0} if unset)
+     * @param config            loaded GoldLeaf config, or {@code null} for defaults
+     * @param envelope          detected host hardware envelope
+     * @return resolved positive Netty I/O thread count
+     */
+    public static int resolveNettyThreads(
+        final int configuredThreads,
+        final @Nullable GoldLeafConfig config,
+        final HardwareEnvelope envelope
+    ) {
+        if (configuredThreads > 0 && configuredThreads != 4) {
+            return configuredThreads;
+        }
+        final GoldLeafConfig effectiveConfig = config != null ? config : GoldLeafConfig.defaults();
+        final GoldLeafConfig.Threading threading = effectiveConfig.threading != null
+            ? effectiveConfig.threading
+            : new GoldLeafConfig.Threading();
+        if (!threading.autoTuneWorkstation) {
+            return configuredThreads > 0 ? configuredThreads : 4;
+        }
+        final int totalCores = Math.max(1, envelope.logicalCores());
+        return Math.min(16, Math.max(4, totalCores / 2));
+    }
 }

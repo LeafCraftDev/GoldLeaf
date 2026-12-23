@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LeafCraftDev <dev@leafcraft.dev>
+Date: Tue, 22 Dec 2026 18:10:00 -0600
+Subject: [PATCH] Paper: Layer 1 Netty EventLoop thread SPI and single-shot keepalive timeout
+
+Allow Layer 1 PaperNetworkSpi to resolve Netty I/O event-loop thread count
+explicitly when constructing EventLoopGroupHolder (avoiding 4-thread
+saturation on 16-64 thread hosts), and guard keepConnectionAlive timeout
+disconnects so timed-out connections close immediately once without
+per-tick log spam.
+
+diff --git a/net/minecraft/server/network/EventLoopGroupHolder.java b/net/minecraft/server/network/EventLoopGroupHolder.java
+--- a/net/minecraft/server/network/EventLoopGroupHolder.java
++++ b/net/minecraft/server/network/EventLoopGroupHolder.java
+@@ -154,6 +154,15 @@
+     protected abstract IoHandlerFactory ioHandlerFactory();
+ 
+     private EventLoopGroup createEventLoopGroup() {
++        final int configured = Integer.getInteger("io.netty.eventLoopThreads", 0);
++        final int resolved = io.papermc.paper.spi.PaperNetworkSpi.resolveNettyEventLoopThreadsOrDefault(configured);
++        if (resolved > 0) {
++            if (resolved != configured) {
++                org.slf4j.LoggerFactory.getLogger(EventLoopGroupHolder.class)
++                    .info("Auto-tuned Netty {} I/O event-loop threads: {} -> {}", this.type, configured, resolved);
++            }
++            return new MultiThreadIoEventLoopGroup(resolved, this.createThreadFactory(), this.ioHandlerFactory());
++        }
+         return new MultiThreadIoEventLoopGroup(this.createThreadFactory(), this.ioHandlerFactory());
+     }
+ 
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -333,8 +333,11 @@
+ 
+             io.papermc.paper.util.KeepAlive.PendingKeepAlive oldest = this.keepAlive.pendingKeepAlives.peek();
+             if (oldest != null && (currTime - oldest.txTimeNS()) > java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(KEEPALIVE_LIMIT)) {
+-                LOGGER.info("{} was kicked due to keepalive timeout!", this.playerProfile().name());
+-                this.disconnect(TIMEOUT_DISCONNECTION_MESSAGE, io.papermc.paper.connection.DisconnectionReason.TIMEOUT); // Paper - kick event cause
++                if (!this.paper$keepAliveTimedOut) {
++                    this.paper$keepAliveTimedOut = true;
++                    LOGGER.info("{} was kicked due to keepalive timeout!", this.playerProfile().name());
++                    this.disconnect(TIMEOUT_DISCONNECTION_MESSAGE, io.papermc.paper.connection.DisconnectionReason.TIMEOUT); // Paper - kick event cause
++                }
+                 // Paper end - improve keepalives
+             }
+         }
+@@ -476,7 +479,16 @@
+         this.disconnect0(new DisconnectionDetails(reason, details.report(), details.bugReportLink(), java.util.Optional.ofNullable(leaveMessage), details.disconnectionReason()));
+     }
+ 
++    private boolean paper$keepAliveTimedOut; // Paper - prevent repeated keepalive timeout log/disconnect spam
++
+     private void disconnect0(final DisconnectionDetails details) {
++        if (details.disconnectionReason().orElse(null) == io.papermc.paper.connection.DisconnectionReason.TIMEOUT) {
++            this.close();
++            this.connection.setReadOnly();
++            this.connection.handleConnectionDisconnectOnNextTick = true;
++            this.connection.disconnect(details);
++            return;
++        }
+         this.connection.send(new ClientboundDisconnectPacket(details.reason()), PacketSendListener.thenRun(() -> this.connection.disconnect(details)));
+         this.connection.setReadOnly();
+         this.connection.handleConnectionDisconnectOnNextTick = true; // Paper - Force kill connection ticking. Let this close the connection

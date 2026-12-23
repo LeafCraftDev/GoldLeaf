@@ -50,6 +50,7 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
     private static final long OVERFLOW_FENCE_BIT = 1L << 63;
     private static final long SEQ_MASK = Long.MAX_VALUE;
     private static final Object FLUSH_SENTINEL = new Object();
+    private static final int OVERFLOW_DRAIN_BATCH_SIZE = 64;
 
     private static final VarHandle PRODUCER_STATE;
     private static final VarHandle CONSUMER_INDEX;
@@ -95,6 +96,7 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
 
     private final Object overflowLock = new Object();
     private final ArrayDeque<OverflowEntry> overflowQueue = new ArrayDeque<>();
+    private final @Nullable OverflowEntry[] overflowDrainBatch = new OverflowEntry[OVERFLOW_DRAIN_BATCH_SIZE];
 
     public ConnectionPacketRing() {
         this(DEFAULT_RING_CAPACITY);
@@ -486,42 +488,59 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
             if ((pState & OVERFLOW_FENCE_BIT) == 0L) {
                 return drained;
             }
-            OverflowEntry nextOverflow = null;
+            int batchCount = 0;
             boolean stalled = false;
             boolean clearedFence = false;
             boolean preFenceRingRemaining = false;
+            final int batchCap = Math.min(OVERFLOW_DRAIN_BATCH_SIZE, maxItems - drained);
             synchronized (this.overflowLock) {
                 final long lockedP = this.getProducerStateAcquire();
                 if (c < (lockedP & SEQ_MASK)) {
                     preFenceRingRemaining = true;
                 } else {
-                    final OverflowEntry head = this.overflowQueue.peekFirst();
-                    if (head == null) {
-                        this.setProducerStateRelease(c);
-                        clearedFence = true;
-                    } else if ((head.flags & KIND_MASK) == KIND_PACKET && !((Packet<?>) head.payload).isReady()) {
-                        stalled = true;
-                    } else {
-                        nextOverflow = this.overflowQueue.pollFirst();
+                    while (batchCount < batchCap) {
+                        final OverflowEntry head = this.overflowQueue.peekFirst();
+                        if (head == null) {
+                            this.setProducerStateRelease(c);
+                            clearedFence = true;
+                            break;
+                        }
+                        if ((head.flags & KIND_MASK) == KIND_PACKET && !((Packet<?>) head.payload).isReady()) {
+                            stalled = true;
+                            break;
+                        }
+                        this.overflowDrainBatch[batchCount++] = this.overflowQueue.pollFirst();
                     }
                 }
             }
-            if (preFenceRingRemaining || clearedFence) {
-                continue;
+            if (batchCount > 0) {
+                try {
+                    for (int i = 0; i < batchCount; i++) {
+                        final OverflowEntry entry = this.overflowDrainBatch[i];
+                        this.overflowDrainBatch[i] = null;
+                        if (entry != null) {
+                            drained++;
+                            final byte kind = (byte) (entry.flags & KIND_MASK);
+                            dispatchEntry(
+                                consumer,
+                                kind,
+                                entry.payload,
+                                entry.listener,
+                                (entry.flags & FLAG_FLUSH) != 0
+                            );
+                        }
+                    }
+                } finally {
+                    for (int i = 0; i < batchCount; i++) {
+                        this.overflowDrainBatch[i] = null;
+                    }
+                }
             }
             if (stalled) {
                 return drained;
             }
-            if (nextOverflow != null) {
-                drained++;
-                final byte kind = (byte) (nextOverflow.flags & KIND_MASK);
-                dispatchEntry(
-                    consumer,
-                    kind,
-                    nextOverflow.payload,
-                    nextOverflow.listener,
-                    (nextOverflow.flags & FLAG_FLUSH) != 0
-                );
+            if (preFenceRingRemaining || clearedFence) {
+                continue;
             }
         }
     }

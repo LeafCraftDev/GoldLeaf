@@ -171,6 +171,23 @@ Live `bamboo` profiling (`probeA_single200_dynsim.jfr`, `probeB_latest.log`) dur
 
 ---
 
+## Amendment (2026-12-22): Netty EventLoop Auto-Tuning, Batched Overflow Drain, and Single-Shot Keepalive Timeout (`0085`)
+
+Live `bamboo` `CCD0` (`8c/16t`) profiling at `300p-1000p` revealed three remaining wire-delivery bottlenecks:
+
+1. **Hardcoded `4`-Thread Netty EventLoop Saturation:** `SpigotConfig.nettyThreads` defaulted to `4` regardless of host core count, saturating all `4` `Netty Epoll IO` threads at `~900k pkt/s` and causing `3,250 ms` p50 RTT at `300p` `smp-single` and premature bot drops above `571` active players in `smp-dispersed`.
+2. **Per-Packet `overflowLock` Acquisition in `ConnectionPacketRing#drainReady`:** Draining spilled packets acquired `synchronized (this.overflowLock)` once per packet (`91` leaf JFR samples, `#2` server hotspot under `>256` pkt/tick bursts).
+3. **Repeated Keepalive Timeout Disconnect Spam:** `ServerCommonPacketListenerImpl#keepConnectionAlive` re-fired `LOGGER.info(... keepalive timeout)` and `disconnect()` on every tick while `ClientboundDisconnectPacket` sat behind a saturated channel backlog (`154,222` duplicate log lines in `smp-dispersed`).
+
+**Decisions (`0085`, Layer 1 SPI + Layer 2 auto-tuner):**
+- Add `PaperNetworkSpi#resolveNettyEventLoopThreads(int)` (Layer 1) wired to `TickThreadAutoTuner#resolveNettyThreads` (Layer 2) via `NetworkBootstrapRegistrar`: preserve any explicit non-default `spigot.yml` `netty-threads` (`!= 4`), and scale the default `4`/unset value to `clamp(logicalCores / 2, 4, 16)` when `autoTuneWorkstation=true` (`8` on `16t` `CCD0`, `16` on `32t-64t` workstations). Pass the resolved thread count directly to `EventLoopGroupHolder`'s `MultiThreadIoEventLoopGroup` constructor so sizing does not depend on static-initializer ordering.
+- Add a pre-allocated `64`-entry batch buffer (`OVERFLOW_DRAIN_BATCH_SIZE = 64`) in `ConnectionPacketRing#drainReady(DrainConsumer, int)` that transfers up to `min(64, remaining)` entries per `synchronized (this.overflowLock)` acquisition, returns unconsumed tail slots to the front of `overflow` when `!packet.isReady()` stalls mid-batch, and nulls all scratch references in `finally` (`S-002`).
+- Guard `ServerCommonPacketListenerImpl#keepConnectionAlive` with a single-shot `paper$keepAliveTimedOut` flag and bypass `ClientboundDisconnectPacket` queuing on `DisconnectionReason.TIMEOUT` in `disconnect0`.
+
+**Verification:** `patchStaticAudit` PASS (`2245` hunks), `:folia-server:checkstyleMain` PASS, `ConnectionPacketRingTestSuite` PASS (`49` test classes), `critique_diff` `CLEAR`, and live `bamboo` `CCD0` re-run (`m2gc3k_dispersed_vd8_sd4.json`, `m2gc3k_single_vd8_sd4.json`: `300p` `smp-single` RTT p50 `3,250 -> 0.5 ms`, peak wire throughput `+70%` to `1.59M pkt/s`, active dispersed players `571 -> 938`, keepalive log lines `154,222 -> 221`, `ConnectionPacketRing.drainReady` eliminated from top-12 JFR hotspots).
+
+---
+
 ## References
 
 - Related ADRs & Bug Tracker:

@@ -1042,4 +1042,70 @@ class ConnectionPacketRingTest {
         }
         assertEquals(expected, observed, "Bounded drain slices must preserve exact FIFO order");
     }
+
+    @Test
+    @DisplayName("Batch overflow drain preserves FIFO and stalls mid-batch at !isReady() across >64 overflow entries")
+    void batchOverflowDrainPreservesFifoAndStallsMidBatchAtNotReady() {
+        final ConnectionPacketRing ring = new ConnectionPacketRing(16);
+        final SyntheticPacket stalled = new SyntheticPacket(0, 120, -1, 0, 1, false, null);
+        for (int i = 0; i < 200; i++) {
+            ring.enqueuePacket(i == 120 ? stalled : new SyntheticPacket(0, i), null, true);
+        }
+        assertTrue(ring.overflowSize() > 150);
+
+        final List<Integer> observed = new ArrayList<>();
+        final ConnectionPacketRing.DrainConsumer consumer = new ConnectionPacketRing.DrainConsumer() {
+            @Override
+            public void onPacket(final Packet<?> packet, final ChannelFutureListener listener, final boolean flush) {
+                observed.add(((SyntheticPacket) packet).sequence);
+            }
+
+            @Override
+            public void onConsumerBarrier(final Consumer<Connection> barrier) {
+            }
+
+            @Override
+            public void onTaskBarrier(final Runnable task) {
+            }
+
+            @Override
+            public void onFlushBarrier() {
+            }
+        };
+
+        assertEquals(120, ring.drainReady(consumer, 256), "Must drain 0..119 across multiple 64-entry overflow batches and stall at 120");
+        assertEquals(0, ring.drainReady(consumer, 256), "Must stay stalled while packet 120 is !isReady()");
+        stalled.ready.set(true);
+        assertEquals(80, ring.drainReady(consumer, 256), "Must drain 120..199 after unstalling");
+        assertTrue(ring.isEmpty());
+        assertEquals(0, ring.overflowSize());
+        for (int i = 0; i < 200; i++) {
+            assertEquals(i, observed.get(i));
+        }
+    }
+
+    @Test
+    @DisplayName("TickThreadAutoTuner#resolveNettyThreads scales default 4 to [4, 16] and preserves explicit overrides")
+    void nettyThreadAutoTunerScalesDefaultAndPreservesExplicitOverrides() {
+        final dev.leafcraft.goldleaf.config.GoldLeafConfig autoOn =
+            dev.leafcraft.goldleaf.config.GoldLeafConfig.defaults();
+        autoOn.threading.autoTuneWorkstation = true;
+        final dev.leafcraft.goldleaf.config.GoldLeafConfig autoOff =
+            dev.leafcraft.goldleaf.config.GoldLeafConfig.defaults();
+        autoOff.threading.autoTuneWorkstation = false;
+
+        final var env8 = dev.leafcraft.goldleaf.config.HardwareEnvelope.of(8, 8192L * 1024L * 1024L);
+        final var env16 = dev.leafcraft.goldleaf.config.HardwareEnvelope.of(16, 8192L * 1024L * 1024L);
+        final var env64 = dev.leafcraft.goldleaf.config.HardwareEnvelope.of(64, 128_000L * 1024L * 1024L);
+
+        assertEquals(4, dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(4, autoOn, env8));
+        assertEquals(8, dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(4, autoOn, env16));
+        assertEquals(16, dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(4, autoOn, env64));
+        assertEquals(8, dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(0, autoOn, env16));
+        // Explicit non-default spigot.yml values are always preserved
+        assertEquals(6, dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(6, autoOn, env64));
+        assertEquals(24, dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(24, autoOn, env64));
+        // Disabled auto-tune preserves upstream default 4
+        assertEquals(4, dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(4, autoOff, env64));
+    }
 }

@@ -352,6 +352,15 @@ public final class NetworkBootstrapRegistrar {
                     ? cfg.network.connectionPacketRingSize
                     : io.papermc.paper.network.ConnectionPacketRing.DEFAULT_RING_CAPACITY;
             }
+
+            @Override
+            public int resolveNettyEventLoopThreads(final int configuredThreads) {
+                return dev.leafcraft.goldleaf.threading.TickThreadAutoTuner.resolveNettyThreads(
+                    configuredThreads,
+                    GoldLeafConfig.get(),
+                    dev.leafcraft.goldleaf.config.HardwareEnvelope.detect()
+                );
+            }
         });
     }
 }
