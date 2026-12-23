@@ -1,0 +1,23 @@
+modLoader = "javafml"
+loaderVersion = "[1,)"
+license = "MIT"
+
+[[mods]]
+modId = "goldleaf_net"
+version = "0.1.0+mc26.3"
+displayName = "GoldLeaf Net"
+description = "Zero-decompression GL_ENT_V4 entity, payload-body, and waypoint wire receiver (goldleaf:ent_v4) for GoldLeaf servers."
+
+[[dependencies.goldleaf_net]]
+modId = "neoforge"
+type = "required"
+versionRange = "[26.1,)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.goldleaf_net]]
+modId = "minecraft"
+type = "required"
+versionRange = "[26.1,)"
+ordering = "NONE"
+side = "CLIENT"

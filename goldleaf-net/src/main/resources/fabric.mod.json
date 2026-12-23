@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "goldleaf_net",
+  "version": "0.1.0+mc26.3",
+  "name": "GoldLeaf Net",
+  "description": "Zero-decompression GL_ENT_V4 entity, payload-body, and waypoint wire receiver (goldleaf:ent_v4) for GoldLeaf servers.",
+  "authors": ["LeafCraftDev"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.leafcraft.goldleaf.netclient.fabric.FabricGoldLeafNetClientMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "minecraft": ">=26.1",
+    "fabric-api": "*"
+  }
+}

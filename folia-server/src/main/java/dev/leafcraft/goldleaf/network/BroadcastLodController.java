@@ -442,6 +442,85 @@ public final class BroadcastLodController {
         return phase == 0L;
     }
 
+    private static final double TIER2_RING1_RADIUS_SQ = 16.0D * 16.0D;
+    private static final double TIER3_RING1_RADIUS_SQ = 12.0D * 12.0D; // S-001 close-combat 20 Hz floor
+
+    /**
+     * Returns the Ring-1 lossless radius² for a per-client predictive QoS tier ({@code 0..3},
+     * {@code goldleaf-ADR-063}): preserves {@code >= 12b} close-combat {@code 20 Hz} even at
+     * {@code TIER_3} ({@code S-001}).
+     */
+    public double ring1RadiusSqForTier(final byte qosTier, final boolean combatPinned) {
+        final double base = combatPinned ? this.combatPinRadiusSq : this.ring1RadiusSq;
+        return switch (qosTier) {
+            case RegionBandwidthLimiter.TIER_3_SEVERE -> Math.min(base, TIER3_RING1_RADIUS_SQ);
+            case RegionBandwidthLimiter.TIER_2_TIGHT -> Math.min(base, TIER2_RING1_RADIUS_SQ);
+            default -> base;
+        };
+    }
+
+    /** Classifies horizontal squared distance into Ring 1/2/3 using per-client {@code qosTier}. */
+    public int ringForDistanceSqForTier(
+        final double horizontalDistSq,
+        final boolean combatPinned,
+        final byte qosTier
+    ) {
+        final double losslessSq = this.ring1RadiusSqForTier(qosTier, combatPinned);
+        if (horizontalDistSq <= losslessSq) {
+            return RING_1;
+        }
+        if (horizontalDistSq <= this.ring2RadiusSq) {
+            return RING_2;
+        }
+        return combatPinned ? RING_2 : RING_3;
+    }
+
+    /** Returns the Ring-2 tick stride for a per-client {@code qosTier} and packet class. */
+    public static int ring2StrideForTier(final byte qosTier, final byte pktKind) {
+        if (pktKind == PACKET_COSMETIC_POS) {
+            return switch (qosTier) {
+                case RegionBandwidthLimiter.TIER_3_SEVERE -> RING2_POS_UPLINK_STRIDE; // 8 (2.5 Hz)
+                case RegionBandwidthLimiter.TIER_2_TIGHT -> RING2_POS_SEVERE_STRIDE;  // 6 (3.3 Hz)
+                case RegionBandwidthLimiter.TIER_1_MODERATE -> RING2_POS_MODERATE_STRIDE; // 4 (5 Hz)
+                default -> 1;
+            };
+        }
+        return switch (qosTier) {
+            case RegionBandwidthLimiter.TIER_3_SEVERE, RegionBandwidthLimiter.TIER_2_TIGHT -> RING2_SEVERE_STRIDE; // 4 (5 Hz)
+            case RegionBandwidthLimiter.TIER_1_MODERATE -> RING2_MODERATE_STRIDE; // 2 (10 Hz)
+            default -> 1;
+        };
+    }
+
+    /** Per-client {@code qosTier} ring delivery check preserving {@code S-001} Ring-1 lossless delivery. */
+    public static boolean shouldDeliverToRingForTier(
+        final int ring,
+        final int entityId,
+        final long gameTime,
+        final byte pktKind,
+        final byte qosTier
+    ) {
+        if (ring <= RING_1 || qosTier <= RegionBandwidthLimiter.TIER_0_FULL) {
+            return true;
+        }
+        if (ring == RING_2) {
+            final int stride = ring2StrideForTier(qosTier, pktKind);
+            return stride <= 1 || Math.floorMod(gameTime + (long) entityId, (long) stride) == 0L;
+        }
+        final long phase = Math.floorMod(gameTime + (long) entityId, (long) RING3_STRIDE);
+        return phase == 0L;
+    }
+
+    /** Returns the ambient broadcast recipient cap for a per-client {@code qosTier} ({@code S-001}). */
+    public static int ambientBroadcastMaxRecipientsForTier(final byte qosTier) {
+        return switch (qosTier) {
+            case RegionBandwidthLimiter.TIER_3_SEVERE -> 12;
+            case RegionBandwidthLimiter.TIER_2_TIGHT -> 20;
+            case RegionBandwidthLimiter.TIER_1_MODERATE -> 32;
+            default -> Integer.MAX_VALUE;
+        };
+    }
+
     /**
      * Returns the progressive recipient cap for dense ambient broadcasts ({@code BLOCK_DESTRUCTION},
      * ambient {@code SOUND} within {@code <= 32b}; {@code goldleaf-ADR-063}). Listeners within

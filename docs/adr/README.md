@@ -68,6 +68,7 @@ This directory contains Architecture Decision Records (ADRs) for **GoldLeaf** (`
 | [goldleaf-ADR-060](goldleaf-ADR-060-region-safe-vanilla-commands-command-blocks-and-datapack-continuations.md) | Region-Safe Vanilla Commands, Command Blocks, and Datapack Continuations (`GLF-11`, Tier 1.5/2/3, `PaperCommandContinuationSpi`) | Accepted (Implemented) |
 | [goldleaf-ADR-061](goldleaf-ADR-061-virtual-player-bubbles-and-load-gated-causal-region-merging.md) | Virtual Player Bubbles, Load-Gated Causal Region Merging, and Virtual Seam Min-Cut Splitting (`REQ-GL-SCHED-008..009`, `RegionSeamFluxTracker`, Spatial `ServerEntityGetter`, `0078`, `0079`) | Accepted (Milestones 1 & 3 Implemented; Milestone 2 Planned) |
 | [goldleaf-ADR-062](goldleaf-ADR-062-strict-offheap-block-section-residency-and-slab-backpressure.md) | Strict Off-Heap Block-Section Residency Tripwire, 2 MiB Slab Evacuation, and Closed-Loop Slab Backpressure (`0080`, `0081`, `LcaDirectSectionSerializer`, `RegionChunkPacer`) | Accepted (Implemented) |
+| [goldleaf-ADR-063](goldleaf-ADR-063-outbound-bandwidth-governor-dict-entity-wire-and-send-driven-compute-gating.md) | Outbound Bandwidth Governor, Zero-Decompression `GL_ENT_V4` Entity/Body/Waypoint Wire Codec, Density Cohorting, and Send-Driven Compute Gating (`0089`, `0090`, `OutboundBandwidthTelemetry`, `RegionBandwidthLimiter`, `DictEntityWaveCodec`) | Accepted (Implemented & Live-Verified) |
 
 ## Template & External Attribution
 

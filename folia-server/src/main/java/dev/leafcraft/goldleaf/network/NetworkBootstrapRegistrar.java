@@ -258,8 +258,8 @@ public final class NetworkBootstrapRegistrar {
                 if (QuicksilverEntityFanOutSender.CHANNEL.equals(channel)) {
                     return QuicksilverEntityFanOutSender.global().handleCustomPayload(connection, data);
                 }
-                if (DictEntityWaveCodec.CHANNEL.equals(channel)) {
-                    return DictEntityWaveCodec.handleCustomPayload(connection, data);
+                if (DictEntityWaveCodec.isAcceptedChannel(channel)) {
+                    return DictEntityWaveCodec.handleCustomPayload(connection, channel, data);
                 }
                 final ChunkStreamInterceptor interceptor = ChunkStreamInterceptor.get();
                 if (!(interceptor instanceof LcaNetWireEngine engine)) {

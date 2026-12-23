@@ -45,8 +45,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Empirically optimized zero-decompression 64K entity-dictionary + 16K body-dictionary + 2-pass
- * cubic-cell SoA wire codec ({@code GL_ENT_V4}, channel {@code leafanvil:gl_ent_v1},
- * {@code goldleaf-ADR-063}, mirroring {@code leafanvil-ADR-003} {@code LcaOrderlessDictWireTable}).
+ * cubic-cell SoA wire codec ({@code GL_ENT_V4}, canonical channel {@code goldleaf:ent_v4} with
+ * legacy alias {@code leafanvil:gl_ent_v1}, {@code goldleaf-ADR-063}).
  *
  * <p>Covers both dominant Minecraft 26.3 entity wire families with zero decompression and {@code O(1)}
  * fixed-stride random access:</p>
@@ -73,8 +73,18 @@ public final class DictEntityWaveCodec {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(DictEntityWaveCodec.class);
 
-    public static final String CHANNEL = "leafanvil:gl_ent_v1";
+    public static final String CHANNEL = "goldleaf:ent_v4";
     public static final Identifier CHANNEL_ID = Identifier.parse(CHANNEL);
+    public static final String LEGACY_CHANNEL = "leafanvil:gl_ent_v1";
+    public static final Identifier LEGACY_CHANNEL_ID = Identifier.parse(LEGACY_CHANNEL);
+
+    public static boolean isAcceptedChannel(final @Nullable String channel) {
+        return CHANNEL.equals(channel) || LEGACY_CHANNEL.equals(channel);
+    }
+
+    public static Identifier resolveChannelId(final @Nullable String channel) {
+        return LEGACY_CHANNEL.equals(channel) ? LEGACY_CHANNEL_ID : CHANNEL_ID;
+    }
     public static final byte PROTOCOL_VERSION_V1 = 1;
     public static final byte PROTOCOL_VERSION_V2 = 2;
     public static final byte PROTOCOL_VERSION_V3 = 3;
@@ -688,7 +698,20 @@ public final class DictEntityWaveCodec {
     }
 
     /** Immutable per-client negotiated capabilities stored while connected. */
-    public record ClientSession(int protocolVersion, int capabilityFlags, int maxRecordsPerWave) {
+    public record ClientSession(
+        int protocolVersion,
+        int capabilityFlags,
+        int maxRecordsPerWave,
+        Identifier channelId
+    ) {
+        public ClientSession(final int protocolVersion, final int capabilityFlags, final int maxRecordsPerWave) {
+            this(protocolVersion, capabilityFlags, maxRecordsPerWave, CHANNEL_ID);
+        }
+
+        public boolean isLegacyChannel() {
+            return LEGACY_CHANNEL_ID.equals(this.channelId);
+        }
+
         public boolean prefersStoredZlib() {
             return (this.capabilityFlags & CAP_PROXY_SAFE_STORED_ZLIB) != 0;
         }
@@ -753,12 +776,23 @@ public final class DictEntityWaveCodec {
         final int capFlags,
         final int maxRecordsPerWave
     ) {
+        markNegotiated(playerId, version, capFlags, maxRecordsPerWave, CHANNEL_ID);
+    }
+
+    public static void markNegotiated(
+        final UUID playerId,
+        final int version,
+        final int capFlags,
+        final int maxRecordsPerWave,
+        final Identifier channelId
+    ) {
         if (playerId == null) {
             return;
         }
         final int clamped = Math.max(64, Math.min(DICT_SLOT_COUNT, maxRecordsPerWave));
         final int negotiated = (capFlags & ALL_CAPS) | CAP_DENSE_LANES | CAP_CUBIC_CELL_WAVES | CAP_BODY_DICT_AND_WAYPOINTS;
-        NEGOTIATED_CLIENTS.put(playerId, new ClientSession(version, negotiated, clamped));
+        final Identifier resolvedCh = channelId != null ? channelId : CHANNEL_ID;
+        NEGOTIATED_CLIENTS.put(playerId, new ClientSession(version, negotiated, clamped, resolvedCh));
     }
 
     public static void onPlayerQuit(final @Nullable UUID playerId) {
@@ -777,9 +811,18 @@ public final class DictEntityWaveCodec {
     }
 
     public static boolean handleCustomPayload(final ServerGamePacketListenerImpl connection, final byte[] data) {
+        return handleCustomPayload(connection, CHANNEL, data);
+    }
+
+    public static boolean handleCustomPayload(
+        final ServerGamePacketListenerImpl connection,
+        final String channel,
+        final byte[] data
+    ) {
         if (connection == null || connection.player == null || data == null || data.length < 2 || !isEnabled()) {
             return false;
         }
+        final Identifier replyChannel = resolveChannelId(channel);
         final byte op = data[0];
         if (op == OP_HELLO) {
             final ClientSession parsed = decodeHello(data);
@@ -795,14 +838,16 @@ public final class DictEntityWaveCodec {
                 connection.player.getUUID(),
                 parsed.protocolVersion(),
                 parsed.capabilityFlags(),
-                parsed.maxRecordsPerWave()
+                parsed.maxRecordsPerWave(),
+                replyChannel
             );
             final byte[] ack = encodeHelloAck(parsed.capabilityFlags(), GLOBAL_DICT.epoch());
-            connection.send(new ClientboundCustomPayloadPacket(new DiscardedPayload(CHANNEL_ID, ack)));
+            connection.send(new ClientboundCustomPayloadPacket(new DiscardedPayload(replyChannel, ack)));
             return true;
         }
         if (op == OP_DICT_SYNC_REQ || op == OP_BODY_DICT_SYNC_REQ) {
-            if (!isNegotiated(connection.player.getUUID())) {
+            final ClientSession existing = getClientSession(connection.player.getUUID());
+            if (existing == null) {
                 return true;
             }
             final short[] requested = decodeDictSyncReq(data);
@@ -819,7 +864,7 @@ public final class DictEntityWaveCodec {
                 ? GLOBAL_DICT.encodeSyncResponse(requested)
                 : GLOBAL_BODY_DICT.encodeSyncResponse(requested);
             if (resp != null) {
-                connection.send(new ClientboundCustomPayloadPacket(new DiscardedPayload(CHANNEL_ID, resp)));
+                connection.send(new ClientboundCustomPayloadPacket(new DiscardedPayload(existing.channelId(), resp)));
                 TOTAL_DICT_RESYNC_SENT.incrementAndGet();
                 TOTAL_WIRE_BYTES.addAndGet(resp.length);
             }

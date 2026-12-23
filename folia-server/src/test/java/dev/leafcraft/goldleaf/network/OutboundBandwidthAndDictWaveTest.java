@@ -160,6 +160,20 @@ class OutboundBandwidthAndDictWaveTest {
         assertTrue(defaults.network.sendDrivenComputeGating);
         assertEquals(15, defaults.network.uplinkControlReservePct);
         assertEquals(0.20D, defaults.network.negotiatedClientUplinkWeight, 1.0E-6D);
+        assertEquals("goldleaf:ent_v4", DictEntityWaveCodec.CHANNEL);
+        assertTrue(DictEntityWaveCodec.isAcceptedChannel("goldleaf:ent_v4"));
+        assertTrue(DictEntityWaveCodec.isAcceptedChannel("leafanvil:gl_ent_v1"));
+        assertFalse(DictEntityWaveCodec.isAcceptedChannel("other:channel"));
+        assertEquals(DictEntityWaveCodec.CHANNEL_ID, DictEntityWaveCodec.resolveChannelId("goldleaf:ent_v4"));
+        assertEquals(DictEntityWaveCodec.LEGACY_CHANNEL_ID, DictEntityWaveCodec.resolveChannelId("leafanvil:gl_ent_v1"));
+        final UUID modernPlayer = new UUID(0L, 1001L);
+        final UUID legacyPlayer = new UUID(0L, 1002L);
+        DictEntityWaveCodec.markNegotiated(modernPlayer, 4, DictEntityWaveCodec.ALL_CAPS, 4096, DictEntityWaveCodec.CHANNEL_ID);
+        DictEntityWaveCodec.markNegotiated(legacyPlayer, 4, DictEntityWaveCodec.ALL_CAPS, 4096, DictEntityWaveCodec.LEGACY_CHANNEL_ID);
+        assertFalse(DictEntityWaveCodec.getClientSession(modernPlayer).isLegacyChannel());
+        assertTrue(DictEntityWaveCodec.getClientSession(legacyPlayer).isLegacyChannel());
+        DictEntityWaveCodec.onPlayerQuit(modernPlayer);
+        DictEntityWaveCodec.onPlayerQuit(legacyPlayer);
         assertEquals(65_536, DictEntityWaveCodec.DICT_SLOT_COUNT);
         assertEquals(16_384, DictEntityWaveCodec.BODY_DICT_SLOT_COUNT);
 
@@ -657,14 +671,20 @@ class OutboundBandwidthAndDictWaveTest {
 
             final SharedBroadcastPacketEncoder.EventLoopBucket bucket =
                 new SharedBroadcastPacketEncoder.EventLoopBucket();
-            final int v0 = bucket.registerViewer(ch0, ctx0, null);
-            final int v1 = bucket.registerViewer(ch1, ctx1, null);
+            final SharedBroadcastPacketEncoder.ChannelBroadcastState st0 =
+                new SharedBroadcastPacketEncoder.ChannelBroadcastState();
+            final SharedBroadcastPacketEncoder.ChannelBroadcastState st1 =
+                new SharedBroadcastPacketEncoder.ChannelBroadcastState();
+            final int v0 = bucket.registerViewer(st0, ch0, ctx0, null);
+            final int v1 = bucket.registerViewer(st1, ch1, ctx1, null);
             // Append two distinct slab slices back-to-back without manual finishCurrentPacket() between them
             bucket.appendDeliveryForPacket(v0, 0, 16);
             bucket.appendDeliveryForPacket(v1, 16, 32);
 
             final EventLoopBroadcastWave wave = bucket.snapshotAndReset(slab);
             assertNotNull(wave);
+            assertEquals(16L, st0.accumulatedBroadcastBytes, "Per-viewer broadcast byte counter must credit exact slice bytes");
+            assertEquals(32L, st1.accumulatedBroadcastBytes);
             wave.run();
             final io.netty.buffer.ByteBuf out0 = ch0.readOutbound();
             final io.netty.buffer.ByteBuf out1 = ch1.readOutbound();
@@ -678,5 +698,84 @@ class OutboundBandwidthAndDictWaveTest {
             ch0.finishAndReleaseAll();
             ch1.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void predictivePerClientQosIsolatesModdedClientsAndPreservesCloseCombat() {
+        final RegionBandwidthLimiter limiter = new RegionBandwidthLimiter();
+        final ServerPlayer vanillaPlayer = mock(ServerPlayer.class);
+        final ServerPlayer moddedPlayer = mock(ServerPlayer.class);
+
+        final OutboundBandwidthTelemetry.UplinkSnapshot unconstrained =
+            OutboundBandwidthTelemetry.UplinkSnapshot.UNCONSTRAINED;
+        final long t0 = 1_000_000_000L;
+
+        // 1. Work-conserving default: uncapped server keeps both players at TIER_0_FULL
+        assertEquals(RegionBandwidthLimiter.TIER_0_FULL, limiter.evaluatePlayerQosTierWithConfig(
+            vanillaPlayer, false, 100_000L, 150, 500, unconstrained, 0, 15, true, t0
+        ));
+        assertEquals(RegionBandwidthLimiter.TIER_0_FULL, limiter.evaluatePlayerQosTierWithConfig(
+            moddedPlayer, true, 15_000L, 150, 500, unconstrained, 0, 15, true, t0
+        ));
+
+        // 2. Equal fair-share per-player cap (400 kbps = 50,000 B/s) in a 150-entity town:
+        //    - goldleaf-net (150 * 110 B/s = 16.5 KiB/s -> util 0.33) stays TIER_0_FULL
+        //    - vanilla (150 * 760 B/s = 114 KiB/s -> util 2.28) steps to TIER_3_SEVERE
+        final long t1 = t0 + 300_000_000L;
+        final byte moddedTier = limiter.evaluatePlayerQosTierWithConfig(
+            moddedPlayer, true, 4_000L, 150, 500, unconstrained, 400, 15, true, t1
+        );
+        final byte vanillaTier = limiter.evaluatePlayerQosTierWithConfig(
+            vanillaPlayer, false, 30_000L, 150, 500, unconstrained, 400, 15, true, t1
+        );
+        assertEquals(RegionBandwidthLimiter.TIER_0_FULL, moddedTier,
+            "goldleaf-net client inside equal 50 KiB/s byte budget must remain TIER_0_FULL");
+        assertEquals(RegionBandwidthLimiter.TIER_3_SEVERE, vanillaTier,
+            "Vanilla client exceeding equal 50 KiB/s byte budget in 150-entity crowd must enter TIER_3_SEVERE");
+
+        // 3. Hysteresis anti-oscillation: sub-250ms re-evaluation holds previous tier, and recovery uses hysteresis band
+        assertEquals(RegionBandwidthLimiter.TIER_3_SEVERE, limiter.evaluatePlayerQosTierWithConfig(
+            vanillaPlayer, false, 0L, 0, 500, unconstrained, 400, 15, true, t1 + 50_000_000L
+        ), "Must not flap inside 250 ms hysteresis interval");
+        assertEquals(RegionBandwidthLimiter.TIER_3_SEVERE,
+            RegionBandwidthLimiter.transitionTierWithHysteresis(RegionBandwidthLimiter.TIER_3_SEVERE, 1.25D));
+        assertEquals(RegionBandwidthLimiter.TIER_2_TIGHT,
+            RegionBandwidthLimiter.transitionTierWithHysteresis(RegionBandwidthLimiter.TIER_3_SEVERE, 1.05D));
+        assertEquals(RegionBandwidthLimiter.TIER_1_MODERATE,
+            RegionBandwidthLimiter.transitionTierWithHysteresis(RegionBandwidthLimiter.TIER_1_MODERATE, 0.65D));
+        assertEquals(RegionBandwidthLimiter.TIER_0_FULL,
+            RegionBandwidthLimiter.transitionTierWithHysteresis(RegionBandwidthLimiter.TIER_1_MODERATE, 0.55D));
+
+        // 4. Unified chunk budget: goldleaf-net retains far more chunk send credit inside the same 50 KiB/s cap
+        limiter.hasChunkSendCreditWithConfig(vanillaPlayer, false, 500, unconstrained, 400, 15, 0.20D, t1);
+        limiter.hasChunkSendCreditWithConfig(moddedPlayer, true, 500, unconstrained, 400, 15, 0.20D, t1);
+        limiter.consumeChunkSendBytes(vanillaPlayer, 80_000L);
+        limiter.consumeChunkSendBytes(moddedPlayer, 80_000L);
+        final long tRefill = t1 + 1_000_000_000L; // +1 s: vanilla refills 8 KiB/s floor (-6.2 KiB); modded refills ~33.5 KiB/s (+20.5 KiB)
+        assertFalse(limiter.hasChunkSendCreditWithConfig(vanillaPlayer, false, 500, unconstrained, 400, 15, 0.20D, tRefill));
+        assertTrue(limiter.hasChunkSendCreditWithConfig(moddedPlayer, true, 500, unconstrained, 400, 15, 0.20D, tRefill));
+
+        // 5. S-001 close-combat safety: <= 12b always stays Ring 1 (20 Hz) even at TIER_3_SEVERE
+        final BroadcastLodController lod = new BroadcastLodController();
+        lod.beginTrackerTickWithConfig(200, 20.0D, true, 128, 96, 30.0D, 22.0D, 24, 64);
+        assertEquals(BroadcastLodController.RING_1,
+            lod.ringForDistanceSqForTier(10.0D * 10.0D, false, RegionBandwidthLimiter.TIER_3_SEVERE));
+        assertTrue(BroadcastLodController.shouldDeliverToRingForTier(
+            BroadcastLodController.RING_1, 42, 1001L, BroadcastLodController.PACKET_COSMETIC_POS,
+            RegionBandwidthLimiter.TIER_3_SEVERE
+        ));
+        assertEquals(BroadcastLodController.RING_2,
+            lod.ringForDistanceSqForTier(20.0D * 20.0D, false, RegionBandwidthLimiter.TIER_3_SEVERE));
+        assertEquals(8, BroadcastLodController.ring2StrideForTier(
+            RegionBandwidthLimiter.TIER_3_SEVERE, BroadcastLodController.PACKET_COSMETIC_POS
+        ));
+        assertEquals(1, BroadcastLodController.ring2StrideForTier(
+            RegionBandwidthLimiter.TIER_0_FULL, BroadcastLodController.PACKET_COSMETIC_POS
+        ));
+
+        // 6. S-002 disconnect cleanup resets cached tier and EWMA
+        limiter.removePlayer(vanillaPlayer);
+        assertEquals(RegionBandwidthLimiter.TIER_0_FULL, limiter.cachedPlayerQosTier(vanillaPlayer));
+        assertEquals(0.0D, limiter.cachedPlayerEntityEwmaBps(vanillaPlayer), 1.0E-9D);
     }
 }

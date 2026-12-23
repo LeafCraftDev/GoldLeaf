@@ -138,6 +138,89 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final TrackerBatchState batch = TRACKER_BATCH.get();
         batch.activeLod = lod;
         batch.activeGameTime = gameTime;
+        batch.hasAnyPerClientThrottledViewer = refreshRegionPlayerQosTiers();
+    }
+
+    /**
+     * Refreshes region-confined per-player predictive QoS tiers ({@code T0..T3}, {@code goldleaf-ADR-063})
+     * on the owning Folia region {@code TickThread} ({@code F-001}). Inert (returns {@code false} in
+     * {@code O(1)}) when neither {@code network.uplink-budget-mbps} nor {@code network.per-player-max-kbps}
+     * is active.
+     */
+    private static boolean refreshRegionPlayerQosTiers() {
+        final GoldLeafConfig cfg = GoldLeafConfig.get();
+        final GoldLeafConfig.Network net = cfg != null ? cfg.network : null;
+        if (net == null || !net.predictivePerClientQos) {
+            return false;
+        }
+        final OutboundBandwidthTelemetry.UplinkSnapshot snap = OutboundBandwidthTelemetry.global().snapshot();
+        if (net.perPlayerMaxKbps <= 0 && snap.effectiveWanBudgetMbps() <= 0.0D) {
+            return false;
+        }
+        final var curRegion = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegion();
+        if (curRegion == null) {
+            return false;
+        }
+        final var regionData = curRegion.getData();
+        final var pacer = regionData != null ? regionData.getRegionChunkPacer() : null;
+        if (pacer == null) {
+            return false;
+        }
+        final var worldData = io.papermc.paper.threadedregions.TickRegionScheduler.getCurrentRegionizedWorldData();
+        if (worldData == null) {
+            return false;
+        }
+        final List<ServerPlayer> localPlayers = worldData.getLocalPlayers();
+        final int localCount = localPlayers.size();
+        if (localCount == 0) {
+            return false;
+        }
+        final int nearbyEntities = Math.max(0, worldData.trackerEntities.size() - 1);
+        final ServerPlayer firstPlayer = localPlayers.get(0);
+        final int totalPlayers = (firstPlayer != null && firstPlayer.level().getServer() != null)
+            ? Math.max(localCount, firstPlayer.level().getServer().getPlayerCount())
+            : localCount;
+        final RegionBandwidthLimiter limiter = pacer.bandwidthLimiter();
+        final long nowNanos = System.nanoTime();
+        boolean anyThrottled = false;
+        for (int i = 0; i < localCount; i++) {
+            final ServerPlayer sp = localPlayers.get(i);
+            if (sp == null || sp.connection == null || sp.connection.connection == null) {
+                continue;
+            }
+            final Object rawState = sp.connection.connection.goldleaf$broadcastState;
+            final ChannelBroadcastState st = rawState instanceof ChannelBroadcastState existing ? existing : null;
+            final boolean negotiated = DictEntityWaveCodec.isNegotiated(sp.getUUID());
+            final byte tier;
+            if (limiter.isQosSampleDue(sp, nowNanos)) {
+                final long deliveredBytes = st != null ? st.accumulatedBroadcastBytes : 0L;
+                tier = limiter.evaluatePlayerQosTierWithConfig(
+                    sp,
+                    negotiated,
+                    deliveredBytes,
+                    nearbyEntities,
+                    totalPlayers,
+                    snap,
+                    net.perPlayerMaxKbps,
+                    net.uplinkControlReservePct,
+                    true,
+                    nowNanos
+                );
+                if (st != null) {
+                    st.accumulatedBroadcastBytes = 0L;
+                    st.qosTier = tier;
+                }
+            } else {
+                tier = limiter.cachedPlayerQosTier(sp);
+                if (st != null) {
+                    st.qosTier = tier;
+                }
+            }
+            if (tier > RegionBandwidthLimiter.TIER_0_FULL) {
+                anyThrottled = true;
+            }
+        }
+        return anyThrottled;
     }
 
     /**
@@ -152,7 +235,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         }
         final TrackerBatchState batch = TRACKER_BATCH.get();
         final BroadcastLodController lod = batch.activeLod;
-        if (batch.depth <= 0 || lod == null || lod.mode() != BroadcastLodController.Mode.CROWD_LOD) {
+        if (batch.depth <= 0 || batch.hasAnyPerClientThrottledViewer || lod == null || lod.mode() != BroadcastLodController.Mode.CROWD_LOD) {
             return false;
         }
         final int entityId = entity.getId();
@@ -221,6 +304,8 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         long pipelineIdentitySum;
         long checkedEpoch = Long.MIN_VALUE;
         long lastFlushedBatchEpoch;
+        volatile byte qosTier;
+        long accumulatedBroadcastBytes;
 
         private static int mixStateHash(int x) {
             x ^= x >>> 16;
@@ -542,6 +627,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
      */
     static final class EventLoopBucket {
         Channel[] channels = new Channel[64];
+        @Nullable ChannelBroadcastState[] viewerStates = new ChannelBroadcastState[64];
         ChannelHandlerContext[] writeCtxs = new ChannelHandlerContext[64];
         @Nullable ChannelHandlerContext[] encryptCtxs = new ChannelHandlerContext[64];
         boolean hasBatchEncryptViewer;
@@ -571,6 +657,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         long bucketTotalBytes;
 
         int registerViewer(
+            final ChannelBroadcastState state,
             final Channel channel,
             final ChannelHandlerContext prependerCtx,
             final @Nullable ChannelHandlerContext batchEncryptCtx
@@ -579,12 +666,14 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             if (id >= this.channels.length) {
                 final int next = this.channels.length << 1;
                 this.channels = Arrays.copyOf(this.channels, next);
+                this.viewerStates = Arrays.copyOf(this.viewerStates, next);
                 this.writeCtxs = Arrays.copyOf(this.writeCtxs, next);
                 this.encryptCtxs = Arrays.copyOf(this.encryptCtxs, next);
                 this.viewerTotalBytes = Arrays.copyOf(this.viewerTotalBytes, next);
                 this.viewerExcludedBytes = Arrays.copyOf(this.viewerExcludedBytes, next);
             }
             this.channels[id] = channel;
+            this.viewerStates[id] = state;
             this.writeCtxs[id] = prependerCtx;
             this.encryptCtxs[id] = batchEncryptCtx;
             if (batchEncryptCtx != null) {
@@ -717,8 +806,35 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     gpCount > 0 ? Arrays.copyOf(this.groupPacketExclude, gpCount) : EventLoopBroadcastWave.EMPTY_INTS
                 );
             }
+            // Credit exact per-viewer total outbound broadcast bytes into ChannelBroadcastState
+            // strictly on the owning region TickThread (goldleaf-ADR-063, F-001).
+            for (int i = 0; i < vCount; i++) {
+                final ChannelBroadcastState st = this.viewerStates[i];
+                if (st != null) {
+                    final int netIndividual = this.viewerTotalBytes[i] - this.viewerExcludedBytes[i];
+                    if (netIndividual > 0) {
+                        st.accumulatedBroadcastBytes += netIndividual;
+                    }
+                }
+            }
+            for (int g = 0; g < gCount; g++) {
+                final int gBytes = this.groupTotalBytes[g];
+                final int[] members = this.groupMembers[g];
+                if (gBytes > 0 && members != null) {
+                    for (int m = 0; m < members.length; m++) {
+                        final int memberId = members[m];
+                        if (memberId >= 0 && memberId < vCount) {
+                            final ChannelBroadcastState st = this.viewerStates[memberId];
+                            if (st != null) {
+                                st.accumulatedBroadcastBytes += gBytes;
+                            }
+                        }
+                    }
+                }
+            }
             for (int i = 0; i < vCount; i++) {
                 this.channels[i] = null;
+                this.viewerStates[i] = null;
                 this.writeCtxs[i] = null;
                 this.encryptCtxs[i] = null;
             }
@@ -770,6 +886,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         boolean lastDictChunkEligible;
         @Nullable BroadcastLodController activeLod;
         long activeGameTime;
+        boolean hasAnyPerClientThrottledViewer;
 
         byte[] framedSlab = new byte[INITIAL_SLAB_CAPACITY];
         int framedSlabLen;
@@ -865,7 +982,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 }
                 if (k == null) {
                     final int slot = this.getOrCreateEventLoopSlot(ch.eventLoop());
-                    final int localId = this.buckets[slot].registerViewer(ch, prependerCtx, batchEncryptCtx);
+                    final int localId = this.buckets[slot].registerViewer(st, ch, prependerCtx, batchEncryptCtx);
                     final long packed = (((long) slot) << 32) | (localId & 0xFFFFFFFFL);
                     keys[idx] = st;
                     this.waveValues[idx] = packed;
@@ -3122,21 +3239,22 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 ? lod.classifyPacketForCurrentLoad(packet)
                 : BroadcastLodController.classifyPacket(packet);
             final boolean useLod = lod != null
-                && lod.isLodActiveForViewerCount(viewerCount)
+                && (lod.isLodActiveForViewerCount(viewerCount) || batch.hasAnyPerClientThrottledViewer)
                 && pktKind != BroadcastLodController.PACKET_CRITICAL;
             batch.enqueueDeferredJob(entity, versionedSeenBy, viewerCount, packet, pktKind, useLod);
             return true;
         }
         final byte pktKind = lod != null ? lod.classifyPacketForCurrentLoad(packet) : BroadcastLodController.PACKET_CRITICAL;
+        final boolean perClientQos = batch.hasAnyPerClientThrottledViewer && pktKind != BroadcastLodController.PACKET_CRITICAL;
         final boolean lodActive = lod != null
             && pktKind != BroadcastLodController.PACKET_CRITICAL
-            && lod.isLodActiveForViewerCount(viewerCount);
+            && (lod.isLodActiveForViewerCount(viewerCount) || perClientQos);
 
         if (lodActive) {
             // Tier A O(1) lossless Ring-1 / zero-drop fast-pass: when a verified full-chunk crowd
             // guarantees zero decimated viewers and zero Ring-2 position-sync splits, skip O(N)
             // per-viewer LOD splitting and dispatch via O(eventLoopCount) bulk-run group waves (S-001).
-            if (batch.depth > 0 && seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
+            if (!perClientQos && batch.depth > 0 && seenBy instanceof ChunkMap.VersionedSeenBySet versionedSeenBy) {
                 final NearbyPlayers.TrackedChunk verifiedChunk = versionedSeenBy.goldleaf$getVerifiedChunkIfCurrent();
                 if (verifiedChunk != null) {
                     final WaveViewerGroup group = resolveOrBuildVerifiedGroup(verifiedChunk, batch, currentEpoch);
@@ -3740,11 +3858,40 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         try {
             final int tickId = (int) batch.activeGameTime;
             final int localCrowdSize = Math.max(dictBatch.targetCount(), batch.lastTrackerRegionPlayers);
-            final double uplinkHeadroom = OutboundBandwidthTelemetry.global().snapshot().globalSendHeadroom();
+            final double rawUplinkHeadroom = OutboundBandwidthTelemetry.global().snapshot().globalSendHeadroom();
             final BroadcastLodController lod = batch.activeLod;
-            final int loadTier = (lod != null && lod.mode() == BroadcastLodController.Mode.CROWD_LOD)
-                ? (lod.isSevereLoad() ? 2 : 1)
-                : (uplinkHeadroom < 0.25D ? 3 : (uplinkHeadroom < 0.50D ? 2 : (uplinkHeadroom < 0.80D ? 1 : 0)));
+            final GoldLeafConfig cfg = GoldLeafConfig.get();
+            final boolean predictiveQos = cfg != null && cfg.network != null && cfg.network.predictivePerClientQos;
+
+            // Isolate goldleaf-net (GL_ENT_V4) viewers from vanilla-driven global uplink pressure
+            // when all GL_ENT_V4 viewers in this region are comfortably inside their own fair-share
+            // byte budget (T0), while still respecting CPU MSPT overload (goldleaf-ADR-063).
+            byte maxModdedTier = RegionBandwidthLimiter.TIER_0_FULL;
+            if (predictiveQos && hasEntityWork) {
+                for (int t = 0, tc = dictBatch.targetCount(); t < tc; t++) {
+                    final ServerPlayerConnection viewer = dictBatch.targetAt(t);
+                    final ServerPlayer p = viewer != null ? viewer.getPlayer() : null;
+                    final Connection conn = (p != null && p.connection != null) ? p.connection.connection : null;
+                    if (conn != null && conn.goldleaf$broadcastState instanceof ChannelBroadcastState st
+                        && st.qosTier > maxModdedTier) {
+                        maxModdedTier = st.qosTier;
+                    }
+                }
+            }
+            final double uplinkHeadroom = (predictiveQos && maxModdedTier == RegionBandwidthLimiter.TIER_0_FULL)
+                ? 1.0D
+                : rawUplinkHeadroom;
+            final boolean cpuOverloaded = lod != null
+                && lod.mode() == BroadcastLodController.Mode.CROWD_LOD
+                && lod.lastEwmaMspt() >= 30.0D;
+            final int loadTier;
+            if (predictiveQos && maxModdedTier == RegionBandwidthLimiter.TIER_0_FULL) {
+                loadTier = cpuOverloaded ? (lod.isSevereLoad() ? 2 : 1) : 0;
+            } else {
+                loadTier = (lod != null && lod.mode() == BroadcastLodController.Mode.CROWD_LOD)
+                    ? (lod.isSevereLoad() ? 2 : 1)
+                    : (uplinkHeadroom < 0.25D ? 3 : (uplinkHeadroom < 0.50D ? 2 : (uplinkHeadroom < 0.80D ? 1 : 0)));
+            }
             int deliveredCount = 0;
             long totalDeliveredBytes = 0L;
 
@@ -3752,9 +3899,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 // Pass 1: encode each active 32x32x32 entity cell ONCE into reused cellSlab
                 dictBatch.prepareEntityCells(tickId, localCrowdSize, uplinkHeadroom, loadTier);
 
-                final int outerCellStride = (lod != null && lod.mode() == BroadcastLodController.Mode.CROWD_LOD)
-                    ? (lod.isSevereLoad() ? 4 : 2)
-                    : 1;
+                final int outerCellStride = loadTier >= 2 ? 4 : (loadTier == 1 ? 2 : 1);
                 final int viewerCellCount = dictBatch.viewerCellCount();
 
                 // Pass 2: one shared pre-framed OP_WAVE_CUBIC per occupied viewer cell
@@ -3788,6 +3933,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                     int storedThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
                     int storedSlabOff = -1;
                     int storedFramedLen = -1;
+                    ClientboundCustomPayloadPacket legacyWavePkt = null;
 
                     try {
                         for (int t = dictBatch.viewerCellHead(vc); t >= 0; t = dictBatch.targetNext(t)) {
@@ -3801,6 +3947,18 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             if (conn == null || ch == null) {
                                 continue;
                             }
+                            final DictEntityWaveCodec.ClientSession session = DictEntityWaveCodec.getClientSession(p.getUUID());
+                            if (session != null && session.isLegacyChannel()) {
+                                if (legacyWavePkt == null) {
+                                    legacyWavePkt = new ClientboundCustomPayloadPacket(
+                                        new DiscardedPayload(DictEntityWaveCodec.LEGACY_CHANNEL_ID, waveFrame)
+                                    );
+                                }
+                                viewer.send(legacyWavePkt);
+                                deliveredCount++;
+                                totalDeliveredBytes += waveFrame.length;
+                                continue;
+                            }
                             final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
                             if (!st.activeInEpoch || !st.canPreFrame || st.prependerCtx == null || st.hasInterceptor) {
                                 viewer.send(wavePkt);
@@ -3808,7 +3966,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 totalDeliveredBytes += waveFrame.length;
                                 continue;
                             }
-                            final DictEntityWaveCodec.ClientSession session = DictEntityWaveCodec.getClientSession(p.getUUID());
                             final boolean useStoredZlib = session != null && session.prefersStoredZlib() && !session.allowsVarIntZeroBypass();
                             final int threshold = st.compressionThreshold;
                             final int slabOff;
@@ -3872,6 +4029,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                         int storedThreshold = INELIGIBLE_COMPRESSION_THRESHOLD;
                         int storedSlabOff = -1;
                         int storedFramedLen = -1;
+                        ClientboundCustomPayloadPacket legacyWpPkt = null;
                         try {
                             for (int i = 0; i < wpTargetCount; i++) {
                                 final ServerPlayerConnection viewer = dictBatch.waypointTargetAt(i);
@@ -3884,6 +4042,18 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                 if (conn == null || ch == null) {
                                     continue;
                                 }
+                                final DictEntityWaveCodec.ClientSession session = DictEntityWaveCodec.getClientSession(p.getUUID());
+                                if (session != null && session.isLegacyChannel()) {
+                                    if (legacyWpPkt == null) {
+                                        legacyWpPkt = new ClientboundCustomPayloadPacket(
+                                            new DiscardedPayload(DictEntityWaveCodec.LEGACY_CHANNEL_ID, wpFrame)
+                                        );
+                                    }
+                                    viewer.send(legacyWpPkt);
+                                    deliveredCount++;
+                                    totalDeliveredBytes += wpFrame.length;
+                                    continue;
+                                }
                                 final ChannelBroadcastState st = resolveConnectionState(conn, ch, currentEpoch);
                                 if (!st.activeInEpoch || !st.canPreFrame || st.prependerCtx == null || st.hasInterceptor) {
                                     viewer.send(wpPkt);
@@ -3891,7 +4061,6 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                                     totalDeliveredBytes += wpFrame.length;
                                     continue;
                                 }
-                                final DictEntityWaveCodec.ClientSession session = DictEntityWaveCodec.getClientSession(p.getUUID());
                                 final boolean useStoredZlib = session != null && session.prefersStoredZlib() && !session.allowsVarIntZeroBypass();
                                 final int threshold = st.compressionThreshold;
                                 final int slabOff;
@@ -4474,6 +4643,10 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         final boolean combatPinned = BroadcastLodController.isCombatOrVehiclePinned(entity);
         final int entityId = entity.getId();
         final long gameTime = batch.activeGameTime;
+        final boolean perClientQos = batch.hasAnyPerClientThrottledViewer;
+        final byte globalTier = lod.mode() == BroadcastLodController.Mode.CROWD_LOD
+            ? (lod.isSevereLoad() ? RegionBandwidthLimiter.TIER_2_TIGHT : RegionBandwidthLimiter.TIER_1_MODERATE)
+            : RegionBandwidthLimiter.TIER_0_FULL;
         final boolean ring2Due = lod.shouldDeliverToRing(BroadcastLodController.RING_2, entityId, gameTime, pktKind);
         final boolean ring3Due = lod.shouldDeliverToRing(BroadcastLodController.RING_3, entityId, gameTime, pktKind);
         final double ex = entity.getX();
@@ -4506,7 +4679,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 final double[] dPlayerZ = batch.densePlayerZ;
                 final double losslessRadiusSq = combatPinned ? lod.combatPinRadiusSq() : lod.ring1RadiusSq();
                 final boolean omitEligibleViewers = this.cachedPlayProtocol != null;
-                if (!ring2Due && !ring3Due) {
+                if (!perClientQos && !ring2Due && !ring3Due) {
                     for (int w = 0, wLen = seenBits.length; w < wLen; w++) {
                         long bits = seenBits[w];
                         final int base = w << 6;
@@ -4557,11 +4730,26 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                             if (ch != null) {
                                 final double dx = dPlayerX[slot] - ex;
                                 final double dz = dPlayerZ[slot] - ez;
-                                ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
-                                if ((ring == BroadcastLodController.RING_2 && !ring2Due)
-                                    || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
-                                    dropped++;
-                                    continue;
+                                if (perClientQos) {
+                                    final byte viewerTier = st != null
+                                        ? (byte) Math.max(globalTier, st.qosTier)
+                                        : globalTier;
+                                    if (viewerTier > RegionBandwidthLimiter.TIER_0_FULL) {
+                                        ring = lod.ringForDistanceSqForTier(dx * dx + dz * dz, combatPinned, viewerTier);
+                                        if (!BroadcastLodController.shouldDeliverToRingForTier(
+                                            ring, entityId, gameTime, pktKind, viewerTier
+                                        )) {
+                                            dropped++;
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
+                                    if ((ring == BroadcastLodController.RING_2 && !ring2Due)
+                                        || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
+                                        dropped++;
+                                        continue;
+                                    }
                                 }
                             }
                             if (splitPosSync && ring != BroadcastLodController.RING_1) {
@@ -4612,7 +4800,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                 final int cachedCount = Math.min(cached.count, r1Viewers.length);
                 final double losslessRadiusSq = combatPinned ? lod.combatPinRadiusSq() : lod.ring1RadiusSq();
                 final boolean omitEligibleViewers = this.cachedPlayProtocol != null;
-                if (!ring2Due && !ring3Due) {
+                if (!perClientQos && !ring2Due && !ring3Due) {
                     for (int i = 0; i < cachedCount; i++) {
                         final ServerPlayer player = cached.players[i];
                         final Channel ch = cached.eligibleChannels[i];
@@ -4654,11 +4842,26 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
                         if (player != null && ch != null) {
                             final double dx = player.getX() - ex;
                             final double dz = player.getZ() - ez;
-                            ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
-                            if ((ring == BroadcastLodController.RING_2 && !ring2Due)
-                                || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
-                                dropped++;
-                                continue;
+                            if (perClientQos) {
+                                final byte viewerTier = st != null
+                                    ? (byte) Math.max(globalTier, st.qosTier)
+                                    : globalTier;
+                                if (viewerTier > RegionBandwidthLimiter.TIER_0_FULL) {
+                                    ring = lod.ringForDistanceSqForTier(dx * dx + dz * dz, combatPinned, viewerTier);
+                                    if (!BroadcastLodController.shouldDeliverToRingForTier(
+                                        ring, entityId, gameTime, pktKind, viewerTier
+                                    )) {
+                                        dropped++;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                ring = lod.ringForDistanceSq(dx * dx + dz * dz, combatPinned);
+                                if ((ring == BroadcastLodController.RING_2 && !ring2Due)
+                                    || (ring == BroadcastLodController.RING_3 && !ring3Due)) {
+                                    dropped++;
+                                    continue;
+                                }
                             }
                         }
                         if (splitPosSync && ring != BroadcastLodController.RING_1) {

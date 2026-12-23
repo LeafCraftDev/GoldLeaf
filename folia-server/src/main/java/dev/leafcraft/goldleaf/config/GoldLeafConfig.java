@@ -2020,9 +2020,16 @@ public final class GoldLeafConfig {
         public boolean sendDrivenComputeGating = true;
 
         @Setting("dict-entity-wire-enabled")
-        @Comment("Enables capability-negotiated GL_ENT_V1 zero-decompression dictionary-encoded entity\n"
-            + "waves for companion clients and Quicksilver/Velocity edge proxies (default true).")
+        @Comment("Enables capability-negotiated GL_ENT_V4 (goldleaf:ent_v4) zero-decompression\n"
+            + "dictionary-encoded entity waves for goldleaf-net clients and Quicksilver proxies (default true).")
         public boolean dictEntityWireEnabled = true;
+
+        @Setting("predictive-per-client-qos")
+        @Comment("Enables region-local per-client predictive byte-budget rate limiting (T0..T3, goldleaf-ADR-063).\n"
+            + "Gives every player an equal fair-share byte budget so compact goldleaf-net clients remain at\n"
+            + "full 20 Hz + fast chunk streaming while vanilla clients smoothly step down distant cosmetic LOD\n"
+            + "under uplink or per-player-max-kbps caps. Work-conserving (inert when uncapped).")
+        public boolean predictivePerClientQos = true;
 
         @Setting("netty-pooled-allocator")
         @Comment("Uses Netty PooledByteBufAllocator on accepted channels instead of Netty 4.2\n"
