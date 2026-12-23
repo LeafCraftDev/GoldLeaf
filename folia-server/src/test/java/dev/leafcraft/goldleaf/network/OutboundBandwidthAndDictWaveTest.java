@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -777,5 +778,28 @@ class OutboundBandwidthAndDictWaveTest {
         limiter.removePlayer(vanillaPlayer);
         assertEquals(RegionBandwidthLimiter.TIER_0_FULL, limiter.cachedPlayerQosTier(vanillaPlayer));
         assertEquals(0.0D, limiter.cachedPlayerEntityEwmaBps(vanillaPlayer), 1.0E-9D);
+    }
+
+    @Test
+    void bodyDictEntryUsesArrayContentEqualityAndSafeToString() {
+        final DictEntityWaveCodec.BodyDictEntry a = new DictEntityWaveCodec.BodyDictEntry(
+            7, 1, 0x4007, 0x12345678, new byte[]{1, 2, 3, 4}
+        );
+        final DictEntityWaveCodec.BodyDictEntry b = new DictEntityWaveCodec.BodyDictEntry(
+            7, 1, 0x4007, 0x12345678, new byte[]{1, 2, 3, 4}
+        );
+        final DictEntityWaveCodec.BodyDictEntry diffBytes = new DictEntityWaveCodec.BodyDictEntry(
+            7, 1, 0x4007, 0x12345678, new byte[]{1, 2, 3, 5}
+        );
+        final DictEntityWaveCodec.BodyDictEntry diffSlot = new DictEntityWaveCodec.BodyDictEntry(
+            8, 1, 0x4007, 0x12345678, new byte[]{1, 2, 3, 4}
+        );
+        assertEquals(a, a);
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
+        assertNotEquals(a, diffBytes);
+        assertNotEquals(a, diffSlot);
+        assertNotEquals(a, "not-an-entry");
+        assertTrue(a.toString().contains("bodyBytesLen=4"));
     }
 }

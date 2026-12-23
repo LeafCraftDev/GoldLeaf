@@ -54,8 +54,8 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
 
     private static final VarHandle PRODUCER_STATE;
     private static final VarHandle CONSUMER_INDEX;
-    private static final VarHandle SEQUENCES = MethodHandles.arrayElementVarHandle(long[].class).withInvokeExactBehavior();
-    private static final VarHandle PAYLOADS = MethodHandles.arrayElementVarHandle(Object[].class).withInvokeExactBehavior();
+    private static final VarHandle SEQUENCES_VH = MethodHandles.arrayElementVarHandle(long[].class).withInvokeExactBehavior();
+    private static final VarHandle PAYLOADS_VH = MethodHandles.arrayElementVarHandle(Object[].class).withInvokeExactBehavior();
 
     static {
         try {
@@ -299,7 +299,7 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
                 return;
             }
             final int idx = (int) (p & mask);
-            final long slotSeq = (long) SEQUENCES.getAcquire(seqs, idx);
+            final long slotSeq = (long) SEQUENCES_VH.getAcquire(seqs, idx);
             final long diff = slotSeq - p;
             if (diff == 0L) {
                 if (this.casProducerState(p, p + 1L)) {
@@ -324,8 +324,8 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
         final int idx = (int) (seq & this.mask);
         this.listeners[idx] = listener;
         this.flags[idx] = entryFlags;
-        PAYLOADS.setRelease(this.payloads, idx, payload);
-        SEQUENCES.setRelease(this.sequences, idx, seq + 1L);
+        PAYLOADS_VH.setRelease(this.payloads, idx, payload);
+        SEQUENCES_VH.setRelease(this.sequences, idx, seq + 1L);
     }
 
     private void enqueueOverflowSingle(
@@ -363,11 +363,11 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
         final long p = pState & SEQ_MASK;
         if (c < p) {
             final int idx = (int) (c & this.mask);
-            final long slotSeq = (long) SEQUENCES.getAcquire(this.sequences, idx);
+            final long slotSeq = (long) SEQUENCES_VH.getAcquire(this.sequences, idx);
             if (slotSeq != c + 1L) {
                 return PEEK_PUBLISHING;
             }
-            final Object payload = PAYLOADS.getAcquire(this.payloads, idx);
+            final Object payload = PAYLOADS_VH.getAcquire(this.payloads, idx);
             final byte entryFlags = this.flags[idx];
             if ((entryFlags & KIND_MASK) == KIND_PACKET) {
                 return payload != null && ((Packet<?>) payload).isReady()
@@ -409,13 +409,13 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
         final long p = pState & SEQ_MASK;
         if (c < p) {
             final int idx = (int) (c & this.mask);
-            if ((long) SEQUENCES.getAcquire(this.sequences, idx) != c + 1L) {
+            if ((long) SEQUENCES_VH.getAcquire(this.sequences, idx) != c + 1L) {
                 return false;
             }
             if ((this.flags[idx] & KIND_MASK) != KIND_PACKET) {
                 return false;
             }
-            final Object payload = PAYLOADS.getAcquire(this.payloads, idx);
+            final Object payload = PAYLOADS_VH.getAcquire(this.payloads, idx);
             return payload != null && ((Packet<?>) payload).isReady();
         }
         return false;
@@ -469,7 +469,7 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
             if (c < p) {
                 final int idx = (int) (c & mask);
                 awaitSlotPublished(seqs, idx, c + 1L);
-                final Object payload = PAYLOADS.getAcquire(payloadsArr, idx);
+                final Object payload = PAYLOADS_VH.getAcquire(payloadsArr, idx);
                 final byte entryFlags = flagsArr[idx];
                 final byte kind = (byte) (entryFlags & KIND_MASK);
                 if (kind == KIND_PACKET && !((Packet<?>) payload).isReady()) {
@@ -478,8 +478,8 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
                 final ChannelFutureListener listener = listenersArr[idx];
                 listenersArr[idx] = null;
                 flagsArr[idx] = 0;
-                PAYLOADS.setRelease(payloadsArr, idx, (Object) null);
-                SEQUENCES.setRelease(seqs, idx, c + cap);
+                PAYLOADS_VH.setRelease(payloadsArr, idx, (Object) null);
+                SEQUENCES_VH.setRelease(seqs, idx, c + cap);
                 this.setConsumerIndexRelease(c + 1L);
                 drained++;
                 dispatchEntry(consumer, kind, payload, listener, (entryFlags & FLAG_FLUSH) != 0);
@@ -572,12 +572,12 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
             while (c < p) {
                 final int idx = (int) (c & mask);
                 awaitSlotPublished(seqs, idx, c + 1L);
-                final Object payload = PAYLOADS.getAcquire(payloadsArr, idx);
+                final Object payload = PAYLOADS_VH.getAcquire(payloadsArr, idx);
                 final byte entryFlags = flagsArr[idx];
                 listenersArr[idx] = null;
                 flagsArr[idx] = 0;
-                PAYLOADS.setRelease(payloadsArr, idx, (Object) null);
-                SEQUENCES.setRelease(seqs, idx, c + cap);
+                PAYLOADS_VH.setRelease(payloadsArr, idx, (Object) null);
+                SEQUENCES_VH.setRelease(seqs, idx, c + cap);
                 c++;
                 this.setConsumerIndexRelease(c);
                 if ((entryFlags & KIND_MASK) == KIND_PACKET && payload instanceof Packet<?> packet) {
@@ -630,7 +630,7 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
     }
 
     private static void awaitSlotPublished(final long[] seqs, final int idx, final long expectedSeq) {
-        long slotSeq = (long) SEQUENCES.getAcquire(seqs, idx);
+        long slotSeq = (long) SEQUENCES_VH.getAcquire(seqs, idx);
         int spins = 0;
         while (slotSeq != expectedSeq) {
             if (++spins < 64) {
@@ -638,7 +638,7 @@ public final class ConnectionPacketRing extends ConnectionPacketRingPadding.Cons
             } else {
                 Thread.yield();
             }
-            slotSeq = (long) SEQUENCES.getAcquire(seqs, idx);
+            slotSeq = (long) SEQUENCES_VH.getAcquire(seqs, idx);
         }
     }
 

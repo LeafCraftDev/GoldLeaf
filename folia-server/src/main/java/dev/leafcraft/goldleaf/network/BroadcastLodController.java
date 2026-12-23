@@ -144,6 +144,9 @@ public final class BroadcastLodController {
      */
     public void beginTrackerTick(final int regionPlayerCount, final double ewmaMspt) {
         final GoldLeafConfig.Network net = GoldLeafConfig.get().network;
+        if (net == null) {
+            return;
+        }
         final OutboundBandwidthTelemetry.UplinkSnapshot snap = OutboundBandwidthTelemetry.global().snapshot();
         final int effBudget = snap.effectiveWanBudgetMbps() > 0.0D
             ? (int) Math.round(snap.effectiveWanBudgetMbps())

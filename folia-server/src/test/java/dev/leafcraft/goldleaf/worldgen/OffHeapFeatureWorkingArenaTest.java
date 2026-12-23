@@ -170,7 +170,7 @@ class OffHeapFeatureWorkingArenaTest {
             assertNotNull(committed);
             assertTrue(committed instanceof GoldLeafOffHeapBlockSectionBacking);
             final GoldLeafOffHeapBlockSectionBacking committedOffHeap = (GoldLeafOffHeapBlockSectionBacking) committed;
-            assertTrue(committedOffHeap.isFlatBitpack(), "Committed section must be O(1) immutable FlatBitPack");
+            assertTrue(committedOffHeap.isFlatBitPack(), "Committed section must be O(1) immutable FlatBitPack");
             assertFalse(committedOffHeap.isExclusiveFlatMutable(), "Committed ActiveSlab backing must stay strictly immutable");
             assertEquals(0, committedOffHeap.dirtyCount());
 
@@ -349,7 +349,7 @@ class OffHeapFeatureWorkingArenaTest {
             assertNotNull(committed);
             assertTrue(committed instanceof GoldLeafOffHeapBlockSectionBacking);
             final GoldLeafOffHeapBlockSectionBacking committedOffHeap = (GoldLeafOffHeapBlockSectionBacking) committed;
-            assertTrue(committedOffHeap.isFlatBitpack());
+            assertTrue(committedOffHeap.isFlatBitPack());
             assertEquals(0, committedOffHeap.dirtyCount());
             assertEquals(Blocks.IRON_ORE.defaultBlockState(), committedOffHeap.getByIndex(0));
             assertEquals(Blocks.COAL_ORE.defaultBlockState(), committedOffHeap.getByIndex((10 * 59) & 0xFFF));

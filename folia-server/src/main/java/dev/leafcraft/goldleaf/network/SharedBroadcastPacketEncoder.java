@@ -316,27 +316,27 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             return x;
         }
 
-        @Nullable ChannelHandlerContext encoderCtx() {
+        @Nullable ChannelHandlerContext getEncoderCtx() {
             return this.encoderCtx;
         }
 
-        @Nullable ChannelHandlerContext prependerCtx() {
+        @Nullable ChannelHandlerContext getPrependerCtx() {
             return this.prependerCtx;
         }
 
-        boolean hasInterceptor() {
+        boolean isIntercepted() {
             return this.hasInterceptor;
         }
 
-        boolean canPreFrame() {
+        boolean isPreFrameEligible() {
             return this.canPreFrame;
         }
 
-        boolean encrypted() {
+        boolean isEncrypted() {
             return this.encrypted;
         }
 
-        int compressionThreshold() {
+        int getCompressionThreshold() {
             return this.compressionThreshold;
         }
     }

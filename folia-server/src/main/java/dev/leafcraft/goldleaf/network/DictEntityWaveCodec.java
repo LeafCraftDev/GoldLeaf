@@ -204,6 +204,40 @@ public final class DictEntityWaveCodec {
                 && this.bodyBytes.length == len
                 && Arrays.equals(this.bodyBytes, 0, len, buf, off, off + len);
         }
+
+        @Override
+        public boolean equals(final @Nullable Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof BodyDictEntry other)) {
+                return false;
+            }
+            return this.slot14 == other.slot14
+                && this.kind2 == other.kind2
+                && this.bodyRef16 == other.bodyRef16
+                && this.hash32 == other.hash32
+                && Arrays.equals(this.bodyBytes, other.bodyBytes);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = Integer.hashCode(this.slot14);
+            result = 31 * result + Integer.hashCode(this.kind2);
+            result = 31 * result + Integer.hashCode(this.bodyRef16);
+            result = 31 * result + Integer.hashCode(this.hash32);
+            result = 31 * result + Arrays.hashCode(this.bodyBytes);
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "BodyDictEntry[slot14=" + this.slot14
+                + ", kind2=" + this.kind2
+                + ", bodyRef16=" + this.bodyRef16
+                + ", hash32=" + this.hash32
+                + ", bodyBytesLen=" + (this.bodyBytes != null ? this.bodyBytes.length : 0) + "]";
+        }
     }
 
     /**
@@ -399,6 +433,7 @@ public final class DictEntityWaveCodec {
             return null;
         }
 
+        @SuppressWarnings("java:S2583") // Entity#getUUID() is @NullMarked but may return null on test mocks
         private static DictSlotEntry buildEntry(final int slot16, final int tag4, final Entity entity) {
             int typeId = 0;
             try {
@@ -1627,6 +1662,7 @@ public final class DictEntityWaveCodec {
         }
 
         /** O(1) viewer registration into its 32x32x32 viewer cell (eliminates O(N^2) linear scan). */
+        @SuppressWarnings("java:S2583") // ServerPlayerConnection#getPlayer() is @NullMarked but may return null on test mocks
         public void registerTarget(final ServerPlayerConnection viewer) {
             if (viewer == null || !this.registeredTargets.add(viewer)) {
                 return;

@@ -1035,20 +1035,19 @@ public final class ReplaySessionController implements AutoCloseable {
         }
 
         @Override
+        @SuppressWarnings("java:S3516") // Implements ReplaySession.tick(); in-memory action replay has no I/O failure state
         boolean tick() {
-            if (this.paused) {
-                return true;
-            }
-            this.tickAccumulator += this.speed;
-            final long advance = (long) Math.floor(this.tickAccumulator);
-            if (advance <= 0L) {
-                return true;
-            }
-            this.tickAccumulator -= advance;
-            final long target = Math.min(this.endTick, Math.max(this.startTick, this.currentTick + advance));
-            applyUpToTick(target);
-            if (target >= this.endTick) {
-                this.paused = true;
+            if (!this.paused) {
+                this.tickAccumulator += this.speed;
+                final long advance = (long) Math.floor(this.tickAccumulator);
+                if (advance > 0L) {
+                    this.tickAccumulator -= advance;
+                    final long target = Math.min(this.endTick, Math.max(this.startTick, this.currentTick + advance));
+                    applyUpToTick(target);
+                    if (target >= this.endTick) {
+                        this.paused = true;
+                    }
+                }
             }
             return true;
         }

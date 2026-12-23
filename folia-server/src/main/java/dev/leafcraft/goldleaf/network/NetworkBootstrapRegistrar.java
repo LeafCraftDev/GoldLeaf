@@ -410,6 +410,7 @@ public final class NetworkBootstrapRegistrar {
             }
 
             @Override
+            @SuppressWarnings("java:S2583") // TickRegionScheduler.getCurrentRegion() is @NullMarked but returns null off-region
             public boolean hasChunkSendCredit(final ServerPlayer player) {
                 if (player == null
                     || player.connection == null
@@ -441,6 +442,7 @@ public final class NetworkBootstrapRegistrar {
             }
 
             @Override
+            @SuppressWarnings("java:S2583") // TickRegionScheduler.getCurrentRegion() is @NullMarked but returns null off-region
             public void consumeChunkSendCredit(final ServerPlayer player) {
                 if (player == null || !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player)) {
                     return;

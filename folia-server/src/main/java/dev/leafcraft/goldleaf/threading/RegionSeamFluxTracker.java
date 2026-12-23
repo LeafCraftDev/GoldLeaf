@@ -205,6 +205,7 @@ public final class RegionSeamFluxTracker {
         return total;
     }
 
+    @SuppressWarnings("java:S2583") // ThreadedRegion.getData()/getRegionizedData() are @NullMarked but may be null during init/tests
     private static int readFromRegion(
         final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> region,
         final int secXA,

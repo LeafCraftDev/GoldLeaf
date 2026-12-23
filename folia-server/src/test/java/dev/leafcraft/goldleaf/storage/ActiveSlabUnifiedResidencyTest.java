@@ -1339,7 +1339,7 @@ class ActiveSlabUnifiedResidencyTest {
                 stone, dirt, 0, true, "minecraft:overworld", arena
             );
             assertNotNull(sec);
-            assertTrue(sec.isFlatBitpack(), "FlatBitPack backing must report isFlatBitpack() == true");
+            assertTrue(sec.isFlatBitPack(), "FlatBitPack backing must report isFlatBitPack() == true");
             for (int i = 1; i <= 16; i++) {
                 sec.setByIndex(i, ironOre);
             }

@@ -72,30 +72,30 @@ class BroadcastPipelineEpochTest {
             final SharedBroadcastPacketEncoder.ChannelBroadcastState st1 =
                 SharedBroadcastPacketEncoder.resolveConnectionState(connection, channel, 100L);
             assertTrue(st1.activeInEpoch);
-            assertFalse(st1.hasInterceptor());
-            assertTrue(st1.canPreFrame());
-            assertNotNull(st1.encoderCtx());
-            assertNotNull(st1.prependerCtx());
+            assertFalse(st1.isIntercepted());
+            assertTrue(st1.isPreFrameEligible());
+            assertNotNull(st1.getEncoderCtx());
+            assertNotNull(st1.getPrependerCtx());
 
             // Steady-state next epoch: remains eligible without re-scanning names
             final SharedBroadcastPacketEncoder.ChannelBroadcastState st2 =
                 SharedBroadcastPacketEncoder.resolveConnectionState(connection, channel, 101L);
-            assertFalse(st2.hasInterceptor());
-            assertTrue(st2.canPreFrame());
+            assertFalse(st2.isIntercepted());
+            assertTrue(st2.isPreFrameEligible());
 
             // Simulate dynamic mid-session PacketEvents / GrimAC injection WITHOUT touching Connection methods
             channel.pipeline().addBefore(HandlerNames.ENCODER, "packetevents_encoder", new ChannelDuplexHandler());
             final SharedBroadcastPacketEncoder.ChannelBroadcastState st3 =
                 SharedBroadcastPacketEncoder.resolveConnectionState(connection, channel, 102L);
-            assertTrue(st3.hasInterceptor(), "Dynamic interceptor injection must immediately fail closed");
-            assertFalse(st3.canPreFrame(), "Intercepted channel must disable shared pre-framing");
+            assertTrue(st3.isIntercepted(), "Dynamic interceptor injection must immediately fail closed");
+            assertFalse(st3.isPreFrameEligible(), "Intercepted channel must disable shared pre-framing");
 
             // Removing the dynamic interceptor restores eligibility on next epoch
             channel.pipeline().remove("packetevents_encoder");
             final SharedBroadcastPacketEncoder.ChannelBroadcastState st4 =
                 SharedBroadcastPacketEncoder.resolveConnectionState(connection, channel, 103L);
-            assertFalse(st4.hasInterceptor(), "Removing interceptor must restore eligibility");
-            assertTrue(st4.canPreFrame());
+            assertFalse(st4.isIntercepted(), "Removing interceptor must restore eligibility");
+            assertTrue(st4.isPreFrameEligible());
 
             // Explicit Connection epoch bump forces full re-inspection
             final int beforeBump = connection.goldleaf$pipelineMutationEpoch;
@@ -103,8 +103,8 @@ class BroadcastPipelineEpochTest {
             assertEquals(beforeBump + 1, connection.goldleaf$pipelineMutationEpoch);
             final SharedBroadcastPacketEncoder.ChannelBroadcastState st5 =
                 SharedBroadcastPacketEncoder.resolveConnectionState(connection, channel, 104L);
-            assertFalse(st5.hasInterceptor());
-            assertTrue(st5.canPreFrame());
+            assertFalse(st5.isIntercepted());
+            assertTrue(st5.isPreFrameEligible());
         } finally {
             channel.finishAndReleaseAll();
         }

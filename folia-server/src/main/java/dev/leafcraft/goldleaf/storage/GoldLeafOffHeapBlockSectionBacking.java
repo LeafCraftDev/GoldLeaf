@@ -2979,10 +2979,6 @@ public final class GoldLeafOffHeapBlockSectionBacking implements ColdSectionBack
      * {@code .lca} format requires exact {@code ceilLog2(paletteLen)}. When padded, callers fall
      * back cleanly to {@link #toMaterializedLcaSection()} ({@code goldleaf-ADR-040}, {@code S-004}).</p>
      */
-    public boolean isFlatBitpack() {
-        return (this.blockMode & 3) == BLOCK_MODE_FLAT_BITPACK;
-    }
-
     public boolean isDirectGatherWriteCompatible() {
         if ((this.blockMode & 3) != BLOCK_MODE_FLAT_BITPACK) {
             return true;

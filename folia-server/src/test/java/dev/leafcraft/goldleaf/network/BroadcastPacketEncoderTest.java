@@ -325,8 +325,8 @@ class BroadcastPacketEncoderTest {
 
             final SharedBroadcastPacketEncoder.ChannelBroadcastState stateTick1 =
                 SharedBroadcastPacketEncoder.resolveChannelState(channel, 100L);
-            assertFalse(stateTick1.hasInterceptor(), "Standard vanilla pipeline must not be flagged as intercepted");
-            assertTrue(stateTick1.encoderCtx() != null && !stateTick1.encoderCtx().isRemoved());
+            assertFalse(stateTick1.isIntercepted(), "Standard vanilla pipeline must not be flagged as intercepted");
+            assertTrue(stateTick1.getEncoderCtx() != null && !stateTick1.getEncoderCtx().isRemoved());
 
             // Within a tracker tick batch, 5 writes to the same channel must coalesce into exactly 1 flush.
             final SharedBroadcastPacketEncoder encoder = SharedBroadcastPacketEncoder.createDefault();
@@ -372,11 +372,11 @@ class BroadcastPacketEncoderTest {
             // Dynamically injected interceptor is picked up on the next server tick.
             channel.pipeline().addAfter(HandlerNames.ENCODER, "ProtocolLib_custom", new ChannelDuplexHandler());
             assertFalse(
-                SharedBroadcastPacketEncoder.resolveChannelState(channel, 100L).hasInterceptor(),
+                SharedBroadcastPacketEncoder.resolveChannelState(channel, 100L).isIntercepted(),
                 "Same-tick cached state avoids re-walking pipeline per packet"
             );
             assertTrue(
-                SharedBroadcastPacketEncoder.resolveChannelState(channel, 101L).hasInterceptor(),
+                SharedBroadcastPacketEncoder.resolveChannelState(channel, 101L).isIntercepted(),
                 "Next server tick must detect newly injected interceptor handler"
             );
 
@@ -384,7 +384,7 @@ class BroadcastPacketEncoderTest {
             channel.pipeline().remove(HandlerNames.ENCODER);
             final SharedBroadcastPacketEncoder.ChannelBroadcastState afterRemove =
                 SharedBroadcastPacketEncoder.resolveChannelState(channel, 101L);
-            assertTrue(afterRemove.encoderCtx() == null || afterRemove.hasInterceptor());
+            assertTrue(afterRemove.getEncoderCtx() == null || afterRemove.isIntercepted());
         } finally {
             channel.finishAndReleaseAll();
             ResourceLeakDetector.setLevel(previousLevel);
@@ -476,7 +476,7 @@ class BroadcastPacketEncoderTest {
                             for (final Channel ch : serverChannels) {
                                 final SharedBroadcastPacketEncoder.ChannelBroadcastState st =
                                     SharedBroadcastPacketEncoder.resolveChannelState(ch, epoch);
-                                assertFalse(st.hasInterceptor());
+                                assertFalse(st.isIntercepted());
                                 SharedBroadcastPacketEncoder.writeSliceToChannel(ch, st, shared.retainedSlice());
                             }
                         } finally {
@@ -640,26 +640,26 @@ class BroadcastPacketEncoderTest {
             final SharedBroadcastPacketEncoder.ChannelBroadcastState st =
                 SharedBroadcastPacketEncoder.resolveConnectionState(conn, vanilla, 42L);
             assertSame(st, conn.goldleaf$broadcastState, "Broadcast state must reside directly on Connection.goldleaf$broadcastState");
-            assertFalse(st.hasInterceptor());
-            assertTrue(st.canPreFrame(), "Standard vanilla pipeline must allow pre-framing");
-            assertFalse(st.encrypted());
-            assertEquals(256, st.compressionThreshold());
+            assertFalse(st.isIntercepted());
+            assertTrue(st.isPreFrameEligible(), "Standard vanilla pipeline must allow pre-framing");
+            assertFalse(st.isEncrypted());
+            assertEquals(256, st.getCompressionThreshold());
 
             // Adding encrypt marks encrypted=true while keeping pre-framing enabled
             vanilla.pipeline().addBefore(HandlerNames.PREPENDER, HandlerNames.ENCRYPT, new ChannelDuplexHandler());
             final SharedBroadcastPacketEncoder.ChannelBroadcastState stEnc =
                 SharedBroadcastPacketEncoder.resolveConnectionState(conn, vanilla, 43L);
             assertSame(st, stEnc);
-            assertTrue(stEnc.canPreFrame());
-            assertTrue(stEnc.encrypted());
+            assertTrue(stEnc.isPreFrameEligible());
+            assertTrue(stEnc.isEncrypted());
 
             // Non-TCP LocalFrameEncoder must fail closed (canPreFrame == false)
             localCh.pipeline().addLast(HandlerNames.PREPENDER, new LocalFrameEncoder());
             localCh.pipeline().addLast(HandlerNames.ENCODER, new ChannelDuplexHandler());
             final SharedBroadcastPacketEncoder.ChannelBroadcastState localSt =
                 SharedBroadcastPacketEncoder.resolveChannelState(localCh, 42L);
-            assertFalse(localSt.hasInterceptor());
-            assertFalse(localSt.canPreFrame(), "LocalFrameEncoder prepender must fail closed to encoderCtx");
+            assertFalse(localSt.isIntercepted());
+            assertFalse(localSt.isPreFrameEligible(), "LocalFrameEncoder prepender must fail closed to encoderCtx");
 
             // Any unknown handler strictly between prepender and encoder must fail closed (S-004)
             customBetween.pipeline().addLast(HandlerNames.PREPENDER, new Varint21LengthFieldPrepender());
@@ -667,8 +667,8 @@ class BroadcastPacketEncoderTest {
             customBetween.pipeline().addLast(HandlerNames.ENCODER, new ChannelDuplexHandler());
             final SharedBroadcastPacketEncoder.ChannelBroadcastState betweenSt =
                 SharedBroadcastPacketEncoder.resolveChannelState(customBetween, 42L);
-            assertFalse(betweenSt.hasInterceptor());
-            assertFalse(betweenSt.canPreFrame(), "Unknown handler between prepender and encoder must disable pre-framing");
+            assertFalse(betweenSt.isIntercepted());
+            assertFalse(betweenSt.isPreFrameEligible(), "Unknown handler between prepender and encoder must disable pre-framing");
         } finally {
             vanilla.finishAndReleaseAll();
             localCh.finishAndReleaseAll();
@@ -721,8 +721,8 @@ class BroadcastPacketEncoderTest {
             try {
                 for (int v = 0; v < viewerCount; v++) {
                     states[v] = SharedBroadcastPacketEncoder.resolveChannelState(channels[v], epoch);
-                    assertTrue(states[v].canPreFrame());
-                    assertTrue(states[v].encrypted());
+                    assertTrue(states[v].isPreFrameEligible());
+                    assertTrue(states[v].isEncrypted());
                 }
                 for (int p = 0; p < 5; p++) {
                     final byte[] raw = (p % 2 == 0)
@@ -821,10 +821,10 @@ class BroadcastPacketEncoderTest {
                 for (int i = 0; i < chs.length; i++) {
                     sts[i] = SharedBroadcastPacketEncoder.resolveChannelState(chs[i], epoch);
                 }
-                assertTrue(sts[0].canPreFrame() && sts[0].compressionThreshold() == 256);
-                assertTrue(sts[1].canPreFrame() && sts[1].compressionThreshold() == -1);
-                assertFalse(sts[2].canPreFrame());
-                assertTrue(sts[3].canPreFrame() && sts[3].compressionThreshold() == 256);
+                assertTrue(sts[0].isPreFrameEligible() && sts[0].getCompressionThreshold() == 256);
+                assertTrue(sts[1].isPreFrameEligible() && sts[1].getCompressionThreshold() == -1);
+                assertFalse(sts[2].isPreFrameEligible());
+                assertTrue(sts[3].isPreFrameEligible() && sts[3].getCompressionThreshold() == 256);
 
                 SharedBroadcastPacketEncoder.dispatchPayloadToChannels(
                     Unpooled.wrappedBuffer(raw), chs, sts, chs.length, null, null
@@ -850,7 +850,7 @@ class BroadcastPacketEncoderTest {
             final EventLoopBroadcastWave dummyWave = new EventLoopBroadcastWave(
                 new byte[] {1, 2},
                 new Channel[] {chCompressed},
-                new ChannelHandlerContext[] {sts[0].prependerCtx()},
+                new ChannelHandlerContext[] {sts[0].getPrependerCtx()},
                 new int[] {2},
                 new int[] {0},
                 new int[] {2},
@@ -992,8 +992,8 @@ class BroadcastPacketEncoderTest {
                 try {
                     for (int i = 0; i < chArray.length; i++) {
                         stArray[i] = SharedBroadcastPacketEncoder.resolveChannelState(chArray[i], epoch);
-                        assertTrue(stArray[i].canPreFrame(), "Loopback vanilla channel must use pre-framed wave");
-                        assertEquals(compressionThreshold, stArray[i].compressionThreshold());
+                        assertTrue(stArray[i].isPreFrameEligible(), "Loopback vanilla channel must use pre-framed wave");
+                        assertEquals(compressionThreshold, stArray[i].getCompressionThreshold());
                     }
                     for (int p = 0; p < packetsPerTick; p++) {
                         final ByteBuf payload = Unpooled.wrappedBuffer(expectedPayloads.get(pktIdx++));
@@ -1136,8 +1136,8 @@ class BroadcastPacketEncoderTest {
                 final long epoch = SharedBroadcastPacketEncoder.currentBatchEpoch();
                 for (int v = 0; v < viewerCount; v++) {
                     states[v] = SharedBroadcastPacketEncoder.resolveChannelState(channels[v], epoch);
-                    assertTrue(states[v].canPreFrame());
-                    assertTrue(states[v].encrypted());
+                    assertTrue(states[v].isPreFrameEligible());
+                    assertTrue(states[v].isEncrypted());
                 }
 
                 // Group 1 (viewers 0..5) and reversed-order Group 1b must deduplicate to 1 unique group

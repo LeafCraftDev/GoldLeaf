@@ -1529,7 +1529,7 @@ class GoldLeafColdSectionBackingTest {
                 assertNotNull(res, "encodeFlatBitPackToActiveSlab failed for palSize=" + palSize);
                 final GoldLeafOffHeapBlockSectionBacking backing = res.compactedBacking();
                 assertNotNull(backing);
-                assertTrue(backing.isFlatBitpack());
+                assertTrue(backing.isFlatBitPack());
 
                 // 1. Single-voxel getByIndex (DirectByteBuffer + octreeMask64 + LE int fast-path)
                 for (int i = 0; i < 4096; i++) {

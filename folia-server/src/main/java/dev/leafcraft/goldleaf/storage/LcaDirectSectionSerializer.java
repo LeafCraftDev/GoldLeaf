@@ -787,7 +787,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                     final var coldBacking = chunkSection.paper$getColdBackingDirect();
                     if (coldBacking instanceof GoldLeafOffHeapBlockSectionBacking offHeap) {
                         if (offHeap.dirtyCount() == 0) {
-                            if (!offHeap.isFlatBitpack() && offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
+                            if (!offHeap.isFlatBitPack() && offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
                                 if (!offHeap.isDiskReadBacked()) {
                                     if (pinnedOffHeapSlabs == null) {
                                         pinnedOffHeapSlabs = new ArrayList<>(8);
@@ -831,7 +831,7 @@ public final class LcaDirectSectionSerializer implements DirectSectionSerializer
                             final int[] mergedVoxels = dirtyScratch.mergedVoxels;
                             if (!offHeap.materializeDirtyMergedVoxelsInto(mergedVoxels)) {
                                 // Overlay cleared concurrently before snapshot: fall back cleanly to clean gather-write (S-004).
-                                if (!offHeap.isFlatBitpack() && offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
+                                if (!offHeap.isFlatBitPack() && offHeap.isDirectGatherWriteCompatible() && offHeap.tryPinForGatherWrite()) {
                                     if (!offHeap.isDiskReadBacked()) {
                                         if (pinnedOffHeapSlabs == null) {
                                             pinnedOffHeapSlabs = new ArrayList<>(8);

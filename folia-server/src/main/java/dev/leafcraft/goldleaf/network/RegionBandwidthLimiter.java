@@ -74,8 +74,7 @@ public final class RegionBandwidthLimiter {
         if (channel != null && !channel.isWritable()) {
             return false;
         }
-        final GoldLeafConfig cfg = GoldLeafConfig.get();
-        final GoldLeafConfig.Network net = cfg != null ? cfg.network : null;
+        final GoldLeafConfig.Network net = GoldLeafConfig.get().network;
         if (net == null || !net.sendDrivenComputeGating) {
             return true;
         }

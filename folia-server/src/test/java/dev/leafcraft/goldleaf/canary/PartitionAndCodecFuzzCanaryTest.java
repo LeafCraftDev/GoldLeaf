@@ -160,6 +160,7 @@ final class PartitionAndCodecFuzzCanaryTest {
     @Test
     void fiveThousandPayloadLodWireCodecFuzzerProducesZeroUnexpectedExceptions() {
         final Random rng = new Random(20261216L);
+        int processed = 0;
         for (int i = 0; i < 5_000; i++) {
             final int len = rng.nextInt(256);
             final byte[] payload = new byte[len];
@@ -175,7 +176,9 @@ final class PartitionAndCodecFuzzCanaryTest {
             GoldLeafLodWireCodec.decodeStatusBatch(payload);
             GoldLeafLodWireCodec.decodeInvalidateBatch(payload);
             GoldLeafLodWireCodec.decodeCancelRequests(payload);
+            processed++;
         }
+        assertEquals(5_000, processed, "All 5,000 fuzzed LOD wire payloads must decode without throwing");
     }
 
     @Test

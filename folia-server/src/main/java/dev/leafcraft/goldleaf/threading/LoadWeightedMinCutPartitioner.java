@@ -171,15 +171,17 @@ public final class LoadWeightedMinCutPartitioner {
                     }
                 }
                 // Undirected edge: symmetric capacity on both directions.
-                to[edgeCount] = j;
-                cap[edgeCount] = edgeCap;
-                next[edgeCount] = head[i];
-                head[i] = edgeCount++;
+                final int fwd = edgeCount++;
+                to[fwd] = j;
+                cap[fwd] = edgeCap;
+                next[fwd] = head[i];
+                head[i] = fwd;
 
-                to[edgeCount] = i;
-                cap[edgeCount] = edgeCap;
-                next[edgeCount] = head[j];
-                head[j] = edgeCount++;
+                final int rev = edgeCount++;
+                to[rev] = i;
+                cap[rev] = edgeCap;
+                next[rev] = head[j];
+                head[j] = rev;
             }
         }
 
