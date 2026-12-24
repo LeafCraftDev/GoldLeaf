@@ -7,7 +7,7 @@ on:
         description: "Mark the versioned GitHub Release as a pre-release"
         required: false
         type: boolean
-        default: false
+        default: true
   push:
     branches:
       - ver/26.3.x
@@ -297,7 +297,7 @@ jobs:
       - name: Publish Versioned GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+          IS_PRERELEASE: ${{ github.event_name == 'push' && 'true' || inputs.prerelease }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
@@ -358,7 +358,7 @@ jobs:
             ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Update Rolling Latest GitHub Release
-        if: ${{ !inputs.prerelease }}
+        if: ${{ github.event_name != 'push' && !inputs.prerelease }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -424,7 +424,7 @@ jobs:
 
       - name: Build and Push Standard Server OCI Image
         env:
-          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+          IS_PRERELEASE: ${{ github.event_name == 'push' && 'true' || inputs.prerelease }}
         run: |
           set -euo pipefail
           IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"

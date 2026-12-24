@@ -28,6 +28,7 @@ GoldLeaf uses Folia's region-threaded core to spread a Minecraft world across CP
 - **Leaves existing worlds untouched:** Existing `.mca` worlds are detected and kept in `.mca` format. New worlds use `.lca` (`-53.5%` disk size and `-47.6%` tight-heap RAM vs. stock Folia in benchmarks) and convert back to standard `.mca` via `--goldleaf-migrate`.
 - **Keeps vanilla and Paper gameplay defaults:** Ships no bundled gameplay tweak toggles and no default mob, hopper, or redstone throttling, and restores region-safe vanilla commands, command blocks, and datapack `/function` execution that stock Folia disables.
 - **Faster world generation and restarts:** Includes native CPU world generation (`463.6 cps` vs. `297.4 cps` on tuned CanvasMC `26.3` in Chunky 10k), warm restart caching (`~2.3 s` vs. `~6.8 s`), and region-aware `/spark` profiling.
+- **High-density scaling & optional `goldleaf-net` wire codec (`goldleaf-ADR-061..063`):** Holds `1,200` players at `20.00 TPS` on `8c/16t` (`8 GiB` RAM, `0` Full GCs) and `2,400` healthy / `3,000` sustained players on `24c/48t` (`24 GiB` RAM); with the optional `31 KiB` MIT [`goldleaf-net`](./goldleaf-net/README.md) Fabric/NeoForge client mod (`goldleaf:ent_v4`), entity and waypoint wire traffic drops `3.35x-6.25x` (`3,000` dispersed survival players with `450` flying explorers fit under `780 Mbps` / `1 Gbps` uplink) and predictive per-client QoS reallocates freed budget to faster chunk streaming.
 
 ---
 
@@ -76,15 +77,16 @@ Full hardware tiers and benchmark methodology: [`docs/OVERVIEW.md`](./docs/OVERV
 
 ---
 
-## Optional Subsystems & Companion Projects
+## Built-In History, Optional Subsystems & Companion Projects
 
-All optional subsystems are disabled by default in `config/goldleaf.yml` (see [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md)):
+- **Built-in world history & rollback:** 4D point-in-time snapshots (`.lcp`) are always active as part of GoldLeaf's storage layer, and causal action rollback (`/goldleaf history`) is enabled by default (`history.actions.enabled: true` in `config/goldleaf.yml`; retention and caps live in `config/goldleaf-history.yml`, see [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md)).
 
-- **World history & rollback:** Point-in-time snapshots (`.lcp`) and causal action rollback (`/goldleaf history`).
+Optional subsystems below are disabled by default in `config/goldleaf.yml` (see [`docs/OPERATORS_GUIDE.md`](./docs/OPERATORS_GUIDE.md)):
+
 - **GPU offload:** OpenCL and Vulkan worldgen and packet offload on GPU-equipped hosts.
 - **Technical SMP client protocols:** Region-safe responders for `Servux`, `Syncmatica`, `Jade`, `AppleSkin`, `XaeroMap`, and `/bot` fake players.
 - **Idle hibernation:** Suspend idle servers and wake on player join ([`packaging/README.md`](./packaging/README.md)).
-- **Companion projects:** `Quicksilver` (Velocity fork for multi-node world sharding, AES-NI encryption, and pooled Mojang auth), `goldleaf-lod-client` (Fabric `26.3` client mod for Voxy and Distant Horizons), `bluemap-lca-addon` (BlueMap 5 addon), and `api/anvil-api` (MIT-licensed Java 17 `.lca`/`.mca` library).
+- **Companion projects:** `Quicksilver` (Velocity fork for multi-node world sharding, AES-NI encryption, and pooled Mojang auth), `goldleaf-net` (MIT universal Fabric and NeoForge client mod for `goldleaf:ent_v4` zero-decompression entity/waypoint waves, `goldleaf-ADR-063`), `goldleaf-lod-client` (Fabric `26.3` client mod for Voxy and Distant Horizons), `bluemap-lca-addon` (BlueMap 5 addon), and `api/anvil-api` (MIT-licensed Java 17 `.lca`/`.mca` library).
 
 ---
 
@@ -113,8 +115,8 @@ All optional subsystems are disabled by default in `config/goldleaf.yml` (see [`
 | [`docs/PLUGIN_SECURITY_CATALOG.md`](./docs/PLUGIN_SECURITY_CATALOG.md) | Opt-in `--audit-plugins --security` CWE and backdoor checks |
 | [`docs/BUILDING.md`](./docs/BUILDING.md) · [`docs/ROADMAP.md`](./docs/ROADMAP.md) | Source build workflow and release exit criteria |
 | [`docs/SUPPORT_POLICY.md`](./docs/SUPPORT_POLICY.md) · [`docs/AI_USAGE_POLICY.md`](./docs/AI_USAGE_POLICY.md) · [`SECURITY.md`](./SECURITY.md) | Version lifecycle, `26.4` rebase plan, AI contribution policy, and vulnerability reporting |
-| [`docs/adr/README.md`](./docs/adr/README.md) · [`docs/DEFINITIONS.md`](./docs/DEFINITIONS.md) | Architecture Decision Records (`001`-`060`) and canonical definitions |
-| [`packaging/README.md`](./packaging/README.md) · [`goldleaf-lod-client/README.md`](./goldleaf-lod-client/README.md) | OCI containers, Pterodactyl/Pelican egg, hibernation, and Fabric LOD client |
+| [`docs/adr/README.md`](./docs/adr/README.md) · [`docs/DEFINITIONS.md`](./docs/DEFINITIONS.md) | Architecture Decision Records (`001`-`063`) and canonical definitions |
+| [`packaging/README.md`](./packaging/README.md) · [`goldleaf-net/README.md`](./goldleaf-net/README.md) · [`goldleaf-lod-client/README.md`](./goldleaf-lod-client/README.md) | OCI containers, Pterodactyl/Pelican egg, hibernation, `goldleaf-net` wire client, and Fabric LOD client |
 
 ---
 
