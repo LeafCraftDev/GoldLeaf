@@ -802,4 +802,29 @@ class OutboundBandwidthAndDictWaveTest {
         assertNotEquals(a, "not-an-entry");
         assertTrue(a.toString().contains("bodyBytesLen=4"));
     }
+
+    @Test
+    void observedEntityEwmaPreventsRegionWideCrowdOverestimateFromClampingChunks() {
+        final RegionBandwidthLimiter limiter = new RegionBandwidthLimiter();
+        final ServerPlayer moddedPlayer = mock(ServerPlayer.class);
+        final OutboundBandwidthTelemetry.UplinkSnapshot wan850 = new OutboundBandwidthTelemetry.UplinkSnapshot(
+            500.0D, 500.0D, 0.0D, 850.0D, 0.0D, 0.59D, 0.0D, 0.70D, false, 1.0D, 1_000_000_000L
+        );
+        final long t0 = 1_000_000_000L;
+        final long t1 = t0 + 300_000_000L;
+        // First sample establishes timestamp; second sample observes 6 KiB/s real wire burn despite
+        // a large region-wide entity count (1,200 entities -> 132 KiB/s coarse prediction).
+        limiter.evaluatePlayerQosTierWithConfig(moddedPlayer, true, 0L, 1_200, 3_000, wan850, 0, 15, true, t0);
+        final byte tier = limiter.evaluatePlayerQosTierWithConfig(
+            moddedPlayer, true, 1_800L, 1_200, 3_000, wan850, 0, 15, true, t1
+        );
+        assertEquals(RegionBandwidthLimiter.TIER_0_FULL, tier,
+            "Low observed entity EWMA (6 KiB/s) inside 30 KiB/s fair share must remain TIER_0_FULL");
+        // Chunk send credit must refill near ~24 KiB/s (totalPlayerBudget - observedEwma), NOT 8 KiB/s floor.
+        assertTrue(limiter.hasChunkSendCreditWithConfig(moddedPlayer, true, 3_000, wan850, 0, 15, 0.20D, t1));
+        limiter.consumeChunkSendBytes(moddedPlayer, 75_000L);
+        assertTrue(limiter.hasChunkSendCreditWithConfig(
+            moddedPlayer, true, 3_000, wan850, 0, 15, 0.20D, t1 + 1_000_000_000L
+        ), "Refill must use observed 6 KiB/s EWMA (~24 KiB/s chunk headroom) rather than 8 KiB/s floor");
+    }
 }

@@ -147,6 +147,7 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
      * {@code O(1)}) when neither {@code network.uplink-budget-mbps} nor {@code network.per-player-max-kbps}
      * is active.
      */
+    @SuppressWarnings("java:S2583") // Folia @NullMarked region accessors return null off-region or during shutdown
     private static boolean refreshRegionPlayerQosTiers() {
         final GoldLeafConfig cfg = GoldLeafConfig.get();
         final GoldLeafConfig.Network net = cfg != null ? cfg.network : null;
@@ -175,11 +176,14 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
         if (localCount == 0) {
             return false;
         }
-        final int nearbyEntities = Math.max(0, worldData.trackerEntities.size() - 1);
+        final int regionTrackedEntities = Math.max(0, worldData.trackerEntities.size() - 1);
         final ServerPlayer firstPlayer = localPlayers.get(0);
         final int totalPlayers = (firstPlayer != null && firstPlayer.level().getServer() != null)
             ? Math.max(localCount, firstPlayer.level().getServer().getPlayerCount())
             : localCount;
+        final NearbyPlayers nearbyPlayersIndex = worldData.world != null
+            ? worldData.world.moonrise$getNearbyPlayers()
+            : null;
         final RegionBandwidthLimiter limiter = pacer.bandwidthLimiter();
         final long nowNanos = System.nanoTime();
         boolean anyThrottled = false;
@@ -194,11 +198,22 @@ public final class SharedBroadcastPacketEncoder implements BroadcastPacketEncode
             final byte tier;
             if (limiter.isQosSampleDue(sp, nowNanos)) {
                 final long deliveredBytes = st != null ? st.accumulatedBroadcastBytes : 0L;
+                int localCrowdEstimate = regionTrackedEntities;
+                if (nearbyPlayersIndex != null) {
+                    final var near = nearbyPlayersIndex.getPlayersByChunk(
+                        sp.chunkPosition().x(),
+                        sp.chunkPosition().z(),
+                        NearbyPlayers.NearbyMapType.GENERAL_SMALL
+                    );
+                    if (near != null) {
+                        localCrowdEstimate = Math.min(regionTrackedEntities, Math.max(0, near.size() - 1));
+                    }
+                }
                 tier = limiter.evaluatePlayerQosTierWithConfig(
                     sp,
                     negotiated,
                     deliveredBytes,
-                    nearbyEntities,
+                    localCrowdEstimate,
                     totalPlayers,
                     snap,
                     net.perPlayerMaxKbps,

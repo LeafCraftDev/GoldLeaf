@@ -113,10 +113,12 @@ public final class RegionBandwidthLimiter {
         if (rateBytesPerSec <= 0.0D) {
             return true; // Unlimited (neither uplink-budget-mbps nor per-player-max-kbps active)
         }
-        // Deduct this player's projected (max of observed EWMA and crowd-predicted) entity/broadcast
-        // byte burn from their unified byte ceiling so compact goldleaf-net clients automatically keep
-        // more chunk-streaming headroom inside the exact same per-player byte budget (8 KiB/s floor).
-        final double entBps = Math.max(this.entityEwmaBps.getDouble(player), this.projectedEntityBps.getDouble(player));
+        // Deduct this player's observed EWMA entity/broadcast byte burn from their unified byte
+        // ceiling (falling back to the analytical crowd predictor only before the first 250 ms
+        // sample arrives) so compact goldleaf-net clients keep full chunk-streaming headroom inside
+        // the exact same per-player byte budget without region-wide entity counts starving chunks.
+        final double obsEwma = this.entityEwmaBps.getDouble(player);
+        final double entBps = obsEwma > 0.0D ? obsEwma : this.projectedEntityBps.getDouble(player);
         if (entBps > 0.0D) {
             final double totalPlayerBudget = computePlayerTotalBudgetBytesPerSec(
                 totalServerPlayers,
@@ -296,7 +298,9 @@ public final class RegionBandwidthLimiter {
         this.lastQosSampleNanos.put(player, nowNanos);
 
         final double predictedBps = predictEntityBroadcastBytesPerSec(nearbyActiveEntities, isNegotiatedCodec);
-        final double effectiveProjectedBps = Math.max(observedBps, predictedBps);
+        // Once a real 250 ms per-player broadcast byte sample exists, govern on observed wire burn
+        // rather than letting a coarse crowd count permanently override lower actual traffic.
+        final double effectiveProjectedBps = observedBps > 0.0D ? observedBps : predictedBps;
         this.projectedEntityBps.put(player, effectiveProjectedBps);
         final double utilization = effectiveProjectedBps / totalBudgetBps;
         final byte nextTier = transitionTierWithHysteresis(prevTier, utilization);
